@@ -116,6 +116,8 @@ pub struct MuseSession {
 #[derive(Default)]
 pub struct Sessions {
     by_session: tokio::sync::Mutex<std::collections::HashMap<String, Arc<MuseSession>>>,
+    /// Sessions whose native thread did not load, recorded once however often a start retries.
+    failed_loads: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Sessions {
@@ -392,7 +394,10 @@ async fn open_session(
         false,
     )
     .await
-    .map_err(|error| failed(format!("Muse SDK start failed: {error}")))?;
+    .map_err(|error| {
+        let error = failed(format!("Muse SDK start failed: {error}"));
+        super::open_failure(DRIVER, provider_session_id, error)
+    })?;
     let prepared = start.prepare_mcp(providers, false);
     if prepared.is_some() && !host.granted.iter().any(|cap| cap == "sessionMcp") {
         host.close().await;
@@ -509,10 +514,23 @@ async fn open_session(
     }
     .await;
     match registered {
-        Ok(()) => Ok(session),
+        Ok(()) => {
+            lock(&providers.muse.failed_loads).remove(provider_session_id);
+            Ok(session)
+        }
         Err(error) => {
             session.close().await;
-            Err(failed(error))
+            let first = lock(&providers.muse.failed_loads).insert(provider_session_id.to_owned());
+            if first {
+                let payload = canonical_session(lock(&session.payload).clone());
+                let mut events =
+                    session_events(&start.thread_id, DRIVER, &instance_id, &payload, true);
+                events.truncate(1);
+                events.push(session.status_event("error", Some(&error)));
+                let _ = providers.engine().write(events, Vec::new()).await;
+            }
+            eprintln!("provider: muse session failed to load its thread: {error}");
+            Err(start.load_failure(super::open_failure_text(DRIVER, provider_session_id)))
         }
     }
 }
@@ -581,6 +599,7 @@ pub(crate) async fn start_turn(
         },
     );
     events.extend(begun);
+    handoffs.place_recovery_item(&start, run_id, &mut events);
     providers
         .engine()
         .write(events, Vec::new())

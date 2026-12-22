@@ -34,6 +34,8 @@ pub struct Flavor {
     pub tool_exposure: Option<&'static str>,
     /// `mcpOverHttp`: T3's endpoint offered as an HTTP MCP server.
     pub mcp_over_http: bool,
+    /// The sign-in method picked in the instance's settings (`authMethodId`).
+    pub auth_method_id: Option<String>,
     pub kind: FlavorKind,
 }
 
@@ -103,6 +105,7 @@ impl Flavor {
             session_meta: None,
             tool_exposure: Some("deferred-proxy"),
             mcp_over_http: false,
+            auth_method_id: None,
             kind: FlavorKind::Generic,
         };
         match driver {
@@ -133,6 +136,9 @@ impl Flavor {
                 })?;
                 Ok(Flavor {
                     url_elicitation: true,
+                    auth_method_id: str_field(config, "authMethodId")
+                        .map(|id| id.trim().to_owned())
+                        .filter(|id| !id.is_empty()),
                     ..base(
                         driver,
                         command.to_owned(),

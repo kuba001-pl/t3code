@@ -19,14 +19,16 @@ use super::pi_launch::{self, RpcLaunch};
 use super::pi_rpc::PiClient;
 use super::{
     ProviderError, Providers, RunStartContext, Started, SteerMessage, Writer, begin_run,
-    canonical_session, checkpoint_effects, failed, finalize, lock, run_settled, session_events,
-    steer_item_update,
+    canonical_session, checkpoint_effects, failed, failed_start_terminal, finalize, lock,
+    run_settled, session_events, steer_item_update,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::engine::Engine;
 use crate::orchestration::sink::Event;
 use crate::orchestration::{ids, str_field};
 use crate::time::now_iso;
+
+const PROCESS_EXITED: &str = "Pi process exited unexpectedly.";
 
 /// `PI_REQUEST_TIMEOUT_MS`.
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -919,8 +921,25 @@ async fn open_session(
     match register_thread(providers, &session, start, resume_id).await {
         Ok(()) => Ok(session),
         Err(error) => {
+            let died = session.client.exited().await;
             session.close().await;
-            Err(failed(error))
+            let payload = canonical_session(lock(&session.payload).clone());
+            let mut events = session_events(
+                &start.thread_id,
+                DRIVER,
+                start.instance_id(),
+                &payload,
+                true,
+            );
+            events.truncate(1);
+            if died {
+                events.push(session.status_event("error", Some(PROCESS_EXITED)));
+                events.push(session.status_event("error", Some(super::failure::STREAM_CLOSED)));
+            } else {
+                events.push(session.status_event("stopped", None));
+            }
+            let _ = providers.engine().write(events, Vec::new()).await;
+            Err(start.load_failure(error))
         }
     }
 }
@@ -1061,7 +1080,7 @@ pub(crate) async fn start_turn(
                     .map(str::to_owned);
                 register_thread(providers, &session, &start, resume)
                     .await
-                    .map_err(failed)?;
+                    .map_err(|error| start.load_failure(error))?;
             }
             session
         }
@@ -1145,6 +1164,7 @@ pub(crate) async fn start_turn(
         begun.insert(1, fork.consumed_event(&start, &started.provider_thread));
     }
     events.extend(begun);
+    handoffs.place_recovery_item(&start, run_id, &mut events);
     providers
         .engine()
         .write(events, Vec::new())
@@ -1155,7 +1175,24 @@ pub(crate) async fn start_turn(
         .write(handoffs.marked(&start, run_id, "pending"), Vec::new())
         .await
         .map_err(|error| failed(error.to_string()))?;
-    let model_changed = session.apply_selection(&start).await.map_err(failed)?;
+    let model_changed = match session.apply_selection(&start).await {
+        Ok(changed) => changed,
+        Err(error) => {
+            eprintln!("provider: pi could not apply the thread's model: {error}");
+            let mut events = failed_start_terminal(providers.engine(), &started).await;
+            if session.client.exited().await {
+                session.close().await;
+                events.push(session.status_event("stopped", None));
+            }
+            providers
+                .engine()
+                .write(events, checkpoint_effects(&started))
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+            schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
+            return Ok(());
+        }
+    };
     let mut opening = Vec::new();
     if model_changed {
         let model = {
@@ -1478,11 +1515,7 @@ async fn run_turn(
     let stop_requested = session.stop_requested.load(Ordering::SeqCst);
     let (tree, usage) = if exited {
         if !turn.interrupted {
-            turn.failure = Some(pi_adapter::failure(
-                "Pi process exited unexpectedly.",
-                "transport_error",
-                None,
-            ));
+            turn.failure = Some(pi_adapter::failure(PROCESS_EXITED, "transport_error", None));
         }
         (stop_refs.flatten(), None)
     } else {
@@ -1512,7 +1545,7 @@ async fn run_turn(
             let message = if turn.interrupted {
                 "Pi process was stopped."
             } else {
-                "Pi process exited unexpectedly."
+                PROCESS_EXITED
             };
             session.update(|payload| {
                 payload["status"] = json!("error");

@@ -1000,7 +1000,7 @@ pub(crate) async fn start_turn(
         &mut emitted,
     )
     .await
-    .map_err(ProviderError::ThreadLoad)?;
+    .map_err(|error| start.load_failure(error))?;
     if !attached {
         let payload = canonical_session(session.reported_payload());
         emitted.extend(session_events(

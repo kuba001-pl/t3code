@@ -1239,15 +1239,12 @@ fn provider_failure(message: &str, code: Option<String>) -> Value {
 
 /// A prompt that failed without an answer (`flavor.promptFailure` or `makeProviderFailure` over
 /// its cause): the agent process is gone, or it answered with a JSON-RPC error.
-pub fn prompt_failure(kind: FlavorKind, error: &AcpError, exit_status: &str) -> Value {
+pub fn prompt_failure(kind: FlavorKind, error: &AcpError, exit_reason: &str) -> Value {
     match error {
         AcpError::Rpc { code, message, .. } => request_failure(kind, *code, message),
-        AcpError::Closed | AcpError::Spawn(_) => provider_failure(
-            &format!(
-                "The provider process exited{exit_status}. Check the server logs for the provider's output, then retry the turn."
-            ),
-            None,
-        ),
+        AcpError::Closed | AcpError::Spawn(_) => {
+            provider_failure(&format!("The {exit_reason}"), None)
+        }
     }
 }
 
@@ -1256,10 +1253,7 @@ pub fn prompt_failure(kind: FlavorKind, error: &AcpError, exit_status: &str) -> 
 fn request_failure(kind: FlavorKind, code: i64, message: &str) -> Value {
     match kind {
         FlavorKind::Kiro | FlavorKind::Generic => provider_failure(message, Some(code.to_string())),
-        FlavorKind::Fx if code == -32000 => provider_failure(
-            "The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then retry the turn.",
-            None,
-        ),
+        FlavorKind::Fx if code == -32000 => provider_failure(super::failure::SIGN_IN, None),
         FlavorKind::Fx => provider_failure("", None),
     }
 }

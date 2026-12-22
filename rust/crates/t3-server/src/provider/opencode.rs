@@ -1145,10 +1145,7 @@ impl Sessions {
         let instance_id = instance_id.to_owned();
         let open_error = |detail: String| {
             eprintln!("opencode: session failed to open: {detail}");
-            ProviderError::SessionOpen {
-                driver: DRIVER.to_owned(),
-                provider_session_id: provider_session_id.to_owned(),
-            }
+            ProviderError::SessionOpen(super::open_failure_text(DRIVER, provider_session_id))
         };
         let launch =
             super::status_opencode::launch_of(&instance(providers, &instance_id), &host_cwd());
@@ -1807,7 +1804,7 @@ pub(crate) async fn start_turn(
         Some((_, loaded)) => loaded.clone(),
         None => load_thread(&session, &start)
             .await
-            .map_err(ProviderError::ThreadLoad)?,
+            .map_err(|error| start.load_failure(error))?,
     };
     let session_id = lock(&state).session_id.clone();
     let own_thread_id = lock(&state).own_thread_id.clone();
@@ -1851,6 +1848,7 @@ pub(crate) async fn start_turn(
         begun.insert(1, fork.consumed_event(&start, &started.provider_thread));
     }
     events.extend(begun);
+    handoffs.place_recovery_item(&start, run_id, &mut events);
     engine
         .write(events, Vec::new())
         .await

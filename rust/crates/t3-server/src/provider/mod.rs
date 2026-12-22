@@ -124,15 +124,19 @@ pub enum ProviderError {
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
     /// `ProviderSessionOpenError`: the run fails with a "Provider session failed to open" item.
-    #[error("Failed to open {driver} provider session {provider_session_id}.")]
-    SessionOpen {
-        driver: String,
-        provider_session_id: String,
-    },
+    #[error("{0}")]
+    SessionOpen(String),
+    /// A failure with text of T3's own (`knownProviderFailureMessage`), shown as it is.
+    #[error("{0}")]
+    Known(String),
     /// `ensureThread` / `resumeThread` failed: the run fails with a "Provider turn failed to
     /// start" item (`provider-thread-load-failure`).
     #[error("{0}")]
     ThreadLoad(String),
+    /// `resumeThread` failed: the native session no longer loads, so the run continues in a
+    /// fresh one that gets the conversation so far.
+    #[error("{0}")]
+    ResumeLost(String),
     /// An interrupt cancelled the start before it reached the running transition.
     #[error("The run was interrupted before its provider start.")]
     StartCancelled,
@@ -140,6 +144,23 @@ pub enum ProviderError {
 
 fn failed(message: impl Into<String>) -> ProviderError {
     ProviderError::Failed(message.into())
+}
+
+/// `settleStartFailure` for a session that did not open: T3's own reason if there is one.
+pub(crate) fn open_failure(
+    driver: &str,
+    provider_session_id: &str,
+    error: ProviderError,
+) -> ProviderError {
+    eprintln!("provider: {driver} session failed to open: {error}");
+    ProviderError::SessionOpen(match error {
+        ProviderError::Known(message) => message,
+        _ => open_failure_text(driver, provider_session_id),
+    })
+}
+
+pub(crate) fn open_failure_text(driver: &str, provider_session_id: &str) -> String {
+    format!("Failed to open {driver} provider session {provider_session_id}.")
 }
 
 /// The provider session id a thread binds to: one shared session per instance for providers that
@@ -361,6 +382,7 @@ pub struct SteerMessage {
 }
 
 /// Everything a run start reads, in one snapshot.
+#[derive(Clone)]
 pub(crate) struct RunStartContext {
     pub thread_id: String,
     pub thread_title: String,
@@ -398,9 +420,21 @@ pub(crate) struct RunStartContext {
     pub will_retry: bool,
     /// The run a provider asked for to ingest work its agent started on its own.
     pub provider_continuation: bool,
+    /// The native session was lost: this start opens a fresh one and carries the history.
+    pub recover: bool,
 }
 
 impl RunStartContext {
+    /// A native thread that did not load (`resumeThread`), or one that was not created
+    /// (`ensureThread`).
+    pub fn load_failure(&self, message: String) -> ProviderError {
+        if self.provider_thread["nativeThreadRef"]["nativeId"].is_string() {
+            ProviderError::ResumeLost(message)
+        } else {
+            ProviderError::ThreadLoad(message)
+        }
+    }
+
     /// `prepareMcpSession` for this run's thread: its credential, reused or issued now (`true`).
     pub fn prepare_mcp(
         &self,
@@ -574,6 +608,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         will_retry: false,
         provider_continuation: message["createdBy"] == "agent"
             && message["creationSource"] == "provider",
+        recover: false,
     })
 }
 
@@ -846,14 +881,58 @@ impl Providers {
         self.mcp.touch(&start.thread_id);
         // The baseline lands before the prompt, so the turn's own edits are what it diffs.
         crate::orchestration::checkpoints::capture_run_baseline(&self.engine, run_id).await;
-        match driver.as_str() {
+        let recovery = start.clone();
+        match self.start_with(&driver, start, run_id).await {
+            Err(ProviderError::ResumeLost(reason)) => {
+                eprintln!(
+                    "provider: recovering {driver} context in a fresh native session: {reason}"
+                );
+                self.recover_turn(&driver, recovery, run_id).await
+            }
+            result => result,
+        }
+    }
+
+    /// `loadProviderThread` after a failed resume: a fresh native session takes over the thread.
+    async fn recover_turn(
+        self: &Arc<Self>,
+        driver: &str,
+        mut start: RunStartContext,
+        run_id: &str,
+    ) -> Result<(), ProviderError> {
+        // A retry must not resume or prompt the lost session, even when no fresh one opens.
+        if start.provider_thread["status"] != "error" {
+            let now = now_iso();
+            let mut lost = start.provider_thread.clone();
+            lost["status"] = json!("error");
+            lost["updatedAt"] = json!(now);
+            let event = Event::new(&start.thread_id, "provider-thread.updated", &now, lost)
+                .driver(Some(driver))
+                .instance(str_field(&start.provider_thread, "providerInstanceId"));
+            self.engine
+                .write(vec![event], Vec::new())
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+        }
+        start.provider_thread["nativeThreadRef"] = Value::Null;
+        start.recover = true;
+        Box::pin(self.start_with(driver, start, run_id)).await
+    }
+
+    async fn start_with(
+        self: &Arc<Self>,
+        driver: &str,
+        start: RunStartContext,
+        run_id: &str,
+    ) -> Result<(), ProviderError> {
+        match driver {
             "codex" => codex::start_turn(self, start, run_id).await,
             "claudeAgent" => claude::start_turn(self, start, run_id).await,
             "pi" => pi::start_turn(self, start, run_id).await,
             "muse" => muse::start_turn(self, start, run_id).await,
             "cursor" => cursor::start_turn(self, start, run_id).await,
             "opencode" => opencode::start_turn(self, start, run_id).await,
-            _ => self.start_acp_turn(start, run_id, &driver).await,
+            _ => self.start_acp_turn(start, run_id, driver).await,
         }
     }
 
@@ -916,12 +995,9 @@ impl Providers {
                         false,
                     )
                     .await
-                    .map_err(|error| {
-                        eprintln!("provider: {driver} session failed to open: {error}");
-                        ProviderError::SessionOpen {
-                            driver: driver.to_owned(),
-                            provider_session_id: provider_session_id.clone(),
-                        }
+                    .map_err(|error| match error {
+                        ProviderError::ResumeLost(_) => error,
+                        error => open_failure(driver, &provider_session_id, error),
                     })?;
                 events.extend(session_events(
                     &start.thread_id,
@@ -1494,12 +1570,25 @@ impl Providers {
                 log_label: "acp agent",
             })
         };
+        // What an agent that dies or wants a sign-in while its session opens fails it with.
+        let opened = async |client: &AcpClient, result: Result<Value, acp::AcpError>| match result {
+            Ok(value) => Ok(value),
+            Err(acp::AcpError::Closed) => Err(ProviderError::Known(format!(
+                "The provider session could not be opened: the {}",
+                client.exit_reason().await
+            ))),
+            Err(acp::AcpError::Rpc { code: -32000, .. }) => {
+                Err(ProviderError::Known(failure::SIGN_IN.to_owned()))
+            }
+            Err(error) => Err(error.into()),
+        };
         let (mut client, mut inbound) = spawn()?;
         // A session that fails to open takes its agent down with it.
         let mut killer = KillOnDrop(Some(client.clone()));
-        let mut initialize = client
+        let answer = client
             .request("initialize", flavor.initialize_params())
-            .await?;
+            .await;
+        let mut initialize = opened(&client, answer).await?;
         let mut servers = context.session_servers(&initialize);
         // A provider thread that already has a native session resumes it.
         let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
@@ -1518,15 +1607,12 @@ impl Providers {
         let resumed = match resume.as_ref().filter(|_| !relaunch) {
             Some(native_id) => {
                 let method = reopen_method(&initialize);
+                let params = flavor.session_params(
+                    json!({"sessionId": native_id, "cwd": start.cwd}),
+                    servers.clone(),
+                );
                 Some(
-                    client
-                        .request(
-                            method,
-                            flavor.session_params(
-                                json!({"sessionId": native_id, "cwd": start.cwd}),
-                                servers.clone(),
-                            ),
-                        )
+                    signed_in_request(&client, &flavor, &initialize, method, params)
                         .await
                         .map(|result| (native_id.clone(), result)),
                 )
@@ -1545,27 +1631,26 @@ impl Providers {
                         }
                         (client, inbound) = spawn()?;
                         killer.0 = Some(client.clone());
-                        initialize = client
+                        let answer = client
                             .request("initialize", flavor.initialize_params())
-                            .await?;
+                            .await;
+                        initialize = opened(&client, answer).await?;
                         servers = context.session_servers(&initialize);
                         Some(error)
                     }
                     _ => None,
                 };
-                let result = client
-                    .request(
-                        "session/new",
-                        flavor.session_params(json!({"cwd": start.cwd}), servers.clone()),
-                    )
-                    .await?;
+                let params = flavor.session_params(json!({"cwd": start.cwd}), servers.clone());
+                let answer =
+                    signed_in_request(&client, &flavor, &initialize, "session/new", params).await;
+                let result = opened(&client, answer).await?;
                 let native_id = str_field(&result, "sessionId")
                     .ok_or_else(|| failed("session/new returned no sessionId"))?
                     .to_owned();
                 if let Some(error) = load_failure
                     && resume.as_deref() != Some(native_id.as_str())
                 {
-                    return Err(error.into());
+                    return Err(ProviderError::ResumeLost(error.to_string()));
                 }
                 // A replacement agent starts a session, then activates the thread's own
                 // (`restartAcpRuntime`, then `activateSession`).
@@ -3130,6 +3215,57 @@ fn reported_thread_state(
     })
 }
 
+/// A session setup request, sent again after `authenticate` when the agent wants a sign-in first
+/// (`authenticateAfterRequired`).
+async fn signed_in_request(
+    client: &AcpClient,
+    flavor: &acp_flavor::Flavor,
+    initialize: &Value,
+    method: &str,
+    params: Value,
+) -> Result<Value, acp::AcpError> {
+    let required = match client.request(method, params.clone()).await {
+        Err(error @ acp::AcpError::Rpc { code: -32000, .. }) => error,
+        result => return result,
+    };
+    let configured = flavor.auth_method_id.as_deref();
+    let advertised = initialize["authMethods"].as_array();
+    let by_agent = |auth: &&Value| {
+        matches!(
+            auth.get("type").and_then(Value::as_str),
+            None | Some("agent")
+        )
+    };
+    let picked = match (advertised, configured) {
+        (Some(all), Some(id)) => all.iter().find(|auth| auth["id"] == id),
+        (Some(all), None) => all.iter().find(by_agent),
+        (None, _) => None,
+    };
+    let refused = |message: String| acp::AcpError::Rpc {
+        code: 0,
+        message,
+        data: Value::Null,
+    };
+    if let (Some(id), Some(_), None) = (configured, advertised, picked) {
+        return Err(refused(format!(
+            "ACP agent did not advertise configured authentication method \"{id}\""
+        )));
+    }
+    if let Some(auth) = picked.filter(|auth| !by_agent(auth)) {
+        return Err(refused(format!(
+            "ACP authentication method {} cannot run inside a headless provider session",
+            auth["id"]
+        )));
+    }
+    let Some(method_id) = picked.and_then(|auth| str_field(auth, "id")).or(configured) else {
+        return Err(required);
+    };
+    client
+        .request("authenticate", json!({"methodId": method_id}))
+        .await?;
+    client.request(method, params).await
+}
+
 /// Kills an agent whose session setup failed (disarmed once the session is live).
 struct KillOnDrop(Option<Arc<AcpClient>>);
 
@@ -3340,14 +3476,14 @@ async fn run_turn(
         }
     }
     let kind = session.flavor.kind;
+    let exit_reason = match &outcome {
+        Err(acp::AcpError::Closed) if !turn.interrupted => client.exit_reason().await,
+        _ => String::new(),
+    };
     let failure = match &outcome {
         _ if turn.interrupted => None,
         Ok(result) => acp_adapter::stop_reason_failure(kind, result),
-        Err(error) => Some(acp_adapter::prompt_failure(
-            kind,
-            error,
-            &client.exit_status(),
-        )),
+        Err(error) => Some(acp_adapter::prompt_failure(kind, error, &exit_reason)),
     };
     let status = match &outcome {
         _ if turn.interrupted => "interrupted",

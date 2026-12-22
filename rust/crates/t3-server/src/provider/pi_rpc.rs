@@ -108,7 +108,7 @@ impl PiClient {
                 let _ = tx.send(record);
             }
             for (_, waiter) in super::lock(&reader_waiters).drain() {
-                let _ = waiter.send(Err("Pi RPC read failed: the process exited.".into()));
+                let _ = waiter.send(Err("Pi RPC read failed: pi process closed stdout.".into()));
             }
         });
         Ok((
@@ -161,6 +161,17 @@ impl PiClient {
                 ))
             }
         }
+    }
+
+    /// Whether Pi's process ended, waiting briefly: its output closes before it does.
+    pub async fn exited(&self) -> bool {
+        for _ in 0..50 {
+            if !matches!(self.child.lock().await.inner().try_wait(), Ok(None)) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
     }
 
     /// SIGTERM to the group, a short grace, then SIGKILL.

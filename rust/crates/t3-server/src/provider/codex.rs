@@ -6,9 +6,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use regex::Regex;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
@@ -912,12 +914,23 @@ pub(crate) async fn open_session(
         jsonrpc_member: false,
         log_label: "codex app-server",
     })?;
-    tokio::time::timeout(
-        Duration::from_secs(30),
+    let initialized = tokio::time::timeout(
+        Duration::from_secs(120),
         client.request("initialize", initialize_params(true)),
     )
     .await
-    .map_err(|_| failed("Codex did not answer initialize within 30 seconds."))??;
+    .map_err(|_| {
+        ProviderError::Known(
+            "Codex app-server did not answer initialize within 2 minutes.".to_owned(),
+        )
+    })?;
+    if let Err(super::acp::AcpError::Closed) = &initialized {
+        return Err(ProviderError::Known(format!(
+            "The provider session could not be opened: the {}",
+            client.exit_reason().await
+        )));
+    }
+    initialized?;
     client.notify("initialized", Value::Null).await?;
     let now = now_iso();
     let provider_session_id = super::session_id_for("codex", instance_id, "");
@@ -1084,14 +1097,41 @@ pub(crate) async fn open_session(
             }
         }
         // The app-server exited: forget it so the next turn starts another.
-        if let Some(providers) = weak_providers.upgrade() {
+        if let (Some(providers), Some(session)) = (weak_providers.upgrade(), routed.upgrade()) {
             let mut sessions = providers.codex.by_instance.lock().await;
-            if sessions
+            if !sessions
                 .get(&instance)
-                .is_some_and(|live| live.provider_session_id == provider_session_id)
+                .is_some_and(|live| Arc::ptr_eq(live, &session))
             {
-                sessions.remove(&instance);
+                return;
             }
+            sessions.remove(&instance);
+            drop(sessions);
+            if providers.closing.load(Ordering::SeqCst) {
+                return;
+            }
+            let message = format!(
+                "The provider event stream closed unexpectedly: the {}",
+                session.client.exit_reason().await
+            );
+            let now = now_iso();
+            let payload = {
+                let mut payload = lock(&session.payload);
+                payload["status"] = json!("error");
+                payload["lastError"] = json!(message);
+                payload["updatedAt"] = json!(now);
+                payload.clone()
+            };
+            let bound = lock(&session.bound).clone();
+            let events = bound
+                .iter()
+                .map(|thread| {
+                    Event::new(thread, "provider-session.updated", &now, payload.clone())
+                        .driver(Some("codex"))
+                        .instance(Some(&instance))
+                })
+                .collect();
+            let _ = write_by_thread(providers.engine(), events).await;
         }
     });
     sessions.insert(instance_id.to_owned(), session.clone());
@@ -1256,6 +1296,42 @@ async fn config_read(client: &AcpClient, cwd: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
+const THREAD_IN_USE: &str = "This conversation is open in another Codex client, such as the Codex app, the Codex CLI, or an IDE extension. Codex lets one client write to a conversation at a time. Quit that client, then send your message again.";
+
+/// What a thread that did not load shows: managed requirements and a dead app-server in T3's own
+/// words, else Codex's.
+async fn load_error(client: &AcpClient, error: super::acp::AcpError) -> String {
+    static ACCESS: LazyLock<Regex> = LazyLock::new(|| {
+        #[allow(clippy::expect_used)]
+        Regex::new(r"invalid value for `(approval_policy|sandbox_mode)`: `([A-Za-z]{1,32})(?:\([^`]{0,512}\)| \{[^`]{0,512}\})?` is not in the allowed set ")
+            .expect("a valid built-in pattern")
+    });
+    static PROFILE: LazyLock<Regex> = LazyLock::new(|| {
+        #[allow(clippy::expect_used)]
+        Regex::new(r"managed requirements do not allow `(:?[A-Za-z][A-Za-z0-9_-]{0,63})`")
+            .expect("a valid built-in pattern")
+    });
+    match error {
+        super::acp::AcpError::Closed => format!("The {}", client.exit_reason().await),
+        super::acp::AcpError::Rpc { message, .. } => {
+            if let Some(access) = ACCESS.captures(&message) {
+                format!(
+                    "Codex's managed requirements do not allow `{}` `{}`, which this thread's access mode uses. Switch the thread to an access mode the policy allows.",
+                    &access[1], &access[2]
+                )
+            } else if let Some(profile) = PROFILE.captures(&message) {
+                format!(
+                    "Codex's managed requirements do not allow the `{}` permission profile, which this thread's access mode uses. Switch the thread to an access mode the policy allows.",
+                    &profile[1]
+                )
+            } else {
+                message
+            }
+        }
+        error => error.to_string(),
+    }
+}
+
 /// The `provider-turn.start` effect for a Codex run.
 pub(crate) async fn start_turn(
     providers: &Arc<Providers>,
@@ -1264,7 +1340,12 @@ pub(crate) async fn start_turn(
 ) -> Result<(), ProviderError> {
     let instance_id = start.instance_id().to_owned();
     let model = start.model().to_owned();
-    let session = open_session(providers, &instance_id, &start.cwd, &model).await?;
+    let session = open_session(providers, &instance_id, &start.cwd, &model)
+        .await
+        .map_err(|error| {
+            let id = super::session_id_for("codex", &instance_id, "");
+            super::open_failure("codex", &id, error)
+        })?;
     let client = session.client.clone();
     let models = cached_models(providers, &instance_id);
     let effort = reasoning_effort(&start, &models);
@@ -1389,7 +1470,18 @@ pub(crate) async fn start_turn(
                 .resuming
                 .retain(|thread| *thread != start.thread_id);
             write(session.report_phase()).await?;
-            let resumed = resumed?;
+            let resumed = match resumed {
+                Ok(resumed) => resumed,
+                // Another client is still writing to the thread: a fresh one would split it.
+                Err(super::acp::AcpError::Rpc {
+                    code: -32600,
+                    message,
+                    ..
+                }) if message.contains("already has an active writer") => {
+                    return Err(ProviderError::ThreadLoad(THREAD_IN_USE.to_owned()));
+                }
+                Err(error) => return Err(start.load_failure(load_error(&client, error).await)),
+            };
             // A resume applies new settings without sending thread/settings/updated.
             if resumed["thread"]["id"].as_str() == Some(native.as_str()) {
                 lock(&session.reported).settings(&native, resumed["model"].as_str());
@@ -1408,7 +1500,13 @@ pub(crate) async fn start_turn(
                         "threadSource": "user",
                     }),
                 )
-                .await?;
+                .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    return Err(ProviderError::ThreadLoad(load_error(&client, error).await));
+                }
+            };
             let native = str_field(&result["thread"], "id")
                 .ok_or_else(|| failed("Codex thread/start returned no thread id."))?
                 .to_owned();
@@ -1456,6 +1554,7 @@ pub(crate) async fn start_turn(
         begun.insert(1, fork.consumed_event(&start, &started.provider_thread));
     }
     events.extend(begun);
+    handoffs.place_recovery_item(&start, run_id, &mut events);
     providers
         .engine()
         .write(events, Vec::new())

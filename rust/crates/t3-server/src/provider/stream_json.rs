@@ -291,12 +291,8 @@ impl StreamJsonClient {
         }
         match exit {
             Some((status, _)) if !answered => {
-                let guidance = if tail.contains("EPERM") || tail.contains("Operation not permitted")
-                {
-                    "It was denied access to a file or folder (EPERM). On macOS, allow T3 Code under System Settings > Privacy & Security > Files and Folders, or move the project out of Desktop, Documents, or Downloads, then retry the turn."
-                } else {
-                    "Check the server logs for the provider's output, then retry the turn."
-                };
+                let guidance =
+                    super::failure::exit_guidance(super::failure::permission_denied(&tail));
                 failure(
                     Some(&format!("{status} before it started. {guidance}")),
                     None,

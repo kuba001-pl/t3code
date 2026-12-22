@@ -12,6 +12,29 @@ const MAX_CODE: usize = 128;
 const DEFAULT_MESSAGE: &str = "Provider turn failed.";
 const REQUEST_TOO_LARGE: &str = "This thread's request is too large for the provider (HTTP 413), so retrying fails the same way. Start a fresh session with /clear, or continue in a new thread.";
 
+/// ACP's reserved `auth_required` (-32000); the agent's own text is not shown.
+pub const SIGN_IN: &str = "The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then retry the turn.";
+
+/// `ProviderAdapterEventStreamError` without a reason of its own.
+pub const STREAM_CLOSED: &str = "The provider event stream closed unexpectedly. Retry the turn; if it keeps failing, check the provider and server logs.";
+
+/// `providerProcessExitGuidance`: what to do after a provider CLI exits on its own.
+pub fn exit_guidance(permission_denied: bool) -> &'static str {
+    if permission_denied {
+        "It was denied access to a file or folder (EPERM). On macOS, allow T3 Code under System Settings > Privacy & Security > Files and Folders, or move the project out of Desktop, Documents, or Downloads, then retry the turn."
+    } else {
+        "Check the server logs for the provider's output, then retry the turn."
+    }
+}
+
+/// macOS privacy protection (TCC) refuses a CLI the project folder with EPERM.
+pub fn permission_denied(output: &str) -> bool {
+    PERMISSION_DENIED.is_match(output).unwrap_or(false)
+}
+
+static PERMISSION_DENIED: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"\bEPERM\b|Operation not permitted"));
+
 /// Longest a provider retry may stay silent before the adapter fails the turn.
 pub const RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 

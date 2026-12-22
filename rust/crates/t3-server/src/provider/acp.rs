@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -93,6 +93,8 @@ pub struct AcpClient {
     pub config: Arc<std::sync::Mutex<ConfigState>>,
     /// How the process ended, once its output closed (`processExitStatus`).
     exit: Arc<std::sync::Mutex<Option<String>>>,
+    /// The agent printed that the system refused it a file or folder.
+    refused_access: Arc<AtomicBool>,
     inbound: mpsc::WeakUnboundedSender<Inbound>,
 }
 
@@ -131,11 +133,16 @@ impl AcpClient {
         let mut child = GroupChild::spawn(&mut command).map_err(AcpError::Spawn)?;
         let stdin = child.inner().stdin.take().ok_or(AcpError::Closed)?;
         let stdout = child.inner().stdout.take().ok_or(AcpError::Closed)?;
+        let refused_access = Arc::new(AtomicBool::new(false));
         if let Some(stderr) = child.inner().stderr.take() {
+            let refused_access = refused_access.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
                 let mut buffer = Vec::new();
                 while let Some(line) = next_line(&mut reader, &mut buffer).await {
+                    if super::failure::permission_denied(&line) {
+                        refused_access.store(true, Ordering::Relaxed);
+                    }
                     eprintln!("{label}: {line}");
                 }
             });
@@ -231,6 +238,7 @@ impl AcpClient {
                 child,
                 config,
                 exit,
+                refused_access,
                 inbound,
             }),
             rx,
@@ -245,6 +253,23 @@ impl AcpClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .unwrap_or_default()
+    }
+
+    /// The exit of an agent that closed its connection, as T3 tells it: `provider process exited
+    /// with code 1. <what to do>`.
+    pub async fn exit_reason(&self) -> String {
+        // The reader fails the waiting requests before it has the status.
+        for _ in 0..200 {
+            if self.exited() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        format!(
+            "provider process exited{}. {}",
+            self.exit_status(),
+            super::failure::exit_guidance(self.refused_access.load(Ordering::Relaxed))
+        )
     }
 
     /// Whether the agent process has exited.

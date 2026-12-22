@@ -889,7 +889,7 @@ async fn start_run(
     };
     let message = error.to_string();
     let failure = match error {
-        crate::provider::ProviderError::SessionOpen { .. } => StartFailure::SessionOpen,
+        crate::provider::ProviderError::SessionOpen(_) => StartFailure::SessionOpen,
         crate::provider::ProviderError::ThreadLoad(_) => StartFailure::ThreadLoad,
         _ => StartFailure::Other,
     };
@@ -1589,8 +1589,12 @@ async fn fail_run(
                 "updatedAt": now,
                 "type": "error",
                 "title": title,
-                "failure": {"class": "provider_error", "code": null, "message": reason,
-                    "retryable": null},
+                "failure": crate::provider::failure::Failure {
+                    class: Some("provider_error"),
+                    message: Some(reason),
+                    ..Default::default()
+                }
+                .build(),
             }),
         )));
         events.push(tag(Event::new(

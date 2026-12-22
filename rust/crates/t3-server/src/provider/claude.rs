@@ -229,6 +229,8 @@ pub(crate) const AGENT_SDK_VERSION: &str = "0.3.321";
 const T3_MCP_TOOL_TIMEOUT_MS: u64 = 65 * 60 * 1000;
 /// `CLAUDE_T3_MCP_TOOL_WILDCARD`: T3's tools are pre-approved (`claudeMcpQueryOverrides`).
 const T3_MCP_TOOL_WILDCARD: &str = "mcp__t3-code__*";
+/// `CLAUDE_BOOT_TIMEOUT`.
+const BOOT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// `CLAUDE_MCP_REGISTRATION_TIMEOUT`.
 const MCP_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -1090,16 +1092,23 @@ async fn open_session(
     initialize["promptSuggestions"] = json!(suggests);
     initialize["supportedDialogKinds"] = json!(["resume_return"]);
     let initialized =
-        match tokio::time::timeout(Duration::from_secs(60), client.control(initialize)).await {
+        match tokio::time::timeout(BOOT_TIMEOUT, client.control(initialize)).await {
             Ok(Ok(_)) => Ok(()),
-            Ok(Err(error)) => Err(failed(error.to_string())),
-            Err(_) => Err(failed(
-                "Claude Code did not answer initialize within 60 seconds.",
-            )),
+            Ok(Err(_)) => {
+                let failure = client.exit_failure(false).await;
+                Err(str_field(&failure, "message")
+                    .unwrap_or(super::START_FAILED)
+                    .to_owned())
+            }
+            Err(_) => Err("Claude timed out while starting up. Retry the turn; if it keeps failing, check Claude and the server logs.".to_owned()),
         };
-    if let Err(error) = initialized {
+    if let Err(message) = initialized {
         client.kill().await;
-        return Err(error);
+        if mcp_servers.is_some() {
+            let _ = write("mcp").await;
+        }
+        let _ = write(open_phase).await;
+        return Err(ProviderError::Known(message));
     }
     if let Some(servers) = mcp_servers {
         let _ = write("mcp").await;
@@ -1113,8 +1122,8 @@ async fn open_session(
         match registered {
             Err(_) => {
                 client.kill().await;
-                return Err(failed(
-                    "Claude Code did not register T3 Code's MCP server within 90 seconds.",
+                return Err(ProviderError::Known(
+                    "Claude timed out while registering its MCP tools. Retry the turn; if it keeps failing, check Claude and the server logs.".to_owned(),
                 ));
             }
             Ok(Ok(result)) => {
@@ -1431,6 +1440,7 @@ pub(crate) async fn start_turn(
         begun.insert(1, fork.consumed_event(&start, &started.provider_thread));
     }
     events.extend(begun);
+    handoffs.place_recovery_item(&start, run_id, &mut events);
     providers
         .engine()
         .write(events, Vec::new())
@@ -1467,7 +1477,27 @@ pub(crate) async fn start_turn(
                 reported,
                 applied_title,
             )
-            .await?;
+            .await;
+            let session = match session {
+                Ok(session) => session,
+                // The run is already running: `startRootRun`'s failed terminal settles it.
+                Err(error) => {
+                    eprintln!("provider: claude session failed to open: {error}");
+                    let message = match &error {
+                        ProviderError::Known(message) => message,
+                        _ => super::START_FAILED,
+                    };
+                    let events =
+                        super::failed_start_terminal_with(providers.engine(), &started, message)
+                            .await;
+                    providers
+                        .engine()
+                        .write(events, checkpoint_effects(&started))
+                        .await
+                        .map_err(|error| failed(error.to_string()))?;
+                    return Ok(());
+                }
+            };
             providers
                 .claude
                 .by_session
