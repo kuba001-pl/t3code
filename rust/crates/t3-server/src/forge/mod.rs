@@ -3,6 +3,7 @@
 //! over the `packages/source-control-*` forge providers).
 
 pub mod changed_files;
+pub mod enrichment;
 pub mod git_pull_requests;
 pub mod github;
 pub mod identity;

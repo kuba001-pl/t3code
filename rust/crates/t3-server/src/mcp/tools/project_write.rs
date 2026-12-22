@@ -192,8 +192,10 @@ async fn read_committed(
         .ok_or(ProjectFailure::Failed)?;
     let stored_favicon = row["faviconPath"].clone();
     let mut project = hydrate(row).await;
+    if let Some(root) = str_field(&project, "workspaceRoot") {
+        project["repositoryIdentity"] = crate::forge::enrichment::available(root).0;
+    }
     if invalidated {
-        project["repositoryIdentity"] = Value::Null;
         project["faviconPath"] = stored_favicon;
     }
     Ok(project)

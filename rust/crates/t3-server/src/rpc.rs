@@ -363,6 +363,7 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         "orchestration.subscribeShell" => {
             // Subscribed before the snapshot read, so no commit falls between them.
             let published = state.orchestrator.engine.subscribe();
+            let identities = crate::forge::enrichment::subscribe();
             let trims = shell_trim::Trims {
                 idle_subagents: payload["omitIdleSubagents"] == true,
                 older_settled: payload["omitOlderSettled"] == true,
@@ -374,12 +375,15 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
                 Ok(snapshot) => {
                     let after = snapshot["snapshotSequence"].as_i64().unwrap_or_default();
                     let chains = shell_trim::Chains::of(&snapshot);
-                    let mut values = vec![json!({"kind": "snapshot", "snapshot": snapshot})];
+                    let mut values = live::initial_shell(snapshot);
                     if payload.get("requestCompletionMarker") == Some(&json!(true)) {
                         values.push(json!({"kind": "synchronized"}));
                     }
                     let engine = state.orchestrator.engine.clone();
-                    Reply::Live(values, live::shell(engine, published, after, trims, chains))
+                    Reply::Live(
+                        values,
+                        live::shell(engine, published, identities, after, trims, chains),
+                    )
                 }
                 Err(error) => Reply::Exit(fail(snapshot_error(format!(
                     "Failed to load the orchestration shell: {error}"
@@ -446,7 +450,10 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         }
         "orchestration.getArchivedShellSnapshot" => {
             match state.read(shell::read_archived_shell_snapshot).await {
-                Ok(snapshot) => success(snapshot),
+                Ok(mut snapshot) => {
+                    crate::forge::enrichment::enrich(&mut snapshot["projects"]);
+                    success(snapshot)
+                }
                 Err(error) => Reply::Exit(fail(snapshot_error(error))),
             }
         }

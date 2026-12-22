@@ -173,10 +173,10 @@ pub(crate) fn canonical_repository_key(key: &str) -> String {
 
 /// `ThreadPullRequestKey`.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(super) struct Key {
-    pub(super) host: String,
-    pub(super) repository: String,
-    pub(super) number: u64,
+pub(crate) struct Key {
+    pub(crate) host: String,
+    pub(crate) repository: String,
+    pub(crate) number: u64,
 }
 
 impl Key {
@@ -186,7 +186,7 @@ impl Key {
 }
 
 /// `normalizeThreadPullRequestKey`.
-pub(super) fn normalize_key(
+pub(crate) fn normalize_key(
     host: &str,
     repository: &str,
     number: u64,
@@ -214,7 +214,33 @@ pub(super) fn normalize_key(
     }
 }
 
-pub(super) fn link_key(link: &Value) -> Key {
+/// `legacyThreadPullRequestKey`: the key of a branch pull request or an old single link, which
+/// name their host only by URL.
+pub(crate) fn legacy_key(linked: &Value) -> Key {
+    let url = linked["url"].as_str().unwrap_or_default();
+    let repository = linked["repository"].as_str().unwrap_or_default();
+    let number = linked["number"].as_u64().unwrap_or_default();
+    if let Some(parsed) = parse_change_request_url(url).filter(|p| p.number == number)
+        && (parsed.authority.is_some()
+            || canonical_repository_key(&format!("{}/{}", parsed.host, parsed.repository))
+                .starts_with("dev.azure.com/"))
+    {
+        let authority = parsed.authority.as_deref();
+        return normalize_key(&parsed.host, &parsed.repository, number, None, authority);
+    }
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_lowercase))
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned());
+    Key {
+        host,
+        repository: repository.trim().to_lowercase(),
+        number,
+    }
+}
+
+pub(crate) fn link_key(link: &Value) -> Key {
     normalize_key(
         link["host"].as_str().unwrap_or_default(),
         link["repository"].as_str().unwrap_or_default(),

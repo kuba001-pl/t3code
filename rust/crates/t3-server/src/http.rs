@@ -1183,7 +1183,12 @@ async fn orchestration_shell(
         .read(move |connection| shell_trim::read_subscriber_snapshot(connection, trims))
         .await
     {
-        Ok(snapshot) => json_response(StatusCode::OK, snapshot),
+        Ok(mut snapshot) => {
+            crate::forge::enrichment::enrich(&mut snapshot["projects"]);
+            snapshot["projectIdentities"] =
+                json!(crate::forge::enrichment::digest(&snapshot["projects"]));
+            json_response(StatusCode::OK, snapshot)
+        }
         Err(error) => internal_error("shell_snapshot_failed", error),
     }
 }

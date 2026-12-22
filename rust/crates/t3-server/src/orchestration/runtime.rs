@@ -1291,7 +1291,14 @@ impl Orchestrator {
             .read(move |connection| read_project(connection, &project_id))
             .await
             .map_err(|error| plain(&error.to_string()))?;
-        project.ok_or_else(|| plain("The accepted project command did not produce a project row."))
+        let mut project = project
+            .ok_or_else(|| plain("The accepted project command did not produce a project row."))?;
+        if project["deletedAt"].is_null()
+            && let Some(root) = str_field(&project, "workspaceRoot")
+        {
+            project["repositoryIdentity"] = crate::forge::enrichment::available(root).0;
+        }
+        Ok(project)
     }
 
     /// Commits one decided project command (`ProjectService.commit`), its workspace root already
@@ -1305,7 +1312,16 @@ impl Orchestrator {
             return Err(ProjectFailure::Failed);
         };
         let decided = mutation.clone();
-        self.engine
+        let row_id = project_id.clone();
+        let root = move |connection: &Connection| {
+            let row = read_project_row(connection, &row_id)?;
+            Ok(row.and_then(|row| str_field(&row, "workspaceRoot").map(str::to_owned)))
+        };
+        let previous = self.engine.read(root.clone()).await.ok().flatten();
+        let moved_from = previous.clone();
+        let refreshes = kind != "project.update" || mutation.get("faviconPath").is_some();
+        let outcome = self
+            .engine
             .write_raw(move |connection| {
                 let outcome =
                     commit_project(connection, &kind, &command_id, &project_id, &decided)?;
@@ -1319,7 +1335,14 @@ impl Orchestrator {
                 Ok((outcome.map(|_| ()), published))
             })
             .await
-            .map_err(|_| ProjectFailure::Failed)?
+            .map_err(|_| ProjectFailure::Failed)?;
+        let current = self.engine.read(root).await.ok().flatten();
+        if refreshes || current != previous {
+            for root in [moved_from, current].into_iter().flatten() {
+                crate::forge::enrichment::invalidate(&root);
+            }
+        }
+        outcome
     }
 }
 

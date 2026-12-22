@@ -262,7 +262,7 @@ pub fn parse_repository_selector(selector: &str, default_host: &str) -> Option<L
             owner: (*owner).to_owned(),
             name: (*name).to_owned(),
         }),
-        [host, owner, name] if is_github_host(&host.to_lowercase()) => Some(Locator {
+        [host, owner, name] if super::is_host_name(&host.to_lowercase()) => Some(Locator {
             host: host.to_lowercase(),
             owner: (*owner).to_owned(),
             name: (*name).to_owned(),

@@ -819,6 +819,7 @@ pub fn start(state: &SharedState) {
     });
     let mut published = state.orchestrator.engine.subscribe();
     let events_queue = queue.clone();
+    let events_state = state.clone();
     tokio::spawn(async move {
         loop {
             let commit = match published.recv().await {
@@ -845,6 +846,10 @@ pub fn start(state: &SharedState) {
                         ) =>
                     {
                         enqueue_thread(&events_queue, thread_id, true);
+                        let (state, id) = (events_state.clone(), thread_id.clone());
+                        tokio::spawn(async move {
+                            super::enrichment::refresh_missing(&state, &id).await;
+                        });
                     }
                     _ => {}
                 }

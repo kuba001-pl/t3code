@@ -8,9 +8,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
 use super::engine::{Plan, Refusal};
+use super::pr_watch::{
+    self, dismissed, fold_duplicates, new_link, replace_legacy_link, with_watch,
+};
 use super::shell::decode_app_thread;
 use super::sink::{Effect, Event, read_payload};
 use super::{date_ms, ids, or_null, parse_payload, str_field};
+use crate::mcp::tools::pull_requests::{legacy_key, link_key};
 use crate::time::{format_iso, normalize_iso, parse_iso};
 
 /// `OrchestrationV2AppThread` field order: the encoded form keeps it and drops unknown keys.
@@ -682,129 +686,95 @@ fn group_equal(left: Option<&Value>, right: Option<&Value>) -> bool {
     id(left) == id(right) && name(left) == name(right)
 }
 
-/// Normalized pull request identity: forges compare host and repository case-insensitively.
-fn pr_key(link: &Value) -> (String, String, i64) {
-    (
-        str_field(link, "host")
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase(),
-        str_field(link, "repository")
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase(),
-        link["number"].as_i64().unwrap_or_default(),
-    )
-}
-
-#[allow(clippy::too_many_lines)]
-fn pull_request_links(cmd: &Cmd<'_>, thread: &Value, now: &str) -> Result<Option<Value>, Refusal> {
-    if !is_null(thread, "linkedPullRequest") || !is_null(thread, "branchPullRequest") {
-        return refuse(format!(
-            "{} on a thread with a branch pull request is not supported by this server yet.",
-            cmd.kind
-        ));
-    }
-    let key = pr_key(cmd.value);
-    let links: Vec<Value> = thread
-        .get("pullRequests")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let existing = links.iter().position(|link| pr_key(link) == key);
+/// `thread.pull-request.link` and `.unlink`; `None` leaves the thread as it was.
+fn pull_request_links(cmd: &Cmd<'_>, thread: &Value, now: &str) -> Option<Value> {
+    let key = link_key(cmd.value);
+    let links = pr_watch::links_of(thread);
+    let existing = links.iter().position(|link| link_key(link) == key);
+    let branch = thread.get("branchPullRequest").filter(|b| !b.is_null());
+    let branch_key = branch.map(legacy_key);
     let pull_requests = if cmd.kind == "thread.pull-request.link" {
         let source = cmd.str("source").unwrap_or_default();
-        let undismisses = existing.is_some_and(|i| {
-            str_field(&links[i], "source") == Some("stack-dismissed")
-                && source != "stack"
-                && source != "stack-dismissed"
-        });
-        if existing.is_some() && !undismisses {
-            return Ok(None);
+        let undismisses = !matches!(source, "stack" | "stack-dismissed");
+        if existing.is_some_and(|i| !(dismissed(&links[i]) && undismisses)) {
+            return None;
         }
+        // A synced link carries the host's URL, whose path can give another key for the same
+        // pull request (a forge served under a subpath).
         let url = cmd.str("url").unwrap_or_default();
         if existing.is_none()
-            && links.iter().any(|link| {
-                str_field(link, "source") != Some("stack-dismissed")
-                    && str_field(link, "url") == Some(url)
-            })
+            && links
+                .iter()
+                .any(|link| !dismissed(link) && str_field(link, "url") == Some(url))
         {
-            return Ok(None);
+            return None;
         }
-        let link = match existing {
-            Some(index) => {
-                let mut link = links[index].clone();
-                link["source"] = json!(source);
-                link["url"] = json!(url);
-                if let Some(web) = cmd.get("repositoryWebUrl") {
-                    link["repositoryWebUrl"] = web.clone();
-                }
-                link
-            }
-            None => {
-                let mut link = json!({
-                    "host": key.0,
-                    "repository": key.1,
-                    "number": key.2,
-                    "url": url,
-                });
-                if let Some(web) = cmd.get("repositoryWebUrl") {
-                    link["repositoryWebUrl"] = web.clone();
-                }
-                link["source"] = json!(source);
-                link["linkedAt"] = json!(now);
-                link["snapshot"] = Value::Null;
-                link["stack"] = Value::Null;
-                link
-            }
+        let mut link = match existing {
+            Some(index) => links[index].clone(),
+            None => new_link(&key, &json!(url), source, now),
         };
-        let mut next: Vec<Value> = links
-            .iter()
-            .filter(|entry| pr_key(entry) != key)
-            .cloned()
-            .collect();
+        link["source"] = json!(source);
+        link["url"] = json!(url);
+        if let Some(web) = cmd.get("repositoryWebUrl") {
+            link["repositoryWebUrl"] = web.clone();
+        }
+        let mut next = Vec::new();
+        // A link hides the branch pull request, so the first one keeps it: always when the user
+        // links, and for one opened here when it is in another repository.
+        if let (Some(branch), Some(branch_key)) = (branch, &branch_key)
+            && (source == "manual"
+                || (source == "created"
+                    && (branch_key.host != key.host || branch_key.repository != key.repository)))
+            && links.iter().all(dismissed)
+            && *branch_key != key
+            && !links.iter().any(|link| link_key(link) == *branch_key)
+        {
+            next.push(new_link(branch_key, &branch["url"], "manual", now));
+        }
+        next.extend(links.into_iter().filter(|link| link_key(link) != key));
         next.push(link);
         next
     } else {
-        let Some(index) = existing else {
-            return Ok(None);
-        };
-        let link = &links[index];
-        let keeps_tombstone = str_field(link, "source") == Some("stack")
+        let link = &links[existing?];
+        // Clients show the branch's pull request when nothing is linked, so unlinking it leaves a
+        // tombstone too, or it would come straight back.
+        let keeps_tombstone = branch_key.as_ref() == Some(&key)
+            || str_field(link, "source") == Some("stack")
             || !is_null(link, "stack")
+            || links
+                .iter()
+                .any(|other| dismissed(other) && link_key(other) == key)
             || links.iter().any(|other| {
-                str_field(other, "source") == Some("stack-dismissed") && pr_key(other) == key
-            })
-            || links.iter().any(|other| {
-                let other_key = pr_key(other);
-                other_key.0 == key.0
-                    && other_key.1 == key.1
+                let other_key = link_key(other);
+                other_key.host == key.host
+                    && other_key.repository == key.repository
                     && other["stack"]["layers"]
                         .as_array()
-                        .is_some_and(|layers| layers.iter().any(|l| l["number"] == json!(key.2)))
+                        .is_some_and(|layers| layers.iter().any(|l| l["number"] == key.number))
             });
-        links
-            .iter()
-            .enumerate()
-            .filter(|(i, other)| *i == index || pr_key(other) != key)
-            .flat_map(|(i, other)| {
-                if i != index {
-                    vec![other.clone()]
-                } else if keeps_tombstone {
-                    let mut tombstone = without_watch(other);
-                    tombstone["source"] = json!("stack-dismissed");
-                    vec![tombstone]
-                } else {
-                    Vec::new()
-                }
-            })
-            .collect()
+        let (mut folded, index) = fold_duplicates(&links, existing?);
+        if keeps_tombstone {
+            folded[index] = with_watch(&folded[index], None);
+            folded[index]["source"] = json!("stack-dismissed");
+        } else {
+            folded.remove(index);
+        }
+        folded
     };
     let mut next = thread.clone();
+    let linked = thread
+        .get("linkedPullRequest")
+        .filter(|linked| !linked.is_null())
+        .filter(|linked| {
+            let linked_key = legacy_key(linked);
+            pull_requests
+                .iter()
+                .any(|link| !dismissed(link) && link_key(link) == linked_key)
+        });
+    next["linkedPullRequest"] = linked.cloned().unwrap_or(Value::Null);
     next["pullRequests"] = Value::Array(pull_requests);
-    next["linkedPullRequest"] = Value::Null;
     next["updatedAt"] = json!(now);
-    Ok(Some(next))
+    Some(next)
 }
 
 fn issue_key(link: &Value) -> String {
@@ -1039,12 +1009,10 @@ pub fn decide_thread_mutation_with(
         }
     }
     if cmd.kind == "thread.metadata.update" {
-        for unsupported in ["limitRecovery", "linkedPullRequest"] {
-            if cmd.get(unsupported).is_some() {
-                return refuse(format!(
-                    "thread.metadata.update with {unsupported} is not supported by this server yet."
-                ));
-            }
+        if cmd.get("limitRecovery").is_some() {
+            return refuse(
+                "thread.metadata.update with limitRecovery is not supported by this server yet.",
+            );
         }
         if let Some(expected) = cmd.get("expectedWorktreePath")
             && *expected != or_null(&thread, "worktreePath")
@@ -1529,6 +1497,10 @@ pub fn decide_thread_mutation_with(
             if let Some(branch) = cmd.get("branch") {
                 t["branch"] = branch.clone();
             }
+            if let Some(replacement) = cmd.get("linkedPullRequest") {
+                t["pullRequests"] = Value::Array(replace_legacy_link(&thread, replacement, now));
+                t["linkedPullRequest"] = replacement.clone();
+            }
             if let Some(path) = cmd.get("worktreePath") {
                 t["worktreePath"] = path.clone();
             }
@@ -1572,7 +1544,7 @@ pub fn decide_thread_mutation_with(
             "thread.metadata-updated"
         }
         "thread.pull-request.link" | "thread.pull-request.unlink" => {
-            if let Some(next) = pull_request_links(cmd, &thread, now)? {
+            if let Some(next) = pull_request_links(cmd, &thread, now) {
                 *t = next;
             }
             "thread.pull-request-synced"

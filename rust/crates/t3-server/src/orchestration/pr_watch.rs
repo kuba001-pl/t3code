@@ -9,6 +9,7 @@ use super::engine::{Plan, Refusal};
 use super::mutations::{Cmd, canonical_thread, load_thread, runs};
 use super::sink::Event;
 use super::str_field;
+use crate::mcp::tools::pull_requests::{Key, legacy_key, link_key, normalize_key};
 
 pub const COMMANDS: &[&str] = &[
     "thread.pull-request.watch",
@@ -25,34 +26,28 @@ fn is_null(value: &Value, key: &str) -> bool {
     value.get(key).is_none_or(Value::is_null)
 }
 
-fn key_of(link: &Value) -> (String, String, i64) {
-    (
-        str_field(link, "host")
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase(),
-        str_field(link, "repository")
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase(),
-        link["number"].as_i64().unwrap_or_default(),
+/// The key of a command, whose `url` is the host's own address and no part of it.
+fn command_key(command: &Value) -> Key {
+    normalize_key(
+        str_field(command, "host").unwrap_or_default(),
+        str_field(command, "repository").unwrap_or_default(),
+        command["number"].as_u64().unwrap_or_default(),
+        None,
+        None,
     )
 }
 
-fn links_of(thread: &Value) -> Vec<Value> {
-    thread
-        .get("pullRequests")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+pub(super) fn links_of(thread: &Value) -> Vec<Value> {
+    let links = super::shell::thread_pull_requests(thread);
+    links.as_array().cloned().unwrap_or_default()
 }
 
-fn dismissed(link: &Value) -> bool {
+pub(super) fn dismissed(link: &Value) -> bool {
     str_field(link, "source") == Some("stack-dismissed")
 }
 
 /// `withPullRequestWatch`.
-fn with_watch(link: &Value, watch: Option<Value>) -> Value {
+pub(super) fn with_watch(link: &Value, watch: Option<Value>) -> Value {
     let mut link = link.clone();
     let Value::Object(object) = &mut link else {
         return link;
@@ -70,6 +65,53 @@ fn with_watch(link: &Value, watch: Option<Value>) -> Value {
         }
     }
     link
+}
+
+/// The thread's links once `replacement` takes the place of its `linkedPullRequest`
+/// (`legacyPullRequestLink`).
+pub(super) fn replace_legacy_link(thread: &Value, replacement: &Value, now: &str) -> Vec<Value> {
+    let existing = links_of(thread);
+    let previous = thread
+        .get("linkedPullRequest")
+        .filter(|l| !l.is_null())
+        .map(legacy_key);
+    let added = (!replacement.is_null()).then(|| legacy_key(replacement));
+    let mut links: Vec<Value> = existing
+        .iter()
+        .filter(|link| {
+            let key = link_key(link);
+            previous.as_ref() != Some(&key) && added.as_ref() != Some(&key)
+        })
+        .cloned()
+        .collect();
+    if let Some(key) = added {
+        let prior = existing.iter().find(|link| link_key(link) == key);
+        let mut link = new_link(&key, &replacement["url"], "manual", now);
+        for kept in ["repositoryWebUrl", "endedWatch"] {
+            if let Some(value) = prior.and_then(|p| p.get(kept)).filter(|v| !v.is_null()) {
+                link[kept] = value.clone();
+            }
+        }
+        links.push(with_watch(
+            &link,
+            prior.and_then(|p| p.get("watch")).cloned(),
+        ));
+    }
+    links
+}
+
+/// A link nothing was read for yet.
+pub(super) fn new_link(key: &Key, url: &Value, source: &str, now: &str) -> Value {
+    json!({
+        "host": key.host,
+        "repository": key.repository,
+        "number": key.number,
+        "url": url,
+        "source": source,
+        "linkedAt": now,
+        "snapshot": null,
+        "stack": null,
+    })
 }
 
 /// `thread.pull-request.sync`: discovery's branch pull request, refused when the thread, its
@@ -126,59 +168,8 @@ pub fn decide_branch_sync(
         .cloned()
         .unwrap_or(Value::Null);
     if let Some(replacement) = cmd.value.get("linkedPullRequest") {
-        let existing = crate::orchestration::shell::thread_pull_requests(&thread);
-        let existing = existing.as_array().cloned().unwrap_or_default();
-        let legacy_key = |linked: &Value| {
-            let url = str_field(linked, "url").unwrap_or_default();
-            let (host, repository) =
-                crate::orchestration::shell::legacy_pull_request_key(linked, url);
-            (
-                host,
-                repository,
-                linked["number"].as_i64().unwrap_or_default(),
-            )
-        };
-        let previous = thread
-            .get("linkedPullRequest")
-            .filter(|l| !l.is_null())
-            .map(legacy_key);
-        let added = (!replacement.is_null()).then(|| legacy_key(replacement));
-        let mut links: Vec<Value> = existing
-            .iter()
-            .filter(|link| {
-                let key = key_of(link);
-                previous.as_ref() != Some(&key) && added.as_ref() != Some(&key)
-            })
-            .cloned()
-            .collect();
-        if let Some(key) = added {
-            let prior = existing.iter().find(|link| key_of(link) == key);
-            let mut link = json!({
-                "host": key.0,
-                "repository": key.1,
-                "number": key.2,
-                "url": str_field(replacement, "url").unwrap_or_default(),
-                "source": "manual",
-                "linkedAt": now,
-                "snapshot": null,
-                "stack": null,
-            });
-            if let Some(web) = prior.and_then(|p| p.get("repositoryWebUrl")) {
-                link["repositoryWebUrl"] = web.clone();
-            }
-            if let Some(ended) = prior
-                .and_then(|p| p.get("endedWatch"))
-                .filter(|e| !e.is_null())
-            {
-                link["endedWatch"] = ended.clone();
-            }
-            links.push(with_watch(
-                &link,
-                prior.and_then(|p| p.get("watch")).cloned(),
-            ));
-        }
+        next["pullRequests"] = Value::Array(replace_legacy_link(&thread, replacement, now));
         next["linkedPullRequest"] = replacement.clone();
-        next["pullRequests"] = Value::Array(links);
     }
     Ok(Plan {
         events: vec![thread_event(tid, "thread.pull-request-synced", now, next)],
@@ -373,14 +364,14 @@ pub fn decide(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Result<Plan,
             Ok(plan)
         }
         "thread.pull-request-link.sync" => {
-            let key = key_of(cmd.value);
-            let Some(index) = linked.iter().position(|link| key_of(link) == key) else {
+            let key = command_key(cmd.value);
+            let Some(index) = linked.iter().position(|link| link_key(link) == key) else {
                 return Ok(plan);
             };
             let (links, index) = fold_duplicates(&linked, index);
             let mut link = links[index].clone();
-            link["host"] = json!(key.0);
-            link["repository"] = json!(key.1);
+            link["host"] = json!(key.host);
+            link["repository"] = json!(key.repository);
             if let Some(url) = cmd.str("url") {
                 link["url"] = json!(url);
             }
@@ -396,8 +387,8 @@ pub fn decide(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Result<Plan,
             Ok(plan)
         }
         _ => {
-            let key = key_of(cmd.value);
-            let visible = |link: &Value| !dismissed(link) && key_of(link) == key;
+            let key = command_key(cmd.value);
+            let visible = |link: &Value| !dismissed(link) && link_key(link) == key;
             let is_watch = cmd.kind == "thread.pull-request.watch";
             let current = linked.iter().find(|link| visible(link));
             if is_watch
@@ -417,11 +408,11 @@ pub fn decide(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Result<Plan,
             let added = is_watch && watching && link_cmd.is_some() && current.is_none();
             let links: Vec<Value> = if added {
                 let link_cmd = link_cmd.expect("link");
-                let earlier = linked.iter().find(|link| key_of(link) == key);
+                let earlier = linked.iter().find(|link| link_key(link) == key);
                 let mut link = json!({
-                    "host": key.0,
-                    "repository": key.1,
-                    "number": key.2,
+                    "host": key.host,
+                    "repository": key.repository,
+                    "number": key.number,
                     "url": link_cmd["url"],
                 });
                 if let Some(web) = link_cmd
@@ -439,7 +430,7 @@ pub fn decide(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Result<Plan,
                 }
                 let mut next: Vec<Value> = linked
                     .iter()
-                    .filter(|l| key_of(l) != key)
+                    .filter(|l| link_key(l) != key)
                     .cloned()
                     .collect();
                 next.push(link);
@@ -573,10 +564,10 @@ pub fn decide_sync(
     }
     let linked = links_of(&thread);
     let link_of = |entry: &Value| {
-        let key = key_of(entry);
+        let key = command_key(entry);
         linked
             .iter()
-            .find(|link| !dismissed(link) && key_of(link) == key)
+            .find(|link| !dismissed(link) && link_key(link) == key)
             .cloned()
     };
     let subagent = str_field(&thread["lineage"], "relationshipToParent") == Some("subagent");
@@ -630,11 +621,11 @@ pub fn decide_sync(
         .iter()
         .enumerate()
         .map(|(index, (entry, includes))| {
-            let key = key_of(entry);
+            let key = command_key(entry);
             let mut stamp = serde_json::Map::new();
-            stamp.insert("host".into(), json!(key.0));
-            stamp.insert("repository".into(), json!(key.1));
-            stamp.insert("number".into(), json!(key.2));
+            stamp.insert("host".into(), json!(key.host));
+            stamp.insert("repository".into(), json!(key.repository));
+            stamp.insert("number".into(), json!(key.number));
             stamp.insert("watchStartedAt".into(), entry["startedAt"].clone());
             stamp.insert(
                 "headSha".into(),
@@ -705,10 +696,10 @@ fn thread_plan(tid: &str, now: &str, thread: Value) -> Plan {
 }
 
 /// `foldDuplicatesInto`: one link stands for every spelling of its key.
-fn fold_duplicates(links: &[Value], index: usize) -> (Vec<Value>, usize) {
-    let key = key_of(&links[index]);
+pub(super) fn fold_duplicates(links: &[Value], index: usize) -> (Vec<Value>, usize) {
+    let key = link_key(&links[index]);
     let duplicates: Vec<usize> = (0..links.len())
-        .filter(|i| *i != index && key_of(&links[*i]) == key)
+        .filter(|i| *i != index && link_key(&links[*i]) == key)
         .collect();
     if duplicates.is_empty() {
         return (links.to_vec(), index);
@@ -745,12 +736,12 @@ fn fold_duplicates(links: &[Value], index: usize) -> (Vec<Value>, usize) {
 
 /// `applyThreadPullRequestLinkUpdate`: the stored thread with one link replaced.
 pub fn apply_link_update(thread: &mut Value, updated: &Value) {
-    let key = key_of(updated);
+    let key = link_key(updated);
     let mut replaced = false;
     let links: Vec<Value> = links_of(thread)
         .into_iter()
         .filter_map(|link| {
-            if key_of(&link) != key {
+            if link_key(&link) != key {
                 return Some(link);
             }
             if replaced {

@@ -321,11 +321,14 @@ pub fn api_urls(host: &str) -> (String, String) {
     )
 }
 
+/// The enterprise tokens go to `GH_HOST` alone, so a remote URL cannot name who receives them.
 fn environment_token(host: &str) -> Option<String> {
     let names: &[&str] = if host == "github.com" || host.ends_with(".ghe.com") {
         &["GH_TOKEN", "GITHUB_TOKEN"]
-    } else {
+    } else if std::env::var("GH_HOST").is_ok_and(|v| v.trim().to_lowercase() == host) {
         &["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+    } else {
+        &[]
     };
     names
         .iter()
@@ -467,11 +470,29 @@ fn host_settings(settings: &Value, host: &str) -> (Option<String>, Option<String
     (token, account, enabled)
 }
 
+/// `isGitHubHost`: API URLs are built from the host, so only a bare hostname may name one.
+pub fn is_host_name(host: &str) -> bool {
+    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    PATTERN
+        .get_or_init(|| {
+            let label = "[a-z0-9](?:[a-z0-9-]*[a-z0-9])?";
+            regex::Regex::new(&format!(r"^{label}(?:\.{label})*(?::[0-9]{{1,5}})?$")).expect("host")
+        })
+        .is_match(host)
+}
+
+/// GitHub's `refineUnknownRemote`: whether this server signs in to `raw_host` or has it switched
+/// off.
+pub async fn knows_host(settings: &Value, raw_host: &str) -> bool {
+    let (_, _, enabled) = host_settings(settings, &normalize_host(raw_host));
+    !enabled || credential(settings, raw_host).await.is_ok()
+}
+
 /// `GitHubCredentials.get`, preceded by a token saved in settings.
 pub async fn credential(settings: &Value, raw_host: &str) -> Result<Credential, GitHubError> {
     let host = normalize_host(raw_host);
     let (saved, account, enabled) = host_settings(settings, &host);
-    if !crate::forge::remote::is_github_host(&host) || !enabled {
+    if !is_host_name(&host) || !enabled {
         return Err(GitHubError::NotSignedIn {
             host,
             account: None,

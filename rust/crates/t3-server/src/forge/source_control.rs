@@ -198,7 +198,11 @@ pub async fn dispatch(
             super::repository::clone_repository(state, payload, &Default::default()).await
         }
         "sourceControl.publishRepository" => {
-            super::repository::publish_repository(state, payload).await
+            let published = super::repository::publish_repository(state, payload).await;
+            // A failed push still leaves the new remote added.
+            super::identity::resolve_fresh(payload["cwd"].as_str().unwrap_or_default().trim())
+                .await;
+            published
         }
         _ => lookup(state, payload).await,
     };

@@ -121,6 +121,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
                 db: db.clone(),
             }),
         });
+    crate::forge::identity::use_settings(config.settings_path());
     orchestrator.start().await?;
     crate::workspace::projects::probe_scratch_root(&config.base_dir).await;
     let state = Arc::new(AppState {

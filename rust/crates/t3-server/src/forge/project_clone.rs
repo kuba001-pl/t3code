@@ -191,6 +191,7 @@ async fn finish_clone(state: &SharedState, project_id: &str, input: &Input) {
         }
         _ => input.destination.clone(),
     };
+    super::enrichment::refresh(&workspace_root).await;
     let update = json!({
         "type": "project.update",
         "commandId": format!("project-clone-done:{project_id}"),
@@ -199,7 +200,12 @@ async fn finish_clone(state: &SharedState, project_id: &str, input: &Input) {
     });
     if let Err(error) = state.orchestrator.mutate_project(update).await {
         eprintln!("[project-clone] finishing cloned project {project_id} failed: {error}");
+        return;
     }
+    // The folder was empty when the project was created, so what is held says "no repository"
+    // and clients cannot group it yet.
+    super::enrichment::invalidate(&workspace_root);
+    super::enrichment::available(&workspace_root);
 }
 
 /// `runClone`: git (abortable), then the settling that a late Cancel waits for.

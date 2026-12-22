@@ -1,19 +1,21 @@
 //! `RepositoryIdentityResolver`: the repository a checkout's git remotes name.
 //!
-//! Gap: the server's `refine` step (a forge claiming an `unknown` host by probing its CLI) is not
-//! run, so a GitHub Enterprise Server on a bare hostname stays `unknown`, as `kinds` documents.
+//! Gap: only GitHub refines an identity by its login. A self-hosted GitLab or Forgejo whose
+//! hostname names neither stays `unknown`, and a Forgejo identity carries no `webUrl`.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Map, Value, json};
 
 use super::kinds;
 use super::remote::{
-    canonical_repository_path, normalize_git_remote_url, parse_git_remote_host,
+    canonical_repository_path, is_ssh_remote_url, normalize_git_remote_url, parse_git_remote_host,
     parse_git_remote_repository,
 };
 use crate::vcs::driver::{self, Opts};
+use crate::vcs::process;
 
 const POSITIVE_TTL_MS: i64 = 15 * 60 * 1000;
 const NEGATIVE_TTL_MS: i64 = 60 * 1000;
@@ -23,6 +25,13 @@ type Held = HashMap<String, (i64, Option<Value>)>;
 fn cache() -> &'static Mutex<Held> {
     static CACHE: OnceLock<Mutex<Held>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
+}
+
+/// The settings file whose GitHub hosts `refine` reads; set once when the server starts.
+static SETTINGS: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn use_settings(path: PathBuf) {
+    let _ = SETTINGS.set(path);
 }
 
 /// `withoutRemoteUrlCredentials`.
@@ -283,9 +292,9 @@ fn repository_path_of(canonical_key: &str, remote_url: &str) -> String {
         .unwrap_or(canonical_path)
 }
 
-fn origin_of(origin_url: Option<&str>, canonical_key: &str) -> Option<Value> {
-    let origin_url = origin_url?;
-    let origin_key = repository_key_from_remote(origin_url);
+fn origin_of(origin: Option<&Remote>, canonical_key: &str) -> Option<Value> {
+    let origin_url = origin?.url.as_str();
+    let origin_key = repository_key_from_remote(&origin?.key_url);
     if origin_key == canonical_key {
         return None;
     }
@@ -297,14 +306,21 @@ fn origin_of(origin_url: Option<&str>, canonical_key: &str) -> Option<Value> {
     Some(origin)
 }
 
+/// A remote's URL, and the URL its repository is keyed by (`sshResolvedRemoteUrl`).
+struct Remote {
+    url: String,
+    key_url: String,
+}
+
 /// `buildRepositoryIdentity`.
-pub fn build_identity(
+fn build_identity(
     remote_name: &str,
-    remote_url: &str,
-    origin_url: Option<&str>,
+    remote: &Remote,
+    origin: Option<&Remote>,
     root_path: &str,
 ) -> Value {
-    let canonical_key = repository_key_from_remote(remote_url);
+    let remote_url = remote.url.as_str();
+    let canonical_key = repository_key_from_remote(&remote.key_url);
     let provider = kinds::recognize_remote(remote_url);
     let path = repository_path_of(&canonical_key, remote_url);
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -327,7 +343,7 @@ pub fn build_identity(
     if let Some(name) = segments.last() {
         identity.insert("name".into(), json!(name));
     }
-    if let Some(origin) = origin_of(origin_url, &canonical_key) {
+    if let Some(origin) = origin_of(origin, &canonical_key) {
         identity.insert("origin".into(), origin);
     }
     Value::Object(identity)
@@ -404,11 +420,106 @@ async fn resolve_root(root: &str, bare: bool) -> Option<Value> {
         .unwrap_or_default();
     let remotes = fetch_urls(&stdout, &configured_urls(&resolved));
     let (name, url) = primary_remote(&remotes, &resolved)?;
-    let origin = remotes
-        .iter()
-        .find(|(n, _)| n == "origin")
-        .map(|(_, u)| u.clone());
-    Some(build_identity(&name, &url, origin.as_deref(), root))
+    let remote = Remote {
+        key_url: ssh_resolved_url(root, &url).await,
+        url,
+    };
+    let origin = match remotes.iter().find(|(n, _)| n == "origin") {
+        None => None,
+        Some((_, url)) => Some(Remote {
+            key_url: if *url == remote.url {
+                remote.key_url.clone()
+            } else {
+                ssh_resolved_url(root, url).await
+            },
+            url: url.clone(),
+        }),
+    };
+    Some(refine(build_identity(&name, &remote, origin.as_ref(), root)).await)
+}
+
+/// `sshResolvedRemoteUrl`: the remote under the host its ssh config alias (`Host
+/// github.com-personal`) points at. A dotted host may be a forge whose SSH endpoint has another
+/// name, so only a public forge replaces it. `ssh -G` opens no connection.
+async fn ssh_resolved_url(cwd: &str, url: &str) -> String {
+    static SSH_REMOTE: OnceLock<regex::Regex> = OnceLock::new();
+    static SSH_HOST_NAME: OnceLock<regex::Regex> = OnceLock::new();
+    // A leading `-` on the user or host would be read by ssh as an option.
+    let pattern = SSH_REMOTE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?s)^((?:ssh://)?)((?:[^-@/:][^@/:]*@)?)([A-Za-z0-9][A-Za-z0-9._-]*)([:/].*)$",
+        )
+        .expect("ssh remote pattern")
+    });
+    let host_name =
+        SSH_HOST_NAME.get_or_init(|| regex::Regex::new(r"^[a-z0-9][a-z0-9.-]*$").expect("host"));
+    let Some(parts) = is_ssh_remote_url(url)
+        .then(|| pattern.captures(url.trim()))
+        .flatten()
+    else {
+        return url.to_owned();
+    };
+    let (scheme, user, host, rest) = (&parts[1], &parts[2], &parts[3], &parts[4]);
+    if kinds::is_public_host(host) {
+        return url.to_owned();
+    }
+    let result = process::run(process::Run {
+        operation: "RepositoryIdentityResolver.sshResolvedRemoteUrl",
+        command: "ssh",
+        args: vec!["-G".into(), format!("{user}{host}")],
+        cwd,
+        timeout_ms: Some(5_000),
+        max_output_bytes: Some(64_000),
+        ..process::Run::default()
+    })
+    .await;
+    let resolved = result.ok().and_then(|output| {
+        let line = output
+            .stdout
+            .split('\n')
+            .find(|l| l.starts_with("hostname "));
+        line.map(|l| l["hostname ".len()..].trim().to_lowercase())
+    });
+    match resolved {
+        Some(name)
+            if host_name.is_match(&name)
+                && !name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && name != host.to_lowercase()
+                && (!host.contains('.') || kinds::is_public_host(&name)) =>
+        {
+            format!("{scheme}{user}{name}{rest}")
+        }
+        _ => url.to_owned(),
+    }
+}
+
+/// The hosts' `refineRepositoryIdentity`: a GitHub login confirms a GitHub Enterprise Server whose
+/// hostname does not name it, and Cursor Origin's pages live on cursor.com, not on its git host.
+async fn refine(mut identity: Value) -> Value {
+    let url = identity["locator"]["remoteUrl"]
+        .as_str()
+        .unwrap_or_default();
+    match identity["provider"].as_str() {
+        Some("cursor-origin") => {
+            if let Some(path) = repository_path_from_remote(url) {
+                identity["webUrl"] = json!(format!("https://cursor.com/codebase/{path}"));
+            }
+        }
+        Some("unknown") => {
+            let Some(settings) = SETTINGS.get() else {
+                return identity;
+            };
+            let Some(host) = parse_git_remote_host(url).map(|remote| remote.host) else {
+                return identity;
+            };
+            let settings = Value::Object(crate::server_config::read_settings(settings));
+            if super::github::knows_host(&settings, &host).await {
+                identity["provider"] = json!("github");
+            }
+        }
+        _ => {}
+    }
+    identity
 }
 
 /// `resolve(cwd, { refresh: true })`: reads the remotes again instead of the cached identity.
@@ -447,12 +558,11 @@ mod tests {
 
     #[test]
     fn identity_matches_node() {
-        let identity = build_identity(
-            "origin",
-            "https://github.com/octocat/Hello-World.git",
-            Some("https://github.com/octocat/Hello-World.git"),
-            "/r",
-        );
+        let remote = Remote {
+            url: "https://github.com/octocat/Hello-World.git".into(),
+            key_url: "https://github.com/octocat/Hello-World.git".into(),
+        };
+        let identity = build_identity("origin", &remote, Some(&remote), "/r");
         assert_eq!(identity["canonicalKey"], "github.com/octocat/hello-world");
         assert_eq!(identity["displayName"], "octocat/Hello-World");
         assert_eq!(identity["provider"], "github");
