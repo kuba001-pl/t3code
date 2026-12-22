@@ -5,14 +5,18 @@
 
 pub mod commit;
 pub mod default_branch;
+mod feeds;
+mod gauges;
 pub mod git;
 pub mod git_logic;
 pub mod items;
+mod lineage;
 pub mod publish;
 pub mod pull_requests;
-mod rows;
+pub mod rows;
 pub mod script_editor;
 mod scripts;
+mod tasks;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -22,9 +26,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Entity, EventEmitter, FocusHandle, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Window, canvas, div, px,
+    StatefulInteractiveElement, Styled, Task, Window, canvas, div, px,
 };
 use serde_json::{Value, json};
+use t3_client::t3_protocol::common::ThreadId;
 
 use crate::branch_toolbar::BranchToolbar;
 use crate::device_float::CardSpan;
@@ -32,8 +37,9 @@ use crate::menu;
 use crate::pr_detail::PrRef;
 use crate::session::{Page, Selection, Session};
 use crate::settings::store::ClientSettings;
+use crate::subagents::Intent;
 use crate::theme::{RADIUS_2XL, Theme};
-use crate::ui::{icon, popup, theme, tip};
+use crate::ui::{Tipped, icon, popup, theme};
 
 use git::Runner;
 use items::Block;
@@ -65,6 +71,12 @@ pub enum Request {
     Merge(pull_requests::Merge),
     OpenPr(PrRef),
     Issue(Value),
+    /// A related thread, in its place or beside the open one.
+    OpenThread(ThreadId, Intent),
+    /// The panel's list of subagents.
+    Subagents,
+    /// The scheduled tasks page, with this task's editor open.
+    Automations(Option<Value>),
     /// Text for the composer (Fix and Resolve).
     Compose(String),
 }
@@ -82,6 +94,7 @@ enum Menu {
     Git,
     /// The checks of the pull request row at this index.
     Checks(usize),
+    Lineage,
 }
 
 /// `resolveThreadDetailsCardDensity`: rows leave when the card would not fit.
@@ -124,6 +137,17 @@ pub struct ThreadDetails {
     /// The block being dragged by its grip.
     dragging: Option<Block>,
     shown_for: Option<Selection>,
+    facts: u64,
+    load: Option<gauges::Load>,
+    relations: Option<lineage::Relations>,
+    servers: Option<feeds::Feed>,
+    servers_shown: usize,
+    automations: Option<feeds::Feed>,
+    automations_scroll: ScrollHandle,
+    /// The row whose change the server has not answered yet.
+    busy_row: Option<(String, Task<()>)>,
+    tasks_expanded: bool,
+    tasks_scroll: ScrollHandle,
 }
 
 impl ThreadDetails {
@@ -135,6 +159,15 @@ impl ThreadDetails {
         cx.observe(&session, |this, _, cx| this.sync(cx)).detach();
         cx.observe_global::<ClientSettings>(|_, cx| cx.notify())
             .detach();
+        let thread = session.read(cx).thread.clone();
+        // Streamed text notifies the thread on every token; only its facts matter here.
+        cx.observe(&thread, |this, thread, cx| {
+            let facts = thread.read(cx).facts;
+            if std::mem::replace(&mut this.facts, facts) != facts {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe(&toolbar, |this, _, cx| {
             this.load_preview(cx);
             this.load_pulls(false, cx);
@@ -163,6 +196,16 @@ impl ThreadDetails {
             expanded: HashSet::new(),
             dragging: None,
             shown_for: None,
+            facts: 0,
+            load: None,
+            relations: None,
+            servers: None,
+            servers_shown: 0,
+            automations: None,
+            automations_scroll: ScrollHandle::new(),
+            busy_row: None,
+            tasks_expanded: false,
+            tasks_scroll: ScrollHandle::new(),
         }
     }
 
@@ -182,6 +225,10 @@ impl ThreadDetails {
             self.runner.clear_result();
             self.preview = None;
             self.preview_for.clear();
+            self.servers_shown = 0;
+            self.tasks_expanded = false;
+            self.automations_scroll.set_offset(Point::default());
+            self.tasks_scroll.set_offset(Point::default());
             self.load_preview(cx);
             self.load_pulls(false, cx);
         }
@@ -397,7 +444,7 @@ impl ThreadDetails {
                 continue;
             };
             // Neighbours of one group share a section; a divider separates sections.
-            if group != Some(block.group()) || section.is_none() {
+            if group != Some(block.group()) || block.group().is_none() || section.is_none() {
                 sections.extend(section.take());
                 let first = !any;
                 section = Some(div().flex().flex_col().px_2().pt_2().pb(px(10.)).when(
@@ -513,6 +560,9 @@ impl ThreadDetails {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let full = density == Density::Full;
+        if !self.shows(block, full, visible, cx) {
+            return None;
+        }
         match block {
             Block::Environment => {
                 (full && visible.has("environment")).then(|| self.run_context(theme, cx))
@@ -534,6 +584,51 @@ impl ThreadDetails {
                 theme,
                 cx,
             ),
+            Block::Servers => self.servers(theme, cx),
+            Block::Automations => self.automations(theme, cx),
+            Block::Relationships => self.relationships(visible, theme, cx),
+            Block::Tasks => self.tasks(!full, theme, cx),
+            Block::Context => self.context(theme, window, cx),
+            Block::MachineLoad => self.machine_load(theme, window, cx),
+        }
+    }
+
+    /// Whether a block below the git rows has a place now; one without it stops reading its data.
+    fn shows(&mut self, block: Block, full: bool, visible: &items::Visibility, cx: &App) -> bool {
+        let session = self.session.read(cx);
+        let thread = matches!(session.selection, Selection::Thread(_));
+        match block {
+            Block::Servers => {
+                let shown = full && thread && visible.has("servers");
+                if !shown {
+                    self.servers = None;
+                }
+                shown
+            }
+            Block::Automations => {
+                let shown = full && thread && visible.has("automations");
+                if !shown {
+                    self.automations = None;
+                }
+                shown
+            }
+            Block::Relationships => {
+                let shown = full && thread && (visible.has("lineage") || visible.has("sideChats"));
+                if !shown {
+                    self.relations = None;
+                }
+                shown
+            }
+            Block::Tasks => visible.has("tasks"),
+            Block::Context => visible.has("context"),
+            Block::MachineLoad => {
+                let shown = visible.has("machineLoad");
+                if !shown {
+                    self.load = None;
+                }
+                shown
+            }
+            _ => true,
         }
     }
 
@@ -558,7 +653,7 @@ impl ThreadDetails {
                     .id("details-workspace")
                     .flex_none()
                     .child(icon(workspace, px(16.), ink))
-                    .tooltip(tip(path.clone())),
+                    .tip(path.clone()),
             )
         };
         if locked {
@@ -615,7 +710,7 @@ impl ThreadDetails {
             .child(crate::editors::mark(preferred, px(16.), theme))
             .child(rows::label(label.clone()))
             .when(!enabled, |row| row.opacity(0.64).cursor_default())
-            .when(enabled && !open, |row| row.tooltip(tip(label)))
+            .when(enabled && !open, |row| row.tip(label))
             .when(enabled, |row| {
                 row.on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(folder) = folder.clone() {
@@ -740,7 +835,7 @@ impl ThreadDetails {
         let open = self.menu == Some(menu);
         rows::split(primary, open, theme).child(
             rows::secondary(("details-more", menu.index()), open, enabled, theme)
-                .when(!open, |half| half.tooltip(tip(hint)))
+                .when(!open, |half| half.tip(hint))
                 .when(enabled, |half| {
                     half.on_hover(
                         cx.listener(|this, hovered: &bool, _, _| this.over_trigger = *hovered),
@@ -761,7 +856,8 @@ impl Menu {
             Self::Editors => 2,
             Self::Scripts => 3,
             Self::Git => 4,
-            Self::Checks(index) => 5 + index,
+            Self::Lineage => 5,
+            Self::Checks(index) => 6 + index,
         }
     }
 }
@@ -796,6 +892,11 @@ impl Render for ThreadDetails {
         .size_full();
         let root = div().relative().size_full().child(measure);
         if !self.is_open(cx) {
+            // A closed card follows nothing.
+            self.load = None;
+            self.relations = None;
+            self.servers = None;
+            self.automations = None;
             return root;
         }
         let inline = self.inline_height();

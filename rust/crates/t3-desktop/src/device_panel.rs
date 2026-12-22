@@ -27,7 +27,7 @@ use crate::device_phone;
 use crate::device_stream::{self, DeviceStream, Phase, Status};
 use crate::session::Session;
 use crate::theme::{RADIUS, RADIUS_XL, Theme};
-use crate::ui::{ButtonKind, button, icon, theme, tip};
+use crate::ui::{ButtonKind, Tipped, button, icon, theme};
 
 #[path = "device_tools.rs"]
 mod tools;
@@ -1643,7 +1643,7 @@ impl DevicePanel {
         let text_size = setting("textSize");
         let color = theme.muted_foreground;
         let rail_button = |id: &'static str, name: &str, label: &str, enabled: bool| {
-            icon_button(id, name, color, !enabled, theme).tooltip(tip(label.to_owned()))
+            icon_button(id, name, color, !enabled, theme).tip(label.to_owned())
         };
         // `variant="secondary"` while pressed.
         let rail_toggle =
@@ -1651,7 +1651,7 @@ impl DevicePanel {
                 let ink = if pressed { theme.foreground } else { color };
                 icon_button(id, name, ink, !enabled, theme)
                     .when(pressed, |b| b.bg(theme.accent))
-                    .tooltip(tip(label.to_owned()))
+                    .tip(label.to_owned())
             };
         let divider = || {
             div()
@@ -1716,7 +1716,7 @@ impl DevicePanel {
             |id: &'static str, glyph: &str, label: &str, menu: RailMenu, enabled: bool| {
                 icon_button(id, glyph, color, !enabled, theme)
                     .when(open == Some(menu), |b| b.bg(theme.accent))
-                    .when(open != Some(menu), |b| b.tooltip(tip(label.to_owned())))
+                    .when(open != Some(menu), |b| b.tip(label.to_owned()))
                     .when(enabled, |b| {
                         b.on_click(cx.listener(move |this, _, _, cx| {
                             // The press that closed the menu was on its own trigger.

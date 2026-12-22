@@ -4,6 +4,7 @@
 //! Not ported: opening a task on a linked environment.
 
 pub mod bar;
+pub mod lineage;
 pub mod logic;
 
 use std::collections::{HashMap, HashSet};
@@ -25,7 +26,7 @@ use crate::session::{Session, request};
 use crate::settings::widgets::ghost_button;
 use crate::theme::Theme;
 use crate::ui::{
-    driver_icon, icon, middle_truncate, theme, thread_card, thread_card_line, tip, tip_box,
+    Tipped, driver_icon, icon, middle_truncate, theme, thread_card, thread_card_line, tip_box,
 };
 
 const CARD_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
@@ -74,6 +75,8 @@ pub struct Subagents {
     session: Entity<Session>,
     pub thread: ThreadId,
     overview: Overview,
+    /// The versions of the shell and the thread the overview was made from.
+    seen: Option<(u64, u64)>,
     /// The threads that already have a tab.
     open: HashSet<ThreadId>,
     /// Workflow rows the user opened or closed; one starts open while it runs.
@@ -102,6 +105,7 @@ impl Subagents {
             session,
             thread,
             overview: Overview::default(),
+            seen: None,
             open: HashSet::new(),
             expanded: HashMap::new(),
             phases: HashMap::new(),
@@ -119,7 +123,13 @@ impl Subagents {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        let detail = session.thread.read(cx).detail.as_ref();
+        let thread = session.thread.read(cx);
+        let versions = Some((session.shell_version, thread.facts));
+        if self.seen == versions {
+            return;
+        }
+        self.seen = versions;
+        let detail = thread.detail.as_ref();
         let detail = detail.filter(|detail| detail.thread.id == self.thread);
         let (runs, agents) = detail.map_or((&[][..], &[][..]), |detail| {
             (&detail.runs[..], &detail.subagents[..])
@@ -251,7 +261,7 @@ impl Subagents {
             let idle = self.stopping.is_none();
             ghost_button("subagent-tab-stop", None, None, 24., theme)
                 .child(div().size(px(10.)).rounded(px(1.)).bg(theme.destructive))
-                .tooltip(tip(label))
+                .tip(label)
                 .when(!idle, |button| button.opacity(0.64))
                 .on_click(cx.listener(move |this, _, _, cx| this.stop(key.clone(), &stop, cx)))
                 .into_any_element()
@@ -667,13 +677,7 @@ impl Subagents {
             })
     }
 
-    fn row(
-        &self,
-        row: &Row,
-        depth: usize,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    fn identify(&self, row: &Row, cx: &App) -> Identity {
         let shell = self.shell(row.thread.as_ref(), cx).cloned();
         let agent = row.agent.as_ref();
         let filled = |title: &str| (!title.trim().is_empty()).then(|| title.trim().to_owned());
@@ -704,6 +708,45 @@ impl Subagents {
             .or_else(|| filled(text(&selection, "model")));
         let (driver, model) = self.provider(instance, model.as_deref().unwrap_or_default(), cx);
         let driver = driver.or_else(|| Some(agent?["driver"].as_str()?.to_owned()));
+        Identity {
+            title,
+            driver,
+            model,
+            shell,
+        }
+    }
+
+    fn card_of(&self, row: &Row, who: &Identity, cx: &App) -> Card {
+        let Some(agent) = &row.agent else {
+            let label = attention(who.shell.as_ref());
+            return Card::Status(label.unwrap_or_else(|| logic::status_label(row.status)));
+        };
+        Card::Agent {
+            driver: who.driver.clone(),
+            model: who.model.clone(),
+            status: row.status,
+            elapsed: row.timing.label(crate::time::now_ms()),
+            place: self.place(who.shell.as_ref(), cx),
+            preview: logic::raw_preview(Some(agent)),
+        }
+    }
+
+    fn row(
+        &self,
+        row: &Row,
+        depth: usize,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let who = self.identify(row, cx);
+        let card = self.card_of(row, &who, cx);
+        let Identity {
+            title,
+            driver,
+            model,
+            shell,
+        } = who;
+        let agent = row.agent.as_ref();
         let remote = agent.and_then(|agent| agent["remoteChild"]["label"].as_str());
         let here = self
             .shell(Some(&self.thread), cx)
@@ -712,14 +755,7 @@ impl Subagents {
             .as_ref()
             .and_then(|shell| shell.branch.clone())
             .filter(|branch| Some(branch) != here.as_ref());
-        let attention = shell
-            .as_ref()
-            .and_then(|shell| shell.pending_runtime_request.as_ref())
-            .and_then(|request| match request.kind.as_str() {
-                "user_input" => Some("Needs input"),
-                "dynamic_tool_call" | "auth_refresh" => None,
-                _ => Some("Needs approval"),
-            });
+        let attention = attention(shell.as_ref());
         let failed = row.status == "failed";
         let detail_ink = if failed {
             theme.destructive.opacity(0.9)
@@ -761,7 +797,6 @@ impl Subagents {
                     .into_any_element(),
             );
         }
-        let label = attention.unwrap_or_else(|| logic::status_label(row.status));
         let mut badges: Vec<AnyElement> = self
             .open_dot(row.thread.as_ref(), theme)
             .into_iter()
@@ -803,18 +838,7 @@ impl Subagents {
             depth,
             rail: false,
             avatar: Self::avatar(driver.as_deref(), row.status, theme),
-            card: if agent.is_some() {
-                Card::Agent {
-                    driver: driver.clone(),
-                    model,
-                    status: row.status,
-                    elapsed: row.timing.label(crate::time::now_ms()),
-                    place: self.place(shell.as_ref(), cx),
-                    preview: logic::raw_preview(agent),
-                }
-            } else {
-                Card::Status(label)
-            },
+            card,
             title,
             badges,
             trailing: trailing(row, attention, theme),
@@ -1047,7 +1071,7 @@ impl Subagents {
                 )
                 .child(div().size(px(10.)).rounded(px(2.)).bg(theme.destructive))
                 .when(busy, |button| button.opacity(0.64))
-                .tooltip(tip(label))
+                .tip(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.stop(key.clone(), &stop, cx);
@@ -1064,7 +1088,7 @@ impl Subagents {
                     20.,
                     theme,
                 )
-                .tooltip(tip("Open in main view"))
+                .tip("Open in main view")
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
                     cx.emit(OpenSubagent {
@@ -1108,6 +1132,23 @@ pub struct Header {
     pub glyph: AnyElement,
     pub line: AnyElement,
     pub stop: Option<AnyElement>,
+}
+
+/// What a row says about its subagent, wherever it shows.
+struct Identity {
+    title: String,
+    driver: Option<String>,
+    model: String,
+    shell: Option<ThreadShell>,
+}
+
+/// What a thread's pending request asks of the user.
+fn attention(shell: Option<&ThreadShell>) -> Option<&'static str> {
+    match shell?.pending_runtime_request.as_ref()?.kind.as_str() {
+        "user_input" => Some("Needs input"),
+        "dynamic_tool_call" | "auth_refresh" => None,
+        _ => Some("Needs approval"),
+    }
 }
 
 struct Parts {

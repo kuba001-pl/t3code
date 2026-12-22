@@ -15,7 +15,7 @@ use super::render::{Kind, emerald, meta_line, outcome_glyph, xs_button};
 use crate::assets::MONO_FONT;
 use crate::issues::{avatar, markdown};
 use crate::theme::Theme;
-use crate::ui::{icon, tip};
+use crate::ui::{Tipped, icon};
 
 /// Where the row's marker sits: centred on the row, or its centre this far from the top.
 #[derive(Clone, Copy)]
@@ -83,7 +83,7 @@ fn open_on_host(id: String, url: Option<String>, theme: &Theme) -> Option<AnyEle
             .rounded(px(8.))
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
-            .tooltip(tip("Open activity on host"))
+            .tip("Open activity on host")
             .on_click(move |_, _, cx| cx.open_url(&url))
             .child(icon("external-link", px(12.), theme.muted_foreground))
             .into_any_element(),

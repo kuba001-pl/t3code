@@ -33,7 +33,7 @@ use crate::saved_views::{self, SavedViewsHost as _};
 use crate::session::{Page, Selection, Session};
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
 use crate::theme::{RADIUS, RADIUS_2XL, TOPBAR_HEIGHT, Theme};
-use crate::ui::{host_mark, icon, popup, theme, tip};
+use crate::ui::{Tipped, host_mark, icon, popup, theme};
 use t3_client::t3_protocol::common::ThreadId;
 
 const PAGE_SIZE: u64 = 50;
@@ -1496,7 +1496,7 @@ pub(crate) fn icon_button(
         .rounded(px(6.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .tooltip(tip(label))
+        .tip(label)
         .child(icon(icon_name, px(14.), theme.muted_foreground))
 }
 
@@ -1598,11 +1598,11 @@ impl IssuesView {
                                     cx.notify();
                                 }))
                         })
-                        .tooltip(tip(if available {
+                        .tip(if available {
                             "Toggle right panel"
                         } else {
                             "Select an issue first"
-                        }))
+                        })
                         .child(icon(
                             "panel-right",
                             px(16.),
@@ -1693,7 +1693,7 @@ impl IssuesView {
                     .and_then(|answer| answer["trackers"].as_array())
                     .is_some_and(|trackers| !trackers.is_empty()));
         let refresh = page_button("issues-refresh", "refresh-cw", None, theme)
-            .tooltip(tip("Refresh issues"))
+            .tip("Refresh issues")
             .on_click(cx.listener(|this, _, _, cx| this.load(cx)));
         let search = div()
             .flex()
@@ -3126,7 +3126,7 @@ fn edit_button(
         .opacity(0.)
         .group_hover(group, |style| style.opacity(1.))
         .hover(move |style| style.bg(hover).opacity(1.))
-        .tooltip(tip(label))
+        .tip(label)
         .child(icon("pencil", px(12.), theme.muted_foreground))
 }
 

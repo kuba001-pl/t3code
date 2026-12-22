@@ -16,14 +16,24 @@ use crate::theme::{RADIUS, Theme};
 use crate::ui::{icon, theme};
 
 /// `THREAD_DETAILS_ITEMS` this client has: the id settings keep, and its label.
-pub const ITEMS: [(&str, &str); 6] = [
+pub const ITEMS: [(&str, &str); 13] = [
     ("environment", "Environment and worktree"),
     ("openIn", "Open in editor"),
     ("scripts", "Project scripts"),
     ("branch", "Branch and pull request"),
     ("gitActions", "Git actions"),
     ("changes", "Changes"),
+    ("servers", "Servers"),
+    ("automations", "Automations"),
+    ("lineage", "Lineage"),
+    ("sideChats", "Side chats"),
+    ("tasks", "Agent tasks"),
+    ("context", "Context window"),
+    ("machineLoad", "Machine load"),
 ];
+
+/// `defaultVisible: false`.
+const HIDDEN: [&str; 3] = ["tasks", "context", "machineLoad"];
 
 /// `THREAD_DETAILS_BLOCKS`: what moves as one. Neighbours of a group share a section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,14 +43,26 @@ pub enum Block {
     Scripts,
     Branch,
     Git,
+    Servers,
+    Automations,
+    Relationships,
+    Tasks,
+    Context,
+    MachineLoad,
 }
 
-const BLOCKS: [Block; 5] = [
+const BLOCKS: [Block; 11] = [
     Block::Environment,
     Block::OpenIn,
     Block::Scripts,
     Block::Branch,
     Block::Git,
+    Block::Servers,
+    Block::Automations,
+    Block::Relationships,
+    Block::Tasks,
+    Block::Context,
+    Block::MachineLoad,
 ];
 
 impl Block {
@@ -51,6 +73,12 @@ impl Block {
             Self::Scripts => "scripts",
             Self::Branch => "branch",
             Self::Git => "git",
+            Self::Servers => "servers",
+            Self::Automations => "automations",
+            Self::Relationships => "relationships",
+            Self::Tasks => "tasks",
+            Self::Context => "context",
+            Self::MachineLoad => "machineLoad",
         }
     }
 
@@ -61,24 +89,42 @@ impl Block {
             Self::Scripts => "Project scripts",
             Self::Branch => "Branch and pull request",
             Self::Git => "Git actions",
+            Self::Servers => "Servers",
+            Self::Automations => "Automations",
+            Self::Relationships => "Lineage and side chats",
+            Self::Tasks => "Agent tasks",
+            Self::Context => "Context window",
+            Self::MachineLoad => "Machine load",
         }
     }
 
-    pub fn group(self) -> &'static str {
+    pub fn group(self) -> Option<&'static str> {
         match self {
-            Self::Environment | Self::OpenIn | Self::Scripts => "workspace",
-            Self::Branch | Self::Git => "versionControl",
+            Self::Environment | Self::OpenIn | Self::Scripts => Some("workspace"),
+            Self::Branch | Self::Git => Some("versionControl"),
+            _ => None,
+        }
+    }
+
+    /// The height of the row its grip sits beside.
+    fn grip_height(self) -> f32 {
+        match self {
+            Self::Context | Self::MachineLoad => 24.,
+            _ => 32.,
         }
     }
 }
 
-/// The settings' choices that differ from the defaults; every item here shows by default.
+/// The settings' choices that differ from the defaults.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Visibility(Map<String, Value>);
 
 impl Visibility {
     pub fn has(&self, id: &str) -> bool {
-        self.0.get(id) != Some(&Value::Bool(false))
+        self.0
+            .get(id)
+            .and_then(Value::as_bool)
+            .unwrap_or(!HIDDEN.contains(&id))
     }
 }
 
@@ -137,10 +183,10 @@ fn move_block(block: Block, target: Block, cx: &mut App) {
 /// `setThreadDetailsItem`.
 fn set_item(id: &str, shown: bool, cx: &mut App) {
     let mut chosen = visibility(cx).0;
-    if shown {
+    if shown == !HIDDEN.contains(&id) {
         chosen.remove(id);
     } else {
-        chosen.insert(id.to_owned(), Value::Bool(false));
+        chosen.insert(id.to_owned(), Value::Bool(shown));
     }
     store::set_client(
         vec![("threadDetailsItems".into(), Value::Object(chosen))],
@@ -150,7 +196,11 @@ fn set_item(id: &str, shown: bool, cx: &mut App) {
 
 /// Anything differs from the defaults.
 pub fn customized(cx: &mut App) -> bool {
-    !visibility(cx).0.is_empty() || order(cx) != BLOCKS
+    let visible = visibility(cx);
+    ITEMS
+        .iter()
+        .any(|(id, _)| visible.has(id) == HIDDEN.contains(id))
+        || order(cx) != BLOCKS
 }
 
 /// `RESET_THREAD_DETAILS_ITEMS`.
@@ -261,7 +311,7 @@ impl ThreadDetails {
                     .items_center()
                     .justify_center()
                     .w(px(10.))
-                    .h(px(32.))
+                    .h(px(block.grip_height()))
                     .cursor_grab()
                     .opacity(0.)
                     .group_hover(group, |style| style.opacity(1.))

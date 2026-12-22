@@ -28,6 +28,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 use crate::session::Session;
 use crate::session::machine::Machine;
 use crate::theme::{RADIUS, RADIUS_2XL, Theme};
+use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 use widgets::{fade, nav_bg};
 
@@ -1385,7 +1386,7 @@ impl SettingsView {
                     .children(restore)
                     .child(
                         widgets::ghost_button("settings-close", Some("x"), None, 28., theme)
-                            .tooltip(crate::ui::tip("Close (Esc)"))
+                            .tip("Close (Esc)")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close))),
                     ),
             )

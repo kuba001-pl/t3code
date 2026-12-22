@@ -13,7 +13,7 @@ use super::wizard;
 use crate::settings::{SettingsView, widgets};
 use crate::theme::{Appearance, RADIUS, RADIUS_XL, Theme};
 use crate::theme_palette as palette;
-use crate::ui::{icon, tip};
+use crate::ui::{Tipped, icon};
 
 const OPEN: &str = "theme-arc";
 
@@ -151,7 +151,7 @@ pub fn card(
                     .top_2()
                     .size(px(56.))
                     .cursor_pointer()
-                    .tooltip(tip(format!("{name}: {}", labels[picked])))
+                    .tip(format!("{name}: {}", labels[picked]))
                     .on_click(choose(picked))
                     .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                         if *over {
@@ -242,7 +242,7 @@ pub fn card(
                         } else {
                             widgets::fade(theme.border, 0.7)
                         })
-                        .tooltip(tip(format!("Use {} for {key} mode", labels[at])))
+                        .tip(format!("Use {} for {key} mode", labels[at]))
                         .on_click(choose(at))
                         .child(circle(saved(at), mode, 24., theme)),
                 );

@@ -13,7 +13,7 @@ use crate::menu;
 use crate::session::{Session, request};
 use crate::settings::store;
 use crate::theme::Theme;
-use crate::ui::{icon, tip};
+use crate::ui::{Tipped, icon};
 
 /// `MAX_SCRIPT_ID_LENGTH`.
 const MAX_ID: usize = 24;
@@ -262,7 +262,7 @@ impl ThreadDetails {
                 rows::row("details-add-script", theme)
                     .child(icon("plus", px(14.), theme.foreground.opacity(0.64)))
                     .child(rows::label("Add project script").ml(px(2.)))
-                    .tooltip(tip("Add project script"))
+                    .tip("Add project script")
                     .on_click(cx.listener(|this, _, _, cx| this.edit_script(None, cx)))
                     .into_any_element(),
             );
@@ -274,7 +274,7 @@ impl ThreadDetails {
                 rows::primary("details-run-script", theme)
                     .child(icon(glyph(script["icon"].as_str()), px(16.), ink))
                     .child(rows::label(name(&script).to_owned()))
-                    .tooltip(tip(format!("Run {}", name(&script))))
+                    .tip(format!("Run {}", name(&script)))
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.run_script(script.clone(), cx)),
                     ),

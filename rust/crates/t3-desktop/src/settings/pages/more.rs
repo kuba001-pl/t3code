@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, Page, SettingsView, page_section, title};
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 use crate::ui::icon;
 
 /// A muted inline link inside a description (`<a className="underline">`).
@@ -158,7 +159,7 @@ pub fn about(
             .text_color(theme.muted_foreground)
             .cursor_pointer()
             .child(version)
-            .tooltip(crate::ui::tip("Copy version"))
+            .tip("Copy version")
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(version.to_owned()));
                 crate::toast::show(
@@ -467,7 +468,7 @@ fn archived_row(
                         theme.foreground
                     },
                 ))
-                .tooltip(crate::ui::tip(label))
+                .tip(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let payload = json!({
                         "type": kind,

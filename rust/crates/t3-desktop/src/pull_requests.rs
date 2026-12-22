@@ -31,7 +31,7 @@ use crate::saved_views::SavedViewsHost as _;
 use crate::session::Session;
 use crate::settings::widgets::field_bg;
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
-use crate::ui::{icon, popup, theme, tip};
+use crate::ui::{Tipped, icon, popup, theme};
 
 const PAGE_SIZE: u64 = 99;
 
@@ -755,7 +755,7 @@ impl PullRequestsView {
             ))
             .child(
                 page_button("pr-refresh", "refresh-cw", None, theme)
-                    .tooltip(tip("Refresh pull requests"))
+                    .tip("Refresh pull requests")
                     .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
             )
     }
@@ -985,7 +985,7 @@ fn signal(
         .id(id)
         .flex_none()
         .child(icon(glyph, px(14.), tone))
-        .tooltip(tip(label))
+        .tip(label)
         .into_any_element()
 }
 
@@ -1129,11 +1129,11 @@ impl Render for PullRequestsView {
                                             cx.notify();
                                         }))
                                 })
-                                .tooltip(tip(if available {
+                                .tip(if available {
                                     "Toggle right panel"
                                 } else {
                                     "Select a pull request first"
-                                }))
+                                })
                                 .child(icon(
                                     "panel-right",
                                     px(16.),

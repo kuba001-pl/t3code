@@ -22,7 +22,7 @@ use super::table::{TablePreview, delimiter};
 use super::{FileState, FilesPanel, Picture, Text};
 use crate::assets::MONO_FONT;
 use crate::theme::Theme;
-use crate::ui::{icon, popup, theme, tip};
+use crate::ui::{Tipped, icon, popup, theme};
 
 /// Pierre's compact rows: 24px, 0.4rem padding, 16px icons, `--trees-level-gap`.
 const ROW_HEIGHT: f32 = 24.;
@@ -164,7 +164,7 @@ pub(crate) fn action(
                 theme.muted_foreground
             },
         ))
-        .tooltip(tip(label))
+        .tip(label)
 }
 
 /// A 24px icon button of the tree's subheader (`size="icon-xs"`).
@@ -186,7 +186,7 @@ fn small_button(
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .child(icon(glyph, px(14.), theme.muted_foreground))
-        .tooltip(tip(label))
+        .tip(label)
 }
 
 /// `wordWrap`, the client setting previews start from.
@@ -632,11 +632,11 @@ impl FilesPanel {
                             theme.muted_foreground
                         })
                         .hover(move |style| style.bg(hover).text_color(fg))
-                        .tooltip(tip(if crumb.is_empty() {
+                        .tip(if crumb.is_empty() {
                             project.clone()
                         } else {
                             crumb.clone()
-                        }))
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| this.navigate(&target, cx)))
                         .child(label)
                         .into_any_element()
@@ -820,7 +820,7 @@ impl FilesPanel {
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .child(crate::editors::mark(preferred, px(14.), theme))
-                    .tooltip(tip("Open file in preferred editor"))
+                    .tip("Open file in preferred editor")
                     .on_click(cx.listener(move |this, _, _, cx| this.open_in_editor(&target, cx))),
             )
             .child(div().w(px(1.)).h(px(24.)).bg(border))
@@ -841,7 +841,7 @@ impl FilesPanel {
                     .when(menu_open, |button| button.bg(hover))
                     .hover(move |style| style.bg(hover))
                     .child(icon("chevron-down", px(16.), theme.muted_foreground))
-                    .when(!menu_open, |button| button.tooltip(tip("Choose editor")))
+                    .when(!menu_open, |button| button.tip("Choose editor"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.editor_menu = !this.editor_menu;
                         if this.editor_menu {

@@ -27,7 +27,7 @@ mod more;
 pub mod pairing_link;
 mod scheduled_deliveries;
 mod scheduled_editor;
-mod scheduled_tasks;
+pub mod scheduled_tasks;
 pub use more::LICENSES_SEARCH_OPEN;
 mod provider_models;
 mod provider_sections;
@@ -52,6 +52,7 @@ use serde_json::Value;
 use super::widgets::{self, Row};
 use super::{Page, SettingsView, store};
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 
 /// `SettingsUnavailableGroup`: an info line, then the rows dimmed.
 pub fn unavailable(message: &str, rows: Vec<AnyElement>, theme: &Theme) -> AnyElement {
@@ -562,7 +563,7 @@ impl SettingsView {
         let default = store::default_of(key);
         (self.mixed(key, cx) || self.value(key, cx) != default).then(|| {
             widgets::reset_button(SharedString::from(format!("{id}-reset")), theme)
-                .tooltip(crate::ui::tip("Reset to default"))
+                .tip("Reset to default")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.update(vec![(key, default.clone())], cx);

@@ -32,7 +32,7 @@ use crate::session::{Selection, Session};
 use crate::theme::{TOPBAR_HEIGHT, Theme};
 use crate::thread_list::Shelves;
 use crate::thread_menu::Entry;
-use crate::ui::{icon, indicator_style, popup, provider_icon, theme, tip};
+use crate::ui::{Tipped, icon, indicator_style, popup, provider_icon, theme};
 use crate::{ToggleSidebar, snooze, time};
 
 /// `rounded-md`.
@@ -803,8 +803,7 @@ impl Sidebar {
             .is_some_and(|(root, scratch)| {
                 root.trim_end_matches('/') == scratch.trim_end_matches('/')
             });
-        let observed_prs = (!scratch).then_some(&session.observed_prs);
-        let mut badges = self.link_badges(session, thread, observed_prs, theme);
+        let mut badges = self.link_badges(session, thread, !scratch, theme);
         // An outline row ends with the pull request, a card with the issue.
         if outline {
             badges.reverse();
@@ -961,7 +960,7 @@ impl Sidebar {
         let buttons: Vec<AnyElement> = match section {
             Section::Snoozed => vec![
                 control("wake", "alarm-clock-off", 12.)
-                    .tooltip(tip("Wake thread now"))
+                    .tip("Wake thread now")
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         session.update(cx, |session, cx| session.unsnooze(thread_id.clone(), cx));
@@ -970,7 +969,7 @@ impl Sidebar {
             ],
             Section::Settled => vec![
                 control("unsettle", "undo-2", 14.)
-                    .tooltip(tip("Un-settle thread"))
+                    .tip("Un-settle thread")
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         session.update(cx, |session, cx| session.unsettle(thread_id.clone(), cx));
@@ -987,7 +986,7 @@ impl Sidebar {
                             .flex()
                             .child(
                                 control("snooze", "clock", 12.)
-                                    .when(!menu_open, |button| button.tooltip(tip("Snooze thread")))
+                                    .when(!menu_open, |button| button.tip("Snooze thread"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.snooze_menu =
@@ -1010,7 +1009,7 @@ impl Sidebar {
                             |button| button.px_2().mr(px(-8.)),
                             |button| button.mr(px(-4.)).child("Settle"),
                         )
-                        .tooltip(tip("Settle thread"))
+                        .tip("Settle thread")
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             session.update(cx, |session, cx| session.settle(thread_id.clone(), cx));
@@ -1024,7 +1023,7 @@ impl Sidebar {
         let discard = (card && SavedDrafts::has(&thread.id, cx)).then(|| {
             let (session, thread_id) = (self.session.clone(), thread.id.clone());
             control("discard-draft", "x", 14.)
-                .tooltip(tip("Discard draft"))
+                .tip("Discard draft")
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     session.update(cx, |session, cx| {
@@ -1184,12 +1183,9 @@ impl Sidebar {
         &self,
         session: &Session,
         thread: &ThreadShell,
-        observed_prs: Option<&HashMap<String, crate::session::PrObservation>>,
+        live_prs: bool,
         theme: &Theme,
     ) -> Vec<AnyElement> {
-        let observed_for = |link: &Value| {
-            observed_prs.and_then(|seen| link["url"].as_str().and_then(|url| seen.get(url)))
-        };
         let badge = |glyph: &'static str, tone: gpui_kit::Hsla, text: String| {
             div()
                 .flex()
@@ -1203,52 +1199,17 @@ impl Sidebar {
                 .into_any_element()
         };
         let mut badges = Vec::new();
-        let mut prs: Vec<&Value> = thread
-            .extra
-            .get("pullRequests")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|link| link["source"].as_str() != Some("stack-dismissed"))
-            .collect();
-        // Without links the branch's pull request shows, once an answer for it has been seen.
-        if prs.is_empty() {
-            prs.extend(
-                thread
-                    .extra
-                    .get("branchPullRequest")
-                    .filter(|pr| observed_for(pr).is_some()),
-            );
-        }
-        if let Some(first) = prs.first() {
-            // `summary ?? link.snapshot`: an answer seen this session wins over the snapshot.
-            let snapshot = &first["snapshot"];
-            let observed = observed_for(first);
-            let state = observed
-                .map(|seen| seen.state.as_str())
-                .or_else(|| snapshot["state"].as_str());
-            let is_draft = observed
-                .and_then(|seen| seen.is_draft)
-                .or_else(|| snapshot["isDraft"].as_bool())
-                == Some(true);
-            let (glyph, tone) = match state {
-                Some("open") if is_draft => crate::branch_toolbar::pr_state_glyph("draft", theme),
-                Some(state) => crate::branch_toolbar::pr_state_glyph(state, theme),
-                None => (
-                    crate::branch_toolbar::pr_state_glyph("open", theme).0,
-                    theme.muted_foreground,
-                ),
-            };
-            let text = if prs.len() == 1 {
-                first["number"].as_u64().unwrap_or(0).to_string()
-            } else {
-                format!("+{}", prs.len())
-            };
+        if let Some(pr) = session.pr_badge(thread, live_prs, theme) {
+            let crate::session::PrBadge {
+                glyph,
+                tone,
+                text,
+                url,
+            } = pr;
             // One pull request opens it (`handlePrClick`): in the row's right panel while a
             // thread is shown, else on the git host. Several open the Linked items list.
-            match first["url"].as_str().filter(|_| prs.len() == 1) {
+            match url {
                 Some(url) => {
-                    let url = url.to_owned();
                     let thread_id = thread.id.clone();
                     let session = self.session.clone();
                     badges.push(
@@ -1334,7 +1295,7 @@ impl Sidebar {
                 .rounded(ROW_RADIUS)
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
-                .tooltip(tip(label))
+                .tip(label)
                 .child(icon(name, px(16.), theme.sidebar_icon))
         };
         let session = self.session.read(cx);
@@ -1493,7 +1454,7 @@ fn draft_mark(theme: &Theme) -> impl IntoElement {
     div()
         .id("draft-mark")
         .flex_none()
-        .tooltip(tip("Unsent draft"))
+        .tip("Unsent draft")
         .child(icon("square-pen", px(12.), theme.warning_foreground))
 }
 

@@ -10,6 +10,7 @@ use super::choices;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, store, title};
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 use crate::ui::icon;
 
 /// `OPTIONAL_NAVIGATION_ENTRIES` with `NAVIGATION_ENTRY_LABELS` and their icons.
@@ -296,7 +297,7 @@ fn navigation_entries(
     });
     let reset = (!hidden.is_empty()).then(|| {
         widgets::reset_button("navigation-entries-reset", theme)
-            .tooltip(crate::ui::tip("Reset to default"))
+            .tip("Reset to default")
             .on_click(cx.listener(|_, _, _, cx| {
                 store::set_client(
                     vec![("hiddenNavigationEntries".into(), Value::Array(Vec::new()))],

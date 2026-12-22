@@ -11,7 +11,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
-use crate::ui::{icon, tip};
+use crate::ui::{Tipped, icon};
 
 /// `AUTH_SCOPE_OPTIONS`: scope, title, description.
 pub(super) const SCOPES: [(&str, &str, &str); 17] = [
@@ -321,9 +321,9 @@ pub fn access(
         _ => "Network exposure information is unavailable.",
     };
     let exposure = matches!(policy, "remote-reachable" | "loopback-browser").then(|| {
-        widgets::switch("network-access", policy == "remote-reachable", true, theme).tooltip(tip(
+        widgets::switch("network-access", policy == "remote-reachable", true, theme).tip(
             "Network exposure changes restart the backend and must be controlled where the server process is launched.",
-        ))
+        )
     });
     let mut rows = Vec::new();
     if maintains {

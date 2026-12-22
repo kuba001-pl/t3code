@@ -20,7 +20,7 @@ use crate::menu;
 use crate::session::request;
 use crate::theme::Theme;
 use crate::toast::{Kind, Toast};
-use crate::ui::{host_mark, icon, tip};
+use crate::ui::{Tipped, host_mark, icon};
 
 /// `GIT_ACTION_SUCCESS_VISIBLE_MS`.
 const SUCCESS_VISIBLE: Duration = Duration::from_secs(10);
@@ -592,10 +592,7 @@ impl ThreadDetails {
                 rows::primary("details-git", theme)
                     .child(glyph)
                     .child(rows::label(quick.label.clone()))
-                    .tooltip(tip(quick
-                        .hint
-                        .clone()
-                        .unwrap_or_else(|| quick.label.clone())))
+                    .tip(quick.hint.clone().unwrap_or_else(|| quick.label.clone()))
                     .map(|half| {
                         if kind == Quick::Hint {
                             half.opacity(0.64).cursor_not_allowed()
@@ -665,7 +662,7 @@ impl ThreadDetails {
                     .child(div().mx(px(-2.)).child(mark))
                     .child(item.label.clone())
                     .map(|row| match item.disabled.clone() {
-                        Some(reason) => row.opacity(0.64).cursor_not_allowed().tooltip(tip(reason)),
+                        Some(reason) => row.opacity(0.64).cursor_not_allowed().tip(reason),
                         None => row.on_click(cx.listener(move |this, _, _, cx| {
                             this.close_menu(cx);
                             if action == Action::Commit {
@@ -749,7 +746,7 @@ fn two_lines(
                 .text_color(theme.muted_foreground)
                 .child(detail)
         }))
-        .when_some(detail, |lines, detail| lines.tooltip(tip(detail)))
+        .when_some(detail, |lines, detail| lines.tip(detail))
 }
 
 fn progress_row(progress: &Progress, theme: &Theme) -> AnyElement {
@@ -812,7 +809,7 @@ fn changes_row(
                         .truncate()
                         .font_weight(FontWeight::NORMAL)
                         .text_color(muted)
-                        .tooltip(tip(against.clone()))
+                        .tip(against.clone())
                         .child(against),
                 )
                 .child(

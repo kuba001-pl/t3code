@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::settings::SettingsView;
 use crate::settings::widgets;
 use crate::theme::{RADIUS, Theme};
+use crate::ui::Tipped as _;
 use crate::ui::icon;
 
 const CORE_VARIABLES: [&str; 8] = [
@@ -447,7 +448,7 @@ fn remove_button(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     widgets::ghost_button(id, None, None, 28., theme)
         .child(icon("minus", px(14.), theme.muted_foreground))
-        .tooltip(crate::ui::tip(label))
+        .tip(label)
 }
 
 fn not_toggle(id: SharedString, pressed: bool, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -553,7 +554,7 @@ fn select(
                 .justify_center()
                 .size(px(18.))
                 .child(icon("triangle-alert", px(14.), theme.warning))
-                .tooltip(crate::ui::tip(warning))
+                .tip(warning)
         }))
         .child(icon(
             "chevron-down",
@@ -934,9 +935,9 @@ fn builder(
             .justify_center()
             .size(px(18.))
             .child(icon("triangle-alert", px(14.), theme.warning))
-            .tooltip(crate::ui::tip(
+            .tip(
                 "T3 Code does not recognize this condition yet. It can still be saved, but it may not match unless the runtime provides it.",
-            ))
+            )
     });
     let input = widgets::field(theme, None)
         .w_full()

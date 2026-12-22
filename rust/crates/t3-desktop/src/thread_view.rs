@@ -28,6 +28,7 @@ use crate::session::rewind::Target;
 use crate::session::{Selection, Session, ThreadModel};
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, RADIUS_XL, TOPBAR_HEIGHT, Theme};
 use crate::timeline::{Row, answered_lines, entry_label, is_live};
+use crate::ui::Tipped as _;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{ToggleRightPanel, ToggleSidebar, time};
 
@@ -292,7 +293,7 @@ impl ThreadView {
                             .when(self.details_open, |button| button.bg(hover))
                             .hover(move |style| style.bg(hover))
                             .on_hover(move |hovered, _, _| over.set(*hovered))
-                            .tooltip(crate::ui::tip(label))
+                            .tip(label)
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(crate::ToggleThreadDetails), cx);
                             })
@@ -337,7 +338,7 @@ impl ThreadView {
                                             );
                                         })
                                 })
-                                .tooltip(crate::ui::tip(label))
+                                .tip(label)
                         })
                     })
                     .when(!self.right_panel_open, |tools| {
@@ -346,7 +347,7 @@ impl ThreadView {
                                 .id("toggle-right-panel")
                                 .cursor_pointer()
                                 .hover(move |style| style.bg(hover))
-                                .tooltip(crate::ui::tip(crate::right_panel::toggle_label(cx)))
+                                .tip(crate::right_panel::toggle_label(cx))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(ToggleRightPanel), cx);
                                     // Off the composer, so the launcher's keys work.
@@ -417,9 +418,9 @@ impl ThreadView {
                             .text_color(theme.muted_foreground)
                             .child(version)
                     }))
-                    .tooltip(crate::ui::tip(
+                    .tip(
                         "The agent reads T3 Code's logs and source here, and asks before it applies a fix or posts anything.",
-                    )),
+                    ),
             )
             .child(div().text_color(theme.muted_foreground).child("·"))
             .child(
@@ -431,7 +432,7 @@ impl ThreadView {
                     .cursor_pointer()
                     .text_color(theme.muted_foreground)
                     .hover(move |style| style.text_color(foreground).underline())
-                    .tooltip(crate::ui::tip("Copy command, for a terminal"))
+                    .tip("Copy command, for a terminal")
                     .map(|button| {
                         if copied.get() {
                             return button.child("Copied");
@@ -1406,7 +1407,7 @@ fn divider_pill(
                 .bg(theme.background)
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover).text_color(ink))
-                .tooltip(crate::ui::tip(action))
+                .tip(action)
                 .on_click(move |_, _, cx| open(cx))
         })
         .child(

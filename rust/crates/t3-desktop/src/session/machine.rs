@@ -278,6 +278,10 @@ impl Machine {
                 self.apply_settings(payload["settings"].clone());
             }
             ServerConfigEvent::ProviderStatuses { payload } => self.providers = payload.providers,
+            ServerConfigEvent::HostPressureUpdated { payload } => {
+                self.server_config["hostPressure"] = payload;
+                return false;
+            }
             _ => return false,
         }
         true

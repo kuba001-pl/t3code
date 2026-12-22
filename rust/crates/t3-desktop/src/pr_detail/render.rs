@@ -19,7 +19,7 @@ use crate::assets::{MONO_FONT, UI_FONT};
 use crate::issues::{actor, avatar, label_chip, markdown};
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
-use crate::ui::{icon, popup, theme, tip};
+use crate::ui::{Tipped, icon, popup, theme};
 
 /// The Summary scrolls this far past the header before it condenses (`foldHeight + 32`).
 const CONDENSE_AT: f32 = 108. + 32.;
@@ -215,7 +215,7 @@ impl PrDetail {
                 .cursor_pointer()
                 .when(on, |b| b.bg(theme.accent))
                 .hover(move |style| style.bg(hover))
-                .tooltip(tip(label))
+                .tip(label)
                 .child(icon(name, px(16.), theme.muted_foreground))
         };
         div()
@@ -296,7 +296,7 @@ impl PrDetail {
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink)
             .hover(Styled::underline)
-            .tooltip(tip("Open on GitHub"))
+            .tip("Open on GitHub")
             .on_click(move |_, _, cx| cx.open_url(&url))
             .child(format!("#{}", self.reference.number))
             .child(icon("external-link", px(10.), ink))
@@ -537,9 +537,7 @@ impl PrDetail {
                 theme,
             )
             .opacity(0.64)
-            .tooltip(tip(
-                "Resolving conflicts in a thread is not available here yet",
-            ))
+            .tip("Resolving conflicts in a thread is not available here yet")
             .into_any_element(),
             Primary::Merged | Primary::Closed => {
                 let (glyph, ink) = self.state_glyph(theme);
@@ -579,7 +577,7 @@ impl PrDetail {
                 )
                 .when(checkout_open, |b| b.bg(theme.accent))
                 .child(icon("chevron-down", px(14.), theme.muted_foreground).mx(px(-2.)))
-                .tooltip(tip("Check out this pull request"))
+                .tip("Check out this pull request")
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     this.over_trigger = *hovered;
                     cx.notify();
@@ -615,7 +613,7 @@ impl PrDetail {
                         let hover = theme.accent;
                         move |style| style.bg(hover)
                     })
-                    .tooltip(tip("More pull request actions"))
+                    .tip("More pull request actions")
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         this.over_trigger = *hovered;
                         cx.notify();
@@ -1083,7 +1081,7 @@ impl PrDetail {
                             .font_family(MONO_FONT)
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
-                            .tooltip(tip("Copy checkout command"))
+                            .tip("Copy checkout command")
                             .on_click(cx.listener({
                                 let checkout = checkout.clone();
                                 move |this, _, _, cx| {
@@ -1133,7 +1131,7 @@ impl PrDetail {
                                     .truncate()
                                     .cursor_pointer()
                                     .hover(move |style| style.bg(hover))
-                                    .tooltip(tip("Copy pull request branch"))
+                                    .tip("Copy pull request branch")
                                     .on_click(cx.listener({
                                         let head = head.clone();
                                         move |this, _, _, cx| {
@@ -1418,7 +1416,7 @@ impl PrDetail {
                                 .rounded_full()
                                 .when(index > 0, |a| a.ml(px(-6.)))
                                 .when_some(ring, Styled::bg)
-                                .tooltip(tip(label))
+                                .tip(label)
                                 .child(avatar(&login, 16., theme).bg(
                                     crate::settings::widgets::over(theme.muted, theme.background),
                                 ))
@@ -1819,7 +1817,7 @@ impl PrDetail {
                     .when_some(url, |time, url| {
                         time.cursor_pointer()
                             .hover(move |style| style.text_color(hover).underline())
-                            .tooltip(tip("Open comment on host"))
+                            .tip("Open comment on host")
                             .on_click(move |_, _, cx| cx.open_url(&url))
                     })
                     .child(crate::time::relative_ago(at, now)),
@@ -2263,7 +2261,7 @@ impl PrDetail {
                 let border = theme.border;
                 move |style| style.border_color(border)
             })
-            .tooltip(tip("Comment on pull request"))
+            .tip("Comment on pull request")
             .on_click(cx.listener(|this, _, window, cx| {
                 this.composer_open = !this.composer_open;
                 if this.composer_open {

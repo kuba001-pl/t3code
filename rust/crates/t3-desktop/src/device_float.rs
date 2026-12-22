@@ -21,7 +21,7 @@ use crate::device_stream::{DeviceStream, Phase, Status};
 use crate::right_panel::{RightPanel, RightPanelEvent};
 use crate::session::{Page, Session};
 use crate::theme::RADIUS;
-use crate::ui::{icon, theme, tip};
+use crate::ui::{Tipped, icon, theme};
 
 use crate::thread_details::CLEARANCE;
 
@@ -929,7 +929,7 @@ impl DeviceFloat {
                 .rounded(px(6.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
-                .tooltip(tip(label))
+                .tip(label)
                 .child(icon(glyph, px(14.), theme.muted_foreground))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };

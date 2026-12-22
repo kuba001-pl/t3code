@@ -16,7 +16,7 @@ use crate::session::Session;
 use crate::session::rewind::Target;
 use crate::theme::{RADIUS, Theme};
 use crate::time;
-use crate::ui::{icon, theme, tip};
+use crate::ui::{Tipped, icon, theme};
 
 /// The group a message row and its footer share.
 pub const GROUP: &str = "message";
@@ -62,7 +62,7 @@ impl RenderOnce for CopyAction {
         let done = *copied.read(cx);
         let glyph = if done { "check" } else { self.glyph };
         action(self.id, glyph, theme(cx))
-            .tooltip(tip(self.label))
+            .tip(self.label)
             .when(!done, |button| {
                 button.on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(self.text.clone()));
@@ -134,7 +134,7 @@ pub fn user(
                         || (state.thread.read(cx).detail.as_ref())
                             .is_some_and(|detail| detail.activity_run().is_some());
                     let session = session.clone();
-                    let edit = action(id("edit"), "pencil", theme).tooltip(tip("Edit from here"));
+                    let edit = action(id("edit"), "pencil", theme).tip("Edit from here");
                     if busy {
                         edit.opacity(0.64).cursor_default()
                     } else {
@@ -197,7 +197,7 @@ pub fn assistant(
             let session = session.clone();
             let thread = item.base.thread_id.clone();
             action(id("fork"), "git-fork", theme)
-                .tooltip(tip("Fork from this response"))
+                .tip("Fork from this response")
                 .on_click(move |_, _, cx| {
                     session.update(cx, |session, cx| {
                         session.fork_from_run(thread.clone(), run.clone(), cx);
@@ -210,7 +210,7 @@ pub fn assistant(
                 let (session, item) = (session.clone(), item.clone());
                 row.child(
                     action(id("reply"), "reply", theme)
-                        .tooltip(tip("Reply to this response"))
+                        .tip("Reply to this response")
                         .on_click(move |_, _, cx| {
                             let record = crate::reply::record(&item, session.read(cx), cx);
                             if let Some(record) = record {

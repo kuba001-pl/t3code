@@ -13,7 +13,7 @@ use crate::subagents::logic::display_title;
 use crate::subagents::{Header, Subagents};
 use crate::theme::Theme;
 use crate::thread_pane::ThreadPane;
-use crate::ui::{theme, tip};
+use crate::ui::{Tipped, theme};
 
 pub enum SideChatEvent {
     /// A reference to this side chat for the main thread's next message.
@@ -83,7 +83,7 @@ impl SideChatPane {
             .border_color(theme.border.opacity(0.6))
             .child(
                 button("subagent-back", "arrow-left")
-                    .tooltip(tip("Back to subagents"))
+                    .tip("Back to subagents")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SideChatEvent::BackToSubagents))),
             )
             .child(glyph)
@@ -101,7 +101,7 @@ impl SideChatPane {
             .when(listed, |header| {
                 header.child(
                     button("subagent-main", "arrow-up-right")
-                        .tooltip(tip("Open in main view"))
+                        .tip("Open in main view")
                         .on_click(
                             cx.listener(|_, _, _, cx| cx.emit(SideChatEvent::OpenInMainView)),
                         ),
@@ -154,11 +154,11 @@ impl SideChatPane {
                     theme,
                 )
                 .when(!used, |button| button.opacity(0.64))
-                .tooltip(tip(if used {
+                .tip(if used {
                     "Adds this side chat to the main thread's next message."
                 } else {
                     "Available after the first message."
-                }))
+                })
                 .when(used, |button| {
                     button.on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(SideChatEvent::AddToChat(reference.clone()));

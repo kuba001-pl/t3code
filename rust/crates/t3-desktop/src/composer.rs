@@ -38,7 +38,7 @@ use crate::session::{DraftRestored, Outgoing, Selection, SelectionChanged, Sessi
 use crate::settings::widgets::ghost_button;
 use crate::subagents::bar::{BarStatus, bar, is_provider_subagent};
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, Theme, mix};
-use crate::ui::{icon, provider_icon, theme, tip};
+use crate::ui::{Tipped, icon, provider_icon, theme};
 
 /// `text-sm leading-relaxed`.
 const BODY_LINE: gpui_kit::Pixels = px(22.75);
@@ -1411,7 +1411,7 @@ impl Composer {
                 .justify_center()
                 .rounded(RADIUS)
                 .hover(move |style| style.bg(hover))
-                .tooltip(tip("Dismiss question without answering"))
+                .tip("Dismiss question without answering")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.session.update(cx, |session, cx| {
@@ -1598,9 +1598,7 @@ impl Composer {
         let disconnect = (session.long_away && key != session.primary().key).then(|| {
             notice_button("disconnect-server", "Disconnect server", theme)
                 .rounded_tr(RADIUS)
-                .tooltip(tip(
-                    "Hide this server's threads. Switch it on again in Environments.",
-                ))
+                .tip("Hide this server's threads. Switch it on again in Environments.")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.session.update(cx, |session, cx| {
                         session.set_machine_enabled(key, false, cx)
@@ -2409,7 +2407,7 @@ fn notice_dismiss(
         .rounded_tr(px(12.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .tooltip(tip(label))
+        .tip(label)
         .child(icon("x", px(14.), theme.muted_foreground))
 }
 
@@ -2611,7 +2609,7 @@ impl Render for Composer {
                 .when(has_text && can_send, |button| {
                     button.cursor_pointer().hover(move |style| style.bg(hover))
                 })
-                .when_some(blocked, |button, reason| button.tooltip(tip(reason)))
+                .when_some(blocked, |button, reason| button.tip(reason))
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                 .into_any_element()
         };
@@ -2799,10 +2797,10 @@ impl Render for Composer {
                                     .when(open, |chip| chip.bg(hover))
                                     .hover(move |style| style.bg(hover))
                                     .when(!open, |chip| {
-                                        chip.tooltip(tip(format!(
+                                        chip.tip(format!(
                                             "Permissions: {label}. {}",
                                             crate::permissions::description(mode)
-                                        )))
+                                        ))
                                     })
                                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                         let hovered = *hovered;

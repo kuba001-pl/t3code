@@ -17,6 +17,7 @@ use gpui_kit::{
 };
 
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
+use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 
 /// Base UI's default.
@@ -499,11 +500,7 @@ fn card(
                         .size(px(20.))
                         .rounded(px(4.))
                         .cursor_pointer()
-                        .tooltip(crate::ui::tip(if copied {
-                            "Copied error"
-                        } else {
-                            "Copy error"
-                        }))
+                        .tip(if copied { "Copied error" } else { "Copy error" })
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.copy(key, text.clone(), cx)),
                         )

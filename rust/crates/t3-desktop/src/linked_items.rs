@@ -26,7 +26,7 @@ use crate::pull_requests::{RowLines, checks_icon, diff_stat, review_icon, row_li
 use crate::session::{Session, request};
 use crate::settings::widgets;
 use crate::theme::Theme;
-use crate::ui::{host_mark, icon, middle_truncate, theme, tip};
+use crate::ui::{Tipped, host_mark, icon, middle_truncate, theme};
 
 /// A pull request row: the link, how deep it sits in its stack, and on a stack's first row its
 /// kind and size (`PullRequestListLine`).
@@ -209,58 +209,91 @@ fn lines(links: &[Value]) -> Vec<Line> {
         .collect()
 }
 
-/// `ThreadPullRequestsMiniList`, the foot of a thread's hover card.
-pub fn mini_list(links: &[Value], theme: &Theme) -> Option<gpui_kit::Div> {
-    const SHOWN: usize = 8;
+/// Whether several links are the layers of one stack.
+pub fn is_one_chain(links: &[&Value]) -> bool {
+    let links: Vec<Value> = links.iter().copied().cloned().collect();
+    chains(&links).len() == 1
+}
+
+/// `LINKED_ITEMS_PREVIEW_LIMIT`.
+pub const PREVIEW: usize = 8;
+
+/// `ThreadPullRequestMiniListItem`: one line about a pull request.
+pub fn mini_row(
+    number: &Value,
+    title: String,
+    state: Option<&str>,
+    depth: usize,
+    theme: &Theme,
+) -> gpui_kit::Div {
+    let (glyph, tone) = match state {
+        Some(state) => pr_state_glyph(state, theme),
+        None => (pr_state_glyph("open", theme).0, theme.muted_foreground),
+    };
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .pl(px(12. * depth.min(3) as f32))
+        .child(icon(glyph, px(12.), tone))
+        .child(
+            div()
+                .flex_none()
+                .font_family(MONO_FONT)
+                .child(format!("#{number}")),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(theme.foreground.opacity(0.75))
+                .child(title),
+        )
+}
+
+/// The lines of `ThreadPullRequestsMiniList`, each with its pull request's address, and how many
+/// it leaves out.
+pub fn mini_rows(links: &[Value], theme: &Theme) -> (Vec<(String, gpui_kit::Div)>, usize) {
     let lines = lines(links);
-    if lines.is_empty() {
-        return None;
-    }
-    let hidden = lines.len().saturating_sub(SHOWN);
-    let rows = lines.into_iter().take(SHOWN).map(|line| {
+    let hidden = lines.len().saturating_sub(PREVIEW);
+    let rows = lines.into_iter().take(PREVIEW).map(|line| {
         let snapshot = &line.link["snapshot"];
         let state = match text(snapshot, "state") {
-            "open" if snapshot["isDraft"] == Value::Bool(true) => "draft",
-            state => state,
-        };
-        let (glyph, tone) = if state.is_empty() {
-            (pr_state_glyph("open", theme).0, theme.muted_foreground)
-        } else {
-            pr_state_glyph(state, theme)
+            "" => None,
+            "open" if snapshot["isDraft"] == Value::Bool(true) => Some("draft"),
+            state => Some(state),
         };
         let title = snapshot["title"]
             .as_str()
             .unwrap_or_else(|| text(&line.link, "repository"));
-        div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .pl(px(12. * line.depth.min(3) as f32))
-            .child(icon(glyph, px(12.), tone))
-            .child(
-                div()
-                    .flex_none()
-                    .font_family(MONO_FONT)
-                    .child(format!("#{}", line.link["number"])),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme.foreground.opacity(0.75))
-                    .child(title.to_owned()),
-            )
-            .children(line.stack.map(|(native, size)| {
-                let kind = if native { "stack" } else { "chain" };
-                div()
-                    .ml_auto()
-                    .flex_none()
-                    .pl_1()
-                    .text_size(px(10.))
-                    .child(format!("{kind} · {size}"))
-            }))
+        let row = mini_row(
+            &line.link["number"],
+            title.to_owned(),
+            state,
+            line.depth,
+            theme,
+        )
+        .children(line.stack.map(|(native, size)| {
+            let kind = if native { "stack" } else { "chain" };
+            div()
+                .ml_auto()
+                .flex_none()
+                .pl_1()
+                .text_size(px(10.))
+                .child(format!("{kind} · {size}"))
+        }));
+        (text(&line.link, "url").to_owned(), row)
     });
+    (rows.collect(), hidden)
+}
+
+/// `ThreadPullRequestsMiniList`, the foot of a thread's hover card.
+pub fn mini_list(links: &[Value], theme: &Theme) -> Option<gpui_kit::Div> {
+    let (rows, hidden) = mini_rows(links, theme);
+    if rows.is_empty() {
+        return None;
+    }
     Some(
         div()
             .flex()
@@ -271,11 +304,48 @@ pub fn mini_list(links: &[Value], theme: &Theme) -> Option<gpui_kit::Div> {
             .border_t_1()
             .border_color(theme.border.opacity(0.6))
             .text_color(theme.muted_foreground)
-            .children(rows)
+            .children(rows.into_iter().map(|(_, row)| row))
             .when(hidden > 0, |list| {
                 list.child(div().px_1().child(format!("+{hidden} more")))
             }),
     )
+}
+
+/// `LinkedIssueRow` in a badge's hover list, from what the link and its last answer say.
+pub fn issue_preview(
+    index: usize,
+    link: &Value,
+    state: Option<&Value>,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let muted = theme.muted_foreground;
+    let (glyph, tone) = match state {
+        Some(state) => crate::issues::state_glyph(state, theme),
+        None => ("circle-dot", muted),
+    };
+    row_frame(("issue-preview", index), theme)
+        .pl_2()
+        .child(icon(glyph, px(16.), tone))
+        .child(row_lines(
+            RowLines {
+                number: div()
+                    .child(text(link, "displayKey").to_owned())
+                    .into_any_element(),
+                title: text(link, "title").to_owned(),
+                signals: Vec::new(),
+                status: None,
+                meta: vec![
+                    host_mark(text(link, "tracker"), px(12.), muted).into_any_element(),
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(text(link, "scope").to_owned())
+                        .into_any_element(),
+                ],
+                updated: crate::time::relative_ago(text(link, "linkedAt"), crate::time::now()),
+            },
+            theme,
+        ))
 }
 
 pub enum LinkedItemsEvent {
@@ -654,9 +724,9 @@ impl LinkedItems {
                     div()
                         .id(("linked-watch", index))
                         .child(icon("eye", px(14.), theme.foreground))
-                        .tooltip(tip(
+                        .tip(
                             "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts",
-                        ))
+                        )
                         .into_any_element(),
                 );
             }
@@ -689,7 +759,7 @@ impl LinkedItems {
                     .text_color(ink)
                     .child(icon("layers", px(12.), ink))
                     .child(size.to_string())
-                    .tooltip(tip(label))
+                    .tip(label)
                     .into_any_element(),
             );
         }
@@ -706,7 +776,7 @@ impl LinkedItems {
                     .max_w(px(128.))
                     .font_family(MONO_FONT)
                     .child(middle_truncate(repository.clone()))
-                    .tooltip(tip(repository.clone()))
+                    .tip(repository.clone())
                     .into_any_element(),
             );
             meta.push(
@@ -756,10 +826,7 @@ impl LinkedItems {
                     .rounded(px(3.))
                     .bg(theme.background)
                     .child(icon("triangle-alert", px(12.), theme.destructive))
-                    .tooltip(tip(format!(
-                        "Conflicts with {}",
-                        text(snapshot, "baseBranch")
-                    )))
+                    .tip(format!("Conflicts with {}", text(snapshot, "baseBranch")))
             }));
         #[allow(clippy::cast_precision_loss)]
         let indent = px(8. + line.depth.min(3) as f32 * 20.);
@@ -794,7 +861,7 @@ impl LinkedItems {
                     number: div()
                         .id(("linked-number", index))
                         .child(format!("#{number}"))
-                        .tooltip(tip(format!("{source} \u{b7} {linked}")))
+                        .tip(format!("{source} \u{b7} {linked}"))
                         .into_any_element(),
                     title: if known {
                         text(snapshot, "title").to_owned()

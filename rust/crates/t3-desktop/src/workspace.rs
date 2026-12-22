@@ -25,6 +25,7 @@ use crate::thread_details::publish::PublishDialog;
 use crate::thread_details::script_editor::{DeleteScript, ScriptEditor};
 use crate::thread_details::{Placed, Request, ThreadDetails};
 use crate::thread_view::ThreadView;
+use crate::ui::Tipped as _;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{
     CloseRightPanelSurface, CopyReference, NewLocalThread, NewRightPanelSurface, NewScratchThread,
@@ -177,6 +178,14 @@ impl Workspace {
                 let height = view.read(cx).composer_height.get();
                 this.device_float
                     .update(cx, |float, cx| float.set_composer_height(height, cx));
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &branch_toolbar,
+            |this, _, event: &crate::branch_toolbar::OpenIssue, cx| {
+                this.right_panel
+                    .update(cx, |panel, cx| panel.open_issue(&event.0, cx));
             },
         )
         .detach();
@@ -904,6 +913,25 @@ impl Workspace {
                 .right_panel
                 .update(cx, |panel, cx| panel.open_issue(issue, cx)),
             Request::Issue(issue) => cx.open_url(issue["url"].as_str().unwrap_or_default()),
+            Request::OpenThread(thread, intent) => {
+                let event = crate::subagents::OpenSubagent {
+                    thread: thread.clone(),
+                    intent: *intent,
+                };
+                self.right_panel
+                    .update(cx, |panel, cx| panel.open_subagent(&event, cx));
+            }
+            Request::Subagents => self.right_panel.update(cx, |panel, cx| {
+                panel.open(crate::right_panel::Surface::Subagents, cx)
+            }),
+            Request::Automations(task) => {
+                self.open_settings("/settings/scheduled-tasks", window, cx);
+                if let (Some(task), Some(settings)) = (task.clone(), self.settings.clone()) {
+                    settings.update(cx, |settings, cx| {
+                        crate::settings::pages::scheduled_tasks::edit(settings, task, cx);
+                    });
+                }
+            }
             Request::Compose(task) => self
                 .composer
                 .update(cx, |composer, cx| composer.append_task(task, window, cx)),
@@ -1254,7 +1282,7 @@ impl Workspace {
                     .group_hover("sidebar-rail", move |style| style.bg(line)),
             )
             .when(self.sidebar_drag.is_none(), |rail| {
-                rail.tooltip(crate::ui::tip("Drag to resize sidebar"))
+                rail.tip("Drag to resize sidebar")
             })
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,

@@ -21,7 +21,7 @@ use crate::settings::widgets;
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
 use crate::toast::{Kind, Toast, show as toast};
-use crate::ui::{icon, tip};
+use crate::ui::{Tipped, icon};
 
 /// `ENVIRONMENT_NAME_MAX_LENGTH`.
 const NAME_MAX: usize = 64;
@@ -368,7 +368,7 @@ pub(super) fn row(
                     text.text_color(theme.destructive)
                 })
                 .child(subtitle)
-                .tooltip(tip(status_hint(&machine))),
+                .tip(status_hint(&machine)),
         )
         .child(dot())
         .child(fold(&routes, route_count))
@@ -448,7 +448,7 @@ pub(super) fn row(
                                 false,
                                 theme,
                             )
-                            .tooltip(tip(if enabled { "Switch off" } else { "Switch on" }))
+                            .tip(if enabled { "Switch off" } else { "Switch on" })
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.host.update(cx, |host, cx| {
@@ -500,7 +500,7 @@ fn pin(
         .group(group)
         .relative()
         .children(marks)
-        .tooltip(tip(if pinned { "Unpin" } else { "Pin" }))
+        .tip(if pinned { "Unpin" } else { "Pin" })
         .on_click(cx.listener(move |this, _, _, cx| toggle_pin(this, key, cx)))
 }
 
@@ -1009,7 +1009,7 @@ fn routes_list(machine: &Machine, theme: &Theme, cx: &Context<SettingsView>) -> 
                         theme,
                     )
                     .child(icon("x", px(12.), muted))
-                    .tooltip(tip("Remove route"))
+                    .tip("Remove route")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let removed = url.clone();
                         this.confirm(

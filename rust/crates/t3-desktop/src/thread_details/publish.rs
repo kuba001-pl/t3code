@@ -18,7 +18,7 @@ use crate::settings::pages::source_control::option;
 use crate::settings::pages::wizard;
 use crate::settings::widgets;
 use crate::theme::{RADIUS, Theme};
-use crate::ui::{host_mark, icon, theme, tip};
+use crate::ui::{Tipped, host_mark, icon, theme};
 
 /// A host a repository can be created on (`sourceControlClients.definitions`).
 struct Host {
@@ -335,7 +335,7 @@ impl PublishDialog {
                                 .text_color(theme.warning_foreground)
                                 .cursor_pointer()
                                 .child("Setup Required")
-                                .tooltip(tip(reason))
+                                .tip(reason)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     cx.emit(Dismissed);

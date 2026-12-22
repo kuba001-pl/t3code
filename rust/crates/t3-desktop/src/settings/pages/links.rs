@@ -28,7 +28,7 @@ use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
 use crate::toast::{Kind, Toast, show as toast};
-use crate::ui::{icon, tip};
+use crate::ui::{Tipped, icon};
 
 const ADDRESS: &str = "dialog-link-address";
 const CODE: &str = "dialog-link-code";
@@ -313,7 +313,7 @@ fn link_row(
                                 .flex_none()
                                 .rounded_full()
                                 .bg(dot)
-                                .tooltip(tip(status.clone())),
+                                .tip(status.clone()),
                         )
                         .child(
                             div()

@@ -26,7 +26,7 @@ use crate::session::machine::Machine;
 use crate::settings::SettingsView;
 use crate::settings::widgets;
 use crate::theme::Theme;
-use crate::ui::{icon, tip};
+use crate::ui::{Tipped, icon};
 
 const FIND: &str = "environments-map-search";
 const MENU: &str = "environments-map-several";
@@ -684,7 +684,7 @@ fn link_several(
     };
     let source = source.map(|source| graph.nodes[source].id.clone());
     let button = widgets::outline_button(MENU, None, "Link several…", true, theme)
-        .tooltip(tip(SELECT_SEVERAL))
+        .tip(SELECT_SEVERAL)
         .on_click(cx.listener(move |this, _, _, cx| match &source {
             Some(source) => open_several(this, source, cx),
             None => this.toggle_menu(MENU, cx),
@@ -731,7 +731,7 @@ fn help(view: &SettingsView, graph: &Graph, theme: &Theme, cx: &mut Context<Sett
             px(14.),
             theme.muted_foreground,
         ))
-        .tooltip(tip("How to use the map"))
+        .tip("How to use the map")
         .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(HELP, cx)));
     let open = view.open_menu.as_ref().is_some_and(|open| open == HELP);
     let can_link = (1..graph.nodes.len()).any(|node| is_ready(graph, node));
@@ -835,7 +835,7 @@ fn dropped_notice(
             )
             .child(
                 widgets::ghost_button("environments-map-dismiss", Some("x"), None, 24., theme)
-                    .tooltip(tip("Dismiss"))
+                    .tip("Dismiss")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.map.dropped = None;
                         cx.notify();
@@ -1893,7 +1893,7 @@ fn link_handle(scene: &Scene<'_>, node: usize, cx: &Context<SettingsView>) -> An
         .cursor(CursorStyle::Crosshair)
         .occlude()
         .child(icon("plus", scene.n(12.), theme.primary_foreground))
-        .tooltip(tip(format!("Link {} to another machine", item.label)))
+        .tip(format!("Link {} to another machine", item.label))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -2010,7 +2010,7 @@ fn footer(
             .when(enabled, |button| {
                 button.cursor_pointer().hover(move |style| style.bg(hover))
             })
-            .tooltip(tip(hint))
+            .tip(hint)
             .child(icon(name, px(14.), theme.muted_foreground))
     };
     div()

@@ -23,7 +23,7 @@ use crate::session::Session;
 use crate::settings::pages::pairing_link::checkbox;
 use crate::settings::widgets;
 use crate::theme::{RADIUS, Theme};
-use crate::ui::{icon, theme, tip};
+use crate::ui::{Tipped, icon, theme};
 
 pub struct CommitDialog {
     session: Entity<Session>,
@@ -265,7 +265,7 @@ impl CommitDialog {
                                 .truncate()
                                 .text_ellipsis_start()
                                 .when(out, |name| name.text_color(muted))
-                                .tooltip(tip(path.clone()))
+                                .tip(path.clone())
                                 .child(path),
                         )
                         .child(if out {

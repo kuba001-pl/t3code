@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section};
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 use crate::ui::icon;
 
 #[derive(serde::Deserialize)]
@@ -349,9 +350,9 @@ fn conflict_warning(id: &str, labels: &[String], theme: &Theme) -> Option<AnyEle
             .rounded(px(4.))
             .hover(|style| style.bg(theme.warning.opacity(0.1)))
             .child(icon("triangle-alert", px(14.), theme.warning))
-            .tooltip(crate::ui::tip(format!(
+            .tip(format!(
                 "{description} The most recent matching binding wins when both conditions can apply."
-            )))
+            ))
             .into_any_element(),
     )
 }
@@ -575,7 +576,7 @@ pub fn render(
             .w(px(32.))
             .h(px(32.))
             .px_0()
-            .tooltip(crate::ui::tip("Open keybindings.json"))
+            .tip("Open keybindings.json")
             .on_click(move |_, _, cx| {
                 if let Some(path) = &config_path {
                     cx.open_with_system(std::path::Path::new(path));
@@ -589,9 +590,7 @@ pub fn render(
         .justify_center()
         .size(px(20.))
         .child(icon("triangle-alert", px(14.), theme.warning))
-        .tooltip(crate::ui::tip(
-            "The browser may claim some shortcuts first. The desktop app receives them all.",
-        ))
+        .tip("The browser may claim some shortcuts first. The desktop app receives them all.")
         .into_any_element();
     let mut sections = vec![
         widgets::section(
@@ -891,7 +890,7 @@ fn new_row(
     );
     let cancel = widgets::ghost_button("kb-new-cancel", None, None, 28., theme)
         .child(icon("x", px(14.), theme.muted_foreground))
-        .tooltip(crate::ui::tip("Cancel"))
+        .tip("Cancel")
         .on_click(cx.listener(|this, _, _, cx| {
             this.scratch.remove(&draft_key("new"));
             if this
@@ -968,7 +967,7 @@ fn keybinding_row(
         .flex()
         .items_center()
         .gap_2()
-        .tooltip(crate::ui::tip(row.command.clone()))
+        .tip(row.command.clone())
         .child(command_label(&row.command))
         .when(row.source != "Default", |title| {
             title.child(

@@ -26,7 +26,7 @@ use super::connection::{self, TerminalKey};
 use super::pane::{AddSelection, OpenPath, PaneActivated, PaneEnded, TerminalPane};
 use crate::bridge::{self, Pump};
 use crate::session::{Selection, Session};
-use crate::ui::{icon, theme, tip, tip_box};
+use crate::ui::{Tipped, icon, theme, tip_box};
 
 actions!(
     terminal,
@@ -1877,7 +1877,7 @@ impl TerminalDrawer {
                                         .group_hover(group_name, Styled::visible)
                                         .child(icon("x", px(12.), fg)),
                                 )
-                                .tooltip(tip(close_label))
+                                .tip(close_label)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.request_close(

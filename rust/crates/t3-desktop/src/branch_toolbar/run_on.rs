@@ -13,6 +13,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 use super::BranchToolbar;
 use crate::session::Selection;
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 use crate::ui::{icon, middle_truncate, popup};
 
 /// A machine and the project the draft would move to there.
@@ -137,7 +138,7 @@ impl BranchToolbar {
                 icon(if pinned { "pin-filled" } else { "pin" }, px(12.), muted)
                     .hover(move |style| style.text_color(ink)),
             )
-            .tooltip(crate::ui::tip(if pinned { "Unpin" } else { "Pin" }))
+            .tip(if pinned { "Unpin" } else { "Pin" })
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.session.update(cx, |session, cx| {
@@ -248,13 +249,13 @@ impl BranchToolbar {
                                 .child(middle_truncate(label.clone())),
                         )
                     })
-                    .tooltip(crate::ui::tip(label))
+                    .tip(label)
                     .into_any_element(),
             );
         }
         let open = self.run_on.is_open();
         let trigger = Self::control("run-on", glyph, label.clone(), open, compact, theme)
-            .when(!open, |trigger| trigger.tooltip(crate::ui::tip(label)))
+            .when(!open, |trigger| trigger.tip(label))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.over_trigger = *hovered;
                 cx.notify();

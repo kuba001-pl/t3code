@@ -15,6 +15,7 @@ use crate::theme::{Appearance, AppearanceMode, Theme};
 use crate::theme_editor::Session;
 use crate::theme_palette as palette;
 use crate::thread_details::items;
+use crate::ui::Tipped as _;
 
 /// `ThreadDetailsItemsRow`: the card's own item list in a menu.
 fn details_items(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> AnyElement {
@@ -412,7 +413,7 @@ pub(super) fn card_actions(
             .size(px(24.))
             .rounded(px(6.))
             .hover(move |style| style.bg(hover))
-            .tooltip(crate::ui::tip(label))
+            .tip(label)
             .child(crate::ui::icon(glyph, px(14.), ink))
     };
     let duplicate = Session {
@@ -526,11 +527,11 @@ fn theme_card(
                 .size(px(68.))
                 .flex_none()
                 .cursor_pointer()
-                .tooltip(crate::ui::tip(if dark {
+                .tip(if dark {
                     "Use for dark mode only"
                 } else {
                     "Use for light mode only"
-                }))
+                })
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
                     assign(id.clone(), mode, cx);
@@ -1081,7 +1082,7 @@ pub fn render(
             )
             .reset(items::customized(cx).then(|| {
                 widgets::reset_button("thread-details-items-reset", theme)
-                    .tooltip(crate::ui::tip("Reset to default"))
+                    .tip("Reset to default")
                     .on_click(cx.listener(|_, _, _, cx| {
                         items::reset(cx);
                         cx.notify();

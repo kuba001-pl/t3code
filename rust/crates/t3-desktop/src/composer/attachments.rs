@@ -23,7 +23,7 @@ use crate::bridge::{self, Pump};
 use crate::session::{DraftHome, Outgoing, Selection, Session};
 use crate::theme::{RADIUS, Theme};
 use crate::toast::{self, Toast};
-use crate::ui::{icon, theme, tip};
+use crate::ui::{Tipped, icon, theme};
 
 /// `PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES` and `PROVIDER_SEND_TURN_MAX_INPUT_CHARS`.
 const PASTE_THRESHOLD: usize = 32 * 1024;
@@ -1284,11 +1284,11 @@ impl Composer {
                         .hover(move |style| style.bg(hover))
                         .child(icon("paperclip", px(16.), theme.muted_foreground).mt(px(2.)))
                         .when(!open, |button| {
-                            button.tooltip(tip(if local {
+                            button.tip(if local {
                                 "Attach files or a folder"
                             } else {
                                 "Attach files"
-                            }))
+                            })
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_attach_menu(window, cx);
@@ -1513,7 +1513,7 @@ fn tile(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElement 
                 tile_button(format!("retry-{}", file.id), "refresh-cw")
                     .left(px(4.))
                     .bottom(px(4.))
-                    .tooltip(tip(reason.clone()))
+                    .tip(reason.clone())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.start_upload(&retry, window, cx);
@@ -1585,7 +1585,7 @@ fn file_row(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElem
         .children(match &file.upload {
             Upload::Failed(reason) => Some(
                 button(format!("retry-{}", file.id), "refresh-cw")
-                    .tooltip(tip(reason.clone()))
+                    .tip(reason.clone())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.start_upload(&retry, window, cx);
                     })),
@@ -1643,7 +1643,7 @@ pub(super) fn draft_chip(
     crate::chips::attachment_chip(glyph, &attachment.name, suffix, ink)
         .id(gpui_kit::SharedString::from(format!("draft-{id}")))
         .cursor_pointer()
-        .tooltip(tip(attachment.tooltip()))
+        .tip(attachment.tooltip())
         .on_click(move |_, window, cx| {
             let _ = composer.update(cx, |this, cx| this.open_attachment(&id, window, cx));
         })

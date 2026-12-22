@@ -19,7 +19,7 @@ use crate::pr_detail::{self, PrRef, logic};
 use crate::session::{Selection, request};
 use crate::theme::{RADIUS, Theme};
 use crate::toast::{Kind, Toast};
-use crate::ui::{host_mark, host_of_url, icon, popup, tip};
+use crate::ui::{Tipped, host_mark, host_of_url, icon, popup};
 
 const DETAIL_INTERVAL: Duration = Duration::from_secs(600);
 /// `FINDING_LIMIT` and `bounded`'s length.
@@ -592,7 +592,7 @@ impl ThreadDetails {
                 .child(rows::label(label.clone()))
                 .map(|half| match detail.clone() {
                     Some(detail) => half.tooltip(pr_tip(detail, theme.clone())),
-                    None => half.tooltip(tip(label.clone())),
+                    None => half.tip(label.clone()),
                 })
                 .on_click(open)
         };
@@ -755,7 +755,7 @@ impl ThreadDetails {
                         .min_w_0()
                         .truncate()
                         .text_color(theme.foreground)
-                        .tooltip(tip(hint))
+                        .tip(hint)
                         .child(name),
                 )
                 .child(
@@ -898,7 +898,7 @@ impl ThreadDetails {
             .text_color(ink)
             .child(label)
             .children(suffix.map(|name| icon(name, px(12.), ink)))
-            .tooltip(tip(hint))
+            .tip(hint)
             .map(|pill| {
                 if busy {
                     return pill.opacity(0.64);
@@ -1197,9 +1197,9 @@ fn watch_eye(
                 .group_hover(group, |style| style.opacity(1.))
                 .child(icon("eye-off", px(glyph), muted)),
         )
-        .tooltip(tip(
+        .tip(
             "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts. Click to stop.",
-        ))
+        )
 }
 
 /// The row's glass tooltip: title, state, branches, checks and size.

@@ -1,6 +1,6 @@
 //! The notice for a thread's move to a linked machine (`ThreadHandoffBanner.tsx`).
 
-use gpui_kit::{App, Context, InteractiveElement, ParentElement, StatefulInteractiveElement, div};
+use gpui_kit::{App, Context, ParentElement, StatefulInteractiveElement, Styled, div};
 use serde_json::{Value, json};
 
 use super::{Composer, Tint, notice_button, notice_dismiss, notice_row};

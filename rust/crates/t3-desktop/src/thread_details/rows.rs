@@ -43,6 +43,55 @@ pub fn row(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .hover(move |style| style.bg(fill))
 }
 
+/// `ThreadDetailsSection`'s heading, with its controls at the end.
+pub fn heading(title: impl Into<SharedString>, actions: Option<AnyElement>, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .min_h(px(32.))
+        .mb_1()
+        .px(px(10.))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.))
+                .line_height(px(16.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .child(title.into()),
+        )
+        .children(actions)
+}
+
+/// `part="icon"`: a small square control inside a row.
+pub fn action(
+    id: impl Into<ElementId>,
+    glyph: impl IntoElement,
+    enabled: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let fill = hover_fill(theme);
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(24.))
+        .rounded(px(6.))
+        .map(|button| {
+            if enabled {
+                button.cursor_pointer().hover(move |style| style.bg(fill))
+            } else {
+                button.opacity(0.64)
+            }
+        })
+        .child(glyph)
+}
+
 /// A row's text, cut at the end.
 pub fn label(text: impl Into<SharedString>) -> Div {
     div().flex_1().min_w_0().truncate().child(text.into())

@@ -406,6 +406,9 @@ pub struct ThreadDetail {
     /// The provider's own conversations and turns, which decide how far a rewind can go.
     pub provider_threads: Vec<Value>,
     pub provider_turns: Vec<Value>,
+    pub plans: Vec<Value>,
+    pub provider_sessions: Vec<Value>,
+    pub context_transfers: Vec<Value>,
     pub context_handoffs: Vec<Value>,
     pub runtime_requests: Vec<RuntimeRequest>,
     /// `projection.checkpoints` and `checkpointScopes`, for turn diffs (the diff panel).
@@ -448,6 +451,9 @@ impl ThreadDetail {
             attempts: projection.attempts,
             provider_threads: projection.provider_threads,
             provider_turns: projection.provider_turns,
+            plans: projection.plans,
+            provider_sessions: projection.provider_sessions,
+            context_transfers: projection.context_transfers,
             context_handoffs: projection.context_handoffs,
             runtime_requests: projection.runtime_requests,
             checkpoints: projection.checkpoints,
@@ -564,6 +570,11 @@ impl ThreadDetail {
                     | "provider-thread.updated"
                     | "provider-turn.updated"
                     | "context-handoff.updated"
+                    | "plan.updated"
+                    | "provider-session.attached"
+                    | "provider-session.updated"
+                    | "context-transfer.created"
+                    | "context-transfer.updated"
             ) =>
             {
                 if event_type == "provider-thread.updated"
@@ -579,11 +590,29 @@ impl ThreadDetail {
                     "provider-thread.updated" => &mut self.provider_threads,
                     "provider-turn.updated" => &mut self.provider_turns,
                     "context-handoff.updated" => &mut self.context_handoffs,
+                    "plan.updated" => &mut self.plans,
+                    "provider-session.attached" | "provider-session.updated" => {
+                        &mut self.provider_sessions
+                    }
+                    "context-transfer.created" | "context-transfer.updated" => {
+                        &mut self.context_transfers
+                    }
                     _ => &mut self.subagents,
                 };
                 upsert_by(list, payload, |held, new| {
                     held.get("id").is_some() && held.get("id") == new.get("id")
                 });
+                ThreadChange {
+                    rows: RowsChange::None,
+                    meta: true,
+                }
+            }
+            DomainEventBody::Other {
+                event_type,
+                payload,
+            } if event_type == "provider-session.detached" => {
+                let gone = &payload["providerSessionId"];
+                self.provider_sessions.retain(|held| held["id"] != *gone);
                 ThreadChange {
                     rows: RowsChange::None,
                     meta: true,

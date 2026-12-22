@@ -16,6 +16,7 @@ use t3_client::t3_protocol::config::{ProviderStatus, ServerProvider};
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 use crate::ui::icon;
 
 static META: LazyLock<Value> = LazyLock::new(|| {
@@ -554,7 +555,7 @@ pub fn render(
             let foreground = theme.foreground;
             move |style| style.bg(hover).text_color(foreground)
         })
-        .tooltip(crate::ui::tip("Refresh provider status"))
+        .tip("Refresh provider status")
         .child(icon("refresh-cw", px(14.), theme.muted_foreground))
         .child(refresh_label)
         .on_click(cx.listener(|this, _, _, cx| {
@@ -582,7 +583,7 @@ pub fn render(
 
     let add = widgets::ghost_button("providers-add", Some("plus"), None, 24., theme)
         .text_color(theme.muted_foreground)
-        .tooltip(crate::ui::tip("Add provider"))
+        .tip("Add provider")
         .on_click(cx.listener(|this, _, _, cx| super::add_provider::open(this, cx)));
     let header = div()
         .flex()
@@ -1007,7 +1008,7 @@ fn editor(
         let instance = instance.clone();
         actions = actions.child(
             widgets::reset_button(SharedString::from(format!("provider-{id}-reset")), theme)
-                .tooltip(crate::ui::tip("Reset to default"))
+                .tip("Reset to default")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let turns_off =
                         instance_enabled(&instance) && !instance_enabled(&json!({ "driver": driver }));

@@ -20,7 +20,7 @@ use super::{DiffPanel, Entry, Reveal};
 use crate::assets::{MONO_FONT, UI_FONT};
 use crate::highlight::{Palette, Syntax};
 use crate::theme::Theme;
-use crate::ui::{icon, tip};
+use crate::ui::{Tipped, icon};
 
 /// One row of the code view: a patch row, or the boundary that loads the next files.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -448,11 +448,11 @@ impl Snapshot {
                     px(12.),
                     theme.muted_foreground,
                 ))
-                .tooltip(tip(if error {
+                .tip(if error {
                     "Retry loading diff"
                 } else {
                     "This file is too large to show in full. Counts include all changes."
-                }))
+                })
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     if error {
@@ -475,7 +475,7 @@ impl Snapshot {
             .when(!hovered, Styled::invisible)
             .hover(|style| style.bg(theme.accent))
             .child(icon("copy", px(12.), theme.muted_foreground))
-            .tooltip(tip("Copy path"))
+            .tip("Copy path")
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy_path.clone()));
@@ -580,11 +580,11 @@ impl Snapshot {
                                 px(16.),
                                 theme.muted_foreground.opacity(0.8),
                             ))
-                            .tooltip(tip(if collapsed {
+                            .tip(if collapsed {
                                 "Expand diff"
                             } else {
                                 "Collapse diff"
-                            }))
+                            })
                             .on_click({
                                 let panel = panel.clone();
                                 move |_, _, cx| {
@@ -1188,7 +1188,7 @@ pub fn loading_state(label: &'static str, theme: &Theme) -> AnyElement {
         )
         .child(header_skeleton(160., theme))
         .child(header_skeleton(240., theme))
-        .tooltip(tip(label))
+        .tip(label)
         .into_any_element()
 }
 

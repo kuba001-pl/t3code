@@ -134,6 +134,15 @@ pub struct DraftRestored {
 /// The app's session, for renderers that have only `App` (message chips).
 pub struct SessionHandle(pub Entity<Session>);
 
+/// What a thread's pull request badge shows.
+pub struct PrBadge {
+    pub glyph: &'static str,
+    pub tone: gpui_kit::Hsla,
+    pub text: String,
+    /// The one pull request it names; without it the badge opens the list.
+    pub url: Option<String>,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct PrObservation {
     pub state: String,
@@ -1980,6 +1989,85 @@ impl Session {
         Some((glyph, tone, text))
     }
 
+    /// A linked issue's last seen state.
+    pub fn issue_state(&self, link: &Value) -> Option<&Value> {
+        self.issue_states.get(&issue_key(link))?.as_ref()
+    }
+
+    /// `resolveThreadPullRequestBadge`: what stands for a thread's pull requests. `live` also
+    /// counts answers seen this session, and the branch's own pull request without links.
+    pub fn pr_badge(
+        &self,
+        thread: &ThreadShell,
+        live: bool,
+        theme: &crate::theme::Theme,
+    ) -> Option<PrBadge> {
+        use crate::branch_toolbar::pr_state_glyph;
+        let seen = |link: &Value| {
+            let url = link["url"].as_str().filter(|_| live)?;
+            self.observed_prs.get(url)
+        };
+        let mut links: Vec<&Value> = crate::pr_detail::links(thread).collect();
+        if links.is_empty() {
+            let branch = thread.extra.get("branchPullRequest");
+            links.extend(branch.filter(|pr| seen(pr).is_some()));
+        }
+        // An answer seen this session wins over the link's snapshot.
+        let state = |link: &Value| {
+            let (seen, snapshot) = (seen(link), &link["snapshot"]);
+            let state = seen.map(|seen| seen.state.clone());
+            let state = state.or_else(|| snapshot["state"].as_str().map(str::to_owned))?;
+            let draft = seen.and_then(|seen| seen.is_draft);
+            let draft = draft.or_else(|| snapshot["isDraft"].as_bool()) == Some(true);
+            Some(if draft && state == "open" {
+                "draft".to_owned()
+            } else {
+                state
+            })
+        };
+        let first = *links.first()?;
+        if links.len() == 1 {
+            let (glyph, tone) = match state(first) {
+                Some(state) => pr_state_glyph(&state, theme),
+                None => (pr_state_glyph("open", theme).0, theme.muted_foreground),
+            };
+            return Some(PrBadge {
+                glyph,
+                tone,
+                text: first["number"].as_u64().unwrap_or_default().to_string(),
+                url: first["url"].as_str().map(str::to_owned),
+            });
+        }
+        let states: Vec<String> = (links.iter())
+            .map(|link| state(link).unwrap_or_else(|| "open".into()))
+            .collect();
+        let all = |state: &str| states.iter().all(|held| held == state);
+        let overall = if all("draft") {
+            "draft"
+        } else if states
+            .iter()
+            .any(|state| state == "open" || state == "draft")
+        {
+            "open"
+        } else if all("merged") {
+            "merged"
+        } else {
+            "closed"
+        };
+        let (glyph, tone) = pr_state_glyph(overall, theme);
+        let stack = crate::linked_items::is_one_chain(&links);
+        Some(PrBadge {
+            glyph: if stack { "layers" } else { glyph },
+            tone,
+            text: if stack {
+                links.len().to_string()
+            } else {
+                format!("+{}", links.len())
+            },
+            url: None,
+        })
+    }
+
     /// Records a pull request answer (`{url, state, isDraft}`); repaints only on a change.
     pub fn observe_pr(&mut self, pr: &Value, cx: &mut Context<Self>) {
         let (Some(url), Some(state)) = (pr["url"].as_str(), pr["state"].as_str()) else {
@@ -2267,6 +2355,8 @@ where
 pub struct ThreadModel {
     pub thread_id: Option<ThreadId>,
     pub detail: Option<ThreadDetail>,
+    /// Counts changes to anything but the rows' text.
+    pub facts: u64,
     /// What the list shows, derived from `detail`.
     pub timeline: Timeline,
     /// Expanded folds and work groups, by key.
@@ -2297,6 +2387,7 @@ impl ThreadModel {
         Self {
             thread_id: None,
             detail: None,
+            facts: 0,
             timeline: Timeline::default(),
             expanded: HashSet::new(),
             workspace_root: String::new(),
@@ -2330,6 +2421,7 @@ impl ThreadModel {
         self.client = None;
         self.thread_id = None;
         self.detail = None;
+        self.facts += 1;
         self.timeline = Timeline::default();
         self.expanded.clear();
         self.error = None;
@@ -2432,6 +2524,9 @@ impl ThreadModel {
             self.subscribe(cx);
         } else if let Some(detail) = &self.detail {
             self.resume.set(detail.cursor);
+        }
+        if snapshot || change.meta {
+            self.facts += 1;
         }
         if snapshot {
             self.rederive(None, true, cx);

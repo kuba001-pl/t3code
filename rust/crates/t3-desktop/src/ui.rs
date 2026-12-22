@@ -1,5 +1,7 @@
 //! Small shared pieces: icons, buttons and status presentation.
 
+use std::rc::Rc;
+
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Hsla, InteractiveElement, ParentElement, Pixels, SharedString, Styled, Svg,
@@ -294,7 +296,20 @@ fn driver_icon_with(driver: &str, size: Pixels, theme: &Theme, gray: bool) -> gp
 
 /// The web's tooltip-style popover (`PopoverPopup tooltipStyle`): `w-fit rounded-md text-xs
 /// shadow-md/5`, `py-1 px-2`, on the popover surface.
-pub struct Tip(Option<SharedString>);
+pub struct Tip {
+    content: Option<TipContent>,
+    /// The control it belongs to, in the window.
+    control: gpui_kit::Bounds<Pixels>,
+}
+
+#[derive(Clone)]
+struct TipContent {
+    text: SharedString,
+    /// Quieter lines under it.
+    details: Rc<[SharedString]>,
+    /// `side="left"`, this far from the control, instead of above it.
+    left: Option<f32>,
+}
 
 thread_local! {
     static PRESSED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
@@ -311,7 +326,32 @@ impl gpui_kit::Render for Tip {
         _: &mut gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
     ) -> impl gpui_kit::IntoElement {
-        div().children(self.0.clone().map(|text| tip_box(text, theme(cx))))
+        // `side="top"`, centred, and below the control where there is no room above it.
+        let (at, corner, offset) = match self.content.as_ref().and_then(|content| content.left) {
+            Some(gap) => (
+                gpui_kit::Anchor::LeftCenter,
+                gpui_kit::Anchor::RightCenter,
+                gpui_kit::point(px(-gap), px(0.)),
+            ),
+            None => (
+                gpui_kit::Anchor::TopCenter,
+                gpui_kit::Anchor::BottomCenter,
+                gpui_kit::point(px(0.), px(-4.)),
+            ),
+        };
+        gpui_kit::anchored()
+            .attach(self.control, at)
+            .anchor(corner)
+            .offset(offset)
+            .children(self.content.clone().map(|content| {
+                let theme = theme(cx);
+                tip_box(content.text, theme).max_w(px(320.)).children(
+                    content
+                        .details
+                        .iter()
+                        .map(|line| div().text_color(theme.muted_foreground).child(line.clone())),
+                )
+            }))
     }
 }
 
@@ -382,17 +422,49 @@ pub fn thread_card_line(
 /// GPUI's tooltip delay, and a frame.
 const TIP_DELAY: std::time::Duration = std::time::Duration::from_millis(550);
 
-/// `.tooltip(tip("…"))`.
-pub fn tip(
-    text: impl Into<SharedString>,
-) -> impl Fn(&mut gpui_kit::Window, &mut App) -> gpui_kit::AnyView + 'static {
-    let text = text.into();
-    move |_, cx| {
-        // GPUI's delay runs on through a press.
-        let pressed = PRESSED.get().is_some_and(|at| at.elapsed() < TIP_DELAY);
-        let text = (!pressed).then(|| text.clone());
-        gpui_kit::AppContext::new(cx, |_| Tip(text)).into()
+/// `TooltipPopup`: a line about a control, centred over it.
+pub trait Tipped: gpui_kit::StatefulInteractiveElement + ParentElement {
+    fn tip(self, text: impl Into<SharedString>) -> Self {
+        with_tip(
+            self,
+            TipContent {
+                text: text.into(),
+                details: Rc::default(),
+                left: None,
+            },
+        )
     }
+
+    /// A tooltip `gap` to the left of the control, with quieter lines under its first.
+    fn tip_left(self, gap: f32, text: impl Into<SharedString>, details: Vec<String>) -> Self {
+        with_tip(
+            self,
+            TipContent {
+                text: text.into(),
+                details: details.into_iter().map(Into::into).collect(),
+                left: Some(gap),
+            },
+        )
+    }
+}
+
+impl<E: gpui_kit::StatefulInteractiveElement + ParentElement> Tipped for E {}
+
+fn with_tip<E: gpui_kit::StatefulInteractiveElement + ParentElement>(
+    element: E,
+    content: TipContent,
+) -> E {
+    let control = Rc::new(std::cell::Cell::new(gpui_kit::Bounds::default()));
+    let seen = control.clone();
+    let probe = gpui_kit::canvas(move |bounds, _, _| seen.set(bounds), |_, (), _, _| {});
+    element
+        .child(probe.absolute().inset_0())
+        .tooltip(move |_, cx| {
+            // GPUI's delay runs on through a press.
+            let pressed = PRESSED.get().is_some_and(|at| at.elapsed() < TIP_DELAY);
+            let (content, control) = ((!pressed).then(|| content.clone()), control.get());
+            gpui_kit::AppContext::new(cx, |_| Tip { content, control }).into()
+        })
 }
 
 /// `topbar-scroll-fade`: what scrolls away under a header fades out over its last 24px. The
@@ -704,7 +776,7 @@ struct ResizeState {
     height: Option<f32>,
     /// The pointer's y and the field's height when the drag began.
     drag: Option<(f32, f32)>,
-    measured: std::rc::Rc<std::cell::Cell<f32>>,
+    measured: Rc<std::cell::Cell<f32>>,
 }
 
 const GRIP: Pixels = px(15.);
