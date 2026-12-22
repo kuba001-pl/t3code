@@ -18,7 +18,7 @@ use super::codex_subagents::{Parent, Registry, Tag};
 use super::mcp::McpLease;
 use super::{
     Event, ProviderError, Providers, RunStartContext, Writer, begin_run, canonical_session,
-    checkpoint_effects, failed, finalize, instance_config, lock, run_settled, session_events,
+    checkpoint_effects, failed, finalize, instance_entry, lock, run_settled, session_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::mcp::sessions::McpProviderSessionConfig;
@@ -92,7 +92,8 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
 }
 
-pub fn launch(config: &Value) -> Launch {
+pub fn launch(instance: &Value) -> Launch {
+    let config = &instance["config"];
     let binary = str_field(config, "binaryPath")
         .filter(|path| !path.trim().is_empty())
         .unwrap_or("codex")
@@ -109,10 +110,11 @@ pub fn launch(config: &Value) -> Launch {
             .map(str::to_owned),
     );
     // Codex records the originator at spawn; the shared model cache depends on it.
-    let mut env = vec![(
+    let mut env = super::acp_flavor::instance_env(instance);
+    env.push((
         "CODEX_INTERNAL_ORIGINATOR_OVERRIDE".to_owned(),
         CLIENT_NAME.to_owned(),
-    )];
+    ));
     if let Some(home) = str_field(config, "homePath").filter(|path| !path.trim().is_empty()) {
         env.push(("CODEX_HOME".to_owned(), expand_home(home)));
     }
@@ -844,7 +846,7 @@ pub(crate) async fn open_session(
         *lock(&session.last_activity) = tokio::time::Instant::now();
         return Ok(session.clone());
     }
-    let launch = launch(&instance_config(providers.engine(), instance_id));
+    let launch = launch(&instance_entry(&providers.engine().config, instance_id));
     let server_cwd = providers.engine().config.cwd.clone();
     let (client, mut inbound) = AcpClient::spawn_with(&Spawn {
         command: &launch.binary,

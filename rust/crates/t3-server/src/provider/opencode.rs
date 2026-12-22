@@ -353,11 +353,7 @@ fn agent_feedback(providers: &Providers) -> String {
 }
 
 fn instance(providers: &Providers, instance_id: &str) -> Value {
-    crate::server_config::read_settings(&providers.engine().config.settings_path())
-        .get("providerInstances")
-        .and_then(|instances| instances.get(instance_id))
-        .cloned()
-        .unwrap_or(Value::Null)
+    super::instance_entry(&providers.engine().config, instance_id)
 }
 
 fn host_cwd() -> std::path::PathBuf {

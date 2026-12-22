@@ -69,13 +69,8 @@ fn home() -> PathBuf {
 impl ClaudeAuth {
     pub fn new(instance_id: &str, entry: &Value, status: Arc<Status>) -> Self {
         let config = &entry["config"];
-        let mut config_for_launch = config.clone();
-        if entry["enabled"] == false {
-            config_for_launch["enabled"] = json!(false);
-        }
-        let launch = super::claude::launch_base(&config_for_launch);
+        let launch = super::claude::launch_base(entry);
         let mut env = vec![("CLAUDE_CODE_ENTRYPOINT".to_owned(), "t3-code".to_owned())];
-        env.extend(super::acp_flavor::instance_env(entry));
         env.extend(launch.env);
         let config_dir = env
             .iter()

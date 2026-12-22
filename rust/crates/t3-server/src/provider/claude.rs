@@ -20,7 +20,7 @@ use super::mcp::McpLease;
 use super::stream_json::StreamJsonClient;
 use super::{
     ProviderError, Providers, RunStartContext, Started, Writer, begin_run, canonical_session,
-    checkpoint_effects, failed, finalize, instance_config, lock, run_settled, session_events,
+    checkpoint_effects, failed, finalize, instance_entry, lock, run_settled, session_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::mcp::sessions::McpProviderSessionConfig;
@@ -76,12 +76,13 @@ pub struct Launch {
     pub launch_args: Vec<String>,
 }
 
-pub fn launch_base(config: &Value) -> Launch {
+pub fn launch_base(instance: &Value) -> Launch {
+    let config = &instance["config"];
     let binary = str_field(config, "binaryPath")
         .filter(|path| !path.trim().is_empty())
         .unwrap_or("claude")
         .to_owned();
-    let mut env = Vec::new();
+    let mut env = super::acp_flavor::instance_env(instance);
     if let Some(home) = str_field(config, "homePath").filter(|path| !path.trim().is_empty()) {
         env.push((
             "CLAUDE_CONFIG_DIR".to_owned(),
@@ -91,6 +92,7 @@ pub fn launch_base(config: &Value) -> Launch {
     // Claude Code reads its entrypoint from the process env, not its settings `env`, so a
     // settings override is applied here (`mergeClaudeProcessEnvironment`).
     if config["enabled"] != false
+        && instance["enabled"] != false
         && let Some(entrypoint) = settings_entrypoint(&env)
     {
         env.push(("CLAUDE_CODE_ENTRYPOINT".to_owned(), entrypoint));
@@ -388,6 +390,9 @@ pub struct ClaudeSession {
     waits: Mutex<Vec<WaitRequest>>,
     wait_ready: tokio::sync::Notify,
     cwd: String,
+    /// Where the CLI's commands write their output, and the ones being read (`taskOutputTails`).
+    output_root: PathBuf,
+    tails: Mutex<super::claude_output_tail::Tails>,
     /// The permission mode the CLI was launched in, and the one its first `init` reported.
     requested_mode: &'static str,
     opened_mode: Mutex<Option<String>>,
@@ -881,7 +886,10 @@ async fn open_session(
     reported: Option<&'static str>,
     applied_title: Option<String>,
 ) -> Result<Arc<ClaudeSession>, ProviderError> {
-    let base = launch_base(&instance_config(providers.engine(), start.instance_id()));
+    let base = launch_base(&instance_entry(
+        &providers.engine().config,
+        start.instance_id(),
+    ));
     let open_phase = if resume { "resume" } else { "launch" };
     let write = |phase| {
         providers.engine().write(
@@ -1053,6 +1061,8 @@ async fn open_session(
         waits: Mutex::new(Vec::new()),
         wait_ready: tokio::sync::Notify::new(),
         cwd: start.cwd.clone(),
+        output_root: super::claude_output_tail::output_root(&base.env, &start.cwd),
+        tails: Mutex::default(),
         requested_mode: permission_mode(&start.runtime_mode, &start.interaction_mode),
         opened_mode: Mutex::new(None),
         applied_title: Mutex::new(applied_title),
@@ -1070,7 +1080,10 @@ fn fork_session(
     let source_native = str_field(&source["nativeThreadRef"], "nativeId").ok_or_else(|| {
         format!("Provider thread {source_id} is missing a native Claude session id.")
     })?;
-    let base = launch_base(&instance_config(providers.engine(), start.instance_id()));
+    let base = launch_base(&instance_entry(
+        &providers.engine().config,
+        start.instance_id(),
+    ));
     let config_dir =
         super::claude_fork::config_dir(&base.env).ok_or("Claude has no config directory.")?;
     let recorded = fork_up_to_message_id(fork)?;
@@ -1406,7 +1419,7 @@ pub(crate) async fn start_turn(
     turn.outcome.compact_command =
         start.attachments.is_empty() && start.raw_text.trim().to_lowercase() == "/compact";
     turn.outcome.signed_out = {
-        let base = launch_base(&instance_config(providers.engine(), &instance_id));
+        let base = launch_base(&instance_entry(&providers.engine().config, &instance_id));
         let config_dir = base
             .env
             .iter()
@@ -1546,8 +1559,8 @@ fn auto_fallback_notice(
     {
         return None;
     }
-    let base = launch_base(&instance_config(
-        providers.engine(),
+    let base = launch_base(&instance_entry(
+        &providers.engine().config,
         session.payload["providerInstanceId"]
             .as_str()
             .unwrap_or_default(),
@@ -1601,6 +1614,57 @@ impl ClaudeSession {
             }
         }
         frame
+    }
+
+    /// A tool result ends its command's tail, after a last read.
+    async fn end_tails(&self, message: &Value) {
+        if message["type"] != "user" || lock(&self.tails).is_empty() {
+            return;
+        }
+        let results: Vec<&str> = message["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["tool_use_id"].as_str())
+            .collect();
+        let ending = lock(&self.tails).take(|id| results.contains(&id));
+        ending.finish().await;
+    }
+
+    /// Follows a foreground command's output file from its `task_started` until it settles.
+    async fn tail_output(&self, providers: &Providers, turn: &ClaudeTurn, message: &Value) {
+        self.end_tails(message).await;
+        // Older Claude Code builds omit `is_backgrounded` on foreground calls.
+        if message["type"] != "system"
+            || message["subtype"] != "task_started"
+            || message["task_type"] != "local_bash"
+            || message["is_backgrounded"] == true
+        {
+            return;
+        }
+        let (Some(call), Some(task), Some(session_id)) = (
+            str_field(message, "tool_use_id"),
+            str_field(message, "task_id"),
+            str_field(message, "session_id"),
+        ) else {
+            return;
+        };
+        let Some(thread_id) = turn.command_thread(call) else {
+            return;
+        };
+        let mut tails = lock(&self.tails);
+        if tails.has(call) {
+            return;
+        }
+        let hub = providers.command_output.clone();
+        let item_id = claude_adapter::turn_item_id(call);
+        tails.start(
+            call,
+            self.output_root.clone(),
+            session_id,
+            task,
+            move |chunk| hub.append(&thread_id, &item_id, chunk),
+        );
     }
 
     /// `hasPendingBackgroundWork`: this process ends its shells and subagents with it.
@@ -1919,6 +1983,7 @@ async fn run_turn(
                     }
                 };
                 turn.watch_request(&message, active.prompt_uuid.as_deref());
+                session.tail_output(&providers, &turn, &message).await;
                 match message["type"].as_str() {
                     // A task notification's own result ends no user turn; one that took turns
                     // answered the notification, so its reports are spent.
@@ -2123,6 +2188,8 @@ async fn run_turn(
         }
     };
     drop(inbound);
+    let ending = lock(&session.tails).take(|id| !turn.runs_in_subagent(id));
+    ending.finish().await;
     let (status, result, ledger) = match (result, held_result) {
         (None, Some((held, held_ledger))) if status != "interrupted" => {
             failure = None;
@@ -2440,6 +2507,7 @@ fn read_between_turns(
                 break;
             };
             let message = session.arrived(&providers, message);
+            session.end_tails(&message).await;
             if message["type"] == "prompt_suggestion" {
                 let text = message["suggestion"].as_str().unwrap_or_default().trim();
                 if suggest && !text.is_empty() && lock(&session.active).is_none() {

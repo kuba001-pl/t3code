@@ -378,12 +378,7 @@ impl Status {
         {
             return;
         }
-        let settings = read_settings(&self.config.settings_path());
-        let instance = settings
-            .get("providerInstances")
-            .and_then(|instances| instances.get(instance_id))
-            .cloned()
-            .unwrap_or(Value::Null);
+        let instance = super::instance_entry(&self.config, instance_id);
         let key = super::cursor_auth::api_key(&self.config.secrets_dir(), instance_id, &instance);
         snapshot["usageLimits"] =
             super::status_cursor::usage_limits(&instance, key.as_deref()).await;
@@ -429,11 +424,14 @@ impl Status {
         let caches = self.config.caches_dir();
         let _ = std::fs::create_dir_all(&caches);
         let placeholders = server_config::read_providers(Path::new("/nonexistent"), &settings);
-        let configured = settings
-            .get("providerInstances")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
+        let configured = {
+            let mut hydrated = settings.clone();
+            super::hydrate_settings(&self.config, &mut hydrated);
+            match hydrated.remove("providerInstances") {
+                Some(Value::Object(instances)) => instances,
+                _ => Map::new(),
+            }
+        };
         let enable_checks = settings
             .get("enableProviderUpdateChecks")
             .and_then(Value::as_bool)
@@ -598,9 +596,9 @@ async fn probe_instance(
     }
     let probed = tokio::time::timeout(PROBE_TIMEOUT, async {
         match driver.as_str() {
-            "codex" => probe_codex(config, cwd).await,
-            "claudeAgent" => probe_claude(config, cwd).await,
-            "acpRegistry" if runnable(&driver, config) => probe_acp(config, cwd).await,
+            "codex" => probe_codex(instance, cwd).await,
+            "claudeAgent" => probe_claude(instance, cwd).await,
+            "acpRegistry" if runnable(&driver, config) => probe_acp(instance, cwd).await,
             "fx" => super::status_flavors::probe_fx(instance, cwd).await,
             "kiro" => super::status_flavors::probe_kiro(instance, cwd).await,
             "pi" => super::status_pi::probe_pi(instance, cwd).await,
@@ -1044,8 +1042,8 @@ fn codex_usage_window(id: &str, window: &Value) -> Option<Value> {
     Some(entry)
 }
 
-async fn probe_codex(config: &Value, cwd: &Path) -> Value {
-    let mut launch = codex::launch(config);
+async fn probe_codex(instance: &Value, cwd: &Path) -> Value {
+    let mut launch = codex::launch(instance);
     launch
         .env
         .push((PROBE_ENV.0.to_owned(), PROBE_ENV.1.to_owned()));
@@ -1624,8 +1622,8 @@ fn claude_reported_models(catalog: &[Value], reported: &[Value]) -> Vec<Value> {
     models
 }
 
-async fn probe_claude(config: &Value, cwd: &Path) -> Value {
-    let launch = claude::launch_base(config);
+async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
+    let launch = claude::launch_base(instance);
     // `mergeClaudeProcessEnvironment`: every Claude process carries T3's entrypoint unless the
     // user's Claude settings name another (already in `launch.env`, which wins).
     let mut version_env = vec![("CLAUDE_CODE_ENTRYPOINT".to_owned(), "t3-code".to_owned())];
@@ -1949,7 +1947,10 @@ fn acp_discovered_models(setup: &Value) -> Vec<Value> {
 
 /// A local ACP Registry agent's status (`checkAcpRegistryProviderStatus`): a test session in the
 /// server's folder.
-async fn probe_acp(config: &Value, cwd: &Path) -> Value {
+async fn probe_acp(instance: &Value, cwd: &Path) -> Value {
+    let config = &instance["config"];
+    let mut env = super::acp_flavor::instance_env(instance);
+    env.push((PROBE_ENV.0.to_owned(), PROBE_ENV.1.to_owned()));
     let command = str_field(config, "commandPath").unwrap_or_default();
     let args: Vec<String> = config["commandArgs"]
         .as_array()
@@ -1961,7 +1962,7 @@ async fn probe_acp(config: &Value, cwd: &Path) -> Value {
         command,
         args: &args,
         cwd,
-        env: vec![(PROBE_ENV.0.to_owned(), PROBE_ENV.1.to_owned())],
+        env,
         env_remove: Vec::new(),
         jsonrpc_member: true,
         log_label: "acp agent",

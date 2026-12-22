@@ -668,12 +668,7 @@ async fn open_session(
     start: &RunStartContext,
     provider_session_id: &str,
 ) -> Result<Arc<PiSession>, ProviderError> {
-    let settings = crate::server_config::read_settings(&providers.engine().config.settings_path());
-    let instance = settings
-        .get("providerInstances")
-        .and_then(|instances| instances.get(start.instance_id()))
-        .cloned()
-        .unwrap_or(Value::Null);
+    let instance = super::instance_entry(&providers.engine().config, start.instance_id());
     let config = &instance["config"];
     if start.interaction_mode == "plan" {
         return Err(failed("Pi does not support dedicated Plan mode"));

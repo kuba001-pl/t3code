@@ -658,6 +658,22 @@ impl ClaudeTurn {
             .instance(Some(&self.ctx.instance_id))
     }
 
+    /// The thread showing an open command, whose live output can be followed.
+    pub(crate) fn command_thread(&self, tool_use_id: &str) -> Option<String> {
+        let tool = self.tools.get(tool_use_id)?;
+        (!tool.completed && classify(&tool.name).0 == "command_execution").then(|| {
+            tool.child
+                .as_ref()
+                .map_or_else(|| self.ctx.thread_id.clone(), |(thread, _)| thread.clone())
+        })
+    }
+
+    pub(crate) fn runs_in_subagent(&self, tool_use_id: &str) -> bool {
+        self.tools
+            .get(tool_use_id)
+            .is_some_and(|tool| tool.child.is_some())
+    }
+
     pub fn provider_turn(&self) -> Value {
         let mut turn = json!({
             "id": self.ctx.provider_turn_id(),

@@ -29,11 +29,7 @@ pub(crate) fn instance(providers: &Providers, instance_id: &str) -> Option<(Stri
     if placeholder["availability"] == "unavailable" {
         return None;
     }
-    let entry = settings
-        .get("providerInstances")
-        .and_then(|instances| instances.get(instance_id))
-        .cloned()
-        .unwrap_or(Value::Null);
+    let entry = super::instance_entry(&providers.engine().config, instance_id);
     Some((
         str_field(placeholder, "driver")
             .unwrap_or_default()

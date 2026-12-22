@@ -30,6 +30,7 @@ mod claude_echo;
 mod claude_fork;
 mod claude_modes;
 mod claude_outcome;
+mod claude_output_tail;
 mod claude_roster;
 mod claude_subagents;
 mod claude_tools;
@@ -660,15 +661,35 @@ pub(crate) fn session_events(
         .collect()
 }
 
-/// A provider instance's `config` from `settings.json`.
-pub(crate) fn instance_config(engine: &Engine, instance_id: &str) -> Value {
-    let settings = read_settings(&engine.config.settings_path());
-    settings
-        .get("providerInstances")
-        .and_then(|instances| instances.get(instance_id))
-        .and_then(|instance| instance.get("config"))
-        .cloned()
-        .unwrap_or(Value::Null)
+/// Replaces the credential markers in `settings` with the stored secrets, for a provider launch.
+pub(crate) fn hydrate_settings(
+    config: &crate::config::ServerConfig,
+    settings: &mut Map<String, Value>,
+) {
+    let store = crate::secrets::SecretStore::new(config.secrets_dir());
+    crate::host::settings_secrets::hydrate(settings, &|name| {
+        store
+            .get(name)
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+    });
+}
+
+/// A provider instance's entry in `settings.json`, with its saved credentials read back.
+pub(crate) fn instance_entry(config: &crate::config::ServerConfig, instance_id: &str) -> Value {
+    let mut settings = read_settings(&config.settings_path());
+    let Some(entry) = settings
+        .get_mut("providerInstances")
+        .and_then(|instances| instances.get_mut(instance_id))
+        .map(Value::take)
+    else {
+        return Value::Null;
+    };
+    let mut only = Map::new();
+    only.insert("providerInstances".into(), json!({ instance_id: entry }));
+    hydrate_settings(config, &mut only);
+    only["providerInstances"][instance_id].take()
 }
 
 /// What finalization restores for an ACP turn: the snapshots the run started from.
@@ -721,12 +742,7 @@ impl Providers {
 
     /// The ACP flavor for a provider instance.
     fn flavor(&self, driver: &str, instance_id: &str) -> Result<acp_flavor::Flavor, ProviderError> {
-        let settings = read_settings(&self.engine.config.settings_path());
-        let instance = settings
-            .get("providerInstances")
-            .and_then(|instances| instances.get(instance_id))
-            .cloned()
-            .unwrap_or(Value::Null);
+        let instance = instance_entry(&self.engine.config, instance_id);
         acp_flavor::Flavor::for_instance(driver, instance_id, &instance).map_err(failed)
     }
 

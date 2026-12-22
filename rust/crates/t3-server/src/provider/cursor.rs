@@ -377,11 +377,7 @@ async fn close_agent(pool: &WorkerPool, live: &LiveAgent) {
 
 /// The instance's settings entry.
 fn instance(providers: &Providers, instance_id: &str) -> Value {
-    crate::server_config::read_settings(&providers.engine().config.settings_path())
-        .get("providerInstances")
-        .and_then(|instances| instances.get(instance_id))
-        .cloned()
-        .unwrap_or(Value::Null)
+    super::instance_entry(&providers.engine().config, instance_id)
 }
 
 /// A variable of the instance's environment over the server's

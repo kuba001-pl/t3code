@@ -299,11 +299,7 @@ impl MuseSession {
 
 /// The instance's settings entry.
 fn instance(providers: &Providers, instance_id: &str) -> Value {
-    crate::server_config::read_settings(&providers.engine().config.settings_path())
-        .get("providerInstances")
-        .and_then(|instances| instances.get(instance_id))
-        .cloned()
-        .unwrap_or(Value::Null)
+    super::instance_entry(&providers.engine().config, instance_id)
 }
 
 /// The instance's model catalog: the models its last status probe found.
