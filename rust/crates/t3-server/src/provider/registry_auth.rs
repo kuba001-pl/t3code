@@ -204,7 +204,13 @@ impl RegistryAuth {
         self.initialize_on(&agent.client).await
     }
 
-    async fn on_changed(&self) {
+    async fn on_changed(&self, authenticated: bool) {
+        let caches = self.config.caches_dir();
+        super::acp_sign_in::Confirmed::of(&caches, &self.instance_id, &self.instance)
+            .set(authenticated);
+        if !authenticated {
+            super::status_acp::forget_learned(&caches, &self.instance_id);
+        }
         self.status.refresh_only(Some(&self.instance_id)).await;
     }
 
@@ -301,7 +307,7 @@ impl RegistryAuth {
                 )
             })?;
         }
-        self.on_changed().await;
+        self.on_changed(true).await;
         Ok(())
     }
 
@@ -537,7 +543,7 @@ impl RegistryAuth {
                 ));
             }
         }
-        self.on_changed().await;
+        self.on_changed(false).await;
         Ok(())
     }
 }

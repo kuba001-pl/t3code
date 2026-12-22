@@ -536,9 +536,8 @@ fn describe(report: Report, instance: &Value) -> Value {
     let mut message = None;
     let mut auth = json!({"status": "unauthenticated"});
     if signed_out {
-        let home = str_field(&instance["config"], "homePath").filter(|home| !home.is_empty());
-        let home = home.map(|home| {
-            let path = json!(codex::expand_home(home));
+        let home = super::codex_home::Layout::of(instance).effective.map(|home| {
+            let path = json!(home.to_string_lossy());
             format!(" with CODEX_HOME set to {path}")
         });
         message = Some(format!(

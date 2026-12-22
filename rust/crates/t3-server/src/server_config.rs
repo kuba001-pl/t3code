@@ -173,7 +173,11 @@ pub fn read_providers(caches_dir: &Path, settings: &Map<String, Value>) -> Vec<V
                 .to_owned();
             let blocked = managed_policy::disallowed_driver(&driver).or_else(|| {
                 let instance = instance.filter(|_| enabled)?;
-                crate::provider::secret_references::blocked(settings, instance)
+                crate::provider::secret_references::blocked(settings, instance).or_else(|| {
+                    (driver == "codex")
+                        .then(|| crate::provider::codex_home::blocked(instance))
+                        .flatten()
+                })
             });
             if let Some(reason) = blocked {
                 let name = instance

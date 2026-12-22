@@ -8,7 +8,8 @@ use tokio::sync::mpsc;
 
 use super::acp::{AcpClient, AcpError, Inbound, Spawn};
 use super::acp_flavor::instance_env;
-use super::codex::{CLIENT_NAME, expand_home};
+use super::codex::CLIENT_NAME;
+use super::codex_home::Layout;
 use super::pi_launch::tokenize_cli_args;
 use crate::orchestration::str_field;
 
@@ -33,8 +34,13 @@ pub(super) fn configured_args(instance: &Value) -> Vec<String> {
         .map(|(_, args)| args)
         .or_else(|| std::env::var(ARGS_VARIABLE).ok())
         .filter(|args| !args.trim().is_empty());
+    if let Some(variable) = variable {
+        return tokenize_cli_args(&variable);
+    }
     let configured = str_field(&instance["config"], "launchArgs").unwrap_or_default();
-    tokenize_cli_args(variable.as_deref().unwrap_or(configured))
+    let mut args = Layout::of(instance).launch_args();
+    args.extend(tokenize_cli_args(configured));
+    args
 }
 
 /// `makeCodexAppServerSpawnCommand`.
@@ -53,8 +59,8 @@ pub fn launch(instance: &Value) -> Launch {
     if !env.iter().any(|(name, _)| name == ORIGINATOR) && std::env::var_os(ORIGINATOR).is_none() {
         env.push((ORIGINATOR.to_owned(), CLIENT_NAME.to_owned()));
     }
-    if let Some(home) = str_field(config, "homePath").filter(|path| !path.trim().is_empty()) {
-        env.push(("CODEX_HOME".to_owned(), expand_home(home)));
+    if let Some(home) = Layout::of(instance).effective {
+        env.push(("CODEX_HOME".to_owned(), home.display().to_string()));
     }
     Launch { binary, args, env }
 }

@@ -142,24 +142,27 @@ pub fn apply_presentation(provider: &mut Value, instance_id: &str, driver: &str)
 
 /// The key two instances share when one can resume the other's native threads
 /// (`continuationIdentity.continuationKey`): one Codex or Claude home, else the instance itself.
-pub fn continuation_group_key(driver: &str, instance_id: &str, config: &Value) -> String {
-    let home_setting = str_field(config, "homePath")
-        .map(str::trim)
-        .filter(|path| !path.is_empty());
+pub fn continuation_group_key(driver: &str, instance_id: &str, instance: &Value) -> String {
     match driver {
-        "codex" => format!(
-            "codex:home:{}",
-            codex::expand_home(home_setting.unwrap_or("~/.codex"))
-        ),
+        "codex" => {
+            let home = super::codex_home::Layout::of(instance).shared;
+            format!("codex:home:{}", home.display())
+        }
         "claudeAgent" => {
-            let home = match home_setting {
-                Some(path) => codex::expand_home(path),
-                None => std::env::var("CLAUDE_CONFIG_DIR")
-                    .ok()
-                    .map(|dir| dir.trim().to_owned())
-                    .filter(|dir| !dir.is_empty())
-                    .unwrap_or_else(|| codex::expand_home("~/.claude")),
-            };
+            let home = str_field(&instance["config"], "homePath")
+                .map(|path| path.trim().to_owned())
+                .filter(|path| !path.is_empty())
+                .or_else(|| {
+                    super::acp_flavor::instance_env(instance)
+                        .into_iter()
+                        .rev()
+                        .find(|(name, _)| name == "CLAUDE_CONFIG_DIR")
+                        .map(|(_, dir)| dir)
+                        .or_else(|| std::env::var("CLAUDE_CONFIG_DIR").ok())
+                        .map(|dir| dir.trim().to_owned())
+                })
+                .filter(|path| !path.is_empty());
+            let home = codex::expand_home(home.as_deref().unwrap_or("~/.claude"));
             // Two instances reaching one home through a symlink share sessions.
             let home = std::fs::canonicalize(&home).map_or(home, |path| path.display().to_string());
             format!("claude:home:{home}")
@@ -171,24 +174,26 @@ pub fn continuation_group_key(driver: &str, instance_id: &str, config: &Value) -
 /// What a driver's initial snapshot carries before any probe (`makePending*Provider`,
 /// `buildInitial*ProviderSnapshot`), beyond the presentation.
 pub fn apply_placeholder(provider: &mut Value, driver: &str, instance: Option<&Value>) {
-    let config = instance.map_or(&Value::Null, |instance| &instance["config"]);
+    let instance = instance.unwrap_or(&Value::Null);
+    let config = &instance["config"];
     stamp_setup(provider, driver, config);
     match driver {
         "codex" => {
             provider["continuation"] =
-                json!({"groupKey": continuation_group_key(driver, "codex", config)});
+                json!({"groupKey": continuation_group_key(driver, "codex", instance)});
             if provider["models"].as_array().is_some_and(Vec::is_empty) {
                 provider["models"] = json!(status_codex::with_custom(Vec::new(), config));
             }
         }
         "claudeAgent" => {
             provider["continuation"] =
-                json!({"groupKey": continuation_group_key(driver, "claudeAgent", config)});
+                json!({"groupKey": continuation_group_key(driver, "claudeAgent", instance)});
             if provider["models"].as_array().is_some_and(Vec::is_empty) {
                 provider["models"] = json!(claude_catalog::all_models(config));
             }
         }
-        "cursor" => super::status_cursor::initial(provider, instance),
+        "cursor" => super::status_cursor::initial(provider, Some(instance)),
+        "acpRegistry" => super::status_acp::initial(provider, instance),
         "antigravity" => {
             provider["auth"]["type"] = json!("oauth-personal");
             provider["workspaceSnapshots"] = json!([]);
@@ -508,6 +513,21 @@ impl Status {
         };
         if let Some(usage) = usage_update(&snapshot["usageLimits"], windows) {
             snapshot["usageLimits"] = usage;
+            self.shared.write(instance_id, &snapshot);
+        }
+    }
+
+    /// Changes an instance's snapshot by what its running session reports.
+    pub(super) fn report_session(&self, instance_id: &str, change: impl FnOnce(&mut Value, &Path)) {
+        let caches = self.config.caches_dir();
+        let state = self.shared.instance(instance_id);
+        let _snapshot = super::lock(&state.enrichment);
+        let Some(known) = cached_snapshot(&caches, instance_id) else {
+            return;
+        };
+        let mut snapshot = known.clone();
+        change(&mut snapshot, &caches);
+        if snapshot != known {
             self.shared.write(instance_id, &snapshot);
         }
     }
@@ -1364,15 +1384,9 @@ async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
         "setup".into(),
         json!({"canAuthenticate": true, "canInstall": false}),
     );
-    let home = launch
-        .env
-        .iter()
-        .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
-        .map(|(_, v)| v.clone())
-        .unwrap_or_else(|| codex::expand_home("~/.claude"));
     fields.insert(
         "continuation".into(),
-        json!({"groupKey": format!("claude:home:{home}")}),
+        json!({"groupKey": continuation_group_key("claudeAgent", "claudeAgent", instance)}),
     );
     let required = claude_catalog::update_required_models(version.as_deref());
     if !required.is_empty() {

@@ -452,8 +452,8 @@ async fn run_codex(
         env.push((key, value));
     }
     env.extend(super::acp_flavor::instance_env(instance));
-    if let Some(home) = str_field(config, "homePath").filter(|path| !path.is_empty()) {
-        env.push(("CODEX_HOME".into(), super::codex::expand_home(home)));
+    if let Some(home) = super::codex_home::Layout::of(instance).effective {
+        env.push(("CODEX_HOME".into(), home.display().to_string()));
     }
     let cwd = PathBuf::from(&request.cwd);
     let list_failed =

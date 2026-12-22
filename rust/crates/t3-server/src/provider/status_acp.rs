@@ -13,6 +13,7 @@ use tokio::time::timeout;
 
 use super::acp::{AcpClient, AcpError, Inbound, Spawn};
 use super::acp_flavor::{self, ConfigState, choice_id};
+use super::acp_sign_in::Confirmed;
 use super::acp_registry_install as registry;
 use crate::config::ServerConfig;
 use crate::orchestration::str_field;
@@ -227,6 +228,7 @@ fn advertised_effort(option: Option<&Value>, meta: &Value) -> Option<Option<Valu
     Some(option_descriptors(&[option], None).into_iter().next())
 }
 
+#[derive(Clone)]
 struct Model {
     id: String,
     name: String,
@@ -241,6 +243,8 @@ struct Configuration {
     descriptors: Vec<Value>,
     /// The descriptors that describe the current model only.
     model_option_ids: Vec<String>,
+    /// The agent listed its models in a model option of its own.
+    from_select: bool,
 }
 
 impl Configuration {
@@ -301,6 +305,7 @@ impl Configuration {
         }
         let descriptors = option_descriptors(&state.config_options, state.modes.as_ref());
         Self {
+            from_select: option.is_some(),
             current: current
                 .filter(|id| models.iter().any(|model| model.id == *id))
                 .map(str::to_owned),
@@ -371,12 +376,14 @@ struct Learned {
 }
 
 impl Learned {
+    fn path(caches: &Path, instance_id: &str) -> PathBuf {
+        let instance = sha256_hex(&json!(instance_id).to_string());
+        caches.join(format!("acp-model-options-{instance}.json"))
+    }
+
     fn load(caches: &Path, instance_id: &str, config: &Value, version: &Value) -> Self {
         let hash = |value: Value| sha256_hex(&value.to_string());
-        let path = caches.join(format!(
-            "acp-model-options-{}.json",
-            hash(json!(instance_id))
-        ));
+        let path = Self::path(caches, instance_id);
         let or = |key: &str, default: Value| match &config[key] {
             Value::Null => default,
             value => value.clone(),
@@ -515,6 +522,79 @@ fn commands(update: &Value) -> (Vec<Value>, Vec<Value>) {
     (slash, skills)
 }
 
+/// `applyAcpRegistryAvailableCommands`: a live session lists its commands anew.
+pub(super) fn apply_commands(snapshot: &mut Value, update: &Value) {
+    let (slash, skills) = commands(update);
+    snapshot["slashCommands"] = json!(slash);
+    snapshot["skills"] = json!(skills);
+}
+
+/// `applyAcpRegistryLiveConfiguration`: what a live session offers now, over what the probe found.
+pub(super) fn apply_configuration(
+    snapshot: &mut Value,
+    instance_id: &str,
+    config: &Value,
+    state: &ConfigState,
+    caches: &Path,
+) {
+    let mut live = Configuration::of(state);
+    let mut learned = Learned::load(caches, instance_id, config, &snapshot["version"]);
+    learned.learn(&live);
+    learned.save();
+    if snapshot["enabled"] == true {
+        snapshot["status"] = json!("ready");
+    }
+    if let Value::Object(fields) = snapshot {
+        fields.shift_remove("message");
+    }
+    let probed: Vec<&Value> = snapshot["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["isCustom"] != true)
+        .collect();
+    // A session that lists one model may not have read its catalogue yet.
+    let provisional = live.models.len() == 1 && !live.from_select && probed.len() > 1;
+    if live.models.is_empty() || provisional {
+        let slug = |model: &&Value| model["slug"].as_str().map(str::to_owned);
+        let current = live
+            .current
+            .take()
+            .filter(|id| probed.iter().any(|model| model["slug"] == id.as_str()))
+            .or_else(|| probed.iter().find(|m| m["isDefault"] == true).and_then(slug));
+        live.models = probed
+            .iter()
+            .filter_map(|model| {
+                Some(Model {
+                    id: slug(model)?,
+                    name: model["name"].as_str().unwrap_or_default().to_owned(),
+                    effort: None,
+                })
+            })
+            .collect();
+        live.current = current;
+        if live.descriptors.is_empty() {
+            let Some(current) = &live.current else {
+                return;
+            };
+            for model in snapshot["models"].as_array_mut().into_iter().flatten() {
+                let Value::Object(model) = model else {
+                    continue;
+                };
+                if model["isCustom"] == true {
+                    continue;
+                }
+                model.shift_remove("isDefault");
+                if model["slug"] == current.as_str() {
+                    model.insert("isDefault".into(), json!(true));
+                }
+            }
+            return;
+        }
+    }
+    snapshot["models"] = json!(live.provider_models(config, &learned));
+}
+
 /// `normalizeAcpRegistryAuthMethods`, with the command a terminal sign-in runs.
 fn auth_methods(initialize: &Value) -> Vec<Value> {
     initialize["authMethods"]
@@ -539,7 +619,7 @@ fn auth_methods(initialize: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(super) fn sha256_hex(text: &str) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
     Sha256::digest(text)
@@ -884,6 +964,17 @@ async fn test_session(
     result
 }
 
+/// `resolveOfficialAcpRegistryIconUrl`: a listed icon counts only from the registry's own host.
+fn listed_icon(icon: &str) -> Option<String> {
+    let url = url::Url::parse(icon).ok()?;
+    (url.scheme() == "https"
+        && url.host_str() == Some("cdn.agentclientprotocol.com")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.into())
+}
+
 /// `officialAcpRegistryIconUrlForAgentId`.
 fn icon_url(agent_id: &str) -> Option<String> {
     let known = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
@@ -895,15 +986,44 @@ fn icon_url(agent_id: &str) -> Option<String> {
     .then(|| format!("https://cdn.agentclientprotocol.com/registry/v1/latest/{agent_id}.svg"))
 }
 
+/// Another account may be offered other options.
+pub(super) fn forget_learned(caches: &Path, instance_id: &str) {
+    let _ = std::fs::remove_file(Learned::path(caches, instance_id));
+}
+
+/// The snapshot of an instance not checked yet, or turned off.
+pub(super) fn initial(provider: &mut Value, instance: &Value) {
+    let config = &instance["config"];
+    provider["models"] = json!(Configuration::default().provider_models(config, &Learned::none()));
+    if provider["enabled"] == true {
+        provider["message"] = json!("Checking ACP Registry agent readiness...");
+    } else {
+        provider["message"] = json!("ACP Registry is disabled in T3 Code settings.");
+        provider["auth"]["canLogout"] = json!(false);
+    }
+    if let Some(url) = own_icon(config) {
+        provider["iconUrl"] = json!(url);
+    }
+}
+
+fn own_icon(config: &Value) -> Option<String> {
+    let agent_id = str_field(config, "agentId").unwrap_or_default().trim();
+    icon_url(agent_id).filter(|_| config["source"] != "local")
+}
+
 pub(super) async fn probe(instance_id: &str, instance: &Value, server: &ServerConfig) -> Value {
     let caches = server.caches_dir();
     let config = &instance["config"];
     let found = registry::inspect(&server.base_dir, &caches, instance).await;
+    let mut icon = None;
     let mut snapshot = if found.ready {
         let tested = match registry::launchable(&server.base_dir, &caches, instance).await {
             Ok(launched) => test_session(instance_id, &launched, &found.version, server).await,
             Err(error) => Err(Failure::new(error["message"].as_str().unwrap_or_default())),
         };
+        if tested.is_ok() {
+            icon = found.icon.as_deref().and_then(listed_icon);
+        }
         tested.unwrap_or_else(|failure| {
             let mut fields = failure.fields(config);
             fields["version"] = found.version.clone();
@@ -919,12 +1039,17 @@ pub(super) async fn probe(instance_id: &str, instance: &Value, server: &ServerCo
     if let Some(url) = found.documentation_url {
         snapshot["setup"]["documentationUrl"] = json!(url);
     }
-    let agent_id = str_field(config, "agentId").unwrap_or_default().trim();
-    if config["source"] != "local"
-        && let Some(url) = icon_url(agent_id)
-        && let Value::Object(fields) = &mut snapshot
+    if let Some(url) = own_icon(config) {
+        snapshot["iconUrl"] = json!(icon.unwrap_or(url));
+    }
+    let signed_in = Confirmed::of(&caches, instance_id, instance);
+    if snapshot["auth"]["status"] == "unauthenticated" {
+        signed_in.set(false);
+    } else if snapshot["installed"] == true
+        && snapshot["auth"]["status"] == "unknown"
+        && signed_in.get()
     {
-        fields.insert("iconUrl".into(), json!(url));
+        snapshot["auth"]["status"] = json!("authenticated");
     }
     snapshot
 }

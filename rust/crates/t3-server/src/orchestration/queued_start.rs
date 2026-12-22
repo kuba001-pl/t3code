@@ -243,7 +243,7 @@ fn plan_switch(
                 settings
                     .get("providerInstances")
                     .and_then(|instances| instances.get(instance))
-                    .map_or(&Value::Null, |instance| &instance["config"]),
+                    .unwrap_or(&Value::Null),
             )
         };
         if current_driver != target_driver

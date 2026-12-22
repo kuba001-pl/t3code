@@ -1149,6 +1149,8 @@ pub(super) struct Inspection {
     pub status: &'static str,
     pub message: Option<String>,
     pub documentation_url: Option<String>,
+    /// The icon the registry lists for the agent.
+    pub icon: Option<String>,
 }
 
 pub(super) async fn inspect(base_dir: &Path, caches: &Path, instance: &Value) -> Inspection {
@@ -1159,14 +1161,19 @@ pub(super) async fn inspect(base_dir: &Path, caches: &Path, instance: &Value) ->
         status,
         message: Some(message),
         documentation_url: None,
+        icon: None,
     };
-    let ready = |version: Value, documentation_url: Option<String>| Inspection {
+    let ready = |version: Value, agent: &Value| Inspection {
         ready: true,
         installed: true,
         version,
         status: "ready",
         message: None,
-        documentation_url,
+        documentation_url: ["website", "repository"]
+            .iter()
+            .find_map(|key| agent[*key].as_str())
+            .map(str::to_owned),
+        icon: agent["icon"].as_str().map(str::to_owned),
     };
     let config = &instance["config"];
     let catalog = Catalog::new(base_dir, caches, super::acp_flavor::instance_env(instance));
@@ -1184,7 +1191,7 @@ pub(super) async fn inspect(base_dir: &Path, caches: &Path, instance: &Value) ->
             let message = "Local ACP executable is not available on this environment's PATH.";
             return not_ready("error", Value::Null, message.into());
         }
-        return ready(Value::Null, None);
+        return ready(Value::Null, &Value::Null);
     };
     let id = settings.agent_id;
     if id.is_empty() {
@@ -1209,10 +1216,6 @@ pub(super) async fn inspect(base_dir: &Path, caches: &Path, instance: &Value) ->
         );
         return not_ready("error", version, message);
     };
-    let documentation_url = ["website", "repository"]
-        .iter()
-        .find_map(|key| agent[*key].as_str())
-        .map(str::to_owned);
     let missing = |runner: &str| {
         let message =
             format!("ACP executable '{runner}' is not available on this environment's PATH.");
@@ -1220,7 +1223,7 @@ pub(super) async fn inspect(base_dir: &Path, caches: &Path, instance: &Value) ->
     };
     if !settings.executable.is_empty() {
         return if runs(settings.executable) {
-            ready(Value::Null, documentation_url)
+            ready(Value::Null, agent)
         } else {
             missing(settings.executable)
         };
@@ -1228,7 +1231,7 @@ pub(super) async fn inspect(base_dir: &Path, caches: &Path, instance: &Value) ->
     if kind != "binary" {
         let runner = if kind == "npx" { "npm" } else { "uv" };
         return if runs(runner) {
-            ready(version, documentation_url)
+            ready(version, agent)
         } else {
             missing(runner)
         };
@@ -1253,14 +1256,14 @@ pub(super) async fn inspect(base_dir: &Path, caches: &Path, instance: &Value) ->
     };
     if !executable.exists() {
         if prepared() {
-            return ready(version, documentation_url);
+            return ready(version, agent);
         }
         let message =
             format!("ACP Registry agent '{id}' has not been prepared on this environment.");
         return not_ready("warning", version, message);
     }
     match assert_executable_in_root(&root, &executable, false) {
-        Ok(_) => ready(version, documentation_url),
+        Ok(_) => ready(version, agent),
         Err(error) => {
             let detail = if error.detail.is_empty() {
                 format!("Could not validate cached ACP Registry agent {id}.")

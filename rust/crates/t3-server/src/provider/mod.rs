@@ -19,6 +19,7 @@ pub(crate) mod acp_permission;
 pub(crate) mod acp_registry;
 pub(crate) mod acp_registry_install;
 pub(crate) mod acp_registry_manage;
+mod acp_sign_in;
 mod acp_subagents;
 mod acp_terminals;
 pub(crate) mod acp_tools;
@@ -64,6 +65,7 @@ pub mod codex_adapter;
 mod codex_auth;
 mod codex_failure;
 mod codex_goals;
+pub(crate) mod codex_home;
 mod codex_items;
 mod codex_launch;
 mod codex_outcome;
@@ -1967,6 +1969,7 @@ impl Providers {
             .as_array()
             .cloned()
             .unwrap_or_default();
+        let state = configurer.state;
         configurer
             .configure(
                 flavor,
@@ -1979,7 +1982,49 @@ impl Providers {
                     kiro_default: &kiro_default,
                 },
             )
-            .await
+            .await?;
+        self.publish_configuration(flavor, instance_id, state);
+        Ok(())
+    }
+
+    /// `publishLiveConfiguration`: the pickers show what a registry agent's session offers now.
+    fn publish_configuration(
+        &self,
+        flavor: &acp_flavor::Flavor,
+        instance_id: &str,
+        state: &Mutex<acp_flavor::ConfigState>,
+    ) {
+        if !flavor.kind.is_registry() {
+            return;
+        }
+        let state = lock(state).clone();
+        let instance = instance_entry(&self.engine.config, instance_id);
+        self.status.report_session(instance_id, |snapshot, caches| {
+            let config = &instance["config"];
+            status_acp::apply_configuration(snapshot, instance_id, config, &state, caches);
+        });
+    }
+
+    fn publish_session_update(&self, session: &Session, params: &Value) {
+        let update = &params["update"];
+        if params["sessionId"].as_str() != Some(session.native_id().as_str()) {
+            return;
+        }
+        let instance_id = lock(&session.payload)["providerInstanceId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        match update["sessionUpdate"].as_str() {
+            Some("available_commands_update") if session.flavor.kind.is_registry() => {
+                self.status.report_session(&instance_id, |snapshot, _| {
+                    status_acp::apply_commands(snapshot, update);
+                });
+            }
+            Some("config_option_update" | "current_mode_update") => {
+                self.publish_configuration(&session.flavor, &instance_id, &session.config);
+            }
+            _ => {}
+        }
     }
 
     fn acp_prompt(
@@ -2366,6 +2411,9 @@ impl Providers {
                             acp_devin::normalize_update(&mut params);
                         }
                         session.note_update(&params);
+                        if let Some(providers) = providers.upgrade() {
+                            providers.publish_session_update(&session, &params);
+                        }
                         Inbound::Notification { method, params }
                     }
                     message => message,
