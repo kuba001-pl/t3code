@@ -164,7 +164,7 @@ fn machine_kind() -> Option<&'static str> {
 /// client behavior. Left out because the feature is missing: accessTokenRenewal and
 /// sessionKeyPairing (no DPoP), storageCleanup, storageCleanupRun, projectWorktreeCleanup and
 /// settledWorktreeCleanup (worktree and file rules are not applied), hostPressure
-/// off Linux, usageLimitSources, providerWorkspaceSnapshotsOnDemand, modelCatalogRefresh,
+/// off Linux, providerWorkspaceSnapshotsOnDemand, modelCatalogRefresh,
 /// previewTunnelSetting, serverBrowser, environmentName
 /// (read only at startup), voice, linked environments,
 /// mcpHostedApproval.
@@ -208,6 +208,7 @@ fn capabilities() -> Value {
         "threadSnooze",
         "threadForceStop",
         "environmentThemes",
+        "usageLimitSources",
         "usagePriceOverrides",
         "usageModelAliases",
         "threadPinning",

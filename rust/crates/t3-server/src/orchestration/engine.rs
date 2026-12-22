@@ -184,6 +184,38 @@ impl Engine {
         Ok(())
     }
 
+    /// Writes `events` when `allowed` holds in the same transaction, and says whether it did.
+    pub async fn write_if(
+        &self,
+        allowed: impl FnOnce(&Connection) -> rusqlite::Result<bool> + Send + 'static,
+        events: Vec<Event>,
+    ) -> Result<bool, CommitError> {
+        let _lane = self.lane.lock().await;
+        let db = self.db.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            db.write(|connection| {
+                if !allowed(connection)? {
+                    return Ok(None);
+                }
+                sink::commit(connection, None, events, &[])
+                    .map(Some)
+                    .map_err(|error| match error {
+                        SinkError::Sqlite(error) => error,
+                        SinkError::Conflict(message) => {
+                            rusqlite::Error::ToSqlConversionFailure(message.into())
+                        }
+                    })
+            })
+        })
+        .await
+        .expect("database task panicked")?;
+        let written = outcome.is_some();
+        if let Some(Outcome::Committed(stored)) = outcome {
+            self.publish(stored);
+        }
+        Ok(written)
+    }
+
     /// Publishes a commit to each event's own thread, in commit order: consecutive events of one
     /// thread share a batch, so every thread's subscribers see their events in sequence and the
     /// batches' sequences keep rising for streams that follow every thread.

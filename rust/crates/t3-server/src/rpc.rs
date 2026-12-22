@@ -326,7 +326,17 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             }
         }
         "server.refreshProviders" => {
+            let catalog_only = payload["modelCatalogOnly"] == true;
+            let one = !payload["instanceId"].is_null();
+            // The sources belong to no instance, so a refresh of one leaves them alone.
+            if !one && !catalog_only {
+                crate::host::usage_sources::refresh(state).await;
+            }
             let providers = state.orchestrator.providers.status.refresh().await;
+            let omitted = payload["omitProviders"] == true && !(one && !payload["cwd"].is_null());
+            if catalog_only || payload["limitsOnly"] == true || omitted {
+                return success(json!({"providers": []}));
+            }
             success(json!({"providers": providers}))
         }
         "orchestration.subscribeShell" => {

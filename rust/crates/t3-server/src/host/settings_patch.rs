@@ -485,6 +485,14 @@ pub(crate) fn automatic_git_fetch_interval_ms(settings: &Map<String, Value>) -> 
     resolve_server_activity(settings).git_fetch
 }
 
+/// `providerHealthRefreshInterval`; `None` while it is off.
+pub(crate) fn provider_health_interval(
+    settings: &Map<String, Value>,
+) -> Option<std::time::Duration> {
+    let millis = resolve_server_activity(settings).health;
+    (millis > 0.0).then(|| std::time::Duration::from_millis(millis as u64))
+}
+
 /// The resolved profile and `pauseWhenClientLowPower`, which client leases are judged by.
 pub(crate) fn background_lease_policy(settings: &Map<String, Value>) -> (&'static str, bool) {
     let resolved = resolve_server_activity(settings);
@@ -1128,6 +1136,85 @@ fn decode_mcp_server(server: &mut Value) {
     }
 }
 
+/// `UsageLimitSourceConfig` in a patch: the first field a client got wrong.
+/// An optional one sent as null counts as left out.
+pub fn check_usage_limit_sources(patch: &mut Map<String, Value>) -> Result<(), String> {
+    let at = |path: &str, why: &str| {
+        Err(format!(
+            "{why}\n  at [\"patch\"][\"usageLimitSources\"]{path}"
+        ))
+    };
+    let Some(sources) = patch.get_mut("usageLimitSources") else {
+        return Ok(());
+    };
+    let Some(sources) = sources.as_object_mut() else {
+        return at("", "Expected object");
+    };
+    for (id, source) in sources.iter_mut().filter(|(_, source)| !source.is_null()) {
+        let id = json!(id);
+        if let Some(fields) = source.as_object_mut() {
+            fields.retain(|key, value| {
+                !(value.is_null() && matches!(key.as_str(), "label" | "managementKey" | "enabled"))
+            });
+        }
+        let Some(fields) = source.as_object() else {
+            return at(&format!("[{id}]"), "Expected object | null");
+        };
+        let blank = |key: &str, optional: bool| match fields.get(key) {
+            None if optional => None,
+            None => Some("Missing key"),
+            Some(Value::String(text)) if text.trim().is_empty() => {
+                Some("Expected a non-blank string")
+            }
+            Some(Value::String(_)) => None,
+            Some(_) if optional => Some("Expected string | null"),
+            Some(_) => Some("Expected string"),
+        };
+        let kind = match fields.get("kind") {
+            None => Some("Missing key"),
+            Some(kind) if kind == "cliproxy" || kind == "http" => None,
+            Some(_) => Some("Expected \"cliproxy\" | \"http\""),
+        };
+        let key = match fields.get("managementKey") {
+            None | Some(Value::String(_)) => None,
+            Some(Value::Object(_)) => None,
+            Some(_) => Some("Expected string | object | null"),
+        };
+        if let Some(reference) = fields.get("managementKey").and_then(Value::as_object) {
+            for part in ["provider", "reference"] {
+                let why = match reference.get(part) {
+                    None => "Missing key",
+                    Some(Value::String(text)) if text.trim().is_empty() => {
+                        "Expected a non-blank string"
+                    }
+                    Some(Value::String(_)) => continue,
+                    Some(_) => "Expected string",
+                };
+                if kind.is_none() && blank("label", true).is_none() && blank("url", false).is_none()
+                {
+                    return at(&format!("[{id}][\"managementKey\"][\"{part}\"]"), why);
+                }
+            }
+        }
+        let enabled = match fields.get("enabled") {
+            None | Some(Value::Bool(_)) => None,
+            Some(_) => Some("Expected boolean | null"),
+        };
+        for (key, problem) in [
+            ("kind", kind),
+            ("label", blank("label", true)),
+            ("url", blank("url", false)),
+            ("managementKey", key),
+            ("enabled", enabled),
+        ] {
+            if let Some(why) = problem {
+                return at(&format!("[{id}][\"{key}\"]"), why);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The decoding defaults of record entries (`withDecodingDefault` inside entry structs), which
 /// the top-level defaults merge cannot supply.
 pub fn apply_entry_defaults(settings: &mut Map<String, Value>) {
@@ -1153,6 +1240,26 @@ pub fn apply_entry_defaults(settings: &mut Map<String, Value>) {
                     ("enabled", Some(json!(true))),
                 ],
             );
+        }
+    }
+    for (map, keys) in [
+        ("usageLimitSources", ["label", "url"].as_slice()),
+        ("textGenerators", &["label", "baseUrl"]),
+        ("secretProviders", &["label"]),
+    ] {
+        for entry in settings
+            .get_mut(map)
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .flat_map(|entries| entries.values_mut())
+        {
+            for key in keys {
+                if let Some(text) = entry.get(*key).and_then(Value::as_str)
+                    && text.trim().len() != text.len()
+                {
+                    entry[*key] = json!(text.trim());
+                }
+            }
         }
     }
     if let Some(Value::Object(sources)) = settings.get_mut("usageLimitSources") {

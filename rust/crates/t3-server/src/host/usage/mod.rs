@@ -15,7 +15,7 @@ mod rates;
 mod reader;
 mod record;
 mod scan;
-mod sources;
+pub(super) mod sources;
 mod tz;
 
 use std::collections::{HashMap, HashSet};

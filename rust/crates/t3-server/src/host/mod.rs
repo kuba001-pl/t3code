@@ -4,6 +4,7 @@
 
 pub mod access;
 pub mod agent_mcp;
+mod agent_sessions;
 pub mod agent_tools;
 pub mod assets;
 pub mod background;
@@ -30,6 +31,7 @@ pub mod telemetry;
 pub mod tools_list;
 pub mod triage;
 pub mod usage;
+pub mod usage_sources;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -61,6 +63,10 @@ pub struct HostState {
     pub cleanup_sweep: tokio::sync::Mutex<()>,
     /// `{keybindings, issues}` after each keybindings write (`Keybindings.streamChanges`).
     keybinding_changes: tokio::sync::broadcast::Sender<Value>,
+    /// Usage limits from hubs and quota servers.
+    pub usage_sources: usage_sources::Sources,
+    /// The agent sessions the last scan found.
+    agent_sessions: agent_sessions::Cache,
 }
 
 impl HostState {
@@ -79,6 +85,8 @@ impl HostState {
             )),
             cleanup_sweep: tokio::sync::Mutex::new(()),
             keybinding_changes: tokio::sync::broadcast::channel(8).0,
+            usage_sources: usage_sources::Sources::default(),
+            agent_sessions: agent_sessions::Cache::default(),
         }
     }
 
@@ -217,6 +225,7 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
         | "mcpGateway.signIn.complete"
         | "mcpGateway.signOut"
         | "provider.mcpSignIn.start"
+        | "provider.consumeResetCredit"
         | "provider.mcpSignIn.complete" => vec![PROVIDERS_MANAGE],
         "server.prepareTriage" => vec![OPERATE],
         "cloud.getRelayClientStatus" => vec!["relay:read"],
@@ -229,7 +238,8 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
                 vec![OPERATE]
             }
         }
-        "agentFeedback.answerRequest" => vec![OPERATE],
+        "agentFeedback.answerRequest" | "agentSessions.import" => vec![OPERATE],
+        "agentSessions.scan" => vec![READ],
         "threadHandoff.options" => vec![READ],
         // A guest link hands thread access to someone outside, like a pairing link.
         "guestShare.create" => vec![ACCESS_WRITE, READ],
@@ -284,6 +294,7 @@ async fn handle(
             };
             let mut patch = patch.clone();
             settings_patch::decode_mcp_server_names(&mut patch).map_err(die)?;
+            settings_patch::check_usage_limit_sources(&mut patch).map_err(die)?;
             let mutation = payload.get("providerInstanceMutation");
             match host.settings.update(&patch, mutation).await {
                 Ok(next) => success(settings::update_result(
@@ -427,6 +438,10 @@ async fn handle(
             "_tag": "ServerSelfUpdateError",
             "reason": "This server cannot commit a desktop app update.",
         })),
+        "agentSessions.scan" | "agentSessions.import" => {
+            agent_sessions::dispatch(state, tag, payload).await
+        }
+        "provider.consumeResetCredit" => usage_sources::consume_reset_credit(state, payload).await,
         "secrets.answerRequest" => answer_secret_request(state, payload).await,
         "guestShare.create" => {
             let thread_id = match payload.get("threadId") {
@@ -530,27 +545,52 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
             snapshot.insert("settings".into(), Value::Object(last_sent.clone()));
         }
     }
+    let sources = &state.host.usage_sources;
+    let mut usage =
+        (payload.get("usageLimitSources") == Some(&json!(true))).then(|| sources.subscribe());
+    let mut last_usage: Option<Vec<Value>> = None;
+    let stamps_only = payload.get("checkStampDeltas") == Some(&json!(true));
+    // Limits a source reports put `/usage-limits` in the provider lists.
+    let mut coverage =
+        (payload.get("usageLimitsCommand") == Some(&json!(true))).then(|| sources.subscribe());
+    if let Some(coverage) = &mut coverage
+        && let Some(providers) = first["config"]["providers"].as_array_mut()
+    {
+        usage_sources::with_commands(providers, &coverage.borrow_and_update());
+    }
     // Provider lists already sent are not sent again (`Stream.changesWith`), and a burst of
     // changes sends only its last list (`PROVIDER_STATUS_DEBOUNCE_MS`).
     let mut last_providers = first["config"]["providers"].clone();
+    let mut providers_due: Option<tokio::time::Instant> = None;
     tokio::spawn(async move {
         if tx.send(vec![first]).await.is_err() {
             return;
         }
         loop {
             let event = tokio::select! {
-                changed = rounds.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    loop {
-                        tokio::select! {
-                            again = rounds.changed() => if again.is_err() { return },
-                            () = tokio::time::sleep(std::time::Duration::from_millis(200)) => break,
+                Some(()) = async {
+                    tokio::select! {
+                        changed = rounds.changed() => changed.ok(),
+                        Some(changed) = async { Some(coverage.as_mut()?.changed().await) } => {
+                            changed.ok()
                         }
                     }
+                } => {
+                    let wait = std::time::Duration::from_millis(200);
+                    providers_due = Some(tokio::time::Instant::now() + wait);
+                    continue;
+                }
+                Some(()) = async {
+                    tokio::time::sleep_until(providers_due?).await;
+                    Some(())
+                } => {
+                    providers_due = None;
                     let settings = server_config::read_settings(&config.settings_path());
-                    let providers = Value::Array(server_config::read_providers(&config.caches_dir(), &settings));
+                    let mut providers = server_config::read_providers(&config.caches_dir(), &settings);
+                    if let Some(coverage) = &mut coverage {
+                        usage_sources::with_commands(&mut providers, &coverage.borrow());
+                    }
+                    let providers = Value::Array(providers);
                     if providers == last_providers {
                         continue;
                     }
@@ -591,6 +631,24 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
                 Some(themes) = async { Some(themes.as_mut()?.next().await) } => {
                     json!({"version": 1, "type": "environmentThemesUpdated",
                         "payload": {"themes": themes}})
+                }
+                Some(sources) = async {
+                    let usage = usage.as_mut()?;
+                    usage.changed().await.ok()?;
+                    Some(usage.borrow_and_update().clone())
+                } => {
+                    let stamps = last_usage
+                        .as_ref()
+                        .filter(|_| stamps_only)
+                        .and_then(|last| usage_sources::check_stamps(last, &sources));
+                    last_usage = Some(sources.clone());
+                    match stamps {
+                        Some(stamps) if stamps.is_empty() => continue,
+                        Some(stamps) => json!({"version": 1, "type": "checkStampsUpdated",
+                            "payload": {"usageLimitSources": stamps}}),
+                        None => json!({"version": 1, "type": "usageLimitSourcesUpdated",
+                            "payload": {"sources": usage_sources::on_wire(&sources)}}),
+                    }
                 }
                 Some(payload) = async { pressure.as_mut()?.next().await } => {
                     json!({"version": 1, "type": "hostPressureUpdated", "payload": payload})

@@ -1946,7 +1946,7 @@ pub fn cancel_unsettled(
 }
 
 /// Titles default to the first message, so a tombstone cannot keep the real one.
-const DELETED_THREAD_TITLE: &str = "Deleted thread";
+pub const DELETED_THREAD_TITLE: &str = "Deleted thread";
 
 /// Thread tables that hold conversation text (`DELETED_THREAD_CONTENT_TABLES`).
 const DELETED_THREAD_CONTENT_TABLES: &[&str] = &[

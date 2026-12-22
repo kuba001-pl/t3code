@@ -69,7 +69,11 @@ fn config_enabled_flag(config: Option<&Value>) -> Option<bool> {
 }
 
 /// `resolveProviderInstanceEnabled`.
-fn instance_enabled(driver: &str, enabled: Option<bool>, config: Option<&Value>) -> bool {
+pub(in crate::host) fn instance_enabled(
+    driver: &str,
+    enabled: Option<bool>,
+    config: Option<&Value>,
+) -> bool {
     if driver == "grok" {
         return false;
     }
@@ -134,7 +138,7 @@ const HOME_PATH_VARIABLES: [&str; 3] = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "GROK
 
 /// The host environment with the instance's variables laid over it; an unresolved secret
 /// reference unsets its name.
-fn merged_environment(variables: Option<&Value>) -> HashMap<String, String> {
+pub(in crate::host) fn merged_environment(variables: Option<&Value>) -> HashMap<String, String> {
     let mut environment: HashMap<String, String> = std::env::vars().collect();
     for variable in variables.and_then(Value::as_array).into_iter().flatten() {
         let Some(name) = variable.get("name").and_then(Value::as_str) else {
@@ -213,7 +217,7 @@ fn transcript_dir(provider: Provider, instance: &Instance) -> Option<String> {
 }
 
 /// Where Pi keeps session files for an instance, matching Pi's own lookup (`resolvePiSessionsDir`).
-fn pi_sessions_dir(instance: &Instance) -> String {
+pub(in crate::host) fn pi_sessions_dir(instance: &Instance) -> String {
     let home = instance
         .environment
         .get("HOME")
