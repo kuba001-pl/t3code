@@ -552,31 +552,7 @@ pub fn decide_launch(
     }
     events.extend(run_events);
     let mut message_events = start.message_events();
-    if let Some(sender) = initial
-        .extra
-        .get("senderThreadId")
-        .filter(|s| s.is_string())
-    {
-        // `senderThreadId` follows the provenance fields, as T3 writes the message and its item.
-        for event in &mut message_events {
-            let Value::Object(payload) = &mut event.payload else {
-                continue;
-            };
-            let fields = std::mem::take(payload);
-            for (key, value) in fields {
-                let after_source = key == "creationSource";
-                payload.insert(key, value);
-                if after_source {
-                    payload.insert("senderThreadId".into(), sender.clone());
-                }
-            }
-        }
-    }
-    stamp_user_message(
-        &mut message_events,
-        initial.extra.get("scheduledTaskId"),
-        false,
-    );
+    stamp_user_message(&mut message_events, &initial.extra, false);
     events.extend(message_events);
     let node = ids::root_node(&run_id);
     events.push(
@@ -1190,7 +1166,7 @@ fn decide_first_dispatch(
             text: &command.text,
             driver: &driver,
             instance: &instance,
-            sender: command.extra.get("senderThreadId").and_then(Value::as_str),
+            message: &value,
         },
         &mut events,
         &mut effects,
@@ -1346,19 +1322,30 @@ pub(super) fn canonical_user_item(item: Value) -> Value {
     Value::Object(out)
 }
 
-/// The schedule that sent a message and a fresh-context start, on the message and its item.
-pub(super) fn stamp_user_message(events: &mut [Event], scheduled: Option<&Value>, fresh: bool) {
-    let scheduled = scheduled.filter(|id| id.is_string());
+/// Who sent a message (a schedule, a thread here or one in a linked environment) and a
+/// fresh-context start, on the message and its item. `command` holds the message's own fields.
+pub(super) fn stamp_user_message(events: &mut [Event], command: &Map<String, Value>, fresh: bool) {
+    let origins: Vec<(&str, &Value)> = [
+        ("scheduledTaskId", Value::is_string as fn(&Value) -> bool),
+        ("senderThreadId", Value::is_string),
+        ("linkedSender", Value::is_object),
+    ]
+    .into_iter()
+    .filter_map(|(key, is_given)| Some((key, command.get(key).filter(|value| is_given(value))?)))
+    .collect();
     for event in events {
-        if event.kind == "message.updated" {
-            if let Some(id) = scheduled {
-                event.payload["scheduledTaskId"] = id.clone();
-                event.payload = super::delegation::canonical_message(event.payload.take());
-            }
-        } else if event.kind == "turn-item.updated" && event.payload["type"] == "user_message" {
-            if let Some(id) = scheduled {
-                event.payload["scheduledTaskId"] = id.clone();
-            }
+        let is_message = event.kind == "message.updated";
+        if !is_message
+            && !(event.kind == "turn-item.updated" && event.payload["type"] == "user_message")
+        {
+            continue;
+        }
+        for (key, value) in &origins {
+            event.payload[*key] = (*value).clone();
+        }
+        if is_message {
+            event.payload = super::delegation::canonical_message(event.payload.take());
+        } else {
             if fresh {
                 event.payload["freshContext"] = json!(true);
             }
@@ -1739,37 +1726,7 @@ pub fn decide_message_dispatch(
         );
     }
     let mut message_events = start.message_events();
-    // The thread that sent it is on the message and its item (`senderThreadId`).
-    // A linked environment's thread that sent it is on both too (`linkedSender`).
-    let sender = [
-        ("senderThreadId", Value::is_string as fn(&Value) -> bool),
-        ("linkedSender", Value::is_object),
-    ]
-    .into_iter()
-    .find_map(|(key, given)| Some((key, command.extra.get(key).filter(|s| given(s))?)));
-    if let Some((sender_key, sender)) = sender {
-        for event in &mut message_events {
-            if event.kind == "message.updated" {
-                event.payload[sender_key] = sender.clone();
-                event.payload = super::delegation::canonical_message(event.payload.take());
-            } else if let Value::Object(fields) = &mut event.payload {
-                let mut ordered = Map::new();
-                for (key, value) in std::mem::take(fields) {
-                    let after = key == "messageId";
-                    ordered.insert(key, value);
-                    if after {
-                        ordered.insert(sender_key.into(), sender.clone());
-                    }
-                }
-                *fields = ordered;
-            }
-        }
-    }
-    stamp_user_message(
-        &mut message_events,
-        command.extra.get("scheduledTaskId"),
-        fresh,
-    );
+    stamp_user_message(&mut message_events, &command.extra, fresh);
     // A scheduled message that names no model runs on the thread's pick when it starts.
     if command.model_selection.is_none()
         && command

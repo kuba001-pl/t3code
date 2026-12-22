@@ -70,7 +70,7 @@ fn decode_uri_component(text: &str) -> Option<String> {
 }
 
 /// `parseAssistantCitationHref` with the `AssistantCitation` schema's decode.
-fn parse_citation(href: &str) -> Option<Value> {
+pub fn parse_citation(href: &str) -> Option<Value> {
     if !href.starts_with(CITATION_HREF_PREFIX) || utf16_len(href) > MAX_CITATION_HREF {
         return None;
     }
@@ -318,7 +318,7 @@ fn id_pattern(id: &str) -> bool {
 }
 
 /// `parseComposerContextHref`.
-fn parse_context_href(href: &str) -> Option<(String, String)> {
+pub fn parse_context_href(href: &str) -> Option<(String, String)> {
     let rest = href.strip_prefix(CONTEXT_HREF_PREFIX)?;
     let parts: Vec<&str> = rest.split('/').collect();
     let [kind, id] = parts.as_slice() else {

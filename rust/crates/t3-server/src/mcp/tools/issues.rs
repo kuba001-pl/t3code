@@ -13,17 +13,7 @@ fn require_capability(state: &SharedState, caller: &Caller) -> Result<(), Value>
     if caller.has_capability("issues") {
         return Ok(());
     }
-    let mut error = json!({
-        "_tag": "McpCapabilityUnavailableError",
-        "capability": "issues",
-        "environmentId": state.environment_id,
-    });
-    if let Some(thread) = &caller.thread {
-        error["threadId"] = json!(thread.thread_id);
-        error["providerSessionId"] = json!(thread.provider_session_id);
-        error["providerInstanceId"] = json!(thread.provider_instance_id);
-    }
-    Err(error)
+    Err(access::missing_capability(state, caller, "issues"))
 }
 
 fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {

@@ -431,17 +431,7 @@ pub(super) fn require_capability(state: &SharedState, caller: &Caller) -> Result
     if caller.has_capability("pull-requests") {
         return Ok(());
     }
-    let mut error = json!({
-        "_tag": "McpCapabilityUnavailableError",
-        "capability": "pull-requests",
-        "environmentId": state.environment_id,
-    });
-    if let Some(thread) = &caller.thread {
-        error["threadId"] = json!(thread.thread_id);
-        error["providerSessionId"] = json!(thread.provider_session_id);
-        error["providerInstanceId"] = json!(thread.provider_instance_id);
-    }
-    Err(error)
+    Err(access::missing_capability(state, caller, "pull-requests"))
 }
 
 fn failed(tag: &str, message: &str) -> Value {

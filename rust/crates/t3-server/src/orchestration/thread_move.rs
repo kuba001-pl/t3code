@@ -23,6 +23,13 @@ pub fn refuse_moved(thread: &Value) -> Result<(), Refusal> {
     }
 }
 
+/// Whether `message` is [`refuse_moved`]'s, which Node raises as an error of its own.
+pub fn is_moved_refusal(message: &str) -> bool {
+    let moved =
+        message.starts_with("This thread moved to ") && message.ends_with(". Continue it there.");
+    moved || message.starts_with("This thread is moving to ")
+}
+
 /// Whether the thread waits to move, moves or moved, so its queue starts nothing here.
 pub fn holds_queue(thread: &Value) -> bool {
     str_field(&thread["handoff"], "state").is_some_and(|state| state != "failed")

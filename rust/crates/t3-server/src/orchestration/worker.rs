@@ -1011,6 +1011,37 @@ fn start_untouched(connection: &Connection, run_id: &str) -> rusqlite::Result<bo
         .map(|found| found.unwrap_or(false))
 }
 
+/// `ThreadResourceCleanup`: closes what an archived or deleted thread leaves open.
+async fn clean_up_thread(
+    orchestrator: &Orchestrator,
+    effect_type: &str,
+    thread_id: &str,
+) -> Result<(), String> {
+    let Some(state) = orchestrator.host().await else {
+        return Err("The server is shutting down.".into());
+    };
+    match effect_type {
+        // Devices stay booted for other threads.
+        "terminal.cleanup" => {
+            crate::terminal::manager::get()
+                .close(&json!({"threadId": thread_id, "deleteHistory": true}))
+                .await;
+            state
+                .devices
+                .close(thread_id, None, false)
+                .await
+                .map_err(|error| error.message())
+        }
+        "preview.cleanup" => {
+            state.host.previews.close(thread_id, None);
+            Ok(())
+        }
+        _ => crate::scheduled_tasks::delete_for_thread(&state, thread_id)
+            .await
+            .map_err(|error| error.message),
+    }
+}
+
 async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
     let payload = &effect.payload;
     let will_retry = effect.attempt_count < MAX_ATTEMPTS;
@@ -1189,8 +1220,9 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         )
         .await
         .unwrap_or_else(|_| Err("Stopping delegated tasks timed out.".into())),
-        // No terminals, previews or scheduled tasks exist on this server.
-        "terminal.cleanup" | "preview.cleanup" | "scheduled-tasks.cleanup" => Ok(()),
+        "terminal.cleanup" | "preview.cleanup" | "scheduled-tasks.cleanup" => {
+            clean_up_thread(&orchestrator, &effect.effect_type, &effect.thread_id).await
+        }
         other => Err(format!("{other} effects are not supported by this server")),
     };
     let effect_id = effect.effect_id.clone();

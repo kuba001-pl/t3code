@@ -23,6 +23,7 @@ pub mod mcp_client_oauth;
 pub mod mcp_gateway;
 pub mod mcp_relay;
 pub mod pressure;
+pub mod preview;
 pub mod preview_tunnel;
 pub mod relay_client;
 pub mod server_icons;
@@ -69,6 +70,9 @@ pub struct HostState {
     pub usage_sources: usage_sources::Sources,
     /// The agent sessions the last scan found.
     agent_sessions: agent_sessions::Cache,
+    /// Browser tabs the clients show.
+    pub previews: preview::Previews,
+    pub browser_profiles: preview::Profiles,
 }
 
 impl HostState {
@@ -85,6 +89,8 @@ impl HostState {
             keybinding_changes: tokio::sync::broadcast::channel(8).0,
             usage_sources: usage_sources::Sources::default(),
             agent_sessions: agent_sessions::Cache::default(),
+            previews: preview::Previews::default(),
+            browser_profiles: preview::Profiles::new(&config.state_dir),
         }
     }
 
@@ -263,6 +269,9 @@ pub async fn dispatch(
         return Some(reply);
     }
     if let Some(reply) = local_servers::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
+    if let Some(reply) = preview::dispatch(state, session, tag, payload).await {
         return Some(reply);
     }
     let required = scopes(tag, payload)?;

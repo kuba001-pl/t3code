@@ -495,7 +495,7 @@ pub fn decide_request(
             text: prompt,
             driver: &driver,
             instance: &instance,
-            sender: Some(parent_id),
+            message: &json!({"senderThreadId": parent_id}),
         },
         &mut events,
         &mut effects,
@@ -539,7 +539,8 @@ pub(crate) struct FirstRun<'a> {
     pub text: &'a str,
     pub driver: &'a str,
     pub instance: &'a str,
-    pub sender: Option<&'a str>,
+    /// What it was sent with: its attachments, context and sender.
+    pub message: &'a Value,
 }
 
 /// `dispatchMessage` for the child's first message: the visit, a fresh provider thread, and a
@@ -702,63 +703,73 @@ pub(crate) fn first_child_run(
             }),
         )));
     }
-    let without_sender = |mut value: Value| {
-        if first.sender.is_none()
-            && let Value::Object(fields) = &mut value
-        {
-            fields.remove("senderThreadId");
+    let attachments = first
+        .message
+        .get("attachments")
+        .filter(|files| files.is_array());
+    let attachments = attachments.cloned().unwrap_or_else(|| json!([]));
+    let mut message_events = [
+        tag(Event::new(
+            child_id,
+            "message.updated",
+            &now,
+            json!({
+                "createdBy": command["createdBy"],
+                "creationSource": command["creationSource"],
+                "id": first.message_id,
+                "threadId": child_id,
+                "runId": run_id,
+                "nodeId": node_id,
+                "role": "user",
+                "text": first.text,
+                "attachments": attachments,
+                "streaming": false,
+                "createdAt": now,
+                "updatedAt": now,
+            }),
+        )),
+        tag(Event::new(
+            child_id,
+            "turn-item.updated",
+            &now,
+            json!({
+                "id": ids::user_turn_item(first.message_id),
+                "threadId": child_id,
+                "runId": run_id,
+                "nodeId": node_id,
+                "providerThreadId": provider_thread_id,
+                "providerTurnId": null,
+                "nativeItemRef": null,
+                "parentItemId": null,
+                "ordinal": 0,
+                "status": "completed",
+                "title": null,
+                "startedAt": now,
+                "completedAt": now,
+                "updatedAt": now,
+                "createdBy": command["createdBy"],
+                "creationSource": command["creationSource"],
+                "type": "user_message",
+                "messageId": first.message_id,
+                "inputIntent": "turn_start",
+                "text": first.text,
+                "attachments": attachments,
+            }),
+        )),
+    ];
+    if let Some(context) = first
+        .message
+        .get("context")
+        .filter(|context| context.is_object())
+    {
+        for event in &mut message_events {
+            event.payload["context"] = context.clone();
         }
-        value
-    };
-    events.push(tag(Event::new(
-        child_id,
-        "message.updated",
-        &now,
-        without_sender(json!({
-            "createdBy": command["createdBy"],
-            "creationSource": command["creationSource"],
-            "senderThreadId": first.sender,
-            "id": first.message_id,
-            "threadId": child_id,
-            "runId": run_id,
-            "nodeId": node_id,
-            "role": "user",
-            "text": first.text,
-            "attachments": [],
-            "streaming": false,
-            "createdAt": now,
-            "updatedAt": now,
-        })),
-    )));
-    events.push(tag(Event::new(
-        child_id,
-        "turn-item.updated",
-        &now,
-        without_sender(json!({
-            "id": ids::user_turn_item(first.message_id),
-            "threadId": child_id,
-            "runId": run_id,
-            "nodeId": node_id,
-            "providerThreadId": provider_thread_id,
-            "providerTurnId": null,
-            "nativeItemRef": null,
-            "parentItemId": null,
-            "ordinal": 0,
-            "status": "completed",
-            "title": null,
-            "startedAt": now,
-            "completedAt": now,
-            "updatedAt": now,
-            "createdBy": command["createdBy"],
-            "creationSource": command["creationSource"],
-            "type": "user_message",
-            "messageId": first.message_id,
-            "senderThreadId": first.sender,
-            "inputIntent": "turn_start",
-            "text": first.text,
-            "attachments": [],
-        })),
-    )));
+    }
+    if let Some(message) = first.message.as_object() {
+        super::commands::stamp_user_message(&mut message_events, message, false);
+    }
+    events.extend(message_events);
     if !scoped {
         // `defer_start`: the child's first run waits for its worktree.
         events.push(tag(Event::new(

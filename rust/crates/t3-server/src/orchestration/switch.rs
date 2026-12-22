@@ -473,7 +473,9 @@ pub fn decide_switch_dispatch(
             .instance(Some(instance)),
         );
     }
-    events.extend(start.message_events());
+    let mut message_events = start.message_events();
+    super::commands::stamp_user_message(&mut message_events, &command.extra, false);
+    events.extend(message_events);
     // The active provider's sessions still bound here were released by the switch command; a
     // message that switches by itself releases them now.
     let detail = "Provider or model selection changed.";

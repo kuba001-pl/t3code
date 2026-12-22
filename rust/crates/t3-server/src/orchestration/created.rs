@@ -109,7 +109,7 @@ pub fn decide_thread_create(
                 text: str_field(initial, "text").unwrap_or_default(),
                 driver: &driver,
                 instance: &instance,
-                sender: str_field(initial, "senderThreadId"),
+                message: initial,
             },
             &mut events,
             &mut effects,

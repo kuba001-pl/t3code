@@ -142,7 +142,9 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         mcp: Default::default(),
         mcp_oauth,
         workflows: Default::default(),
+        finder: Default::default(),
     });
+    orchestrator.attach(&state);
     if let Some(policy) = managed_policy::current() {
         let remote = managed_policy::allows_remote_clients(&policy.document);
         let connect = managed_policy::allows_connect(&policy.document);

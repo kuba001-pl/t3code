@@ -13,6 +13,7 @@ use crate::orchestration::thread::{
     ThreadReadError, read_thread_projection_slice, read_thread_snapshot,
 };
 use crate::orchestration::{live, shell, shell_trim};
+use crate::schema::{object, trimmed};
 use crate::server_config;
 use crate::workspace::wire::non_blank;
 
@@ -74,10 +75,14 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "orchestration.getFullThreadDiff"
         | "orchestration.getThreadProjection"
         | "orchestration.getTurnItem"
+        | "orchestration.getWorkflowScript"
+        | "orchestration.getNativeChildWork"
+        | "orchestration.searchThread"
         | "orchestration.searchThreads" => (READ, Kind::Unary),
         "orchestration.subscribeShell"
         | "orchestration.subscribeThread"
         | "orchestration.subscribePromptSuggestion"
+        | "orchestration.searchThreadStream"
         | "orchestration.subscribeCommandOutput" => (READ, Kind::Stream),
         "orchestration.dispatchCommand"
         | "orchestration.launchThread"
@@ -553,6 +558,14 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             turn_diff(state, tag, &payload).await
         }
         "orchestration.searchThreads" => search_threads(state, payload).await,
+        "orchestration.searchThread" => {
+            crate::orchestration::find::search(state, &payload, false).await
+        }
+        "orchestration.searchThreadStream" => {
+            crate::orchestration::find::search(state, &payload, true).await
+        }
+        "orchestration.getWorkflowScript" => workflow_script(&payload).await,
+        "orchestration.getNativeChildWork" => native_child_work(state, &payload).await,
         _ => Reply::Exit(die(format!("Unknown request tag: {tag}"))),
     }
 }
@@ -657,6 +670,68 @@ fn decode_search_request(payload: &Value) -> Result<SearchRequest, String> {
         environment_label,
         titles_only,
     })
+}
+
+/// `orchestration.getWorkflowScript` (`workflowScriptQuery.ts`).
+async fn workflow_script(payload: &Value) -> Reply {
+    let id = trimmed(usize::MAX);
+    let input = object(
+        payload,
+        "object",
+        &[("threadId", true, &id), ("scriptPath", true, &id)],
+    );
+    let path = match input {
+        Ok(input) => input["scriptPath"].as_str().unwrap_or_default().to_owned(),
+        Err(message) => return Reply::Exit(die(message)),
+    };
+    let read = move || crate::orchestration::workflow_script::read(&path);
+    match tokio::task::spawn_blocking(read).await {
+        Ok(Ok(value)) => success(value),
+        Ok(Err(error)) => Reply::Exit(fail(error)),
+        Err(error) => Reply::Exit(die(error.to_string())),
+    }
+}
+
+/// `orchestration.getNativeChildWork` (`NativeChildWorkQuery.ts`).
+async fn native_child_work(state: &SharedState, payload: &Value) -> Reply {
+    use crate::orchestration::native_child_work::{ReadError, read};
+    let input = object(
+        payload,
+        "object",
+        &[("threadId", true, &trimmed(usize::MAX))],
+    );
+    let thread_id = match input {
+        Ok(input) => input["threadId"].as_str().unwrap_or_default().to_owned(),
+        Err(message) => return Reply::Exit(die(message)),
+    };
+    let state_dir = state.config.state_dir.clone();
+    let id = thread_id.clone();
+    let result = state
+        .read(move |connection| Ok(read(connection, &state_dir, &id)))
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
+    match result {
+        Ok(value) => success(value),
+        Err(error) => {
+            let cause = match error {
+                ReadError::NotFound => json!({
+                    "_tag": "ProjectionStoreThreadNotFoundError",
+                    "threadId": thread_id,
+                    "message": format!("No orchestration projection exists for thread {thread_id}."),
+                }),
+                ReadError::Database(error) => json!({
+                    "_tag": "ProjectionStoreReadError",
+                    "threadId": thread_id,
+                    "message": error,
+                }),
+            };
+            Reply::Exit(fail(json!({
+                "_tag": "OrchestrationV2GetNativeChildWorkError",
+                "threadId": thread_id,
+                "cause": cause,
+            })))
+        }
+    }
 }
 
 /// `orchestration.searchThreads` (`searchThreadsWithOlderSettledRows`).
@@ -1030,6 +1105,10 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
             "name": "OrchestratorRuntimeModeAboveCeilingError",
             "message": refusal.0,
         });
+    } else if let CommitError::Refused(refusal) = error
+        && crate::orchestration::thread_move::is_moved_refusal(&refusal.0)
+    {
+        wire["cause"] = json!({"name": "OrchestratorThreadMovedError", "message": refusal.0});
     } else if let CommitError::Refused(refusal) = error
         && let Some(thread_id) = refusal
             .0

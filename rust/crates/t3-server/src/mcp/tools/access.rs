@@ -274,6 +274,25 @@ pub fn full_access_message(
     }
 }
 
+/// `missingCapability`: the caller's credential does not carry `capability`.
+pub fn missing_capability(state: &SharedState, caller: &Caller, capability: &str) -> Value {
+    let mut error = json!({
+        "_tag": if capability == "preview" {
+            "PreviewAutomationUnavailableError"
+        } else {
+            "McpCapabilityUnavailableError"
+        },
+        "capability": capability,
+        "environmentId": state.environment_id,
+    });
+    if let Some(thread) = &caller.thread {
+        error["threadId"] = json!(thread.thread_id);
+        error["providerSessionId"] = json!(thread.provider_session_id);
+        error["providerInstanceId"] = json!(thread.provider_instance_id);
+    }
+    error
+}
+
 /// `writesWithCapability`: a live writing caller whose work is not a fenced link's.
 pub async fn capability_writer(state: &SharedState, caller: &Caller) -> Result<Context, Value> {
     let context = writing_caller(state, caller).await?;

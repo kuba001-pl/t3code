@@ -95,7 +95,14 @@ impl HandoffError {
                 "Update T3 Code on the other machine before moving a thread with subagent branches.",
             );
         }
-        Self::failed(str_field(failure, "message").unwrap_or_default())
+        let message = str_field(failure, "message").unwrap_or_default();
+        Self {
+            cause: Some(json!({
+                "name": str_field(failure, "_tag").unwrap_or("OrchestratorMcpFailure"),
+                "message": message,
+            })),
+            ..Self::failed(message)
+        }
     }
 
     pub fn to_json(&self) -> Value {

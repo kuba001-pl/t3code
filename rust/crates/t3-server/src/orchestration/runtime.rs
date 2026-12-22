@@ -21,6 +21,8 @@ use crate::time::now_iso;
 pub struct Orchestrator {
     pub engine: Arc<Engine>,
     pub providers: Arc<Providers>,
+    /// The server around it, once started.
+    host: tokio::sync::SetOnce<std::sync::Weak<crate::AppState>>,
 }
 
 pub struct Launched {
@@ -35,7 +37,21 @@ impl Orchestrator {
         let engine = Arc::new(Engine::new(db, config));
         let providers = Arc::new(Providers::new(engine.clone()));
         crate::provider::auth::warm(&providers);
-        Arc::new(Self { providers, engine })
+        Arc::new(Self {
+            providers,
+            engine,
+            host: tokio::sync::SetOnce::new(),
+        })
+    }
+
+    pub fn attach(&self, state: &crate::SharedState) {
+        // Only `serve` attaches, once.
+        let _ = self.host.set(Arc::downgrade(state));
+    }
+
+    /// The server's state, waiting for it to start; none while it shuts down.
+    pub async fn host(&self) -> Option<crate::SharedState> {
+        self.host.wait().await.upgrade()
     }
 
     /// Retires work the previous process left mid-flight, then starts the effect worker.
