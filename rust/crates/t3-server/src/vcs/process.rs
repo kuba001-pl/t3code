@@ -52,6 +52,8 @@ pub struct Run<'a> {
     pub cwd: &'a str,
     pub stdin: Option<String>,
     pub env: Vec<(String, String)>,
+    /// Inherited variables this git process must not see.
+    pub unset_env: &'static [&'static str],
     pub allow_non_zero_exit: bool,
     pub timeout_ms: Option<u64>,
     pub max_output_bytes: Option<usize>,
@@ -406,6 +408,9 @@ async fn run_unbounded(input: &Run<'_>) -> Result<Output, VcsError> {
         .kill_on_drop(true);
     if input.command == "git" {
         apply_git_env(&mut command, &input.env, input.host_language);
+        for name in input.unset_env {
+            command.env_remove(name);
+        }
     } else {
         for (key, value) in &input.env {
             command.env(key, value);

@@ -342,6 +342,7 @@ pub fn decide_start_next_queued(
     };
     if thread.get("archivedAt").is_some_and(|a| !a.is_null())
         || thread.get("deletedAt").is_some_and(|d| !d.is_null())
+        || super::thread_move::holds_queue(&thread)
         || active_or_capturing_run(connection, thread_id)?.is_some()
     {
         return Ok(None);

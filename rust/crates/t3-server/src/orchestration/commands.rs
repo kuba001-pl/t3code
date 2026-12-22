@@ -997,6 +997,7 @@ pub fn decide_prepared_retry(
         ))
     };
     let thread = thread(connection, thread_id).map_err(|_| nothing())?;
+    super::thread_move::refuse_moved(&thread)?;
     let mut run = read_payload(
         connection,
         "orchestration_v2_projection_runs",
@@ -1444,6 +1445,7 @@ pub fn decide_message_dispatch(
     settings: &Map<String, Value>,
 ) -> Result<Plan, Refusal> {
     let thread_id = command.thread_id.as_str();
+    super::thread_move::refuse_moved(&thread(connection, thread_id)?)?;
     if let Some(source) = command
         .extra
         .get("restartContinuationOfRunId")

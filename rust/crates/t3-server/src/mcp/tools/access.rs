@@ -433,6 +433,13 @@ fn refused_by_link_access(client: Option<&ClientCaller>, runtime: &str) -> bool 
     })
 }
 
+/// `exceededDispatchModeLimit`, turned round.
+pub fn modes_within(target: &Value, limits: &Limits) -> bool {
+    let mode = |key: &str| target[key].as_str().unwrap_or_default();
+    !runtime_mode_above(mode("runtimeMode"), &limits.runtime_mode)
+        && interaction_rank(mode("interactionMode")) <= interaction_rank(&limits.interaction_mode)
+}
+
 /// `assertTargetWithinLimits`.
 pub fn assert_target_within_limits(
     caller: &Caller,

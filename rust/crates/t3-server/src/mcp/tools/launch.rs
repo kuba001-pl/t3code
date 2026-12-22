@@ -103,7 +103,10 @@ async fn default_worktree_strategy(workspace_root: &str) -> Result<Option<Value>
 }
 
 /// `projectWorktreePath`: one of the project's git worktrees, as Git registered it.
-async fn project_worktree_path(workspace_root: &str, worktree_path: &str) -> Result<String, Value> {
+pub(super) async fn project_worktree_path(
+    workspace_root: &str,
+    worktree_path: &str,
+) -> Result<String, Value> {
     let registered = crate::vcs::git::list_worktree_paths(workspace_root)
         .await
         .unwrap_or_default();

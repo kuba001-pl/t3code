@@ -7650,6 +7650,7 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
  "image",
+ "indexmap",
  "jiff 0.2.46",
  "jpeg-encoder",
  "markdown",

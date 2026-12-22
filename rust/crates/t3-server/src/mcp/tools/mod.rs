@@ -37,6 +37,7 @@ pub mod secret;
 pub mod send;
 pub mod theme;
 pub mod thread_handoff;
+pub mod thread_import;
 pub mod threads;
 pub mod transfer;
 pub mod worktree;
@@ -180,6 +181,7 @@ async fn environment_tools(
         "t3_project_clone" => project_clone::clone(state, caller, args).await,
         "t3_thread_transfer" => transfer::transfer(state, caller, args).await,
         "t3_worktree_handoff" => handoff::handoff(state, caller, args).await,
+        "t3_thread_import" => thread_import::import(state, caller, args).await,
         _ => return None,
     })
 }

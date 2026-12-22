@@ -13,6 +13,7 @@ use sha2::{Digest as _, Sha256};
 pub mod client;
 pub mod delegation;
 pub mod forward;
+pub mod handoff;
 pub mod hosts;
 pub mod pairing;
 pub mod relay;

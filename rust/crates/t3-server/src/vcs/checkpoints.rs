@@ -183,6 +183,7 @@ impl Git {
         let mut attempt = 0;
         loop {
             let input = Run {
+                unset_env: &[],
                 operation,
                 command: "git",
                 args: self.args.clone(),

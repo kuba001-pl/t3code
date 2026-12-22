@@ -442,6 +442,9 @@ impl Orchestrator {
         let selected_run = (kind == "queued-run.start")
             .then(|| str_field(&payload, "runId").map(str::to_owned))
             .flatten();
+        let releases_queue = kind == "thread.handoff.update"
+            && payload["expected"] == "pending"
+            && (payload["handoff"].is_null() || payload["handoff"]["state"] == "failed");
         let offers_after_acknowledgement = kind == "delegated_task.completion-delivery.acknowledge"
             && payload["observedByRunId"].is_null();
         let sequence = self
@@ -522,6 +525,15 @@ impl Orchestrator {
                     "handoff_request.record" => {
                         super::handoff_request::decide_record(connection, cmd.value, &now)
                     }
+                    "thread.handoff.update" => super::thread_move::decide_update(
+                        connection,
+                        cmd.value,
+                        cmd.thread_id,
+                        &now,
+                    ),
+                    "thread.link-origin.adopt" => {
+                        super::thread_move::decide_adopt(connection, cmd.thread_id, &now)
+                    }
                     "link_request.record" => super::link_request::decide_record(
                         connection, cmd.value, &now, &live, &settings,
                     ),
@@ -594,6 +606,7 @@ impl Orchestrator {
         drop(cascade_guards);
         if kind == "queue.resume"
             || kind == "queued-run.start"
+            || releases_queue
             || (kind == "thread.runtime-mode.set"
                 && crate::host::managed_policy::runtime_mode_ceiling().is_some())
         {
@@ -1393,6 +1406,8 @@ const CLIENT_COMMANDS: &[&str] = &[
 const SERVER_COMMANDS: &[&str] = &[
     "feedback_request.record",
     "handoff_request.record",
+    "thread.handoff.update",
+    "thread.link-origin.adopt",
     "link_request.record",
     "delegated_task.remote.request",
     "delegated_task.remote.start",

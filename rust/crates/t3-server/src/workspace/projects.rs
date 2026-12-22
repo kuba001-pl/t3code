@@ -589,15 +589,10 @@ fn t3_project_file(root: &str) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
-/// `workspace.listFolders`.
-pub async fn list_folders(state: &SharedState, project_id: &str) -> Result<Value, Value> {
-    let project = project_row(state, project_id)
-        .await
-        .ok_or_else(|| folders_error("list", format!("Project {project_id} was not found.")))?;
-    let root = project["workspaceRoot"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
+/// `discoverFolders`: the repositories inside a project folder now, less those its `t3.json`
+/// leaves out. A link to one elsewhere is not inside it, whatever its name says.
+fn discover_folders(workspace_root: &str) -> Vec<Value> {
+    let root = paths::resolve(&[&paths::expand_home(workspace_root.trim())]);
     let ignored: Vec<String> = t3_project_file(&root)
         .and_then(|f| f["ignoreRepositories"].as_array().cloned())
         .unwrap_or_default()
@@ -605,32 +600,82 @@ pub async fn list_folders(state: &SharedState, project_id: &str) -> Result<Value
         .filter_map(Value::as_str)
         .map(|e| paths::resolve(&[&root, e]))
         .collect();
-    let mut folders: Vec<Value> = Vec::new();
-    if !ignored.iter().any(|e| paths::is_within_root(&root, e))
-        && let Ok(scan) = scan_folders(&root, usize::MAX)
-    {
-        for folder in scan["folders"].as_array().into_iter().flatten() {
-            let path = folder["path"].as_str().unwrap_or_default();
-            if folder["source"] != "child"
-                || !paths::is_within_root(path, &root)
-                || ignored.iter().any(|i| paths::is_within_root(path, i))
-            {
-                continue;
+    let left_out = |path: &str| {
+        ignored
+            .iter()
+            .any(|entry| path == entry || paths::is_within_root(path, entry))
+    };
+    // Everything the scan could find would be dropped, so skip the walk.
+    if left_out(&root) {
+        return Vec::new();
+    }
+    let Ok(scan) = scan_folders(workspace_root, usize::MAX) else {
+        return Vec::new();
+    };
+    let real = |path: &str| {
+        std::fs::canonicalize(path)
+            .map_or_else(|_| path.to_owned(), |p| p.to_string_lossy().into_owned())
+    };
+    let real_root = real(&root);
+    let inside = |folder: &&Value| {
+        let path = folder["path"].as_str().unwrap_or_default();
+        let real = real(path);
+        folder["isGitRepository"] == true
+            && !left_out(path)
+            && owns_history(path)
+            && real != real_root
+            && paths::is_within_root(&real, &real_root)
+    };
+    scan["folders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(inside)
+        .map(|folder| json!({"path": folder["path"], "name": folder["name"], "discovered": true}))
+        .collect()
+}
+
+/// `projectFolders`: every folder a project works in besides its own. Someone chose the added
+/// ones, so the found ones give way when both do not fit.
+pub fn project_folders(project: &Value) -> Vec<Value> {
+    let mut folders = discover_folders(project["workspaceRoot"].as_str().unwrap_or_default());
+    let added: Vec<Value> = project["trackedFolders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|tracked| {
+            tracked["discovered"] != true && !folders.iter().any(|f| f["path"] == tracked["path"])
+        })
+        .take(PROJECT_TRACKED_FOLDERS_MAX)
+        .cloned()
+        .collect();
+    folders.truncate(PROJECT_TRACKED_FOLDERS_MAX - added.len());
+    folders.extend(added);
+    folders
+}
+
+/// `workspace.listFolders`.
+pub async fn list_folders(state: &SharedState, project_id: &str) -> Result<Value, Value> {
+    let project = project_row(state, project_id)
+        .await
+        .ok_or_else(|| folders_error("list", format!("Project {project_id} was not found.")))?;
+    let mut folders = tokio::task::spawn_blocking(move || {
+        let mut folders = Vec::new();
+        for folder in project_folders(&project) {
+            let mut listed = json!({
+                "name": folder["name"],
+                "path": folder["path"],
+                "state": classify(folder["path"].as_str().unwrap_or_default()),
+            });
+            if folder["discovered"] == true {
+                listed["discovered"] = json!(true);
             }
-            folders.push(json!({"name": folder["name"], "path": path, "state": if folder["isGitRepository"] == true { "git" } else { "plain" }, "discovered": true}));
+            folders.push(listed);
         }
-    }
-    folders.truncate(PROJECT_TRACKED_FOLDERS_MAX);
-    for tracked in project["trackedFolders"].as_array().into_iter().flatten() {
-        if tracked["discovered"] == true {
-            continue;
-        }
-        let path = tracked["path"].as_str().unwrap_or_default();
-        if folders.iter().any(|f| f["path"] == path) {
-            continue;
-        }
-        folders.push(json!({"name": tracked["name"], "path": path, "state": classify(path)}));
-    }
+        folders
+    })
+    .await
+    .map_err(|_| folders_error("list", "The folders could not be read.".into()))?;
     for folder in &mut folders {
         if folder["state"] == "git" {
             let path = folder["path"].as_str().unwrap_or_default().to_owned();

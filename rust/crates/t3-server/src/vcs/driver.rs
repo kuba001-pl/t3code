@@ -257,6 +257,7 @@ pub async fn exec(
     opts: Opts,
 ) -> Result<process::Output, GitCommandError> {
     let run = Run {
+        unset_env: &[],
         operation,
         command: "git",
         args: args.iter().map(|a| (*a).to_owned()).collect(),

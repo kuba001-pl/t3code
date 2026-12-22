@@ -557,15 +557,7 @@ fn check_workspace_move(
     cmd: &Cmd<'_>,
     thread: &Value,
 ) -> Result<bool, Refusal> {
-    let handoff = &thread["handoff"];
-    let label = str_field(handoff, "label").unwrap_or_default();
-    match str_field(handoff, "state") {
-        Some("departed") => {
-            return refuse(format!("This thread moved to {label}. Continue it there."));
-        }
-        Some("departing") => return refuse(format!("This thread is moving to {label}.")),
-        _ => {}
-    }
+    super::thread_move::refuse_moved(thread)?;
     let worktree = or_null(thread, "worktreePath");
     if thread["projectId"] != or_null(cmd.value, "expectedProjectId")
         || worktree != or_null(cmd.value, "expectedWorktreePath")
@@ -575,7 +567,7 @@ fn check_workspace_move(
     if !is_null(thread, "archivedAt") || thread["lineage"]["relationshipToParent"] == "subagent" {
         return refuse("Only active threads outside a subagent session can change workspace.");
     }
-    if str_field(handoff, "state") == Some("pending") {
+    if str_field(&thread["handoff"], "state") == Some("pending") {
         return refuse("Cancel the current machine move before changing workspace.");
     }
     if let Some(blocker) = workspace_move_blocker(connection, cmd.thread_id)? {
