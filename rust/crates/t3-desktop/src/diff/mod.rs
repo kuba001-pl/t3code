@@ -405,11 +405,7 @@ impl DiffPanel {
         if let Some(reference) = &self.pull_request {
             return Some(format!("pr:{reference}"));
         }
-        match &self.session.read(cx).selection {
-            Selection::Thread(id) => Some(id.clone()),
-            Selection::Draft(project) => Some(format!("draft:{project}")),
-            Selection::None => None,
-        }
+        self.session.read(cx).surface_thread_id()
     }
 
     fn thread_id(&self, cx: &App) -> Option<String> {

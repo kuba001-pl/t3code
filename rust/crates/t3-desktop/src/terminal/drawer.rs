@@ -817,7 +817,7 @@ impl TerminalDrawer {
         let shell = session.shell.threads.get(&thread_id);
         let (worktree, project) = match (shell, &session.selection) {
             (Some(thread), _) => (thread.worktree_path.clone(), Some(&thread.project_id)),
-            (None, Selection::Draft(project)) => (
+            (None, Selection::Draft { project, .. }) => (
                 match &session.draft_workspace {
                     WorkspaceStrategy::ExistingWorktree { worktree_path, .. } => {
                         Some(worktree_path.clone())

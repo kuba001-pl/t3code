@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::attachments::{Attachment, Source};
 use crate::credentials;
+use crate::session::DraftHome;
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
@@ -25,6 +26,9 @@ pub(super) struct Stored {
     pub reply: Option<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<StoredFile>,
+    /// Set for a new thread's draft.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home: Option<DraftHome>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -70,6 +74,7 @@ pub(super) struct Draft<'a> {
     pub contexts: &'a HashMap<String, Value>,
     pub reply: Option<&'a Value>,
     pub files: &'a [Attachment],
+    pub home: Option<&'a DraftHome>,
 }
 
 impl Draft<'_> {
@@ -84,6 +89,7 @@ impl Draft<'_> {
         stored.text == self.text
             && stored.contexts == *self.contexts
             && stored.reply.as_ref() == self.reply
+            && stored.home.as_ref() == self.home
             && stored.files.len() == self.files.len()
             && (stored.files.iter())
                 .zip(self.files)
@@ -175,6 +181,18 @@ impl DraftStore {
         }
     }
 
+    /// `composerDraftHasUserContent`.
+    pub fn written(key: &str, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .and_then(|store| store.drafts.get(key))
+            .is_some_and(|draft| {
+                !draft.text.trim().is_empty()
+                    || !draft.contexts.is_empty()
+                    || !draft.files.is_empty()
+                    || draft.reply.is_some()
+            })
+    }
+
     pub fn take(key: &str, cx: &mut App) -> Option<Stored> {
         let taken = cx.global_mut::<Self>().drafts.remove(key)?;
         Self::schedule(cx);
@@ -216,6 +234,7 @@ impl DraftStore {
             contexts: draft.contexts.clone(),
             reply: draft.reply.cloned(),
             files: files.collect(),
+            home: draft.home.cloned(),
         };
         self.drafts.insert(key.to_owned(), stored);
     }
@@ -290,6 +309,7 @@ mod tests {
             contexts: &contexts,
             reply: None,
             files: std::slice::from_ref(&image),
+            home: None,
         };
         store.set("thread", &draft);
         store.dirty = true;

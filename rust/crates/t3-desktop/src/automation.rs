@@ -230,6 +230,23 @@ fn run(
                 window.dispatch_keystroke(keystroke, cx);
             });
         }
+        // `text <characters>`: types into the focused field, one keystroke per character.
+        "text" => {
+            let text = rest.to_owned();
+            window.defer(cx, move |window, cx| {
+                for character in text.chars() {
+                    let key = character.to_string();
+                    window.dispatch_keystroke(
+                        gpui_kit::Keystroke {
+                            key_char: Some(key.clone()),
+                            key,
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                }
+            });
+        }
         // `resize <w> <h>`: the window's content size, for narrow-layout captures.
         "resize" => {
             let mut parts = rest.split_whitespace().map(str::parse::<f32>);

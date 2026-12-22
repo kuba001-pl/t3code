@@ -4,7 +4,7 @@
 
 mod attachments;
 mod draft_store;
-pub use attachments::{ConfirmRemoveImage, SavedDraft, SavedDrafts};
+pub use attachments::{ConfirmRemoveImage, DraftRow, SavedDraft, SavedDrafts, draft_written};
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -2361,7 +2361,7 @@ impl Render for Composer {
             window.on_next_frame(move |_, cx| input.update(cx, |_, cx| cx.notify()));
         }
         let theme = theme(cx).clone();
-        let is_draft = matches!(self.session.read(cx).selection, Selection::Draft(_));
+        let is_draft = matches!(self.session.read(cx).selection, Selection::Draft { .. });
         self.sync_question(window, cx);
         self.typed_answer(cx);
         let question = self.active_question(cx);

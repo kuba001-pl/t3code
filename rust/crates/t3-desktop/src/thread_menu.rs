@@ -69,17 +69,8 @@ pub fn run(
     };
     match act {
         ThreadAct::CopyReference => {
-            let link = format!(
-                "https://app.t3.codes/threads/{}/{}",
-                environment.unwrap_or_default(),
-                thread_id
-            );
-            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(link));
-            crate::toast::show(
-                crate::toast::Toast::new(crate::toast::Kind::Success, "Thread copied")
-                    .description(title),
-                cx,
-            );
+            crate::copy_reference::CopyTarget::thread(environment.as_deref(), &thread_id, &title)
+                .copy(cx);
         }
         ThreadAct::Copy(text) => {
             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));

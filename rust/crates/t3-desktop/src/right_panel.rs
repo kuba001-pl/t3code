@@ -18,8 +18,9 @@ use t3_client::t3_protocol::shell::ThreadShell;
 
 use crate::attachment_view::{FilePreview, Item, Origin};
 use crate::context_menu::MenuState;
+use crate::copy_reference::CopyTarget;
 use crate::device_panel::{Device, DevicePanel, DevicePanelEvent};
-use crate::diff::DiffPanel;
+use crate::diff::{DiffPanel, GitKind, Resolved};
 use crate::files::{FilesEvent, FilesPanel, Target};
 use crate::issues::IssuesView;
 use crate::linked_items::{LinkedItems, LinkedItemsEvent};
@@ -252,6 +253,9 @@ struct Action {
     icon: &'static str,
     shortcut: &'static str,
     surface: Option<Launch>,
+    /// Why the row is off, as the launcher says it (`SURFACE_UNAVAILABLE_HINTS`).
+    hint: &'static str,
+    /// The same, as the add-surface menu says it (`SURFACE_DISABLED_REASONS`).
     reason: &'static str,
 }
 
@@ -261,62 +265,71 @@ const ACTIONS: [Action; 9] = [
         icon: "earth",
         shortcut: "B",
         surface: None,
-        reason: "Only available in the desktop app.",
+        hint: "Only available in the desktop app.",
+        reason: "Browser previews are only available in the T3 Code desktop app.",
     },
     Action {
         label: "Terminal",
         icon: "square-terminal",
         shortcut: "T",
         surface: Some(Launch::Terminal),
-        reason: "Not available in this environment.",
+        hint: "Available when a project is open.",
+        reason: "Terminal surfaces are only available from a project thread.",
     },
     Action {
         label: "Files",
         icon: "files",
         shortcut: "F",
         surface: Some(Launch::Files),
-        reason: "Available when a project is open.",
+        hint: "Available when a project is open.",
+        reason: "Files are only available when a project is open.",
     },
     Action {
         label: "Diff",
         icon: "file-diff",
         shortcut: "D",
         surface: Some(Launch::Diff),
-        reason: "Available for Git repositories.",
+        hint: "Available for Git repositories.",
+        reason: "Diff is only available for server threads in Git repositories.",
     },
     Action {
         label: "Pull request",
         icon: "git-pull-request-arrow",
         shortcut: "P",
         surface: Some(Launch::PullRequest),
-        reason: "No pull request on this branch yet.",
+        hint: "No pull request on this branch yet.",
+        reason: "This thread's branch has no pull request yet.",
     },
     Action {
         label: "Linked items",
         icon: "link-2",
         shortcut: "L",
         surface: Some(Launch::LinkedItems),
-        reason: "No linked items available.",
+        hint: "No linked items available.",
+        reason: "This thread has no linked items.",
     },
     Action {
         label: "Device",
         icon: "smartphone",
         shortcut: "M",
         surface: Some(Launch::Device),
-        reason: "Available from a thread.",
+        hint: "Available from a thread.",
+        reason: "Devices are only available from a thread.",
     },
     Action {
         label: "Subagents",
         icon: "bot",
         shortcut: "A",
         surface: Some(Launch::Subagents),
-        reason: "No subagents in this thread yet.",
+        hint: "No subagents in this thread yet.",
+        reason: "This thread has no subagents yet.",
     },
     Action {
         label: "Side chat",
         icon: "messages-square",
         shortcut: "S",
         surface: Some(Launch::SideChat),
+        hint: "Available after the first message.",
         reason: "Side chats start after the first message.",
     },
 ];
@@ -1413,11 +1426,63 @@ impl RightPanel {
             return None;
         };
         let thread = session.shell.threads.get(id)?;
-        let set = |name: &str| thread.extra.get(name).filter(|link| !link.is_null());
-        let link = crate::pr_detail::current_link(thread)
-            .or_else(|| set("linkedPullRequest"))
-            .or_else(|| set("branchPullRequest"))?;
-        PrRef::from_url(&thread.project_id, link["url"].as_str()?)
+        PrRef::from_url(
+            &thread.project_id,
+            &crate::copy_reference::pull_request_url(thread)?,
+        )
+    }
+
+    /// `resolveActiveReferenceCopyTarget`: the active tab's own link, path or commit, else the
+    /// open thread's. `None` while a pull request or issue tab is still loading.
+    pub fn copy_target(&self, cx: &App) -> Option<CopyTarget> {
+        let session = self.session.read(cx);
+        let active = self
+            .is_open(cx)
+            .then(|| self.state(cx)?.active.clone())
+            .flatten();
+        match active {
+            Some(Surface::PullRequest(id)) => {
+                let panel = self.pull_requests.get(&(self.thread_key(cx)?, id))?;
+                return Some(CopyTarget::pull_request(panel.read(cx).url()?.to_owned()));
+            }
+            Some(Surface::Issue(id)) => {
+                let panel = self.issues.get(&(self.thread_key(cx)?, id))?;
+                return Some(CopyTarget::issue(panel.read(cx).open_url()?.to_owned()));
+            }
+            Some(surface @ Surface::File(_)) => {
+                return Some(CopyTarget::file(surface.file_path()?.to_owned()));
+            }
+            Some(Surface::Files) => {
+                if let Some(folder) = session.workspace_folder() {
+                    return Some(CopyTarget::folder(folder));
+                }
+            }
+            Some(Surface::Diff) => {
+                if let Resolved::Git {
+                    kind: GitKind::Commit,
+                    sha: Some(sha),
+                    ..
+                } = self.diff.read(cx).resolved(cx)
+                {
+                    return Some(CopyTarget::commit(sha));
+                }
+            }
+            Some(surface @ Surface::Thread(_)) => {
+                let id = surface.thread_id()?;
+                let title = session
+                    .shell
+                    .threads
+                    .get(&id)
+                    .map_or("", |thread| &thread.title);
+                return Some(CopyTarget::thread(
+                    session.environment_id.as_deref(),
+                    &id,
+                    title,
+                ));
+            }
+            _ => {}
+        }
+        CopyTarget::open_thread(session)
     }
 
     /// The add-surface menu (`MenuPopup` with `SurfaceMenuItem`s).
@@ -1452,7 +1517,7 @@ impl RightPanel {
                                 }
                             }))
                     })
-                    .when(!available, |row| row.tooltip(tip(self.reason(action, cx))))
+                    .when(!available, |row| row.tooltip(tip(self.reason(action, action.reason, cx))))
                     .child(icon(
                         action.icon,
                         px(16.),
@@ -1487,12 +1552,12 @@ impl RightPanel {
             .into_any_element()
     }
 
-    fn reason(&self, action: &Action, cx: &App) -> &'static str {
+    fn reason(&self, action: &Action, otherwise: &'static str, cx: &App) -> &'static str {
         match action.surface {
             Some(Launch::SideChat) => self.session.read(cx).side_chat_blocked(cx),
             _ => None,
         }
-        .unwrap_or(action.reason)
+        .unwrap_or(otherwise)
     }
 
     /// Subagents is listed only for a thread the server has (`isServerThread`), not a draft.
@@ -1527,7 +1592,7 @@ impl RightPanel {
                     .text_sm()
                     .text_color(theme.foreground)
                     .when(!available, |row| {
-                        row.opacity(0.5).tooltip(tip(self.reason(action, cx)))
+                        row.opacity(0.5).tooltip(tip(self.reason(action, action.hint, cx)))
                     })
                     .when(available, |row| {
                         row.cursor_pointer()

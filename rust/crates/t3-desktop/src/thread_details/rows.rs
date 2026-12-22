@@ -142,9 +142,11 @@ pub fn select(
 pub fn more(id: &'static str, expanded: bool, remaining: usize, theme: &Theme) -> Stateful<Div> {
     let ink = theme.muted_foreground;
     let hover_ink = theme.foreground.opacity(0.8);
-    row(id, theme)
+    let fill = hover_fill(theme);
+    plain(id, theme)
         .text_color(ink)
-        .hover(move |style| style.text_color(hover_ink))
+        .cursor_pointer()
+        .hover(move |style| style.bg(fill).text_color(hover_ink))
         .child(icon(
             if expanded {
                 "chevron-up"

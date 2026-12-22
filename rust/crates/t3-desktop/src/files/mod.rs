@@ -277,7 +277,7 @@ impl FilesPanel {
                 let thread = session.shell.threads.get(id)?;
                 (thread.worktree_path.clone(), thread.project_id.clone())
             }
-            Selection::Draft(project) => (None, project.clone()),
+            Selection::Draft { project, .. } => (None, project.clone()),
             Selection::None => return None,
         };
         let name = session

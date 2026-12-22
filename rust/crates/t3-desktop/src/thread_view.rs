@@ -93,7 +93,7 @@ impl SessionView {
                     shell.map(|thread| thread.title.clone()),
                 )
             }
-            Selection::Draft(project_id) => (Some(project_id.clone()), None),
+            Selection::Draft { project: project_id, .. } => (Some(project_id.clone()), None),
             Selection::None => (None, None),
         };
         Self {
@@ -921,7 +921,7 @@ impl Render for ThreadView {
             (Selection::None, _) => root
                 .child(self.header("No active thread".into(), None, cx))
                 .child(self.no_messages(cx)),
-            (Selection::Draft(project_id), _) => root
+            (Selection::Draft { project: project_id, .. }, _) => root
                 .child(self.header("New thread".into(), Some(project_id), cx))
                 .child(self.drop_target(
                     self.draft(project(project_id), session.scratch_root(), window, cx),

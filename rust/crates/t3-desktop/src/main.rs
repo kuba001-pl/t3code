@@ -13,6 +13,7 @@ mod chips;
 mod code_block;
 mod composer;
 mod context_menu;
+mod copy_reference;
 mod credentials;
 mod custom_snooze;
 mod device_float;
@@ -105,6 +106,7 @@ actions!(
         NewScratchThread,
         SettleThread,
         PinThread,
+        CopyReference,
         UndoThreadAction,
         OpenSettings,
         OpenFavoriteEditor
@@ -233,6 +235,11 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
         (
             pick("cmd-shift-p", "ctrl-shift-p"),
             "thread.pin",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-c", "ctrl-shift-c"),
+            "thread.copyReference",
             not_terminal,
         ),
         (

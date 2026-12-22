@@ -12,6 +12,7 @@ use gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, FollowMode, ListAlignment, ListOffset,
     ListState, SharedString, Task, px,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use t3_client::store::{NeedsResync, RowsChange, ShellState, ThreadChange, ThreadDetail};
 use t3_client::t3_protocol::commands::{
@@ -75,7 +76,21 @@ pub enum Selection {
     None,
     Thread(ThreadId),
     /// A new thread in this project; it is created by the first send.
-    Draft(ProjectId),
+    Draft {
+        project: ProjectId,
+        /// The thread it becomes, so its terminal and device sessions carry over
+        /// (`draftThread.threadId`).
+        id: ThreadId,
+    },
+}
+
+/// What an unsent new thread keeps besides its text (`DraftSessionState`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftHome {
+    pub project: ProjectId,
+    pub group: Option<Group>,
+    pub created_at: i64,
 }
 
 /// Emitted when the open thread changes, so the composer can reset.
@@ -181,9 +196,8 @@ pub struct Session {
     /// Bumped whenever `providers` or `environment_label` change.
     pub config_version: u64,
     pub selection: Selection,
-    /// The thread a draft becomes on its first send, so its terminal and device sessions
-    /// carry over (`draftThread.threadId`).
-    draft_thread_id: ThreadId,
+    /// When the open draft was started, in milliseconds.
+    draft_created: i64,
     pub page: Page,
     pub thread: Entity<ThreadModel>,
     /// The permission mode a new thread starts in (the draft's "Full access" control).
@@ -224,6 +238,9 @@ pub struct OpenAddProject;
 /// Opens settings on a page path (`/settings/...`), from the sidebar footer and the palette.
 pub struct OpenSettings(pub &'static str);
 
+/// Opens the Projects settings on one project (`openProjectSettings`).
+pub struct OpenProjectSettings(pub ProjectId);
+
 /// The main column's page: the chat (a thread or a draft) or a utility page the sidebar footer
 /// opens (`/issues`, `/pull-requests`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -236,6 +253,7 @@ pub enum Page {
 }
 
 impl EventEmitter<OpenSettings> for Session {}
+impl EventEmitter<OpenProjectSettings> for Session {}
 
 /// The sidebar footer's Usage button (`/usage`).
 pub struct OpenUsage;
@@ -356,7 +374,7 @@ impl Session {
             shell_version: 0,
             config_version: 0,
             selection: Selection::None,
-            draft_thread_id: new_id(),
+            draft_created: 0,
             page: Page::Chat,
             thread,
             picked_modes: HashMap::new(),
@@ -883,16 +901,59 @@ impl Session {
     }
 
     pub fn start_draft(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
+        self.begin_draft(project_id, None, cx);
+    }
+
+    /// A draft with something in it stays in the sidebar and a new one opens; an empty one of the
+    /// same project and group is used again (`useNewThreadHandler`).
+    fn begin_draft(
+        &mut self,
+        project: ProjectId,
+        group: Option<Group>,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self.open_draft_home().filter(|(id, home)| {
+            home.project == project
+                && home.group.as_ref().map(|group| &group.id) == group.as_ref().map(|g| &g.id)
+                && !crate::composer::draft_written(id, cx)
+        });
+        let (id, created_at) = match open {
+            Some((id, home)) => (id, home.created_at),
+            None => (new_id(), crate::time::now_ms()),
+        };
+        let home = DraftHome {
+            project,
+            group,
+            created_at,
+        };
+        self.open_draft(id, home, cx);
+    }
+
+    /// The open draft: its thread to be, and where it starts.
+    pub fn open_draft_home(&self) -> Option<(ThreadId, DraftHome)> {
+        let Selection::Draft { project, id } = &self.selection else {
+            return None;
+        };
+        let home = DraftHome {
+            project: project.clone(),
+            group: self.draft_group.clone(),
+            created_at: self.draft_created,
+        };
+        Some((id.clone(), home))
+    }
+
+    pub fn open_draft(&mut self, id: ThreadId, home: DraftHome, cx: &mut Context<Self>) {
         if let Some(host) = &self.host {
-            host.update(cx, |host, cx| host.start_draft(project_id, cx));
+            host.update(cx, |host, cx| host.open_draft(id, home, cx));
             return;
         }
         self.page = Page::Chat;
-        if self.selection != Selection::Draft(project_id.clone()) {
-            self.draft_thread_id = new_id();
-        }
-        self.selection = Selection::Draft(project_id);
-        self.draft_group = None;
+        self.selection = Selection::Draft {
+            project: home.project,
+            id,
+        };
+        self.draft_group = home.group;
+        self.draft_created = home.created_at;
         self.notice = None;
         self.thread.update(cx, ThreadModel::close);
         cx.emit(SelectionChanged);
@@ -905,8 +966,7 @@ impl Session {
         group: Group,
         cx: &mut Context<Self>,
     ) {
-        self.start_draft(project_id, cx);
-        self.draft_group = Some(group);
+        self.begin_draft(project_id, Some(group), cx);
     }
 
     /// The server's Thread groups setting (Settings → Labs).
@@ -964,7 +1024,7 @@ impl Session {
     pub fn surface_thread_id(&self) -> Option<ThreadId> {
         match &self.selection {
             Selection::Thread(id) => Some(id.clone()),
-            Selection::Draft(_) => Some(self.draft_thread_id.clone()),
+            Selection::Draft { id, .. } => Some(id.clone()),
             Selection::None => None,
         }
     }
@@ -972,7 +1032,7 @@ impl Session {
     /// The project for a new thread: the open thread's, else the first listed.
     pub fn current_project(&self, cx: &App) -> Option<ProjectId> {
         match &self.selection {
-            Selection::Draft(project) => Some(project.clone()),
+            Selection::Draft { project, .. } => Some(project.clone()),
             Selection::Thread(id) => self
                 .shell
                 .threads
@@ -1017,7 +1077,7 @@ impl Session {
                 let thread = self.shell.threads.get(id)?;
                 (thread.worktree_path.clone(), &thread.project_id)
             }
-            Selection::Draft(project) => match &self.draft_workspace {
+            Selection::Draft { project, .. } => match &self.draft_workspace {
                 WorkspaceStrategy::ExistingWorktree { worktree_path, .. } => {
                     (Some(worktree_path.clone()), project)
                 }
@@ -1121,7 +1181,7 @@ impl Session {
                 );
                 true
             }
-            Selection::Draft(project_id) => {
+            Selection::Draft { project: project_id, .. } => {
                 let Some(model) = model else {
                     self.notice = Some("Pick a model first.".into());
                     cx.notify();
@@ -1147,13 +1207,15 @@ impl Session {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let thread_id = self.draft_thread_id.clone();
+        let draft = self.selection.clone();
+        let Selection::Draft { id: thread_id, .. } = draft.clone() else {
+            return;
+        };
         let title = crate::chips::title_seed(&message.text, &message.attachments);
         let mut message_extra = Extra::new();
         if let Some(context) = message.context.clone() {
             message_extra.insert("context".into(), context);
         }
-        let draft = Selection::Draft(project_id.clone());
         let launch = ThreadLaunch {
             command_id: new_id(),
             creation_source: Some(CreationSource::Web),
@@ -1191,11 +1253,6 @@ impl Session {
             let _ = this.update(cx, |this, cx| {
                 this.thread
                     .update(cx, |thread, cx| thread.set_busy(false, cx));
-                if let Some(Ok(launched)) = &result
-                    && this.draft_thread_id == launched.thread_id
-                {
-                    this.draft_thread_id = new_id();
-                }
                 match result {
                     // Open the new thread only if the user is still on the draft that made it.
                     Some(Ok(launched)) if this.selection == draft => {
@@ -1433,6 +1490,23 @@ impl Session {
 
     /// `discardComposerDraft`, from the thread's sidebar row.
     pub fn discard_draft(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        if let Some((id, home)) = self.open_draft_home()
+            && id == thread_id
+        {
+            // The composer puts the draft away before it can be discarded.
+            self.open_draft(
+                new_id(),
+                DraftHome {
+                    group: None,
+                    created_at: crate::time::now_ms(),
+                    ..home
+                },
+                cx,
+            );
+            let session = cx.entity();
+            cx.defer(move |cx| session.update(cx, |this, cx| this.discard_draft(thread_id, cx)));
+            return;
+        }
         if let Some(draft) = crate::composer::SavedDrafts::discard(&thread_id, cx) {
             self.show_undo(UndoAction::Discarded { thread_id, draft }, cx);
         }

@@ -196,6 +196,8 @@ pub struct BranchToolbar {
     cwd: Option<String>,
     /// The open thread, or `None` on a draft.
     thread: Option<ThreadId>,
+    /// The thread, or the one the open draft becomes: another draft starts from the defaults.
+    surface: Option<ThreadId>,
     /// `subscribeVcsStatus` on the checkout the thread runs in (`branchCwd`).
     pub status: VcsStatus,
     status_cwd: Option<String>,
@@ -264,6 +266,7 @@ impl BranchToolbar {
             compact: false,
             cwd: None,
             thread: None,
+            surface: None,
             status: VcsStatus::default(),
             status_cwd: None,
             status_stream: None,
@@ -299,20 +302,22 @@ impl BranchToolbar {
         let session = self.session.read(cx);
         let connected = session.client().is_some();
         let (cwd, thread) = match &session.selection {
-            Selection::Draft(project) if connected => (session.project_root(project), None),
+            Selection::Draft { project, .. } if connected => (session.project_root(project), None),
             Selection::Thread(id) if connected => match session.shell.threads.get(id) {
                 Some(thread) => (session.project_root(&thread.project_id), Some(id.clone())),
                 None => (None, None),
             },
             _ => (None, None),
         };
-        if cwd == self.cwd && thread == self.thread {
+        let surface = session.surface_thread_id();
+        if cwd == self.cwd && thread == self.thread && surface == self.surface {
             self.take_seed(cx);
             self.follow_thread(cx);
             return;
         }
         self.cwd = cwd;
         self.thread = thread;
+        self.surface = surface;
         self.status = VcsStatus::default();
         self.status_cwd = None;
         self.status_stream = None;

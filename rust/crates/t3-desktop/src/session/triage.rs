@@ -7,7 +7,7 @@ use gpui_kit::{App, Context, SharedString};
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ProjectId;
 
-use super::{DraftRestored, Outgoing, Selection, Session};
+use super::{DraftRestored, Outgoing, Session};
 use crate::toast::{self, Kind, Toast};
 
 pub const CLI_COMMAND: &str = "npx t3 triage";
@@ -103,9 +103,9 @@ impl Session {
                             return;
                         };
                         let project = ProjectId::from(project);
-                        this.start_draft(project.clone(), cx);
+                        this.start_draft(project, cx);
                         cx.emit(DraftRestored {
-                            selection: Selection::Draft(project),
+                            selection: this.selection.clone(),
                             message: Outgoing {
                                 text: prompt,
                                 context: None,

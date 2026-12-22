@@ -216,6 +216,13 @@ pub struct IssuesView {
 }
 
 impl IssuesView {
+    /// The open issue's link, once it has loaded.
+    pub fn open_url(&self) -> Option<&str> {
+        self.detail.as_ref()?["url"]
+            .as_str()
+            .filter(|url| !url.is_empty())
+    }
+
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut this = Self::unread(session, window, cx);
         this.load(cx);

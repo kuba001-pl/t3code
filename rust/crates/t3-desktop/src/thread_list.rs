@@ -52,7 +52,7 @@ pub fn is_pinned(thread: &ThreadShell) -> bool {
 }
 
 /// A thread's group (`ThreadGroup`).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Group {
     pub id: String,
     pub name: String,

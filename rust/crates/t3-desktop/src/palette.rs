@@ -16,6 +16,7 @@ use t3_client::t3_protocol::common::{ProjectId, ThreadId};
 use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
 
 use crate::add_project::{self, Entry};
+use crate::copy_reference::CopyTarget;
 use crate::project_icon::project_icon;
 use crate::right_panel::Surface;
 use crate::session::{Selection, Session};
@@ -55,6 +56,7 @@ enum View {
 enum Act {
     NewThread(ProjectId),
     Open(View),
+    CopyReference,
     Thread(ThreadId),
     Project(ProjectId),
     Appearance(AppearanceMode),
@@ -165,6 +167,8 @@ pub struct Palette {
     /// The views under this one and their queries, given back on Back.
     stack: Vec<(View, String)>,
     browse: BrowseState,
+    /// What Copy thread copies, as the workspace was when the palette opened.
+    copy: Option<CopyTarget>,
     /// A new project is being created; Enter waits for it.
     creating: bool,
     highlight: Option<String>,
@@ -184,7 +188,12 @@ pub const MOTION: std::time::Duration = std::time::Duration::from_millis(200);
 impl EventEmitter<PaletteEvent> for Palette {}
 
 impl Palette {
-    pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Entity<Session>,
+        copy: Option<CopyTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search commands, projects, and threads...")
         });
@@ -206,6 +215,7 @@ impl Palette {
                 }),
             ];
         Self {
+            copy,
             session,
             input,
             view: View::Root,
@@ -838,27 +848,19 @@ impl Palette {
         };
         let busy = crate::thread_menu::busy(thread);
         let mut items = Vec::new();
-        items.push(Item {
-            key: "action:copy-thread-reference".into(),
-            terms: [
-                "Copy thread",
-                "copy",
-                "thread",
-                "thread id",
-                "link",
-                "reference",
-            ]
-            .map(str::to_owned)
-            .to_vec(),
-            detail: Detail::Inline(thread.title.clone()),
-            shortcut: shortcut("thread.copyReference", "mod+shift+c"),
-            ..item(
-                "copy-reference",
-                "link",
-                "Copy thread".into(),
-                ThreadAct::CopyReference,
-            )
-        });
+        if let Some(target) = &self.copy {
+            items.push(Item {
+                shortcut: shortcut("thread.copyReference", "mod+shift+c"),
+                ..plain_item(
+                    "action:copy-thread-reference",
+                    "link",
+                    target.title,
+                    target.terms,
+                    Some(&target.description),
+                    Act::CopyReference,
+                )
+            });
+        }
         items.push(plain_item(
             "action:link-pull-request",
             "link-2",
@@ -1577,6 +1579,12 @@ impl Palette {
                 };
                 focus
             }
+            Act::CopyReference => {
+                if let Some(target) = &self.copy {
+                    target.copy(cx);
+                }
+                false
+            }
             Act::Open(view) => {
                 self.set_view(view, window, cx);
                 return;
@@ -1865,38 +1873,78 @@ pub(crate) fn recent_use(thread: &ThreadShell) -> i64 {
     activity.max(opened)
 }
 
-/// A simplified `scoreSearchTerms`: every query word has to start a word in some term (or,
-/// weaker, appear inside one); a name equal to the whole query ranks first.
-fn score(item: &Item, query: &str) -> Option<f32> {
+/// `FILLER_WORDS`: a query may hold them without the item doing so.
+const FILLER: [&str; 10] = [
+    "a", "an", "and", "for", "in", "of", "on", "the", "to", "with",
+];
+
+/// How well an item matches, and how much that counts for its group.
+#[derive(Clone, Copy)]
+struct Match {
+    quality: f32,
+    group: f32,
+}
+
+/// `matchToken` without typos: 1 for a whole word, less for a word's start, and for a thread's
+/// title 0.3 inside one.
+fn token_quality(term: &str, token: &str, inside: bool) -> Option<f32> {
+    term.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.starts_with(token))
+        .map(|word| {
+            if word == token {
+                1.
+            } else {
+                0.7 + 0.2 * token.chars().count() as f32 / word.chars().count() as f32
+            }
+        })
+        .reduce(f32::max)
+        .or_else(|| (inside && token.len() >= 4 && term.contains(token)).then_some(0.3))
+}
+
+/// `scoreSearchTerms`: every query word has to match the name or a keyword. Keywords count less,
+/// and only as whole words for a short query, so hidden terms never outrank a name.
+fn score(item: &Item, query: &str) -> Option<Match> {
     let terms: Vec<String> = item.terms.iter().map(|term| term.to_lowercase()).collect();
-    if terms.first().is_some_and(|name| name == query) {
-        return Some(3.);
-    }
-    let mut total = 0.;
-    for token in query.split_whitespace() {
-        let best = terms
+    let name = terms.first()?;
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    let filler = |token: &str| FILLER.contains(&token);
+    let all_filler = tokens.iter().all(|token| filler(token));
+    let meaningful: usize = tokens
+        .iter()
+        .filter(|token| all_filler || !filler(token))
+        .map(|token| token.chars().count() + 1)
+        .sum();
+    let short = meaningful < 5;
+    let inside = matches!(item.act, Act::Thread(_));
+    let (mut total, mut counted, mut named) = (0., 0, false);
+    for token in &tokens {
+        let in_name = token_quality(name, token, inside);
+        named |= in_name.is_some();
+        let keyword = terms[1..]
             .iter()
-            .filter_map(|term| {
-                let words = term.split(|c: char| !c.is_alphanumeric());
-                let mut best: Option<f32> = None;
-                for word in words {
-                    let quality = if word == token {
-                        1.
-                    } else if word.starts_with(token) {
-                        0.8
-                    } else {
-                        continue;
-                    };
-                    best = Some(best.map_or(quality, |b: f32| b.max(quality)));
-                }
-                best.or_else(|| term.contains(token).then_some(0.3))
-            })
-            .fold(None, |best: Option<f32>, quality| {
-                Some(best.map_or(quality, |b| b.max(quality)))
-            })?;
-        total += best;
+            .filter_map(|term| token_quality(term, token, false))
+            .filter(|quality| !short || *quality == 1.)
+            .map(|quality| quality * if short { 0.8 } else { 0.6 })
+            .reduce(f32::max);
+        match in_name.into_iter().chain(keyword).reduce(f32::max) {
+            Some(best) => {
+                total += best;
+                counted += 1;
+            }
+            None if filler(token) && !all_filler => {}
+            None => return None,
+        }
     }
-    Some(total / query.split_whitespace().count().max(1) as f32)
+    let mut quality = total / counted.max(1) as f32;
+    if name == query {
+        quality += 0.5;
+    } else if tokens.len() > 1 && name.contains(query) {
+        quality += 0.25;
+    }
+    Some(Match {
+        quality,
+        group: if named { quality } else { quality.min(0.65) },
+    })
 }
 
 /// `rankSearchGroups` (simplified): matching items by score, groups by their best match, and
@@ -1905,16 +1953,18 @@ fn rank(groups: Vec<Group>, query: &str, limit: impl Fn(&str) -> usize) -> Vec<G
     let mut ranked: Vec<(f32, Group)> = groups
         .into_iter()
         .filter_map(|group| {
-            let mut items: Vec<(f32, Item)> = group
+            let mut items: Vec<(Match, Item)> = group
                 .items
                 .into_iter()
                 .filter_map(|item| score(&item, query).map(|score| (score, item)))
                 .collect();
-            items.sort_by(|a, b| a.1.secondary.cmp(&b.1.secondary).then(b.0.total_cmp(&a.0)));
+            items.sort_by(|a, b| {
+                (a.1.secondary.cmp(&b.1.secondary)).then(b.0.quality.total_cmp(&a.0.quality))
+            });
             let best = items
                 .iter()
                 .filter(|(_, item)| !item.secondary)
-                .map(|(score, _)| *score)
+                .map(|(score, _)| score.group)
                 .fold(0., f32::max);
             let items: Vec<Item> = items
                 .into_iter()
@@ -2732,8 +2782,9 @@ mod tests {
         assert!(score(&new_thread, "new th").is_some());
         assert!(score(&new_thread, "zzz").is_none());
         let start = score(&item("Change appearance", &["Change appearance"]), "app").unwrap();
-        let inner = score(&item("Unwrapped", &["Unwrapped"]), "app").unwrap();
-        assert!(start > inner);
+        assert!(score(&item("Unwrapped", &["Unwrapped"]), "wrap").is_none());
+        let keyword = score(&item("Settings", &["Settings", "appearance"]), "appe").unwrap();
+        assert!(start.quality > keyword.quality && keyword.group < 0.7);
     }
 
     #[test]

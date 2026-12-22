@@ -3,6 +3,7 @@
 //! Working, Snoozed and Settled shelves (`thread_list.rs`). Hovering a card swaps its time for
 //! the Snooze and Settle controls.
 
+mod drafts;
 mod groups;
 mod hover_card;
 
@@ -1534,7 +1535,12 @@ impl Render for Sidebar {
             .overflow_y_scroll()
             .px(px(8.))
             .pb(px(8.));
-        if listed == 0 && !searching {
+        let drafts = if searching {
+            Vec::new()
+        } else {
+            self.draft_block(session, &theme, cx)
+        };
+        if listed == 0 && drafts.is_empty() && !searching {
             list = list.child(
                 div()
                     .flex()
@@ -1593,6 +1599,7 @@ impl Render for Sidebar {
             theme: &theme,
         };
         list = list
+            .children(drafts)
             .children(self.section(&pinned, Section::Pinned, &rows, cx))
             .children(self.section(&active, Section::Active, &rows, cx))
             .child(div().flex_1().min_h(px(8.)));

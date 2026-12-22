@@ -20,7 +20,7 @@ use super::draft_store::{Draft, DraftStore, Stored, StoredFile, without_missing}
 use crate::attachment_view::AttachFile;
 use crate::attachments::{self, Attachment, Kind, Source, Upload};
 use crate::bridge::{self, Pump};
-use crate::session::{Connection, Outgoing, Selection, Session};
+use crate::session::{Connection, DraftHome, Outgoing, Selection, Session};
 use crate::theme::{RADIUS, Theme};
 use crate::toast::{self, Toast};
 use crate::ui::{icon, theme, tip};
@@ -35,19 +35,29 @@ pub struct SavedDraft {
     pub(super) text: String,
     terminal_contexts: HashMap<String, Value>,
     reply: Option<Value>,
-    /// Files of it wait in its composer.
-    attached: bool,
+    /// How many files of it wait in its composer.
+    attached: usize,
+    /// Set for a new thread's draft, which the sidebar lists.
+    home: Option<DraftHome>,
     /// Those of the last run, until a composer shows the draft.
     unread: Vec<StoredFile>,
     /// What the disk held of a discarded draft, for undo.
     stored: Option<Stored>,
 }
 
-/// The thread or draft the composer is writing to: its key, and the thread a draft becomes.
+/// The thread or draft the composer is writing to. A draft's key is the thread it becomes.
 #[derive(Clone, PartialEq)]
 struct Surface {
-    key: String,
-    thread_id: ThreadId,
+    key: ThreadId,
+    home: Option<DraftHome>,
+}
+
+/// An unsent new thread as the sidebar lists it (`SidebarDraftRow`).
+#[derive(Clone, PartialEq)]
+pub struct DraftRow {
+    pub id: ThreadId,
+    pub home: DraftHome,
+    pub preview: String,
 }
 
 struct Running {
@@ -124,6 +134,8 @@ pub struct SavedDrafts {
     drafts: HashMap<String, SavedDraft>,
     /// Discarded from the sidebar: their files go once a composer next shows the thread.
     discarded: HashSet<String>,
+    /// The open draft's row, as it was when the draft was opened, so it stays put while typing.
+    open: Option<DraftRow>,
 }
 
 impl gpui_kit::Global for SavedDrafts {}
@@ -132,7 +144,8 @@ fn saved(cx: &mut App) -> &mut SavedDrafts {
     if cx.try_global::<SavedDrafts>().is_none() {
         let drafts = DraftStore::open(cx).into_iter().map(|(key, stored)| {
             let draft = SavedDraft {
-                attached: !stored.files.is_empty(),
+                attached: stored.files.len(),
+                home: stored.home,
                 text: stored.text,
                 terminal_contexts: stored.contexts,
                 reply: stored.reply,
@@ -159,17 +172,26 @@ impl SavedDrafts {
     pub fn has(thread: &str, cx: &App) -> bool {
         cx.try_global::<Self>()
             .and_then(|saved| saved.drafts.get(thread))
-            .is_some_and(|draft| {
-                draft.attached
-                    || !draft.text.trim().is_empty()
-                    || !draft.terminal_contexts.is_empty()
-                    || draft.reply.is_some()
-            })
+            .is_some_and(SavedDraft::written)
+    }
+
+    /// `useSidebarDrafts`: the unsent new threads, newest first.
+    pub fn rows(cx: &App) -> Vec<DraftRow> {
+        let Some(saved) = cx.try_global::<Self>() else {
+            return Vec::new();
+        };
+        let mut rows: Vec<DraftRow> = (saved.drafts.iter())
+            .filter_map(|(id, draft)| draft.row(id))
+            .chain(saved.open.clone())
+            .collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.home.created_at));
+        rows
     }
 
     pub fn discard(thread: &str, cx: &mut App) -> Option<SavedDraft> {
         let saved = saved(cx);
-        let mut draft = saved.drafts.remove(thread)?;
+        saved.open.take_if(|open| open.id == thread);
+        let mut draft = saved.drafts.remove(thread).filter(SavedDraft::written)?;
         saved.discarded.insert(thread.to_owned());
         draft.stored = DraftStore::take(thread, cx);
         Some(draft)
@@ -179,7 +201,9 @@ impl SavedDrafts {
     pub fn restore(thread: &str, mut draft: SavedDraft, cx: &mut App) -> bool {
         let stored = draft.stored.take();
         let saved = saved(cx);
-        if saved.drafts.contains_key(thread) || !saved.discarded.remove(thread) {
+        if saved.drafts.get(thread).is_some_and(SavedDraft::written)
+            || !saved.discarded.remove(thread)
+        {
             return false;
         }
         saved.drafts.insert(thread.to_owned(), draft);
@@ -190,15 +214,42 @@ impl SavedDrafts {
     }
 }
 
+impl SavedDraft {
+    /// `composerDraftHasUserContent`.
+    fn written(&self) -> bool {
+        self.attached > 0
+            || !self.text.trim().is_empty()
+            || !self.terminal_contexts.is_empty()
+            || self.reply.is_some()
+    }
+
+    fn row(&self, id: &str) -> Option<DraftRow> {
+        let home = self.home.clone().filter(|_| self.written())?;
+        let text = crate::chips::plain_text(&self.text, true);
+        let preview = match text.trim().lines().next() {
+            Some(line) => line.to_owned(),
+            None => match self.attached + self.terminal_contexts.len() {
+                1 => "1 attachment".to_owned(),
+                count => format!("{count} attachments"),
+            },
+        };
+        Some(DraftRow {
+            id: id.to_owned(),
+            home,
+            preview,
+        })
+    }
+}
+
+/// Whether the draft of `id` holds anything, open or not.
+pub fn draft_written(id: &str, cx: &App) -> bool {
+    DraftStore::written(id, cx)
+}
+
 fn surface(session: &Session) -> Option<Surface> {
-    let key = match &session.selection {
-        Selection::Thread(id) => id.clone(),
-        Selection::Draft(project) => format!("draft:{project}"),
-        Selection::None => return None,
-    };
     Some(Surface {
-        key,
-        thread_id: session.surface_thread_id()?,
+        key: session.surface_thread_id()?,
+        home: session.open_draft_home().map(|(_, home)| home),
     })
 }
 
@@ -212,14 +263,14 @@ impl Composer {
         if previous == next {
             return;
         }
+        let home = |surface: &Option<Surface>| surface.as_ref().is_some_and(|s| s.home.is_some());
+        let drafts = home(&previous) || home(&next);
         // The draft became its thread.
         if let (Some(previous), Some(next)) = (&previous, &next)
-            && previous.thread_id == next.thread_id
+            && previous.key == next.key
         {
-            if let Some(list) = self.attachments.lists.remove(&previous.key) {
-                self.attachments.lists.insert(next.key.clone(), list);
-            }
-            DraftStore::take(&previous.key, cx);
+            saved(cx).open = None;
+            self.note_draft(cx);
             return;
         }
         self.attachments.held = false;
@@ -236,6 +287,10 @@ impl Composer {
             .as_ref()
             .and_then(|next| saved_drafts(cx).remove(&next.key))
             .unwrap_or_default();
+        if drafts {
+            let row = next.as_ref().and_then(|next| saved.row(&next.key));
+            cx.global_mut::<SavedDrafts>().open = row;
+        }
         self.terminal_contexts = saved.terminal_contexts;
         self.reply = saved.reply;
         let mut gone = Vec::new();
@@ -264,8 +319,8 @@ impl Composer {
         }
     }
 
-    /// The draft of `key` as the composer holds it, for the disk.
-    fn note(&self, key: &str, cx: &mut App) {
+    /// The draft of `surface` as the composer holds it, for the disk.
+    fn note(&self, surface: &Surface, cx: &mut App) {
         let text = match self.question_request {
             Some(_) => self.stashed_prompt.clone().unwrap_or_default().into(),
             None => self.input.read(cx).value(),
@@ -274,14 +329,15 @@ impl Composer {
             text: &text,
             contexts: &self.terminal_contexts,
             reply: self.reply.as_ref(),
-            files: self.attachments.lists.get(key).map_or(&[], Vec::as_slice),
+            files: (self.attachments.lists.get(&surface.key)).map_or(&[], Vec::as_slice),
+            home: surface.home.as_ref(),
         };
-        DraftStore::note(key, &draft, cx);
+        DraftStore::note(&surface.key, &draft, cx);
     }
 
     pub(super) fn note_draft(&self, cx: &mut App) {
         if let Some(surface) = &self.attachments.surface {
-            self.note(&surface.key, cx);
+            self.note(surface, cx);
         }
     }
 
@@ -290,10 +346,11 @@ impl Composer {
         let Some(saved) = saved_drafts(cx).get(key) else {
             return;
         };
-        let (text, contexts, reply) = (
+        let (text, contexts, reply, home) = (
             saved.text.clone(),
             saved.terminal_contexts.clone(),
             saved.reply.clone(),
+            saved.home.clone(),
         );
         if !saved.unread.is_empty() {
             let stored = Stored {
@@ -301,6 +358,7 @@ impl Composer {
                 contexts,
                 reply,
                 files: saved.unread.clone(),
+                home,
             };
             DraftStore::put(key, stored, cx);
             return;
@@ -310,13 +368,14 @@ impl Composer {
             contexts: &contexts,
             reply: reply.as_ref(),
             files: self.attachments.lists.get(key).map_or(&[], Vec::as_slice),
+            home: home.as_ref(),
         };
         DraftStore::note(key, &draft, cx);
     }
 
     fn save_draft(&mut self, surface: Option<Surface>, cx: &mut App) {
         if let Some(surface) = &surface {
-            self.note(&surface.key, cx);
+            self.note(surface, cx);
         }
         let text = if self.question_request.take().is_some() {
             self.drafts.clear();
@@ -328,19 +387,17 @@ impl Composer {
         let terminal_contexts = std::mem::take(&mut self.terminal_contexts);
         let reply = self.reply.take();
         if let Some(surface) = surface {
-            let attached =
-                (self.attachments.lists.get(&surface.key)).is_some_and(|files| !files.is_empty());
-            if attached || !text.is_empty() || reply.is_some() {
-                saved_drafts(cx).insert(
-                    surface.key,
-                    SavedDraft {
-                        text,
-                        terminal_contexts,
-                        reply,
-                        attached,
-                        ..SavedDraft::default()
-                    },
-                );
+            let draft = SavedDraft {
+                attached: (self.attachments.lists.get(&surface.key)).map_or(0, Vec::len),
+                text,
+                terminal_contexts,
+                reply,
+                home: surface.home,
+                ..SavedDraft::default()
+            };
+            // An emptied new thread stays too: its text returns here when its send fails.
+            if draft.home.is_some() || draft.written() {
+                saved_drafts(cx).insert(surface.key, draft);
             }
         }
     }
@@ -952,8 +1009,7 @@ impl Composer {
         cx: &mut Context<Self>,
     ) {
         let key = match selection {
-            Selection::Thread(id) => id.clone(),
-            Selection::Draft(project) => format!("draft:{project}"),
+            Selection::Thread(id) | Selection::Draft { id, .. } => id.clone(),
             Selection::None => return,
         };
         let (text, attachments) = (&message.text, &message.attachments);
@@ -970,7 +1026,7 @@ impl Composer {
         };
         if self.draft_key().as_ref() != Some(&key) {
             let saved = saved_drafts(cx).entry(key.clone()).or_default();
-            saved.attached |= !attachments.is_empty();
+            saved.attached += attachments.len();
             saved.text = merge(&saved.text);
             saved.terminal_contexts.extend(contexts);
             saved.reply = saved.reply.take().or_else(|| message.reply.clone());

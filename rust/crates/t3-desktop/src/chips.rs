@@ -451,12 +451,10 @@ pub fn without_reference(text: &str, context_id: &str) -> String {
         .into_owned()
 }
 
-/// `deriveThreadTitleSeed`: context references as their labels, file links as their names, model
-/// mentions as slugs, whitespace collapsed, cut to 50 characters plus `...`. A message with no
-/// words is named after its images or its first file.
-pub fn title_seed(text: &str, attachments: &[crate::attachments::Attachment]) -> String {
+/// `text` with its context references as their labels and its file links as their names.
+pub fn plain_text(text: &str, images: bool) -> String {
     let prose = CONTEXT_LINK.replace_all(text, |link: &regex::Captures<'_>| {
-        if &link[1] == "!" || link[3].starts_with("t3-context://v1/image/") {
+        if !images && (&link[1] == "!" || link[3].starts_with("t3-context://v1/image/")) {
             String::new()
         } else {
             link[2].to_owned()
@@ -475,6 +473,14 @@ pub fn title_seed(text: &str, attachments: &[crate::attachments::Attachment]) ->
         }
     }
     plain.push_str(&prose[cursor..]);
+    plain
+}
+
+/// `deriveThreadTitleSeed`: context references as their labels, file links as their names, model
+/// mentions as slugs, whitespace collapsed, cut to 50 characters plus `...`. A message with no
+/// words is named after its images or its first file.
+pub fn title_seed(text: &str, attachments: &[crate::attachments::Attachment]) -> String {
+    let plain = plain_text(text, false);
     let slugs = MODEL_MENTION.replace_all(&plain, |mention: &regex::Captures<'_>| {
         let at = mention.get(0).map_or(0, |m| m.start());
         let boundary = plain[..at]

@@ -435,6 +435,10 @@ impl PrDetail {
     }
 
     /// What the header shows: the detail, or the list row until it answers.
+    pub fn url(&self) -> Option<&str> {
+        self.shown()?["url"].as_str().filter(|url| !url.is_empty())
+    }
+
     fn shown(&self) -> Option<&Value> {
         self.detail.as_ref().or(self.seed.as_ref())
     }

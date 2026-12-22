@@ -544,7 +544,7 @@ impl ThreadDetails {
             crate::settings::machine_icon(&session.server_settings, &session.server_config);
         let path = session.workspace_folder().unwrap_or_default();
         let toolbar = self.toolbar.read(cx);
-        let draft = matches!(session.selection, Selection::Draft(_));
+        let draft = matches!(session.selection, Selection::Draft { .. });
         let locked = !draft || !toolbar.offers_workspaces(cx);
         let (workspace, _) = toolbar.workspace();
         let ink = theme.muted_foreground;
@@ -768,8 +768,7 @@ impl Menu {
 
 fn state_id(selection: &Selection) -> Value {
     match selection {
-        Selection::Thread(id) => json!(id),
-        Selection::Draft(project) => json!(format!("draft:{project}")),
+        Selection::Thread(id) | Selection::Draft { id, .. } => json!(id),
         Selection::None => Value::Null,
     }
 }

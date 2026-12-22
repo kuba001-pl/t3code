@@ -27,7 +27,7 @@ use crate::thread_details::{Placed, Request, ThreadDetails};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{
-    CloseRightPanelSurface, NewLocalThread, NewRightPanelSurface, NewScratchThread,
+    CloseRightPanelSurface, CopyReference, NewLocalThread, NewRightPanelSurface, NewScratchThread,
     OpenFavoriteEditor, OpenSettings, PinThread, SettleThread, ToggleDiff, TogglePalette,
     ToggleRightPanel, ToggleRightPanelMaximized, ToggleSidebar, ToggleThreadDetails,
     UndoThreadAction,
@@ -327,6 +327,20 @@ impl Workspace {
             window,
             |this, _, event: &crate::session::OpenSettings, window, cx| {
                 this.open_settings(event.0, window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &crate::session::OpenProjectSettings, window, cx| {
+                this.open_settings("/settings/projects", window, cx);
+                if let Some(settings) = &this.settings {
+                    settings.update(cx, |settings, cx| {
+                        settings.selected_project = Some(event.0.clone());
+                        cx.notify();
+                    });
+                }
             },
         )
         .detach();
@@ -1141,7 +1155,8 @@ impl Workspace {
             return;
         }
         self.palette_return = window.focused(cx);
-        let palette = cx.new(|cx| Palette::new(self.session.clone(), window, cx));
+        let copy = self.right_panel.read(cx).copy_target(cx);
+        let palette = cx.new(|cx| Palette::new(self.session.clone(), copy, window, cx));
         self._palette_events = Some(cx.subscribe_in(
             &palette,
             window,
@@ -1988,6 +2003,14 @@ impl Render for Workspace {
                         session.settle(id, cx);
                     }
                 });
+            }))
+            .on_action(cx.listener(|this, _: &CopyReference, window, cx| {
+                if let Some(target) = this.right_panel.read(cx).copy_target(cx) {
+                    if this.palette.is_some() {
+                        this.close_palette(false, window, cx);
+                    }
+                    target.copy(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &PinThread, _, cx| {
                 this.session.update(cx, |session, cx| {

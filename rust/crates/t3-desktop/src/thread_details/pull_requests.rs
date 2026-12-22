@@ -1009,9 +1009,9 @@ impl ThreadDetails {
                 .timeout(Duration::from_secs(3600)),
             cx,
         );
-        let thread = self.session.update(cx, |session, cx| {
-            session.start_draft(project.clone().into(), cx);
-            session.surface_thread_id()
+        let (draft, thread) = self.session.update(cx, |session, cx| {
+            session.start_draft(project.into(), cx);
+            (session.selection.clone(), session.surface_thread_id())
         });
         let input = json!({
             "cwd": cwd,
@@ -1019,7 +1019,6 @@ impl ThreadDetails {
             "mode": "worktree",
             "threadId": thread,
         });
-        let draft = Selection::Draft(project.into());
         let method = "git.preparePullRequestThread";
         request(
             &self.session,
