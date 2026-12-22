@@ -277,6 +277,14 @@ pub fn reconcile(
                    SELECT 1 FROM orchestration_v2_projection_runs AS run
                    WHERE run.run_id = item.run_id AND run.status = 'rolled_back'
                  )
+             UNION SELECT thread_id FROM orchestration_v2_projection_runtime_requests
+               WHERE status = 'pending'
+             UNION SELECT thread_id FROM orchestration_v2_projection_subagents
+               WHERE origin = 'provider_native' AND status IN ('pending', 'running', 'waiting')
+             UNION SELECT task.child_thread_id FROM orchestration_v2_projection_subagents AS task
+               JOIN orchestration_v2_projection_nodes AS node ON node.thread_id = task.child_thread_id
+               WHERE node.kind = 'root_turn' AND node.run_id IS NULL
+                 AND node.status IN ('pending', 'running', 'waiting')
              ORDER BY 1",
         )?;
         for thread in statement.query_map([], |row| row.get::<_, String>(0))? {
@@ -323,64 +331,64 @@ pub fn reconcile(
              ORDER BY json_extract(payload_json, '$.ordinal')",
             &thread_id,
         )?;
-        for run in &runs {
-            for request in payloads(
-                "SELECT r.payload_json FROM orchestration_v2_projection_runtime_requests r
-                 JOIN orchestration_v2_projection_nodes n ON n.node_id = r.node_id
-                 WHERE n.run_id = ?1 AND r.status = 'pending'",
-                str_field(run, "id").unwrap_or_default(),
-            )? {
-                let node = str_field(&request, "nodeId").map(str::to_owned);
-                let item = question_item(connection, &thread_id, &request)?;
-                let item_on_node = item
-                    .as_ref()
-                    .is_some_and(|item| item["nodeId"] == request["nodeId"]);
-                let capability = str_field(&request["responseCapability"], "type");
-                // The lost provider callback cannot resume; a persisted question is answered by
-                // the user's next message instead.
-                let question = request["kind"] == "user_input"
-                    && capability == Some("live")
-                    && item_on_node
-                    && !native_subagent
-                    && item.as_ref().is_some_and(|item| {
-                        item["questions"].as_array().is_some_and(|questions| {
-                            !questions.is_empty()
-                                && questions.iter().all(|q| {
-                                    q["question"].as_str().is_some_and(|t| !t.trim().is_empty())
-                                })
-                        })
-                    });
-                if question
-                    || (capability == Some("message")
-                        && (request["kind"] != "user_input" || item_on_node))
-                {
-                    if let Some(node) = &node {
-                        message_nodes.insert(node.clone());
-                    }
-                    if question {
-                        let mut request = request;
-                        request["responseCapability"] = json!({"type": "message"});
-                        events.push(
-                            Event::new(&thread_id, "runtime-request.updated", &now, request)
-                                .node(node.as_deref()),
-                        );
-                    }
-                    continue;
-                }
-                let mut request = request;
-                request["status"] = json!(match trigger {
-                    Trigger::Startup => "expired",
-                    Trigger::Shutdown => "cancelled",
+        let mut expired = Vec::new();
+        for request in payloads(
+            "SELECT payload_json FROM orchestration_v2_projection_runtime_requests
+                 WHERE thread_id = ?1 AND status = 'pending'
+                 ORDER BY created_at, runtime_request_id",
+            &thread_id,
+        )? {
+            let node = str_field(&request, "nodeId").map(str::to_owned);
+            let item = question_item(connection, &thread_id, &request)?;
+            let item_on_node = item
+                .as_ref()
+                .is_some_and(|item| item["nodeId"] == request["nodeId"]);
+            let capability = str_field(&request["responseCapability"], "type");
+            // The lost provider callback cannot resume; a persisted question is answered by
+            // the user's next message instead.
+            let question = request["kind"] == "user_input"
+                && capability == Some("live")
+                && item_on_node
+                && !native_subagent
+                && item.as_ref().is_some_and(|item| {
+                    item["questions"].as_array().is_some_and(|questions| {
+                        !questions.is_empty()
+                            && questions.iter().all(|q| {
+                                q["question"].as_str().is_some_and(|t| !t.trim().is_empty())
+                            })
+                    })
                 });
-                request["responseCapability"] = json!({"type": "not_resumable",
-                    "reason": format!("The server {} before this runtime request was resolved.", trigger.verb())});
-                request["resolvedAt"] = json!(now);
-                events.push(
-                    Event::new(&thread_id, "runtime-request.updated", &now, request)
-                        .node(node.as_deref()),
-                );
+            if question
+                || (capability == Some("message")
+                    && (request["kind"] != "user_input" || item_on_node))
+            {
+                if let Some(node) = &node {
+                    message_nodes.insert(node.clone());
+                }
+                if question {
+                    let mut request = request;
+                    request["responseCapability"] = json!({"type": "message"});
+                    events.push(
+                        Event::new(&thread_id, "runtime-request.updated", &now, request)
+                            .node(node.as_deref()),
+                    );
+                }
+                continue;
             }
+            let mut request = request;
+            request["status"] = json!(match trigger {
+                Trigger::Startup => "expired",
+                Trigger::Shutdown => "cancelled",
+            });
+            request["responseCapability"] = json!({"type": "not_resumable",
+                    "reason": format!("The server {} before this runtime request was resolved.", trigger.verb())});
+            request["resolvedAt"] = json!(now);
+            expired.push(
+                Event::new(&thread_id, "runtime-request.updated", &now, request)
+                    .node(node.as_deref()),
+            );
         }
+        events.append(&mut expired);
         let cut_runs: std::collections::HashSet<String> = runs
             .iter()
             .filter_map(|run| str_field(run, "id").map(str::to_owned))
@@ -578,6 +586,10 @@ pub fn reconcile(
             );
         }
         events.extend(lost.cancel_stale_items(connection, &thread_id, &cut_runs, &now)?);
+        let ended = super::orphans::native_subagents(connection, &thread_id, &events, &now)?;
+        events.extend(ended);
+        let ended = super::orphans::root_turns(connection, &thread_id, &events, &now)?;
+        events.extend(ended);
         for mut provider_thread in payloads(
             "SELECT payload_json FROM orchestration_v2_projection_provider_threads
              WHERE thread_id = ?1 AND (status = 'active'

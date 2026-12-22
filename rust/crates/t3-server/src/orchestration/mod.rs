@@ -37,6 +37,7 @@ pub mod mutations;
 pub mod native_child_work;
 pub mod notification;
 pub mod opens;
+pub mod orphans;
 pub mod output;
 pub mod pr_watch;
 pub mod provider_gate;
