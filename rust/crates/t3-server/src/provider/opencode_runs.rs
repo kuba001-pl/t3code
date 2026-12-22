@@ -94,11 +94,7 @@ struct Ending {
 }
 
 /// Settles a finished turn's run, then writes what its background work still reports.
-async fn settle_run(
-    engine: Arc<Engine>,
-    ending: Ending,
-    mut late: mpsc::UnboundedReceiver<Late>,
-) {
+async fn settle_run(engine: Arc<Engine>, ending: Ending, mut late: mpsc::UnboundedReceiver<Late>) {
     let Ending {
         started,
         status,

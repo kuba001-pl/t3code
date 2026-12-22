@@ -13,8 +13,8 @@ use tokio::sync::oneshot;
 use super::notification::{Report, background_work_notification};
 use super::opencode::{self, OcSession, ThreadState};
 use super::opencode_adapter::{self as adapter, Ctx, DRIVER, OcTurn, Pending, ShellTool};
-use super::opencode_server::location;
 use super::opencode_runs::RunOutput;
+use super::opencode_server::location;
 use super::{Providers, Started, lock, superseded};
 use crate::orchestration::commands::canonical_provider_thread;
 use crate::orchestration::ids;
@@ -1309,10 +1309,8 @@ impl Graph {
         let opening = begin.turn.running_event();
         let provider_turn_id = begin.turn.provider_turn_id();
         lock(state).active = Some(provider_turn_id.clone());
-        self.roots.insert(
-            id,
-            RunOutput::new(begin.started.clone(), provider_turn_id),
-        );
+        self.roots
+            .insert(id, RunOutput::new(begin.started.clone(), provider_turn_id));
         self.turns.insert(
             id,
             Turn {

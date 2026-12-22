@@ -75,6 +75,7 @@ pub mod opencode_adapter;
 pub mod opencode_graph;
 mod opencode_runs;
 pub mod opencode_server;
+mod opencode_text;
 pub mod pi;
 pub mod pi_adapter;
 mod pi_history;
@@ -167,11 +168,15 @@ pub(crate) fn open_failure_text(driver: &str, provider_session_id: &str) -> Stri
     format!("Failed to open {driver} provider session {provider_session_id}.")
 }
 
+fn shared_session_id(instance_id: &str) -> String {
+    format!("provider-session:provider-instance:{instance_id}:shared")
+}
+
 /// The provider session id a thread binds to: one shared session per instance for providers that
 /// serve many threads from one process (`IdAllocator.derive.providerSession`), else one per thread.
 pub fn session_id_for(driver: &str, instance_id: &str, thread_id: &str) -> String {
-    if driver == "codex" || driver == "opencode" {
-        format!("provider-session:provider-instance:{instance_id}:shared")
+    if driver == "codex" || (driver == "opencode" && opencode1_server::is_known_v2(instance_id)) {
+        shared_session_id(instance_id)
     } else {
         ids::provider_session(instance_id, thread_id)
     }

@@ -142,9 +142,11 @@ fn child_rules(parent: &[Value], child: &[Value], previous_parent: &[Value]) -> 
         .filter(|entry| entry["permission"] == "external_directory" || entry["action"] == "deny")
         .chain(previous_parent.iter().filter(|_| marked.is_none()))
         .collect();
-    let own = child[marked.map_or(0, |at| at + 1)..].iter().filter(|entry| {
-        entry["action"] == "deny" && !inherited.iter().any(|known| same_rule(known, entry))
-    });
+    let own = child[marked.map_or(0, |at| at + 1)..]
+        .iter()
+        .filter(|entry| {
+            entry["action"] == "deny" && !inherited.iter().any(|known| same_rule(known, entry))
+        });
     parent
         .iter()
         .chain(std::iter::once(&marker))
@@ -855,7 +857,8 @@ impl State {
         if let Some(turn) = self.turns.get_mut(&turn) {
             let run = turn.run;
             let events = turn.oc.stored(events);
-            self.out.extend(events.into_iter().map(|event| (run, event)));
+            self.out
+                .extend(events.into_iter().map(|event| (run, event)));
         }
     }
 
@@ -1142,8 +1145,7 @@ impl State {
         let now = now_iso();
         let completed = force || part.ended_at.is_some();
         let started_at = part.started_at.clone().unwrap_or_else(|| now.clone());
-        let completed_at =
-            completed.then(|| part.ended_at.clone().unwrap_or_else(|| now.clone()));
+        let completed_at = completed.then(|| part.ended_at.clone().unwrap_or_else(|| now.clone()));
         let status = if completed { "completed" } else { "running" };
         let kind = if part.reasoning {
             "reasoning"
@@ -1151,13 +1153,11 @@ impl State {
             "assistant_message"
         };
         let node_id = ids::provider_node(DRIVER, part_id);
-        let mut events = vec![turn.oc.node(
-            part_id,
-            kind,
-            status,
-            &started_at,
-            completed_at.as_deref(),
-        )];
+        let mut events =
+            vec![
+                turn.oc
+                    .node(part_id, kind, status, &started_at, completed_at.as_deref()),
+            ];
         let mut item =
             turn.oc
                 .item_base(part_id, status, &started_at, completed_at.as_deref(), &now);
@@ -1262,7 +1262,11 @@ impl State {
             }
             Value::Object(base)
         } else {
-            let metadata = if done { &state["metadata"] } else { &Value::Null };
+            let metadata = if done {
+                &state["metadata"]
+            } else {
+                &Value::Null
+            };
             adapter::tool_item(base, name, &state["input"], output, files, metadata)
         };
         let events = vec![
@@ -1412,9 +1416,7 @@ impl State {
         let resumed = self
             .threads
             .iter()
-            .position(|thread| {
-                thread.session_id == attach.session_id && thread.subagent.is_some()
-            })
+            .position(|thread| thread.session_id == attach.session_id && thread.subagent.is_some())
             .map(|at| self.threads.remove(at));
         let next_ordinal = match &resumed {
             Some(thread) => thread.next_ordinal,
@@ -1678,7 +1680,10 @@ impl State {
     pub fn show_request(&mut self, native_type: &'static str, request: &Value) -> bool {
         let native_id = request["id"].as_str().unwrap_or_default();
         if self.settled_requests.contains(native_id)
-            || self.pending.iter().any(|entry| entry.native_id == native_id)
+            || self
+                .pending
+                .iter()
+                .any(|entry| entry.native_id == native_id)
         {
             return true;
         }
@@ -2250,9 +2255,9 @@ impl State {
             .to_owned();
         let node_id = turn.oc.ctx.root_node_id.clone();
         let message_id = ids::provider_message(DRIVER, native_id);
-        let mut item =
-            turn.oc
-                .item_base(native_id, "completed", &started_at, Some(&now), &now);
+        let mut item = turn
+            .oc
+            .item_base(native_id, "completed", &started_at, Some(&now), &now);
         for (key, value) in [
             ("nodeId", json!(node_id)),
             ("createdBy", json!("agent")),
@@ -2305,9 +2310,9 @@ impl State {
             .unwrap_or_default()
             .to_owned();
         let node_id = turn.oc.ctx.root_node_id.clone();
-        let mut item =
-            turn.oc
-                .item_base(&native_id, "completed", &started_at, Some(&now), &now);
+        let mut item = turn
+            .oc
+            .item_base(&native_id, "completed", &started_at, Some(&now), &now);
         for (key, value) in [
             ("nodeId", json!(node_id)),
             ("nativeItemRef", native_ref(&native_id, "weak")),

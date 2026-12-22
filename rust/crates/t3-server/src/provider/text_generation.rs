@@ -19,8 +19,6 @@ const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(120);
 /// `TEXT_GENERATION_FALLBACK_DRIVERS`, in fallback order.
 const FALLBACK_DRIVERS: &[&str] = &["codex", "claudeAgent", "cursor", "muse", "pi", "opencode"];
-/// Drivers whose text generation this server runs.
-const RUNNABLE_DRIVERS: &[&str] = &["codex", "claudeAgent"];
 const CODEX_NO_PLUGIN_ARGS: &[&str] = &[
     "--config",
     "features.connectors=false",
@@ -271,10 +269,23 @@ impl Providers {
                     .await
                     .map_err(GenError::from)
             }
-            other if !RUNNABLE_DRIVERS.contains(&other) => Err(GenError::from(format!(
+            "opencode" => {
+                let launch =
+                    super::status_opencode::launch_of(&entry, &super::opencode::host_cwd());
+                let text =
+                    super::opencode_text::generate(&chosen, &launch, &selection, &request).await?;
+                serde_json::from_str::<Value>(&extract_json_object(&text))
+                    .ok()
+                    .filter(request.accepts)
+                    .ok_or_else(|| {
+                        "OpenCode returned invalid structured output."
+                            .to_owned()
+                            .into()
+                    })
+            }
+            other => Err(GenError::from(format!(
                 "Text generation with {other} is not supported by this server yet."
             ))),
-            _ => unreachable!(),
         }
     }
 }

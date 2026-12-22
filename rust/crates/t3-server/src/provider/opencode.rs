@@ -120,6 +120,8 @@ pub struct OcSession {
 #[derive(Default)]
 pub struct Sessions {
     by_id: tokio::sync::Mutex<HashMap<String, Arc<OcSession>>>,
+    /// Sessions of the instances that run OpenCode 1.x.
+    pub(super) v1: super::opencode1::Sessions,
 }
 
 fn rule(action: &str, effect: &str) -> Value {
@@ -334,7 +336,7 @@ fn prompt_files(conn: &Conn, attachments: &[Value], providers: &Providers) -> Ve
         .collect()
 }
 
-fn trim_message_text(text: &str) -> String {
+pub(super) fn trim_message_text(text: &str) -> String {
     let leading = regex::Regex::new(r"^\s*\n").expect("leading blank lines");
     let trimmed = leading.replace(text, "").trim_end().to_owned();
     let body = trimmed.trim_start().to_owned();
@@ -387,7 +389,7 @@ pub(super) fn child_thread_id(session_id: &str, instance_id: &str) -> String {
     format!("thread:subagent:{}", &digest(&scope)[..16])
 }
 
-fn agent_feedback(providers: &Providers) -> String {
+pub(super) fn agent_feedback(providers: &Providers) -> String {
     crate::server_config::read_settings(&providers.engine().config.settings_path())
         .get("agentFeedback")
         .and_then(|feedback| feedback.get("mode"))
@@ -396,11 +398,11 @@ fn agent_feedback(providers: &Providers) -> String {
         .to_owned()
 }
 
-fn instance(providers: &Providers, instance_id: &str) -> Value {
+pub(super) fn instance(providers: &Providers, instance_id: &str) -> Value {
     super::instance_entry(&providers.engine().config, instance_id)
 }
 
-fn host_cwd() -> std::path::PathBuf {
+pub(super) fn host_cwd() -> std::path::PathBuf {
     std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
 }
 
@@ -1206,7 +1208,9 @@ impl Sessions {
     }
 
     pub async fn live_ids(&self) -> Vec<String> {
-        self.by_id.lock().await.keys().cloned().collect()
+        let mut ids: Vec<String> = self.by_id.lock().await.keys().cloned().collect();
+        ids.extend(self.v1.live_ids().await);
+        ids
     }
 
     /// `openSession`: borrows the server, subscribes before any call, and reads the cwd's models.
@@ -1237,14 +1241,6 @@ impl Sessions {
         let conn = server::borrow(&instance_id, &launch)
             .await
             .map_err(open_error)?;
-        // Node routes 1.x to its v1 adapter, which this server does not have.
-        if !super::status_opencode::is_v2(&conn.version) {
-            server::release(&instance_id, &conn).await;
-            return Err(open_error(format!(
-                "OpenCode {} is not supported; this server runs OpenCode 2.x sessions only.",
-                conn.version
-            )));
-        }
         let events = match conn.subscribe().await {
             Ok(events) => events,
             Err(error) => {
@@ -1298,6 +1294,13 @@ impl Sessions {
         provider_session_id: &str,
         provider_turn_id: &str,
     ) -> Option<Result<(), String>> {
+        if let Some(result) = self
+            .v1
+            .interrupt(provider_session_id, provider_turn_id)
+            .await
+        {
+            return Some(result);
+        }
         let session = self.get(provider_session_id).await?;
         Some(Box::pin(session.interrupt_turn(provider_turn_id)).await)
     }
@@ -1309,6 +1312,13 @@ impl Sessions {
         provider_turn_id: &str,
         message: &super::SteerMessage,
     ) -> Option<Result<(), String>> {
+        if let Some(result) = self
+            .v1
+            .steer(provider_session_id, provider_turn_id, message)
+            .await
+        {
+            return Some(result);
+        }
         let session = self.get(provider_session_id).await?;
         Some(Box::pin(session.steer_turn(provider_turn_id, message)).await)
     }
@@ -1321,6 +1331,13 @@ impl Sessions {
         decision: Option<&str>,
         answers: Option<&Map<String, Value>>,
     ) -> Result<bool, ProviderError> {
+        if let Some(result) = self
+            .v1
+            .respond(provider_session_id, request_id, decision, answers)
+            .await
+        {
+            return result.map(|()| true).map_err(failed);
+        }
         let Some(session) = self.get(provider_session_id).await else {
             return Ok(false);
         };
@@ -1354,6 +1371,9 @@ impl Sessions {
     /// `unloadThread`: a thread with no running turn or background work is forgotten and its MCP
     /// server removed.
     pub async fn detach(&self, provider_session_id: &str, thread_id: &str) -> bool {
+        if self.v1.detach(provider_session_id).await {
+            return true;
+        }
         let Some(session) = self.get(provider_session_id).await else {
             return false;
         };
@@ -1404,7 +1424,9 @@ impl Sessions {
                 .collect()
         };
         futures_util::future::join_all(taken.iter().map(|(_, session)| session.close())).await;
-        taken.into_iter().map(|(id, _)| id).collect()
+        let mut released = self.v1.release_instance(instance_id).await;
+        released.extend(taken.into_iter().map(|(id, _)| id));
+        released
     }
 
     pub async fn shutdown(&self) {
@@ -1416,12 +1438,13 @@ impl Sessions {
             .map(|(_, session)| session)
             .collect();
         futures_util::future::join_all(sessions.iter().map(|session| session.close())).await;
+        self.v1.shutdown().await;
         server::shutdown().await;
     }
 }
 
 /// `providerThreadLoadKey`.
-fn load_key(start: &RunStartContext, session_id: &str) -> String {
+pub(super) fn load_key(start: &RunStartContext, session_id: &str) -> String {
     json!({
         "providerThread": session_id,
         "modelSelection": start.run["modelSelection"],
@@ -1510,10 +1533,7 @@ pub(super) async fn rollback_thread(
     let instance_id = provider_thread["providerInstanceId"]
         .as_str()
         .unwrap_or_default();
-    let provider_session_id = provider_thread["providerSessionId"].as_str().map_or_else(
-        || super::session_id_for(DRIVER, instance_id, target.thread_id),
-        str::to_owned,
-    );
+    let provider_session_id = super::shared_session_id(instance_id);
     let session = providers
         .opencode
         .open(
@@ -1924,7 +1944,11 @@ pub(crate) async fn start_turn(
     run_id: &str,
 ) -> Result<(), ProviderError> {
     let instance_id = start.instance_id().to_owned();
-    let provider_session_id = super::session_id_for(DRIVER, &instance_id, &start.thread_id);
+    let (launch, v2) = super::opencode1::resolve(providers, &instance_id).await;
+    if !v2 {
+        return super::opencode1::start_turn(providers, &launch, start, run_id).await;
+    }
+    let provider_session_id = super::shared_session_id(&instance_id);
     let engine = providers.engine().clone();
     let session = providers
         .opencode
@@ -2282,7 +2306,7 @@ struct Submission {
 }
 
 /// `commandOf`.
-fn command_of(text: &str) -> Option<(&str, &str)> {
+pub(super) fn command_of(text: &str) -> Option<(&str, &str)> {
     let rest = text.trim().strip_prefix('/')?;
     let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
     (end > 0).then(|| (&rest[..end], rest[end..].trim_start()))

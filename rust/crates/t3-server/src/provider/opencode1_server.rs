@@ -60,7 +60,7 @@ pub async fn runs_v2(instance_id: &str, launch: &Launch) -> Result<bool, String>
         return Ok(true);
     }
     let version = if launch.server_url.is_empty() {
-        super::status_opencode::binary_version(launch).await?
+        super::status_opencode::binary_version(launch, false).await?
     } else {
         server_version(launch).await?
     };
@@ -499,8 +499,10 @@ pub fn file_parts(dir: &Path, attachments: &[Value]) -> Vec<Value> {
             // OpenCode inlines the file under `mime`; Anthropic rejects a type the bytes disprove.
             let sniffed = image.then(|| sniff(&path)).flatten().unwrap_or(mime);
             let url = url::Url::from_file_path(&path).ok()?;
-            Some(json!({"type": "file", "mime": sniffed, "filename": attachment["name"],
-                "url": url.as_str()}))
+            Some(
+                json!({"type": "file", "mime": sniffed, "filename": attachment["name"],
+                "url": url.as_str()}),
+            )
         })
         .collect()
 }
@@ -539,7 +541,8 @@ fn helper(instance_id: &str) -> Arc<tokio::sync::Mutex<Helper>> {
         .clone()
 }
 
-/// Runs `use_client` against the configured server, or the instance's helper server.
+/// Runs `use_client` with the server's version, on the configured server or the instance's helper
+/// server.
 pub async fn with_client<T, F, Fut>(
     instance_id: &str,
     launch: &Launch,
@@ -547,12 +550,12 @@ pub async fn with_client<T, F, Fut>(
     use_client: F,
 ) -> Result<T, String>
 where
-    F: FnOnce(Client) -> Fut,
+    F: FnOnce(Client, String) -> Fut,
     Fut: Future<Output = T>,
 {
     if !launch.server_url.is_empty() {
         let connection = connect(launch, directory).await?;
-        return Ok(use_client(connection.client).await);
+        return Ok(use_client(connection.client, connection.version).await);
     }
     let shared = helper(instance_id);
     let connection = {
@@ -575,7 +578,7 @@ where
         state.borrowers += 1;
         connection
     };
-    let result = use_client(connection.client.at(directory)).await;
+    let result = use_client(connection.client.at(directory), connection.version.clone()).await;
     let mut state = shared.lock().await;
     if !state
         .live
@@ -632,7 +635,11 @@ mod tests {
                 .chunks(size)
                 .flat_map(|chunk| stream.push(chunk))
                 .collect();
-            assert_eq!(events, [json!({"type": "a"}), json!({"type": "b"})], "{size}");
+            assert_eq!(
+                events,
+                [json!({"type": "a"}), json!({"type": "b"})],
+                "{size}"
+            );
             assert_eq!(stream.last_id.as_deref(), Some("7"));
             assert_eq!(stream.retry, Some(Duration::from_millis(10)));
         }

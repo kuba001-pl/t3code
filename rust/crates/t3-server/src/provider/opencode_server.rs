@@ -372,7 +372,8 @@ fn read_output(
     url: Option<mpsc::UnboundedSender<String>>,
 ) -> tokio::task::JoinHandle<()> {
     static LISTENING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)server listening on\s+(https?://[^\s]+)").expect("listening pattern")
+        regex::Regex::new(r"(?i)server listening on\s+(https?://[^\s]+)")
+            .expect("listening pattern")
     });
     tokio::spawn(async move {
         let Some(stream) = stream else { return };

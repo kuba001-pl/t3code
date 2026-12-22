@@ -251,6 +251,15 @@ impl Providers {
             return Ok((closed, snapshot));
         }
         if driver == "opencode" {
+            let instance_id = str_field(provider_thread, "providerInstanceId").unwrap_or_default();
+            let (launch, v2) = super::opencode1::resolve(self, instance_id).await;
+            if !v2 {
+                let opening = target.opening(instance_id);
+                return Box::pin(super::opencode1::rollback_thread(
+                    self, &launch, &target, opening,
+                ))
+                .await;
+            }
             let snapshot = Box::pin(super::opencode::rollback_thread(self, &target)).await?;
             return Ok((Vec::new(), snapshot));
         }

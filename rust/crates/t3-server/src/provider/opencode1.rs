@@ -15,7 +15,9 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use super::cursor_adapter::failure;
-use super::opencode::{agent_feedback, command_of, host_cwd, instance, load_key, trim_message_text};
+use super::opencode::{
+    agent_feedback, command_of, host_cwd, instance, load_key, trim_message_text,
+};
 use super::opencode_adapter::{self as adapter, Ctx, DRIVER, native_ref};
 use super::opencode1_server::{self as server, CallError, Client, Connection};
 use super::opencode1_state::{
@@ -36,13 +38,44 @@ const DESCENDANTS_TIMEOUT: Duration = Duration::from_secs(15);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const STATUS_RETRY: Duration = Duration::from_millis(250);
 const REQUEST_ROUTE_RETRIES: u32 = 5;
-const STREAM_GONE: &str = "OpenCode event stream has ended; reconnect the provider session before starting another turn.";
+const STREAM_GONE: &str =
+    "OpenCode event stream has ended; reconnect the provider session before starting another turn.";
 
 /// What a turn needs of a model's catalog entry.
 #[derive(Clone, Default)]
-struct CatalogModel {
+pub(super) struct CatalogModel {
     window: Option<i64>,
-    variants: HashSet<String>,
+    pub(super) variants: HashSet<String>,
+}
+
+/// `readOpenCodeCatalogModel`; `None` when the catalog could not be read, `Some(None)` when it
+/// does not list the model.
+pub(super) async fn read_catalog_model(
+    client: &Client,
+    provider: &str,
+    id: &str,
+) -> Option<Option<CatalogModel>> {
+    let list = tokio::time::timeout(REQUEST_TIMEOUT, client.get("/provider"))
+        .await
+        .ok()?
+        .ok()?;
+    // Only what this model needs is kept: the list can hold several megabytes.
+    let entry = list["all"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["id"] == provider)
+        .and_then(|entry| entry["models"].get(id));
+    Some(entry.map(|entry| {
+        CatalogModel {
+            window: entry["limit"]["input"]
+                .as_i64()
+                .or_else(|| entry["limit"]["context"].as_i64()),
+            variants: entry["variants"]
+                .as_object()
+                .map(|variants| variants.keys().cloned().collect())
+                .unwrap_or_default(),
+        }
+    }))
 }
 
 pub struct Session {
@@ -71,7 +104,7 @@ pub struct Session {
     receipts: Mutex<HashMap<String, Signal>>,
     loaded_key: Mutex<Option<String>>,
     own_thread_id: Mutex<Option<String>>,
-    lease: Mutex<Option<crate::mcp::sessions::CredentialHold>>,
+    lease: Mutex<Option<super::mcp::McpLease>>,
     turns: AtomicU64,
     /// The event stream is lost: the next turn opens another session.
     gone: AtomicBool,
@@ -105,7 +138,7 @@ fn session_id_of(provider_thread: &Value, instance_id: &str, thread_id: &str) ->
         )
 }
 
-fn selection_option<'a>(selection: &'a Value, id: &str) -> Option<&'a str> {
+pub(super) fn selection_option<'a>(selection: &'a Value, id: &str) -> Option<&'a str> {
     selection["options"]
         .as_array()?
         .iter()
@@ -144,7 +177,10 @@ impl Sessions {
         opening: &RunStartContext,
         id: &str,
     ) -> Result<(Arc<Session>, bool), ProviderError> {
-        let gate = lock(&self.opening).entry(id.to_owned()).or_default().clone();
+        let gate = lock(&self.opening)
+            .entry(id.to_owned())
+            .or_default()
+            .clone();
         let _gate = gate.lock().await;
         if let Some(live) = self.get(id).await {
             if !live.gone.load(Ordering::SeqCst) {
@@ -377,7 +413,11 @@ impl Session {
         if let Some(mut exited) = session.connection.exited() {
             let weak = session.me.clone();
             session.keep(tokio::spawn(async move {
-                let code = exited.wait_for(Option::is_some).await.ok().and_then(|code| *code);
+                let code = exited
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|code| *code);
                 if let (Some(code), Some(session)) = (code, weak.upgrade()) {
                     session.server_exited(code).await;
                 }
@@ -724,13 +764,7 @@ impl Session {
     }
 
     /// `finalizeTurn`.
-    async fn finish(
-        &self,
-        turn: u64,
-        status: &'static str,
-        failure: Option<Value>,
-        broken: bool,
-    ) {
+    async fn finish(&self, turn: u64, status: &'static str, failure: Option<Value>, broken: bool) {
         let Some(providers) = self.providers.upgrade() else {
             return;
         };
@@ -757,32 +791,13 @@ impl Session {
         }
     }
 
-    /// `readOpenCodeCatalogModel`; `None` when the catalog could not be read.
     async fn read_model(&self, model: &str) -> Option<Option<CatalogModel>> {
         let (provider, id) = server::parse_model(model)?;
         let key = format!("{provider}/{id}");
         if let Some(known) = lock(&self.models).get(&key) {
             return Some(known.clone());
         }
-        let list = tokio::time::timeout(REQUEST_TIMEOUT, self.client.get("/provider"))
-            .await
-            .ok()?
-            .ok()?;
-        // Only what this model needs is kept: the list can hold several megabytes.
-        let entry = list["all"]
-            .as_array()?
-            .iter()
-            .find(|entry| entry["id"] == provider)
-            .and_then(|entry| entry["models"].get(id))
-            .map(|entry| CatalogModel {
-                window: entry["limit"]["input"]
-                    .as_i64()
-                    .or_else(|| entry["limit"]["context"].as_i64()),
-                variants: entry["variants"]
-                    .as_object()
-                    .map(|variants| variants.keys().cloned().collect())
-                    .unwrap_or_default(),
-            });
+        let entry = read_catalog_model(&self.client, provider, id).await?;
         lock(&self.models).insert(key, entry.clone());
         Some(entry)
     }
@@ -897,14 +912,20 @@ impl Session {
             clock.1
         };
         let time = (now * 0x1000 + counter) & 0xffff_ffff_ffff;
-        let random: String = (0..28)
-            .map(|_| ALPHABET[rand::random_range(0..ALPHABET.len())] as char)
+        let mut bytes = [0u8; 28];
+        let _ = getrandom::fill(&mut bytes);
+        let random: String = bytes
+            .iter()
+            .map(|byte| ALPHABET[usize::from(*byte) % ALPHABET.len()] as char)
             .collect();
         format!("msg_{time:012x}{random}")
     }
 
     async fn messages(&self, session_id: &str) -> Result<Vec<Value>, CallError> {
-        let messages = self.client.get(&session_path(session_id, "/message")).await?;
+        let messages = self
+            .client
+            .get(&session_path(session_id, "/message"))
+            .await?;
         Ok(match messages {
             Value::Array(messages) => messages,
             _ => Vec::new(),
@@ -951,7 +972,11 @@ impl Session {
             }
             let children = {
                 let _permit = permits.acquire().await;
-                found(self.client.get(&session_path(&session_id, "/children")).await)
+                found(
+                    self.client
+                        .get(&session_path(&session_id, "/children"))
+                        .await,
+                )
             };
             let children = match children {
                 Ok(children) => children,
@@ -1703,8 +1728,7 @@ pub(super) async fn start_turn(
     run_id: &str,
 ) -> Result<(), ProviderError> {
     let instance_id = start.instance_id().to_owned();
-    let provider_session_id =
-        session_id_of(&start.provider_thread, &instance_id, &start.thread_id);
+    let provider_session_id = session_id_of(&start.provider_thread, &instance_id, &start.thread_id);
     let engine = providers.engine().clone();
     let credential = start.prepare_mcp(providers, false).await;
     let (session, opened) = providers
@@ -1880,8 +1904,7 @@ impl Session {
             .await
             .map_err(|error| error.to_string())?;
         let continuation = start.provider_continuation;
-        let compaction =
-            !continuation && text.trim() == "/compact" && start.attachments.is_empty();
+        let compaction = !continuation && text.trim() == "/compact" && start.attachments.is_empty();
         let parts = if continuation || compaction {
             Vec::new()
         } else {
@@ -2001,8 +2024,7 @@ impl Session {
             let running = lock(&self.state).active(session_id) == Some(turn);
             let step = async {
                 if running {
-                    let inherited =
-                        !continuation && state::work_session(event) == Some(session_id);
+                    let inherited = !continuation && state::work_session(event) == Some(session_id);
                     self.route(event, inherited).await
                 } else {
                     self.accept(event).await
@@ -2032,7 +2054,9 @@ impl Session {
                 }
             }
             self.publish().await;
-            let _ = self.stop_work(session_id, self.abort_root(session_id)).await;
+            let _ = self
+                .stop_work(session_id, self.abort_root(session_id))
+                .await;
             self.finish(turn, "failed", Some(failure), true).await;
             return;
         }
@@ -2147,9 +2171,8 @@ impl Session {
 pub(super) async fn resolve(
     providers: &Providers,
     instance_id: &str,
-) -> Result<(super::opencode_server::Launch, bool), ProviderError> {
-    let launch =
-        super::status_opencode::launch_of(&instance(providers, instance_id), &host_cwd());
+) -> (super::opencode_server::Launch, bool) {
+    let launch = super::status_opencode::launch_of(&instance(providers, instance_id), &host_cwd());
     let v2 = server::runs_v2(instance_id, &launch)
         .await
         .unwrap_or_else(|error| {
@@ -2157,5 +2180,5 @@ pub(super) async fn resolve(
             eprintln!("opencode: could not read the OpenCode version: {error}");
             false
         });
-    Ok((launch, v2))
+    (launch, v2)
 }

@@ -1,6 +1,6 @@
-//! OpenCode's status probe (`checkOpenCodeProviderStatus` → `checkOpenCode2`,
-//! `loadOpenCode2Catalog`, `openCode2ProviderModels`): the CLI version picks the generation, and
-//! a 2.x server lists the catalog through the instance's shared server.
+//! OpenCode's status probe (`checkOpenCodeProviderStatus`): the CLI's or the configured server's
+//! version picks the generation. A 2.x server lists the catalog through the instance's shared
+//! server, a 1.x one its inventory through the instance's helper server.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -9,11 +9,14 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::opencode_server::{self, Conn, Launch, location};
-use super::status::run_version;
+use super::opencode1_server::{self, CallError, Client};
+use super::status::{PROBE_ENV, compatibility_advisory, parse_version};
 
 /// `OPENCODE_2_CATALOG_SETTLE_TIMEOUT_MS`.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROVIDER_NAME_TIMEOUT: Duration = Duration::from_secs(3);
+/// Stops a hung `--version`; wrapped installs can take several seconds to start cold.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPACT: &str = "Summarize the conversation and reduce context usage";
 const DEFAULT_VARIANT: &str = "t3:default";
 
@@ -87,17 +90,17 @@ pub fn catalog_model(model: &Value, names: &HashMap<String, String>) -> CatalogM
         family: model["family"].as_str().map(str::to_owned),
         released: model["time"]["released"].as_f64(),
         deprecated: model["status"] == "deprecated",
-        price: base_cost.map(|cost| {
-            format!(
-                "{}/{}",
-                super::cursor_adapter::number(&cost["input"]),
-                super::cursor_adapter::number(&cost["output"])
-            )
-        }),
+        price: base_cost.map(price),
         window: model["limit"]["input"]
             .as_i64()
             .or_else(|| model["limit"]["context"].as_i64()),
     }
+}
+
+/// `openCodePrice`.
+fn price(cost: &Value) -> String {
+    let number = super::cursor_adapter::number;
+    format!("{}/{}", number(&cost["input"]), number(&cost["output"]))
 }
 
 fn fingerprint(models: &[CatalogModel]) -> Option<String> {
@@ -363,33 +366,188 @@ pub fn is_v2(version: &str) -> bool {
         .is_some_and(|major| major >= 2)
 }
 
+/// `probeOpenCodeBinary`: the installed CLI's version. `offline` keeps a mise shim from
+/// downloading a missing one.
+pub async fn binary_version(launch: &Launch, offline: bool) -> Result<String, String> {
+    let mut command = tokio::process::Command::new(&launch.binary);
+    command
+        .arg("--version")
+        .current_dir(&launch.cwd)
+        .envs(launch.env.iter().map(|(key, value)| (key, value)))
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if offline {
+        command.env(PROBE_ENV.0, PROBE_ENV.1);
+    }
+    let output = tokio::time::timeout(VERSION_TIMEOUT, command.output())
+        .await
+        .map_err(|_| "OpenCode CLI version probe timed out after 10 seconds.".to_owned())?
+        .map_err(|error| {
+            let reason = if error.kind() == std::io::ErrorKind::NotFound {
+                format!("spawn {} ENOENT", launch.binary)
+            } else {
+                error.to_string()
+            };
+            format!("Failed to execute '{} --version': {reason}", launch.binary)
+        })?;
+    parse_version(&String::from_utf8_lossy(&output.stdout)).ok_or_else(|| {
+        "Unable to determine OpenCode version from `opencode --version` output.".to_owned()
+    })
+}
+
+/// `isLocalOpenCodeServerUrl`: a server on this machine can outlive the CLI it was started from.
+fn is_local(server_url: &str) -> bool {
+    url::Url::parse(server_url).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && match url.host() {
+                Some(url::Host::Domain(name)) => name == "localhost",
+                Some(url::Host::Ipv4(address)) => address.is_loopback(),
+                Some(url::Host::Ipv6(address)) => address.is_loopback(),
+                None => false,
+            }
+    })
+}
+
+/// `brokenVersionDetail`.
+pub fn broken_version(version: &str) -> Option<String> {
+    let advisory = compatibility_advisory("opencode", Some(version))?;
+    if advisory["status"] != "broken" {
+        return None;
+    }
+    let target = advisory["recommendedVersion"]
+        .as_str()
+        .or(advisory["recommendedRange"].as_str())
+        .unwrap_or("a newer version");
+    Some(format!(
+        "OpenCode {version} does not work with this T3 Code release. Update OpenCode to {target}, then retry."
+    ))
+}
+
+fn unusable(config: &Value, installed: bool, version: Option<&str>, message: &str) -> Value {
+    json!({"installed": installed, "version": version, "status": "error",
+        "auth": {"status": "unknown"}, "models": with_custom_models(Vec::new(), config),
+        "message": message})
+}
+
+/// `formatOpenCodeProbeError` around the snapshot it goes into.
+fn probe_failure(
+    launch: &Launch,
+    config: &Value,
+    version: Option<&str>,
+    label: &str,
+    detail: &str,
+) -> Value {
+    static REJECTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:^|\s)(?:status(?:\s+code)?(?:\s*[:=]\s*|\s+)|http(?:/\d(?:\.\d)?)?\s+)(?:401|403)\b|\b(?:unauthorized|forbidden)\b",
+        )
+        .expect("rejection pattern")
+    });
+    let detail = detail.trim();
+    let lower = detail.to_lowercase();
+    let has = |texts: &[&str]| texts.iter().any(|text| lower.contains(text));
+    if !launch.server_url.is_empty() {
+        if REJECTED.is_match(&lower) {
+            let mut fields = unusable(
+                config,
+                true,
+                version,
+                "OpenCode server rejected authentication. Check the server URL and password.",
+            );
+            fields["auth"]["status"] = json!("unauthenticated");
+            return fields;
+        }
+        let message = if has(&[
+            "econnrefused",
+            "enotfound",
+            "fetch failed",
+            "networkerror",
+            "timed out",
+            "timeout",
+            "socket hang up",
+        ]) {
+            format!(
+                "Couldn't reach the configured OpenCode server at {}. Check that the server is running and the URL is correct.",
+                config["serverUrl"].as_str().unwrap_or_default()
+            )
+        } else if detail.is_empty() {
+            "Failed to connect to the configured OpenCode server.".to_owned()
+        } else {
+            detail.to_owned()
+        };
+        return unusable(config, true, version, &message);
+    }
+    if has(&["enoent", "notfound"]) {
+        return unusable(
+            config,
+            false,
+            version,
+            "OpenCode CLI (`opencode`) is not installed or not on PATH.",
+        );
+    }
+    let message = if has(&["quarantine"]) {
+        "macOS is blocking the OpenCode binary (quarantine). Run `xattr -d com.apple.quarantine $(which opencode)` to fix this.".to_owned()
+    } else if has(&["invalid code signature", "corrupted"]) {
+        "macOS killed the OpenCode process due to an invalid code signature. The binary may be corrupted. Try reinstalling OpenCode.".to_owned()
+    } else if detail.is_empty() {
+        format!("{label}.")
+    } else {
+        format!("{label}: {detail}")
+    };
+    unusable(config, true, version, &message)
+}
+
 /// `checkOpenCodeProviderStatus` for an enabled instance.
 pub async fn probe_opencode(instance_id: &str, instance: &Value, cwd: &Path) -> Value {
-    let config = &instance["config"];
     let launch = launch_of(instance, cwd);
-    let version = match run_version(&launch.binary, cwd, &launch.env).await {
-        Ok((_, Some(version))) => version,
-        Ok((_, None)) => {
-            return json!({"installed": true, "version": null, "status": "error",
-                "auth": {"status": "unknown"}, "models": with_custom_models(Vec::new(), config),
-                "message": "Could not read the OpenCode version."});
-        }
-        Err(_) => {
-            return json!({"installed": false, "version": null, "status": "error",
-                "auth": {"status": "unknown"}, "models": with_custom_models(Vec::new(), config),
-                "message": "OpenCode CLI (`opencode`) is not installed or not on PATH."});
+    let config = &instance["config"];
+    let installed = async {
+        if is_local(&launch.server_url) {
+            binary_version(&launch, true).await.ok()
+        } else {
+            None
         }
     };
-    if !is_v2(&version) {
-        return json!({"installed": true, "version": version, "status": "warning",
-            "auth": {"status": "unknown"}, "models": with_custom_models(Vec::new(), config),
-            "message": "This T3 Code server cannot run OpenCode 1.x sessions yet."});
+    let probe = async {
+        let version = if launch.server_url.is_empty() {
+            binary_version(&launch, true).await
+        } else {
+            opencode1_server::server_version(&launch).await
+        };
+        let v2 = version.as_deref().is_ok_and(is_v2);
+        opencode1_server::record(instance_id, &launch, v2);
+        match version {
+            Ok(version) if v2 => probe_v2(instance_id, config, &launch, cwd, version).await,
+            Ok(version) => probe_v1(instance_id, config, &launch, cwd, version).await,
+            Err(detail) => probe_failure(
+                &launch,
+                config,
+                None,
+                "Failed to execute OpenCode CLI health check",
+                &detail,
+            ),
+        }
+    };
+    let (installed, mut fields) = tokio::join!(installed, probe);
+    if let Some(installed) = installed {
+        fields["installedVersion"] = json!(installed);
     }
+    fields
+}
+
+/// `checkOpenCode2`.
+async fn probe_v2(
+    instance_id: &str,
+    config: &Value,
+    launch: &Launch,
+    cwd: &Path,
+    version: String,
+) -> Value {
     let directory = launch
         .server_url
         .is_empty()
         .then(|| cwd.display().to_string());
-    let read = opencode_server::with_conn(instance_id, &launch, |conn| async move {
+    let read = opencode_server::with_conn(instance_id, launch, |conn| async move {
         let models = load_settled(&conn, directory.as_deref()).await;
         let usage = usage_limits(&conn, directory.as_deref()).await;
         (models, usage)
@@ -434,6 +592,269 @@ pub async fn probe_opencode(instance_id: &str, instance: &Value, cwd: &Path) -> 
         "full-access"
     ]);
     fields
+}
+
+/// 1.x's providers, agents, skills and commands (`OpenCodeInventory`).
+struct Inventory {
+    providers: Value,
+    agents: Value,
+    skills: Value,
+    commands: Value,
+}
+
+/// `loadOpenCodeInventory`: only the provider list has to be read.
+async fn inventory(client: Client) -> Result<Inventory, CallError> {
+    let (providers, agents, skills, commands) = tokio::join!(
+        client.get("/provider"),
+        client.get("/agent"),
+        client.get("/skill"),
+        client.get("/command")
+    );
+    Ok(Inventory {
+        providers: providers?,
+        agents: agents.unwrap_or_default(),
+        skills: skills.unwrap_or_default(),
+        commands: commands.unwrap_or_default(),
+    })
+}
+
+fn entries(list: &Value) -> impl Iterator<Item = &Value> {
+    list.as_array().into_iter().flatten()
+}
+
+fn trimmed(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+async fn probe_v1(
+    instance_id: &str,
+    config: &Value,
+    launch: &Launch,
+    cwd: &Path,
+    probed: String,
+) -> Value {
+    if let Some(message) = broken_version(&probed) {
+        return unusable(config, true, Some(&probed), &message);
+    }
+    let external = !launch.server_url.is_empty();
+    let read = opencode1_server::with_client(
+        instance_id,
+        launch,
+        &cwd.display().to_string(),
+        |client, version| async move { (version, inventory(client).await) },
+    )
+    .await;
+    // The server that answered can differ from the CLI the probe ran.
+    let (version, read) = match read {
+        Ok((version, read)) => (version, read.map_err(|error| error.to_string())),
+        Err(error) => (probed.clone(), Err(error)),
+    };
+    let broken = (version != probed)
+        .then(|| broken_version(&version))
+        .flatten();
+    let mut fields = match (broken, read) {
+        (Some(message), _) => unusable(config, true, Some(&version), &message),
+        (None, Ok(inventory)) => inventory_fields(config, external, &version, &inventory),
+        (None, Err(detail)) => probe_failure(
+            launch,
+            config,
+            Some(&version),
+            "Failed to load OpenCode provider inventory",
+            &detail,
+        ),
+    };
+    if !external {
+        fields["installedVersion"] = json!(probed);
+    }
+    fields
+}
+
+fn inventory_fields(config: &Value, external: bool, version: &str, inventory: &Inventory) -> Value {
+    let models = models_v1(&inventory.providers, &inventory.agents);
+    let connected = entries(&inventory.providers["connected"]).count();
+    let ready = connected > 0 && !models.is_empty();
+    let message = if ready {
+        format!(
+            "{connected} upstream provider{} connected through {}.",
+            if connected == 1 { "" } else { "s" },
+            if external {
+                "the configured OpenCode server"
+            } else {
+                "OpenCode"
+            }
+        )
+    } else if connected > 0 {
+        "OpenCode upstream providers are connected, but it did not list any models yet.".to_owned()
+    } else if external {
+        "Connected to the configured OpenCode server, but it did not report any connected upstream providers.".to_owned()
+    } else {
+        "OpenCode is available, but it did not report any connected upstream providers.".to_owned()
+    };
+    json!({
+        "installed": true,
+        "version": version,
+        "status": if ready { "ready" } else { "warning" },
+        "auth": {"status": if ready { "authenticated" } else { "unknown" }, "type": "opencode"},
+        "models": with_custom_models(models, config),
+        "slashCommands": commands_v1(&inventory.commands),
+        "skills": skills_v1(&inventory.skills),
+        "message": message,
+    })
+}
+
+/// `flattenOpenCodeModels`: the connected providers' models.
+fn models_v1(providers: &Value, agents: &Value) -> Vec<Value> {
+    let agent = agent_descriptor(agents);
+    let connected: HashSet<&str> = entries(&providers["connected"])
+        .filter_map(Value::as_str)
+        .collect();
+    let mut catalog = Vec::new();
+    let mut models = Vec::new();
+    for provider in entries(&providers["all"]) {
+        let id = provider["id"].as_str().unwrap_or_default();
+        if !connected.contains(id) {
+            continue;
+        }
+        let sub_provider = trimmed(&provider["name"]);
+        for model in provider["models"]
+            .as_object()
+            .into_iter()
+            .flat_map(|all| all.values())
+        {
+            let Some(name) = trimmed(&model["name"]) else {
+                continue;
+            };
+            let entry = CatalogModel {
+                provider_id: id.to_owned(),
+                id: model["id"].as_str().unwrap_or_default().to_owned(),
+                name: name.to_owned(),
+                provider_name: None,
+                variants: model["variants"]
+                    .as_object()
+                    .map(|variants| variants.keys().cloned().collect())
+                    .unwrap_or_default(),
+                family: model["family"].as_str().map(str::to_owned),
+                released: release_date(&model["release_date"]),
+                deprecated: model["status"] == "deprecated",
+                price: model["cost"].is_object().then(|| price(&model["cost"])),
+                window: None,
+            };
+            let mut value = json!({"slug": format!("{id}/{}", entry.id), "name": name});
+            if let Some(label) = sub_provider {
+                value["subProvider"] = json!(label);
+            }
+            value["isCustom"] = json!(false);
+            let mut descriptors = variant_descriptors(id, &entry.variants);
+            descriptors.extend(agent.clone());
+            value["capabilities"] = json!({"optionDescriptors": descriptors});
+            models.push(value);
+            catalog.push(entry);
+        }
+    }
+    for (model, legacy) in models.iter_mut().zip(legacy(&catalog)) {
+        if legacy {
+            model["isLegacy"] = json!(true);
+        }
+    }
+    models.sort_by(|a, b| {
+        locale_order(
+            a["name"].as_str().unwrap_or_default(),
+            b["name"].as_str().unwrap_or_default(),
+        )
+    });
+    models
+}
+
+/// `Date.parse` of a `YYYY`, `YYYY-MM` or `YYYY-MM-DD` date.
+fn release_date(value: &Value) -> Option<f64> {
+    let date = value.as_str()?;
+    let day = match date.len() {
+        4 => format!("{date}-01-01"),
+        7 => format!("{date}-01"),
+        _ => date.to_owned(),
+    };
+    crate::time::parse_iso(&format!("{day}T00:00:00.000Z")).map(|ms| ms as f64)
+}
+
+/// The primary agents a turn can pick from.
+fn agent_descriptor(agents: &Value) -> Option<Value> {
+    let names: Vec<&str> = entries(agents)
+        .filter(|agent| agent["hidden"] != true)
+        .filter(|agent| agent["mode"] == "primary" || agent["mode"] == "all")
+        .filter_map(|agent| agent["name"].as_str())
+        .collect();
+    let default = names
+        .iter()
+        .find(|name| **name == "build")
+        .or(names.first())?;
+    let options: Vec<Value> = names
+        .iter()
+        .map(|name| {
+            let mut option = json!({"id": name, "label": title_case(name)});
+            if name == default {
+                option["isDefault"] = json!(true);
+            }
+            option
+        })
+        .collect();
+    Some(
+        json!({"id": "agent", "label": "Agent", "type": "select", "options": options,
+        "currentValue": default}),
+    )
+}
+
+/// `openCodeSkillsToServerProviderSkills`.
+fn skills_v1(skills: &Value) -> Vec<Value> {
+    let mut listed: Vec<Value> = entries(skills)
+        .filter_map(|skill| {
+            let mut entry = json!({"name": trimmed(&skill["name"])?,
+                "path": trimmed(&skill["location"])?, "enabled": true});
+            if let Some(description) = trimmed(&skill["description"]) {
+                entry["description"] = json!(description);
+                entry["shortDescription"] = json!(description);
+            }
+            Some(entry)
+        })
+        .collect();
+    listed.sort_by(|a, b| {
+        locale_order(
+            a["name"].as_str().unwrap_or_default(),
+            b["name"].as_str().unwrap_or_default(),
+        )
+    });
+    listed
+}
+
+/// `openCodeCommandsToServerProviderSlashCommands`.
+fn commands_v1(commands: &Value) -> Value {
+    let mut listed = compact();
+    let mut names = HashSet::from(["compact"]);
+    for command in entries(commands) {
+        let Some(name) = trimmed(&command["name"]) else {
+            continue;
+        };
+        if command["source"] == "skill" || !names.insert(name) {
+            continue;
+        }
+        let mut entry = json!({"name": name});
+        if let Some(description) = trimmed(&command["description"]) {
+            entry["description"] = json!(description);
+        }
+        let hints: Vec<&str> = entries(&command["hints"])
+            .filter_map(Value::as_str)
+            .collect();
+        let hint = hints.join(" ");
+        if !hint.trim().is_empty() {
+            entry["input"] = json!({"hint": hint.trim()});
+        }
+        if let Some(listed) = listed.as_array_mut() {
+            listed.push(entry);
+        }
+    }
+    listed
 }
 
 /// `connection.usageLimits`: a server without the route (404) leaves the legacy reader's result.
