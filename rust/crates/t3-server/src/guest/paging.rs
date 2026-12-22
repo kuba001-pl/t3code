@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::host::assets::signer::BASE64URL;
 use crate::orchestration::str_field;
+use crate::orchestration::thread::sort_messages;
 
 const MAX_RAW_TURNS: usize = 150;
 const CURSOR_MAX_LENGTH: usize = 4_096;
@@ -809,6 +810,12 @@ pub fn snapshot_window(projection: &mut Value, presented_run: Option<&str>, wind
         let kept = needed_messages(projection, &cohort, messages, &user_messages, false);
         retain_messages(projection, &kept, &active_runs);
     }
+    // A message whose item fell outside the window goes last.
+    let mut messages = projection["messages"].take();
+    if let Some(messages) = messages.as_array_mut() {
+        sort_messages(messages, array(projection, "turnItems"));
+    }
+    projection["messages"] = messages;
 }
 
 fn is_active(run: &Value) -> bool {
@@ -1112,8 +1119,8 @@ pub fn bounded_projection(projection: &Value, sequence: i64, prune_messages: boo
             let mut detail = plan.clone();
             if plan["kind"] == "proposed_plan" {
                 detail["markdown"] = json!("");
-            } else if let Some(object) = detail.as_object_mut() {
-                object.remove("explanation");
+            } else {
+                detail["explanation"] = Value::Null;
             }
             detail["detailInTurnItem"] = json!(true);
             detail
@@ -1395,13 +1402,13 @@ fn page_before(timeline: Timeline, end: usize, policy: Policy, conversation: boo
     } else {
         Vec::new()
     };
-    let items = renumber(
+    let mut items = renumber(
         requests
             .into_iter()
             .chain(bounded.items.iter().cloned())
-            .filter(|row| !conversation || is_conversation(row))
             .collect(),
     );
+    items.retain(|row| !conversation || is_conversation(row));
     let subagent_ids: HashSet<String> = items
         .iter()
         .filter(|row| {

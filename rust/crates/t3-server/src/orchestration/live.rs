@@ -185,6 +185,11 @@ pub(super) fn wire_payload(kind: &str, payload: &Value) -> Option<Value> {
         "provider-session.attached" | "provider-session.updated" => {
             Some(super::sink::session_row(payload))
         }
+        "provider-thread.updated" => {
+            let mut row = payload.clone();
+            super::thread::decode_provider_thread(&mut row);
+            Some(row)
+        }
         _ => None,
     }
 }

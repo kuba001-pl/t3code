@@ -977,13 +977,27 @@ async fn subscribe_thread(state: &SharedState, payload: Value) -> Reply {
             let (values, live) = thread_stream::stream(opening, published, thread_id, options);
             Reply::Live(values, live)
         }
-        Err(error) => Reply::Exit(fail(json!({
-            "_tag": "OrchestrationV2GetThreadProjectionError",
-            "threadId": thread_id,
-            "message": format!("Failed to load orchestration V2 thread {thread_id}"),
-            "cause": {"name": "OrchestratorProjectionError", "message": error.to_string()},
-        }))),
+        Err(error) => thread_read_failure(&thread_id, &error),
     }
+}
+
+fn thread_read_failure(thread_id: &str, error: &ThreadReadError) -> Reply {
+    let cause = match error {
+        ThreadReadError::NotFound(_) => json!({
+            "name": "OrchestratorProjectionError",
+            "message": format!("Failed to load orchestration projection for thread {thread_id}."),
+            "cause": {"name": "ProjectionStoreThreadNotFoundError", "message": error.to_string()},
+        }),
+        ThreadReadError::Sqlite(_) => {
+            json!({"name": "OrchestratorProjectionError", "message": error.to_string()})
+        }
+    };
+    Reply::Exit(fail(json!({
+        "_tag": "OrchestrationV2GetThreadProjectionError",
+        "threadId": thread_id,
+        "message": format!("Failed to load orchestration V2 thread {thread_id}"),
+        "cause": cause,
+    })))
 }
 
 /// `orchestration.getThreadProjection`, failing like T3 for a missing or deleted thread.
@@ -1004,23 +1018,9 @@ async fn get_thread_projection(state: &SharedState, payload: Value) -> Reply {
         .await
         .map_err(ThreadReadError::from)
         .and_then(|inner| inner);
-    let cause = match &result {
-        Ok(_) => Value::Null,
-        Err(error @ ThreadReadError::NotFound(_)) => json!({
-            "name": "OrchestratorProjectionError",
-            "message": format!("Failed to load orchestration projection for thread {thread_id}."),
-            "cause": {"name": "ProjectionStoreThreadNotFoundError", "message": error.to_string()},
-        }),
-        Err(error) => json!({"name": "OrchestratorProjectionError", "message": error.to_string()}),
-    };
     match result {
         Ok(projection) => success(projection),
-        Err(_) => Reply::Exit(fail(json!({
-            "_tag": "OrchestrationV2GetThreadProjectionError",
-            "threadId": thread_id,
-            "message": format!("Failed to load orchestration V2 thread {thread_id}"),
-            "cause": cause,
-        }))),
+        Err(error) => thread_read_failure(&thread_id, &error),
     }
 }
 

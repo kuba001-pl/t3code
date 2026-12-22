@@ -144,9 +144,10 @@ pub(crate) fn not_found(reason: &str) -> Response {
 }
 
 pub(crate) fn internal_error(reason: &str, detail: impl std::fmt::Display) -> Response {
+    eprintln!("{reason}: {detail}");
     json_response(
         StatusCode::INTERNAL_SERVER_ERROR,
-        json!({"_tag": "EnvironmentInternalError", "code": "internal_error", "reason": reason, "detail": detail.to_string(), "traceId": trace_id()}),
+        json!({"_tag": "EnvironmentInternalError", "code": "internal_error", "reason": reason, "traceId": trace_id()}),
     )
 }
 

@@ -194,7 +194,7 @@ fn renumber(rows: Vec<Value>) -> Vec<Value> {
         .collect()
 }
 
-fn sort_messages(messages: &mut [Value], turn_items: &[Value]) {
+pub(crate) fn sort_messages(messages: &mut [Value], turn_items: &[Value]) {
     let mut ordinals: HashMap<String, i64> = HashMap::new();
     for item in turn_items {
         if !matches!(
