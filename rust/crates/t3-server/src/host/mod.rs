@@ -66,6 +66,7 @@ pub struct HostState {
     preview_themes: Mutex<HashMap<String, Vec<(u64, Value)>>>,
     next_theme: std::sync::atomic::AtomicU64,
     pub cleanup: cleanup::Cleanup,
+    pub database_storage: storage::DatabaseStorage,
     /// `{keybindings, issues}` after each keybindings write (`Keybindings.streamChanges`).
     keybinding_changes: tokio::sync::broadcast::Sender<Value>,
     /// Usage limits from hubs and quota servers.
@@ -88,6 +89,7 @@ impl HostState {
             preview_themes: Mutex::new(HashMap::new()),
             next_theme: std::sync::atomic::AtomicU64::new(0),
             cleanup: cleanup::Cleanup::default(),
+            database_storage: Default::default(),
             keybinding_changes: tokio::sync::broadcast::channel(8).0,
             usage_sources: usage_sources::Sources::default(),
             agent_sessions: agent_sessions::Cache::default(),

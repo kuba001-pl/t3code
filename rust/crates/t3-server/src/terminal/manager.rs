@@ -133,6 +133,7 @@ struct State {
     persisted: Option<history::Cursor>,
     closed: bool,
     shell: String,
+    env: Vec<(String, String)>,
     /// Settling the thread closes this terminal, whatever it runs.
     stop_on_settle: bool,
     input_count: u64,
@@ -355,6 +356,18 @@ fn history_file_name(thread_part: String, terminal_part: Option<String>) -> Stri
         None => format!("{thread_part}.log"),
         Some(terminal) => format!("{thread_part}_{terminal}.log"),
     }
+}
+
+/// `normalizedRuntimeEnv`: the variables a caller launches the shell with, in one order.
+fn runtime_env(input: &Value) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = input["env"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+        .collect();
+    env.sort_unstable();
+    env
 }
 
 fn shell_args(shell: &str) -> Vec<String> {
@@ -768,11 +781,8 @@ impl Manager {
         };
         set(&mut env, "TERM_PROGRAM", "t3code".into());
         set(&mut env, "TERM_PROGRAM_VERSION", crate::VERSION.into());
-        let runtime = input["env"].as_object();
-        for (key, value) in runtime.into_iter().flatten() {
-            if let Some(value) = value.as_str() {
-                set(&mut env, key, value.to_owned());
-            }
+        for (key, value) in runtime_env(input) {
+            set(&mut env, &key, value);
         }
         set(&mut env, "T3CODE_THREAD_ID", thread_id.to_owned());
         if !env.iter().any(|(k, _)| k == "COLORTERM") {
@@ -1116,6 +1126,7 @@ impl Manager {
                 persisted: None,
                 closed: false,
                 shell: String::new(),
+                env: runtime_env(input),
                 stop_on_settle: input["stopOnSettle"] == true,
                 input_count: 0,
             }),
@@ -1147,39 +1158,51 @@ impl Manager {
         let thread_id = input["threadId"].as_str().unwrap_or_default();
         let terminal_id = input["terminalId"].as_str().unwrap_or_default();
         let cwd = input["cwd"].as_str().unwrap_or_default();
+        Self::assert_cwd(cwd)?;
         if let Some(session) = self.session(thread_id, terminal_id) {
-            let running = lock(&session.state).status == "running";
-            lock(&session.state).set_stop_on_settle(input);
-            if running {
+            let env = runtime_env(input);
+            let current = {
+                let mut state = lock(&session.state);
+                state.set_stop_on_settle(input);
+                let worktree_path = match input.get("worktreePath") {
+                    Some(path) => path.as_str().map(str::to_owned),
+                    None => state.worktree_path.clone(),
+                };
+                let same =
+                    state.cwd == cwd && state.env == env && state.worktree_path == worktree_path;
+                state.worktree_path = worktree_path;
+                same && state.status == "running"
+            };
+            if current {
                 if let (Some(cols), Some(rows)) = (input["cols"].as_u64(), input["rows"].as_u64()) {
                     self.resize_session(&session, cols as u16, rows as u16);
                 }
                 return Ok(session.snapshot_locked(&lock(&session.state)));
             }
-            Self::assert_cwd(cwd)?;
+            // A shell that ended, or one started elsewhere or with another environment, is
+            // replaced, and its output goes with it.
+            Self::stop_shell(&session);
             {
                 let mut state = lock(&session.state);
+                state.status = "exited";
                 state.cwd = cwd.to_owned();
+                state.env = env;
+                state.cols = input["cols"].as_u64().map_or(state.cols, |cols| cols as u16);
+                state.rows = input["rows"].as_u64().map_or(state.rows, |rows| rows as u16);
+                state.history = History::new("");
+                state.pending_sequence.clear();
+                state.deltas.clear();
+                state.delta_base = state.sequence;
                 state.generation = format!(
                     "{}:{}",
                     self.id,
                     self.generations.fetch_add(1, Ordering::Relaxed) + 1
                 );
             }
+            self.persist(&session, true);
             self.start(&session, input, terminal_shell)?;
-            let (snapshot, event) = {
-                let mut state = lock(&session.state);
-                let sequence = state.advance();
-                let snapshot = session.snapshot_locked(&state);
-                (
-                    snapshot.clone(),
-                    session.event("restarted", sequence, json!({"snapshot": snapshot})),
-                )
-            };
-            self.publish(&session, event, true);
-            return Ok(snapshot);
+            return Ok(self.announce_start(&session));
         }
-        Self::assert_cwd(cwd)?;
         let session = self.new_session(thread_id, terminal_id, input);
         lock(&self.sessions).insert(
             (thread_id.to_owned(), terminal_id.to_owned()),
@@ -1189,6 +1212,10 @@ impl Manager {
             lock(&self.sessions).remove(&(thread_id.to_owned(), terminal_id.to_owned()));
             return Err(error);
         }
+        Ok(self.announce_start(&session))
+    }
+
+    fn announce_start(&self, session: &Session) -> Value {
         let (snapshot, event) = {
             let mut state = lock(&session.state);
             let sequence = state.advance();
@@ -1198,8 +1225,31 @@ impl Manager {
                 session.event("started", sequence, json!({"snapshot": snapshot})),
             )
         };
-        self.publish(&session, event, true);
-        Ok(snapshot)
+        self.publish(session, event, true);
+        snapshot
+    }
+
+    /// Ends the terminal's shell, by force if it does not leave in time.
+    fn stop_shell(session: &Session) {
+        let (killer, pid, reaped) = {
+            let mut state = lock(&session.state);
+            register_processes(session, Vec::new());
+            state.writer = None;
+            state.master = None;
+            (state.killer.take(), state.pid.take(), state.reaped.clone())
+        };
+        let Some(mut killer) = killer else { return };
+        let _ = killer.kill();
+        tokio::spawn(async move {
+            tokio::time::sleep(KILL_GRACE).await;
+            if let Some(pid) = pid
+                && !reaped.load(Ordering::SeqCst)
+            {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+        });
     }
 
     /// `terminal.attach` / `terminal.observe`: the snapshot, then live events after it.
@@ -1429,39 +1479,15 @@ impl Manager {
                 .collect(),
         };
         for session in targets {
-            let killer = {
-                let mut state = lock(&session.state);
-                state.closed = true;
-                register_processes(&session, Vec::new());
-                state.writer = None;
-                state.killer.take()
-            };
-            if let Some(mut killer) = killer {
-                let _ = killer.kill();
-                let (pid, reaped) = {
-                    let state = lock(&session.state);
-                    (state.pid, state.reaped.clone())
-                };
-                tokio::spawn(async move {
-                    tokio::time::sleep(KILL_GRACE).await;
-                    if let Some(pid) = pid
-                        && !reaped.load(Ordering::SeqCst)
-                    {
-                        let _ = std::process::Command::new("kill")
-                            .args(["-KILL", &pid.to_string()])
-                            .status();
-                    }
-                });
-            }
+            lock(&session.state).closed = true;
+            Self::stop_shell(&session);
             {
                 let (this, session) = (self.clone(), session.clone());
                 let _ = tokio::task::spawn_blocking(move || this.persist(&session, true)).await;
             }
             lock(&self.sessions).remove(&(session.thread_id.clone(), session.terminal_id.clone()));
             let event = {
-                let mut state = lock(&session.state);
-                state.master = None;
-                let sequence = state.advance();
+                let sequence = lock(&session.state).advance();
                 session.event("closed", sequence, json!({}))
             };
             let _ = session.events.send(event);

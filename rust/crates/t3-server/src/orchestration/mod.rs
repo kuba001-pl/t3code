@@ -30,6 +30,7 @@ pub mod ids;
 pub mod imported_history;
 pub mod link_request;
 pub mod live;
+pub mod maintenance;
 pub mod mcp_apps;
 pub mod mcp_tools;
 pub mod mutations;

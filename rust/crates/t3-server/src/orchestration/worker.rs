@@ -1179,14 +1179,13 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         }
         "thread-content.purge" => {
             let thread_id = effect.thread_id.clone();
-            orchestrator
-                .engine
-                .write_raw(move |connection| {
-                    super::mutations::purge_deleted_thread(connection, &thread_id, &now_iso())?;
-                    Ok(((), None))
-                })
-                .await
-                .map_err(|error| error.to_string())
+            let db = orchestrator.engine.db.clone();
+            tokio::task::spawn_blocking(move || {
+                super::maintenance::purge_deleted_thread(&db, &thread_id)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|purged| purged.map(|_| ()).map_err(|error| error.to_string()))
         }
         "provider-session.detach" => {
             orchestrator

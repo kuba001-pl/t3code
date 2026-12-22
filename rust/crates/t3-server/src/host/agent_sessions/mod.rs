@@ -23,10 +23,9 @@ use crate::SharedState;
 use crate::orchestration::engine::CommitError;
 use crate::orchestration::ids;
 use crate::orchestration::imported_history::{self, event, history_item};
-use crate::orchestration::mutations::{DELETED_THREAD_TITLE, purge_deleted_thread};
+use crate::orchestration::maintenance::{DELETED_THREAD_TITLE, purge_deleted_thread};
 use crate::orchestration::sink::Event;
 use crate::rpc::Reply;
-use crate::time::now_iso;
 use crate::workspace::wire::{die, fail, non_blank, success, tagged_defect};
 
 const PREFIX: &str = "agent-session-import:v2";
@@ -386,11 +385,7 @@ impl Importer<'_> {
         }
         // A deleted thread comes back as its transcript alone: its purge ends first, then the
         // thread is created again in the tombstone.
-        let id = thread_id.clone();
-        self.handle.block_on(engine.write_raw(move |connection| {
-            purge_deleted_thread(connection, &id, &now_iso())?;
-            Ok(((), None))
-        }))?;
+        purge_deleted_thread(&engine.db, &thread_id)?;
         let id = thread_id;
         let kept = self.read(move |connection| thread_row(connection, &id))?;
         // The purge leaves a thread that a live fork still shows or that teardown still reads.

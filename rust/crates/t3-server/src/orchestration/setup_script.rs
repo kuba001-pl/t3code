@@ -274,17 +274,12 @@ impl Output {
     fn event(&mut self, event: &Value) {
         match event["type"].as_str() {
             Some("activity") => self.busy = event["hasRunningSubprocess"] == true,
-            Some("restarted") => {
-                self.busy = false;
-                self.reading = false;
-                self.carry.clear();
-            }
             Some("exited" | "closed") => {
                 self.exited = true;
                 self.prompt_returned = true;
                 self.ended.get_or_insert(None);
             }
-            // Sent in place of output the listener fell too far behind for.
+            // The first event, and later in place of output the listener fell too far behind for.
             Some("snapshot") => {
                 let history = event["snapshot"]["history"].as_str().unwrap_or_default();
                 if let Some(found) = self.exit_code.captures(history) {

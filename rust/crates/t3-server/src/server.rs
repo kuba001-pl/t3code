@@ -160,6 +160,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     crate::host::telemetry::start(&state);
     crate::dpop::start_marker_sweep(config.secrets_dir());
     crate::host::cleanup::start(&state);
+    crate::host::storage::start(&state);
     crate::host::usage_sources::start(&state);
     crate::forge::pr_linked::start(&state);
     crate::scheduled_tasks::start(&state);
