@@ -33,6 +33,7 @@ use t3_client::{
 use tokio::sync::watch;
 
 mod arrange;
+pub mod diagnosis;
 mod hosted;
 pub mod machine;
 pub mod rewind;

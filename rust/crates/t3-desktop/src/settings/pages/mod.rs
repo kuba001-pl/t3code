@@ -12,6 +12,8 @@ mod devices;
 pub mod diagnostics;
 mod dialogs;
 mod diffs;
+mod environments;
+mod environments_map;
 mod font_previews;
 mod general;
 mod issue_trackers;
@@ -105,7 +107,15 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                 serde_json::json!({}),
                 cx,
             );
-            load_auth_session(view, cx);
+            let key = view.session.read(cx).key;
+            connections::load_session(view, key, cx);
+        }
+        Page::Connections => {
+            let machines = &view.host.read(cx).machines;
+            let keys: Vec<_> = machines.iter().map(|machine| machine.key).collect();
+            for key in keys {
+                connections::load_session(view, key, cx);
+            }
         }
         Page::ScheduledTasks => view.load_stream(
             "scheduled-tasks",
@@ -145,30 +155,22 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
     }
 }
 
-/// `GET /api/auth/session`: which permissions this client's credential holds.
-fn load_auth_session(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
-    if view.data.contains_key("auth-session") {
+/// `useNowSecond`: repaints with the clock's next second, while the caller keeps asking.
+fn tick(view: &mut SettingsView, id: &str, cx: &mut Context<SettingsView>) {
+    if view
+        .scratch
+        .insert(id.to_owned(), Value::Bool(true))
+        .is_some()
+    {
         return;
     }
-    let Some((base, token)) = view.session.read(cx).media().cloned() else {
-        return;
-    };
-    view.data
-        .insert("auth-session".into(), super::Load::Loading);
-    let request =
-        crate::bridge::spawn(
-            async move { t3_client::http::auth_session(&base, &token).await.ok() },
-        );
+    let id = id.to_owned();
     cx.spawn(async move |this, cx| {
-        let state = request.await.flatten();
+        cx.background_executor()
+            .timer(crate::time::until_next(1000))
+            .await;
         let _ = this.update(cx, |this, cx| {
-            this.data.insert(
-                "auth-session".into(),
-                match state.and_then(|state| serde_json::to_value(state).ok()) {
-                    Some(value) => super::Load::Ready(value),
-                    None => super::Load::Failed("unavailable".into()),
-                },
-            );
+            this.scratch.remove(&id);
             cx.notify();
         });
     })
@@ -237,7 +239,7 @@ pub fn render(
         Page::Projects => agents::projects(view, theme, window, cx),
         Page::ScheduledTasks => scheduled_tasks::page(view, theme, window, cx),
         Page::Tools => agents::tools(view, theme, window, cx),
-        Page::Connections => connections::environments(view, theme, window, cx),
+        Page::Connections => environments::render(view, theme, window, cx),
         Page::Access => connections::access(view, theme, window, cx),
         Page::Diagnostics => diagnostics::render(view, theme, window, cx),
         Page::Voice => voice::render(view, theme, window, cx),
@@ -555,7 +557,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let default = store::default_of(key);
-        (self.value(key, cx) != default).then(|| {
+        (self.mixed(key, cx) || self.value(key, cx) != default).then(|| {
             widgets::reset_button(SharedString::from(format!("{id}-reset")), theme)
                 .tooltip(crate::ui::tip("Reset to default"))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -575,19 +577,23 @@ impl SettingsView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let checked = self.bool(key, cx);
+        // Off for all, when the machines in scope disagree: the next press turns it on for all.
+        let mixed = self.mixed(key, cx);
+        let checked = !mixed && self.bool(key, cx);
+        let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
+            this.update(vec![(key, Value::Bool(!checked))], cx);
+        };
+        let control = if mixed {
+            widgets::mixed_switch(SharedString::from(format!("{id}-switch")), theme)
+                .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)))
+                .into_any_element()
+        } else {
+            self.switch(id, checked, toggle, theme, cx)
+        };
         Row::new(super::title(id))
             .description(description.to_owned())
             .reset(self.reset_for(id, key, theme, cx))
-            .control(self.switch(
-                id,
-                checked,
-                move |this, cx| {
-                    this.update(vec![(key, Value::Bool(!checked))], cx);
-                },
-                theme,
-                cx,
-            ))
+            .control(control)
             .render(theme)
     }
 
@@ -621,7 +627,11 @@ impl SettingsView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let current = self.value(key, cx);
+        let current = if self.mixed(key, cx) {
+            Value::from("Mixed")
+        } else {
+            self.value(key, cx)
+        };
         let control = self.select(
             id,
             &current,

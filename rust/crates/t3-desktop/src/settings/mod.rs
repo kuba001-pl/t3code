@@ -9,7 +9,9 @@ pub use pages::scheduled_automation;
 pub mod store;
 pub mod widgets;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -21,8 +23,10 @@ use gpui_kit::{
     Subscription, Window, div, point, px,
 };
 use serde_json::{Value, json};
+use t3_client::t3_protocol::shell::ServerKey;
 
 use crate::session::Session;
+use crate::session::machine::Machine;
 use crate::theme::{RADIUS, RADIUS_2XL, Theme};
 use crate::ui::{icon, theme};
 use widgets::{fade, nav_bg};
@@ -409,6 +413,65 @@ pub enum SettingsEvent {
     AddTheme,
 }
 
+/// The machine a page shows (`useSettingsScope`): the picked one; else this computer's while it is
+/// connected, else the first connected one.
+fn shown_machine(session: &Session, scope: Option<ServerKey>) -> ServerKey {
+    let primary = session.primary();
+    let picked = scope.filter(|key| session.machine(*key).key == *key);
+    let connected = || {
+        session
+            .machines
+            .iter()
+            .find(|machine| machine.is_connected())
+    };
+    picked.unwrap_or_else(|| match connected() {
+        Some(first) if !primary.is_connected() => first.key,
+        _ => primary.key,
+    })
+}
+
+/// One change on its way to several machines, reported once all have answered.
+#[derive(Default)]
+struct Saves {
+    pending: usize,
+    saved: Vec<String>,
+    failed: Vec<String>,
+    done: Option<Box<dyn FnOnce(bool, &mut gpui_kit::App)>>,
+}
+
+impl Saves {
+    fn settle(&mut self, label: String, error: Option<String>, cx: &mut gpui_kit::App) {
+        self.pending -= 1;
+        match error {
+            Some(error) => self
+                .failed
+                .push(format!("Could not save on {label}: {error}")),
+            None => self.saved.push(label),
+        }
+        if self.pending > 0 {
+            return;
+        }
+        if let Some(done) = self.done.take() {
+            done(self.failed.is_empty(), cx);
+        }
+        if self.failed.is_empty() {
+            return;
+        }
+        let mut lines = std::mem::take(&mut self.failed);
+        let title = if self.saved.is_empty() {
+            "Setting not saved"
+        } else {
+            lines.push(format!("Saved on {}.", self.saved.join(", ")));
+            "Setting saved on some environments"
+        };
+        crate::toast::show(
+            crate::toast::Toast::new(crate::toast::Kind::Error, title)
+                .description(lines.join("\n")),
+            cx,
+        );
+    }
+}
+
 /// A deferred settings action, such as a confirmed step or a menu item.
 pub type Action = std::rc::Rc<dyn Fn(&mut SettingsView, &mut Context<SettingsView>)>;
 
@@ -422,6 +485,9 @@ pub enum ConfirmAction {
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
 pub struct SettingsView {
+    /// The app's own session, which holds every machine.
+    pub host: Entity<Session>,
+    /// Reads as the one machine whose values the page shows ([`SettingsView::shown_machine`]).
     pub session: Entity<Session>,
     pub page: Page,
     search: Entity<InputState>,
@@ -430,6 +496,7 @@ pub struct SettingsView {
     nav_scroll: ScrollHandle,
     /// The open select or menu, by its id.
     pub open_menu: Option<SharedString>,
+    pub submenus: crate::menu::Submenus,
     /// Text fields by id, made on first render.
     pub inputs: HashMap<String, Entity<InputState>>,
     /// Open collapsibles ("Advanced", folded cards) by id.
@@ -437,7 +504,7 @@ pub struct SettingsView {
     /// Server data per request key.
     pub data: HashMap<String, Load>,
     /// The scope sentence's environment pick (`?machine=`): "on <env>" instead of "across".
-    pub scope_machine: bool,
+    pub scope: Option<ServerKey>,
     /// The keybinding row recording a new shortcut: command, key, when.
     pub recording: Option<(String, String, String)>,
     /// The provider instance the Providers page shows.
@@ -465,7 +532,7 @@ impl Focusable for SettingsView {
 
 impl SettingsView {
     pub fn new(
-        session: Entity<Session>,
+        host: Entity<Session>,
         page: Page,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -480,9 +547,15 @@ impl SettingsView {
                     cx.notify();
                 }
             }),
-            cx.observe(&session, |_, _, cx| cx.notify()),
+            cx.observe(&host, |this, _, cx| {
+                this.follow_scope(cx);
+                cx.notify();
+            }),
         ];
+        let shown = shown_machine(host.read(cx), None);
+        let session = cx.new(|cx| Session::of_machine(host.clone(), shown, cx));
         let mut view = Self {
+            host,
             session,
             page,
             search,
@@ -490,10 +563,11 @@ impl SettingsView {
             scroll: ScrollHandle::new(),
             nav_scroll: ScrollHandle::new(),
             open_menu: None,
+            submenus: crate::menu::Submenus::default(),
             inputs: HashMap::new(),
             unfolded: HashSet::new(),
             data: HashMap::new(),
-            scope_machine: false,
+            scope: None,
             recording: None,
             selected_provider: None,
             selected_project: None,
@@ -507,6 +581,40 @@ impl SettingsView {
         };
         view.page_opened(cx);
         view
+    }
+
+    /// Moves the page to the machine its scope now stands for, reading everything again.
+    fn follow_scope(&mut self, cx: &mut Context<Self>) {
+        let host = self.host.clone();
+        let shown = shown_machine(host.read(cx), self.scope);
+        if self.session.read(cx).key == shown {
+            return;
+        }
+        // Answers still on their way to the old session are dropped with it.
+        self.session = cx.new(|cx| Session::of_machine(host, shown, cx));
+        self.data.clear();
+        self.selected_provider = None;
+        if self.page != Page::Connections {
+            self.close_editors();
+        }
+        self.page_opened(cx);
+    }
+
+    pub fn set_scope(&mut self, scope: Option<ServerKey>, cx: &mut Context<Self>) {
+        self.scope = scope;
+        self.follow_scope(cx);
+        cx.notify();
+    }
+
+    fn close_editors(&mut self) {
+        self.selected_project = None;
+        self.open_menu = None;
+        self.recording = None;
+        self.inputs.clear();
+        self.sliders.clear();
+        self.field_subscriptions.clear();
+        self.nested_scrolls.clear();
+        self.scratch.clear();
     }
 
     /// Runs what a confirmed `SettingsEvent::Confirm` asked about.
@@ -538,14 +646,7 @@ impl SettingsView {
         if self.page != page {
             self.page = page;
             // Project scopes elsewhere write project overrides, which this client doesn't edit.
-            self.selected_project = None;
-            self.open_menu = None;
-            self.recording = None;
-            self.inputs.clear();
-            self.sliders.clear();
-            self.field_subscriptions.clear();
-            self.nested_scrolls.clear();
-            self.scratch.clear();
+            self.close_editors();
             self.scroll.set_offset(point(px(0.), px(0.)));
             self.page_opened(cx);
         }
@@ -601,39 +702,106 @@ impl SettingsView {
         self.update_server(Value::Object(object), cx);
     }
 
-    /// `server.updateSettings` with a raw patch (deep-merged by the server).
+    /// The machines a change on this page is written to.
+    fn targets(&self, cx: &gpui_kit::App) -> Vec<ServerKey> {
+        let host = self.host.read(cx);
+        let shown = self.session.read(cx).key;
+        let one = self.scope.is_some() || self.page.single_environment();
+        (host.machines.iter())
+            .filter(|machine| machine.is_connected() && (!one || machine.key == shown))
+            .map(|machine| machine.key)
+            .collect()
+    }
+
+    /// `scopedSettingsAreMixed`: the machines a change would go to differ in this setting now.
+    pub fn mixed(&self, key: &str, cx: &gpui_kit::App) -> bool {
+        if store::is_client_key(key) {
+            return false;
+        }
+        let host = self.host.read(cx);
+        let value = |machine: &ServerKey| match &host.machine(*machine).server_settings[key] {
+            Value::Null => store::default_of(key),
+            value => value.clone(),
+        };
+        let targets = self.targets(cx);
+        let mut values = targets.iter().map(value);
+        let first = values.next();
+        values.any(|value| Some(&value) != first.as_ref())
+    }
+
+    /// `server.updateSettings` with a raw patch (deep-merged by the server), on every machine in
+    /// scope (`updateScopedSettings`).
     pub fn update_server(&mut self, patch: Value, cx: &mut Context<Self>) {
-        let label = self.session.update(cx, |session, _| {
-            let previous = session.server_settings.clone();
-            if let (Some(settings), Some(patch)) =
-                (session.server_settings.as_object_mut(), patch.as_object())
-            {
-                for (key, value) in patch {
-                    settings.insert(key.clone(), value.clone());
-                }
-            }
-            (previous, session.environment_label().to_owned())
-        });
-        let (previous, label) = label;
-        self.session.update(cx, |session, cx| {
-            session.rpc(
-                "server.updateSettings",
-                json!({ "patch": patch }),
+        let targets = self.targets(cx);
+        if targets.is_empty() {
+            let session = self.session.read(cx);
+            let description = match self.scope {
+                Some(_) => format!(
+                    "Connect {} to save this setting.",
+                    session.environment_label()
+                ),
+                None => "Connect an environment to save this setting.".into(),
+            };
+            crate::toast::show(
+                crate::toast::Toast::new(crate::toast::Kind::Warning, "Setting not saved")
+                    .description(description),
                 cx,
-                move |session, result, cx| {
-                    if let Err(error) = result {
-                        session.server_settings = previous;
-                        crate::toast::show(
-                            crate::toast::Toast::new(
-                                crate::toast::Kind::Error,
-                                "Setting not saved",
-                            )
-                            .description(format!("Could not save on {label}: {error}")),
-                            cx,
-                        );
-                    }
-                },
             );
+            return;
+        }
+        self.save_on(targets, patch, cx, |_, _, _| {});
+    }
+
+    /// Writes a patch to the given machines, shown at once and put back where one refuses it;
+    /// `done` hears whether all of them took it.
+    pub fn save_on(
+        &mut self,
+        targets: Vec<ServerKey>,
+        patch: Value,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
+    ) {
+        let view = cx.weak_entity();
+        let saves = Rc::new(RefCell::new(Saves {
+            pending: targets.len(),
+            // Deferred: the session this answers in is still borrowed.
+            done: Some(Box::new(move |saved, cx| {
+                cx.defer(move |cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        done(view, saved, cx);
+                        cx.notify();
+                    });
+                });
+            })),
+            ..Saves::default()
+        }));
+        self.host.update(cx, |host, cx| {
+            for key in targets {
+                let settings = &mut host.machine_mut(key).server_settings;
+                let previous = settings.clone();
+                if let (Some(settings), Some(patch)) = (settings.as_object_mut(), patch.as_object())
+                {
+                    for (key, value) in patch {
+                        settings.insert(key.clone(), value.clone());
+                    }
+                }
+                let saves = saves.clone();
+                let payload = json!({ "patch": patch });
+                host.rpc_on(
+                    key,
+                    "server.updateSettings",
+                    payload,
+                    cx,
+                    move |host, result, cx| {
+                        if result.is_err() {
+                            host.machine_mut(key).server_settings = previous;
+                        }
+                        let label = host.machine(key).environment_label().to_owned();
+                        saves.borrow_mut().settle(label, result.err(), cx);
+                    },
+                );
+            }
+            cx.notify();
         });
         cx.notify();
     }
@@ -1198,8 +1366,7 @@ impl SettingsView {
     /// or "on [environment]" once one is picked or the page edits one environment.
     fn scope_sentence(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
-        let environment = session.environment_label().to_owned();
-        let on = self.scope_machine || self.page.single_environment();
+        let on = self.scope.is_some() || self.page.single_environment();
         let projects: Vec<(String, String)> = session
             .shell
             .projects
@@ -1221,33 +1388,14 @@ impl SettingsView {
                 .text_color(muted)
                 .child(text)
         };
-        let machine = session.icon();
         let menu = |this: &Self,
                     id: &'static str,
-                    leading: Option<&'static str>,
                     label: String,
                     options: Vec<(String, bool, bool)>,
                     cx: &mut Context<Self>| {
             let menu_id = SharedString::from(id);
             let open = this.open_menu.as_ref() == Some(&menu_id);
-            // `[&_svg]:-mx-0.5` on a `size-3.5` icon.
-            let leading = leading.map(|name| {
-                icon(name, px(14.), theme.muted_foreground)
-                    .ml(px(-2.))
-                    .into_any_element()
-            });
-            let trigger =
-                widgets::outline_button_with(menu_id.clone(), leading, label, false, theme)
-                    .gap_1()
-                    .child(icon(
-                        "chevron-down",
-                        px(14.),
-                        fade(theme.muted_foreground, 0.7),
-                    ))
-                    .on_click(cx.listener({
-                        let menu_id = menu_id.clone();
-                        move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
-                    }));
+            let trigger = scope_trigger(id, None, label, theme, cx);
             let popup = open.then(|| {
                 let rows: Vec<AnyElement> = options
                     .into_iter()
@@ -1265,16 +1413,11 @@ impl SettingsView {
                             let project_ids = project_ids.clone();
                             row.on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_menu = None;
-                                if id == "scope-environment" {
-                                    this.scope_machine = index == 1;
-                                }
-                                if id == "scope-project" {
-                                    this.selected_project = index
-                                        .checked_sub(1)
-                                        .and_then(|at| project_ids.get(at).cloned());
-                                    this.inputs.clear();
-                                    this.scratch.clear();
-                                }
+                                this.selected_project = index
+                                    .checked_sub(1)
+                                    .and_then(|at| project_ids.get(at).cloned());
+                                this.inputs.clear();
+                                this.scratch.clear();
                                 cx.notify();
                             }))
                             .into_any_element()
@@ -1309,11 +1452,6 @@ impl SettingsView {
             let selected = self.selected_project.as_ref() == Some(&id);
             (title, selected, on_projects)
         }));
-        let mut environment_options = Vec::new();
-        if !self.page.single_environment() {
-            environment_options.push(("All environments".to_owned(), !on, true));
-        }
-        environment_options.push((environment.clone(), on, true));
         div()
             .flex()
             .flex_wrap()
@@ -1325,26 +1463,188 @@ impl SettingsView {
             .child(menu(
                 self,
                 "scope-project",
-                None,
                 selected_project.unwrap_or_else(|| "All projects".into()),
                 project_options,
                 cx,
             ))
             .child(word(if on { "on" } else { "across" }))
-            .child(menu(
-                self,
-                "scope-environment",
-                on.then_some(machine),
-                if on {
-                    environment
-                } else {
-                    "All environments".into()
-                },
-                environment_options,
-                cx,
-            ))
+            .child(self.scope_environments(theme, cx))
             .into_any_element()
     }
+
+    /// `EnvironmentScopeMenu`.
+    fn scope_environments(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        const ID: &str = "scope-environment";
+        let host = self.host.read(cx);
+        let single = self.page.single_environment();
+        let picked = (single || self.scope.is_some()).then(|| self.session.read(cx).key);
+        let machines = host.listed_machines();
+        let name = |machine: &Machine| {
+            let shared = (machines.iter())
+                .any(|other| other.key != machine.key && other.saved.label == machine.saved.label);
+            match machine.address().filter(|_| shared) {
+                Some(address) => format!("{} · {address}", machine.saved.label),
+                None => machine.saved.label.clone(),
+            }
+        };
+        let shown = picked.map(|key| host.machine(key));
+        let trigger = scope_trigger(
+            ID,
+            shown.map(Machine::icon),
+            shown.map_or_else(|| "All environments".into(), name),
+            theme,
+            cx,
+        );
+        let mut rows = Vec::new();
+        if self.open_menu.as_deref() == Some(ID) {
+            if !single {
+                rows.push(
+                    crate::menu::radio(
+                        "scope-environment-all",
+                        Some(icon("layers", px(14.), theme.foreground).into_any_element()),
+                        "All environments",
+                        picked.is_none(),
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_menu = None;
+                        this.set_scope(None, cx);
+                    }))
+                    .into_any_element(),
+                );
+                rows.push(crate::menu::separator(theme).into_any_element());
+            }
+            for (index, machine) in machines.iter().enumerate() {
+                if index > 0 && !machine.saved.pinned && machines[index - 1].saved.pinned {
+                    rows.push(crate::menu::separator(theme).into_any_element());
+                }
+                rows.push(scope_environment(
+                    machine,
+                    picked == Some(machine.key),
+                    machines.len() > 1,
+                    theme,
+                    cx,
+                ));
+            }
+        }
+        let popup = (!rows.is_empty()).then(|| {
+            gpui_kit::deferred(
+                div().absolute().top(px(32.)).left_0().child(
+                    crate::menu::surface(theme)
+                        .id("scope-environment-popup")
+                        .occlude()
+                        .w(px(298.))
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.open_menu = None;
+                            cx.notify();
+                        }))
+                        .children(rows),
+                ),
+            )
+            .with_priority(1)
+        });
+        div()
+            .relative()
+            .child(trigger)
+            .children(popup)
+            .into_any_element()
+    }
+}
+
+/// A scope menu's button (`Button variant="outline" size="sm"`).
+fn scope_trigger(
+    id: &'static str,
+    leading: Option<&'static str>,
+    label: String,
+    theme: &Theme,
+    cx: &Context<SettingsView>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    // `[&_svg]:-mx-0.5` on a `size-3.5` icon.
+    let leading = leading.map(|name| {
+        icon(name, px(14.), theme.muted_foreground)
+            .ml(px(-2.))
+            .into_any_element()
+    });
+    widgets::outline_button_with(id, leading, label, false, theme)
+        .gap_1()
+        .child(icon(
+            "chevron-down",
+            px(14.),
+            fade(theme.muted_foreground, 0.7),
+        ))
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(id, cx)))
+}
+
+/// `ScopeOptionLabel`: the machine, its address, "Offline" and its pin.
+fn scope_environment(
+    machine: &Machine,
+    selected: bool,
+    addressed: bool,
+    theme: &Theme,
+    cx: &Context<SettingsView>,
+) -> AnyElement {
+    let key = machine.key;
+    let muted = theme.muted_foreground;
+    let pinned = machine.saved.pinned;
+    let group = SharedString::from(format!("scope-environment-{key}"));
+    let hover = theme.accent;
+    let small = |text: SharedString| {
+        div()
+            .truncate()
+            .text_xs()
+            .line_height(px(16.))
+            .text_color(muted)
+            .child(text)
+    };
+    let address = machine.address().filter(|_| addressed);
+    let content = div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_start()
+        .gap_2()
+        .child(div().flex().h(px(20.)).items_center().child(icon(
+            machine.icon(),
+            px(14.),
+            theme.foreground,
+        )))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().child(machine.saved.label.clone()))
+                .children(address.map(|address| small(address.into()))),
+        );
+    crate::menu::radio_row(group.clone(), content, selected, theme)
+        .group(group.clone())
+        .children((!machine.is_connected()).then(|| small("Offline".into()).flex_none()))
+        .child(
+            div()
+                .id("pin")
+                .flex()
+                .flex_none()
+                .size(px(24.))
+                .items_center()
+                .justify_center()
+                .rounded(RADIUS)
+                .hover(move |style| style.bg(hover))
+                .when(!pinned, |pin| {
+                    pin.opacity(0.)
+                        .group_hover(group, |style| style.opacity(1.))
+                })
+                .child(icon("pin", px(14.), muted))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.host.update(cx, |host, cx| {
+                        host.edit_machine(key, cx, |saved| saved.pinned = !pinned);
+                    });
+                })),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_menu = None;
+            this.set_scope(Some(key), cx);
+        }))
+        .into_any_element()
 }
 
 /// Whether a text field has focus, where `/` must type.

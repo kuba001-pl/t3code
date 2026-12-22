@@ -1,5 +1,4 @@
-//! Environments (`ConnectionsSettings view="environments"`) and Sharing & access
-//! (`view="access"`) for this client's one environment.
+//! Sharing & access (`ConnectionsSettings view="access"`), and what this app's own sessions may do.
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -7,6 +6,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use serde_json::{Value, json};
+use t3_client::t3_protocol::shell::ServerKey;
 
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
@@ -117,179 +117,161 @@ fn base_url(view: &SettingsView, cx: &gpui_kit::App) -> String {
         .unwrap_or_default()
 }
 
-pub fn environments(
-    view: &mut SettingsView,
-    theme: &Theme,
-    _window: &mut Window,
-    cx: &mut Context<SettingsView>,
-) -> Vec<AnyElement> {
-    let label = view.session.read(cx).environment_label().to_owned();
-    let list = view.unfolded.contains("environments-list");
-    let toggle = |id: &'static str, text: &'static str, active: bool| {
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .h(px(24.))
-            .px(px(10.))
-            .rounded(px(6.))
-            .text_sm()
-            .line_height(px(20.))
-            .font_weight(FontWeight::MEDIUM)
-            .cursor_pointer()
-            .when(active, |toggle| {
-                toggle
-                    .bg(crate::diff::header::segmented_active(theme))
-                    .shadow(widgets::shadow_xs(theme))
-                    .text_color(theme.foreground)
-            })
-            .when(!active, |toggle| toggle.text_color(theme.muted_foreground))
-            .child(text)
-    };
-    let header = div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .px_4()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .text_base()
-                        .line_height(px(24.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("Environments"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(2.))
-                        .p(px(2.))
-                        .rounded(px(8.))
-                        .bg(widgets::fade(theme.input, 0.4))
-                        .child(
-                            toggle("environments-map", "Map", !list).on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.unfolded.remove("environments-list");
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(toggle("environments-list-toggle", "List", list).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.unfolded.insert("environments-list".into());
-                                cx.notify();
-                            }),
-                        )),
-                ),
-        )
-        .child(
-            widgets::ghost_button(
-                "add-environment",
-                Some("plus"),
-                Some("Add environment".into()),
-                24.,
-                theme,
-            )
-            .text_color(theme.muted_foreground)
-            .opacity(0.64),
-        );
-    let surface = widgets::fade(theme.background, 0.5);
-    let body = if list {
-        div()
-            .border_t_1()
-            .border_color(widgets::fade(theme.border, 0.6))
-            .child(
-                Row::new(label.clone())
-                    .description("This device · Linked environments is off")
-                    .render(theme),
-            )
-            .into_any_element()
-    } else {
-        div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(41.))
-                    .px_3()
-                    .bg(surface)
-                    .border_b_1()
-                    .border_color(widgets::fade(theme.border, 0.6))
-                    .child(
-                        widgets::field(theme, Some(192.))
-                            .gap_1()
-                            .child(icon(
-                                "search",
-                                px(16.),
-                                widgets::fade(theme.muted_foreground, 0.8),
-                            ))
-                            .child(
-                                div()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Find a machine"),
-                            ),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        widgets::ghost_button("environments-map-help", None, None, 24., theme)
-                            .child(icon(
-                                "circle-question-mark",
-                                px(14.),
-                                theme.muted_foreground,
-                            )),
-                    ),
-            )
-            .child(map_canvas(view, &label, theme, cx))
-            .child(map_footer(view, theme, cx))
-            .child(
-                // The machine list under its count: one row per machine past this one.
-                div()
-                    .px_4()
-                    .pt_3()
-                    .pb(px(45.))
-                    .border_t_1()
-                    .border_color(widgets::fade(theme.border, 0.5))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .child("1 machine"),
-                    ),
-            )
-            .into_any_element()
-    };
-    vec![
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(header)
-            .child(widgets::group(vec![body], theme))
-            .into_any_element(),
-    ]
+/// `GET /api/auth/session` of a machine, read again when its route changes.
+pub(super) fn session_of<'a>(
+    view: &'a SettingsView,
+    key: ServerKey,
+    cx: &gpui_kit::App,
+) -> Option<&'a Load> {
+    view.loaded(&session_key(view, key, cx)?)
 }
 
-/// What this client's credential holds (`GET /api/auth/session`), once known.
-pub(super) fn session_permissions(view: &SettingsView) -> Option<Vec<String>> {
-    match view.loaded("auth-session") {
-        Some(Load::Ready(value)) => value["permissions"]
-            .as_array()
-            .or_else(|| value["scopes"].as_array())
-            .map(|list| {
-                list.iter()
-                    .filter_map(|s| s.as_str().map(str::to_owned))
-                    .collect()
-            }),
-        _ => None,
+fn session_key(view: &SettingsView, key: ServerKey, cx: &gpui_kit::App) -> Option<String> {
+    let route = view.host.read(cx).machine(key).route_in_use()?;
+    Some(format!("auth-session-{key}-{route}"))
+}
+
+/// Asks what this app's credential for a machine holds, once per route it is connected over.
+pub(super) fn load_session(
+    view: &mut SettingsView,
+    key: ServerKey,
+    cx: &mut Context<SettingsView>,
+) {
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+    let Some(id) = session_key(view, key, cx).filter(|id| !view.data.contains_key(id)) else {
+        return;
+    };
+    let Some((base, token)) = view.host.read(cx).machine(key).media().cloned() else {
+        return;
+    };
+    view.data.insert(id.clone(), Load::Loading);
+    let request =
+        crate::bridge::spawn(
+            async move { t3_client::http::auth_session(&base, &token).await.ok() },
+        );
+    cx.spawn(async move |this, cx| {
+        let state = request.await.flatten();
+        let state = state.and_then(|state| serde_json::to_value(state).ok());
+        let failed = state.is_none();
+        let answer = state.map_or_else(|| Load::Failed(String::new()), Load::Ready);
+        let shown = this.update(cx, |this, cx| {
+            this.data.insert(id.clone(), answer);
+            cx.notify();
+        });
+        if failed && shown.is_ok() {
+            cx.background_executor().timer(RETRY).await;
+            let _ = this.update(cx, |this, cx| {
+                this.data.remove(&id);
+                cx.notify();
+            });
+        }
+    })
+    .detach();
+}
+
+/// `sessionGrantsScope`: servers from before the finer scopes granted them with a broader one.
+pub(super) fn grants(session: &Value, scope: &str) -> bool {
+    let has = |list: &Value, scope: &str| {
+        (list.as_array()).is_some_and(|held| held.iter().any(|held| held == scope))
+    };
+    if session["authenticated"] != Value::Bool(true) {
+        return false;
     }
+    if session["permissions"].is_array() {
+        return has(&session["permissions"], scope);
+    }
+    if has(&session["scopes"], scope) {
+        return true;
+    }
+    if !session["auth"]["serverUpdateScope"].is_null() {
+        return false;
+    }
+    let parent = match scope {
+        "filesystem:read" | "diagnostics:read" => "orchestration:read",
+        "settings:write"
+        | "providers:manage"
+        | "environment:maintain"
+        | "preview:operate"
+        | "source-control:write"
+        | "filesystem:write" => "orchestration:operate",
+        "terminal:read" => "terminal:operate",
+        _ => return false,
+    };
+    has(&session["scopes"], parent)
+}
+
+/// The scopes this app holds on the machine the page shows, which are all it may hand out.
+pub(super) fn held_scopes(view: &SettingsView, cx: &gpui_kit::App) -> Vec<String> {
+    let Some(Load::Ready(session)) = session_of(view, view.session.read(cx).key, cx) else {
+        return Vec::new();
+    };
+    let held = SCOPES.iter().filter(|(scope, ..)| grants(session, scope));
+    held.map(|(scope, ..)| (*scope).to_owned()).collect()
+}
+
+/// `SessionPermissions`: what this app may do on a machine.
+pub(super) fn permissions(
+    view: &mut SettingsView,
+    key: ServerKey,
+    route_context: bool,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    load_session(view, key, cx);
+    let muted = theme.muted_foreground;
+    let connected = view.host.read(cx).machine(key).is_connected();
+    let session = session_of(view, key, cx).filter(|_| connected);
+    let panel = div().py_3().text_xs().line_height(px(16.));
+    let session = match session {
+        Some(Load::Ready(session)) if session["authenticated"] == Value::Bool(true) => session,
+        state => {
+            let message = match state {
+                _ if !connected => {
+                    "Connect to this environment to view this session’s permissions."
+                }
+                Some(Load::Ready(_)) => {
+                    "This environment did not accept your session. Reconnect to try again."
+                }
+                Some(Load::Failed(_)) => {
+                    "Could not verify your permissions. Retrying automatically."
+                }
+                _ => "Checking permissions…",
+            };
+            return panel.text_color(muted).child(message).into_any_element();
+        }
+    };
+    let note = if route_context {
+        "These permissions apply to your active route. Other routes may have different permissions."
+    } else {
+        "These permissions apply to this client’s current connection."
+    };
+    let scopes = SCOPES.iter().map(|(scope, title, _)| {
+        let state = if grants(session, scope) {
+            "Allowed"
+        } else {
+            "Not granted"
+        };
+        div()
+            .flex()
+            .justify_between()
+            .gap_3()
+            .child(div().text_color(theme.foreground).child(*title))
+            .child(div().flex_none().text_color(muted).child(state))
+    });
+    panel
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(div().text_color(muted).child(note))
+        .child(
+            div()
+                .grid()
+                .grid_cols(2)
+                .gap_x_6()
+                .gap_y_2()
+                .children(scopes),
+        )
+        .into_any_element()
 }
 
 pub fn access(
@@ -311,7 +293,7 @@ pub fn access(
         .ok()
         .filter(|url| url.scheme() == "https" || crate::environments::is_loopback(url))
         .map(|_| mcp_url);
-    let permissions = session_permissions(view);
+    let key = session.key;
     let copy = |id: &'static str, label: &'static str, text: String| {
         widgets::outline_button(id, None, label, false, theme).on_click(move |_, _, cx| {
             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
@@ -322,29 +304,7 @@ pub fn access(
         })
     };
     let open = view.unfolded.contains("access-permissions");
-    let permission_grid = div()
-        .grid()
-        .grid_cols(2)
-        .gap_x_6()
-        .gap_y_2()
-        .px_4()
-        .pb_3()
-        .children(SCOPES.iter().map(|(scope, title, _)| {
-            let allowed = permissions
-                .as_ref()
-                .is_none_or(|granted| granted.iter().any(|granted| granted == scope));
-            div()
-                .flex()
-                .justify_between()
-                .text_xs()
-                .line_height(px(16.))
-                .child(div().text_color(theme.foreground).child(*title))
-                .child(div().text_color(theme.muted_foreground).child(if allowed {
-                    "Allowed"
-                } else {
-                    "Not allowed"
-                }))
-        }));
+    let permissions = open.then(|| permissions(view, key, false, theme, cx));
     let mut rows = vec![
         Row::new("Version")
             .description(format!("{version} · {base}"))
@@ -382,18 +342,7 @@ pub fn access(
                         theme.muted_foreground,
                     )),
             )
-            .when(open, |details| {
-                details
-                    .child(
-                        div()
-                            .px_4()
-                            .pb_3()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("These permissions apply to this client’s current connection."),
-                    )
-                    .child(permission_grid)
-            })
+            .children(permissions.map(|panel| div().px_4().child(panel)))
             .into_any_element(),
     ];
     if let Some(mcp_url) = mcp_url {
@@ -723,24 +672,10 @@ fn tick_pairing_links(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         return;
     };
     let rows_shown = view.unfolded.contains("access-clients") || view.scratch.contains_key(NEWEST);
-    if !rows_shown
-        || visible_pairing_links(value).next().is_none()
-        || view.scratch.contains_key(TICK)
-    {
+    if !rows_shown || visible_pairing_links(value).next().is_none() {
         return;
     }
-    view.scratch.insert(TICK.into(), Value::Bool(true));
-    let wait = 1000 - crate::time::now_ms().rem_euclid(1000) as u64;
-    cx.spawn(async move |this, cx| {
-        cx.background_executor()
-            .timer(std::time::Duration::from_millis(wait))
-            .await;
-        let _ = this.update(cx, |this, cx| {
-            this.scratch.remove(TICK);
-            cx.notify();
-        });
-    })
-    .detach();
+    super::tick(view, TICK, cx);
 }
 
 /// `useCopyToClipboard`: "Copied" with a check for two seconds.
@@ -1100,464 +1035,4 @@ fn access_rows(
         );
     }
     rows
-}
-
-/// The map's view: `scale` relative to the fit, then `x`/`y` in canvas pixels (`FleetViewTransform`).
-#[derive(Clone, Copy)]
-struct MapView {
-    scale: f32,
-    x: f32,
-    y: f32,
-}
-
-const MAP_VIEW: &str = "environments-map-view";
-/// The canvas the fitted scene below is laid out in, and the web's fit scale for one machine.
-const MAP_WIDTH: f32 = 816.;
-const MAP_HEIGHT: f32 = 180.;
-const FIT_SCALE: f32 = 1.15;
-
-fn map_view(view: &SettingsView) -> Option<MapView> {
-    let held = view.scratch.get(MAP_VIEW)?;
-    Some(MapView {
-        scale: held["scale"].as_f64()? as f32,
-        x: held["x"].as_f64()? as f32,
-        y: held["y"].as_f64()? as f32,
-    })
-}
-
-const MAP_DRAG: &str = "environments-map-drag";
-
-/// A pan in progress: where the press was (window px), the view then, and whether it has moved
-/// past the web's 4px slop.
-#[derive(Clone, Copy)]
-struct MapDrag {
-    x: f32,
-    y: f32,
-    origin: MapView,
-    moved: bool,
-}
-
-fn map_drag(view: &SettingsView) -> Option<MapDrag> {
-    let drag = view.scratch.get(MAP_DRAG)?;
-    let number = |key: &str| drag[key].as_f64().map(|value| value as f32);
-    Some(MapDrag {
-        x: number("x")?,
-        y: number("y")?,
-        origin: MapView {
-            scale: number("scale")?,
-            x: number("ox")?,
-            y: number("oy")?,
-        },
-        moved: drag["moved"].as_bool()?,
-    })
-}
-
-fn put_drag(view: &mut SettingsView, drag: MapDrag) {
-    view.scratch.insert(
-        MAP_DRAG.into(),
-        json!({
-            "x": drag.x, "y": drag.y, "scale": drag.origin.scale,
-            "ox": drag.origin.x, "oy": drag.origin.y, "moved": drag.moved,
-        }),
-    );
-}
-
-/// `onPointerMove` while panning: nothing until the pointer leaves the 4px slop, then the view
-/// follows it. No bounds, like the web.
-fn drag_to(view: &mut SettingsView, x: f32, y: f32, cx: &mut Context<SettingsView>) {
-    let Some(mut drag) = map_drag(view) else {
-        return;
-    };
-    let (dx, dy) = (x - drag.x, y - drag.y);
-    if !drag.moved && dx.hypot(dy) < 4. {
-        return;
-    }
-    if !drag.moved {
-        drag.moved = true;
-        put_drag(view, drag);
-    }
-    view.scratch.insert(
-        MAP_VIEW.into(),
-        json!({
-            "scale": drag.origin.scale,
-            "x": drag.origin.x + dx,
-            "y": drag.origin.y + dy,
-        }),
-    );
-    cx.notify();
-}
-
-fn end_drag(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
-    if view.scratch.remove(MAP_DRAG).is_some() {
-        cx.notify();
-    }
-}
-
-/// `zoomFleetView` about the canvas center, within the web's 0.3x to 2x.
-fn zoom_map(view: &mut SettingsView, factor: f32, cx: &mut Context<SettingsView>) {
-    let shown = map_view(view).unwrap_or(MapView {
-        scale: 1.,
-        x: 0.,
-        y: 0.,
-    });
-    let scale = (shown.scale * factor).clamp(0.3 / FIT_SCALE, 2. / FIT_SCALE);
-    let factor = scale / shown.scale;
-    let (ax, ay) = (MAP_WIDTH / 2., MAP_HEIGHT / 2.);
-    view.scratch.insert(
-        MAP_VIEW.into(),
-        json!({
-            "scale": scale,
-            "x": ax - (ax - shown.x) * factor,
-            "y": ay - (ay - shown.y) * factor,
-        }),
-    );
-    cx.notify();
-}
-
-/// `FleetScene` for this app and its one environment, drawn through the view.
-fn map_canvas(
-    view: &SettingsView,
-    label: &str,
-    theme: &Theme,
-    cx: &mut Context<SettingsView>,
-) -> AnyElement {
-    let machine_icon = view.session.read(cx).icon();
-    let shown = map_view(view).unwrap_or(MapView {
-        scale: 1.,
-        x: 0.,
-        y: 0.,
-    });
-    let s = shown.scale;
-    let at = |x: f32, y: f32| (px(x * s + shown.x), px(y * s + shown.y));
-    let n = |value: f32| px(value * s);
-    let link = gpui_kit::Hsla::from(gpui_kit::rgb(0x00_bc_7c));
-    let place = |x: f32, y: f32| {
-        let (left, top) = at(x, y);
-        div().absolute().left(left).top(top)
-    };
-    let group_label = |x: f32, text: &'static str| {
-        place(x, 43.)
-            .text_size(n(12.65))
-            .line_height(n(18.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.muted_foreground)
-            .child(text)
-    };
-    let dot = widgets::fade(theme.border, 0.7);
-    let drag = map_drag(view);
-    let dragging = drag.is_some_and(|drag| drag.moved);
-    let entity = cx.entity();
-    let dots = gpui_kit::canvas(
-        |_, _, _| (),
-        move |bounds, (), window, _| {
-            // Pointer capture: while a pan is held, moves and the release anywhere in the window
-            // belong to it. Registered only then, so an idle map adds no listeners.
-            if drag.is_some() {
-                let mover = entity.clone();
-                window.on_mouse_event(move |event: &gpui_kit::MouseMoveEvent, phase, _, cx| {
-                    if phase != gpui_kit::DispatchPhase::Capture {
-                        return;
-                    }
-                    if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
-                        mover.update(cx, end_drag);
-                        return;
-                    }
-                    let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
-                    mover.update(cx, |view, cx| drag_to(view, x, y, cx));
-                });
-                let ender = entity.clone();
-                window.on_mouse_event(move |_: &gpui_kit::MouseUpEvent, phase, _, cx| {
-                    if phase == gpui_kit::DispatchPhase::Capture {
-                        ender.update(cx, end_drag);
-                    }
-                });
-            }
-            let step = 27.6 * s;
-            if step < 4. {
-                return;
-            }
-            let first = |phase: f32, offset: f32| {
-                let start = phase * s + offset;
-                start - (start / step).floor() * step
-            };
-            let (x0, y0) = (first(19.7, shown.x), first(2., shown.y));
-            let width = f32::from(bounds.size.width);
-            let height = f32::from(bounds.size.height);
-            let mut y = y0;
-            while y < height {
-                let mut x = x0;
-                while x < width {
-                    window.paint_quad(
-                        gpui_kit::fill(
-                            gpui_kit::Bounds {
-                                origin: gpui_kit::point(
-                                    bounds.origin.x + px(x - 1.),
-                                    bounds.origin.y + px(y - 1.),
-                                ),
-                                size: gpui_kit::size(px(2.), px(2.)),
-                            },
-                            dot,
-                        )
-                        .corner_radii(px(1.)),
-                    );
-                    x += step;
-                }
-                y += step;
-            }
-        },
-    )
-    .absolute()
-    .inset_0();
-    // A node (`data-fleet-item`) is a button: a press there never starts a pan.
-    let node = |element: gpui_kit::Div| {
-        element
-            .cursor_pointer()
-            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-    };
-    let machine = node(place(520., 75.))
-        .flex()
-        .items_center()
-        .gap(n(8.))
-        .w(n(207.))
-        .h(n(64.))
-        .px(n(12.))
-        .rounded(n(8.))
-        .border_1()
-        .border_color(theme.foreground.opacity(0.2))
-        .bg(theme.card)
-        .child(
-            div()
-                .relative()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(n(28.))
-                .rounded(n(6.))
-                .bg(theme.foreground.opacity(0.031))
-                .child(icon(machine_icon, n(16.), theme.foreground))
-                .child(
-                    div()
-                        .absolute()
-                        .right(n(-4.))
-                        .bottom(n(-4.))
-                        .size(n(12.))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(theme.card)
-                        .bg(gpui_kit::rgb(0x00_bc_7d)),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(n(13.8))
-                        .line_height(n(18.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(label.to_owned()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(n(12.65))
-                        .line_height(n(18.))
-                        .text_color(theme.muted_foreground)
-                        .child("Linked environments is off"),
-                ),
-        );
-    div()
-        .id("environments-map-canvas")
-        .relative()
-        .h(px(MAP_HEIGHT))
-        .overflow_hidden()
-        .bg(widgets::fade(theme.background, 0.5))
-        .child(dots)
-        .child(group_label(89., "This app"))
-        .child(group_label(520., "Environments"))
-        // The link between this app and its environment.
-        .child(place(259., 107.).w(n(261.)).h(n(2.)).bg(link.opacity(0.7)))
-        .child(
-            place(385., 96.5)
-                .flex()
-                .items_center()
-                .h(n(22.))
-                .px(n(16.))
-                .rounded_full()
-                .border_1()
-                .border_color(link.opacity(0.7))
-                .bg(theme.background)
-                .text_size(n(12.65))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.foreground)
-                .child("This device"),
-        )
-        .child(
-            node(place(89., 82.))
-                .flex()
-                .items_center()
-                .gap(n(9.))
-                .w(n(170.))
-                .h(n(51.))
-                .px(n(18.))
-                .rounded_full()
-                .border_1()
-                .border_color(theme.foreground.opacity(0.251))
-                .bg(theme.card)
-                .child(icon("app-window", n(18.), theme.foreground))
-                .child(
-                    div()
-                        .text_size(n(13.8))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("This app"),
-                ),
-        )
-        .child(machine)
-        // `cursor-grab`, `cursor-grabbing` while panning; a press on empty canvas starts a pan.
-        .cursor(if dragging {
-            gpui_kit::CursorStyle::ClosedHand
-        } else {
-            gpui_kit::CursorStyle::OpenHand
-        })
-        .on_mouse_down(
-            gpui_kit::MouseButton::Left,
-            cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
-                let origin = map_view(this).unwrap_or(MapView {
-                    scale: 1.,
-                    x: 0.,
-                    y: 0.,
-                });
-                put_drag(
-                    this,
-                    MapDrag {
-                        x: f32::from(event.position.x),
-                        y: f32::from(event.position.y),
-                        origin,
-                        moved: false,
-                    },
-                );
-                cx.notify();
-            }),
-        )
-        // A pinch or Ctrl + wheel zooms the map; plain scrolling stays the page's.
-        .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
-            if !event.modifiers.control {
-                return;
-            }
-            let dy = f32::from(event.delta.pixel_delta(px(20.)).y);
-            zoom_map(this, (dy * 0.01).exp(), cx);
-            cx.stop_propagation();
-        }))
-        .into_any_element()
-}
-
-/// `FleetLegend` and the zoom buttons under the canvas.
-fn map_footer(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> AnyElement {
-    let muted = theme.muted_foreground.opacity(0.6);
-    let line = |width: f32, color: gpui_kit::Hsla| {
-        div().w(px(18.)).h(px(width)).bg(color).into_any_element()
-    };
-    let dashed = div()
-        .flex()
-        .w(px(18.))
-        .gap(px(4.))
-        .children((0..3).map(|_| div().w(px(4.)).h(px(1.25)).bg(muted)))
-        .into_any_element();
-    let entry = |sample: AnyElement, text: &'static str| {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .child(sample)
-            .child(text)
-    };
-    let held = map_view(view).is_some_and(|shown| {
-        (shown.scale - 1.).abs() > f32::EPSILON || shown.x != 0. || shown.y != 0.
-    });
-    let control = |id: &'static str, name: &'static str, enabled: bool| {
-        let hover = theme.accent;
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(24.))
-            .rounded(px(6.))
-            .when(!enabled, |button| button.opacity(0.64))
-            .when(enabled, |button| {
-                button.cursor_pointer().hover(move |style| style.bg(hover))
-            })
-            .child(icon(name, px(14.), theme.muted_foreground))
-    };
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .h(px(39.))
-        .px_3()
-        .bg(widgets::fade(theme.background, 0.5))
-        .border_t_1()
-        .border_color(widgets::fade(theme.border, 0.5))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(px(11.))
-                .text_color(theme.muted_foreground)
-                .child(entry(line(2., gpui_kit::rgb(0x00_bc_7c).into()), "In use"))
-                .child(entry(line(1.25, muted), "Standby"))
-                .child(entry(dashed, "Offline"))
-                .child(entry(
-                    gpui_kit::svg()
-                        .path("icons/legend-link.svg")
-                        .w(px(22.))
-                        .h(px(6.))
-                        .text_color(theme.foreground.opacity(0.7))
-                        .into_any_element(),
-                    "Link",
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_1()
-                .p(px(2.))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(widgets::fade(theme.border, 0.6))
-                .bg(theme.popover.opacity(0.9))
-                .shadow(widgets::shadow_xs(theme))
-                .child(
-                    control("environments-map-zoom-out", "minus", true)
-                        .on_click(cx.listener(|this, _, _, cx| zoom_map(this, 0.8, cx))),
-                )
-                .child(
-                    control("environments-map-zoom-in", "plus", true)
-                        .on_click(cx.listener(|this, _, _, cx| zoom_map(this, 1.25, cx))),
-                )
-                .child(
-                    control("environments-map-fit", "maximize", held).when(held, |button| {
-                        button.on_click(cx.listener(|this, _, _, cx| {
-                            this.scratch.remove(MAP_VIEW);
-                            cx.notify();
-                        }))
-                    }),
-                ),
-        )
-        .into_any_element()
 }

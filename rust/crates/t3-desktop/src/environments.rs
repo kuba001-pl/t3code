@@ -124,7 +124,7 @@ impl SavedEnvironment {
     }
 }
 
-fn same_address(a: &str, b: &str) -> bool {
+pub fn same_address(a: &str, b: &str) -> bool {
     a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 

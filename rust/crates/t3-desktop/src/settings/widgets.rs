@@ -342,6 +342,27 @@ pub fn switch(
         )
 }
 
+/// `Switch mixed`: the thumb rests halfway on the off track.
+pub fn mixed_switch(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
+    let thumb = if theme.is_dark() {
+        theme.muted_foreground
+    } else {
+        theme.background
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(30.))
+        .h(px(18.))
+        .rounded_full()
+        .bg(theme.input)
+        .cursor_pointer()
+        .child(div().size(px(14.)).rounded_full().bg(fade(thumb, 0.7)))
+}
+
 /// The bordered field look shared by select triggers, inputs and outline buttons.
 pub fn field_bg(theme: &Theme) -> Hsla {
     if theme.is_dark() {

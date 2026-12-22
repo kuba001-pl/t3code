@@ -97,10 +97,13 @@ pub fn iso_from_ms(ms: i64) -> String {
     )
 }
 
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+pub fn unix_ms(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+pub fn now_ms() -> i64 {
+    unix_ms(SystemTime::now())
 }
 
 /// The wait until the clock's next multiple of `every` milliseconds. Views that count on the clock

@@ -144,6 +144,28 @@ impl Machine {
         &self.saved.label
     }
 
+    pub fn server_version(&self) -> Option<&str> {
+        self.server_config["environment"]["serverVersion"].as_str()
+    }
+
+    /// The address in use while connected.
+    pub fn route_in_use(&self) -> Option<&Url> {
+        match &self.status {
+            ConnectionStatus::Connected { route, .. } => Some(route),
+            _ => None,
+        }
+    }
+
+    /// Whether this address refused the credential saved for it on the last attempt.
+    pub fn is_refused(&self, url: &str) -> bool {
+        match &self.status {
+            ConnectionStatus::Connected { refused, .. } => {
+                (refused.iter()).any(|route| environments::same_address(route.as_str(), url))
+            }
+            _ => false,
+        }
+    }
+
     /// `resolveEnvironmentMachineKind`: the picked icon, else the detected kind of machine.
     pub fn kind(&self) -> &str {
         let detected = &self.server_config["environment"]["platform"]["machine"];
@@ -163,6 +185,16 @@ impl Machine {
         let used = self.media.as_ref().map(|(base, _)| base.to_string());
         used.or_else(|| Some(self.saved.routes.first()?.url.clone()))
             .map(Into::into)
+    }
+
+    /// The host and port of [`Self::server_url`].
+    pub fn address(&self) -> Option<String> {
+        let url = Url::parse(&self.server_url()?).ok()?;
+        let host = url.host_str()?;
+        Some(match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        })
     }
 
     /// Whether the server runs on this computer, so it can read the paths this app sees.
@@ -330,6 +362,13 @@ impl Session {
             .find(|machine| machine.saved.is_loopback())
             .or_else(|| on.next())
             .map_or(&*self.no_machine, Rc::as_ref)
+    }
+
+    /// Every machine, pinned ones first.
+    pub fn listed_machines(&self) -> Vec<&Machine> {
+        let mut machines: Vec<&Machine> = self.machines.iter().map(Rc::as_ref).collect();
+        machines.sort_by_key(|machine| !machine.saved.pinned);
+        machines
     }
 
     pub fn has_several_machines(&self) -> bool {
