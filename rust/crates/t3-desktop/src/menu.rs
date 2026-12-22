@@ -68,7 +68,15 @@ pub fn surface(theme: &Theme) -> Div {
 
 /// `MenuItem`: `min-h-7 px-2 py-1 gap-2 rounded-sm text-sm`, accent on hover.
 pub fn row(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
-    let hover = theme.accent;
+    row_over(id, theme.accent, theme.foreground)
+}
+
+/// `MenuItem variant="destructive"`.
+pub fn danger_row(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
+    row_over(id, theme.destructive.opacity(0.1), theme.error_foreground)
+}
+
+fn row_over(id: impl Into<ElementId>, hover: Hsla, text: Hsla) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -81,7 +89,7 @@ pub fn row(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .cursor_pointer()
         .text_sm()
         .line_height(px(20.))
-        .text_color(theme.foreground)
+        .text_color(text)
         .hover(move |style| style.bg(hover))
 }
 

@@ -538,21 +538,22 @@ fn menu_popup(
     let key = machine.key;
     let icons = icon_menu(view, machine, theme, cx);
     let ink = widgets::fade(theme.muted_foreground, 0.8);
-    let item = |glyph: Option<&'static str>, label: &'static str, pick: Pick| {
-        menu::row(label, theme)
-            .children(glyph.map(|name| icon(name, px(16.), ink).mx(px(-2.))))
-            .child(label)
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if *hovered && this.submenus.open.is_some() {
-                    this.submenus.close();
-                    cx.notify();
-                }
-            }))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_menu = None;
-                pick(this, key, cx);
+    let act = |row: Stateful<Div>, pick: Pick| {
+        row.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            if *hovered && this.submenus.open.is_some() {
+                this.submenus.close();
                 cx.notify();
-            }))
+            }
+        }))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_menu = None;
+            pick(this, key, cx);
+            cx.notify();
+        }))
+    };
+    let item = |glyph: Option<&'static str>, label: &'static str, pick: Pick| {
+        let glyph = glyph.map(|name| icon(name, px(16.), ink).mx(px(-2.)));
+        act(menu::row(label, theme).children(glyph).child(label), pick)
     };
     let pinned = machine.saved.pinned;
     let routes_open = view.unfolded.contains(&format!("env-routes-{key}"));
@@ -581,10 +582,11 @@ fn menu_popup(
             }
         })
     });
-    let red = theme.destructive.opacity(0.1);
-    let remove = item(None, "Remove from this device…", confirm_remove)
-        .text_color(theme.error_foreground)
-        .hover(move |style| style.bg(red));
+    let remove = "Remove from this device…";
+    let remove = act(
+        menu::danger_row(remove, theme).child(remove),
+        confirm_remove,
+    );
     gpui_kit::deferred(
         div().absolute().top(px(28.)).right_0().child(
             menu::surface(theme)
@@ -1113,8 +1115,6 @@ pub(super) fn add_dialog(
         .flex()
         .items_start()
         .gap_3()
-        .w(gpui_kit::relative(0.5))
-        .mr(px(6.))
         .min_h(px(96.))
         .p(px(16.))
         .rounded(px(10.))
@@ -1156,9 +1156,9 @@ pub(super) fn add_dialog(
                 ),
         );
     let error = Some(dialogs::text(view, ERROR)).filter(|error| !error.is_empty());
-    let submit = widgets::outline_button_with(
+    let submit = widgets::outline_button(
         "add-environment-submit",
-        Some(icon("plus", px(14.), theme.foreground).into_any_element()),
+        Some("plus"),
         match (busy, &route_of) {
             (true, _) => "Adding…",
             (_, Some(_)) => "Add route",
@@ -1197,7 +1197,6 @@ pub(super) fn add_dialog(
                 )
                 .child(
                     div()
-                        .mt_1()
                         .text_size(px(11.))
                         .line_height(px(16.))
                         .text_color(theme.muted_foreground)
@@ -1229,7 +1228,14 @@ pub(super) fn add_dialog(
         .px_6()
         .pt_1()
         .pb_6()
-        .child(mode)
+        // `sm:grid-cols-2`, with one way to add a machine.
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .child(div().flex_1().child(mode))
+                .child(div().flex_1()),
+        )
         .child(fields)
         .into_any_element();
     let header = wizard::header(&title, Some(description.into_any_element()), None, theme);
