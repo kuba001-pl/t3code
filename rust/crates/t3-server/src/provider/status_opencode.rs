@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::opencode_server::{self, Conn, Launch, location};
 use super::opencode1_server::{self, CallError, Client};
-use super::status::{PROBE_ENV, compatibility_advisory, parse_version};
+use super::status::{PROBE_ENV, parse_version};
 
 /// `OPENCODE_2_CATALOG_SETTLE_TIMEOUT_MS`.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -408,19 +408,8 @@ fn is_local(server_url: &str) -> bool {
     })
 }
 
-/// `brokenVersionDetail`.
 pub fn broken_version(version: &str) -> Option<String> {
-    let advisory = compatibility_advisory("opencode", Some(version))?;
-    if advisory["status"] != "broken" {
-        return None;
-    }
-    let target = advisory["recommendedVersion"]
-        .as_str()
-        .or(advisory["recommendedRange"].as_str())
-        .unwrap_or("a newer version");
-    Some(format!(
-        "OpenCode {version} does not work with this T3 Code release. Update OpenCode to {target}, then retry."
-    ))
+    super::status::broken_version("opencode", "OpenCode", version)
 }
 
 fn unusable(config: &Value, installed: bool, version: Option<&str>, message: &str) -> Value {

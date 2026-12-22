@@ -1049,6 +1049,12 @@ pub(crate) async fn open_session(
         )));
     }
     let initialized = initialized?;
+    if let Some(broken) = agent_version(&initialized)
+        .and_then(|version| super::status::broken_version("codex", "Codex", version))
+    {
+        client.kill().await;
+        return Err(ProviderError::Known(broken));
+    }
     client.notify("initialized", Value::Null).await?;
     let now = now_iso();
     let provider_session_id = super::session_id_for("codex", instance_id, "");
@@ -3120,13 +3126,19 @@ fn external(key: &str, text: &Value) -> String {
     format!("<external_{key}>{text}</external_{key}>")
 }
 
-/// `compactionKeepsAdditionalContext`, by the version in the app-server's user agent.
+/// The version in the app-server's user agent.
+fn agent_version(initialized: &Value) -> Option<&str> {
+    initialized["userAgent"]
+        .as_str()?
+        .split_once('/')?
+        .1
+        .split_whitespace()
+        .next()
+}
+
+/// `compactionKeepsAdditionalContext`, by the app-server's version.
 fn keeps_context(initialized: &Value) -> bool {
-    let version = initialized["userAgent"]
-        .as_str()
-        .and_then(|agent| agent.split_once('/'))
-        .map(|(_, rest)| rest.split_whitespace().next().unwrap_or_default());
-    let mut parts = version
+    let mut parts = agent_version(initialized)
         .unwrap_or_default()
         .split('.')
         .map(str::parse::<u32>);

@@ -1489,6 +1489,17 @@ pub fn decide_message_dispatch(
             } => decide_steer(connection, command, &target, force_restart, live_sessions),
         };
     }
+    // A steer whose run already ended still keeps its place in the queue.
+    if let Some(source) = command
+        .extra
+        .get("steerFollowUpOfRunId")
+        .and_then(Value::as_str)
+        && let Some(ended) = super::mutations::runs(connection, thread_id)?
+            .into_iter()
+            .find(|run| str_field(run, "id") == Some(source))
+    {
+        return decide_queue_message(connection, command, &ended, None, settings);
+    }
     // A scheduled fresh run is a side conversation, so it does not drop the fork's context.
     let fresh_supersedes = command.extra.get("freshContext") == Some(&json!(true))
         && command
@@ -2145,13 +2156,33 @@ fn decide_queue_message(
         && queued
             .iter()
             .any(|run| run.get("queueHeld") == Some(&json!(true)));
+    // A restart cancels its run; nobody knows whether the provider read the steer, so a person
+    // decides.
+    let queue_held = queue_held
+        || (steer_follow_up_of_active && str_field(active, "status") == Some("cancelled"));
+    let position = |run: &Value| {
+        run["queuePosition"]
+            .as_i64()
+            .unwrap_or_else(|| run["ordinal"].as_i64().unwrap_or_default())
+    };
+    let follow_up_after = command
+        .extra
+        .get("steerFollowUpAfterRunOrdinal")
+        .and_then(Value::as_i64);
+    let earlier_steers = match follow_up_after {
+        Some(_) => earlier_message_ids(connection, thread_id, &command.message_id).map_err(sql)?,
+        None => Vec::new(),
+    };
     let queue_position = queued
         .iter()
-        .map(|run| {
-            run["queuePosition"]
-                .as_i64()
-                .unwrap_or_else(|| run["ordinal"].as_i64().unwrap_or_default())
+        .filter(|run| {
+            follow_up_after.is_none_or(|after| {
+                run["ordinal"].as_i64().unwrap_or_default() <= after
+                    || str_field(run, "userMessageId")
+                        .is_some_and(|id| earlier_steers.iter().any(|earlier| earlier == id))
+            })
         })
+        .map(position)
         .fold(0, i64::max)
         + 1;
     let mut run = json!({
@@ -2258,8 +2289,22 @@ fn decide_queue_message(
             .instance(Some(&instance_id)),
         );
     }
+    events.push(tag(Event::new(thread_id, "run.created", &now, run)));
+    if follow_up_after.is_some() {
+        for behind in queued.iter().filter(|run| position(run) >= queue_position) {
+            let mut moved = behind.clone();
+            if released && moved.get("queueHeld") == Some(&json!(true)) {
+                moved["queueHeld"] = json!(false);
+            }
+            moved["queuePosition"] = json!(position(behind) + 1);
+            events.push(
+                Event::new(thread_id, "run.updated", &now, moved)
+                    .run(str_field(behind, "id"))
+                    .instance(str_field(behind, "providerInstanceId")),
+            );
+        }
+    }
     events.extend([
-        tag(Event::new(thread_id, "run.created", &now, run)),
         tag(Event::new(
             thread_id,
             "run-attempt.created",
@@ -2345,6 +2390,26 @@ fn decide_queue_message(
         events,
         effects: preamble_effects,
     })
+}
+
+/// Messages before this one on the timeline: declined steers have newer runs but keep their place.
+fn earlier_message_ids(
+    connection: &Connection,
+    thread_id: &str,
+    message_id: &str,
+) -> rusqlite::Result<Vec<String>> {
+    connection
+        .prepare(
+            "SELECT json_extract(payload_json, '$.messageId')
+             FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type = 'user_message' AND ordinal < (
+               SELECT ordinal FROM orchestration_v2_projection_turn_items
+               WHERE turn_item_id = ?2)",
+        )?
+        .query_map([thread_id, &ids::user_turn_item(message_id)], |row| {
+            row.get(0)
+        })?
+        .collect()
 }
 
 pub type SystemWrite = (Vec<Event>, Vec<Effect>);

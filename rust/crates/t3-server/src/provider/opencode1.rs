@@ -326,6 +326,9 @@ impl Session {
         opening: &RunStartContext,
         id: &str,
     ) -> Result<Arc<Self>, ProviderError> {
+        if let Some(broken) = providers.status.refuse_broken(opening.instance_id()).await {
+            return Err(ProviderError::Known(broken));
+        }
         let connection = server::connect(launch, &opening.cwd)
             .await
             .map_err(failed)?;

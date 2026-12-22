@@ -46,6 +46,7 @@ impl Orchestrator {
             .await?;
         self.reconcile(worker::Trigger::Startup).await;
         self.recover_delegated_tasks().await;
+        self.recover_unread_steers().await;
         tokio::spawn(worker::run(self.clone()));
         tokio::spawn(self.clone().react_to_delegation());
         if let Some(mut requests) = self.providers.continuations.take_receiver() {
@@ -372,10 +373,18 @@ impl Orchestrator {
         ) {
             let command = serde_json::from_value::<Command>(payload)
                 .map_err(|error| CommitError::Invalid(error.to_string()))?;
-            if let Command::MessageDispatch(message) = &command {
-                // The run-end start can lag behind a new send; start the queue first.
-                self.start_next_queued_run(&message.thread_id).await;
+            let Command::MessageDispatch(message) = &command else {
+                return self.dispatch(command).await;
+            };
+            let thread_id = message.thread_id.clone();
+            // A steer follow-up takes its place first and starts the queue after it commits.
+            if message.extra.contains_key("steerFollowUpOfRunId") {
+                let sequence = self.dispatch(command).await?;
+                self.start_queued_run(&thread_id, None).await;
+                return Ok(sequence);
             }
+            // The run-end start can lag behind a new send; start the queue first.
+            self.start_next_queued_run(&thread_id).await;
             return self.dispatch(command).await;
         }
         if !(server && SERVER_COMMANDS.contains(&kind.as_str())) {
@@ -958,9 +967,62 @@ impl Orchestrator {
         });
     }
 
-    /// The run-end reaction: once the thread is idle, its next queued run starts.
+    /// The run-end reaction: once the thread is idle, its unread steers take their places and the
+    /// next queued run starts.
     pub async fn start_next_queued_run(&self, thread_id: &str) {
+        self.requeue_unread_steers(thread_id).await;
         self.start_queued_run(thread_id, None).await;
+    }
+
+    /// Steers the last process ended before the provider read them.
+    async fn recover_unread_steers(&self) {
+        match self.engine.read(super::unread_steers::threads).await {
+            Ok(threads) => {
+                for thread_id in threads {
+                    self.start_next_queued_run(&thread_id).await;
+                }
+            }
+            Err(error) => eprintln!("recovery: failed to read unread steers: {error}"),
+        }
+    }
+
+    async fn requeue_unread_steers(&self, thread_id: &str) {
+        let id = thread_id.to_owned();
+        let decided = {
+            let lock = self.engine.thread_lock(thread_id);
+            let _guard = lock.lock().await;
+            let decided = self
+                .engine
+                .read(move |connection| Ok(super::unread_steers::decide(connection, &id)))
+                .await;
+            match decided {
+                Ok(Ok((events, sends))) => {
+                    if !events.is_empty()
+                        && let Err(error) = self.engine.write(events, Vec::new()).await
+                    {
+                        eprintln!("ending unread steers of {thread_id} failed: {error}");
+                    }
+                    sends
+                }
+                Ok(Err(refusal)) => {
+                    eprintln!("unread steers of {thread_id} not read: {refusal}");
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("unread steers of {thread_id} not read: {error}");
+                    return;
+                }
+            }
+        };
+        for send in decided {
+            let sent = match serde_json::from_value::<Command>(send) {
+                Ok(command) => self.dispatch(command).await.map(|_| ()),
+                Err(error) => Err(CommitError::Invalid(error.to_string())),
+            };
+            if let Err(error) = sent {
+                eprintln!("requeueing an unread steer of {thread_id} failed: {error}");
+            }
+        }
     }
 
     /// `startNextQueuedRun`, optionally for the run `queued-run.start` picked.

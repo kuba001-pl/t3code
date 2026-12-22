@@ -839,6 +839,9 @@ async fn open_session(
     if start.interaction_mode == "plan" {
         return Err(failed("Pi does not support dedicated Plan mode"));
     }
+    if let Some(broken) = providers.status.refuse_broken(start.instance_id()).await {
+        return Err(ProviderError::Known(broken));
+    }
     let settings = launch_settings(providers, start.instance_id()).map_err(failed)?;
     // The permission hook rides in the extension even without MCP, or Supervised is unrestricted.
     let extension = pi_launch::materialize_extension(&providers.engine().config.caches_dir())

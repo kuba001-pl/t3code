@@ -58,7 +58,7 @@ pub fn capabilities() -> Value {
         "subagents": {"supportsSubagents": true, "exposesSubagentThreadIds": false,
             "emitsSubagentLifecycle": true, "canWaitForSubagents": false, "canCloseSubagents": false,
             "canForkSubagentThread": false},
-        "context": {"acceptsSystemContext": true, "acceptsDeveloperContext": false,
+        "context": {"acceptsSystemContext": true, "acceptsDeveloperContext": true,
             "acceptsSyntheticUserContext": true, "canGenerateSummaries": true,
             "canConsumeHandoffSummaries": true, "supportsDeltaHandoff": true,
             "supportsFullThreadHandoff": true, "maxRecommendedHandoffChars": null},
@@ -3104,7 +3104,9 @@ async fn run_turn(
     *lock(&session.active) = None;
     // A steer still unread settles with the turn (`finalizeActiveTurn`'s dropped steers).
     let unread: Vec<Steer> = std::mem::take(&mut *lock(&active.steers));
-    if !unread.is_empty() {
+    // Nothing can read a steer once the CLI exited; it stays pending and runs as the next turn.
+    let stays_pending = status != "interrupted" && session.process_gone.load(Ordering::Relaxed);
+    if !unread.is_empty() && !stays_pending {
         writer.flush().await;
         for steer in &unread {
             let status = if status == "completed" {

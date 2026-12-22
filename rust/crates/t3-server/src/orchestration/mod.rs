@@ -56,6 +56,7 @@ pub mod text_deltas;
 pub mod thread;
 pub mod title_prompt;
 pub mod titles;
+pub mod unread_steers;
 pub mod wire;
 pub mod worker;
 pub mod workspace;

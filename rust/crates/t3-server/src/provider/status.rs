@@ -414,6 +414,24 @@ impl Status {
         self.probe(only, true).await
     }
 
+    /// `refuseBroken` (`ProviderAdapterRegistryV2`): why no session of this instance can open. The
+    /// last probe may predate an update, so it looks again before refusing.
+    pub(super) async fn refuse_broken(&self, instance_id: &str) -> Option<String> {
+        let refused = |snapshot: &Value| {
+            let driver = str_field(snapshot, "driver")?;
+            let name = str_field(snapshot, "displayName").unwrap_or(driver);
+            broken_version(driver, name, str_field(snapshot, "version")?)
+        };
+        let find = |providers: &[Value]| {
+            providers
+                .iter()
+                .find(|snapshot| snapshot["instanceId"] == instance_id)
+                .and_then(refused)
+        };
+        find(&self.providers())?;
+        find(&self.refresh_only(Some(instance_id)).await)
+    }
+
     /// A rebuilt instance's first check: published before its version lookup ends.
     pub async fn recheck(&self, instance_id: &str) {
         self.probe(Some(instance_id), false).await;
@@ -757,6 +775,21 @@ fn in_range(version: &str, range: &str) -> bool {
 }
 
 /// `resolveProviderCompatibility` against the bundled manifest's policies for this release.
+/// `brokenVersionDetail`: why a version the policy rates broken is refused.
+pub(super) fn broken_version(driver: &str, name: &str, version: &str) -> Option<String> {
+    let advisory = compatibility_advisory(driver, Some(version))?;
+    if advisory["status"] != "broken" {
+        return None;
+    }
+    let target = advisory["recommendedVersion"]
+        .as_str()
+        .or(advisory["recommendedRange"].as_str())
+        .unwrap_or("a newer version");
+    Some(format!(
+        "{name} {version} does not work with this T3 Code release. Update {name} to {target}, then retry."
+    ))
+}
+
 pub(super) fn compatibility_advisory(driver: &str, version: Option<&str>) -> Option<Value> {
     let policy = manifest()["compatibility"]
         .as_array()?
