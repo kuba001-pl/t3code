@@ -27,7 +27,9 @@ fn invalid(message: &str) -> Value {
 /// `projectFailure`.
 fn project_failure(error: ProjectFailure) -> Value {
     let message = match error {
-        ProjectFailure::Failed | ProjectFailure::Reused(_) | ProjectFailure::Root(_) => return access::unavailable(),
+        ProjectFailure::Failed | ProjectFailure::Reused(_) | ProjectFailure::Root(_) => {
+            return access::unavailable();
+        }
         ProjectFailure::Invalid(detail) => detail,
         ProjectFailure::NotFound => "The project was not found.".into(),
         ProjectFailure::Conflict { .. } => {

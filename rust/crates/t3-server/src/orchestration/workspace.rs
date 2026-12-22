@@ -813,7 +813,7 @@ impl Orchestrator {
             });
             let start = Start {
                 ref_name: start_ref,
-                base_ref_name: base_ref_name,
+                base_ref_name,
             };
             let mut left_out = None;
             let (path, ref_name) = match &folder_plan {
@@ -1523,6 +1523,7 @@ fn worktree_is_shared(connection: &Connection, root: &str, owner: &str) -> rusql
 }
 
 /// `resolvesIn`: whether a worktree of `repository` can start from a base that names no commit yet.
+#[allow(clippy::result_large_err)]
 async fn base_resolves(
     repository: &str,
     base_ref: &str,

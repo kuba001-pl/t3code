@@ -10,7 +10,7 @@ pub async fn has_commit(cwd: &str, ref_name: &str) -> Result<bool, GitCommandErr
     let target = format!("{ref_name}^{{commit}}");
     let args = ["rev-parse", "--verify", &target];
     let result = driver::exec(operation, cwd, &args, Opts::lenient()).await?;
-    if result.exit_code != 0 && result.stderr.contains("not a git repository") {
+    if result.exit_code != 0 && driver::repository_root(cwd).await.is_none() {
         let detail = "Failed to resolve the VCS driver for this Git command.";
         return Err(GitCommandError::new(operation, "vcs-route", cwd, detail));
     }
