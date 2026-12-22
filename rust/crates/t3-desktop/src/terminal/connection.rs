@@ -65,6 +65,7 @@ pub fn lock(emulator: &Mutex<Emulator>) -> MutexGuard<'_, Emulator> {
 pub struct AttachTarget {
     pub cwd: String,
     pub worktree_path: Option<String>,
+    pub env: Value,
     pub size: GridSize,
 }
 
@@ -151,6 +152,7 @@ async fn read_events(
     if let Some(path) = &target.worktree_path {
         input.insert("worktreePath".into(), json!(path));
     }
+    input.insert("env".into(), target.env);
     input.insert("cols".into(), json!(target.size.cols));
     input.insert("rows".into(), json!(target.size.rows));
     input.insert("maxHistoryBytes".into(), json!(MAX_HISTORY_BYTES));

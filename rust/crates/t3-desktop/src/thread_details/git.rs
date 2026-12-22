@@ -410,6 +410,9 @@ impl ThreadDetails {
 
     /// Reads the branch comparison the Changes row counts, once per state of the repository.
     pub(super) fn load_preview(&mut self, cx: &mut Context<Self>) {
+        let whitespace = crate::settings::store::client_value("diffIgnoreWhitespace", cx)
+            .as_bool()
+            .unwrap_or(true);
         let toolbar = self.toolbar.read(cx);
         let Some(folder) = toolbar.folder().map(str::to_owned) else {
             self.preview = None;
@@ -420,9 +423,6 @@ impl ThreadDetails {
         let Some(local) = local.filter(|_| toolbar.is_repo() && !toolbar.is_scratch(cx)) else {
             return;
         };
-        let whitespace = crate::settings::store::client_value("diffIgnoreWhitespace", cx)
-            .as_bool()
-            .unwrap_or(true);
         let key = format!(
             "{folder}\n{whitespace}\n{}\n{}\n{}",
             local["refName"], local["workingTree"], local["branchChanges"]
@@ -563,7 +563,7 @@ impl ThreadDetails {
             Some((title, detail)) => {
                 multiline("details-git", theme)
                     .opacity(0.64)
-                    .child(icon("check", px(14.), theme.success))
+                    .child(icon("check", px(14.), crate::pr_detail::render::emerald(theme)))
                     .child(two_lines(title, detail, theme))
             }
             None => {

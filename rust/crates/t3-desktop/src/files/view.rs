@@ -725,7 +725,7 @@ impl FilesPanel {
                     .text_xs()
                     .children(crumb_elements),
             )
-            .child(self.open_in(&path, is_folder, theme, cx))
+            .child(self.open_in(&path, theme, cx))
             .when(raw, |row| {
                 row.child(wrap_action("files-wrap", wrap, theme).on_click(cx.listener(
                     move |this, _, _, cx| {
@@ -802,12 +802,11 @@ impl FilesPanel {
     fn open_in(
         &mut self,
         path: &str,
-        folder: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let session = self.session.clone();
-        let (available, preferred) = session.read(cx).editors(cx);
+        let (available, preferred) = session.update(cx, |session, cx| session.editors(cx));
         let border = theme.input;
         let bg = if theme.is_dark() {
             theme.foreground.opacity(0.035)

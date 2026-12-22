@@ -859,6 +859,21 @@ impl Composer {
         cx.notify();
     }
 
+    /// `appendHandoff`: a task after what is written, unless it is there already.
+    pub fn append_task(&mut self, task: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let written = self.input.read(cx).value().to_string();
+        let (kept, task) = (written.trim_end(), task.trim());
+        if !format!("\n\n{}\n\n", kept.trim_start()).contains(&format!("\n\n{task}\n\n")) {
+            let next = if kept.is_empty() {
+                task.to_owned()
+            } else {
+                format!("{kept}\n\n{task}")
+            };
+            self.set_text(&next, window, cx);
+        }
+        self.focus(window, cx);
+    }
+
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input
             .update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));

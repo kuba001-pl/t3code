@@ -108,18 +108,19 @@ impl TerminalPane {
     pub fn new(
         client: t3_client::Client,
         key: TerminalKey,
-        cwd: String,
-        worktree_path: Option<String>,
+        launch: super::drawer::Launch,
         cx: &mut Context<Self>,
     ) -> Self {
         let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
+        let cwd = launch.cwd.clone();
         // The first attach uses a nominal grid; the first paint resizes to the real fit.
         let connection = Connection::attach(
             client.clone(),
             key.clone(),
             AttachTarget {
                 cwd: cwd.clone(),
-                worktree_path,
+                env: launch.env(),
+                worktree_path: launch.worktree,
                 size: GridSize { cols: 80, rows: 24 },
             },
             wake_tx,

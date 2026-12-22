@@ -1221,7 +1221,7 @@ impl FilesPanel {
                     .find(|action| Some(&action["editor:".len()..]) == editor.as_str())?;
                 Some(Item::new(
                     *action,
-                    view::editor_label(&action["editor:".len()..]),
+                    crate::editors::label(&action["editor:".len()..]),
                 ))
             })
             .collect();
@@ -1305,7 +1305,7 @@ impl FilesPanel {
             editor if editor.starts_with("editor:") => {
                 if let Some(absolute) = self.absolute(&row.path) {
                     let editor = &editor["editor:".len()..];
-                    let title = format!("Could not open in {}", view::editor_label(editor));
+                    let title = format!("Could not open in {}", crate::editors::label(editor));
                     let payload = serde_json::json!({ "cwd": absolute, "editor": editor });
                     self.session.update(cx, |session, cx| {
                         session.rpc("shell.openInEditor", payload, cx, move |_, result, cx| {

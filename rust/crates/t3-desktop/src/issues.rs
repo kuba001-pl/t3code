@@ -222,6 +222,12 @@ impl IssuesView {
         this
     }
 
+    /// The picked issue's state, once read.
+    pub fn state_glyph(&self, theme: &Theme) -> Option<(&'static str, Hsla)> {
+        let detail = self.detail.as_ref()?;
+        Some(state_glyph(&detail["state"], theme))
+    }
+
     /// One issue on its own: `entry` holds what is known of it, as a list row does.
     pub fn single(
         session: Entity<Session>,

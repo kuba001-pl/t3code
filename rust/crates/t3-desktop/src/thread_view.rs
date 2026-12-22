@@ -5,7 +5,9 @@
 //! and an update splices just the rows whose items changed. The only timer is the one-second
 //! "Working for" tick while a run is live; an idle thread draws no frames.
 
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -45,14 +47,18 @@ pub struct ThreadView {
     pub terminal_available: bool,
     /// The right panel is open: its own header carries the terminal and panel toggles.
     pub right_panel_open: bool,
+    /// The thread details card is open.
+    pub details_open: bool,
+    /// The pointer is over the card's button, whose click toggles it.
+    pub over_details_toggle: Rc<Cell<bool>>,
     /// What this view reads from the session; other session changes don't redraw it.
     seen: SessionView,
     /// The room a device floating over the chat takes.
     pub insets: crate::device_float::ChatInsets,
     /// The composer's height as last laid out, which the floating device avoids.
-    pub composer_height: std::rc::Rc<std::cell::Cell<f32>>,
+    pub composer_height: Rc<Cell<f32>>,
     /// The draft hero lane's last laid-out width (0 before the first layout).
-    hero_width: std::rc::Rc<std::cell::Cell<f32>>,
+    hero_width: Rc<Cell<f32>>,
     view: gpui_kit::WeakEntity<Self>,
 }
 
@@ -124,12 +130,14 @@ impl ThreadView {
             embedded: false,
             sidebar_open: true,
             insets: crate::device_float::ChatInsets::default(),
-            composer_height: std::rc::Rc::new(std::cell::Cell::new(0.)),
-            hero_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
+            composer_height: Rc::default(),
+            hero_width: Rc::default(),
             view: cx.entity().downgrade(),
             terminal_open: false,
             terminal_available: false,
             right_panel_open: false,
+            details_open: false,
+            over_details_toggle: Rc::default(),
             seen,
         }
     }
@@ -251,7 +259,30 @@ impl ThreadView {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(tool("square-menu"))
+                    .child({
+                        let label = match crate::keybindings::shortcut(
+                            "threadPanel.toggle",
+                            "mod+shift+b",
+                            cx,
+                        ) {
+                            Some(spec) => format!(
+                                "Toggle thread details ({})",
+                                crate::keybindings::label(&spec)
+                            ),
+                            None => "Toggle thread details".to_owned(),
+                        };
+                        let over = self.over_details_toggle.clone();
+                        tool("square-menu")
+                            .id("toggle-thread-details")
+                            .cursor_pointer()
+                            .when(self.details_open, |button| button.bg(hover))
+                            .hover(move |style| style.bg(hover))
+                            .on_hover(move |hovered, _, _| over.set(*hovered))
+                            .tooltip(crate::ui::tip(label))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(crate::ToggleThreadDetails), cx);
+                            })
+                    })
                     .when(!self.right_panel_open, |tools| {
                         tools.child({
                             // `Toggle variant="ghost" size="sm"`: pressed while the drawer is open.

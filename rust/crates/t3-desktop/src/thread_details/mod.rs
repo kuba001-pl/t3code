@@ -3,13 +3,15 @@
 //! floats beside the chat lane while the canvas has room and otherwise opens as a popover under
 //! the header's button.
 
-mod commit;
-mod default_branch;
-mod git;
+pub mod commit;
+pub mod default_branch;
+pub mod git;
 pub mod git_logic;
-mod items;
-mod pull_requests;
+pub mod items;
+pub mod publish;
+pub mod pull_requests;
 mod rows;
+pub mod script_editor;
 mod scripts;
 
 use std::cell::Cell;
@@ -25,12 +27,12 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::branch_toolbar::BranchToolbar;
+use crate::device_float::CardSpan;
 use crate::menu;
+use crate::pr_detail::PrRef;
 use crate::session::{Page, Selection, Session};
 use crate::theme::{RADIUS_2XL, Theme};
 use crate::ui::{icon, popup, theme, tip};
-
-pub use items::{ITEMS, visible_count};
 
 use git::Runner;
 use items::Block;
@@ -46,8 +48,8 @@ const MIN_CHAT: f32 = 640.;
 /// Threads whose card was closed while it had room beside the chat (`inlineOpen: false`).
 const STATE_KEY: &str = "threadDetailsClosed";
 
-/// The card moved, opened or closed beside the chat: its left edge on the canvas, if any.
-pub struct Placed(pub Option<f32>);
+/// Where the card sits, or would sit, beside the chat, and whether it shows there.
+pub struct Placed(pub Option<(CardSpan, bool)>);
 
 /// What a row opens elsewhere in the workspace.
 pub enum Request {
@@ -60,6 +62,8 @@ pub enum Request {
     Script(Option<Value>),
     RunScript(Value),
     Merge(pull_requests::Merge),
+    PullRequest(PrRef),
+    Issue(Value),
     /// Text for the composer (Fix and Resolve).
     Compose(String),
 }
@@ -75,7 +79,8 @@ enum Menu {
     Editors,
     Scripts,
     Git,
-    Checks,
+    /// The checks of the pull request row at this index.
+    Checks(usize),
 }
 
 /// `resolveThreadDetailsCardDensity`: rows leave when the card would not fit.
@@ -94,8 +99,8 @@ pub struct ThreadDetails {
     /// The canvas under the top bar.
     container: Rc<Cell<Bounds<Pixels>>>,
     /// A device floating over the canvas: its left edge, right edge and top.
-    pub obstacle: Option<(f32, f32, f32)>,
-    placed: Option<f32>,
+    obstacle: Option<(f32, f32, f32)>,
+    placed: Option<(CardSpan, bool)>,
     menu: Option<Menu>,
     menu_focus: FocusHandle,
     /// The pointer is over a menu's trigger, so its click (not the outside press) closes it.
@@ -104,6 +109,8 @@ pub struct ThreadDetails {
     /// The content's height at each density, for the items it was measured with.
     heights: Rc<Cell<[f32; 2]>>,
     measured_for: String,
+    /// The pointer is over the header's button.
+    pub over_toggle: Rc<Cell<bool>>,
     runner: Runner,
     /// `review.diffPreview` of the branch, which the Changes row counts, and what it was read for.
     preview: Option<(String, Value)>,
@@ -144,6 +151,7 @@ impl ThreadDetails {
             scroll: ScrollHandle::new(),
             heights: Rc::new(Cell::new([0.; 2])),
             measured_for: String::new(),
+            over_toggle: Rc::default(),
             runner: Runner::default(),
             preview: None,
             preview_for: String::new(),
@@ -178,13 +186,19 @@ impl ThreadDetails {
         cx.notify();
     }
 
+    /// The canvas has room for the card next to the narrowest chat.
+    fn beside_chat(&self) -> bool {
+        let width = f32::from(self.container.get().size.width);
+        width - WIDTH - GAP - CLEARANCE - LANE_PADDING >= MIN_CHAT
+    }
+
     /// `resolveThreadDetailsCardLayout`: the card's height beside the chat, if it fits there.
     fn inline_height(&self) -> Option<f32> {
-        let size = self.container.get().size;
-        let (width, height) = (f32::from(size.width), f32::from(size.height));
-        if width - WIDTH - GAP - CLEARANCE - LANE_PADDING < MIN_CHAT {
+        if !self.beside_chat() {
             return None;
         }
+        let size = self.container.get().size;
+        let (width, height) = (f32::from(size.width), f32::from(size.height));
         let left = width - WIDTH - GAP;
         let bottom = match self.obstacle {
             Some((start, end, top)) if end > left - GAP && start < left + WIDTH + GAP => {
@@ -258,8 +272,15 @@ impl ThreadDetails {
             self.set_open(true, cx);
             return;
         }
-        let left = f32::from(self.container.get().size.width) - WIDTH - GAP;
-        let placed = (self.inline_height().is_some() && self.is_open(cx)).then_some(left);
+        let size = self.container.get().size;
+        let left = f32::from(size.width) - WIDTH - GAP;
+        let span = CardSpan {
+            left,
+            right: left + WIDTH,
+            bottom: GAP + self.heights.get()[0].min(f32::from(size.height) - GAP * 2.),
+        };
+        let placed = (self.beside_chat() && self.selection(cx).is_some())
+            .then(|| (span, self.inline_height().is_some() && self.is_open(cx)));
         if self.placed != placed {
             self.placed = placed;
             cx.emit(Placed(placed));
@@ -288,6 +309,11 @@ impl ThreadDetails {
         if open {
             self.menu = Some(menu);
             self.menu_focus.focus(window, cx);
+            match menu {
+                Menu::Git => self.git_menu_opened(cx),
+                Menu::Scripts => self.load_file_scripts(cx),
+                _ => {}
+            }
         }
         cx.notify();
     }
@@ -416,7 +442,10 @@ impl ThreadDetails {
                         heights.set(all);
                         let this = this.clone();
                         window.defer(cx, move |_, cx| {
-                            let _ = this.update(cx, |_, cx| cx.notify());
+                            let _ = this.update(cx, |this, cx| {
+                                this.place(cx);
+                                cx.notify();
+                            });
                         });
                     }
                 },
@@ -439,7 +468,7 @@ impl ThreadDetails {
             .when(!inline, |card| {
                 card.on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     let menu_open = this.menu.is_some() || this.toolbar.read(cx).picker_open;
-                    if !menu_open && !this.over_header(cx) {
+                    if !menu_open && !this.over_header() {
                         this.set_open(false, cx);
                     }
                 }))
@@ -464,8 +493,8 @@ impl ThreadDetails {
     }
 
     /// The header's button toggles the card itself.
-    fn over_header(&self, cx: &App) -> bool {
-        self.session.read(cx).over_details_toggle
+    fn over_header(&self) -> bool {
+        self.over_toggle.get()
     }
 
     fn block(
@@ -497,7 +526,6 @@ impl ThreadDetails {
                 visible.has("gitActions"),
                 visible.has("changes"),
                 theme,
-                window,
                 cx,
             ),
         }
@@ -507,11 +535,13 @@ impl ThreadDetails {
     fn run_context(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
         let label = session.environment_label.clone().unwrap_or_default();
-        let machine = crate::ui::machine_icon(&session.server_config["environment"]);
+        let machine =
+            crate::settings::machine_icon(&session.server_settings, &session.server_config);
+        let path = session.workspace_folder().unwrap_or_default();
         let toolbar = self.toolbar.read(cx);
         let draft = matches!(session.selection, Selection::Draft(_));
         let locked = !draft || !toolbar.offers_workspaces(cx);
-        let (workspace, path) = toolbar.workspace(cx);
+        let (workspace, _) = toolbar.workspace();
         let ink = theme.muted_foreground;
         let content = |row: gpui_kit::Stateful<gpui_kit::Div>| {
             row.child(
@@ -530,7 +560,7 @@ impl ThreadDetails {
             return content(rows::plain("details-context", theme)).into_any_element();
         }
         let open = self.menu == Some(Menu::Context);
-        let current = toolbar.new_worktree;
+        let current = toolbar.is_new_worktree();
         let trigger = self
             .select_row("details-context", Menu::Context, open, theme, cx, content);
         div()
@@ -563,16 +593,16 @@ impl ThreadDetails {
     /// `OpenInPicker displayMode="panel"`.
     fn open_in(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let folder = self.session.read(cx).workspace_folder();
-        let (editors, preferred) = self.session.read(cx).editors(cx);
-        let glyph = crate::files::view::editor_glyph(preferred.as_deref());
-        let label = match preferred.as_deref() {
-            Some(editor) => format!("Open in {}", crate::files::view::editor_label(editor)),
+        let session = self.session.clone();
+        let (editors, preferred) = session.update(cx, |session, cx| session.editors(cx));
+        let label = match preferred {
+            Some(editor) => format!("Open in {}", crate::editors::label(editor)),
             None => "Open in editor".to_owned(),
         };
         let open = self.menu == Some(Menu::Editors);
         let enabled = preferred.is_some() && folder.is_some();
         let primary = rows::primary("details-open-in", theme)
-            .child(icon(glyph, px(16.), theme.muted_foreground))
+            .child(crate::editors::mark(preferred, px(16.), theme))
             .child(rows::label(label.clone()))
             .when(!enabled, |row| row.opacity(0.64).cursor_default())
             .when(enabled && !open, |row| row.tooltip(tip(label)))
@@ -587,20 +617,7 @@ impl ThreadDetails {
         let split = self.split(primary, Menu::Editors, "Choose editor", true, theme, cx);
         split
             .when(open, |anchor| {
-                let body = crate::files::view::editor_rows(
-                    &editors,
-                    preferred.as_deref(),
-                    theme,
-                    cx,
-                    |this: &mut Self, editor, cx| {
-                        crate::settings::store::set_client(
-                            vec![("lastEditor".into(), Value::from(editor))],
-                            cx,
-                        );
-                        this.close_menu(cx);
-                        cx.notify();
-                    },
-                );
+                let body = crate::editors::rows(&editors, preferred, theme, cx, Self::close_menu);
                 anchor.child(self.row_menu(body, theme, cx))
             })
             .into_any_element()
@@ -618,7 +635,7 @@ impl ThreadDetails {
             let open = toolbar.picker_open && toolbar.picker_in_card;
             (toolbar.trigger_label(), open)
         });
-        let linked = self.linked_items(theme, window, cx);
+        let linked = self.linked_items(theme, cx);
         if selector.is_none() && linked.is_none() {
             return None;
         }
@@ -729,7 +746,7 @@ impl Menu {
             Self::Editors => 2,
             Self::Scripts => 3,
             Self::Git => 4,
-            Self::Checks => 5,
+            Self::Checks(index) => 5 + index,
         }
     }
 }
@@ -776,7 +793,7 @@ impl Render for ThreadDetails {
             Some(Menu::Items(at)) => Some(self.items_menu(at, &theme, cx)),
             _ => None,
         };
-        let top = if inline.is_some() { GAP } else { 0. };
+        let top = if inline.is_some() { GAP } else { 8. };
         root.child(div().absolute().top(px(top)).right(px(GAP)).child(card))
             .children(menu)
     }

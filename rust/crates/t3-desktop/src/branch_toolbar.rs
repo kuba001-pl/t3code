@@ -739,6 +739,11 @@ impl BranchToolbar {
         self.is_repo() && !self.is_scratch(cx)
     }
 
+    /// The branch selector shows: the thread's folder is a repository.
+    pub fn offers_branches(&self, cx: &App) -> bool {
+        self.folder().is_some() && self.offers_workspaces(cx)
+    }
+
     /// "New worktree" is picked and none exists yet.
     pub fn is_new_worktree(&self) -> bool {
         self.new_worktree

@@ -16,7 +16,7 @@ use crate::dialog::{self, Dismissed};
 use crate::session::Session;
 use crate::settings::pages::keybindings::recorded_key;
 use crate::settings::widgets;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::Theme;
 use crate::ui::{icon, popup, theme};
 
 /// Asks whether to delete the script: the project, its id and its name.
@@ -213,7 +213,8 @@ impl ScriptEditor {
         let id = self.id.clone();
         self.session.update(cx, |session, cx| {
             let saved = this.clone();
-            session.save_script(&project, id.as_deref(), script, cx, move |session, result, cx| {
+            let owner = project.clone();
+            session.save_script(&owner, id.as_deref(), script, cx, move |session, result, cx| {
                 let id = match result {
                     Ok(id) => id,
                     Err(error) => {

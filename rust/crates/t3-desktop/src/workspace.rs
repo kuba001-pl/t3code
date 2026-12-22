@@ -19,12 +19,17 @@ use crate::right_panel::RightPanel;
 use crate::session::{Connection, RequestThreadExit, Selection, Session, ThreadExit};
 use crate::sidebar::Sidebar;
 use crate::terminal::drawer::{ConfirmClose, TerminalDrawer, ToggleTerminal};
+use crate::thread_details::commit::CommitDialog;
+use crate::thread_details::default_branch::DefaultBranchDialog;
+use crate::thread_details::publish::PublishDialog;
+use crate::thread_details::script_editor::{DeleteScript, ScriptEditor};
+use crate::thread_details::{Placed, Request, ThreadDetails};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{
     CloseRightPanelSurface, NewLocalThread, NewScratchThread, OpenFavoriteEditor, OpenSettings,
     PinThread, SettleThread, ToggleDiff, TogglePalette, ToggleRightPanel,
-    ToggleRightPanelMaximized, ToggleSidebar, UndoThreadAction,
+    ToggleRightPanelMaximized, ToggleSidebar, ToggleThreadDetails, UndoThreadAction,
 };
 
 pub struct Workspace {
@@ -47,6 +52,7 @@ pub struct Workspace {
     sidebar_sheet: Option<SidebarSheet>,
     pub right_panel: Entity<RightPanel>,
     device_float: Entity<DeviceFloat>,
+    pub details: Entity<ThreadDetails>,
     pub terminal: Entity<TerminalDrawer>,
     /// Driven by the debug automation hook.
     #[cfg_attr(not(automation), allow(dead_code))]
@@ -157,6 +163,8 @@ impl Workspace {
         cx.subscribe(&device_float, |this, _, event: &InsetsChanged, cx| {
             this.thread_view_entity
                 .update(cx, |view, cx| view.set_insets(event.0, cx));
+            this.details
+                .update(cx, |details, cx| details.set_obstacle(event.1, cx));
         })
         .detach();
         cx.subscribe(
@@ -167,6 +175,29 @@ impl Workspace {
                     .update(cx, |float, cx| float.set_composer_height(height, cx));
             },
         )
+        .detach();
+        let details =
+            cx.new(|cx| ThreadDetails::new(session.clone(), branch_toolbar.clone(), cx));
+        let over = details.read(cx).over_toggle.clone();
+        thread_view.update(cx, |view, _| view.over_details_toggle = over);
+        cx.subscribe(&details, |this, _, event: &Placed, cx| {
+            this.device_float
+                .update(cx, |float, cx| float.set_card(event.0, cx));
+        })
+        .detach();
+        cx.observe(&details, |this, details, cx| {
+            let open = details.update(cx, |details, cx| details.is_open(cx));
+            this.thread_view_entity.update(cx, |view, cx| {
+                if view.details_open != open {
+                    view.details_open = open;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.subscribe_in(&details, window, |this, _, event: &Request, window, cx| {
+            this.details_request(event, window, cx);
+        })
         .detach();
         let server_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:3773"));
@@ -464,6 +495,7 @@ impl Workspace {
             sidebar_sheet: None,
             right_panel,
             device_float,
+            details,
             terminal,
             branch_toolbar,
             confirm: None,
@@ -708,7 +740,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
         build: impl FnOnce(Entity<Session>, &mut Window, &mut Context<D>) -> D,
-    ) {
+    ) -> Entity<D> {
         if self.palette.is_some() {
             self.close_palette(false, window, cx);
         }
@@ -727,8 +759,109 @@ impl Workspace {
             },
         )
         .detach();
-        self.thread_dialog = Some(dialog.into());
+        self.thread_dialog = Some(dialog.clone().into());
         cx.notify();
+        dialog
+    }
+
+    /// What the details card asks of the rest of the window.
+    fn details_request(&mut self, event: &Request, window: &mut Window, cx: &mut Context<Self>) {
+        let details = self.details.clone();
+        let folder = self.branch_toolbar.read(cx).folder().map(str::to_owned);
+        match event {
+            Request::Commit => {
+                if let Some(folder) = folder {
+                    self.show_thread_dialog(window, cx, |session, window, cx| {
+                        CommitDialog::new(session, details, folder, window, cx)
+                    });
+                }
+            }
+            Request::Publish => {
+                if let Some(folder) = folder {
+                    self.show_thread_dialog(window, cx, |session, window, cx| {
+                        PublishDialog::new(session, folder, window, cx)
+                    });
+                }
+            }
+            Request::DefaultBranch(pending) => {
+                let pending = pending.clone();
+                self.show_thread_dialog(window, cx, |_, window, cx| {
+                    DefaultBranchDialog::new(details, pending, window, cx)
+                });
+            }
+            Request::Diff => self.right_panel.update(cx, RightPanel::toggle_diff),
+            Request::Script(script) => self.edit_script(script.as_ref(), window, cx),
+            Request::RunScript(script) => self
+                .terminal
+                .update(cx, |drawer, cx| drawer.run_script(script, window, cx)),
+            Request::Merge(merge) => {
+                let method = merge.method.as_deref().unwrap_or("merge");
+                let dialog = crate::dialog::Confirm {
+                    title: format!("Merge {}?", merge.terms.long).into(),
+                    description: Some(
+                        format!("This merges #{} using {method}.", merge.reference.number).into(),
+                    ),
+                    action: Some(crate::dialog::Action {
+                        label: "Merge",
+                        destructive: false,
+                        small: true,
+                    }),
+                };
+                let merge = merge.clone();
+                let on_confirm: Box<ConfirmAction> = Box::new(move |this, _, cx| {
+                    this.details
+                        .update(cx, |details, cx| details.merge(&merge, cx));
+                });
+                self.ask(PendingConfirmArgs { dialog, on_confirm }, window, cx);
+            }
+            Request::PullRequest(reference) => self
+                .right_panel
+                .update(cx, |panel, cx| panel.open_pull_request(reference, cx)),
+            Request::Issue(issue) if self.session.read(cx).supports("issues") => self
+                .right_panel
+                .update(cx, |panel, cx| panel.open_issue(issue, cx)),
+            Request::Issue(issue) => cx.open_url(issue["url"].as_str().unwrap_or_default()),
+            Request::Compose(task) => self
+                .composer
+                .update(cx, |composer, cx| composer.append_task(task, window, cx)),
+        }
+    }
+
+    fn edit_script(
+        &mut self,
+        script: Option<&serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.session.read(cx).current_project(cx) else {
+            return;
+        };
+        let editor = self.show_thread_dialog(window, cx, |session, window, cx| {
+            ScriptEditor::new(session, project, script, window, cx)
+        });
+        cx.subscribe_in(
+            &editor,
+            window,
+            |this, editor, event: &DeleteScript, window, cx| {
+                let (editor, project, id) = (editor.clone(), event.project.clone(), event.id.clone());
+                let dialog = crate::dialog::Confirm {
+                    title: format!("Delete action \"{}\"?", event.name).into(),
+                    description: Some("This action cannot be undone.".into()),
+                    action: Some(crate::dialog::Action {
+                        label: "Delete action",
+                        destructive: true,
+                        small: false,
+                    }),
+                };
+                let on_confirm: Box<ConfirmAction> = Box::new(move |this, _, cx| {
+                    editor.update(cx, |_, cx| cx.emit(crate::dialog::Dismissed));
+                    this.session
+                        .update(cx, |session, cx| session.delete_script(&project, &id, cx));
+                });
+                this.ask(PendingConfirmArgs { dialog, on_confirm }, window, cx);
+            },
+        )
+        .detach();
     }
 
     fn exit_threads(
@@ -1754,6 +1887,14 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
                 this.toggle_terminal(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleThreadDetails, window, cx| {
+                this.details
+                    .update(cx, |details, cx| details.toggle(window, cx));
+            }))
+            .on_action(cx.listener(|this, script: &crate::RunScript, _, cx| {
+                this.details
+                    .update(cx, |details, cx| details.run_script_id(&script.0, cx));
+            }))
             .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
                 this.toggle_palette(window, cx);
             }))
@@ -1870,6 +2011,7 @@ impl Render for Workspace {
                                                     .bottom_0()
                                                     .left_0()
                                                     .right_0()
+                                                    .child(self.details.clone())
                                                     .child(self.device_float.clone()),
                                             ),
                                     )
@@ -1962,6 +2104,7 @@ fn terminal_close_dialog(labels: &[String]) -> crate::dialog::Confirm {
         return crate::dialog::Confirm {
             title: format!("Close terminal \"{label}\"?").into(),
             description: Some("This stops the running process and clears its history.".into()),
+            ..Default::default()
         };
     }
     let names = labels
@@ -1975,6 +2118,6 @@ fn terminal_close_dialog(labels: &[String]) -> crate::dialog::Confirm {
             format!("This stops their running processes and clears their histories: {names}.")
                 .into(),
         ),
+        ..Default::default()
     }
-    ..Default::default()
 }

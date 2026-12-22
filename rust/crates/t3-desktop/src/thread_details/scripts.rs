@@ -217,6 +217,17 @@ impl ThreadDetails {
         cx.notify();
     }
 
+    /// A script's own shortcut.
+    pub fn run_script_id(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(project) = self.project(cx) else {
+            return;
+        };
+        let scripts = self.session.read(cx).project_scripts(&project);
+        if let Some(script) = scripts.into_iter().find(|script| script["id"] == id) {
+            self.run_script(script, cx);
+        }
+    }
+
     fn edit_script(&mut self, script: Option<Value>, cx: &mut Context<Self>) {
         self.close_menu(cx);
         cx.emit(Request::Script(script));

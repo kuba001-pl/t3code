@@ -19,6 +19,7 @@ use crate::attachment_view::{FilePreview, Item, Origin};
 use crate::device_panel::{Device, DevicePanel, DevicePanelEvent};
 use crate::diff::DiffPanel;
 use crate::files::{FilesEvent, FilesPanel, Target};
+use crate::issues::IssuesView;
 use crate::pr_detail::{PrDetail, PrRef};
 use crate::session::side_chat::{OpenSideChat, SideChatDeleted};
 use crate::session::{Selection, Session};
@@ -50,6 +51,8 @@ pub enum Surface {
     File(SharedString),
     /// A pull request (`pull-request:<project>:[<host>:]<repository>:<number>`).
     PullRequest(SharedString),
+    /// An issue (`issue:<project>:<tracker>:[<host>:]<scope>:<key>`).
+    Issue(SharedString),
     /// A sent file (`attachment:<id>`).
     Attachment(SharedString),
     /// A side chat (`thread:<id>`).
@@ -66,6 +69,7 @@ impl Surface {
             Surface::Files => "files",
             Surface::File(id)
             | Surface::PullRequest(id)
+            | Surface::Issue(id)
             | Surface::Attachment(id)
             | Surface::Thread(id) => id,
         }
@@ -87,6 +91,48 @@ impl Surface {
             )
             .into(),
         )
+    }
+
+    /// `issueSurfaceId`, from an issue or a thread's link to one.
+    pub fn issue(issue: &Value) -> Option<Self> {
+        let field = |key: &str| issue[key].as_str().filter(|text| !text.is_empty());
+        let host = field("host")
+            .map(|host| format!("{}:", encode_component(&host.to_lowercase())))
+            .unwrap_or_default();
+        Some(Surface::Issue(
+            format!(
+                "issue:{}:{}:{host}{}:{}",
+                encode_component(field("projectId")?),
+                field("tracker")?,
+                encode_component(&field("scope")?.to_lowercase()),
+                encode_component(field("key")?)
+            )
+            .into(),
+        ))
+    }
+
+    /// The issue an `issue:` id names, as a list row holds it.
+    fn issue_ref(&self) -> Option<Value> {
+        let Surface::Issue(id) = self else {
+            return None;
+        };
+        let parts: Vec<String> = id
+            .strip_prefix("issue:")?
+            .split(':')
+            .map(crate::chips::percent_decode)
+            .collect();
+        let (project, tracker, host, scope, key) = match parts.as_slice() {
+            [project, tracker, scope, key] => (project, tracker, "", scope, key),
+            [project, tracker, host, scope, key] => (project, tracker, host.as_str(), scope, key),
+            _ => return None,
+        };
+        Some(serde_json::json!({
+            "projectId": project,
+            "tracker": tracker,
+            "host": host,
+            "scope": scope,
+            "key": key,
+        }))
     }
 
     /// The pull request a `pull-request:` id names.
@@ -149,6 +195,10 @@ impl Surface {
             _ if id.starts_with("pull-request:") => {
                 let surface = Surface::PullRequest(id.to_owned().into());
                 surface.pull_request_ref().map(|_| surface)
+            }
+            _ if id.starts_with("issue:") => {
+                let surface = Surface::Issue(id.to_owned().into());
+                surface.issue_ref().map(|_| surface)
             }
             _ => None,
         }
@@ -276,6 +326,8 @@ pub struct RightPanel {
     pub modal_open: bool,
     /// Pull request tabs' panels, by thread and surface id, made when first shown.
     pull_requests: HashMap<(String, SharedString), Entity<PrDetail>>,
+    /// Issue tabs' panels, likewise.
+    issues: HashMap<(String, SharedString), Entity<IssuesView>>,
     /// Sent files' previews, by thread and surface id.
     attachments: HashMap<(String, SharedString), Entity<FilePreview>>,
     /// The side chat on screen; a hidden one holds no subscription.
@@ -451,6 +503,7 @@ impl RightPanel {
             terminal_available: false,
             modal_open: false,
             pull_requests: HashMap::new(),
+            issues: HashMap::new(),
             attachments: HashMap::new(),
             side_chat: None,
             focus_side_chat: false,
@@ -497,6 +550,34 @@ impl RightPanel {
     /// `openPullRequest`: the pull request's tab, added or brought forward, and the panel open.
     pub fn open_pull_request(&mut self, reference: &PrRef, cx: &mut Context<Self>) {
         self.open(Surface::pull_request(reference), cx);
+    }
+
+    /// `openIssue`: the issue's tab, likewise.
+    pub fn open_issue(&mut self, issue: &Value, cx: &mut Context<Self>) {
+        if let Some(surface) = Surface::issue(issue) {
+            self.open(surface, cx);
+        }
+    }
+
+    /// The issue tab's panel for this thread, made on first show.
+    fn issue_panel(
+        &mut self,
+        surface: &Surface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<IssuesView>> {
+        let Surface::Issue(id) = surface else {
+            return None;
+        };
+        let key = (self.thread_key(cx)?, id.clone());
+        if let Some(panel) = self.issues.get(&key) {
+            return Some(panel.clone());
+        }
+        let entry = surface.issue_ref()?;
+        let session = self.session.clone();
+        let panel = cx.new(|cx| IssuesView::single(session, entry, window, cx));
+        self.issues.insert(key, panel.clone());
+        Some(panel)
     }
 
     /// `openAttachment`: a sent file's tab.
@@ -915,6 +996,9 @@ impl RightPanel {
         if let (Surface::PullRequest(id), Some(key)) = (surface, self.thread_key(cx)) {
             self.pull_requests.remove(&(key, id.clone()));
         }
+        if let (Surface::Issue(id), Some(key)) = (surface, self.thread_key(cx)) {
+            self.issues.remove(&(key, id.clone()));
+        }
         if let (Surface::Attachment(id), Some(key)) = (surface, self.thread_key(cx)) {
             self.attachments.remove(&(key, id.clone()));
         }
@@ -1110,6 +1194,22 @@ impl RightPanel {
                 "square-terminal",
                 self.terminal.read(cx).panel_title(id, cx),
             ),
+            Surface::Issue(id) => {
+                let state = self
+                    .thread_key(cx)
+                    .and_then(|key| self.issues.get(&(key, id.clone())))
+                    .and_then(|panel| panel.read(cx).state_glyph(theme));
+                let glyph = state.map_or("circle-dot", |(glyph, ink)| {
+                    tint = Some(ink);
+                    glyph
+                });
+                let issue = surface.issue_ref().unwrap_or_default();
+                let key = issue["key"].as_str().unwrap_or_default();
+                // A git host numbers its issues; other trackers name them.
+                let numbered = key.bytes().all(|byte| byte.is_ascii_digit());
+                let title = if numbered { format!("#{key}") } else { key.to_owned() };
+                (glyph, title.into())
+            }
             // `PullRequestSurfaceIcon`: the state's glyph once read, else a muted one.
             Surface::PullRequest(id) => {
                 let shown = self
@@ -1584,6 +1684,9 @@ impl Render for RightPanel {
         let body = match &state.active {
             Some(surface @ Surface::PullRequest(_)) => self
                 .pull_request_panel(surface, window, cx)
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Some(surface @ Surface::Issue(_)) => self
+                .issue_panel(surface, window, cx)
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Some(Surface::Attachment(id)) => self.attachment(id, cx).map_or_else(
                 || div().into_any_element(),

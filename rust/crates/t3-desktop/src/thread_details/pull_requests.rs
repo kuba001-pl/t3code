@@ -550,7 +550,10 @@ impl ThreadDetails {
                 .children(rollup.map(|state| self.checks(index, state, &checks, theme, cx)))
                 .children(watching.then(|| {
                     watch_eye(("details-watch", index), 24., 14., theme)
-                        .on_click(self.stop_watching(row, cx))
+                        .on_click({
+                        let link = row.link.clone().unwrap_or_default();
+                        cx.listener(move |this, _, _, cx| this.stop_watching(&link, cx))
+                    })
                 }))
                 .child(div().flex_1())
                 .children(action.map(|action| {
@@ -583,42 +586,33 @@ impl ThreadDetails {
         rows::split(line(rows::primary(("details-pr", index), theme)), false, theme)
             .child(
                 watch_eye(("details-watch", index), 32., 16., theme)
-                    .on_click(self.stop_watching(row, cx)),
+                    .on_click({
+                        let link = row.link.clone().unwrap_or_default();
+                        cx.listener(move |this, _, _, cx| this.stop_watching(&link, cx))
+                    }),
             )
             .into_any_element()
     }
 
-    fn stop_watching(
-        &self,
-        row: &Row,
-        cx: &mut Context<Self>,
-    ) -> impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut App) + use<> {
-        let link = row.link.clone().unwrap_or_default();
-        cx.listener(move |this, _, _, cx| {
-            let Some(thread) = this.session.read(cx).surface_thread_id() else {
-                return;
-            };
-            let fields = json!({
-                "host": link["host"],
-                "repository": link["repository"],
-                "number": link["number"],
-                "watching": false,
+    fn stop_watching(&mut self, link: &Value, cx: &mut Context<Self>) {
+        let Some(thread) = self.session.read(cx).surface_thread_id() else {
+            return;
+        };
+        let fields = json!({
+            "host": link["host"],
+            "repository": link["repository"],
+            "number": link["number"],
+            "watching": false,
+        });
+        let kind = "thread.pull-request.watch";
+        self.session.update(cx, |session, cx| {
+            session.thread_command(kind, &thread, fields, cx, |_, error, cx| {
+                if let Some(error) = error {
+                    let title = "Failed to stop watching the pull request";
+                    pr_detail::toast_error(title, error, cx);
+                }
             });
-            this.session.update(cx, |session, cx| {
-                session.thread_command(
-                    "thread.pull-request.watch",
-                    &thread,
-                    fields,
-                    cx,
-                    |_, error, cx| {
-                        if let Some(error) = error {
-                            let title = "Failed to stop watching the pull request";
-                            pr_detail::toast_error(title, error, cx);
-                        }
-                    },
-                );
-            });
-        })
+        });
     }
 
     /// The count that opens the checks (`PullRequestChecksPopover variant="count"`).
@@ -945,7 +939,7 @@ impl ThreadDetails {
                 match result {
                     Ok(_) => {
                         let title = if action == "merge" {
-                            "Pull request merged"
+                            "Merge requested"
                         } else {
                             "Marked ready for review"
                         };
@@ -1000,9 +994,16 @@ impl ThreadDetails {
                 .timeout(Duration::from_secs(3600)),
             cx,
         );
-        let input = json!({"cwd": cwd, "reference": url, "mode": "worktree"});
         let this = cx.weak_entity();
         self.session.update(cx, |session, cx| {
+            session.start_draft(project.clone().into(), cx);
+            let input = json!({
+                "cwd": cwd,
+                "reference": url,
+                "mode": "worktree",
+                "threadId": session.surface_thread_id(),
+            });
+            let draft = Selection::Draft(project.into());
             session.rpc(
                 "git.preparePullRequestThread",
                 input,
@@ -1011,15 +1012,27 @@ impl ThreadDetails {
                     let prepared = result.and_then(|reply| {
                         let branch = reply["branch"].as_str().map(str::to_owned);
                         let worktree = reply["worktreePath"].as_str().map(str::to_owned);
-                        Ok((worktree, branch.ok_or("The checkout has no branch.")?))
+                        let seed = (worktree, branch.ok_or("The checkout has no branch.")?);
+                        Ok((seed, reply["isOnPullRequestHead"] != false))
                     });
                     let done = match prepared {
-                        Ok(seed) => {
-                            session.draft_seed = Some(seed);
-                            session.start_draft(project.into(), cx);
-                            let _ = this.update(cx, |_, cx| cx.emit(Request::Compose(prompt)));
-                            Toast::new(Kind::Success, "Thread ready")
-                                .description("The task is in the composer. Read it over, then send.")
+                        Ok((seed, on_head)) => {
+                            // Another page may have opened meanwhile; its composer stays as it is.
+                            if session.selection == draft {
+                                session.draft_seed = Some(seed);
+                                cx.notify();
+                                let _ = this.update(cx, |_, cx| cx.emit(Request::Compose(prompt)));
+                            }
+                            if on_head {
+                                Toast::new(Kind::Success, "Checkout ready").description(
+                                    "The task is in the composer. Read it over, then send.",
+                                )
+                            } else {
+                                let title = "Checked out, but not confirmed on the latest commit";
+                                Toast::new(Kind::Warning, title).description(format!(
+                                    "This checkout could not be confirmed at the {long}'s latest commit, so its code may differ. Local commits or uncommitted work keep a checkout where it is."
+                                ))
+                            }
                         }
                         Err(error) => Toast::new(
                             Kind::Error,
