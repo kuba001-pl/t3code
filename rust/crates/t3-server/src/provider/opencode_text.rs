@@ -7,7 +7,7 @@ use std::time::Duration;
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use super::opencode_server::{self, Conn, Launch};
+use super::opencode_server::{self, Conn, Launch, with_nulls};
 use super::opencode1::{read_catalog_model, selection_option};
 use super::opencode1_server::{self, Client, parse_model};
 use super::text_generation::TextRequest;
@@ -217,6 +217,7 @@ async fn generate_v2(
         "model": model,
         "permissions": [{"action": "*", "resource": "*", "effect": "ask"}],
     });
+    let body = with_nulls(body, &["agent", "id", "metadata", "parentID"]);
     let deadline = tokio::time::Instant::now() + GENERATION_TIMEOUT;
     let created = tokio::time::timeout_at(deadline, conn.post("/api/session", &body))
         .await
@@ -230,6 +231,7 @@ async fn generate_v2(
         if !files.is_empty() {
             prompt["files"] = json!(files);
         }
+        let prompt = with_nulls(prompt, &["delivery", "id", "resume"]);
         conn.post(&format!("{path}/prompt"), &prompt)
             .await
             .map_err(failed)?;
