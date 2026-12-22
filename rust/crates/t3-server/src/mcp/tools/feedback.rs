@@ -2,13 +2,13 @@
 
 use serde_json::Value;
 
-use super::{access, failure, ok};
+use super::{failure, ok, writes};
 use crate::SharedState;
 use crate::feedback::CLI_CLIENT_LABEL;
 use crate::mcp::{Caller, ToolResult};
 
 pub async fn submit(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    access::writing_caller(state, caller).await?;
+    writes::threadless_writer(state, caller).await?;
     let cli = caller
         .client
         .as_ref()

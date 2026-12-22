@@ -459,6 +459,7 @@ pub fn decide_launch(
     if launch.extra.get("titleRenamed") == Some(&json!(true)) {
         thread["titleRenamed"] = json!(true);
     }
+    stamp_launch_origin(&mut thread, launch);
     thread["deletedAt"] = Value::Null;
     let mut events = vec![
         Event::new(thread_id, "thread.created", &now, thread.clone()).instance(Some(&instance_id)),
@@ -600,6 +601,21 @@ pub fn decide_launch(
     Ok(Plan { events, effects })
 }
 
+/// What a launch the server itself built carries: the caller's tools, the link it came through,
+/// and its remote parent, which only linked work names.
+fn stamp_launch_origin(thread: &mut Value, launch: &ThreadLaunch) {
+    let given = |key: &str| launch.extra.get(key).filter(|value| !value.is_null());
+    if let Some(overrides) = given("toolOverrides") {
+        thread["toolOverrides"] = overrides.clone();
+    }
+    if let Some(origin) = given("linkOrigin") {
+        thread["linkOrigin"] = origin.clone();
+        if let Some(from) = given("delegatedFrom") {
+            thread["delegatedFrom"] = from.clone();
+        }
+    }
+}
+
 /// `thread.create` without an `initialMessage`: the thread alone; its workspace step follows.
 fn decide_bare_launch(
     connection: &Connection,
@@ -644,9 +660,7 @@ fn decide_bare_launch(
     if launch.extra.get("titleRenamed") == Some(&json!(true)) {
         thread["titleRenamed"] = json!(true);
     }
-    if let Some(overrides) = launch.extra.get("toolOverrides").filter(|o| !o.is_null()) {
-        thread["toolOverrides"] = overrides.clone();
-    }
+    stamp_launch_origin(&mut thread, launch);
     thread["deletedAt"] = Value::Null;
     Ok(Plan {
         events: vec![
@@ -1724,14 +1738,17 @@ pub fn decide_message_dispatch(
     }
     let mut message_events = start.message_events();
     // The thread that sent it is on the message and its item (`senderThreadId`).
-    if let Some(sender) = command
-        .extra
-        .get("senderThreadId")
-        .filter(|s| s.is_string())
-    {
+    // A linked environment's thread that sent it is on both too (`linkedSender`).
+    let sender = [
+        ("senderThreadId", Value::is_string as fn(&Value) -> bool),
+        ("linkedSender", Value::is_object),
+    ]
+    .into_iter()
+    .find_map(|(key, given)| Some((key, command.extra.get(key).filter(|s| given(s))?)));
+    if let Some((sender_key, sender)) = sender {
         for event in &mut message_events {
             if event.kind == "message.updated" {
-                event.payload["senderThreadId"] = sender.clone();
+                event.payload[sender_key] = sender.clone();
                 event.payload = super::delegation::canonical_message(event.payload.take());
             } else if let Value::Object(fields) = &mut event.payload {
                 let mut ordered = Map::new();
@@ -1739,7 +1756,7 @@ pub fn decide_message_dispatch(
                     let after = key == "messageId";
                     ordered.insert(key, value);
                     if after {
-                        ordered.insert("senderThreadId".into(), sender.clone());
+                        ordered.insert(sender_key.into(), sender.clone());
                     }
                 }
                 *fields = ordered;
@@ -2169,6 +2186,9 @@ fn decide_queue_message(
         .filter(|s| s.is_string())
     {
         message["senderThreadId"] = sender.clone();
+    }
+    if let Some(sender) = command.extra.get("linkedSender").filter(|s| s.is_object()) {
+        message["linkedSender"] = sender.clone();
     }
     if follows_thread {
         message["followsThreadSelection"] = json!(true);

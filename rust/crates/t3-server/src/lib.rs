@@ -22,6 +22,7 @@ pub mod node_runtime;
 pub mod orchestration;
 pub mod ownership;
 pub mod pair;
+pub mod peer;
 pub mod persistence;
 pub mod provider;
 pub mod review;

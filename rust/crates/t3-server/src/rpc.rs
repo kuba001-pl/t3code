@@ -197,6 +197,9 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
     if let Some(reply) = crate::workflows::dispatch(state, session, tag, &payload).await {
         return reply;
     }
+    if let Some(reply) = crate::peer::rpc::dispatch(state, session, tag, &payload).await {
+        return reply;
+    }
     let Some((scope, _kind)) = method(tag) else {
         eprintln!("rpc: {tag} is not implemented by this server");
         return Reply::Exit(die(format!("Unknown request tag: {tag}")));
@@ -1100,7 +1103,13 @@ async fn dispatch_command(state: &SharedState, mut payload: Value) -> Reply {
     }
 }
 
-async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
+async fn launch_thread(state: &SharedState, mut payload: Value) -> Reply {
+    // Only the server stamps where work came from, so a client's launch cannot claim it.
+    if let Some(fields) = payload.as_object_mut() {
+        for field in ["linkOrigin", "delegatedFrom", "workflowRun"] {
+            fields.remove(field);
+        }
+    }
     let mut launch =
         match serde_json::from_value::<t3_protocol::commands::ThreadLaunch>(payload.clone()) {
             Ok(launch) => launch,

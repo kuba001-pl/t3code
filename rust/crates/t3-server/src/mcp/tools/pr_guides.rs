@@ -16,7 +16,7 @@ pub async fn write_pull_request_guides(
     caller: &Caller,
     args: &Value,
 ) -> ToolResult {
-    access::writing_caller(state, caller).await?;
+    access::capability_writer(state, caller).await?;
     require_capability(state, caller)?;
     let caller_thread = match &caller.thread {
         Some(thread) => access::shell(state, &thread.thread_id).await.ok().flatten(),

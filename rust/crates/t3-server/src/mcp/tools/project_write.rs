@@ -250,7 +250,7 @@ fn with_settings(state: &SharedState, project: Value) -> Value {
 }
 
 pub async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    writes::environment_writer(state, caller).await?;
+    writes::environment_adder(state, caller).await?;
     let mut input = args.as_object().cloned().unwrap_or_default();
     let model_given = input
         .get("defaultModelSelection")

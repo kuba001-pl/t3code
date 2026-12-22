@@ -20,6 +20,27 @@ const BRACKETED_PASTE_ON: &str = "\x1b[?2004h";
 const BRACKETED_PASTE_OFF: &str = "\x1b[?2004l";
 const SHELL_QUIET_FALLBACK: Duration = Duration::from_secs(3);
 
+/// Whether a link below full access started the thread. A project's own commands never run for
+/// such work, and an unreadable origin counts as an error rather than as nobody's.
+pub fn started_by_fenced_link(
+    connection: &rusqlite::Connection,
+    thread_id: &str,
+) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension as _;
+    let origin: Option<Option<String>> = connection
+        .query_row(
+            "SELECT json_extract(payload_json, '$.linkOrigin')
+             FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(origin
+        .flatten()
+        .and_then(|origin| serde_json::from_str::<Value>(&origin).ok())
+        .is_some_and(|origin| crate::mcp::tools::access::is_fenced(&origin)))
+}
+
 /// `resolveProjectScripts`: the project's scripts as settings override them.
 pub fn resolve_scripts(
     settings: &Map<String, Value>,

@@ -964,6 +964,15 @@ impl Orchestrator {
         setup: Option<&Setup>,
     ) -> Result<Option<setup_script::Started>, Failure> {
         let project_id = inputs.project_id.clone();
+        let thread_id = inputs.thread_id.clone();
+        let fenced = self
+            .engine
+            .read(move |connection| setup_script::started_by_fenced_link(connection, &thread_id))
+            .await
+            .map_err(step("run-setup-script"))?;
+        if fenced {
+            return Ok(None);
+        }
         let scripts = self
             .engine
             .read(move |connection| {

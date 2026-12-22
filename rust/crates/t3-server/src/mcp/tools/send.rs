@@ -113,7 +113,7 @@ pub async fn send(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
     if parent_id.as_deref() != Some(thread_id.as_str()) {
         access::assert_live_caller(caller, &context)?;
     }
-    access::assert_target_within_limits(&context.limits, &target)?;
+    access::assert_target_within_limits(caller, &context.limits, &target)?;
     if target["lineage"]["relationshipToParent"] == "subagent"
         && target["creationSource"] == "provider"
     {
@@ -223,6 +223,8 @@ pub async fn send(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
     put("messageId", json!(message_id));
     if let Some(parent) = &parent_id {
         put("senderThreadId", json!(parent));
+    } else if let Some(sender) = caller.client.as_ref().and_then(|c| c.sender_thread.clone()) {
+        put("linkedSender", sender);
     }
     put("text", args["message"].clone());
     put("attachments", json!([]));
@@ -621,6 +623,10 @@ pub async fn wait(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
     let (_, _) = scoped_target(state, caller, &thread_id).await?;
     let timeout_ms = match args.get("timeoutMs").and_then(Value::as_f64) {
         None => DEFAULT_WAIT_TIMEOUT_MS,
+        // Older linked peers send 50 s wait slices and treat invalid_request as terminal.
+        Some(ms) if caller.client.as_ref().is_some_and(|client| client.linked) => {
+            ms.clamp(1.0, MAX_WAIT_TIMEOUT_MS as f64) as u64
+        }
         Some(ms) if ms.is_nan() || ms < 1.0 => {
             return Err(failure(
                 "invalid_request",

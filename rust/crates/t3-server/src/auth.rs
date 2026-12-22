@@ -328,10 +328,43 @@ impl Auth {
         }
     }
 
-    /// A session token issued to another environment's peer link (`plk`).
-    pub fn is_peer_link_token(&self, token: &str) -> bool {
-        self.decode_token(token)
-            .is_some_and(|claims| claims.get("plk").is_some_and(|plk| !plk.is_null()))
+    /// `renewPeerLinkSession`: moves a link session's end out to a full term when this use finds
+    /// it a day or more short; `None` when the session ended meanwhile.
+    pub fn renew_peer_link(
+        connection: &Connection,
+        session_id: &str,
+        expires_at: i64,
+    ) -> rusqlite::Result<Option<i64>> {
+        const STEP_MS: i64 = 24 * 60 * 60 * 1000;
+        let now = time::now_ms();
+        let renewed = now + 30 * STEP_MS;
+        if renewed - expires_at < STEP_MS {
+            return Ok(Some(expires_at));
+        }
+        // The step is checked again here, so of two uses that read the same end one writes.
+        let extended = connection.execute(
+            "UPDATE auth_sessions SET expires_at = ?1
+             WHERE session_id = ?2 AND revoked_at IS NULL AND expires_at > ?3
+               AND expires_at <= ?4",
+            params![
+                time::format_iso(renewed),
+                session_id,
+                time::format_iso(now),
+                time::format_iso(renewed - STEP_MS),
+            ],
+        )?;
+        if extended > 0 {
+            return Ok(Some(renewed));
+        }
+        let current: Option<String> = connection
+            .query_row(
+                "SELECT expires_at FROM auth_sessions
+                 WHERE session_id = ?1 AND revoked_at IS NULL AND expires_at > ?2",
+                params![session_id, time::format_iso(now)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(current.and_then(|at| time::parse_iso(&at)))
     }
 
     /// A signed token's claims (`rtc`, `plk`...), if its signature holds.
@@ -1090,15 +1123,6 @@ mod tests {
         assert!(auth.decode_token(&format!("{payload}.AAAA")).is_none());
         assert!(auth.decode_token(&format!("{token}.x")).is_none());
         assert!(!token.contains('='));
-    }
-
-    #[test]
-    fn tells_peer_link_tokens() {
-        let auth = auth();
-        let link = auth.encode_token(&json!({"v": 1, "kind": "session", "sid": "s", "plk": 1}));
-        let plain = auth.encode_token(&json!({"v": 1, "kind": "session", "sid": "s"}));
-        assert!(auth.is_peer_link_token(&link));
-        assert!(!auth.is_peer_link_token(&plain));
     }
 
     #[test]

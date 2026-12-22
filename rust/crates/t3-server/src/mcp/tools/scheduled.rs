@@ -261,8 +261,9 @@ pub async fn schedule(state: &SharedState, caller: &Caller, args: &Value) -> Too
 }
 
 async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    // `startsThreads`, refused for linked callers (none reach this server).
-    access::writing_caller(state, caller).await?;
+    // `startsThreads`: a run starts long after its caller, with nothing to carry a link.
+    let writer = access::writing_caller(state, caller).await?;
+    access::assert_not_linked(caller, &writer, "schedule tasks in this environment")?;
     let (Some(prompt), Some(schedule)) = (str_field(args, "prompt"), schedule_arg(args)) else {
         return Err(invalid(
             "A new scheduled task needs `prompt` and `schedule`.",
@@ -382,10 +383,7 @@ async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolResul
 }
 
 async fn update(state: &SharedState, caller: &Caller, id: &str, args: &Value) -> ToolResult {
-    // `writes`: an orchestrating, live caller.
-    access::refuse_read_only_client(caller)?;
-    let context = access::read_caller(state, caller).await?;
-    access::assert_live_caller(caller, &context)?;
+    let context = super::writes::threadless_writer(state, caller).await?;
     let existing = load_task(state, id, &context).await?;
     let project_id = str_field(&existing, "projectId")
         .unwrap_or_default()
@@ -508,9 +506,7 @@ pub async fn list(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
 
 /// `delete_scheduled_task`.
 pub async fn delete(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    access::refuse_read_only_client(caller)?;
-    let context = access::read_caller(state, caller).await?;
-    access::assert_live_caller(caller, &context)?;
+    let context = super::writes::threadless_writer(state, caller).await?;
     let id = str_field(args, "scheduledTaskId").unwrap_or_default();
     let existing = load_task(state, id, &context).await?;
     live_for_other_project(

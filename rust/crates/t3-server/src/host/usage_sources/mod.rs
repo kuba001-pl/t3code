@@ -5,7 +5,7 @@
 //! Gap: a run stopped by a limit does not ask the hub when its accounts refill
 //! (`UsageLimitResetFallback`).
 
-mod cliproxy;
+pub(crate) mod cliproxy;
 mod decode;
 mod readings;
 

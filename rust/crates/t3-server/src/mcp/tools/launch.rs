@@ -399,6 +399,7 @@ pub async fn launch(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
         resolve_runtime_mode(&context.limits.runtime_mode, text("runtimeMode"), None)?;
     let interaction_mode =
         resolve_interaction_mode(&context.limits.interaction_mode, text("interactionMode"))?;
+    let link_origin = access::link_origin(caller, &context);
     let context = access::read_caller(state, caller).await?;
     let caller_shell = context.shell.clone();
     let command_id = match text("clientRequestId") {
@@ -641,6 +642,15 @@ pub async fn launch(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
         launch.insert("initialMessage".into(), Value::Object(initial));
     }
     launch.insert("createdBy".into(), json!("agent"));
+    // Only a link's word names a remote parent or the workflow run a thread is a step of.
+    if let Some(origin) = link_origin {
+        launch.insert("linkOrigin".into(), origin);
+        for key in ["delegatedFrom", "workflowRun"] {
+            if let Some(from) = args.get(key).filter(|from| !from.is_null()) {
+                launch.insert(key.into(), from.clone());
+            }
+        }
+    }
     let mut launch: t3_protocol::commands::ThreadLaunch =
         serde_json::from_value(Value::Object(launch))
             .map_err(|error| invalid(&format!("The launch could not be read: {error}")))?;

@@ -162,12 +162,9 @@ fn machine_kind() -> Option<&'static str> {
 
 /// Capabilities this server implements, in Node's order. Keep this list honest: each one changes
 /// client behavior. Left out because the feature is missing: accessTokenRenewal and
-/// sessionKeyPairing (no DPoP), storageCleanup, storageCleanupRun, projectWorktreeCleanup and
-/// settledWorktreeCleanup (worktree and file rules are not applied), hostPressure
-/// off Linux, providerWorkspaceSnapshotsOnDemand, modelCatalogRefresh,
-/// previewTunnelSetting, serverBrowser, environmentName
-/// (read only at startup), voice, linked environments,
-/// mcpHostedApproval.
+/// sessionKeyPairing (no DPoP), hostPressure off Linux, providerWorkspaceSnapshotsOnDemand,
+/// modelCatalogRefresh, previewTunnelSetting, serverBrowser, environmentName (read only at
+/// startup), voice, linked environments, mcpHostedApproval.
 fn capabilities() -> Value {
     let mut capabilities = Map::new();
     for name in [
@@ -196,10 +193,14 @@ fn capabilities() -> Value {
         "requiredWorktreeBootstrap",
         "threadSettlement",
         "threadAutoSettlement",
+        "storageCleanup",
+        "storageCleanupRun",
         "databaseStorage",
         "otlpEndpointCheck",
         "textGeneratorUpdates",
         "secretSourceCheck",
+        "projectWorktreeCleanup",
+        "settledWorktreeCleanup",
         "worktreesDirectory",
         "threadAutoSettlementScope",
         "threadRestartContinuation",

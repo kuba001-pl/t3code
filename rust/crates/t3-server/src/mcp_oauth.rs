@@ -266,7 +266,7 @@ fn empty(status: StatusCode) -> Response {
 }
 
 /// `HttpApiSchemaError`: a payload that fails its schema gets an empty 400.
-fn schema_error() -> Response {
+pub(crate) fn schema_error() -> Response {
     empty(StatusCode::BAD_REQUEST)
 }
 
@@ -860,7 +860,7 @@ async fn approving_session(
     Some((token, session.scopes))
 }
 
-fn read_json_payload(headers: &HeaderMap, body: &[u8]) -> Result<Value, Response> {
+pub(crate) fn read_json_payload(headers: &HeaderMap, body: &[u8]) -> Result<Value, Response> {
     if let Some(refused) = content_type_refused(headers, Payload::Json) {
         return Err(refused);
     }

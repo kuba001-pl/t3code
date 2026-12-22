@@ -154,13 +154,21 @@ pub(super) fn http_client() -> &'static reqwest::Client {
 }
 
 /// The code Node's `fetch` would have failed with (`nodeErrorCode`).
-fn node_error_code(error: &reqwest::Error) -> Option<&'static str> {
+pub(crate) fn node_error_code(error: &reqwest::Error) -> Option<&'static str> {
     let mut source: Option<&(dyn Error + 'static)> = Some(error);
     while let Some(at) = source {
-        if let Some(io) = at.downcast_ref::<std::io::Error>()
-            && let Some(code) = crate::workspace::wire::errno_code(io)
-        {
-            return Some(code);
+        if let Some(io) = at.downcast_ref::<std::io::Error>() {
+            let network = match io.kind() {
+                std::io::ErrorKind::ConnectionRefused => Some("ECONNREFUSED"),
+                std::io::ErrorKind::ConnectionReset => Some("ECONNRESET"),
+                std::io::ErrorKind::HostUnreachable => Some("EHOSTUNREACH"),
+                std::io::ErrorKind::NetworkUnreachable => Some("ENETUNREACH"),
+                std::io::ErrorKind::TimedOut => Some("ETIMEDOUT"),
+                _ => None,
+            };
+            if let Some(code) = network.or_else(|| crate::workspace::wire::errno_code(io)) {
+                return Some(code);
+            }
         }
         let text = at.to_string();
         for (said, code) in [
@@ -174,6 +182,7 @@ fn node_error_code(error: &reqwest::Error) -> Option<&'static str> {
             ("InvalidContentType", "ERR_SSL_WRONG_VERSION_NUMBER"),
             ("Expired", "CERT_HAS_EXPIRED"),
             ("certificate expired", "CERT_HAS_EXPIRED"),
+            ("Temporary failure in name resolution", "EAI_AGAIN"),
             ("failed to lookup address", "ENOTFOUND"),
             (
                 "connection closed before message completed",
