@@ -181,6 +181,13 @@ impl ToolOutput {
         }
     }
 
+    pub(crate) fn structured(value: Value) -> Self {
+        Self {
+            structured: Some(value),
+            content: None,
+        }
+    }
+
     /// `claudeNativeToolOutputValue`: the structured result when there is one, beside the block's
     /// content only when that carries images the structured result lacks.
     pub(crate) fn value(&self) -> Option<Value> {

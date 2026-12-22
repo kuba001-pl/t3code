@@ -47,6 +47,9 @@ impl Handoffs {
         {
             fields.remove("pendingBackgroundTasks");
             fields.remove("goal");
+            if fields.get("nativeMetadata").is_some_and(Value::is_null) {
+                fields.remove("nativeMetadata");
+            }
         }
     }
 

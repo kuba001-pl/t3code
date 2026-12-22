@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-use super::claude_adapter::{ClaudeTurn, native_ref};
+use super::claude_adapter::{ClaudeTurn, native_ref, root_text};
 use crate::orchestration::sink::Event;
 use crate::time::now_ms;
 
@@ -29,6 +29,8 @@ pub struct Schedule {
     wakeup_at: Option<i64>,
     /// Claude started a turn by itself inside the margin, which may be the wakeup.
     possibly_early: bool,
+    /// The last turn start may have been the wakeup's.
+    pub started_turn: bool,
     /// Its last Stop hook listed cron or `/loop` jobs.
     pub crons: bool,
 }
@@ -55,10 +57,13 @@ impl Schedule {
     /// `trackClaudeScheduledWakeup`.
     pub fn track(&mut self, message: &Value, idle: bool) {
         if message["type"] == "system" && message["subtype"] == "init" {
+            let now = now_ms();
+            self.started_turn = self
+                .wakeup_at
+                .is_some_and(|at| now >= at - EARLY_FIRE_MARGIN_MS);
             let Some(at) = self.wakeup_at else {
                 return;
             };
-            let now = now_ms();
             if now >= at {
                 self.wakeup_at = None;
             } else if idle && now >= at - EARLY_FIRE_MARGIN_MS {
@@ -118,12 +123,8 @@ fn stop_hook_feedback(message: &Value) -> Option<String> {
     {
         return None;
     }
-    let content = &message["message"]["content"];
-    let text = match content {
-        Value::String(text) => text.clone(),
-        _ => super::claude_outcome::text_of(content),
-    };
-    text.strip_prefix("Stop hook feedback:\n")
+    root_text(&message["message"])
+        .strip_prefix("Stop hook feedback:\n")
         .map(str::to_owned)
 }
 
@@ -151,19 +152,18 @@ fn next_goal(current: &Value, message: &Value) -> Option<Value> {
     // Claude drops a goal on a context, sign-in or billing failure and reports it only here.
     if message["type"] == "system"
         && message["subtype"] == "informational"
-        && message["content"].as_str().is_some_and(|text| {
-            text.starts_with("Goal cleared after an unrecoverable error (")
-        })
+        && message["content"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Goal cleared after an unrecoverable error ("))
     {
         return Some(Value::Null);
     }
     if message["type"] == "assistant" {
-        if !message["parent_tool_use_id"].is_null()
-            || message["message"]["model"] != "<synthetic>"
+        if !message["parent_tool_use_id"].is_null() || message["message"]["model"] != "<synthetic>"
         {
             return None;
         }
-        let text = super::claude_outcome::text_of(&message["message"]["content"]);
+        let text = root_text(&message["message"]);
         let text = text.trim();
         if let Some(objective) = text.strip_prefix("Goal set: ") {
             let objective = objective.trim();
@@ -223,10 +223,7 @@ impl ClaudeTurn {
         let mut events = self.answer_so_far();
         let (native_id, strength) = match message["uuid"].as_str() {
             Some(uuid) => (uuid.to_owned(), "strong"),
-            None => (
-                format!("stop-hook:{}", self.ctx.provider_turn_id()),
-                "weak",
-            ),
+            None => (format!("stop-hook:{}", self.ctx.provider_turn_id()), "weak"),
         };
         events.push(self.item_event(self.turn_item(
             &native_id,
@@ -276,8 +273,14 @@ mod tests {
         assert_eq!(checked["checks"], 1);
         assert_eq!(checked["lastCheck"], "tests fail");
         let active = next_goal(&checked, &said("Goal active: ship it (4 turns)")).unwrap();
-        assert_eq!((&active["checks"], &active["lastCheck"]), (&json!(4), &json!("tests fail")));
-        assert_eq!(next_goal(&active, &said("Goal cleared: ship it")), Some(Value::Null));
+        assert_eq!(
+            (&active["checks"], &active["lastCheck"]),
+            (&json!(4), &json!("tests fail"))
+        );
+        assert_eq!(
+            next_goal(&active, &said("Goal cleared: ship it")),
+            Some(Value::Null)
+        );
         assert_eq!(next_goal(&active, &said("Working on it")), None);
     }
 
@@ -300,7 +303,10 @@ mod tests {
         schedule.track(&call("b"), false);
         schedule.track(&answer("b", now_ms() + 60_000), false);
         schedule.track(&start, true);
-        schedule.track(&json!({"type": "result", "origin": {"kind": "task-notification"}}), true);
+        schedule.track(
+            &json!({"type": "result", "origin": {"kind": "task-notification"}}),
+            true,
+        );
         assert!(schedule.pending_task().is_some());
         schedule.track(&start, true);
         schedule.track(&json!({"type": "result"}), true);

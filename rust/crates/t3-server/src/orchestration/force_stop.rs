@@ -683,6 +683,7 @@ pub enum StopWorkflowError {
     NotRunning,
     Unsupported,
     Unavailable,
+    StopFailed,
 }
 
 impl StopWorkflowError {
@@ -691,6 +692,7 @@ impl StopWorkflowError {
             Self::NotRunning => "not-running",
             Self::Unsupported => "unsupported",
             Self::Unavailable => "unavailable",
+            Self::StopFailed => "stop-failed",
         }
     }
 
@@ -699,12 +701,12 @@ impl StopWorkflowError {
             Self::NotRunning => "This workflow is no longer running.",
             Self::Unsupported => "This provider cannot stop a workflow.",
             Self::Unavailable => "This workflow has no live provider task.",
+            Self::StopFailed => "Failed to stop the workflow.",
         }
     }
 }
 
-/// `ThreadManagementService.stopWorkflow`. The Claude adapter here has no task stop, so a live
-/// workflow ends as `unsupported`, as a Node runtime without `stopTask` does.
+/// `ThreadManagementService.stopWorkflow`.
 pub async fn stop_workflow(
     orchestrator: &Orchestrator,
     thread_id: &str,
@@ -780,10 +782,10 @@ pub async fn stop_workflow(
     let Some(session) = session.filter(|_| !task_id.is_empty()) else {
         return Err(StopWorkflowError::Unavailable);
     };
-    if !orchestrator.providers.is_live(session).await {
-        return Err(StopWorkflowError::Unavailable);
+    match orchestrator.providers.stop_workflow(session, task_id).await {
+        None => Err(StopWorkflowError::Unavailable),
+        Some(stopped) => stopped.map_err(|_| StopWorkflowError::StopFailed),
     }
-    Err(StopWorkflowError::Unsupported)
 }
 
 /// `ThreadManagementService.forceStopThread`. The settlement is committed before the kill, so the

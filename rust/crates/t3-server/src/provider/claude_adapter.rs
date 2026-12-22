@@ -92,11 +92,11 @@ pub(crate) struct Tool {
 
 impl Tool {
     /// A call only its result announced.
-    fn unannounced(block: &Value) -> Self {
+    pub(crate) fn unannounced(block: &Value, at: &str) -> Self {
         Self {
             name: claude_tools::name_from_result(block),
             input: json!({}),
-            started_at: now_iso(),
+            started_at: at.to_owned(),
             completed: false,
             presentation: json!({}),
             output: ToolOutput::default(),
@@ -104,6 +104,72 @@ impl Tool {
             child: None,
         }
     }
+
+    /// The call as a subagent's, on its child thread.
+    pub(crate) fn on(mut self, child: &super::claude_subagents::ChildThread) -> Self {
+        self.child = Some((child.thread.clone(), child.root.clone()));
+        self
+    }
+}
+
+/// The tool calls an assistant frame of a subagent makes.
+pub(crate) fn child_tools(frame: &Value, at: &str) -> Vec<(String, Tool)> {
+    let presentations = tool_presentations(frame);
+    frame["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| frame["type"] == "assistant" && is_tool_use(block))
+        .map(|block| {
+            let id = block["id"].as_str().unwrap_or_default().to_owned();
+            let name = block["name"].as_str().unwrap_or_default().to_owned();
+            let presentation = presentations.get(&id).cloned().unwrap_or_else(|| {
+                mcp_tool_presentation(
+                    Some(&name.replacen("mcp__claude_ai_", "mcp__", 1)),
+                    &Value::Null,
+                )
+            });
+            let tool = Tool {
+                name,
+                input: block["input"].clone(),
+                started_at: at.to_owned(),
+                completed: false,
+                presentation,
+                output: ToolOutput::default(),
+                non_execution_kind: None,
+                child: None,
+            };
+            (id, tool)
+        })
+        .collect()
+}
+
+/// The settled call's output and status (`settleToolCall`). `stopped`: Stop denied the call.
+pub(crate) fn settle_tool(
+    tool: &mut Tool,
+    frame: &Value,
+    block: &Value,
+    output: ToolOutput,
+    stopped: bool,
+) -> String {
+    let id = block["tool_use_id"].as_str().unwrap_or_default();
+    let forged = tool.name.starts_with("mcp__")
+        && output
+            .value()
+            .is_some_and(|value| super::mcp_app::forged(&value));
+    tool.output = if forged {
+        ToolOutput::structured(json!({"result": output.value()}))
+    } else {
+        output
+    };
+    tool.non_execution_kind = non_execution_kind(frame, id);
+    match tool.non_execution_kind.as_deref() {
+        Some(kind @ ("cancelled" | "interrupted")) => kind,
+        _ if !is_result_error(block) => "completed",
+        _ if stopped => "interrupted",
+        _ => "failed",
+    }
+    .to_owned()
 }
 
 /// `jsonStringifyForTool`.
@@ -114,6 +180,23 @@ pub(crate) fn json_for_tool(value: &Value) -> String {
     }
 }
 
+/// What Claude asked, which decides the shape of the answer.
+#[derive(Clone)]
+pub enum Reply {
+    Tool,
+    /// `AskUserQuestion`.
+    Questions,
+    /// The `resume_return` dialog, asked as this question.
+    ResumeDialog(String),
+    /// An MCP server's request: what accepting answers, and the session grant it can leave.
+    Elicitation {
+        acceptance: Value,
+        /// `None` for T3's own request, whose answer goes back to it by its message.
+        grant: Option<(String, String)>,
+        message: String,
+    },
+}
+
 #[derive(Clone)]
 pub struct Pending {
     pub control_id: String,
@@ -122,8 +205,7 @@ pub struct Pending {
     pub request: Value,
     pub node: Value,
     pub turn_item: Value,
-    /// An `AskUserQuestion` waiting for answers rather than an approval decision.
-    pub user_input: bool,
+    pub reply: Reply,
     pub tool_name: String,
     /// The CLI's `permission_suggestions`, granted for the session on `acceptForSession`.
     pub suggestions: Value,
@@ -170,6 +252,8 @@ pub struct ClaudeTurn {
     /// A continuation run (`isClaudeProviderContinuationTurn`): it sent no prompt and ingests a
     /// held wake.
     pub continuation: bool,
+    /// The apps the settling calls show, by tool use.
+    pub(crate) apps: HashMap<String, Value>,
     /// The provider thread as last published, the base of roster updates.
     pub provider_thread: Value,
     /// The run a subagent's events belong to while they are built: the run that launched it,
@@ -188,6 +272,8 @@ pub struct ClaudeTurn {
     cutting_off: bool,
     /// The last root reply's segment (`assistant.lastReply`).
     last_reply: Option<String>,
+    /// Claude answered after its goal was set, so it checked the goal (`goalCheckedTurns`).
+    pub(crate) goal_checked: bool,
 }
 
 struct StreamUsage {
@@ -645,12 +731,14 @@ impl ClaudeTurn {
             provider_thread: Value::Null,
             event_run: None,
             idle_frame: false,
+            apps: HashMap::new(),
             settled: false,
             steered_segments: Vec::new(),
             steered_ledger: Some((0, 0)),
             outcome: super::claude_outcome::Outcome::default(),
             cutting_off: false,
             last_reply: None,
+            goal_checked: false,
         }
     }
 
@@ -802,11 +890,24 @@ impl ClaudeTurn {
         if message["type"] == super::claude_transcripts::EFFORT_FRAME {
             return self.on_followed_effort(message);
         }
-        if !self.settled
-            && let Some(events) = self.on_condition(message)
-        {
-            return events;
+        if message["type"] == super::claude_transcripts::TRANSCRIPT_FRAME {
+            return self.on_transcript_frame(message);
         }
+        if !self.settled {
+            let mut events = self.on_continuation_sign(message);
+            if let Some(condition) = self.on_condition(message) {
+                events.extend(condition);
+                return events;
+            }
+            if !events.is_empty() {
+                events.extend(self.ingest_frame(message, replayed));
+                return events;
+            }
+        }
+        self.ingest_frame(message, replayed)
+    }
+
+    fn ingest_frame(&mut self, message: &Value, replayed: bool) -> Vec<Event> {
         if message["type"] == "system" {
             match message["subtype"].as_str() {
                 Some("background_tasks_changed") => return self.on_roster_frame(message),
@@ -885,35 +986,10 @@ impl ClaudeTurn {
     /// A frame a subagent streamed: its tool calls, their results, its thinking and reply.
     fn on_subagent_frame(&mut self, parent: &str, message: &Value) -> Vec<Event> {
         let mut events = Vec::new();
-        let content = message["message"]["content"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        if message["type"] == "assistant" {
-            let presentations = tool_presentations(message);
-            for block in content.iter().filter(|block| is_tool_use(block)) {
-                let id = block["id"].as_str().unwrap_or_default().to_owned();
-                let name = block["name"].as_str().unwrap_or_default().to_owned();
-                if name == "Agent" {
-                    self.remember_launch(&id, &block["input"], Some(parent));
-                    continue;
-                }
-                let presentation = presentations.get(&id).cloned().unwrap_or_else(|| {
-                    mcp_tool_presentation(
-                        Some(&name.replacen("mcp__claude_ai_", "mcp__", 1)),
-                        &Value::Null,
-                    )
-                });
-                let tool = Tool {
-                    name,
-                    input: block["input"].clone(),
-                    started_at: now_iso(),
-                    completed: false,
-                    presentation,
-                    output: ToolOutput::default(),
-                    non_execution_kind: None,
-                    child: None,
-                };
+        for (id, tool) in child_tools(message, &now_iso()) {
+            if tool.name == "Agent" {
+                self.remember_launch(&id, &tool.input, Some(parent));
+            } else {
                 events.extend(self.start_child_tool(parent, &id, tool));
             }
         }
@@ -924,6 +1000,7 @@ impl ClaudeTurn {
                 continue;
             }
             let is_error = is_result_error(&block);
+            events.extend(self.workflow_launched(id, output.value().as_ref()));
             if !self.subagents.tool_calls.contains_key(id) {
                 if let Some(settled) =
                     self.settle_subagent_call(id, is_error, output.value().as_ref())
@@ -931,14 +1008,15 @@ impl ClaudeTurn {
                     events.extend(settled);
                     continue;
                 }
-                let tool = Tool::unannounced(&block);
+                let tool = Tool::unannounced(&block, &now_iso());
                 events.extend(self.start_child_tool(parent, id, tool));
             }
             let Some(mut tool) = self.subagents.tool_calls.remove(id) else {
                 continue;
             };
             tool.completed = true;
-            let status = self.settle_tool(&mut tool, message, &block, output);
+            let stopped = self.denied_by_stop(message, &block);
+            let status = settle_tool(&mut tool, message, &block, output, stopped);
             events.extend(self.tool_artifacts(id, &tool, &status));
             events.extend(self.task_list(&tool, &block));
         }
@@ -1342,25 +1420,27 @@ impl ClaudeTurn {
         events
     }
 
-    /// The settled call's output and status (`settleToolCall`).
-    fn settle_tool(
-        &self,
-        tool: &mut Tool,
-        frame: &Value,
-        block: &Value,
-        output: ToolOutput,
-    ) -> String {
+    /// Stop denies the calls it cuts short; a real error can still arrive after it.
+    fn denied_by_stop(&self, frame: &Value, block: &Value) -> bool {
         let id = block["tool_use_id"].as_str().unwrap_or_default();
-        tool.output = output;
-        tool.non_execution_kind = non_execution_kind(frame, id);
-        match tool.non_execution_kind.as_deref() {
-            Some(kind @ ("cancelled" | "interrupted")) => kind,
-            _ if !is_result_error(block) => "completed",
-            // Stop denies the calls it cuts short; a real error can still arrive after it.
-            Some("user-rejected") if self.interrupted => "interrupted",
-            _ => "failed",
+        self.interrupted && non_execution_kind(frame, id).as_deref() == Some("user-rejected")
+    }
+
+    /// The MCP calls a root frame settles, which may show an app.
+    pub(crate) fn app_calls(&self, frame: &Value) -> Vec<(String, String)> {
+        if frame["type"] != "user" || !frame["parent_tool_use_id"].is_null() {
+            return Vec::new();
         }
-        .to_owned()
+        result_entries(frame)
+            .into_iter()
+            .filter(|(block, _)| !is_result_error(block))
+            .filter_map(|(block, _)| {
+                let id = block["tool_use_id"].as_str()?;
+                let name = &self.tools.get(id)?.name;
+                (name.starts_with("mcp__") && !name.starts_with("mcp__t3-code__"))
+                    .then(|| (id.to_owned(), name.clone()))
+            })
+            .collect()
     }
 
     /// The tool results a root frame carries.
@@ -1368,6 +1448,7 @@ impl ClaudeTurn {
         let mut events = Vec::new();
         for (block, output) in result_entries(frame) {
             let id = block["tool_use_id"].as_str().unwrap_or_default();
+            events.extend(self.workflow_launched(id, output.value().as_ref()));
             if !self.tools.contains_key(id) {
                 if let Some(settled) =
                     self.settle_subagent_call(id, is_result_error(&block), output.value().as_ref())
@@ -1375,13 +1456,20 @@ impl ClaudeTurn {
                     events.extend(settled);
                     continue;
                 }
-                self.tools.insert(id.to_owned(), Tool::unannounced(&block));
+                self.tools
+                    .insert(id.to_owned(), Tool::unannounced(&block, &now_iso()));
                 events.extend(self.tool_events(id, "running"));
             }
             let Some(mut tool) = self.tools.get(id).cloned() else {
                 continue;
             };
-            let status = self.settle_tool(&mut tool, frame, &block, output);
+            let stopped = self.denied_by_stop(frame, &block);
+            let value = output.value();
+            let status = settle_tool(&mut tool, frame, &block, output, stopped);
+            if let Some(reference) = self.apps.remove(id) {
+                let result = super::mcp_app::claude_call_result(value.as_ref());
+                tool.output = ToolOutput::structured(super::mcp_app::output(reference, result));
+            }
             self.tools.insert(id.to_owned(), tool.clone());
             events.extend(self.tool_events(id, &status));
             events.extend(self.task_list(&tool, &block));
@@ -1417,9 +1505,18 @@ impl ClaudeTurn {
 
     /// `buildToolCallArtifacts`: a root call runs on the turn; a subagent's on its child thread.
     pub(crate) fn tool_artifacts(&self, id: &str, tool: &Tool, status: &str) -> Vec<Event> {
+        self.tool_artifacts_at(id, tool, status, &now_iso())
+    }
+
+    pub(crate) fn tool_artifacts_at(
+        &self,
+        id: &str,
+        tool: &Tool,
+        status: &str,
+        now: &str,
+    ) -> Vec<Event> {
         let done = status != "running";
         let (item_type, _) = classify(&tool.name);
-        let now = now_iso();
         let completed_at = if done { json!(now) } else { Value::Null };
         let node_id = node_id(id);
         let (thread_id, run_id, root_node_id, provider_thread_id, provider_turn_id) =
@@ -1722,44 +1819,6 @@ impl ClaudeTurn {
         let (_, kind) = classify(tool_name);
         let mut events = self.close_text_segments();
         events.extend(self.start_requested_tool(&tool_use_id, request));
-        let now = now_iso();
-        let provider_turn_id = self.ctx.provider_turn_id();
-        let request_id = ids::runtime_request(DRIVER, &provider_turn_id, &tool_use_id);
-        let node_id = ids::approval_node(&request_id);
-        let parent = if self.tools.contains_key(&tool_use_id) {
-            self::node_id(&tool_use_id)
-        } else {
-            self.ctx.root_node_id.clone()
-        };
-        let node = json!({
-            "id": node_id,
-            "threadId": self.ctx.thread_id,
-            "runId": self.ctx.run_id,
-            "parentNodeId": parent,
-            "rootNodeId": self.ctx.root_node_id,
-            "kind": "approval_request",
-            "status": "waiting",
-            "countsForRun": false,
-            "providerThreadId": self.ctx.provider_thread_id,
-            "providerTurnId": provider_turn_id,
-            "nativeItemRef": native_ref(&tool_use_id, "strong"),
-            "runtimeRequestId": request_id,
-            "checkpointScopeId": null,
-            "startedAt": now,
-            "completedAt": null,
-        });
-        let runtime_request = json!({
-            "id": request_id,
-            "nodeId": node_id,
-            "providerTurnId": provider_turn_id,
-            "nativeRequestRef": native_ref(&tool_use_id, "strong"),
-            "kind": kind,
-            "status": "pending",
-            "responseCapability": {"type": "live", "providerSessionId": self.ctx.provider_session_id,
-                "supportsFeedback": true},
-            "createdAt": now,
-            "resolvedAt": null,
-        });
         // The user approves the command itself; Claude's title only summarizes it.
         let prompt = input["command"]
             .as_str()
@@ -1772,9 +1831,6 @@ impl ClaudeTurn {
                 str::to_owned,
             );
         let mut extra = Map::new();
-        extra.insert("type".into(), json!("approval_request"));
-        extra.insert("requestId".into(), json!(request_id));
-        extra.insert("requestKind".into(), json!(kind));
         let reason = claude_tools::plain_reason(request);
         if !reason.is_empty() && reason != prompt {
             extra.insert("reason".into(), json!(reason));
@@ -1796,6 +1852,166 @@ impl ClaudeTurn {
                     {"decision": "accept", "label": "Approve"}]),
             );
         }
+        let (pending, card) = self.open_card(Card {
+            control_id,
+            native_id: &tool_use_id,
+            kind,
+            feedback: true,
+            fields: extra,
+            input,
+            reply: Reply::Tool,
+            request,
+        });
+        events.extend(card);
+        (pending, events)
+    }
+
+    /// `AskUserQuestion`: a structured question card, answered through the call's own input.
+    pub fn begin_user_input(&mut self, control_id: &str, request: &Value) -> (Pending, Vec<Event>) {
+        let tool_use_id = request["tool_use_id"].as_str().unwrap_or_default();
+        let mut events = self.close_text_segments();
+        events.extend(self.start_requested_tool(tool_use_id, request));
+        let (pending, card) = self.open_card(Card {
+            control_id,
+            native_id: tool_use_id,
+            kind: "user_input",
+            feedback: false,
+            fields: questions_field(&request["input"]),
+            input: request["input"].clone(),
+            reply: Reply::Questions,
+            request,
+        });
+        events.extend(card);
+        (pending, events)
+    }
+
+    /// `onUserDialog`: a large old session asks whether to compact before it goes on. It is no
+    /// tool call, so its card hangs under the turn.
+    pub fn begin_resume_dialog(
+        &mut self,
+        control_id: &str,
+        request: &Value,
+    ) -> (Pending, Vec<Event>) {
+        let (question, input) = resume_dialog(&request["payload"]);
+        let mut events = self.close_text_segments();
+        let (pending, card) = self.open_card(Card {
+            control_id,
+            native_id: request["tool_use_id"].as_str().unwrap_or(control_id),
+            kind: "user_input",
+            feedback: false,
+            fields: questions_field(&input),
+            input,
+            reply: Reply::ResumeDialog(question),
+            request,
+        });
+        events.extend(card);
+        (pending, events)
+    }
+
+    /// `onElicitation`'s card. `own` is T3's own kept request, which names no app and offers no
+    /// answer to remember.
+    pub fn begin_elicitation(
+        &mut self,
+        control_id: &str,
+        request: &Value,
+        acceptance: Value,
+        own: Option<&crate::mcp::client_input::KeptRequest>,
+    ) -> (Pending, Vec<Event>) {
+        let server = request["mcp_server_name"].as_str().unwrap_or_default();
+        let message = request["message"].as_str().unwrap_or_default();
+        let mut options = vec![
+            json!({"decision": "cancel", "label": "Cancel"}),
+            json!({"decision": "decline", "label": "Decline"}),
+        ];
+        let mut fields = Map::new();
+        fields.insert("prompt".into(), json!(message));
+        match own {
+            None => {
+                options.push(
+                    json!({"decision": "acceptForSession", "label": "Always allow this session"}),
+                );
+                let app = request["display_name"]
+                    .as_str()
+                    .or_else(|| request["title"].as_str())
+                    .unwrap_or(server);
+                fields.insert("appName".into(), json!(app));
+            }
+            Some(kept) => {
+                if let Some(hooks) = &kept.push_hooks {
+                    fields.insert("pushHooks".into(), hooks.clone());
+                }
+            }
+        }
+        options.push(json!({"decision": "accept", "label": "Approve"}));
+        fields.insert("options".into(), Value::Array(options));
+        let mut events = self.close_text_segments();
+        let (pending, card) = self.open_card(Card {
+            control_id,
+            native_id: &format!("mcp-elicitation:{control_id}"),
+            kind: "mcp-elicitation",
+            feedback: false,
+            fields,
+            input: Value::Null,
+            reply: Reply::Elicitation {
+                acceptance,
+                grant: own
+                    .is_none()
+                    .then(|| (server.to_owned(), message.to_owned())),
+                message: message.to_owned(),
+            },
+            request,
+        });
+        events.extend(card);
+        (pending, events)
+    }
+
+    /// `buildApprovalRequestArtifacts`: the request, its node and its row.
+    fn open_card(&self, card: Card) -> (Pending, Vec<Event>) {
+        let now = now_iso();
+        let questions = card.fields.contains_key("questions");
+        let native = native_ref(card.native_id, "strong");
+        let provider_turn_id = self.ctx.provider_turn_id();
+        let request_id = ids::runtime_request(DRIVER, &provider_turn_id, card.native_id);
+        let node_id = ids::approval_node(&request_id);
+        let parent = match card.reply {
+            Reply::ResumeDialog(_) => self.ctx.root_node_id.clone(),
+            Reply::Tool if !self.tools.contains_key(card.native_id) => {
+                self.ctx.root_node_id.clone()
+            }
+            _ => self::node_id(card.native_id),
+        };
+        let node = json!({
+            "id": node_id,
+            "threadId": self.ctx.thread_id,
+            "runId": self.ctx.run_id,
+            "parentNodeId": parent,
+            "rootNodeId": self.ctx.root_node_id,
+            "kind": if questions { "user_input_request" } else { "approval_request" },
+            "status": "waiting",
+            "countsForRun": false,
+            "providerThreadId": self.ctx.provider_thread_id,
+            "providerTurnId": provider_turn_id,
+            "nativeItemRef": native,
+            "runtimeRequestId": request_id,
+            "checkpointScopeId": null,
+            "startedAt": now,
+            "completedAt": null,
+        });
+        let mut runtime_request = json!({
+            "id": request_id,
+            "nodeId": node_id,
+            "providerTurnId": provider_turn_id,
+            "nativeRequestRef": native,
+            "kind": card.kind,
+            "status": "pending",
+            "responseCapability":
+                {"type": "live", "providerSessionId": self.ctx.provider_session_id},
+            "createdAt": now,
+            "resolvedAt": null,
+        });
+        if card.feedback {
+            runtime_request["responseCapability"]["supportsFeedback"] = json!(true);
+        }
         let mut item = json!({
             "id": ids::approval_turn_item(&request_id),
             "threadId": self.ctx.thread_id,
@@ -1803,7 +2019,7 @@ impl ClaudeTurn {
             "nodeId": node_id,
             "providerThreadId": self.ctx.provider_thread_id,
             "providerTurnId": provider_turn_id,
-            "nativeItemRef": native_ref(&tool_use_id, "strong"),
+            "nativeItemRef": native,
             "parentItemId": null,
             "ordinal": 0,
             "status": "waiting",
@@ -1811,115 +2027,39 @@ impl ClaudeTurn {
             "startedAt": now,
             "completedAt": null,
             "updatedAt": now,
+            "type": if questions { "user_input_request" } else { "approval_request" },
+            "requestId": request_id,
         });
         if let Value::Object(object) = &mut item {
-            object.extend(extra);
+            if !questions {
+                object.insert("requestKind".into(), json!(card.kind));
+            }
+            object.extend(card.fields);
         }
-        events.push(self.event("node.updated", Some(&node_id), node.clone()));
-        events.push(self.event(
-            "runtime-request.updated",
-            Some(&node_id),
-            runtime_request.clone(),
-        ));
-        events.push(self.event("turn-item.updated", Some(&node_id), item.clone()));
-        (
-            Pending {
-                control_id: control_id.to_owned(),
-                tool_use_id,
-                input,
-                request: runtime_request,
-                node,
-                turn_item: item,
-                user_input: false,
-                tool_name: request["tool_name"].as_str().unwrap_or_default().to_owned(),
-                suggestions: request["permission_suggestions"].clone(),
-            },
-            events,
-        )
-    }
-
-    /// `AskUserQuestion`: a structured question card (`buildApprovalRequestArtifacts` with
-    /// questions), answered through `user_input_result`'s `updatedInput.answers`.
-    pub fn begin_user_input(&mut self, control_id: &str, request: &Value) -> (Pending, Vec<Event>) {
-        let tool_use_id = request["tool_use_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        let input = request["input"].clone();
-        let mut events = self.close_text_segments();
-        events.extend(self.start_requested_tool(&tool_use_id, request));
-        let now = now_iso();
-        let provider_turn_id = self.ctx.provider_turn_id();
-        let request_id = ids::runtime_request(DRIVER, &provider_turn_id, &tool_use_id);
-        let node_id = ids::approval_node(&request_id);
-        let node = json!({
-            "id": node_id,
-            "threadId": self.ctx.thread_id,
-            "runId": self.ctx.run_id,
-            "parentNodeId": self::node_id(&tool_use_id),
-            "rootNodeId": self.ctx.root_node_id,
-            "kind": "user_input_request",
-            "status": "waiting",
-            "countsForRun": false,
-            "providerThreadId": self.ctx.provider_thread_id,
-            "providerTurnId": provider_turn_id,
-            "nativeItemRef": native_ref(&tool_use_id, "strong"),
-            "runtimeRequestId": request_id,
-            "checkpointScopeId": null,
-            "startedAt": now,
-            "completedAt": null,
-        });
-        let runtime_request = json!({
-            "id": request_id,
-            "nodeId": node_id,
-            "providerTurnId": provider_turn_id,
-            "nativeRequestRef": native_ref(&tool_use_id, "strong"),
-            "kind": "user_input",
-            "status": "pending",
-            "responseCapability": {"type": "live", "providerSessionId": self.ctx.provider_session_id},
-            "createdAt": now,
-            "resolvedAt": null,
-        });
-        let item = json!({
-            "id": ids::approval_turn_item(&request_id),
-            "threadId": self.ctx.thread_id,
-            "runId": self.ctx.run_id,
-            "nodeId": node_id,
-            "providerThreadId": self.ctx.provider_thread_id,
-            "providerTurnId": provider_turn_id,
-            "nativeItemRef": native_ref(&tool_use_id, "strong"),
-            "parentItemId": null,
-            "ordinal": 0,
-            "status": "waiting",
-            "title": null,
-            "startedAt": now,
-            "completedAt": null,
-            "updatedAt": now,
-            "type": "user_input_request",
-            "requestId": request_id,
-            "questions": user_input_questions(&input),
-        });
-        events.push(self.event("node.updated", Some(&node_id), node.clone()));
-        events.push(self.event(
-            "runtime-request.updated",
-            Some(&node_id),
-            runtime_request.clone(),
-        ));
-        events.push(self.event("turn-item.updated", Some(&node_id), item.clone()));
-        (
-            Pending {
-                control_id: control_id.to_owned(),
-                tool_use_id,
-                input,
-                request: runtime_request,
-                node,
-                turn_item: item,
-                user_input: true,
-                tool_name: request["tool_name"].as_str().unwrap_or_default().to_owned(),
-                suggestions: request["permission_suggestions"].clone(),
-            },
-            events,
-        )
+        let events = vec![
+            self.event("node.updated", Some(&node_id), node.clone()),
+            self.event(
+                "runtime-request.updated",
+                Some(&node_id),
+                runtime_request.clone(),
+            ),
+            self.event("turn-item.updated", Some(&node_id), item.clone()),
+        ];
+        let pending = Pending {
+            control_id: card.control_id.to_owned(),
+            tool_use_id: card.native_id.to_owned(),
+            input: card.input,
+            request: runtime_request,
+            node,
+            turn_item: item,
+            reply: card.reply,
+            tool_name: card.request["tool_name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            suggestions: card.request["permission_suggestions"].clone(),
+        };
+        (pending, events)
     }
 
     /// `emitClaudePlanProjection`: a `TodoWrite` list or an `ExitPlanMode` proposal as a plan,
@@ -2102,6 +2242,9 @@ impl ClaudeTurn {
         self.cutting_off = status != "completed";
         let mut events = self.close_text_segments();
         events.extend(self.end_compaction(status, result));
+        if status != "completed" {
+            events.extend(self.end_workflows(status));
+        }
         // A call with no result by the end of a finished turn never ran.
         let ended = if status == "completed" {
             "failed"
@@ -2163,7 +2306,68 @@ impl ClaudeTurn {
 }
 
 /// `textFromClaudeContent`.
-fn root_text(message: &Value) -> String {
+/// What a request card shows, and how its answer goes back.
+struct Card<'a> {
+    control_id: &'a str,
+    native_id: &'a str,
+    kind: &'a str,
+    /// The person can say why they decline.
+    feedback: bool,
+    fields: Map<String, Value>,
+    input: Value,
+    reply: Reply,
+    request: &'a Value,
+}
+
+fn questions_field(input: &Value) -> Map<String, Value> {
+    Map::from_iter([("questions".to_owned(), user_input_questions(input))])
+}
+
+const COMPACT_ANSWER: &str = "Compact and continue";
+const NEVER_ANSWER: &str = "Don't ask again";
+
+/// The resume dialog as a question (`formatClaudeResumeCompactionQuestion`); clients match its
+/// words.
+fn resume_dialog(payload: &Value) -> (String, Value) {
+    let count = |key: &str| {
+        payload[key]
+            .as_f64()
+            .map_or(0, |value| value.max(0.0) as u64)
+    };
+    let minutes = count("sessionAgeMinutes");
+    let age = if minutes >= 60 {
+        format!("{}h {}m", minutes / 60, minutes % 60)
+    } else {
+        format!("{minutes}m")
+    };
+    let digits = count("estimatedTokens").to_string();
+    let mut tokens = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at) % 3 == 0 {
+            tokens.push(',');
+        }
+        tokens.push(digit);
+    }
+    let question = format!(
+        "This session is {age} old and uses {tokens} tokens. Compact it before continuing?"
+    );
+    let input = json!({"questions": [{
+        "header": "Resume session",
+        "question": question,
+        "options": [
+            {"label": COMPACT_ANSWER,
+                "description": "Resume with a summary and use fewer tokens."},
+            {"label": "Keep full history",
+                "description": "Resume without changing the conversation."},
+            {"label": NEVER_ANSWER,
+                "description": "Keep full history and skip future resume prompts."},
+        ],
+        "multiSelect": false,
+    }]});
+    (question, input)
+}
+
+pub(crate) fn root_text(message: &Value) -> String {
     match &message["content"] {
         Value::String(text) => text.clone(),
         content => content
@@ -2257,28 +2461,60 @@ pub fn proposed_plan(input: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The `can_use_tool` answer to an `AskUserQuestion` (`claudeSdkUserInputAnswers`); no answers
-/// means the question was withdrawn.
-pub fn user_input_result(pending: &Pending, answers: Option<&Map<String, Value>>) -> Value {
+/// The answer to a pending request: the person's answers or decision, or nothing when it is
+/// withdrawn.
+pub fn reply(
+    pending: &Pending,
+    decision: Option<&str>,
+    feedback: Option<&str>,
+    answers: Option<&Map<String, Value>>,
+) -> Value {
+    match &pending.reply {
+        Reply::Tool => permission_result(pending, decision, feedback),
+        Reply::Questions => user_input_result(pending, answers),
+        Reply::ResumeDialog(question) => {
+            let Some(answers) = answers else {
+                return json!({"behavior": "cancelled"});
+            };
+            let chosen = answers.get(question).map(answer_text);
+            let result = match chosen.as_deref() {
+                Some(COMPACT_ANSWER) => "compact",
+                Some(NEVER_ANSWER) => "never",
+                _ => "continue",
+            };
+            json!({"behavior": "completed", "result": result})
+        }
+        Reply::Elicitation { acceptance, .. } => match decision {
+            Some("accept" | "acceptForSession") => acceptance.clone(),
+            Some("cancel") | None => json!({"action": "cancel"}),
+            Some(_) => json!({"action": "decline"}),
+        },
+    }
+}
+
+/// `claudeSdkUserInputAnswers` for one answer.
+fn answer_text(answer: &Value) -> String {
+    match answer {
+        Value::Array(values) => values
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// The `can_use_tool` answer to an `AskUserQuestion`; no answers means it was withdrawn.
+fn user_input_result(pending: &Pending, answers: Option<&Map<String, Value>>) -> Value {
     let Some(answers) = answers else {
         return json!({"behavior": "deny", "message": "User cancelled tool execution.",
             "toolUseID": pending.tool_use_id});
     };
     let answers: Map<String, Value> = answers
         .iter()
-        .map(|(question, answer)| {
-            let text = match answer {
-                Value::Array(values) => values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                Value::String(text) => text.clone(),
-                Value::Null => String::new(),
-                other => other.to_string(),
-            };
-            (question.clone(), json!(text))
-        })
+        .map(|(question, answer)| (question.clone(), json!(answer_text(answer))))
         .collect();
     json!({"behavior": "allow",
         "updatedInput": {"questions": pending.input["questions"], "answers": answers},
@@ -2286,14 +2522,7 @@ pub fn user_input_result(pending: &Pending, answers: Option<&Map<String, Value>>
 }
 
 /// The `can_use_tool` answer for the user's decision (`permissionResultFromDecision`).
-pub fn permission_result(
-    pending: &Pending,
-    decision: Option<&str>,
-    feedback: Option<&str>,
-) -> Value {
-    if pending.user_input {
-        return user_input_result(pending, None);
-    }
+fn permission_result(pending: &Pending, decision: Option<&str>, feedback: Option<&str>) -> Value {
     match decision {
         Some("accept") => json!({"behavior": "allow", "updatedInput": pending.input,
             "toolUseID": pending.tool_use_id, "decisionClassification": "user_temporary"}),

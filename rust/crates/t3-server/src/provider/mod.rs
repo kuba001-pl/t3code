@@ -28,12 +28,14 @@ pub(crate) mod failure;
 mod rollback;
 pub(crate) use native_fork::is_compaction_run;
 pub use rollback::RollbackTarget;
+pub mod app_context;
 pub mod claude;
 pub mod claude_adapter;
 mod claude_attachments;
 mod claude_auth;
 mod claude_echo;
 mod claude_fork;
+mod claude_goals;
 mod claude_launch;
 mod claude_memory_undo;
 mod claude_modes;
@@ -45,6 +47,7 @@ mod claude_tasks;
 mod claude_tools;
 mod claude_transcripts;
 mod claude_wake;
+mod claude_workflows;
 pub mod codex;
 pub mod codex_adapter;
 mod codex_auth;
@@ -62,8 +65,10 @@ pub mod instructions;
 pub(crate) mod maintenance;
 pub(crate) mod maintenance_runner;
 pub mod mcp;
+mod mcp_app;
 pub mod mcp_bridge;
-pub mod muse;
+mod mcp_elicitation;
+mod muse;
 pub mod muse_adapter;
 pub(crate) mod muse_rpc;
 mod muse_subagents;
@@ -1015,6 +1020,7 @@ impl Providers {
         // Claude counts the attachments of one native conversation.
         if let Some(metadata) = start.provider_thread["nativeMetadata"].as_object_mut() {
             metadata.remove("claudeAttachmentBudget");
+            metadata.remove("claudeDeliveredAppContext");
         }
         start.recover = true;
         Box::pin(self.start_with(driver, start, run_id)).await
@@ -2011,11 +2017,24 @@ impl Providers {
     ) -> Result<(), ProviderError> {
         if self
             .codex
-            .respond(provider_session_id, request_id, decision, answers)
+            .respond(
+                &self.mcp.approvals,
+                provider_session_id,
+                request_id,
+                decision,
+                answers,
+            )
             .await?
             || self
                 .claude
-                .respond(provider_session_id, request_id, decision, feedback, answers)
+                .respond(
+                    self,
+                    provider_session_id,
+                    request_id,
+                    decision,
+                    feedback,
+                    answers,
+                )
                 .await?
             || self
                 .pi
@@ -2514,8 +2533,19 @@ impl Providers {
     }
 
     pub async fn is_live(&self, provider_session_id: &str) -> bool {
-        self.sessions.lock().await.contains_key(provider_session_id)
-            || self.codex.is_live(provider_session_id).await
+        let live = self.live_session_ids().await;
+        live.iter().any(|id| id == provider_session_id)
+    }
+
+    /// `stopTask`: `None` when no live Claude session has this id.
+    pub async fn stop_workflow(
+        &self,
+        provider_session_id: &str,
+        task_id: &str,
+    ) -> Option<Result<(), ProviderError>> {
+        self.claude
+            .stop_workflow(provider_session_id, task_id)
+            .await
     }
 
     /// Stops a session that ran no turn since `generation` (`idle_timeout`).
@@ -3207,6 +3237,33 @@ pub(crate) async fn run_settled(engine: &Engine, run_id: &str) -> bool {
         .ok()
         .flatten()
         .is_some_and(|run| settled_status(str_field(&run, "status")))
+}
+
+/// `delegatedTaskWillWake`: a delegated task still runs whose result will wake this thread.
+pub(crate) async fn task_will_wake(engine: &Engine, thread_id: &str) -> bool {
+    let thread_id = thread_id.to_owned();
+    engine
+        .read(move |connection| {
+            connection.query_row(
+                "SELECT EXISTS (
+                   SELECT 1 FROM orchestration_v2_projection_subagents task
+                   JOIN orchestration_v2_projection_threads thread
+                     ON thread.thread_id = task.thread_id
+                   JOIN orchestration_v2_projection_runs run ON run.run_id = task.run_id
+                   WHERE task.thread_id = ?1 AND task.origin = 'app_owned'
+                     AND task.status IN ('pending', 'running', 'waiting')
+                     AND thread.archived_at IS NULL AND thread.deleted_at IS NULL
+                     AND COALESCE(json_extract(run.payload_json,
+                       '$.delegatedCompletion.disposition'), 'open') = 'open'
+                     AND COALESCE(json_extract(task.payload_json,
+                       '$.completionDelivery.state'), '')
+                       NOT IN ('acknowledged', 'delivered', 'disposed'))",
+                [thread_id],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap_or(false)
 }
 
 /// The checkpoint the run's root scope captures once it settles.

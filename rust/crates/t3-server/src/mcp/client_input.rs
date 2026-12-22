@@ -241,7 +241,7 @@ fn accepted(
     let Some(thread) = &caller.thread else {
         return Approval::Accepted;
     };
-    let requests = &state.mcp.approvals;
+    let requests = &state.orchestrator.providers.mcp.approvals;
     let request = id.and_then(|id| requests.take(&thread.thread_id, id));
     if !requests.are_shown(&thread.provider_instance_id) {
         return Approval::Accepted;
@@ -268,7 +268,12 @@ pub fn answered(state: &SharedState, caller: &Caller, key: &str) -> Option<(Stri
         return Some((sent, approval));
     }
     if let (Some(thread), Some(id)) = (&caller.thread, &id) {
-        state.mcp.approvals.forget(&thread.thread_id, id);
+        state
+            .orchestrator
+            .providers
+            .mcp
+            .approvals
+            .forget(&thread.thread_id, id);
     }
     Some((sent, Approval::Declined))
 }
@@ -300,10 +305,12 @@ pub async fn ask_approval(
     let thread = caller.thread.as_ref();
     let record = || {
         thread.map(|thread| {
-            state
-                .mcp
-                .approvals
-                .record(&thread.thread_id, message, push_hooks.clone(), for_state)
+            state.orchestrator.providers.mcp.approvals.record(
+                &thread.thread_id,
+                message,
+                push_hooks.clone(),
+                for_state,
+            )
         })
     };
 
@@ -329,7 +336,12 @@ pub async fn ask_approval(
             _ => Approval::Declined,
         };
         if let (Some(thread), Some(recorded)) = (thread, &recorded) {
-            state.mcp.approvals.forget(&thread.thread_id, recorded);
+            state
+                .orchestrator
+                .providers
+                .mcp
+                .approvals
+                .forget(&thread.thread_id, recorded);
         }
         return approval;
     }
@@ -344,12 +356,22 @@ pub async fn ask_approval(
             return accepted(state, caller, sent_id.as_deref(), Some(sent_state));
         }
         if let (Some(thread), Some(id)) = (thread, sent_id) {
-            state.mcp.approvals.forget(&thread.thread_id, id);
+            state
+                .orchestrator
+                .providers
+                .mcp
+                .approvals
+                .forget(&thread.thread_id, id);
         }
         return Approval::Declined;
     }
     if let (Some(thread), Some((_, Some(id)))) = (thread, &sent) {
-        state.mcp.approvals.forget(&thread.thread_id, id);
+        state
+            .orchestrator
+            .providers
+            .mcp
+            .approvals
+            .forget(&thread.thread_id, id);
     }
     let recorded = record();
     let request_state = match &recorded {

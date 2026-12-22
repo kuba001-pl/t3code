@@ -651,6 +651,8 @@ pub(super) struct Thread {
     next_ordinal: Option<i64>,
     next_generation: u64,
     pub wake: Option<Wake>,
+    /// `record` has the head of a superseded turn, which was never stored.
+    unsaved_head: bool,
     pub permission: Vec<Value>,
     /// Parent rules last written into this child's `permission`.
     inherited: Vec<Value>,
@@ -664,6 +666,8 @@ pub(super) struct Ending {
     broken: bool,
     /// OpenCode never took the turn's prompt, so its run ends as one that could not start.
     refused: bool,
+    /// The run moved to another attempt, which now writes the provider thread.
+    pub superseded: bool,
     last_error: Option<String>,
     completed_at: String,
     /// The model whose context window the turn's usage names.
@@ -946,6 +950,7 @@ impl State {
             next_ordinal: Some(1),
             next_generation: 1,
             wake: None,
+            unsaved_head: false,
             permission: permission.unwrap_or_default(),
             inherited,
         });
@@ -998,6 +1003,13 @@ impl State {
         let mut record = begin.started.provider_thread.clone();
         if let Some(own) = &begin.own_thread_id {
             record["id"] = json!(own);
+            // A fork's record is the adapter's own, which always names both.
+            if record.get("goal").is_none() {
+                record["goal"] = Value::Null;
+            }
+            if record.get("pendingBackgroundTasks").is_none() {
+                record["pendingBackgroundTasks"] = json!([]);
+            }
         }
         self.runs
             .insert(id, RunOutput::new(begin.started, provider_turn_id));
@@ -1006,6 +1018,10 @@ impl State {
         let mut generation = 0;
         if let Some(thread) = self.thread_mut(session_id) {
             wake = thread.wake.take();
+            if std::mem::take(&mut thread.unsaved_head) {
+                record["nativeConversationHeadRef"] =
+                    thread.record["nativeConversationHeadRef"].take();
+            }
             thread.record = record;
             thread.app_thread = begin.app_thread.clone();
             thread.active = Some(id);
@@ -1448,6 +1464,7 @@ impl State {
             next_ordinal,
             next_generation: 1,
             wake: None,
+            unsaved_head: false,
             permission,
             inherited: parent_rules,
         });
@@ -1828,6 +1845,7 @@ impl State {
             failure: failed_with,
             broken,
             refused: false,
+            superseded: false,
             last_error,
             completed_at,
             model,
@@ -1840,6 +1858,14 @@ impl State {
         let mut ending = self.end_turn(id, "failed", Some(failure), false)?;
         ending.refused = self.turns.get(&id).is_some_and(|turn| turn.starting);
         Some(ending)
+    }
+
+    /// The run a stopped root turn ran for.
+    pub fn root_started(&self, ending: &Ending) -> Option<Started> {
+        self.turns
+            .get(&ending.turn)
+            .filter(|turn| turn.root && ending.status == "interrupted")?;
+        self.runs.get(&ending.turn).map(|run| run.started.clone())
     }
 
     /// The rest of `finalizeTurn`. Whether a root turn hit a usage limit.
@@ -1866,7 +1892,14 @@ impl State {
                 dropped,
             );
         }
-        if !ending.refused {
+        if ending.superseded {
+            if let Some(thread) = self.thread_mut(&session_id)
+                && let Some(head) = head
+            {
+                thread.record["nativeConversationHeadRef"] = native_ref(&head, "weak");
+                thread.unsaved_head = true;
+            }
+        } else if !ending.refused {
             self.touch_thread(&session_id, |record| {
                 record["status"] = json!(if root {
                     "active"

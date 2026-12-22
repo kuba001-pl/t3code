@@ -77,6 +77,12 @@ pub enum PendingKind {
     /// `item/permissions/requestApproval`: the permissions Codex asked for.
     Permissions(Value),
     UserInput,
+    /// `mcpServer/elicitation/request`: what the server asked.
+    Elicitation {
+        payload: Value,
+        /// T3's own request, whose answer it reads from the thread's MCP session.
+        own: bool,
+    },
 }
 
 /// A token breakdown; `cache_creation` is absent when Codex does not report cache writes.
@@ -1196,52 +1202,20 @@ impl CodexTurn {
                         )
                     }
                 };
-                let now = now_iso();
-                let request_id = ids::runtime_request(DRIVER, &self.ctx.provider_turn_id, &item_id);
-                let node_id = ids::approval_node(&request_id);
-                let node = self.request_node(
-                    &node_id,
-                    &subagent_node.map_or_else(|| self::node_id(&item_id), str::to_owned),
-                    "approval_request",
-                    &item_id,
-                    &request_id,
-                    &now,
-                );
-                let request = self.runtime_request(&request_id, &node_id, &item_id, kind, &now);
-                let mut extra = Map::new();
-                extra.insert("type".into(), json!("approval_request"));
-                extra.insert("requestId".into(), json!(request_id));
-                extra.insert("requestKind".into(), json!(kind));
+                let mut fields = Map::new();
                 if let Some(prompt) = prompt {
-                    extra.insert("prompt".into(), json!(prompt));
+                    fields.insert("prompt".into(), json!(prompt));
                 }
                 if let Some(reason) = params["reason"].as_str().filter(|r| !r.trim().is_empty()) {
-                    extra.insert("reason".into(), json!(reason));
+                    fields.insert("reason".into(), json!(reason));
                 }
-                let item = self.base_item(
+                Some(self.approval_card(
+                    transport_id,
                     &item_id,
-                    &ids::approval_turn_item(&request_id),
-                    &node_id,
-                    "waiting",
-                    &now,
-                    &Value::Null,
-                    &now,
-                    Value::Object(extra),
-                );
-                let events = vec![
-                    self.event("node.updated", Some(&node_id), node.clone()),
-                    self.event("turn-item.updated", Some(&node_id), item.clone()),
-                    self.event("runtime-request.updated", Some(&node_id), request.clone()),
-                ];
-                Some((
-                    Pending {
-                        transport_id,
-                        request,
-                        node,
-                        turn_item: item,
-                        kind: pending_kind,
-                    },
-                    events,
+                    kind,
+                    fields,
+                    subagent_node,
+                    pending_kind,
                 ))
             }
             "item/tool/requestUserInput" => {
@@ -1306,6 +1280,103 @@ impl CodexTurn {
             }
             _ => None,
         }
+    }
+
+    /// The card for what an MCP server asks; `own` is the request when T3's own tools ask.
+    pub(crate) fn on_elicitation(
+        &self,
+        transport_id: Value,
+        payload: &Value,
+        subagent_node: Option<&str>,
+        own: Option<&crate::mcp::client_input::KeptRequest>,
+    ) -> (Pending, Vec<Event>) {
+        let native_id = if payload["mode"] == "url" {
+            super::str_field(payload, "elicitationId")
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            format!(
+                "mcp-elicitation:{}",
+                super::str_field(payload, "serverName").unwrap_or_default()
+            )
+        };
+        let (app, options) = super::mcp_elicitation::describe(payload);
+        let mut extra = Map::new();
+        extra.insert("prompt".into(), payload["message"].clone());
+        match own {
+            None => {
+                extra.insert("appName".into(), json!(app));
+            }
+            Some(request) => {
+                if let Some(hooks) = &request.push_hooks {
+                    extra.insert("pushHooks".into(), hooks.clone());
+                }
+            }
+        }
+        extra.insert("options".into(), options);
+        self.approval_card(
+            transport_id,
+            &native_id,
+            "mcp-elicitation",
+            extra,
+            subagent_node,
+            PendingKind::Elicitation {
+                payload: payload.clone(),
+                own: own.is_some(),
+            },
+        )
+    }
+
+    /// `buildApprovalRequestArtifacts`: the request, its node and its row with `fields`.
+    fn approval_card(
+        &self,
+        transport_id: Value,
+        native_id: &str,
+        kind: &str,
+        fields: Map<String, Value>,
+        subagent_node: Option<&str>,
+        pending_kind: PendingKind,
+    ) -> (Pending, Vec<Event>) {
+        let now = now_iso();
+        let request_id = ids::runtime_request(DRIVER, &self.ctx.provider_turn_id, native_id);
+        let node_id = ids::approval_node(&request_id);
+        let node = self.request_node(
+            &node_id,
+            &subagent_node.map_or_else(|| self::node_id(native_id), str::to_owned),
+            "approval_request",
+            native_id,
+            &request_id,
+            &now,
+        );
+        let request = self.runtime_request(&request_id, &node_id, native_id, kind, &now);
+        let mut extra = Map::new();
+        extra.insert("type".into(), json!("approval_request"));
+        extra.insert("requestId".into(), json!(request_id));
+        extra.insert("requestKind".into(), json!(kind));
+        extra.extend(fields);
+        let item = self.base_item(
+            native_id,
+            &ids::approval_turn_item(&request_id),
+            &node_id,
+            "waiting",
+            &now,
+            &Value::Null,
+            &now,
+            Value::Object(extra),
+        );
+        let events = vec![
+            self.event("node.updated", Some(&node_id), node.clone()),
+            self.event("turn-item.updated", Some(&node_id), item.clone()),
+            self.event("runtime-request.updated", Some(&node_id), request.clone()),
+        ];
+        let pending = Pending {
+            transport_id,
+            request,
+            node,
+            turn_item: item,
+            kind: pending_kind,
+        };
+        (pending, events)
     }
 
     /// `cancelPendingRuntimeRequests`: a stopped turn's open questions and approvals.
@@ -1458,6 +1529,9 @@ pub fn answer_result(
             };
             json!({"decision": decision})
         }
+        PendingKind::Elicitation { payload, .. } => {
+            super::mcp_elicitation::response(payload, decision.unwrap_or("cancel"))
+        }
         PendingKind::UserInput => {
             let mut out = Map::new();
             for (id, value) in answers.into_iter().flatten() {
@@ -1482,6 +1556,7 @@ pub fn cancelled_result(pending: &Pending) -> Value {
         PendingKind::Approval => json!({"decision": "cancel"}),
         PendingKind::Permissions(_) => json!({"permissions": {}, "scope": "turn"}),
         PendingKind::UserInput => json!({"answers": {}}),
+        PendingKind::Elicitation { .. } => json!({"action": "cancel"}),
     }
 }
 

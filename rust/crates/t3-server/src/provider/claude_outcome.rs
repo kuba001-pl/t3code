@@ -319,7 +319,13 @@ pub(crate) fn signed_out_message(config_dir: Option<&str>, cwd: &str) -> String 
 }
 
 impl ClaudeTurn {
-    fn turn_item(&self, native_id: &str, native: Value, status: &str, fields: Value) -> Value {
+    pub(crate) fn turn_item(
+        &self,
+        native_id: &str,
+        native: Value,
+        status: &str,
+        fields: Value,
+    ) -> Value {
         let now = now_iso();
         let mut item = json!({
             "id": turn_item_id(native_id),
@@ -342,7 +348,7 @@ impl ClaudeTurn {
         item
     }
 
-    fn item_event(&self, item: Value) -> Event {
+    pub(crate) fn item_event(&self, item: Value) -> Event {
         self.event("turn-item.updated", Some(&self.ctx.root_node_id), item)
     }
 
@@ -359,6 +365,18 @@ impl ClaudeTurn {
             native_ref(native_id, strength),
             "completed",
             json!({"type": "system_notice", "title": title, "message": text}),
+        ))
+    }
+
+    pub(crate) fn sign_in_notice(&self, server: &str) -> Event {
+        let native_id = format!("mcp-sign-in:{}:{server}", self.ctx.provider_turn_id());
+        self.item_event(self.turn_item(
+            &native_id,
+            native_ref(&native_id, "weak"),
+            "completed",
+            json!({"type": "system_notice", "title": format!("MCP server {server} needs a sign-in"),
+                "message": format!("The {server} MCP server needs a sign-in before Claude can use it."),
+                "mcpSignIn": {"server": server}}),
         ))
     }
 

@@ -24,6 +24,7 @@ use super::{
     superseded, superseded_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
+use crate::mcp::client_input::ApprovalRequests;
 use crate::mcp::sessions::McpProviderSessionConfig;
 use crate::orchestration::str_field;
 use crate::server_config::read_settings;
@@ -265,7 +266,59 @@ pub struct CodexSession {
     /// Completed root turns whose commands or persistent tools still run, by native turn
     /// (`settledTurns`).
     settled_turns: Mutex<HashMap<String, SettledTurn>>,
+    /// The `additionalContext` each native thread was last sent (`additionalContextByThread`).
+    contexts: Mutex<HashMap<String, Value>>,
+    /// Native threads whose compaction dropped that context (`threadsAwaitingContextRestore`).
+    compacted: Mutex<HashSet<String>>,
+    /// Codex keeps the context in the compacted history since 0.171.
+    keeps_context: bool,
     last_activity: Mutex<tokio::time::Instant>,
+}
+
+impl CodexSession {
+    /// `restoreAdditionalContext`: older Codex drops T3's context when it compacts and resends it
+    /// only once it changes. It goes back after the turn: items added during one sample again.
+    fn restore_context(self: &Arc<Self>, method: &str, params: &Value) {
+        let Some(thread) = params["threadId"].as_str() else {
+            return;
+        };
+        if method == "item/completed" && params["item"]["type"] == "contextCompaction" {
+            lock(&self.compacted).insert(thread.to_owned());
+        }
+        if method != "turn/completed" || !lock(&self.compacted).remove(thread) || self.keeps_context
+        {
+            return;
+        }
+        let Some(context) = lock(&self.contexts).get(thread).cloned() else {
+            return;
+        };
+        let items: Vec<Value> = context
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(key, entry)| {
+                let (role, text) = if entry["kind"] == "untrusted" {
+                    ("user", external(key, &entry["value"]))
+                } else {
+                    let text = entry["value"].as_str().unwrap_or_default();
+                    ("developer", format!("<{key}>{text}</{key}>"))
+                };
+                json!({"type": "message", "role": role,
+                    "content": [{"type": "input_text", "text": text}]})
+            })
+            .collect();
+        let session = self.clone();
+        let params = json!({"threadId": thread, "items": items});
+        tokio::spawn(async move {
+            let restored = session.client.request("thread/inject_items", params);
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(10), restored).await,
+                Ok(Ok(_))
+            ) {
+                eprintln!("provider: codex context not restored after compaction");
+            }
+        });
+    }
 }
 
 struct SettledTurn {
@@ -371,6 +424,7 @@ impl PhaseState {
 }
 
 struct ActiveTurn {
+    thread_id: String,
     interrupt: mpsc::UnboundedSender<()>,
     pending: Mutex<HashMap<String, Pending>>,
     native_thread_id: String,
@@ -721,6 +775,25 @@ impl Sessions {
         ) else {
             return Some(Err(failure()));
         };
+        // `turn/steer` takes no `additionalContext`, so app notes go as quoted user input.
+        let notes = super::app_context::of_thread(providers, &active.thread_id).await;
+        let unsent = {
+            let contexts = lock(&session.contexts);
+            let sent = contexts
+                .get(&active.native_thread_id)
+                .unwrap_or(&Value::Null);
+            super::app_context::untrusted(&notes, sent)
+        };
+        let input = if unsent.is_empty() {
+            input
+        } else {
+            let texts = unsent.iter().map(
+                |(key, entry)| json!({"type": "text", "text": external(key, &entry["value"])}),
+            );
+            texts
+                .chain(input.as_array().cloned().unwrap_or_default())
+                .collect()
+        };
         // Register before sending: Codex can record the steer before it answers the request.
         let client_id = message.message_id.clone();
         lock(&active.steers).insert(client_id.clone());
@@ -744,12 +817,22 @@ impl Sessions {
             }
             return Some(Err(failure()));
         }
+        if !unsent.is_empty() {
+            let mut contexts = lock(&session.contexts);
+            let sent = contexts
+                .entry(active.native_thread_id.clone())
+                .or_insert_with(|| json!({}));
+            if let Some(sent) = sent.as_object_mut() {
+                sent.extend(unsent);
+            }
+        }
         Some(Ok(()))
     }
 
     /// Delivers an answer; `false` when the session is not a Codex session.
     pub async fn respond(
         &self,
+        approvals: &ApprovalRequests,
         provider_session_id: &str,
         request_id: &str,
         decision: Option<&str>,
@@ -762,6 +845,7 @@ impl Sessions {
         let late = lock(&session.late_pending).remove(request_id);
         if let Some((pending, _)) = late {
             let result = codex_adapter::answer_result(&pending, decision, answers);
+            leave_answer(approvals, &pending, &result);
             session
                 .client
                 .respond(pending.transport_id.clone(), result)
@@ -772,6 +856,7 @@ impl Sessions {
             let pending = lock(&turn.pending).remove(request_id);
             if let Some(pending) = pending {
                 let result = codex_adapter::answer_result(&pending, decision, answers);
+                leave_answer(approvals, &pending, &result);
                 session
                     .client
                     .respond(pending.transport_id.clone(), result)
@@ -963,7 +1048,7 @@ pub(crate) async fn open_session(
             client.exit_reason().await
         )));
     }
-    initialized?;
+    let initialized = initialized?;
     client.notify("initialized", Value::Null).await?;
     let now = now_iso();
     let provider_session_id = super::session_id_for("codex", instance_id, "");
@@ -998,6 +1083,9 @@ pub(crate) async fn open_session(
         last_roots: Mutex::new(HashMap::new()),
         mcp_failures: Mutex::default(),
         settled_turns: Mutex::new(HashMap::new()),
+        contexts: Mutex::default(),
+        compacted: Mutex::default(),
+        keeps_context: keeps_context(&initialized),
         last_activity: Mutex::new(tokio::time::Instant::now()),
     });
     let routed = Arc::downgrade(&session);
@@ -1080,6 +1168,9 @@ pub(crate) async fn open_session(
                 lock(&session.mcp).clear();
                 lock(&session.settled_turns).clear();
                 break;
+            }
+            if let Inbound::Notification { method, params } = &message {
+                session.restore_context(method, params);
             }
             if let Inbound::Notification { method, params } = &message
                 && let Some(providers) = weak_providers.upgrade()
@@ -1431,6 +1522,7 @@ pub(crate) async fn start_turn(
         let lease = providers.mcp.hold(&credential);
         lock(&session.mcp).insert(start.thread_id.clone(), lease);
     }
+    providers.mcp.approvals.shows(&instance_id);
     let mcp = providers.mcp.read(&start.thread_id);
     if attached {
         let payload = lock(&session.payload).clone();
@@ -1687,7 +1779,15 @@ pub(crate) async fn start_turn(
         }
     };
     params["input"] = input;
-    if let Some(context) = additional_context(providers, mcp.as_ref(), &model, effort.as_deref()) {
+    let mut context =
+        additional_context(providers, mcp.as_ref(), &model, effort.as_deref()).unwrap_or_default();
+    let notes = super::app_context::of_thread(providers, &start.thread_id).await;
+    context.extend(super::app_context::untrusted(&notes, &Value::Null));
+    if context.is_empty() {
+        lock(&session.contexts).remove(&native_thread_id);
+    } else {
+        let context = Value::Object(context);
+        lock(&session.contexts).insert(native_thread_id.clone(), context.clone());
         params["additionalContext"] = context;
     }
     params["model"] = json!(model);
@@ -1743,6 +1843,7 @@ pub(crate) async fn start_turn(
     let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
     let (steer_tx, steer_rx) = mpsc::unbounded_channel();
     let active = Arc::new(ActiveTurn {
+        thread_id: start.thread_id.clone(),
         interrupt: interrupt_tx,
         pending: Mutex::new(HashMap::new()),
         native_thread_id: native_thread_id.clone(),
@@ -2008,6 +2109,33 @@ async fn run_turn(
                     let subagent_node =
                         turn_id.and_then(|turn| lock(&session.subagents).approval_subagent_node(turn));
                     let ours = turn_id == Some(turn.ctx.native_turn_id.as_str()) || subagent_node.is_some();
+                    if method == ELICITATION {
+                        let ours = ours
+                            || turn_id.is_none() && params["threadId"] == native_thread_id.as_str();
+                        let asked = if ours {
+                            elicitation(
+                                &providers.mcp.approvals,
+                                &turn,
+                                &root.app_thread,
+                                &id,
+                                &params,
+                                subagent_node.as_deref(),
+                            )
+                        } else {
+                            Err(json!({"action": "cancel"}))
+                        };
+                        match asked {
+                            Ok((pending, events)) => {
+                                let request_id = str_field(&pending.request, "id").unwrap_or_default().to_owned();
+                                lock(&active.pending).insert(request_id, pending);
+                                writer.emit(events);
+                            }
+                            Err(answer) => {
+                                let _ = client.respond(id, answer).await;
+                            }
+                        }
+                        continue;
+                    }
                     match ours
                         .then(|| turn.on_request(id.clone(), &method, &params, subagent_node.as_deref()))
                         .flatten()
@@ -2047,7 +2175,9 @@ async fn run_turn(
                 terminate_terminals(&session, &native_thread_id, turn.terminals());
                 let pending: Vec<Pending> = lock(&active.pending).drain().map(|(_, p)| p).collect();
                 for request in pending {
-                    let _ = client.respond(request.transport_id.clone(), codex_adapter::cancelled_result(&request)).await;
+                    let result = codex_adapter::cancelled_result(&request);
+                    leave_answer(&providers.mcp.approvals, &request, &result);
+                    let _ = client.respond(request.transport_id.clone(), result).await;
                     writer.emit(turn.cancel_events(&request));
                 }
             }
@@ -2371,6 +2501,51 @@ async fn background_terminals(
     }
 }
 
+const ELICITATION: &str = "mcpServer/elicitation/request";
+
+/// What an MCP server asks through Codex: a card, or the answer when none is needed.
+fn elicitation(
+    approvals: &ApprovalRequests,
+    turn: &CodexTurn,
+    app_thread: &Value,
+    id: &Value,
+    payload: &Value,
+    subagent_node: Option<&str>,
+) -> Result<(Pending, Vec<Event>), Value> {
+    let acceptance = super::mcp_elicitation::response(payload, "accept");
+    if acceptance["action"] != "accept" {
+        return Err(acceptance);
+    }
+    // T3's own tools keep what they ask with the thread, whatever a server calls itself. They ask
+    // only when a person has to answer, so Full access never answers for them.
+    let own = matches!(
+        payload["serverName"].as_str(),
+        Some(T3_MCP_SERVER | T3_DIRECT_MCP_SERVER)
+    )
+    .then(|| {
+        approvals.find(
+            &turn.ctx.thread_id,
+            payload["message"].as_str().unwrap_or_default(),
+        )
+    })
+    .flatten();
+    if own.is_none() && app_thread["runtimeMode"] == "full-access" {
+        return Err(acceptance);
+    }
+    Ok(turn.on_elicitation(id.clone(), payload, subagent_node, own.as_ref()))
+}
+
+/// The person's answer to T3's own request goes to the tool that waits for it.
+fn leave_answer(approvals: &ApprovalRequests, pending: &Pending, result: &Value) {
+    if let codex_adapter::PendingKind::Elicitation { payload, own: true } = &pending.kind {
+        approvals.answer(
+            str_field(&pending.node, "threadId").unwrap_or_default(),
+            payload["message"].as_str().unwrap_or_default(),
+            result["action"] == "accept",
+        );
+    }
+}
+
 /// A request from a subagent turn still running after its root turn ended: it is recorded under
 /// the root's last turn, the approval owner a subagent context keeps (`approvalOwnerCodexTurn`).
 async fn late_request(
@@ -2386,6 +2561,7 @@ async fn late_request(
     let Some((subagent_node, owner)) = lock(&session.subagents).approval_owner(child_turn) else {
         return false;
     };
+    let app_thread = owner.app_thread.clone();
     let mut turn = CodexTurn::new(CodexContext {
         thread_id: owner.thread_id,
         run_id: owner.run_id.unwrap_or_default(),
@@ -2400,7 +2576,26 @@ async fn late_request(
         model: String::new(),
         child: false,
     });
-    let Some((pending, events)) = turn.on_request(id, method, params, Some(&subagent_node)) else {
+    let asked = if method == ELICITATION {
+        let approvals = &providers.mcp.approvals;
+        match elicitation(
+            approvals,
+            &turn,
+            &app_thread,
+            &id,
+            params,
+            Some(&subagent_node),
+        ) {
+            Ok(card) => Some(card),
+            Err(answer) => {
+                let _ = session.client.respond(id, answer).await;
+                return true;
+            }
+        }
+    } else {
+        turn.on_request(id, method, params, Some(&subagent_node))
+    };
+    let Some((pending, events)) = asked else {
         return false;
     };
     let request_id = str_field(&pending.request, "id")
@@ -2872,7 +3067,7 @@ fn additional_context(
     mcp: Option<&McpProviderSessionConfig>,
     model: &str,
     effort: Option<&str>,
-) -> Option<Value> {
+) -> Option<Map<String, Value>> {
     use super::instructions;
     let mcp = mcp?;
     let has = |capability: &str| mcp.capabilities.iter().any(|c| c == capability);
@@ -2917,7 +3112,28 @@ fn additional_context(
             json!({"kind": "application", "value": tools.join("\n\n")}),
         );
     }
-    Some(Value::Object(context))
+    Some(context)
+}
+
+fn external(key: &str, text: &Value) -> String {
+    let text = text.as_str().unwrap_or_default();
+    format!("<external_{key}>{text}</external_{key}>")
+}
+
+/// `compactionKeepsAdditionalContext`, by the version in the app-server's user agent.
+fn keeps_context(initialized: &Value) -> bool {
+    let version = initialized["userAgent"]
+        .as_str()
+        .and_then(|agent| agent.split_once('/'))
+        .map(|(_, rest)| rest.split_whitespace().next().unwrap_or_default());
+    let mut parts = version
+        .unwrap_or_default()
+        .split('.')
+        .map(str::parse::<u32>);
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => major > 0 || minor >= 171,
+        _ => false,
+    }
 }
 
 /// `CODEX_PROMPT_SUGGESTION_PROMPT`.

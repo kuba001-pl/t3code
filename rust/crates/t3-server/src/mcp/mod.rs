@@ -253,8 +253,6 @@ pub struct McpState {
     sessions: Mutex<HashMap<String, OpenSession>>,
     /// Server-to-client requests waiting for the client's reply.
     pending: std::sync::Arc<client_input::Pending>,
-    /// `McpProviderSessions`' approval requests.
-    pub approvals: client_input::ApprovalRequests,
     forge: Mutex<HashMap<String, (Instant, bool)>>,
     loaded: Mutex<HashMap<String, HashSet<String>>>,
     /// Work this server's toolkits keep between calls (delegated tasks, scheduled tasks...).

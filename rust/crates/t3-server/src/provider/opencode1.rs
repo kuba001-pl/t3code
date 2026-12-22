@@ -766,12 +766,16 @@ impl Session {
         };
         let ending = lock(&self.state).end_turn(turn, status, failure, broken);
         if let Some(ending) = ending {
-            self.end(&providers, &ending).await;
+            self.end(&providers, ending).await;
         }
     }
 
-    async fn end(&self, providers: &Arc<Providers>, ending: &state::Ending) {
+    async fn end(&self, providers: &Arc<Providers>, mut ending: state::Ending) {
         self.publish().await;
+        let started = lock(&self.state).root_started(&ending);
+        if let Some(started) = started {
+            ending.superseded = super::superseded(providers.engine(), &started).await;
+        }
         // Prompts read the catalog only for variants; a completed turn needs its context window.
         if ending.reads_window {
             self.read_model(&ending.model).await;
@@ -779,7 +783,7 @@ impl Session {
         let window = lock(&self.models)
             .get(ending.model.trim())
             .and_then(|model| model.as_ref()?.window);
-        let limited = lock(&self.state).finish_turn(providers.engine(), ending, window);
+        let limited = lock(&self.state).finish_turn(providers.engine(), &ending, window);
         self.publish().await;
         if limited {
             let (status, instance_id) = (providers.status.clone(), self.instance_id.clone());
@@ -1308,7 +1312,7 @@ impl Session {
         if let Some(ending) = ending {
             // The next start loads the thread again, as after any failed start.
             lock(&self.loaded_key).take();
-            self.end(&providers, &ending).await;
+            self.end(&providers, ending).await;
         }
     }
 
@@ -1829,10 +1833,11 @@ pub(super) async fn start_turn(
     }
     let session_id = match &forked {
         Some((_, session_id)) => session_id.clone(),
-        None => session
-            .load_thread(&start)
-            .await
-            .map_err(|error| start.load_failure(error))?,
+        // Node's runtime error carries its cause as a detail and no message.
+        None => session.load_thread(&start).await.map_err(|error| {
+            eprintln!("opencode: the session did not load: {error}");
+            start.load_failure(String::new())
+        })?,
     };
     if fresh {
         start.provider_thread["nativeConversationHeadRef"] = Value::Null;
