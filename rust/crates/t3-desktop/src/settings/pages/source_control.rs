@@ -9,6 +9,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
+use super::source_control_hosts as hosts;
 use super::{Choice, choices};
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView, page_section, title};
@@ -24,7 +25,7 @@ pub fn option(value: &Value) -> Option<&str> {
 }
 
 /// `RedactedSensitiveText`: the account scrambled until clicked.
-fn redact(account: &str) -> String {
+pub(super) fn redact(account: &str) -> String {
     const ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     account
@@ -85,7 +86,11 @@ fn status_line(item: &Value, is_vcs: bool, revealed: bool) -> String {
 
 /// `SourceControlItemMark`: the host's mark with a status dot on its top left corner, grey when
 /// there is no `dot` colour.
-fn status_mark(glyph: AnyElement, dot: Option<gpui_kit::Hsla>, theme: &Theme) -> AnyElement {
+pub(super) fn status_mark(
+    glyph: AnyElement,
+    dot: Option<gpui_kit::Hsla>,
+    theme: &Theme,
+) -> AnyElement {
     div()
         .relative()
         .flex()
@@ -116,7 +121,7 @@ fn discovery_row(
     offered: Option<&Value>,
     theme: &Theme,
     cx: &mut Context<SettingsView>,
-) -> AnyElement {
+) -> gpui_kit::Div {
     let kind = item["kind"].as_str().unwrap_or_default().to_owned();
     let label = item["label"].as_str().unwrap_or_default().to_owned();
     let version = option(&item["version"]).map(str::to_owned);
@@ -169,14 +174,24 @@ fn discovery_row(
         )
     };
     let reveal_id = format!("reveal-{kind}");
-    let hover = theme.muted.opacity(0.2);
+    let expander = (!is_vcs && hosts::expands(&kind)).then(|| {
+        let fold = format!("host-{kind}");
+        let open = view.unfolded.contains(&fold);
+        widgets::ghost_button(
+            SharedString::from(format!("{fold}-toggle")),
+            Some(if open { "chevron-up" } else { "chevron-down" }),
+            None,
+            24.,
+            theme,
+        )
+        .on_click(cx.listener(move |view, _, _, cx| view.toggle_fold(&fold, cx)))
+    });
     div()
         .flex()
         .items_center()
-        .gap_8()
+        .gap_3()
         .px_4()
         .py_3()
-        .hover(move |row| row.bg(hover))
         .when(not_ready, |row| row.opacity(0.8))
         .child(
             div()
@@ -251,14 +266,50 @@ fn discovery_row(
                         ),
                 ),
         )
-        .when(!not_ready, |row| row.child(control))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .children(expander)
+                .when(!not_ready, |controls| controls.child(control)),
+        )
+}
+
+/// A provider's row, with its settings under it once opened.
+fn provider_row(
+    view: &mut SettingsView,
+    item: &Value,
+    offered: &Value,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let kind = item["kind"].as_str().unwrap_or_default();
+    let open = view.unfolded.contains(&format!("host-{kind}")) && hosts::expands(kind);
+    let head = discovery_row(view, item, false, Some(offered), theme, cx);
+    let hover = theme.muted.opacity(0.2);
+    let body = open.then(|| {
+        div()
+            .px_4()
+            .pt_1()
+            .pb_4()
+            .child(hosts::render(view, item, theme, window, cx))
+    });
+    div()
+        .flex()
+        .flex_col()
+        .hover(move |row| row.bg(hover))
+        .child(head)
+        .children(body)
         .into_any_element()
 }
 
 pub fn render(
     view: &mut SettingsView,
     theme: &Theme,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let method = match view.value("pullRequestMergeMethod", cx) {
@@ -329,11 +380,16 @@ pub fn render(
                     .unwrap_or_default();
                 (
                     vcs.iter()
-                        .map(|item| discovery_row(view, item, true, None, theme, cx))
+                        .map(|item| {
+                            let hover = theme.muted.opacity(0.2);
+                            discovery_row(view, item, true, None, theme, cx)
+                                .hover(move |row| row.bg(hover))
+                                .into_any_element()
+                        })
                         .collect(),
                     providers
                         .iter()
-                        .map(|item| discovery_row(view, item, false, Some(&offered), theme, cx))
+                        .map(|item| provider_row(view, item, &offered, theme, window, cx))
                         .collect(),
                 )
             }
@@ -381,80 +437,7 @@ pub fn render(
     }))
     .into_any_element();
 
-    let trackers = view
-        .loaded("issue-trackers")
-        .and_then(|load| match load {
-            Load::Ready(value) => Some(value.clone()),
-            _ => None,
-        })
-        .unwrap_or(Value::Null);
-    let tracker_row = |kind: &str, label: &'static str, missing: &'static str| {
-        let connection = trackers["connections"]
-            .as_array()
-            .or_else(|| trackers.as_array())
-            .and_then(|list| {
-                list.iter()
-                    .find(|entry| entry["kind"] == kind || entry["tracker"] == kind)
-            })
-            .cloned();
-        let usable = connection.as_ref().is_some_and(|connection| {
-            connection["connected"].as_bool() == Some(true) && connection["account"].is_string()
-        });
-        let status = match connection {
-            Some(connection) if connection["connected"].as_bool() == Some(true) => {
-                connection["account"].as_str().map_or_else(
-                    || "Connected".to_owned(),
-                    |account| format!("Connected as {account}"),
-                )
-            }
-            _ => missing.to_owned(),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_4()
-            .py_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(status_mark(
-                        crate::ui::host_mark(kind, px(18.), widgets::fade(theme.foreground, 0.8)),
-                        usable.then_some(crate::device_setup::success()),
-                        theme,
-                    ))
-                    .child(
-                        div()
-                            .text_sm()
-                            .line_height(px(20.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .child(label),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(px(18.))
-                    .text_color(widgets::fade(theme.muted_foreground, 0.8))
-                    .child(status),
-            )
-            .into_any_element()
-    };
-    let issue_trackers = vec![
-        tracker_row(
-            "linear",
-            "Linear",
-            "Not connected. Add your personal API key to list its issues.",
-        ),
-        tracker_row(
-            "jira",
-            "Jira",
-            "Not connected. Add your API token to list its issues.",
-        ),
-    ];
+    let issue_trackers = super::issue_trackers::rows(view, theme, window, cx);
 
     let style = view.value("sourceControlWritingStyle", cx);
     let mode = style["mode"]
@@ -518,7 +501,7 @@ pub fn render(
         ),
     ];
 
-    vec![
+    let mut sections = vec![
         page_section(
             "source-control-defaults",
             "Repositories",
@@ -540,12 +523,20 @@ pub fn render(
             provider_rows,
             theme,
         ),
-        page_section("issue-trackers", "Issue trackers", issue_trackers, theme),
-        page_section(
-            "source-control-writing",
-            "Commits & pull requests",
-            writing,
+    ];
+    if !issue_trackers.is_empty() {
+        sections.push(page_section(
+            "issue-trackers",
+            "Issue trackers",
+            issue_trackers,
             theme,
-        ),
-    ]
+        ));
+    }
+    sections.push(page_section(
+        "source-control-writing",
+        "Commits & pull requests",
+        writing,
+        theme,
+    ));
+    sections
 }

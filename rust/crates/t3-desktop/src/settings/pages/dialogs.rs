@@ -50,7 +50,7 @@ pub(super) fn put(view: &mut SettingsView, key: &str, value: impl Into<Value>) {
 }
 
 /// `Label` over its control (`grid gap-1.5`).
-fn labeled(label: &str, control: AnyElement, theme: &Theme) -> AnyElement {
+pub(super) fn labeled(label: &str, control: AnyElement, theme: &Theme) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -67,9 +67,9 @@ fn labeled(label: &str, control: AnyElement, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// `Input` (default size, 32px) bound to a scratch key; `SecretInput` when `masked`.
+/// An `Input` bound to a scratch key; `SecretInput` when `masked`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn input(
+fn framed_input(
     view: &mut SettingsView,
     key: &str,
     placeholder: &str,
@@ -78,7 +78,7 @@ pub(super) fn input(
     theme: &Theme,
     window: &mut Window,
     cx: &mut Context<SettingsView>,
-) -> AnyElement {
+) -> gpui_kit::Div {
     let fresh = !view.inputs.contains_key(key);
     let value = text(view, key);
     let scratch_key = key.to_owned();
@@ -105,13 +105,43 @@ pub(super) fn input(
     });
     widgets::field(theme, None)
         .w_full()
-        .h(px(32.))
-        .px(px(11.))
         .when(disabled, |field| field.opacity(0.64))
         // `has-focus-visible:border-ring ring-[3px] ring-inset ring-ring/24`.
         .when(focused, |field| widgets::focus_ring(field, theme))
         .child(div().flex_1().min_w_0().child(field))
+}
+
+/// `Input` at its default size (32px).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn input(
+    view: &mut SettingsView,
+    key: &str,
+    placeholder: &str,
+    masked: bool,
+    disabled: bool,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    framed_input(view, key, placeholder, masked, disabled, theme, window, cx)
+        .h(px(32.))
+        .px(px(11.))
         .into_any_element()
+}
+
+/// [`input`] at `size="sm"` (28px).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn small_input(
+    view: &mut SettingsView,
+    key: &str,
+    placeholder: &str,
+    masked: bool,
+    disabled: bool,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    framed_input(view, key, placeholder, masked, disabled, theme, window, cx).into_any_element()
 }
 
 /// `Button` (default size, 32px), outline or primary.
