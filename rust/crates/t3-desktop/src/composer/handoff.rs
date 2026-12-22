@@ -1,0 +1,178 @@
+//! The notice for a thread's move to a linked machine (`ThreadHandoffBanner.tsx`).
+
+use gpui_kit::{App, Context, InteractiveElement, ParentElement, StatefulInteractiveElement, div};
+use serde_json::{Value, json};
+
+use super::{Composer, Tint, notice_button, notice_dismiss, notice_row};
+use crate::session::{RequestThreadHandoff, Selection};
+use crate::theme::Theme;
+use crate::toast::{Kind, Toast};
+
+fn text(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_owned()
+}
+
+impl Composer {
+    /// `threadHandoffSendBlockReason`: the copy left behind takes no messages once the move is
+    /// under way.
+    pub(super) fn send_block(&self, cx: &App) -> Option<String> {
+        let session = self.session.read(cx);
+        let Selection::Thread(id) = &session.selection else {
+            return None;
+        };
+        let handoff = session.shell.threads.get(id)?.extra.get("handoff")?;
+        let machine = text(&handoff["label"]);
+        match handoff["state"].as_str()? {
+            "departing" => Some(format!("Moving to {machine}")),
+            "departed" => Some(format!("Continues on {machine}")),
+            _ => None,
+        }
+    }
+
+    /// `threadHandoff.<action>` for the open thread, with a toast when it fails.
+    fn answer_handoff(
+        &mut self,
+        action: &'static str,
+        input: Value,
+        failure: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.handoff_busy = true;
+        cx.notify();
+        let this = cx.weak_entity();
+        self.session.update(cx, |session, cx| {
+            session.rpc(action, input, cx, move |_, result, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.handoff_busy = false;
+                    cx.notify();
+                });
+                if let Err(error) = result {
+                    crate::toast::show(Toast::new(Kind::Error, failure).description(error), cx);
+                }
+            });
+        });
+    }
+
+    pub(super) fn handoff_notice(
+        &self,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> Option<(gpui_kit::Div, Tint)> {
+        let session = self.session.read(cx);
+        let Selection::Thread(id) = &session.selection else {
+            return None;
+        };
+        let thread = session.shell.threads.get(id)?;
+        let busy = self.handoff_busy;
+        let input = json!({ "threadId": id });
+        let plain = Tint::none(theme);
+        let action = |id, label: String| {
+            let button = notice_button(id, label, theme);
+            if busy { button.opacity(0.64) } else { button }
+        };
+        let handoff = thread.extra.get("handoff").filter(|v| !v.is_null());
+        let Some(handoff) = handoff else {
+            // `threadAwaitsAdoption`
+            let origin = thread.extra.get("linkOrigin").filter(|v| !v.is_null())?;
+            let fenced = origin["access"] != "full-access" && origin["adopted"] != true;
+            if !fenced || !id.starts_with("thread:import:") {
+                return None;
+            }
+            let adopt = action("adopt-thread", "Make it a normal thread".into()).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    if !this.handoff_busy {
+                        let failure = "Could not make it a normal thread";
+                        this.answer_handoff("threadHandoff.adopt", input.clone(), failure, cx);
+                    }
+                }),
+            );
+            let row = notice_row(
+                "monitor-up",
+                "This thread was moved here over a limited link",
+                format!(
+                    "Its agent can change only what {} started here and cannot use this machine's links, until you make it a normal thread.",
+                    text(&origin["label"])
+                ),
+                adopt,
+                theme,
+            );
+            return Some((row, plain));
+        };
+        let machine = text(&handoff["label"]);
+        let row = match handoff["state"].as_str()? {
+            "pending" => notice_row(
+                "monitor-up",
+                format!("Moving to {machine} when this turn ends"),
+                "Sending a message keeps it here instead.",
+                action("keep-thread", "Keep it here".into()).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if !this.handoff_busy {
+                            let failure = "Could not cancel the move";
+                            this.answer_handoff("threadHandoff.cancel", input.clone(), failure, cx);
+                        }
+                    },
+                )),
+                theme,
+            ),
+            "departing" => notice_row(
+                "monitor-up",
+                format!("Moving to {machine}…"),
+                "",
+                div(),
+                theme,
+            ),
+            // With a connection to that machine the app goes to the thread there by itself.
+            "departed" => notice_row(
+                "monitor-up",
+                format!("This thread continues on {machine}"),
+                "This copy is read-only.",
+                div(),
+                theme,
+            ),
+            "failed" => {
+                let handoff_id = text(&handoff["handoffId"]);
+                if self.dismissed_handoffs.contains(&handoff_id) {
+                    return None;
+                }
+                let again =
+                    crate::thread_move::can_continue_elsewhere(session, thread).then(|| {
+                        let thread = id.clone();
+                        action("retry-move", "Try again".into()).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                let thread = thread.clone();
+                                this.session
+                                    .update(cx, |_, cx| cx.emit(RequestThreadHandoff(thread)));
+                            },
+                        ))
+                    });
+                let mut input = input;
+                input["handoffId"] = json!(handoff_id);
+                let dismiss = notice_dismiss("dismiss-move", "Dismiss", theme).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        // Hidden here at once; clearing it on the machine closes it everywhere.
+                        this.dismissed_handoffs.insert(handoff_id.clone());
+                        this.session.update(cx, |session, cx| {
+                            session.rpc("threadHandoff.cancel", input.clone(), cx, |_, _, _| {});
+                        });
+                        cx.notify();
+                    }),
+                );
+                let row = notice_row(
+                    "triangle-alert",
+                    format!("Could not move to {machine}"),
+                    text(&handoff["lastError"]),
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap_1()
+                        .children(again)
+                        .child(dismiss),
+                    theme,
+                );
+                return Some((row, Tint::of(theme.destructive, 0.32, theme)));
+            }
+            _ => return None,
+        };
+        Some((row, plain))
+    }
+}

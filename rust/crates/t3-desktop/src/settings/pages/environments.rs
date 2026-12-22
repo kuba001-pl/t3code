@@ -461,7 +461,7 @@ pub(super) fn row(
                                 },
                             )),
                         )
-                        .child(more(view, &machine, theme, cx)),
+                        .child(more(view, &machine, true, theme, cx)),
                 ),
         )
         .children((!detail.is_empty()).then(|| div().pl(px(28.)).children(detail)))
@@ -516,10 +516,11 @@ fn mcp_url(machine: &Machine) -> Option<String> {
     Some(format!("{}/mcp", base.trim_end_matches('/')))
 }
 
-/// The row's "…" menu.
-fn more(
+/// A machine's "…" menu: `full` in the list, only its looks on "Sharing & access".
+pub(super) fn more(
     view: &SettingsView,
     machine: &Machine,
+    full: bool,
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> Div {
@@ -532,7 +533,7 @@ fn more(
             this.toggle_menu(id.clone(), cx);
         }),
     );
-    let popup = open.then(|| menu_popup(view, machine, theme, cx));
+    let popup = open.then(|| menu_popup(view, machine, full, theme, cx));
     div().relative().child(trigger).children(popup)
 }
 
@@ -541,6 +542,7 @@ type Pick = fn(&mut SettingsView, ServerKey, &mut Context<SettingsView>);
 fn menu_popup(
     view: &SettingsView,
     machine: &Machine,
+    full: bool,
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
@@ -575,13 +577,12 @@ fn menu_popup(
         .into_any_element(),
         icons,
         item(Some("pencil"), "Rename…", open_rename).into_any_element(),
-        item(
-            Some("route"),
-            if routes_open { "Hide routes" } else { "Routes" },
-            |this, key, cx| this.toggle_fold(&format!("env-routes-{key}"), cx),
-        )
-        .into_any_element(),
     ];
+    let routes = item(
+        Some("route"),
+        if routes_open { "Hide routes" } else { "Routes" },
+        |this, key, cx| this.toggle_fold(&format!("env-routes-{key}"), cx),
+    );
     let mcp = mcp_url(machine).map(|_| item(None, "Copy MCP URL", copy_mcp_url));
     let trace = trace.map(|_| {
         item(None, "Copy trace ID", |this, key, cx| {
@@ -608,10 +609,13 @@ fn menu_popup(
                     }
                 }))
                 .children(rows)
-                .children(mcp)
-                .children(trace)
-                .child(menu::separator(theme))
-                .child(remove),
+                .when(full, |menu| {
+                    menu.child(routes)
+                        .children(mcp)
+                        .children(trace)
+                        .child(menu::separator(theme))
+                        .child(remove)
+                }),
         ),
     )
     .with_priority(1)

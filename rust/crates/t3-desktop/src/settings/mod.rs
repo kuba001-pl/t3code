@@ -430,6 +430,12 @@ fn shown_machine(session: &Session, scope: Option<ServerKey>) -> ServerKey {
     })
 }
 
+/// `resolveAccessEnvironmentId`: the machine "Sharing & access" is about.
+fn access_machine(session: &Session, picked: Option<ServerKey>) -> ServerKey {
+    let picked = picked.filter(|key| session.machine(*key).key == *key);
+    picked.unwrap_or_else(|| session.primary().key)
+}
+
 /// One change on its way to several machines, reported once all have answered.
 #[derive(Default)]
 struct Saves {
@@ -505,6 +511,8 @@ pub struct SettingsView {
     pub data: HashMap<String, Load>,
     /// The scope sentence's environment pick (`?machine=`): "on <env>" instead of "across".
     pub scope: Option<ServerKey>,
+    /// The machine picked on "Sharing & access".
+    access: Option<ServerKey>,
     /// The keybinding row recording a new shortcut: command, key, when.
     pub recording: Option<(String, String, String)>,
     /// The provider instance the Providers page shows.
@@ -576,6 +584,7 @@ impl SettingsView {
             unfolded: HashSet::new(),
             data: HashMap::new(),
             scope: None,
+            access: None,
             recording: None,
             selected_provider: None,
             selected_project: None,
@@ -593,12 +602,16 @@ impl SettingsView {
         view
     }
 
-    /// Moves the page to the machine its scope now stands for, reading everything again.
-    fn follow_scope(&mut self, cx: &mut Context<Self>) {
+    /// Moves the page to the machine its scope now stands for, reading everything again. Whether
+    /// that was another one.
+    fn follow_scope(&mut self, cx: &mut Context<Self>) -> bool {
         let host = self.host.clone();
-        let shown = shown_machine(host.read(cx), self.scope);
+        let shown = match self.page {
+            Page::Access => access_machine(host.read(cx), self.access),
+            _ => shown_machine(host.read(cx), self.scope),
+        };
         if self.session.read(cx).key == shown {
-            return;
+            return false;
         }
         // Answers still on their way to the old session are dropped with it.
         self.session = cx.new(|cx| Session::of_machine(host, shown, cx));
@@ -608,6 +621,13 @@ impl SettingsView {
             self.close_editors();
         }
         self.page_opened(cx);
+        true
+    }
+
+    pub fn show_access_of(&mut self, server: ServerKey, cx: &mut Context<Self>) {
+        self.access = Some(server);
+        self.follow_scope(cx);
+        cx.notify();
     }
 
     pub fn set_scope(&mut self, scope: Option<ServerKey>, cx: &mut Context<Self>) {
@@ -658,7 +678,9 @@ impl SettingsView {
             // Project scopes elsewhere write project overrides, which this client doesn't edit.
             self.close_editors();
             self.scroll.set_offset(point(px(0.), px(0.)));
-            self.page_opened(cx);
+            if !self.follow_scope(cx) {
+                self.page_opened(cx);
+            }
         }
         cx.notify();
     }
@@ -1489,19 +1511,14 @@ impl SettingsView {
         let single = self.page.single_environment();
         let picked = (single || self.scope.is_some()).then(|| self.session.read(cx).key);
         let machines = host.listed_machines();
-        let name = |machine: &Machine| {
-            let shared = (machines.iter())
-                .any(|other| other.key != machine.key && other.saved.label == machine.saved.label);
-            match machine.address().filter(|_| shared) {
-                Some(address) => format!("{} · {address}", machine.saved.label),
-                None => machine.saved.label.clone(),
-            }
-        };
         let shown = picked.map(|key| host.machine(key));
         let trigger = scope_trigger(
             ID,
             shown.map(Machine::icon),
-            shown.map_or_else(|| "All environments".into(), name),
+            shown.map_or_else(
+                || "All environments".into(),
+                |machine| host.distinct_label(machine),
+            ),
             theme,
             cx,
         );

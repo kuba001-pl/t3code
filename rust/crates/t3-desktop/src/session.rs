@@ -494,6 +494,7 @@ impl Session {
             return;
         }
         self.open_page(Page::Chat, cx);
+        let id = self.moved_to(&id).unwrap_or(id);
         if self.selection == Selection::Thread(id.clone()) {
             return;
         }

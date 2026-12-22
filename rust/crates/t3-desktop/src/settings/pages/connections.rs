@@ -11,7 +11,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
-use crate::ui::icon;
+use crate::ui::{icon, tip};
 
 /// `AUTH_SCOPE_OPTIONS`: scope, title, description.
 pub(super) const SCOPES: [(&str, &str, &str); 17] = [
@@ -281,19 +281,24 @@ pub fn access(
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let session = view.session.read(cx);
-    let label = session.environment_label().to_owned();
-    let version = session.server_config["environment"]["serverVersion"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
+    let key = session.key;
+    let machine = session.machine(key).clone();
+    // `isPrimaryAccess`: these rows are about the server on this computer.
+    let own = key == session.primary().key && machine.is_local();
+    let version = machine.server_version().unwrap_or_default().to_owned();
     let base = base_url(view, cx);
+    let auth = match session_of(view, key, cx).filter(|_| machine.is_connected()) {
+        Some(Load::Ready(session)) => session.clone(),
+        _ => Value::Null,
+    };
+    let (can_read, can_write) = (grants(&auth, "access:read"), grants(&auth, "access:write"));
+    let maintains = own && grants(&auth, "environment:maintain");
     // `localEnvironmentMcpUrl`: agents only sign in over https or loopback.
     let mcp_url = format!("{base}mcp");
     let mcp_url = url::Url::parse(&mcp_url)
         .ok()
         .filter(|url| url.scheme() == "https" || crate::environments::is_loopback(url))
         .map(|_| mcp_url);
-    let key = session.key;
     let copy = |id: &'static str, label: &'static str, text: String| {
         widgets::outline_button(id, None, label, false, theme).on_click(move |_, _, cx| {
             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
@@ -305,20 +310,56 @@ pub fn access(
     };
     let open = view.unfolded.contains("access-permissions");
     let permissions = open.then(|| permissions(view, key, false, theme, cx));
-    let mut rows = vec![
-        Row::new("Version")
-            .description(format!("{version} · {base}"))
-            .control(
-                widgets::outline_button("copy-relaunch", None, "Copy relaunch command", false, theme)
+    let policy = auth["auth"]["policy"].as_str().unwrap_or_default();
+    let network = match policy {
+        "remote-reachable" => {
+            "Remote access is already configured. Change network exposure where the server starts."
+        }
+        "loopback-browser" => {
+            "Only this machine can connect. Restart with a non-loopback host for remote pairing."
+        }
+        _ => "Network exposure information is unavailable.",
+    };
+    let exposure = matches!(policy, "remote-reachable" | "loopback-browser").then(|| {
+        widgets::switch("network-access", policy == "remote-reachable", true, theme).tooltip(tip(
+            "Network exposure changes restart the backend and must be controlled where the server process is launched.",
+        ))
+    });
+    let mut rows = Vec::new();
+    if maintains {
+        rows.push(
+            Row::new("Version")
+                .description(format!("{version} · {base}"))
+                .control(
+                    widgets::outline_button(
+                        "copy-relaunch",
+                        None,
+                        "Copy relaunch command",
+                        false,
+                        theme,
+                    )
                     .opacity(0.64),
-            )
-            .render(theme),
-        Row::new("Network access")
-            .description(
-                "Only this machine can connect. Restart with a non-loopback host for remote pairing.",
-            )
-            .control(widgets::switch("network-access", false, true, theme))
-            .render(theme),
+                )
+                .render(theme),
+        );
+        rows.push(
+            Row::new("Network access")
+                .description(network)
+                .control(div().children(exposure))
+                .render(theme),
+        );
+    }
+    if let Some(mcp_url) = mcp_url.filter(|_| own) {
+        rows.push(
+            Row::new("MCP URL")
+                .description(format!(
+                    "Give this URL to an agent running on this machine: {mcp_url}"
+                ))
+                .control(copy("copy-mcp-url", "Copy", mcp_url))
+                .render(theme),
+        );
+    }
+    rows.push(
         div()
             .flex()
             .flex_col()
@@ -334,36 +375,27 @@ pub fn access(
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_fold("access-permissions", cx)))
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.toggle_fold("access-permissions", cx)),
+                    )
                     .child("Permissions")
                     .child(icon(
-                        if open { "chevron-down" } else { "chevron-right" },
+                        if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
                         px(12.),
                         theme.muted_foreground,
                     )),
             )
             .children(permissions.map(|panel| div().px_4().child(panel)))
             .into_any_element(),
-    ];
-    if let Some(mcp_url) = mcp_url {
-        rows.insert(
-            2,
-            Row::new("MCP URL")
-                .description(format!(
-                    "Give this URL to an agent running on this machine: {mcp_url}"
-                ))
-                .control(copy("copy-mcp-url", "Copy", mcp_url))
-                .render(theme),
-        );
-    }
+    );
     let environment = widgets::section(
         "connections-environment",
-        format!("icon:monitor|{label}"),
-        Some(
-            widgets::ghost_button("access-more", Some("ellipsis"), None, 24., theme)
-                .opacity(0.64)
-                .into_any_element(),
-        ),
+        format!("icon:{}|{}", machine.icon(), machine.saved.label),
+        Some(super::environments::more(view, &machine, false, theme, cx).into_any_element()),
         None,
         widgets::group(rows, theme),
         theme,
@@ -423,66 +455,81 @@ pub fn access(
                 .text_color(theme.muted_foreground)
                 .child(clients),
         )
-        .child(div().flex_1())
-        .child(
-            widgets::outline_button(
-                "access-mcp",
-                Some("plug"),
-                "Use in another app (MCP)",
-                true,
-                theme,
+        .child(div().flex_1());
+    let actions = |header: gpui_kit::Stateful<gpui_kit::Div>| {
+        header
+            .child(
+                widgets::outline_button(
+                    "access-mcp",
+                    Some("plug"),
+                    "Use in another app (MCP)",
+                    true,
+                    theme,
+                )
+                .opacity(0.64),
             )
-            .opacity(0.64),
-        )
-        .child(
-            widgets::outline_button(
-                "access-revoke",
-                None,
-                if revoking_others {
-                    "Revoking…"
-                } else {
-                    "Revoke others"
-                },
-                true,
-                theme,
-            )
-            .text_color(theme.error_foreground)
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                auth_post(
-                    this,
-                    "/api/auth/clients/revoke-others",
-                    json!({}),
-                    "Could not revoke other clients",
-                    "others".into(),
-                    cx,
-                );
-            })),
-        )
-        .child({
-            let hover = theme.primary_hover;
-            div()
-                .id("access-create-link")
-                .flex()
-                .items_center()
-                .gap_1()
-                .h(px(24.))
-                .px_2()
-                .rounded(px(8.))
-                .bg(theme.primary)
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.primary_foreground)
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover))
-                .child(icon("plus", px(12.), theme.primary_foreground))
-                .child("Create link")
+            .child(
+                widgets::outline_button(
+                    "access-revoke",
+                    None,
+                    if revoking_others {
+                        "Revoking…"
+                    } else {
+                        "Revoke others"
+                    },
+                    true,
+                    theme,
+                )
+                .text_color(theme.error_foreground)
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
-                    super::wizard::open(this, "create-pairing-link", cx);
-                }))
-        });
-    let rows = if clients_open {
+                    auth_post(
+                        this,
+                        "/api/auth/clients/revoke-others",
+                        json!({}),
+                        "Could not revoke other clients",
+                        "others".into(),
+                        cx,
+                    );
+                })),
+            )
+            .child({
+                let hover = theme.primary_hover;
+                div()
+                    .id("access-create-link")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .h(px(24.))
+                    .px_2()
+                    .rounded(px(8.))
+                    .bg(theme.primary)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.primary_foreground)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .child(icon("plus", px(12.), theme.primary_foreground))
+                    .child("Create link")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        super::wizard::open(this, "create-pairing-link", cx);
+                    }))
+            })
+    };
+    let header = header.when(can_write, actions);
+    let rows = if clients_open && !can_read {
+        let note = "This connection can create access links but cannot view authorized clients.";
+        vec![
+            div()
+                .px_4()
+                .py_3()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(note)
+                .into_any_element(),
+        ]
+    } else if clients_open {
         access_rows(view, theme, cx)
     } else {
         newest_link_row(view, theme, cx).into_iter().collect()
@@ -508,7 +555,90 @@ pub fn access(
         })
         .into_any_element();
     tick_pairing_links(view, cx);
-    vec![environment, authorized]
+    let mut sections: Vec<AnyElement> = access_picker(view, key, theme, cx).into_iter().collect();
+    sections.push(environment);
+    if can_read || can_write {
+        sections.push(authorized);
+    }
+    sections
+}
+
+/// "Showing access for [machine]", once there are several to choose from.
+fn access_picker(
+    view: &SettingsView,
+    shown: ServerKey,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> Option<AnyElement> {
+    const ID: &str = "access-environment";
+    let host = view.host.read(cx);
+    let machines = host.machines.iter();
+    let machines: Vec<_> = machines
+        .filter(|machine| machine.saved.enabled || machine.key == shown)
+        .collect();
+    if machines.len() < 2 {
+        return None;
+    }
+    let muted = theme.muted_foreground;
+    let label = host.distinct_label(host.machine(shown));
+    let trigger = widgets::select_trigger(ID, None, label, 0., theme)
+        .w_auto()
+        .max_w(px(288.))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(ID, cx)));
+    let open = view.open_menu.as_deref() == Some(ID);
+    let popup = open.then(|| {
+        let rows = machines.into_iter().map(|machine| {
+            let key = machine.key;
+            let lead = icon(machine.icon(), px(14.), theme.foreground).into_any_element();
+            let label = host.distinct_label(machine);
+            widgets::menu_item(
+                ("access-of", key as usize),
+                Some(lead),
+                label,
+                false,
+                false,
+                theme,
+            )
+            .when(key == shown, |row| row.bg(theme.accent))
+            .children((!machine.is_connected()).then(|| {
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Offline")
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_menu = None;
+                this.show_access_of(key, cx);
+            }))
+        });
+        gpui_kit::deferred(
+            div().absolute().top(px(32.)).left_0().child(
+                crate::ui::popup(theme)
+                    .id("access-environment-popup")
+                    .occlude()
+                    .p_1()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.open_menu = None;
+                        cx.notify();
+                    }))
+                    .children(rows),
+            ),
+        )
+        .with_priority(1)
+    });
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px_4()
+            .text_sm()
+            .text_color(muted)
+            .child(div().flex_none().child("Showing access for"))
+            .child(div().relative().child(trigger).children(popup))
+            .into_any_element(),
+    )
 }
 
 /// `POST /api/auth/...` with this client's credential, then re-reads the access snapshot.

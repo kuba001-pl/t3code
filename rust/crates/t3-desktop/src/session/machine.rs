@@ -22,8 +22,10 @@ use super::{Pairing, Selection, SelectionChanged, Session, ThreadModel, parse_fa
 use crate::bridge::{self, Batch, Pump};
 use crate::environments::{self, SavedEnvironment};
 
-/// The web app waits this long before it calls a dropped socket "reconnecting".
+/// The web app waits this long before it calls a dropped socket "reconnecting", and this long
+/// before it offers to switch the machine off.
 const RECONNECT_WARNING_GRACE: Duration = Duration::from_secs(2);
+const DISCONNECT_DELAY: Duration = Duration::from_secs(20);
 
 #[derive(Clone)]
 pub struct Machine {
@@ -53,8 +55,10 @@ pub struct Machine {
     /// `settings.addProjectBaseDirectory` (where "Local folder" starts browsing).
     pub new_projects_root: Option<String>,
     pub add_project_base_directory: Option<String>,
-    /// The socket has been reconnecting longer than the grace period.
+    /// The machine has been away longer than the grace period.
     pub reconnect_warning: bool,
+    /// It has been away so long that switching it off is worth offering.
+    pub long_away: bool,
 }
 
 /// `EnvironmentMachineKind`, with `ENVIRONMENT_MACHINE_KIND_LABELS`.
@@ -99,6 +103,7 @@ impl Machine {
             new_projects_root: None,
             add_project_base_directory: None,
             reconnect_warning: false,
+            long_away: false,
         }
     }
 
@@ -377,6 +382,17 @@ impl Session {
         machines
     }
 
+    /// `settingsScopeEnvironmentLabel`: the address tells machines with the same name apart.
+    pub fn distinct_label(&self, machine: &Machine) -> String {
+        let label = &machine.saved.label;
+        let shared = (self.machines.iter())
+            .any(|other| other.key != machine.key && other.saved.label == *label);
+        match machine.address().filter(|_| shared) {
+            Some(address) => format!("{label} · {address}"),
+            None => label.clone(),
+        }
+    }
+
     /// Whether any machine has Thread groups on, so the lists show the groups of its threads.
     pub fn lists_groups(&self) -> bool {
         self.machines.iter().any(|machine| machine.thread_groups())
@@ -487,7 +503,6 @@ impl Session {
         if self.machine(key).status == status && self.machine(key).client.is_some() {
             return;
         }
-        let reconnecting = matches!(status, ConnectionStatus::Reconnecting { .. });
         let client = self.links.get(&key).map(|link| link.client.clone());
         let machine = self.machine_mut(key);
         machine.status = status;
@@ -500,19 +515,27 @@ impl Session {
                 .token_for(route)
                 .map(|token| (route.clone(), token.to_owned()));
         }
-        if !reconnecting {
+        let connected = machine.is_connected();
+        if connected {
             machine.reconnect_warning = false;
+            machine.long_away = false;
         }
         if let Some(link) = self.links.get_mut(&key) {
-            if !reconnecting {
+            if connected {
                 link.grace = None;
             } else if link.grace.is_none() {
                 link.grace = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(RECONNECT_WARNING_GRACE)
-                        .await;
+                    let timer = cx.background_executor().clone();
+                    timer.timer(RECONNECT_WARNING_GRACE).await;
                     let _ = this.update(cx, |this, cx| {
                         this.machine_mut(key).reconnect_warning = true;
+                        cx.notify();
+                    });
+                    timer
+                        .timer(DISCONNECT_DELAY - RECONNECT_WARNING_GRACE)
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.machine_mut(key).long_away = true;
                         cx.notify();
                     });
                 }));
@@ -666,9 +689,26 @@ impl Session {
             self.load_favicons(cx);
             self.open_first_draft(cx);
             self.finish_side_chat(cx);
+            if let Selection::Thread(id) = &self.selection
+                && let Some(there) = self.moved_to(id)
+            {
+                self.open_in_main_view(there, cx);
+            }
             self.visit_open_thread(cx);
             cx.notify();
         }
+    }
+
+    /// `ThreadHandoffFollower`: where a thread that moved to another machine continues, once this
+    /// app is connected there.
+    pub(super) fn moved_to(&self, id: &ThreadId) -> Option<ThreadId> {
+        let handoff = self.shell.threads.get(id)?.extra.get("handoff")?;
+        if handoff["state"] != "departed" {
+            return None;
+        }
+        let there = ThreadId::from(handoff["threadId"].as_str()?.to_owned());
+        let machine = self.machine_by_id(handoff["environmentId"].as_str()?)?;
+        (machine.is_connected() && self.shell.threads.contains_key(&there)).then_some(there)
     }
 
     /// Whether a machine may still send its first list of threads.
