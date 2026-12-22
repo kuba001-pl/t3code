@@ -343,7 +343,9 @@ fn sibling_files(file: &str) -> Vec<PathBuf> {
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl") && path != Path::new(file))
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "jsonl") && path != Path::new(file)
+        })
         .collect();
     files.sort();
     files.reverse();
@@ -590,7 +592,9 @@ async fn rewind(
     let mut recovered: Option<Historical> = None;
 
     if let Some(target_file) = target_file
-        && let Some(boundary_file) = boundary_file.as_deref().filter(|file| !is_target(Some(file)))
+        && let Some(boundary_file) = boundary_file
+            .as_deref()
+            .filter(|file| !is_target(Some(file)))
     {
         // An earlier fork can carry the kept turn into the file with the discarded ones.
         let listing = match target_id {
@@ -767,10 +771,7 @@ async fn rewind(
     }
     if let Some(entry) = &fork_at {
         let answer = session
-            .request(
-                json!({"type": "fork", "entryId": entry}),
-                LIFECYCLE_TIMEOUT,
-            )
+            .request(json!({"type": "fork", "entryId": entry}), LIFECYCLE_TIMEOUT)
             .await?;
         if answer["cancelled"] == true {
             return Err(FORK_CANCELLED.into());
@@ -788,16 +789,9 @@ async fn rewind(
         .and_then(|data| str_field(data, "leafId"))
         .map(str::to_owned);
     if let Some(found) = &recovered {
-        let verified = data
-            .as_ref()
-            .and_then(Listing::of)
-            .is_some_and(|listing| {
-                listing.same_history(
-                    leaf.as_deref(),
-                    &found.listing,
-                    Some(&found.retained.head),
-                )
-            });
+        let verified = data.as_ref().and_then(Listing::of).is_some_and(|listing| {
+            listing.same_history(leaf.as_deref(), &found.listing, Some(&found.retained.head))
+        });
         if !verified {
             return Err(UNVERIFIED.into());
         }

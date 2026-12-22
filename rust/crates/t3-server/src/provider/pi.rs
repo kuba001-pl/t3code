@@ -156,7 +156,7 @@ pub struct PiSession {
     gone: AtomicBool,
 }
 
-struct ActiveTurn {
+pub(super) struct ActiveTurn {
     provider_turn_id: String,
     interrupt: mpsc::UnboundedSender<()>,
     pending: Mutex<HashMap<String, PendingPrompt>>,
@@ -902,13 +902,9 @@ async fn register_thread(
             .and_then(|state| str_field(state, "sessionFile"))
             .map(|file| resolve(&start.cwd, file));
         if !(spawned_on_resume && live.as_deref() == Some(resolve(&start.cwd, resume).as_str())) {
-            let sent = super::pi_history::file_in_cwd(
-                providers,
-                start.instance_id(),
-                &start.cwd,
-                resume,
-            )
-            .await?;
+            let sent =
+                super::pi_history::file_in_cwd(providers, start.instance_id(), &start.cwd, resume)
+                    .await?;
             {
                 let mut selection = session.selection.lock().await;
                 selection.applied_model = None;
@@ -960,9 +956,9 @@ async fn register_thread(
         if selection.baseline_model.is_none()
             && selection.applied_model.is_none()
             && let (Some(provider), Some(model)) = (
-            str_field(&state["model"], "provider"),
-            str_field(&state["model"], "id"),
-        )
+                str_field(&state["model"], "provider"),
+                str_field(&state["model"], "id"),
+            )
         {
             selection.baseline_model = Some((provider.to_owned(), model.to_owned()));
         }
