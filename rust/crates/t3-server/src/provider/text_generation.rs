@@ -252,11 +252,11 @@ impl Providers {
             return Err(GenError::from("No text generation provider is available. Enable a provider that can generate text in Settings → Providers.".to_owned()));
         }
         let driver = crate::orchestration::commands::instance_driver(&settings, &chosen);
-        let instance_config = super::instance_config(&self.engine, &chosen);
+        let entry = super::instance_entry(&self.engine.config, &chosen);
         match driver.as_str() {
             "codex" => {
                 let snapshot = super::status::cached_snapshot(&config.caches_dir(), &chosen);
-                run_codex(&instance_config, snapshot.as_ref(), &selection, &request)
+                run_codex(&entry, snapshot.as_ref(), &selection, &request)
                     .await
                     .map_err(GenError::from)
             }
@@ -267,7 +267,7 @@ impl Providers {
                 } else {
                     PathBuf::from(&request.cwd)
                 };
-                run_claude(&instance_config, &directory, &selection, &request)
+                run_claude(&entry, &directory, &selection, &request)
                     .await
                     .map_err(GenError::from)
             }
@@ -361,11 +361,12 @@ fn semver_at_least(version: &str, minimum: (u64, u64, u64)) -> bool {
 /// `CodexTextGeneration.runCodexJson`: `codex exec --ephemeral` with the output schema, every MCP
 /// server, plugin, app and hook turned off.
 async fn run_codex(
-    config: &Value,
+    instance: &Value,
     snapshot: Option<&Value>,
     selection: &Value,
     request: &TextRequest,
 ) -> Result<Value, String> {
+    let config = &instance["config"];
     let binary = str_field(config, "binaryPath")
         .filter(|path| !path.is_empty())
         .unwrap_or("codex")
@@ -378,6 +379,7 @@ async fn run_codex(
         env.retain(|(known, _)| *known != key);
         env.push((key, value));
     }
+    env.extend(super::acp_flavor::instance_env(instance));
     if let Some(home) = str_field(config, "homePath").filter(|path| !path.is_empty()) {
         env.push(("CODEX_HOME".into(), super::codex::expand_home(home)));
     }
@@ -564,14 +566,14 @@ fn claude_error_result(stdout: &str) -> Option<String> {
 /// `ClaudeTextGeneration.runClaudeJson`: `claude -p` with the output schema, no tools, no hooks,
 /// in one fixed folder.
 async fn run_claude(
-    config: &Value,
+    instance: &Value,
     directory: &Path,
     selection: &Value,
     request: &TextRequest,
 ) -> Result<Value, String> {
     std::fs::create_dir_all(directory)
         .map_err(|_| "Failed to create title directory".to_owned())?;
-    let base = super::claude::launch_base(config);
+    let base = super::claude::launch_base(instance);
     let model = str_field(selection, "model").unwrap_or_default().to_owned();
     let effort = super::status::claude_effort(&model, &selection["options"]);
     let mut settings = json!({"disableAllHooks": true});

@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use super::delivery::ran_after;
-use super::sink::Event;
+use super::sink::{Effect, Event};
 use super::str_field;
 
 const MAX_LABEL_LENGTH: usize = 160;
@@ -197,6 +197,45 @@ pub fn is_app_owned_delegation(item: &Value) -> bool {
     item["type"] == "subagent"
         && item["origin"] == "app_owned"
         && (!item["childThreadId"].is_null() || item.get("remoteChild").is_some())
+}
+
+/// `writeReleasedWorkNote`: a provider that exited by itself records the work it lost on the run
+/// that started it, and wakes that run.
+pub fn lost_work(
+    connection: &Connection,
+    thread_id: &str,
+    provider_thread_id: &str,
+    tasks: &[Value],
+) -> rusqlite::Result<(Vec<Event>, Vec<Effect>)> {
+    if tasks.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut lost = LostWork::load(connection, thread_id)?;
+    lost.work.push((
+        provider_thread_id.to_owned(),
+        tasks.iter().map(cancelled_roster_task_work).collect(),
+    ));
+    let Some(run_id) = latest_started_run(&lost.runs, provider_thread_id)
+        .and_then(|run| str_field(run, "id"))
+        .map(str::to_owned)
+    else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let mut events = lost.note_events(thread_id, &crate::time::now_iso());
+    for event in &mut events {
+        event.cleanup = false;
+    }
+    let effect = Effect {
+        id: format!("effect:restart-continuation:{run_id}"),
+        command_id: format!("command:provider-exit-continuation:{run_id}"),
+        thread_id: thread_id.to_owned(),
+        request: json!({
+            "type": "provider-runtime.continue",
+            "sourceRunId": run_id,
+            "cause": "provider_exit",
+        }),
+    };
+    Ok((events, vec![effect]))
 }
 
 /// The background work a reconcile cut on one thread, by the provider thread that awaited it

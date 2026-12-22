@@ -32,6 +32,10 @@ pub fn register_terminal(thread_id: &str, terminal_id: &str, processes: Vec<u32>
     scanner().register_terminal(thread_id, terminal_id, processes);
 }
 
+pub(crate) async fn has_agent_server_for_threads(thread_ids: Vec<String>) -> bool {
+    scanner().has_agent_server_for_threads(thread_ids).await
+}
+
 fn scanner_for(state: &SharedState) -> Arc<scanner::Scanner> {
     let scanner = scanner();
     let orchestrator = state.orchestrator.clone();

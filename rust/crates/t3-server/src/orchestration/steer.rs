@@ -1206,6 +1206,7 @@ fn stop_for_queued_command(
         thread_id,
         Some(target_run_id),
         Some(reason),
+        None,
         false,
     ) {
         plan.effects

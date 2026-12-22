@@ -107,8 +107,8 @@ pub(crate) fn search_tool_label(input: &Value, pattern: Option<&str>) -> Option<
     match (query, glob, target) {
         (Some(query), _, Some(target)) => Some(format!("Searched {query} in {target}")),
         (None, Some(glob), Some(target)) => Some(format!("Searched files {glob} in {target}")),
-        (None, Some(glob), None) => Some(format!("Searched files {glob}")),
-        (Some(query), _, None) => Some(format!("Searched {query}")),
+        (_, Some(glob), None) => Some(format!("Searched files {glob}")),
+        (Some(query), None, None) => Some(format!("Searched {query}")),
         (None, None, Some(target)) => Some(format!("Searched in {target}")),
         (None, None, None) => None,
     }
@@ -119,16 +119,16 @@ pub(crate) fn stable_json(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
-fn tool_type(tool_call: &Value) -> &str {
+pub(super) fn tool_type(tool_call: &Value) -> &str {
     tool_call["type"].as_str().unwrap_or_default()
 }
 
-fn result_status(tool_call: &Value) -> Option<&str> {
+pub(super) fn result_status(tool_call: &Value) -> Option<&str> {
     tool_call["result"]["status"].as_str()
 }
 
 /// `cursorToolFailed`.
-fn tool_failed(tool_call: &Value) -> bool {
+pub(super) fn tool_failed(tool_call: &Value) -> bool {
     match result_status(tool_call) {
         Some("error") => true,
         // The SDK reports a shell command that exits non-zero as a success.
@@ -341,7 +341,9 @@ fn tool_search_results(tool_call: &Value) -> Vec<Value> {
                         if let Some(line) = entry.get("lineNumber").filter(|line| !line.is_null()) {
                             found["line"] = line.clone();
                         }
-                        found["preview"] = entry["line"].clone();
+                        if let Some(line) = entry.get("line") {
+                            found["preview"] = line.clone();
+                        }
                         found
                     })
                     .collect(),
@@ -373,13 +375,21 @@ fn tool_search_results(tool_call: &Value) -> Vec<Value> {
                                 found["column"] = json!(character + 1);
                             }
                         }
-                        found["preview"] = diagnostic["message"].clone();
+                        if let Some(message) = diagnostic.get("message") {
+                            found["preview"] = message.clone();
+                        }
                         found
                     })
                     .collect::<Vec<_>>()
             })
             .collect(),
-        "semSearch" => vec![json!({"fileName": "semantic-search", "preview": value["results"]})],
+        "semSearch" => {
+            let mut found = json!({"fileName": "semantic-search"});
+            if let Some(results) = value.get("results") {
+                found["preview"] = results.clone();
+            }
+            vec![found]
+        }
         _ => Vec::new(),
     }
 }
@@ -502,33 +512,53 @@ pub struct CursorContext {
     pub provider_thread_id: String,
     pub instance_id: String,
     pub provider_session_id: String,
+    pub app_thread: Value,
+    pub model_selection: Value,
 }
 
-struct Segment {
-    native_item_id: String,
-    started_at: String,
-    ordinal: i64,
-    text: String,
+/// `CursorProjectionTarget`: the thread a row belongs to, the turn's own or a subagent's.
+pub(super) struct Target {
+    pub thread_id: String,
+    pub run_id: Value,
+    pub root_node_id: String,
+    pub provider_thread_id: Value,
+    pub provider_turn_id: Value,
+}
+
+pub(super) struct Segment {
+    pub native_item_id: String,
+    pub started_at: String,
+    pub ordinal: i64,
+    pub text: String,
 }
 
 #[derive(Default)]
-struct TextStream {
-    current: Option<Segment>,
-    next_segment: u32,
+pub(super) struct TextStream {
+    pub current: Option<Segment>,
+    pub next_segment: u32,
 }
 
-struct ActiveTool {
-    call_id: String,
-    tool_call: Value,
-    ordinal: i64,
-    started_at: String,
-    streamed_output: String,
+pub(super) struct ActiveTool {
+    pub call_id: String,
+    pub tool_call: Value,
+    pub ordinal: i64,
+    pub started_at: String,
+    pub streamed_output: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Assistant,
     Reasoning,
+}
+
+impl Kind {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::Assistant => "assistant",
+            Self::Reasoning => "reasoning",
+        }
+    }
 }
 
 /// `ActiveCursorTurn`.
@@ -541,6 +571,7 @@ pub struct CursorTurn {
     pub started_at: String,
     item_ordinals: HashMap<String, i64>,
     tools: Vec<ActiveTool>,
+    pub(super) subagents: Vec<super::cursor_subagents::Subagent>,
     assistant: TextStream,
     reasoning: TextStream,
     pub assistant_reply: TransportFailure,
@@ -561,6 +592,66 @@ pub struct CursorTurn {
     /// Nodes and todo plans as last written (`isNodeStored`, the stored plan for durations).
     stored_nodes: HashMap<String, Value>,
     stored_plans: HashMap<String, Value>,
+}
+
+impl Target {
+    pub fn node(
+        &self,
+        node_id: &str,
+        kind: &str,
+        native: &Value,
+        status: &str,
+        started_at: &str,
+        completed_at: Option<&str>,
+    ) -> Value {
+        json!({
+            "id": node_id,
+            "threadId": self.thread_id,
+            "runId": self.run_id,
+            "parentNodeId": self.root_node_id,
+            "rootNodeId": self.root_node_id,
+            "kind": kind,
+            "status": status,
+            "countsForRun": false,
+            "providerThreadId": self.provider_thread_id,
+            "providerTurnId": self.provider_turn_id,
+            "nativeItemRef": native,
+            "runtimeRequestId": null,
+            "checkpointScopeId": null,
+            "startedAt": started_at,
+            "completedAt": completed_at,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn item(
+        &self,
+        turn_item_id: &str,
+        node_id: &str,
+        native: &Value,
+        ordinal: i64,
+        status: &str,
+        started_at: &str,
+        completed_at: Option<&str>,
+        now: &str,
+    ) -> Map<String, Value> {
+        let mut item = Map::new();
+        item.insert("id".into(), json!(turn_item_id));
+        item.insert("threadId".into(), json!(self.thread_id));
+        item.insert("runId".into(), self.run_id.clone());
+        item.insert("nodeId".into(), json!(node_id));
+        item.insert("providerThreadId".into(), self.provider_thread_id.clone());
+        item.insert("providerTurnId".into(), self.provider_turn_id.clone());
+        item.insert("nativeItemRef".into(), native.clone());
+        item.insert("parentItemId".into(), Value::Null);
+        item.insert("ordinal".into(), json!(ordinal));
+        item.insert("status".into(), json!(status));
+        item.insert("title".into(), Value::Null);
+        item.insert("startedAt".into(), json!(started_at));
+        item.insert("completedAt".into(), json!(completed_at));
+        item.insert("updatedAt".into(), json!(now));
+        item
+    }
 }
 
 impl CursorTurn {
@@ -598,6 +689,7 @@ impl CursorTurn {
             started_at,
             item_ordinals: HashMap::new(),
             tools: Vec::new(),
+            subagents: Vec::new(),
             assistant: TextStream::default(),
             reasoning: TextStream::default(),
             assistant_reply: TransportFailure::default(),
@@ -653,8 +745,19 @@ impl CursorTurn {
         self.provider_turn["id"].as_str().unwrap_or_default()
     }
 
-    fn event(&self, kind: &'static str, node_id: &str, payload: Value) -> Event {
-        Event::new(&self.ctx.thread_id, kind, &now_iso(), payload)
+    pub(super) fn event(&self, kind: &'static str, node_id: &str, payload: Value) -> Event {
+        self.thread_scoped(&self.ctx.thread_id, kind, node_id, payload)
+    }
+
+    /// An event of this run on another thread: a subagent's.
+    pub(super) fn thread_scoped(
+        &self,
+        thread_id: &str,
+        kind: &'static str,
+        node_id: &str,
+        payload: Value,
+    ) -> Event {
+        Event::new(thread_id, kind, &now_iso(), payload)
             .run(Some(&self.ctx.run_id))
             .node(Some(node_id))
             .driver(Some(DRIVER))
@@ -662,7 +765,7 @@ impl CursorTurn {
     }
 
     /// `resolveItemOrdinal`.
-    fn ordinal(&mut self, native_item_id: &str) -> i64 {
+    pub(super) fn ordinal(&mut self, native_item_id: &str) -> i64 {
         if let Some(existing) = self.item_ordinals.get(native_item_id) {
             return *existing;
         }
@@ -696,65 +799,14 @@ impl CursorTurn {
         )
     }
 
-    fn item_node(
-        &self,
-        node_id: &str,
-        kind: &str,
-        native: &Value,
-        status: &str,
-        started_at: &str,
-        completed_at: Option<&str>,
-    ) -> Value {
-        json!({
-            "id": node_id,
-            "threadId": self.ctx.thread_id,
-            "runId": self.ctx.run_id,
-            "parentNodeId": self.ctx.root_node_id,
-            "rootNodeId": self.ctx.root_node_id,
-            "kind": kind,
-            "status": status,
-            "countsForRun": false,
-            "providerThreadId": self.ctx.provider_thread_id,
-            "providerTurnId": self.provider_turn_id(),
-            "nativeItemRef": native,
-            "runtimeRequestId": null,
-            "checkpointScopeId": null,
-            "startedAt": started_at,
-            "completedAt": completed_at,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn base_item(
-        &self,
-        turn_item_id: &str,
-        node_id: &str,
-        native: &Value,
-        ordinal: i64,
-        status: &str,
-        started_at: &str,
-        completed_at: Option<&str>,
-        now: &str,
-    ) -> Map<String, Value> {
-        let mut item = Map::new();
-        item.insert("id".into(), json!(turn_item_id));
-        item.insert("threadId".into(), json!(self.ctx.thread_id));
-        item.insert("runId".into(), json!(self.ctx.run_id));
-        item.insert("nodeId".into(), json!(node_id));
-        item.insert(
-            "providerThreadId".into(),
-            json!(self.ctx.provider_thread_id),
-        );
-        item.insert("providerTurnId".into(), json!(self.provider_turn_id()));
-        item.insert("nativeItemRef".into(), native.clone());
-        item.insert("parentItemId".into(), Value::Null);
-        item.insert("ordinal".into(), json!(ordinal));
-        item.insert("status".into(), json!(status));
-        item.insert("title".into(), Value::Null);
-        item.insert("startedAt".into(), json!(started_at));
-        item.insert("completedAt".into(), json!(completed_at));
-        item.insert("updatedAt".into(), json!(now));
-        item
+    pub(super) fn parent_target(&self) -> Target {
+        Target {
+            thread_id: self.ctx.thread_id.clone(),
+            run_id: json!(self.ctx.run_id),
+            root_node_id: self.ctx.root_node_id.clone(),
+            provider_thread_id: json!(self.ctx.provider_thread_id),
+            provider_turn_id: json!(self.provider_turn_id()),
+        }
     }
 
     /// `emitNotice`: a warning row in the turn.
@@ -762,7 +814,7 @@ impl CursorTurn {
         let native_item_id = format!("notice:{}:{}", self.native_run_id, self.item_ordinals.len());
         let now = now_iso();
         let ordinal = self.ordinal(&native_item_id);
-        let mut item = self.base_item(
+        let mut item = self.parent_target().item(
             &ids::provider_turn_item(DRIVER, &native_item_id),
             &self.ctx.root_node_id,
             &native_ref(&native_item_id, "weak"),
@@ -788,20 +840,29 @@ impl CursorTurn {
             Kind::Assistant => &self.assistant,
             Kind::Reasoning => &self.reasoning,
         };
-        let Some(segment) = stream
-            .current
-            .as_ref()
-            .filter(|segment| !segment.text.is_empty())
-        else {
+        match &stream.current {
+            Some(segment) => self.text_events(&self.parent_target(), kind, segment, completed),
+            None => Vec::new(),
+        }
+    }
+
+    pub(super) fn text_events(
+        &self,
+        target: &Target,
+        kind: Kind,
+        segment: &Segment,
+        completed: bool,
+    ) -> Vec<Event> {
+        if segment.text.is_empty() {
             return Vec::new();
-        };
+        }
         let now = now_iso();
         let node_id = ids::provider_node(DRIVER, &segment.native_item_id);
         let item_id = ids::provider_turn_item(DRIVER, &segment.native_item_id);
         let native = native_ref(&segment.native_item_id, "weak");
         let status = if completed { "completed" } else { "running" };
         let completed_at = completed.then_some(now.as_str());
-        let node = self.item_node(
+        let node = target.node(
             &node_id,
             if kind == Kind::Assistant {
                 "assistant_message"
@@ -813,7 +874,7 @@ impl CursorTurn {
             &segment.started_at,
             completed_at,
         );
-        let mut item = self.base_item(
+        let mut item = target.item(
             &item_id,
             &node_id,
             &native,
@@ -823,19 +884,21 @@ impl CursorTurn {
             completed_at,
             &now,
         );
-        let mut events = vec![self.event("node.updated", &node_id, node)];
+        let mut events =
+            vec![self.thread_scoped(&target.thread_id, "node.updated", &node_id, node)];
         match kind {
             Kind::Assistant => {
                 let message_id = ids::provider_message(DRIVER, &segment.native_item_id);
-                events.push(self.event(
+                events.push(self.thread_scoped(
+                    &target.thread_id,
                     "message.updated",
                     &node_id,
                     json!({
                         "createdBy": "agent",
                         "creationSource": "provider",
                         "id": message_id,
-                        "threadId": self.ctx.thread_id,
-                        "runId": self.ctx.run_id,
+                        "threadId": target.thread_id,
+                        "runId": target.run_id,
                         "nodeId": node_id,
                         "role": "assistant",
                         "text": segment.text,
@@ -854,7 +917,12 @@ impl CursorTurn {
         }
         item.insert("text".into(), json!(segment.text));
         item.insert("streaming".into(), json!(!completed));
-        events.push(self.event("turn-item.updated", &node_id, Value::Object(item)));
+        events.push(self.thread_scoped(
+            &target.thread_id,
+            "turn-item.updated",
+            &node_id,
+            Value::Object(item),
+        ));
         events
     }
 
@@ -865,11 +933,7 @@ impl CursorTurn {
             Kind::Reasoning => self.reasoning.current.is_none(),
         };
         if needs_segment {
-            let prefix = if kind == Kind::Assistant {
-                "assistant"
-            } else {
-                "reasoning"
-            };
+            let prefix = kind.prefix();
             let stream = match kind {
                 Kind::Assistant => &mut self.assistant,
                 Kind::Reasoning => &mut self.reasoning,
@@ -918,8 +982,13 @@ impl CursorTurn {
     }
 
     /// `emitToolArtifacts`.
-    fn tool_events(&self, index: usize, completed: bool, unfinished: Option<&str>) -> Vec<Event> {
-        let active = &self.tools[index];
+    pub(super) fn tool_events(
+        &self,
+        target: &Target,
+        active: &ActiveTool,
+        completed: bool,
+        unfinished: Option<&str>,
+    ) -> Vec<Event> {
         let tool_call = &active.tool_call;
         let now = now_iso();
         let failed = completed && tool_failed(tool_call);
@@ -932,7 +1001,7 @@ impl CursorTurn {
         let item_id = ids::provider_turn_item(DRIVER, &active.call_id);
         let native = native_ref(&active.call_id, "strong");
         let completed_at = completed.then_some(now.as_str());
-        let node = self.item_node(
+        let node = target.node(
             &node_id,
             "tool_call",
             &native,
@@ -940,7 +1009,7 @@ impl CursorTurn {
             &active.started_at,
             completed_at,
         );
-        let mut item = self.base_item(
+        let mut item = target.item(
             &item_id,
             &node_id,
             &native,
@@ -1048,6 +1117,7 @@ impl CursorTurn {
                     let presentation = mcp_presentation(
                         args["providerIdentifier"].as_str(),
                         args["toolName"].as_str(),
+                        &Value::Null,
                     );
                     if let Value::Object(presentation) = presentation {
                         item.extend(presentation);
@@ -1071,9 +1141,28 @@ impl CursorTurn {
             }
         }
         vec![
-            self.event("node.updated", &node_id, node),
-            self.event("turn-item.updated", &node_id, Value::Object(item)),
+            self.thread_scoped(&target.thread_id, "node.updated", &node_id, node),
+            self.thread_scoped(
+                &target.thread_id,
+                "turn-item.updated",
+                &node_id,
+                Value::Object(item),
+            ),
         ]
+    }
+
+    fn own_tool_events(
+        &self,
+        index: usize,
+        completed: bool,
+        unfinished: Option<&str>,
+    ) -> Vec<Event> {
+        self.tool_events(
+            &self.parent_target(),
+            &self.tools[index],
+            completed,
+            unfinished,
+        )
     }
 
     /// `ensureToolStarted`.
@@ -1091,7 +1180,7 @@ impl CursorTurn {
             streamed_output: String::new(),
         });
         let index = self.tools.len() - 1;
-        (index, self.tool_events(index, false, None))
+        (index, self.own_tool_events(index, false, None))
     }
 
     fn plan_id(&mut self, native_item_id: &str) -> String {
@@ -1126,7 +1215,8 @@ impl CursorTurn {
         let native = native_ref(call_id, "strong");
         let completed_at = completed.then_some(now.as_str());
         let started_at = self.started_at.clone();
-        let node = self.item_node(
+        let target = self.parent_target();
+        let node = target.node(
             &node_id,
             if todo { "todo_list" } else { "plan" },
             &native,
@@ -1135,7 +1225,7 @@ impl CursorTurn {
             completed_at,
         );
         let plan_status = if completed { "active" } else { "draft" };
-        let mut item = self.base_item(
+        let mut item = target.item(
             &item_id,
             &node_id,
             &native,
@@ -1177,12 +1267,12 @@ impl CursorTurn {
         match tool_type(tool_call) {
             "createPlan" => self.plan_events(&call_id, tool_call, completed, false),
             "updateTodos" => self.plan_events(&call_id, tool_call, completed, true),
-            // Subagent projection (child threads) is not ported yet.
-            "task" => Vec::new(),
+            "task" if kind == "partial-tool-call" => Vec::new(),
+            "task" => self.subagent_events(&call_id, tool_call, completed, None),
             _ => {
                 let (index, mut events) = self.ensure_tool(&call_id, tool_call);
                 if kind != "tool-call-started" {
-                    events.extend(self.tool_events(index, completed, None));
+                    events.extend(self.own_tool_events(index, completed, None));
                 }
                 if completed {
                     self.tools.remove(index);
@@ -1247,6 +1337,7 @@ impl CursorTurn {
                 events.extend(self.on_tool(update));
                 events
             }
+            "tool-call-delta" => self.on_task_update(update),
             "step-completed" | "turn-ended" => {
                 let mut events = self.complete(Kind::Assistant);
                 events.extend(self.complete(Kind::Reasoning));
@@ -1403,9 +1494,10 @@ impl CursorTurn {
         };
         let mut events = Vec::new();
         for index in 0..self.tools.len() {
-            events.extend(self.tool_events(index, true, Some(unfinished)));
+            events.extend(self.own_tool_events(index, true, Some(unfinished)));
         }
         self.tools.clear();
+        events.extend(self.end_open_subagents(status));
         events.extend(self.complete(Kind::Reasoning));
         events.extend(self.complete(Kind::Assistant));
         let mut turn = self.provider_turn.clone();
@@ -1430,7 +1522,7 @@ impl CursorTurn {
             if let Some(reasoning) = usage.get("reasoningTokens") {
                 token_usage["reasoningTokens"] = reasoning.clone();
             }
-            token_usage["hasSubagents"] = json!(false);
+            token_usage["hasSubagents"] = json!(self.has_subagents());
             turn["turnTokenUsage"] = token_usage;
         }
         self.provider_turn = turn.clone();
@@ -1512,18 +1604,29 @@ fn streamed_tail(output: &str) -> String {
     String::from_utf16_lossy(&units[start..])
 }
 
-/// `mcpToolPresentation({ serverName, toolName })`.
-fn mcp_presentation(server: Option<&str>, tool: Option<&str>) -> Value {
+/// `mcpToolPresentation({ serverName, toolName, source })`.
+pub(crate) fn mcp_presentation(server: Option<&str>, tool: Option<&str>, source: &Value) -> Value {
+    let mut meta = json!({});
+    if let Some(server) = server {
+        meta["server_display_name"] = json!(server);
+    }
+    if source.is_object() {
+        if source["name"].is_string() {
+            meta["server_display_name"] = source["name"].clone();
+        }
+        meta["icon_url"] = source["logoUrl"].clone();
+    }
     match (server, tool) {
-        (Some(server), Some(tool)) => super::claude_adapter::mcp_tool_presentation(
-            Some(&format!("mcp__{server}__{tool}")),
-            &json!({}),
-        ),
-        (None, tool) => super::claude_adapter::mcp_tool_presentation(tool, &json!({})),
-        (Some(server), None) => super::claude_adapter::mcp_tool_presentation(
-            None,
-            &json!({"server_display_name": server}),
-        ),
+        (Some(server), Some(tool)) => {
+            if source["name"].is_null() {
+                meta["server_display_name"] = Value::Null;
+            }
+            super::claude_adapter::mcp_tool_presentation(
+                Some(&format!("mcp__{server}__{tool}")),
+                &meta,
+            )
+        }
+        (_, tool) => super::claude_adapter::mcp_tool_presentation(tool, &meta),
     }
 }
 

@@ -6,8 +6,9 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
 
-use super::claude_adapter::{ClaudeTurn, classify, turn_item_id};
+use super::claude_adapter::{ClaudeTurn, turn_item_id};
 use super::claude_subagents::is_non_subagent_task;
+use super::claude_tools::classify;
 use crate::orchestration::sink::Event;
 use crate::time::now_iso;
 
@@ -67,6 +68,23 @@ impl Roster {
         Value::Array(tasks)
     }
 
+    /// The published list at a turn's start, whose entries keep the run the store gave them.
+    pub fn published_over(&mut self, stored: &Value) -> Value {
+        self.published();
+        for task in &mut self.last_published {
+            let run = stored
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|known| known["taskId"] == task["taskId"])
+                .and_then(|known| known.get("runId"));
+            if let Some(run) = run {
+                task["runId"] = run.clone();
+            }
+        }
+        Value::Array(self.last_published.clone())
+    }
+
     /// `claudePendingBackgroundTasksFromRoster` for one entry.
     fn flagged(&self, task: &Value) -> Value {
         let id = task["taskId"].as_str().unwrap_or_default();
@@ -90,6 +108,16 @@ impl Roster {
         self.listed_now(task_id)
             || self.wake_eligible.contains(task_id)
             || self.tombstones.contains(task_id)
+    }
+
+    /// Its notification was replayed while no turn ran (`opaqueBackgroundTaskReplayTombstones`).
+    pub fn replayed(&self, task_id: &str) -> bool {
+        self.tombstones.contains(task_id)
+    }
+
+    /// Shells still listed, or a notice only a later turn carries to the model.
+    pub fn has_pending_work(&self) -> bool {
+        !self.tasks.is_empty() || self.held.is_some()
     }
 
     pub fn wake_eligible(&self, task_id: &str) -> bool {
@@ -619,6 +647,14 @@ impl ClaudeTurn {
             return Vec::new();
         }
         self.roster_update()
+    }
+
+    /// The provider thread as last published (`persistAttachmentBudget`).
+    pub(crate) fn current_thread(&mut self) -> Event {
+        self.provider_thread["updatedAt"] = json!(now_iso());
+        let root = self.ctx.root_node_id.clone();
+        let thread = self.provider_thread.clone();
+        self.event("provider-thread.updated", Some(&root), thread)
     }
 
     /// `emitRosterUpdate`: the provider thread with the roster as it is now.

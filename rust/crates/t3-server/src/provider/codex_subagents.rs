@@ -521,6 +521,11 @@ impl Registry {
         (events, needs_model)
     }
 
+    pub fn seed_ordinal(&mut self, provider_thread_id: String, latest: i64) {
+        let next = self.next_ordinals.entry(provider_thread_id).or_insert(0);
+        *next = latest.max(*next);
+    }
+
     /// `registerSubagentActivity` for a `subAgentActivity` item; `parent` is the turn it arrived
     /// on, absent for lifecycle reports of a known child.
     pub fn activity(
@@ -550,7 +555,7 @@ impl Registry {
                 .count() as i64
                 + 1;
             let item_id = item["id"].as_str().unwrap_or_default();
-            let (events, needs_model) = self.register(
+            let (mut events, needs_model) = self.register(
                 parent,
                 agent,
                 &format!("{item_id}:{agent}"),
@@ -563,6 +568,9 @@ impl Registry {
                 false,
                 tag,
             );
+            for event in &mut events {
+                event.create_only = resumed && event.kind == "thread.created";
+            }
             return (events, needs_model.then(|| agent.to_owned()));
         }
         if !registered {
@@ -668,6 +676,14 @@ impl Registry {
             })
     }
 
+    /// A subagent still runs, under the root on `root_native_thread_id` or anywhere.
+    pub fn has_running(&self, root_native_thread_id: Option<&str>) -> bool {
+        self.subagents.iter().any(|(native, subagent)| {
+            str_field(&subagent.task, "status") == Some("running")
+                && root_native_thread_id.is_none_or(|root| self.descends_from(native, root))
+        })
+    }
+
     /// Whether `ancestor` spawned `native_thread_id`, directly or through other subagents
     /// (`isSubagentOfProviderThread`).
     fn descends_from(&self, native_thread_id: &str, ancestor: &str) -> bool {
@@ -751,6 +767,11 @@ impl Registry {
         task["updatedAt"] = json!(now);
         let task = crate::orchestration::delegation::canonical_subagent(task);
         subagent.task = task.clone();
+        // A later run's agent naming a child an earlier run settled is that run's news
+        // (`routeProviderEvent`), and nothing reads it any more.
+        if settled && !input.reopen && task["runId"].as_str().is_some_and(|run| run != tag.run_id) {
+            return Vec::new();
+        }
         let mut item = json!({
             "id": subagent.turn_item_id,
             "threadId": task["threadId"],

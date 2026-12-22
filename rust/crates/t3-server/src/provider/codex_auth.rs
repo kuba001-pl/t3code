@@ -57,12 +57,7 @@ fn login_failure(message: Option<&str>) -> SetupError {
 
 impl CodexCliAuth {
     pub fn new(instance_id: &str, entry: &Value, status: Arc<Status>, server_cwd: PathBuf) -> Self {
-        let config = &entry["config"];
-        let mut launch = super::codex::launch(config);
-        let instance_env = super::acp_flavor::instance_env(entry);
-        let mut env = instance_env;
-        env.append(&mut launch.env);
-        launch.env = env;
+        let launch = super::codex::launch(entry);
         let home = launch
             .env
             .iter()

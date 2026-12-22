@@ -19,18 +19,21 @@ use super::pi_launch::{self, RpcLaunch};
 use super::pi_rpc::PiClient;
 use super::{
     ProviderError, Providers, RunStartContext, Started, SteerMessage, Writer, begin_run,
-    canonical_session, checkpoint_effects, failed, finalize, lock, run_settled, session_events,
-    steer_item_update,
+    canonical_session, checkpoint_effects, failed, failed_start_terminal, finalize, lock,
+    run_settled, session_events, steer_item_update,
 };
+use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::engine::Engine;
 use crate::orchestration::sink::Event;
 use crate::orchestration::{ids, str_field};
 use crate::time::now_iso;
 
+const PROCESS_EXITED: &str = "Pi process exited unexpectedly.";
+
 /// `PI_REQUEST_TIMEOUT_MS`.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// `PI_SESSION_TIMEOUT_MS`: lifecycle requests wait on extension hooks.
-const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Probes and bookkeeping that must not hold a turn's end.
 const SHORT_TIMEOUT: Duration = Duration::from_secs(2);
 /// `PI_IDLE_CACHE_WARMING_MS`: Pi stays up while its prompt cache is warm.
@@ -136,14 +139,23 @@ pub struct PiSession {
     client: Arc<PiClient>,
     inbound: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
     thread_id: String,
-    payload: Mutex<Value>,
+    pub(super) payload: Mutex<Value>,
     selection: tokio::sync::Mutex<Selection>,
     /// The session file Pi has open (`nativeThreadRef`).
-    native_thread_id: Mutex<String>,
+    pub(super) native_thread_id: Mutex<String>,
     /// `lastKnownLeaf` and `leafCursorStale`.
     leaf: Mutex<(Option<String>, bool)>,
-    active: Mutex<Option<Arc<ActiveTurn>>>,
+    /// A rewind moved Pi to another file, so the next turn binds the thread again.
+    rebind: AtomicBool,
+    /// The provider thread id a native fork registered, which names its turns until the thread
+    /// is bound again.
+    fork_thread_id: Mutex<Option<String>>,
+    pub(super) active: Mutex<Option<Arc<ActiveTurn>>>,
     turns: AtomicU64,
+    /// Extension errors reported while no turn ran.
+    extension_errors: Mutex<Vec<Value>>,
+    /// A turn or a rewind wants the records [`listen_idle`] reads.
+    wanted: tokio::sync::Notify,
     next_prompt: AtomicU64,
     /// Dialogs answered "for this session" (`sessionApprovals`).
     approvals: Mutex<HashSet<String>>,
@@ -153,7 +165,7 @@ pub struct PiSession {
     gone: AtomicBool,
 }
 
-struct ActiveTurn {
+pub(super) struct ActiveTurn {
     provider_turn_id: String,
     interrupt: mpsc::UnboundedSender<()>,
     pending: Mutex<HashMap<String, PendingPrompt>>,
@@ -162,6 +174,48 @@ struct ActiveTurn {
     prompts: Mutex<VecDeque<(String, Option<String>)>>,
     /// Compacts awaiting Pi's response, in send order; `true` for a steered `/compact`.
     compacts: Mutex<VecDeque<bool>>,
+    probes: mpsc::UnboundedSender<Probe>,
+    /// Activity since a probe was sent makes its answer stale (`settleProbeGeneration`).
+    probe_generation: AtomicU64,
+}
+
+/// An answered settle probe (`t3.settle_probe`); no `state` when Pi did not answer.
+struct Probe {
+    generation: u64,
+    after_activity: bool,
+    attempt: u32,
+    state: Option<Value>,
+}
+
+impl ActiveTurn {
+    fn outdate_probes(&self) {
+        self.probe_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// `scheduleSettleProbe`: ask Pi whether it is idle without holding up its events.
+    fn schedule_probe(
+        self: &Arc<Self>,
+        session: &Arc<PiSession>,
+        after_activity: bool,
+        attempt: u32,
+        delay: Duration,
+    ) {
+        let generation = self.probe_generation.load(Ordering::SeqCst);
+        let (session, probes) = (session.clone(), self.probes.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let state = session
+                .request(json!({"type": "get_state"}), SHORT_TIMEOUT)
+                .await
+                .ok();
+            let _ = probes.send(Probe {
+                generation,
+                after_activity,
+                attempt,
+                state,
+            });
+        });
+    }
 }
 
 #[derive(Default)]
@@ -290,7 +344,9 @@ impl Sessions {
                 record
             }
         };
-        Some(session.client.send(&record).await)
+        let sent = session.client.send(&record).await;
+        active.outdate_probes();
+        Some(sent)
     }
 
     /// Server shutdown: every Pi exits; the stopped records come from `Orchestrator::shutdown`.
@@ -332,8 +388,120 @@ impl Sessions {
     }
 }
 
+/// How this instance starts Pi.
+pub(super) struct LaunchSettings {
+    pub binary: String,
+    pub launch_args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+pub(super) fn launch_settings(
+    providers: &Providers,
+    instance_id: &str,
+) -> Result<LaunchSettings, String> {
+    let instance = super::instance_entry(&providers.engine().config, instance_id);
+    let config = &instance["config"];
+    Ok(LaunchSettings {
+        binary: str_field(config, "binaryPath")
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or("pi")
+            .to_owned(),
+        launch_args: pi_launch::resolve_launch_args(
+            str_field(config, "launchArgs").unwrap_or_default(),
+        )?,
+        env: super::acp_flavor::instance_env(&instance),
+    })
+}
+
+/// `rollbackThread`: opens the session when it is not live, then rewinds it.
+pub(super) async fn rollback_thread(
+    providers: &Arc<Providers>,
+    target: &super::rollback::RollbackTarget<'_>,
+    start: RunStartContext,
+    provider_session_id: &str,
+) -> Result<(Vec<Event>, Value), ProviderError> {
+    let live = providers
+        .pi
+        .by_session
+        .lock()
+        .await
+        .get(provider_session_id)
+        .cloned()
+        .filter(|session| !session.gone.load(Ordering::SeqCst));
+    let mut events = Vec::new();
+    let session = match live {
+        Some(session) => session,
+        None => {
+            let session = open_session(providers, &start, provider_session_id, None).await?;
+            providers
+                .pi
+                .by_session
+                .lock()
+                .await
+                .insert(provider_session_id.to_owned(), session.clone());
+            let payload = canonical_session(lock(&session.payload).clone());
+            events = session_events(
+                target.thread_id,
+                DRIVER,
+                start.instance_id(),
+                &payload,
+                true,
+            );
+            session
+        }
+    };
+    if !target.rewind {
+        return Ok((events, target.provider_thread.clone()));
+    }
+    let generation = session.turns.fetch_add(1, Ordering::SeqCst) + 1;
+    session.wanted.notify_waiters();
+    let (moved, snapshot) = super::pi_history::rollback(providers, &session, target)
+        .await
+        .map_err(failed)?;
+    events.extend(moved);
+    session.rebind.store(true, Ordering::SeqCst);
+    schedule_idle_stop(
+        providers.clone(),
+        session,
+        provider_session_id.to_owned(),
+        generation,
+    );
+    Ok((events, snapshot))
+}
+
 impl PiSession {
-    async fn close(&self) {
+    /// The session now holds another file: what the last one was set up with is gone.
+    pub(super) async fn moved_to(
+        &self,
+        file: &str,
+        leaf: Option<String>,
+        leaf_unknown: bool,
+    ) -> Vec<Event> {
+        *lock(&self.native_thread_id) = file.to_owned();
+        *lock(&self.leaf) = (leaf, leaf_unknown);
+        {
+            let mut selection = self.selection.lock().await;
+            selection.applied_model = None;
+            selection.applied_thinking = None;
+            selection.applied_session_name = None;
+        }
+        // Extensions announce their statuses again for the new session.
+        let before = lock(&self.payload)["extensionStatuses"].clone();
+        lock(&self.payload)["extensionStatuses"] = json!([]);
+        let mut inbound = self.inbound.lock().await;
+        while let Ok(record) = inbound.try_recv() {
+            if record["type"] == "extension_ui_request" && record["method"] == "setStatus" {
+                self.extension_status(&record);
+            }
+        }
+        if lock(&self.payload)["extensionStatuses"] == before {
+            Vec::new()
+        } else {
+            vec![self.update(|_| {})]
+        }
+    }
+
+    pub(super) async fn close(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
         self.gone.store(true, Ordering::SeqCst);
         self.client.terminate().await;
@@ -372,7 +540,7 @@ impl PiSession {
         })
     }
 
-    async fn request(&self, record: Value, timeout: Duration) -> Result<Value, String> {
+    pub(super) async fn request(&self, record: Value, timeout: Duration) -> Result<Value, String> {
         self.client.request(record, timeout).await
     }
 
@@ -419,7 +587,7 @@ impl PiSession {
                 let restored = self
                     .request(
                         json!({"type": "set_model", "provider": provider, "modelId": model_id}),
-                        SESSION_TIMEOUT,
+                        LIFECYCLE_TIMEOUT,
                     )
                     .await?;
                 selection.applied_thinking = None;
@@ -449,7 +617,7 @@ impl PiSession {
             let selected = self
                 .request(
                     json!({"type": "set_model", "provider": provider, "modelId": model_id}),
-                    SESSION_TIMEOUT,
+                    LIFECYCLE_TIMEOUT,
                 )
                 .await?;
             // Pi resets thinking to the target model's default on set_model.
@@ -616,7 +784,7 @@ fn strip_ansi(text: &str) -> String {
 }
 
 /// A relative `sessionFile` (a relative `--session-dir`) is relative to Pi's cwd.
-fn resolve(cwd: &str, file: &str) -> String {
+pub(super) fn resolve(cwd: &str, file: &str) -> String {
     let path = Path::new(file);
     if path.is_absolute() {
         file.to_owned()
@@ -626,7 +794,7 @@ fn resolve(cwd: &str, file: &str) -> String {
 }
 
 /// `sessionHeaderNamesCwd`: a session file from another cwd must not be spawned on directly.
-fn session_header_names_cwd(file: &str, cwd: &str) -> bool {
+pub(super) fn session_header_names_cwd(file: &str, cwd: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(file) else {
         return true;
     };
@@ -666,29 +834,17 @@ async fn open_session(
     providers: &Arc<Providers>,
     start: &RunStartContext,
     provider_session_id: &str,
+    fork: Option<&super::native_fork::NativeFork>,
 ) -> Result<Arc<PiSession>, ProviderError> {
-    let settings = crate::server_config::read_settings(&providers.engine().config.settings_path());
-    let instance = settings
-        .get("providerInstances")
-        .and_then(|instances| instances.get(start.instance_id()))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let config = &instance["config"];
     if start.interaction_mode == "plan" {
         return Err(failed("Pi does not support dedicated Plan mode"));
     }
-    let binary = str_field(config, "binaryPath")
-        .filter(|path| !path.trim().is_empty())
-        .unwrap_or("pi")
-        .to_owned();
-    let launch_args =
-        pi_launch::resolve_launch_args(str_field(config, "launchArgs").unwrap_or_default())
-            .map_err(failed)?;
+    let settings = launch_settings(providers, start.instance_id()).map_err(failed)?;
     // The permission hook rides in the extension even without MCP, or Supervised is unrestricted.
     let extension = pi_launch::materialize_extension(&providers.engine().config.caches_dir())
         .map_err(|error| failed(format!("Failed to write T3 Code's Pi extension: {error}")))?;
     let extension = extension.display().to_string();
-    let resume_id = start.provider_thread["nativeThreadRef"]["nativeId"]
+    let mut resume_id = start.provider_thread["nativeThreadRef"]["nativeId"]
         .as_str()
         .map(str::to_owned);
     let initial_session = resume_id
@@ -699,7 +855,7 @@ async fn open_session(
         .as_ref()
         .map(|(credential, _)| providers.mcp.hold(credential));
     let built = RpcLaunch {
-        launch_args: &launch_args,
+        launch_args: &settings.launch_args,
         mcp: prepared.as_ref().map(|(credential, _)| credential),
         extension_path: Some(&extension),
         session_path: initial_session.as_deref(),
@@ -707,11 +863,11 @@ async fn open_session(
         ..Default::default()
     }
     .build();
-    let mut env = super::acp_flavor::instance_env(&instance);
+    let mut env = settings.env;
     env.push(("T3CODE_THREAD_ID".into(), start.thread_id.clone()));
     env.extend(built.env);
     let (client, inbound) = PiClient::spawn(
-        &binary,
+        &settings.binary,
         &built.args,
         &PathBuf::from(&start.cwd),
         &env,
@@ -739,27 +895,51 @@ async fn open_session(
         selection: tokio::sync::Mutex::new(Selection::default()),
         native_thread_id: Mutex::new(String::new()),
         leaf: Mutex::new((None, false)),
+        rebind: AtomicBool::new(false),
+        fork_thread_id: Mutex::new(None),
         active: Mutex::new(None),
         turns: AtomicU64::new(0),
+        extension_errors: Mutex::new(Vec::new()),
+        wanted: tokio::sync::Notify::new(),
         next_prompt: AtomicU64::new(0),
         approvals: Mutex::new(HashSet::new()),
         mcp: Mutex::new(lease),
         stop_requested: AtomicBool::new(false),
         gone: AtomicBool::new(false),
     });
-    match register_thread(
-        providers,
-        &session,
-        start,
-        resume_id,
-        initial_session.is_some(),
-    )
-    .await
-    {
+    if let Some(fork) = fork {
+        match super::pi_history::fork_session(providers, start.instance_id(), &start.cwd, fork)
+            .await
+        {
+            Ok(file) => resume_id = Some(file),
+            Err(error) => {
+                session.close().await;
+                return Err(failed(error));
+            }
+        }
+    }
+    match register_thread(providers, &session, start, resume_id).await {
         Ok(()) => Ok(session),
         Err(error) => {
+            let died = session.client.exited().await;
             session.close().await;
-            Err(failed(error))
+            let payload = canonical_session(lock(&session.payload).clone());
+            let mut events = session_events(
+                &start.thread_id,
+                DRIVER,
+                start.instance_id(),
+                &payload,
+                true,
+            );
+            events.truncate(1);
+            if died {
+                events.push(session.status_event("error", Some(PROCESS_EXITED)));
+                events.push(session.status_event("error", Some(super::failure::STREAM_CLOSED)));
+            } else {
+                events.push(session.status_event("stopped", None));
+            }
+            let _ = providers.engine().write(events, Vec::new()).await;
+            Err(start.load_failure(error))
         }
     }
 }
@@ -771,12 +951,11 @@ async fn register_thread(
     session: &PiSession,
     start: &RunStartContext,
     resume_id: Option<String>,
-    spawned_on_resume: bool,
 ) -> Result<(), String> {
     let mut state = if resume_id.is_some() {
         Some(
             session
-                .request(json!({"type": "get_state"}), SESSION_TIMEOUT)
+                .request(json!({"type": "get_state"}), LIFECYCLE_TIMEOUT)
                 .await?,
         )
     } else {
@@ -787,7 +966,18 @@ async fn register_thread(
             .as_ref()
             .and_then(|state| str_field(state, "sessionFile"))
             .map(|file| resolve(&start.cwd, file));
-        if !(spawned_on_resume && live.as_deref() == Some(resolve(&start.cwd, resume).as_str())) {
+        if live.as_deref() != Some(resolve(&start.cwd, resume).as_str()) {
+            let sent =
+                super::pi_history::file_in_cwd(providers, start.instance_id(), &start.cwd, resume)
+                    .await?;
+            {
+                let mut selection = session.selection.lock().await;
+                selection.applied_model = None;
+                selection.applied_thinking = None;
+                selection.applied_session_name = None;
+                selection.baseline_model = None;
+                selection.baseline_thinking = None;
+            }
             let engine = providers.engine();
             let phase = |phase: Option<&str>| {
                 session.update(|payload| match phase {
@@ -802,8 +992,8 @@ async fn register_thread(
             let _ = engine.write(vec![phase(Some("resume"))], Vec::new()).await;
             let switched = session
                 .request(
-                    json!({"type": "switch_session", "sessionPath": resume}),
-                    SESSION_TIMEOUT,
+                    json!({"type": "switch_session", "sessionPath": sent}),
+                    LIFECYCLE_TIMEOUT,
                 )
                 .await;
             let _ = engine.write(vec![phase(None)], Vec::new()).await;
@@ -823,16 +1013,24 @@ async fn register_thread(
     };
     {
         let mut selection = session.selection.lock().await;
-        session.discover(&mut selection).await;
+        if selection.discovered.is_none() {
+            session.discover(&mut selection).await;
+        }
         selection.context_window = selection.remember(&state["model"]);
-        if let (Some(provider), Some(model)) = (
-            str_field(&state["model"], "provider"),
-            str_field(&state["model"], "id"),
-        ) {
+        // Our own choices never become Pi's defaults.
+        if selection.baseline_model.is_none()
+            && selection.applied_model.is_none()
+            && let (Some(provider), Some(model)) = (
+                str_field(&state["model"], "provider"),
+                str_field(&state["model"], "id"),
+            )
+        {
             selection.baseline_model = Some((provider.to_owned(), model.to_owned()));
         }
-        selection.baseline_thinking = str_field(&state, "thinkingLevel").map(str::to_owned);
-        selection.applied_thinking = selection.baseline_thinking.clone();
+        if selection.baseline_thinking.is_none() && selection.applied_thinking.is_none() {
+            selection.baseline_thinking = str_field(&state, "thinkingLevel").map(str::to_owned);
+            selection.applied_thinking = selection.baseline_thinking.clone();
+        }
     }
     let file = str_field(&state, "sessionFile")
         .ok_or_else(|| "get_state returned no persisted sessionFile".to_owned())?;
@@ -853,7 +1051,7 @@ async fn register_thread(
 /// The `provider-turn.start` effect for a Pi run.
 pub(crate) async fn start_turn(
     providers: &Arc<Providers>,
-    start: RunStartContext,
+    mut start: RunStartContext,
     run_id: &str,
 ) -> Result<(), ProviderError> {
     if start.interaction_mode == "plan" {
@@ -872,10 +1070,58 @@ pub(crate) async fn start_turn(
         .cloned()
         .filter(|session| !session.gone.load(Ordering::SeqCst));
     let attached = live.is_none();
+    let mut forked = None;
     let session = match live {
-        Some(session) => session,
+        Some(session) => {
+            if session.rebind.swap(false, Ordering::SeqCst) {
+                lock(&session.fork_thread_id).take();
+                let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
+                    .as_str()
+                    .map(str::to_owned);
+                register_thread(providers, &session, &start, resume)
+                    .await
+                    .map_err(|error| start.load_failure(error))?;
+            }
+            session
+        }
         None => {
-            let session = open_session(providers, &start, &provider_session_id).await?;
+            let fork = start
+                .native_fork
+                .clone()
+                .filter(|_| start.provider_thread["nativeThreadRef"].is_null());
+            let mut opened = None;
+            if let Some(fork) = fork {
+                let mut failure = None;
+                if fork.eligible {
+                    match open_session(providers, &start, &provider_session_id, Some(&fork)).await {
+                        Ok(session) => opened = Some(session),
+                        Err(error) => {
+                            let message = format!(
+                                "Failed to fork {DRIVER} provider thread {}.",
+                                str_field(&fork.source_provider_thread, "id").unwrap_or_default()
+                            );
+                            if start.will_retry {
+                                return Err(failed(format!("{message} {error}")));
+                            }
+                            eprintln!(
+                                "provider: Starting a native fork in a fresh native session: {error}"
+                            );
+                            failure = Some(message);
+                        }
+                    }
+                }
+                if opened.is_some() {
+                    forked = Some(fork);
+                } else {
+                    providers
+                        .native_fork_fallback(&mut start, &fork, failure)
+                        .await?;
+                }
+            }
+            let session = match opened {
+                Some(session) => session,
+                None => open_session(providers, &start, &provider_session_id, None).await?,
+            };
             providers
                 .pi
                 .by_session
@@ -886,6 +1132,7 @@ pub(crate) async fn start_turn(
         }
     };
     let generation = session.turns.fetch_add(1, Ordering::SeqCst) + 1;
+    session.wanted.notify_waiters();
     let native_id = lock(&session.native_thread_id).clone();
     let handoffs = providers
         .prepare_handoffs(&start, &native_id, true, false)
@@ -912,7 +1159,12 @@ pub(crate) async fn start_turn(
             handoffs.shape_running_thread(&start, thread, false);
         },
     );
+    let mut begun = begun;
+    if let Some(fork) = &forked {
+        begun.insert(1, fork.consumed_event(&start, &started.provider_thread));
+    }
     events.extend(begun);
+    handoffs.place_recovery_item(&start, run_id, &mut events);
     providers
         .engine()
         .write(events, Vec::new())
@@ -923,7 +1175,24 @@ pub(crate) async fn start_turn(
         .write(handoffs.marked(&start, run_id, "pending"), Vec::new())
         .await
         .map_err(|error| failed(error.to_string()))?;
-    let model_changed = session.apply_selection(&start).await.map_err(failed)?;
+    let model_changed = match session.apply_selection(&start).await {
+        Ok(changed) => changed,
+        Err(error) => {
+            eprintln!("provider: pi could not apply the thread's model: {error}");
+            let mut events = failed_start_terminal(providers.engine(), &started).await;
+            if session.client.exited().await {
+                session.close().await;
+                events.push(session.status_event("stopped", None));
+            }
+            providers
+                .engine()
+                .write(events, checkpoint_effects(&started))
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+            schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
+            return Ok(());
+        }
+    };
     let mut opening = Vec::new();
     if model_changed {
         let model = {
@@ -978,7 +1247,13 @@ pub(crate) async fn start_turn(
     let attempt_id = str_field(&started.attempt, "id")
         .unwrap_or_default()
         .to_owned();
-    let synthetic = format!("{}:attempt:{attempt_id}", started.provider_thread_id);
+    if forked.is_some() {
+        *lock(&session.fork_thread_id) = Some(ids::provider_thread(DRIVER, &native_id));
+    }
+    let owner_id = lock(&session.fork_thread_id)
+        .clone()
+        .unwrap_or_else(|| started.provider_thread_id.clone());
+    let synthetic = format!("{owner_id}:attempt:{attempt_id}");
     let provider_turn = json!({
         "id": ids::provider_turn(DRIVER, &synthetic),
         "providerThreadId": started.provider_thread_id,
@@ -1004,12 +1279,15 @@ pub(crate) async fn start_turn(
     let mut turn = PiTurn::new(ctx, provider_turn.clone(), context_window);
     turn.command_only = compact.is_some() || prompt.trim_start().starts_with('/');
     let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
+    let (probe_tx, probe_rx) = mpsc::unbounded_channel();
     let active = Arc::new(ActiveTurn {
         provider_turn_id: turn.provider_turn_id().to_owned(),
         interrupt: interrupt_tx,
         pending: Mutex::new(HashMap::new()),
         prompts: Mutex::new(VecDeque::new()),
         compacts: Mutex::new(VecDeque::from_iter(compact.as_ref().map(|_| false))),
+        probes: probe_tx,
+        probe_generation: AtomicU64::new(0),
     });
     *lock(&session.active) = Some(active.clone());
     // Records Pi sent while no turn ran belong to no run.
@@ -1072,6 +1350,7 @@ pub(crate) async fn start_turn(
         session,
         active,
         interrupt_rx,
+        probe_rx,
         turn,
         started,
         start.cwd.clone(),
@@ -1088,9 +1367,16 @@ fn schedule_idle_stop(
     generation: u64,
 ) {
     tokio::spawn(async move {
-        tokio::time::sleep(IDLE_TIMEOUT).await;
-        if session.turns.load(Ordering::SeqCst) != generation || lock(&session.active).is_some() {
-            return;
+        loop {
+            tokio::time::sleep(IDLE_TIMEOUT).await;
+            if session.turns.load(Ordering::SeqCst) != generation || lock(&session.active).is_some()
+            {
+                return;
+            }
+            // Closing the session would kill a dev server its agent started.
+            if !has_agent_server_for_threads(vec![session.thread_id.clone()]).await {
+                break;
+            }
         }
         {
             let mut sessions = providers.pi.by_session.lock().await;
@@ -1123,6 +1409,7 @@ async fn run_turn(
     session: Arc<PiSession>,
     active: Arc<ActiveTurn>,
     mut interrupts: mpsc::UnboundedReceiver<()>,
+    mut probes: mpsc::UnboundedReceiver<Probe>,
     mut turn: PiTurn,
     mut started: Started,
     cwd: String,
@@ -1134,6 +1421,9 @@ async fn run_turn(
     let mut inbound = session.inbound.lock().await;
     let stopped = super::settled_by_command(&engine, &started.run_id);
     tokio::pin!(stopped);
+    for record in std::mem::take(&mut *lock(&session.extension_errors)) {
+        writer.emit(turn.extension_error(&record));
+    }
     let mut stop_seen = false;
     // Refs captured before Stop terminated Pi (`stopTreeRefs`).
     let mut stop_refs: Option<Option<TreeRefs>> = None;
@@ -1150,15 +1440,11 @@ async fn run_turn(
             }
         };
         tokio::select! {
-            record = inbound.recv() => {
-                let Some(record) = record else { break true };
-                let flow = handle(&engine, &session, &active, &mut turn, &writer, &record, &cwd).await;
-                if matches!(flow, Flow::Settle) {
-                    break false;
-                }
-            }
+            biased;
             Some(()) = interrupts.recv() => {
-                if let Some(refs) = interrupt(&session, &mut turn, &writer, &cwd).await {
+                if let Some(refs) =
+                    interrupt(&session, &active, &mut turn, &writer, &cwd).await
+                {
                     stop_refs = Some(refs);
                 }
             }
@@ -1182,6 +1468,19 @@ async fn run_turn(
                     let _ = session.client.send(&json!({"type": "extension_ui_response",
                         "id": prompt.native_request_id, "cancelled": true})).await;
                     writer.emit(turn.cancel_prompt(&prompt));
+                }
+            }
+            record = inbound.recv() => {
+                let Some(record) = record else { break true };
+                let flow = handle(&engine, &session, &active, &mut turn, &writer, &record, &cwd).await;
+                if matches!(flow, Flow::Settle) {
+                    break false;
+                }
+            }
+            // Behind the records Pi sent before it answered.
+            Some(probe) = probes.recv() => {
+                if matches!(on_probe(&session, &active, &mut turn, probe, &cwd).await, Flow::Settle) {
+                    break false;
                 }
             }
         }
@@ -1216,11 +1515,7 @@ async fn run_turn(
     let stop_requested = session.stop_requested.load(Ordering::SeqCst);
     let (tree, usage) = if exited {
         if !turn.interrupted {
-            turn.failure = Some(pi_adapter::failure(
-                "Pi process exited unexpectedly.",
-                "transport_error",
-                None,
-            ));
+            turn.failure = Some(pi_adapter::failure(PROCESS_EXITED, "transport_error", None));
         }
         (stop_refs.flatten(), None)
     } else {
@@ -1250,7 +1545,7 @@ async fn run_turn(
             let message = if turn.interrupted {
                 "Pi process was stopped."
             } else {
-                "Pi process exited unexpectedly."
+                PROCESS_EXITED
             };
             session.update(|payload| {
                 payload["status"] = json!("error");
@@ -1265,10 +1560,11 @@ async fn run_turn(
             None => session.status_event("ready", None),
         }
     };
-    // A turn Stop ended as Pi exited finishes first, then the gone session stops (Node's exit
-    // handler finalizes the interrupted turn, then finds no turn running).
+    // A turn Stop ended as Pi exited leaves the session ready, then stopped twice: the adapter's
+    // exit handler reports it, and the release of a session whose events ended records it again.
     if exited && turn.interrupted && !stop_requested {
         finished.insert(at, session.status_event("ready", None));
+        finished.insert(at + 1, session.status_event("stopped", None));
         let stopped_at = finished
             .iter()
             .position(|event| event.kind == "provider-turn.updated")
@@ -1277,6 +1573,9 @@ async fn run_turn(
     } else {
         finished.insert(at, session_event);
     }
+    // The failure's row follows the idle thread.
+    let failure_row =
+        finished.pop_if(|event| status == "failed" && event.payload["type"] == "error");
     terminal.extend(finished);
     started.provider_thread["providerSessionId"] = json!(provider_session_id);
     started.provider_thread["nativeThreadRef"] = native_ref(&native_id, "strong");
@@ -1299,6 +1598,7 @@ async fn run_turn(
             ))
             .driver(Some(DRIVER)),
     );
+    terminal.extend(failure_row);
     if stop_seen || run_settled(&engine, &started.run_id).await {
         writer.finish(terminal, Vec::new()).await;
     } else {
@@ -1315,7 +1615,109 @@ async fn run_turn(
             sessions.remove(&provider_session_id);
         }
     } else {
-        schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
+        schedule_idle_stop(
+            providers.clone(),
+            session.clone(),
+            provider_session_id.clone(),
+            generation,
+        );
+        listen_idle(&providers, &session, turn, &provider_session_id, generation).await;
+    }
+}
+
+/// Extensions keep reporting after the turn settled: their notices land on that turn, and a Pi
+/// that exits while idle ends the session.
+async fn listen_idle(
+    providers: &Arc<Providers>,
+    session: &Arc<PiSession>,
+    mut turn: PiTurn,
+    provider_session_id: &str,
+    generation: u64,
+) {
+    let engine = providers.engine();
+    turn.settled = true;
+    let mut inbound = session.inbound.lock().await;
+    loop {
+        let wanted = session.wanted.notified();
+        tokio::pin!(wanted);
+        wanted.as_mut().enable();
+        let superseded = session.turns.load(Ordering::SeqCst) != generation;
+        let record = if superseded {
+            match inbound.try_recv() {
+                Ok(record) => Some(record),
+                Err(_) => return,
+            }
+        } else {
+            tokio::select! {
+                record = inbound.recv() => record,
+                () = &mut wanted => continue,
+            }
+        };
+        let Some(record) = record else { break };
+        let events = match record["type"].as_str() {
+            Some("extension_ui_request") if record["method"] == "setStatus" => {
+                session.extension_status(&record).into_iter().collect()
+            }
+            // Reported on the next turn (`outOfTurnExtensionErrors`).
+            Some("extension_error") => {
+                lock(&session.extension_errors).push(record);
+                continue;
+            }
+            _ => extension_output(&mut turn, &record),
+        };
+        if !events.is_empty()
+            && let Err(error) = engine.write(events, Vec::new()).await
+        {
+            eprintln!("pi: failed to record late extension output: {error}");
+        }
+    }
+    drop(inbound);
+    if session.stop_requested.load(Ordering::SeqCst) {
+        return;
+    }
+    session.gone.store(true, Ordering::SeqCst);
+    lock(&session.mcp).take();
+    {
+        let mut sessions = providers.pi.by_session.lock().await;
+        if sessions
+            .get(provider_session_id)
+            .is_some_and(|live| Arc::ptr_eq(live, session))
+        {
+            sessions.remove(provider_session_id);
+        }
+    }
+    // Once by the adapter's exit handler, once by the release that follows it.
+    for _ in 0..2 {
+        let _ = engine
+            .write(vec![session.status_event("stopped", None)], Vec::new())
+            .await;
+    }
+}
+
+/// A notice an extension shows: `notify`, or a displayed `pi.sendMessage` record.
+fn extension_output(turn: &mut PiTurn, record: &Value) -> Vec<Event> {
+    match record["type"].as_str() {
+        Some("extension_ui_request") if record["method"] == "notify" => {
+            let message = str_field(record, "message").unwrap_or_default();
+            if message.is_empty() {
+                return Vec::new();
+            }
+            let level = str_field(record, "notifyType")
+                .filter(|level| matches!(*level, "warning" | "error"))
+                .unwrap_or("info");
+            turn.notice("notify", message, Some(level))
+        }
+        Some("message_end")
+            if record["message"]["role"] == "custom" && record["message"]["display"] == true =>
+        {
+            let text = pi_adapter::content_text(&record["message"]["content"]);
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                turn.notice("custom", &text, Some("info"))
+            }
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -1323,6 +1725,7 @@ async fn run_turn(
 /// Returns the refs captured before Pi was terminated.
 async fn interrupt(
     session: &PiSession,
+    active: &ActiveTurn,
     turn: &mut PiTurn,
     writer: &Writer,
     cwd: &str,
@@ -1331,8 +1734,9 @@ async fn interrupt(
         return None;
     }
     turn.interrupted = true;
-    if turn.settle_when_idle || turn.compacting() {
+    if turn.settle_when_idle || turn.compacting() || !lock(&active.compacts).is_empty() {
         session.stop_requested.store(true, Ordering::SeqCst);
+        active.outdate_probes();
         if let Ok(state) = session
             .request(json!({"type": "get_state"}), SHORT_TIMEOUT)
             .await
@@ -1388,33 +1792,45 @@ fn pi_exited(error: &str) -> bool {
     error.ends_with("the process exited.") || error.starts_with("Pi RPC write failed: Broken pipe")
 }
 
-/// `scheduleSettleProbe` answered inline: Pi is idle when it is neither streaming, compacting
-/// nor holding queued messages. A failed probe after activity is retried, then Pi is stopped.
-async fn settled(session: &PiSession, after_activity: bool, cwd: &str) -> bool {
-    for attempt in 1..=SETTLE_PROBE_MAX_ATTEMPTS {
-        match session
-            .request(json!({"type": "get_state"}), SHORT_TIMEOUT)
-            .await
-        {
-            Ok(state) => {
-                let idle = state["isStreaming"] != true
-                    && state["isCompacting"] != true
-                    && state["pendingMessageCount"].as_f64().unwrap_or(0.0) == 0.0;
-                if idle {
-                    session.adopt_session_file(&state, cwd);
-                }
-                return idle;
-            }
-            Err(_) if !after_activity => return true,
-            Err(_) if attempt < SETTLE_PROBE_MAX_ATTEMPTS => {
-                tokio::time::sleep(SETTLE_PROBE_RETRY_DELAY).await;
-            }
-            Err(_) => {}
-        }
+/// `t3.settle_probe`: Pi is idle when it is neither streaming, compacting nor holding queued
+/// messages. A failed probe after activity is retried, then Pi is stopped.
+async fn on_probe(
+    session: &Arc<PiSession>,
+    active: &Arc<ActiveTurn>,
+    turn: &mut PiTurn,
+    probe: Probe,
+    cwd: &str,
+) -> Flow {
+    if probe.generation != active.probe_generation.load(Ordering::SeqCst)
+        || (!probe.after_activity && turn.saw_activity)
+        || turn.compacting()
+    {
+        return Flow::Continue;
     }
-    session.stop_requested.store(true, Ordering::SeqCst);
-    session.client.terminate().await;
-    false
+    if !lock(&active.compacts).is_empty() || !lock(&active.prompts).is_empty() {
+        turn.settle_when_idle = true;
+        return Flow::Continue;
+    }
+    let Some(state) = probe.state else {
+        if !probe.after_activity {
+            return Flow::Settle;
+        }
+        if probe.attempt < SETTLE_PROBE_MAX_ATTEMPTS {
+            active.schedule_probe(session, true, probe.attempt + 1, SETTLE_PROBE_RETRY_DELAY);
+        } else {
+            session.stop_requested.store(true, Ordering::SeqCst);
+            session.client.terminate().await;
+        }
+        return Flow::Continue;
+    };
+    let idle = state["isStreaming"] != true
+        && state["isCompacting"] != true
+        && state["pendingMessageCount"].as_f64().unwrap_or(0.0) == 0.0;
+    if !idle {
+        return Flow::Continue;
+    }
+    session.adopt_session_file(&state, cwd);
+    Flow::Settle
 }
 
 /// `handleSessionEvent` for a record that arrived during the turn.
@@ -1442,8 +1858,8 @@ async fn steer_status(
 #[allow(clippy::too_many_arguments)]
 async fn handle(
     engine: &Engine,
-    session: &PiSession,
-    active: &ActiveTurn,
+    session: &Arc<PiSession>,
+    active: &Arc<ActiveTurn>,
     turn: &mut PiTurn,
     writer: &Writer,
     record: &Value,
@@ -1453,6 +1869,7 @@ async fn handle(
         "agent_start" => {
             turn.saw_activity = true;
             turn.native_aborted = false;
+            active.outdate_probes();
         }
         "message_start" => {
             let role = str_field(&record["message"], "role");
@@ -1478,12 +1895,7 @@ async fn handle(
         "message_end" => {
             let message = &record["message"];
             match str_field(message, "role") {
-                Some("custom") if message["display"] == true => {
-                    let text = pi_adapter::content_text(&message["content"]);
-                    if !text.is_empty() {
-                        writer.emit(turn.notice("custom", &text, Some("info")));
-                    }
-                }
+                Some("custom") => writer.emit(extension_output(turn, record)),
                 Some("assistant") => writer.emit(turn.on_assistant_end(message)),
                 _ => {}
             }
@@ -1494,13 +1906,14 @@ async fn handle(
         }
         "tool_execution_update" => writer.emit(turn.on_tool(record, "update")),
         "tool_execution_end" => writer.emit(turn.on_tool(record, "end")),
-        "compaction_start" => writer.emit(turn.on_compaction_start()),
+        "compaction_start" => {
+            active.outdate_probes();
+            writer.emit(turn.on_compaction_start());
+        }
         "compaction_end" => {
             writer.emit(turn.on_compaction_end(record));
-            if (turn.settle_when_idle || !turn.saw_activity)
-                && settled(session, turn.settle_when_idle, cwd).await
-            {
-                return Flow::Settle;
+            if turn.settle_when_idle || !turn.saw_activity {
+                active.schedule_probe(session, turn.settle_when_idle, 1, Duration::ZERO);
             }
         }
         "auto_retry_start" => writer.emit(turn.on_retry_start(record)),
@@ -1509,15 +1922,7 @@ async fn handle(
         "extension_ui_request" => {
             let method = str_field(record, "method").unwrap_or_default();
             match method {
-                "notify" => {
-                    let message = str_field(record, "message").unwrap_or_default();
-                    if !message.is_empty() {
-                        let level = str_field(record, "notifyType")
-                            .filter(|level| matches!(*level, "warning" | "error"))
-                            .unwrap_or("info");
-                        writer.emit(turn.notice("notify", message, Some(level)));
-                    }
-                }
+                "notify" => writer.emit(extension_output(turn, record)),
                 "setStatus" => {
                     if let Some(event) = session.extension_status(record) {
                         writer.emit(vec![event]);
@@ -1563,9 +1968,8 @@ async fn handle(
             }
             turn.native_aborted = record["aborted"] == true;
             turn.settle_when_idle = true;
-            if settled(session, true, cwd).await {
-                return Flow::Settle;
-            }
+            active.outdate_probes();
+            active.schedule_probe(session, true, 1, Duration::ZERO);
         }
         "response" => {
             let command = str_field(record, "command").unwrap_or_default();
@@ -1605,15 +2009,22 @@ async fn handle(
                     }
                 }
                 if !(steered_compact && turn.compacting())
+                    && (steered_compact || lock(&active.prompts).is_empty())
                     && (turn.settle_when_idle || (turn.command_only && !turn.saw_activity))
-                    && settled(session, turn.settle_when_idle, cwd).await
                 {
-                    return Flow::Settle;
+                    active.schedule_probe(session, turn.settle_when_idle, 1, Duration::ZERO);
                 }
                 return Flow::Continue;
             }
             if record["success"] == false {
                 if command == "compact" && turn.compacting() {
+                    return Flow::Continue;
+                }
+                // Pi fails a cancelled compact too; that is a stop, not a turn failure.
+                if command == "compact" && turn.compaction_cancelled {
+                    if !turn.saw_activity {
+                        active.schedule_probe(session, false, 1, Duration::ZERO);
+                    }
                     return Flow::Continue;
                 }
                 turn.failure = Some(pi_adapter::failure(
@@ -1635,9 +2046,9 @@ async fn handle(
             }
             // Consumed input may emit no agent_settled; probe idle behind earlier events.
             if (turn.settle_when_idle || (turn.command_only && !turn.saw_activity))
-                && settled(session, turn.settle_when_idle, cwd).await
+                && (command == "compact" || lock(&active.prompts).is_empty())
             {
-                return Flow::Settle;
+                active.schedule_probe(session, turn.settle_when_idle, 1, Duration::ZERO);
             }
         }
         _ => {}

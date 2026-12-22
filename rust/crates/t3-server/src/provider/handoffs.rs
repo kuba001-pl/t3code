@@ -158,6 +158,7 @@ impl Providers {
         let run = start.run.clone();
         let provider_thread = start.provider_thread.clone();
         let text = start.text.clone();
+        let recover = start.recover;
         let native = native.to_owned();
         let native_thread_id = native.clone();
         let (events, recovery_item, planned, context_usage, side_chat) = self
@@ -186,7 +187,9 @@ impl Providers {
                     .filter(|_| run["freshContext"] != serde_json::json!(true));
                 let mut events = Vec::new();
                 let mut item = None;
-                if !truncates && turn::needs_recovery(&records, &provider_thread, &run, &thread) {
+                if recover
+                    || !truncates && turn::needs_recovery(&records, &provider_thread, &run, &thread)
+                {
                     let recovery = turn::prepare_recovery(
                         connection,
                         &records,

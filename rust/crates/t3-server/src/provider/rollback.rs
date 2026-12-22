@@ -18,6 +18,7 @@ pub struct RollbackTarget<'a> {
     pub project_id: &'a str,
     pub cwd: &'a str,
     pub model: &'a str,
+    pub runtime_mode: &'a str,
     pub provider_thread: &'a Value,
     pub session_payload: Option<Value>,
     /// A delegated child task's thread.
@@ -26,12 +27,48 @@ pub struct RollbackTarget<'a> {
     pub rewind: bool,
     /// The provider turn kept as the conversation head; none rewinds to the thread start.
     pub target_turn: Option<&'a Value>,
+    /// The kept run was a `/compact` command.
+    pub target_compacted: bool,
     /// The provider thread's turns still in its conversation.
     pub provider_thread_turns: &'a [Value],
 }
 
+impl RollbackTarget<'_> {
+    /// What opening the thread's session for the rewind takes.
+    fn opening(&self, instance_id: &str) -> RunStartContext {
+        RunStartContext {
+            thread_id: self.thread_id.to_owned(),
+            thread_title: String::new(),
+            title_pinned: false,
+            run: json!({"providerInstanceId": instance_id,
+                "modelSelection": {"instanceId": instance_id, "model": self.model}}),
+            attempt: Value::Null,
+            root: Value::Null,
+            provider_thread: self.provider_thread.clone(),
+            session_payload: self.session_payload.clone(),
+            cwd: self.cwd.to_owned(),
+            text: String::new(),
+            raw_text: String::new(),
+            context_records: Vec::new(),
+            attachments: Vec::new(),
+            runtime_mode: self.runtime_mode.to_owned(),
+            thread_runtime_mode: self.runtime_mode.to_owned(),
+            interaction_mode: String::new(),
+            provider_turn_ordinal: 0,
+            project_id: self.project_id.to_owned(),
+            streaming: streaming::Mode::Paragraph,
+            subagent: self.subagent,
+            delegated: self.subagent,
+            native_fork: None,
+            will_retry: false,
+            provider_continuation: false,
+            recover: false,
+        }
+    }
+}
+
 /// `claudeTurnCursor`: the turn's last root assistant message, unless it never recorded one.
-fn claude_turn_cursor(turn: &Value) -> Option<&str> {
+pub(super) fn claude_turn_cursor(turn: &Value) -> Option<&str> {
     let reference = &turn["nativeTurnRef"];
     if reference["driver"] != "claudeAgent" {
         return None;
@@ -63,6 +100,16 @@ fn claude_rewind_cursor(target: &RollbackTarget<'_>) -> Result<Option<String>, P
     });
     if !later {
         return Ok(None);
+    }
+    if target.target_compacted
+        && let Some(cursor) = target
+            .provider_thread_turns
+            .iter()
+            .filter(|other| other["ordinal"].as_i64().unwrap_or_default() < ordinal)
+            .max_by_key(|other| other["ordinal"].as_i64().unwrap_or_default())
+            .and_then(claude_turn_cursor)
+    {
+        return Ok(Some(cursor.to_owned()));
     }
     Err(failed(format!(
         "Cannot roll back Claude thread {provider_thread_id} to provider turn {}: no SDK assistant message cursor was recorded for that turn.",
@@ -132,7 +179,34 @@ impl Providers {
                 .claude
                 .close_for_rewind(&provider_session_id, provider_thread_id)
                 .await?;
-            let cursor = claude_rewind_cursor(&target)?;
+            let mut cursor = claude_rewind_cursor(&target)?;
+            let native_id =
+                str_field(&provider_thread["nativeThreadRef"], "nativeId").unwrap_or_default();
+            let base = super::claude::launch_base(&super::instance_entry(
+                &self.engine.config,
+                instance_id,
+            ));
+            if let Some(config_dir) = super::claude_fork::config_dir(&base.env) {
+                let config_dir = std::path::Path::new(target.cwd).join(config_dir);
+                cursor = cursor.map(|cursor| {
+                    super::claude_fork::resolve_copied_cursor(
+                        &config_dir,
+                        native_id,
+                        &cursor,
+                        &std::collections::HashSet::new(),
+                    )
+                    .unwrap_or(cursor)
+                });
+                // A turn rollback without a cursor has nothing native to remove.
+                if target.target_turn.is_none() || cursor.is_some() {
+                    super::claude_memory_undo::undo(
+                        &config_dir,
+                        native_id,
+                        str_field(&provider_thread["nativeConversationHeadRef"], "nativeId"),
+                        cursor.as_deref(),
+                    );
+                }
+            }
             let now = now_iso();
             if target.target_turn.is_none() && cursor.is_none() {
                 // Nothing native to keep: the thread starts over in a new, empty session.
@@ -176,6 +250,10 @@ impl Providers {
             snapshot["updatedAt"] = json!(now);
             return Ok((closed, snapshot));
         }
+        if driver == "opencode" {
+            let snapshot = Box::pin(super::opencode::rollback_thread(self, &target)).await?;
+            return Ok((Vec::new(), snapshot));
+        }
         if driver == "cursor" {
             return Err(failed(format!(
                 "Rewinding a {driver} conversation is not supported by this server yet"
@@ -185,6 +263,15 @@ impl Providers {
         let provider_session_id = str_field(provider_thread, "providerSessionId")
             .map(str::to_owned)
             .unwrap_or_else(|| ids::provider_session(instance_id, target.thread_id));
+        if driver == "pi" {
+            return Box::pin(super::pi::rollback_thread(
+                self,
+                &target,
+                target.opening(instance_id),
+                &provider_session_id,
+            ))
+            .await;
+        }
         let existing = self
             .sessions
             .lock()
@@ -195,32 +282,7 @@ impl Providers {
         let session = match existing {
             Some(session) => session,
             None => {
-                let start = RunStartContext {
-                    thread_id: target.thread_id.to_owned(),
-                    thread_title: String::new(),
-                    title_pinned: false,
-                    run: json!({"providerInstanceId": instance_id,
-                        "modelSelection": {"instanceId": instance_id, "model": target.model}}),
-                    attempt: Value::Null,
-                    root: Value::Null,
-                    provider_thread: provider_thread.clone(),
-                    session_payload: target.session_payload.clone(),
-                    cwd: target.cwd.to_owned(),
-                    text: String::new(),
-                    raw_text: String::new(),
-                    context_records: Vec::new(),
-                    attachments: Vec::new(),
-                    runtime_mode: String::new(),
-                    interaction_mode: String::new(),
-                    provider_turn_ordinal: 0,
-                    project_id: String::new(),
-                    streaming: streaming::Mode::Paragraph,
-                    subagent: target.subagent,
-                    delegated: target.subagent,
-                    native_fork: None,
-                    will_retry: false,
-                    provider_continuation: false,
-                };
+                let start = target.opening(instance_id);
                 let (session, payload) = self
                     .open_session(
                         &start,
@@ -244,19 +306,21 @@ impl Providers {
                 str_field(provider_thread, "id").unwrap_or_default()
             )));
         }
-        let result = session
-            .client
-            .request("session/new", json!({"cwd": target.cwd, "mcpServers": []}))
-            .await?;
+        let fresh = session
+            .flavor
+            .session_params(json!({"cwd": target.cwd}), session.mcp_servers.clone());
+        let result = match session.client.request("session/new", fresh.clone()).await {
+            Ok(result) => result,
+            Err(_) => session.client.request("session/new", fresh).await?,
+        };
         let native_id = str_field(&result, "sessionId")
             .ok_or_else(|| failed("session/new returned no sessionId"))?
             .to_owned();
         *lock(&session.native_id) = native_id.clone();
-        // The fresh session starts on its default model; the next turn selects the run's.
-        *session.model.lock().await = result["models"]["currentModelId"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        // The fresh session starts on the agent's defaults; the next turn sets it up.
+        *lock(&session.delivered) = (None, None);
+        *session.configured.lock().await = None;
+        *session.idle_thread.lock().await = None;
         let mut snapshot = provider_thread.clone();
         snapshot["nativeThreadRef"] =
             json!({"driver": driver, "nativeId": native_id, "strength": "strong"});

@@ -139,6 +139,7 @@ pub fn decide_background_work_settle(
         return Ok(plan);
     }
     settle_background_work(
+        connection,
         &mut plan,
         thread_id,
         &runs,
@@ -148,8 +149,32 @@ pub fn decide_background_work_settle(
         ordinal(stopped),
         live,
         &now,
-    );
+    )?;
     Ok(plan)
+}
+
+/// The settle that follows a delivered Stop: work a finished turn left running.
+pub fn settle_after_interrupt(
+    connection: &Connection,
+    thread_id: &str,
+    provider_thread_id: Option<&str>,
+    provider_turn_id: &str,
+    live: &HashSet<String>,
+) -> Result<Plan, Refusal> {
+    let ending = thread_rows(connection, "orchestration_v2_projection_runs", thread_id)?
+        .iter()
+        .any(is_live_run);
+    if ending {
+        return Ok(Plan::default());
+    }
+    decide_background_work_settle(
+        connection,
+        thread_id,
+        provider_thread_id,
+        provider_turn_id,
+        None,
+        live,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -394,10 +419,145 @@ fn settle_interrupted_run(
     Ok(())
 }
 
-/// `settleBackgroundWork`: background tool calls and rosters the stopped process held. Native
-/// subagent trees under an ended subagent item are not walked here.
+/// `endNativeSubagentTrees`: native subagents that died with their process, with the turns their
+/// child threads show and the subagents those started.
+fn end_native_subagents(
+    connection: &Connection,
+    events: &mut Vec<Event>,
+    dying: Vec<String>,
+    now: &str,
+) -> Result<(), Refusal> {
+    let mut written: HashSet<(&'static str, String)> = events
+        .iter()
+        .filter_map(|event| Some((event.kind, str_field(&event.payload, "id")?.to_owned())))
+        .collect();
+    let mut dying = std::collections::VecDeque::from(dying);
+    let mut children: HashSet<String> = HashSet::new();
+    let interrupted = |mut value: Value| {
+        value["status"] = json!("interrupted");
+        value["completedAt"] = json!(now);
+        value
+    };
+    while let Some(id) = dying.pop_front() {
+        let read =
+            |table: &str, column: &str| read_payload(connection, table, column, &id).map_err(sql);
+        let Some(subagent) = read("orchestration_v2_projection_subagents", "subagent_id")?
+            .filter(|subagent| str_field(subagent, "origin") == Some("provider_native"))
+        else {
+            continue;
+        };
+        let owner = str_field(&subagent, "threadId")
+            .unwrap_or_default()
+            .to_owned();
+        let instance = str_field(&subagent, "providerInstanceId").map(str::to_owned);
+        let tag = |event: Event| {
+            event
+                .run(str_field(&subagent, "runId"))
+                .node(Some(&id))
+                .instance(instance.as_deref())
+        };
+        if work_active(&subagent) && written.insert(("subagent.updated", id.clone())) {
+            let mut ended = interrupted(subagent.clone());
+            ended["updatedAt"] = json!(now);
+            events.push(
+                tag(Event::new(&owner, "subagent.updated", now, ended))
+                    .driver(str_field(&subagent, "driver")),
+            );
+        }
+        if let Some(node) = read("orchestration_v2_projection_nodes", "node_id")?
+            && work_active(&node)
+            && written.insert(("node.updated", id.clone()))
+        {
+            events.push(tag(Event::new(
+                &owner,
+                "node.updated",
+                now,
+                interrupted(node),
+            )));
+        }
+        let Some(child) = str_field(&subagent, "childThreadId").map(str::to_owned) else {
+            continue;
+        };
+        if !children.insert(child.clone()) {
+            continue;
+        }
+        let items: Vec<Value> = payloads(
+            connection,
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND run_id IS NULL
+               AND json_extract(payload_json, '$.status') IN ('pending', 'running', 'waiting')
+             ORDER BY ordinal",
+            &child,
+        )?;
+        let turns = thread_rows(
+            connection,
+            "orchestration_v2_projection_provider_turns",
+            &child,
+        )?;
+        for node in thread_rows(connection, "orchestration_v2_projection_nodes", &child)? {
+            if str_field(&node, "kind") != Some("root_turn")
+                || !node["runId"].is_null()
+                || !work_active(&node)
+            {
+                continue;
+            }
+            let node_id = str_field(&node, "id").unwrap_or_default().to_owned();
+            let mut push = |kind: &'static str, payload: Value| {
+                let id = str_field(&payload, "id").unwrap_or_default().to_owned();
+                if written.insert((kind, id)) {
+                    events.push(
+                        Event::new(&child, kind, now, payload)
+                            .node(Some(&node_id))
+                            .instance(instance.as_deref()),
+                    );
+                }
+            };
+            push("node.updated", interrupted(node));
+            for item in items
+                .iter()
+                .filter(|item| str_field(item, "nodeId") == Some(&node_id))
+            {
+                let mut ended = interrupted(item.clone());
+                ended["updatedAt"] = json!(now);
+                if matches!(
+                    str_field(item, "type"),
+                    Some("reasoning" | "assistant_message")
+                ) {
+                    ended["streaming"] = json!(false);
+                }
+                push("turn-item.updated", ended);
+            }
+            for turn in turns.iter().filter(|turn| {
+                str_field(turn, "nodeId") == Some(&node_id)
+                    && turn["runAttemptId"].is_null()
+                    && work_active(turn)
+            }) {
+                push("provider-turn.updated", interrupted(turn.clone()));
+            }
+        }
+        dying.extend(
+            items
+                .iter()
+                .filter(|item| str_field(item, "type") == Some("subagent"))
+                .filter_map(|item| str_field(item, "subagentId").map(str::to_owned)),
+        );
+        dying.extend(
+            thread_rows(connection, "orchestration_v2_projection_subagents", &child)?
+                .iter()
+                .filter(|nested| {
+                    str_field(nested, "origin") == Some("provider_native")
+                        && nested["runId"].is_null()
+                })
+                .filter_map(|nested| str_field(nested, "id").map(str::to_owned)),
+        );
+    }
+    Ok(())
+}
+
+/// `settleBackgroundWork`: background tool calls, subagents and rosters the stopped process held.
 #[allow(clippy::too_many_arguments)]
 fn settle_background_work(
+    connection: &Connection,
     plan: &mut Plan,
     thread_id: &str,
     runs: &[Value],
@@ -407,7 +567,7 @@ fn settle_background_work(
     through: i64,
     live: &HashSet<String>,
     now: &str,
-) {
+) -> Result<(), Refusal> {
     let run_ordinals: HashMap<&str, i64> = runs
         .iter()
         .filter_map(|run| Some((str_field(run, "id")?, ordinal(run))))
@@ -459,6 +619,11 @@ fn settle_background_work(
                 .node(str_field(item, "nodeId"))
                 .instance(instance),
         );
+        if str_field(item, "type") == Some("subagent")
+            && let Some(subagent) = str_field(item, "subagentId")
+        {
+            end_native_subagents(connection, &mut plan.events, vec![subagent.to_owned()], now)?;
+        }
     }
     for provider_thread in provider_threads {
         if provider_thread["pendingBackgroundTasks"]
@@ -488,6 +653,7 @@ fn settle_background_work(
                 .instance(str_field(provider_thread, "providerInstanceId")),
         );
     }
+    Ok(())
 }
 
 pub enum ForceStopError {
@@ -718,6 +884,8 @@ pub async fn force_stop(
             None if !is_active_run(run) => {}
             None => {
                 let cid = command_id.clone();
+                let live: HashSet<String> =
+                    providers.live_session_ids().await.into_iter().collect();
                 let lock = engine.thread_lock(thread_id);
                 let _guard = lock.lock().await;
                 // `allowAlreadySettled`: a run that settled meanwhile is not an error.
@@ -729,6 +897,7 @@ pub async fn force_stop(
                             &id,
                             Some(&target_run_id),
                             Some(FORCE_STOP_REASON),
+                            Some(&live),
                             false,
                         ) else {
                             return Ok(Plan::default());

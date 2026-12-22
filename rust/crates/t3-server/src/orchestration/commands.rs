@@ -5,6 +5,7 @@
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use t3_protocol::commands::{MessageDispatch, RuntimeRequestRespond, ThreadLaunch};
 
 use super::engine::{Plan, Refusal, require};
@@ -1768,6 +1769,21 @@ pub fn decide_message_dispatch(
         command.extra.get("scheduledTaskId"),
         fresh,
     );
+    // A handoff's own row already shows the change of model.
+    if merge.is_none()
+        && let Some(switch) = super::queued_start::model_switch_since(
+            connection,
+            thread_id,
+            &super::mutations::runs(connection, thread_id)?,
+            &model_selection,
+        )?
+        && let Some(item) = message_events
+            .iter_mut()
+            .find(|event| event.kind == "turn-item.updated")
+    {
+        item.payload["modelSwitch"] = switch;
+        item.payload = canonical_user_item(item.payload.take());
+    }
     // A scheduled message that names no model runs on the thread's pick when it starts.
     if command.model_selection.is_none()
         && command
@@ -2672,14 +2688,174 @@ pub(super) fn next_turn_item_ordinal(
         .map_err(sql)
 }
 
-/// `run.interrupt` (and `thread.stop` on the thread's active run). `hold_queue`: Stop, which also
-/// holds the queue and drops every result still owed to the thread.
+/// Tool calls and subagents of the thread still open after their turn (`pendingBackgroundTurnItems`).
+fn open_background_items(
+    connection: &Connection,
+    thread_id: &str,
+    runs: &[Value],
+) -> Result<Vec<Value>, Refusal> {
+    let rolled_back: HashSet<&str> = runs
+        .iter()
+        .filter(|run| str_field(run, "status") == Some("rolled_back"))
+        .filter_map(|run| str_field(run, "id"))
+        .collect();
+    let items = super::delegation::payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items
+         WHERE thread_id = ?1
+           AND json_extract(payload_json, '$.type') IN
+             ('command_execution', 'dynamic_tool', 'subagent')
+           AND json_extract(payload_json, '$.status') IN ('pending', 'running', 'waiting')
+         ORDER BY ordinal",
+        thread_id,
+    )?;
+    Ok(super::shell::pending_background_items(&items)
+        .filter(|item| str_field(item, "runId").is_none_or(|run| !rolled_back.contains(run)))
+        .cloned()
+        .collect())
+}
+
+/// The thread's latest started run ended but work it started still runs, so Stop reaches it.
+fn has_background_work(
+    connection: &Connection,
+    thread_id: &str,
+    run: &Value,
+    runs: &[Value],
+    items: &[Value],
+) -> Result<bool, Refusal> {
+    let latest = runs
+        .iter()
+        .rev()
+        .find(|run| str_field(run, "status") != Some("queued"));
+    if latest.and_then(|latest| str_field(latest, "id")) != str_field(run, "id") {
+        return Ok(false);
+    }
+    let thread = super::mutations::load_thread(connection, thread_id)?;
+    let provider_threads = super::delegation::payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_provider_threads
+         WHERE thread_id = ?1",
+        thread_id,
+    )?;
+    let active = runs.iter().any(|run| {
+        matches!(
+            str_field(run, "status"),
+            Some("preparing" | "starting" | "running")
+        )
+    });
+    Ok(!super::shell::derive_pending_background_work(
+        str_field(run, "status"),
+        &provider_threads,
+        items,
+        str_field(&thread, "activeProviderThreadId"),
+        active,
+        None,
+    )
+    .is_empty())
+}
+
+/// Stops for the thread's other live provider threads that hold background work, each at the
+/// latest turn that owns some.
+fn other_provider_interrupts(
+    connection: &Connection,
+    command_id: &str,
+    thread_id: &str,
+    provider_thread_id: &str,
+    runs: &[Value],
+    items: &[Value],
+    live: &HashSet<String>,
+) -> Result<Vec<Effect>, Refusal> {
+    let mut latest: Vec<(String, String, i64)> = Vec::new();
+    for item in items {
+        let Some(turn) = str_field(item, "providerTurnId")
+            .map(|id| {
+                read_payload(
+                    connection,
+                    "orchestration_v2_projection_provider_turns",
+                    "provider_turn_id",
+                    id,
+                )
+            })
+            .transpose()
+            .map_err(sql)?
+            .flatten()
+        else {
+            continue;
+        };
+        let (Some(owner), Some(turn_id)) =
+            (str_field(&turn, "providerThreadId"), str_field(&turn, "id"))
+        else {
+            continue;
+        };
+        if owner == provider_thread_id {
+            continue;
+        }
+        let ordinal = runs
+            .iter()
+            .find(|run| str_field(run, "id") == str_field(item, "runId"))
+            .and_then(|run| run["ordinal"].as_i64())
+            .unwrap_or(-1);
+        match latest.iter_mut().find(|(known, ..)| known == owner) {
+            Some(entry) if ordinal > entry.2 => {
+                entry.1 = turn_id.to_owned();
+                entry.2 = ordinal;
+            }
+            Some(_) => {}
+            None => latest.push((owner.to_owned(), turn_id.to_owned(), ordinal)),
+        }
+    }
+    let mut effects = Vec::new();
+    for (owner, turn_id, _) in latest {
+        let provider_thread = read_payload(
+            connection,
+            "orchestration_v2_projection_provider_threads",
+            "provider_thread_id",
+            &owner,
+        )
+        .map_err(sql)?;
+        if let Some(session) = provider_thread
+            .as_ref()
+            .and_then(|thread| str_field(thread, "providerSessionId"))
+            .filter(|session| live.contains(*session))
+        {
+            effects.push(interrupt_effect(
+                command_id, thread_id, session, &owner, &turn_id,
+            ));
+        }
+    }
+    Ok(effects)
+}
+
+fn interrupt_effect(
+    command_id: &str,
+    thread_id: &str,
+    provider_session_id: &str,
+    provider_thread_id: &str,
+    provider_turn_id: &str,
+) -> Effect {
+    Effect {
+        id: format!("effect:{command_id}:provider-turn.interrupt:{provider_turn_id}"),
+        command_id: command_id.to_owned(),
+        thread_id: thread_id.to_owned(),
+        request: json!({
+            "type": "provider-turn.interrupt",
+            "providerSessionId": provider_session_id,
+            "providerThreadId": provider_thread_id,
+            "providerTurnId": provider_turn_id,
+        }),
+    }
+}
+
+/// `run.interrupt` (and `thread.stop` on the thread's active run). `live` holds the live provider
+/// session ids; without it every session counts as live. `hold_queue`: Stop, which also holds the
+/// queue and drops every result still owed to the thread.
 pub fn decide_interrupt(
     connection: &Connection,
     command_id: &str,
     thread_id: &str,
     run_id: Option<&str>,
     reason: Option<&str>,
+    live: Option<&HashSet<String>>,
     hold_queue: bool,
 ) -> Result<Plan, Refusal> {
     let run = match run_id {
@@ -2719,6 +2895,9 @@ pub fn decide_interrupt(
     let attempt_id = str_field(&run, "activeAttemptId")
         .unwrap_or_default()
         .to_owned();
+    let runs = super::mutations::runs(connection, thread_id)?;
+    let items = open_background_items(connection, thread_id, &runs)?;
+    let background = has_background_work(connection, thread_id, &run, &runs, &items)?;
     let provider_turn: Option<Value> = connection
         .query_row(
             "SELECT payload_json FROM orchestration_v2_projection_provider_turns
@@ -2731,7 +2910,26 @@ pub fn decide_interrupt(
         .map(|text| super::parse_payload(&text))
         .transpose()
         .map_err(sql)?
-        .filter(|turn| status == "running" || str_field(turn, "status") == Some("running"));
+        .filter(|turn| {
+            background || status == "running" || str_field(turn, "status") == Some("running")
+        });
+    // A failed start has no provider turn. Its background work still belongs to the provider
+    // thread, so Stop reaches that thread's latest turn.
+    let provider_turn = match provider_turn {
+        None if background => connection
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_provider_turns
+                 WHERE provider_thread_id = ?1 ORDER BY ordinal DESC LIMIT 1",
+                [&provider_thread_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql)?
+            .map(|text| super::parse_payload(&text))
+            .transpose()
+            .map_err(sql)?,
+        found => found,
+    };
     let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
     let now = crate::time::now_iso();
     let message = reason.unwrap_or(RUN_STOPPED_BY_USER);
@@ -2878,7 +3076,7 @@ pub fn decide_interrupt(
         }
         return Ok(Plan { events, effects });
     };
-    let provider_session_id = super::or_null(&provider_thread, "providerSessionId");
+    let session = str_field(&provider_thread, "providerSessionId");
     let turn_id = str_field(&provider_turn, "id")
         .unwrap_or_default()
         .to_owned();
@@ -2892,23 +3090,44 @@ pub fn decide_interrupt(
     events.extend(super::secret_request::dismiss_pending(
         connection, thread_id, &run, &now,
     )?);
-    Ok(Plan {
-        events,
-        effects: vec![
-            stop_tasks,
-            Effect {
-                id: format!("effect:{command_id}:provider-turn.interrupt:{turn_id}"),
-                command_id: command_id.to_owned(),
-                thread_id: thread_id.to_owned(),
-                request: json!({
-                    "type": "provider-turn.interrupt",
-                    "providerSessionId": provider_session_id,
-                    "providerThreadId": provider_thread_id,
-                    "providerTurnId": turn_id,
-                }),
-            },
-        ],
-    })
+    let mut effects = vec![stop_tasks];
+    let others = match live {
+        Some(live) if background || hold_queue => other_provider_interrupts(
+            connection,
+            command_id,
+            thread_id,
+            &provider_thread_id,
+            &runs,
+            &items,
+            live,
+        )?,
+        _ => Vec::new(),
+    };
+    let ended = live.is_some_and(|live| session.is_none_or(|session| !live.contains(session)));
+    if let Some(session) = session.filter(|_| !ended) {
+        effects.push(interrupt_effect(
+            command_id,
+            thread_id,
+            session,
+            &provider_thread_id,
+            &turn_id,
+        ));
+    } else {
+        // Nothing is left to stop the turn or its work, so they end here.
+        let none = HashSet::new();
+        let settled = super::force_stop::decide_background_work_settle(
+            connection,
+            thread_id,
+            Some(&provider_thread_id),
+            &turn_id,
+            Some(message),
+            live.unwrap_or(&none),
+        )?;
+        events.extend(settled.events);
+        effects.extend(settled.effects);
+    }
+    effects.extend(others);
+    Ok(Plan { events, effects })
 }
 
 pub fn checkpoint_capture_effect(thread_id: &str, run_id: &str, scope_id: &str) -> Effect {
@@ -3091,6 +3310,7 @@ pub fn decide_thread_stop(
     thread_id: &str,
     reason: Option<&str>,
     stop_delegated_tasks: Option<bool>,
+    live_sessions: &HashSet<String>,
 ) -> Result<Plan, Refusal> {
     let thread = super::mutations::load_thread(connection, thread_id)?;
     if thread.get("deletedAt").is_some_and(|d| !d.is_null()) {
@@ -3118,27 +3338,13 @@ pub fn decide_thread_stop(
             Some("preparing" | "starting" | "running")
         )
     };
-    // Background work this server can track lives on the active provider thread.
-    let background = latest_run.is_some_and(|run| {
-        !runs.iter().any(|r| live(&r))
-            && str_field(run, "status") != Some("rolled_back")
-            && str_field(&thread, "activeProviderThreadId")
-                .and_then(|id| {
-                    read_payload(
-                        connection,
-                        "orchestration_v2_projection_provider_threads",
-                        "provider_thread_id",
-                        id,
-                    )
-                    .ok()
-                    .flatten()
-                })
-                .is_some_and(|provider_thread| {
-                    provider_thread["pendingBackgroundTasks"]
-                        .as_array()
-                        .is_some_and(|tasks| !tasks.is_empty())
-                })
-    });
+    let background = match latest_run {
+        Some(run) => {
+            let items = open_background_items(connection, thread_id, &runs)?;
+            has_background_work(connection, thread_id, run, &runs, &items)?
+        }
+        None => false,
+    };
     let target = runs
         .iter()
         .rev()
@@ -3152,6 +3358,7 @@ pub fn decide_thread_stop(
             thread_id,
             str_field(target, "id"),
             reason,
+            Some(live_sessions),
             true,
         )
     {

@@ -25,6 +25,8 @@ pub struct Event {
     pub cleanup: bool,
     /// A steer the provider read at prompt start: its item moves to the end (`moveTurnItemToEnd`).
     pub move_to_end: bool,
+    /// A resumed child thread: dropped when the thread is already there.
+    pub create_only: bool,
     pub occurred_at: String,
     pub payload: Value,
 }
@@ -46,6 +48,7 @@ impl Event {
             provider_instance_id: None,
             cleanup: false,
             move_to_end: false,
+            create_only: false,
             occurred_at: occurred_at.to_owned(),
             payload,
         }
@@ -78,6 +81,11 @@ impl Event {
 
     pub fn move_to_end(mut self) -> Self {
         self.move_to_end = true;
+        self
+    }
+
+    pub fn create_only(mut self) -> Self {
+        self.create_only = true;
         self
     }
 
@@ -228,7 +236,7 @@ pub fn commit(
             return Ok(Outcome::Replayed(sequence));
         }
     }
-    let events = normalize_ordinals(connection, events)?;
+    let events = normalize_ordinals(connection, follow_subagents(connection, events)?)?;
     let mut stored = Vec::with_capacity(events.len());
     for event in events {
         let sequence = append(connection, &event, command.map(|c| c.command_id))?;
@@ -402,6 +410,129 @@ fn enqueue(connection: &Connection, effects: &[Effect]) -> rusqlite::Result<()> 
         )?;
     }
     Ok(())
+}
+
+/// What `ProviderEventIngestor` adds for a provider's own subagents: a child thread that already
+/// exists is kept, follows the model its subagent reports (`syncSubagentThreadModel`), and leaves
+/// the settled list when its parent resumes the task (`unsettleResumedSubagentThread`).
+fn follow_subagents(connection: &Connection, events: Vec<Event>) -> rusqlite::Result<Vec<Event>> {
+    let is_child = |event: &Event| {
+        event.kind == "thread.created"
+            && event.driver.is_some()
+            && event.payload["lineage"]["relationshipToParent"] == "subagent"
+    };
+    let is_task = |event: &Event| {
+        event.kind == "subagent.updated" && event.payload["origin"] == "provider_native"
+    };
+    if !events.iter().any(|event| is_child(event) || is_task(event)) {
+        return Ok(events);
+    }
+    let stored = |id: &str| {
+        read_payload(
+            connection,
+            "orchestration_v2_projection_threads",
+            "thread_id",
+            id,
+        )
+    };
+    let mut written: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    let mut followed = Vec::with_capacity(events.len());
+    for mut event in events {
+        if is_child(&event) {
+            let existing = match written.get(&event.thread_id) {
+                Some(thread) => Some(thread.clone()),
+                None => stored(&event.thread_id)?,
+            };
+            if let Some(mut existing) = existing {
+                let offered = &event.payload;
+                let same = existing["title"] == offered["title"]
+                    && super::switch::same_selection(
+                        &existing["modelSelection"],
+                        &offered["modelSelection"],
+                    );
+                if event.create_only || same {
+                    continue;
+                }
+                existing["title"] = offered["title"].clone();
+                existing["modelSelection"] = offered["modelSelection"].clone();
+                existing["updatedAt"] = json!(event.occurred_at);
+                event.kind = "thread.metadata-updated";
+                event.payload = existing;
+            }
+        }
+        if event.kind.starts_with("thread.") {
+            written.insert(event.thread_id.clone(), event.payload.clone());
+        }
+        if !is_task(&event) {
+            followed.push(event);
+            continue;
+        }
+        let task = event.payload.clone();
+        let (run_id, driver, instance) = (
+            event.run_id.clone(),
+            event.driver.clone(),
+            event.provider_instance_id.clone(),
+        );
+        followed.push(event);
+        let Some(child_id) = str_field(&task, "childThreadId") else {
+            continue;
+        };
+        let thread = match written.get(child_id) {
+            Some(thread) => Some(thread.clone()),
+            None => stored(child_id)?,
+        };
+        let Some(mut thread) = thread else {
+            continue;
+        };
+        let now = crate::time::now_iso();
+        let root = match &run_id {
+            Some(run_id) => read_payload(
+                connection,
+                "orchestration_v2_projection_runs",
+                "run_id",
+                run_id,
+            )?
+            .and_then(|run| str_field(&run, "rootNodeId").map(str::to_owned)),
+            None => None,
+        };
+        let mut change = |thread: &mut Value, kind: &'static str| {
+            thread["updatedAt"] = json!(now);
+            written.insert(child_id.to_owned(), thread.clone());
+            followed.push(
+                Event::new(child_id, kind, &now, thread.clone())
+                    .run(run_id.as_deref())
+                    .node(root.as_deref())
+                    .driver(driver.as_deref())
+                    .instance(instance.as_deref()),
+            );
+        };
+        let current = &thread["modelSelection"];
+        let model = &task["model"];
+        let reported = match task.get("modelSelection").filter(|value| value.is_object()) {
+            Some(selection) => selection.clone(),
+            None if model.is_null() || *model == current["model"] => current.clone(),
+            None => json!({"instanceId": current["instanceId"], "model": model}),
+        };
+        if !super::switch::same_selection(current, &reported) {
+            thread["modelSelection"] = reported;
+            change(&mut thread, "thread.model-selection-updated");
+        }
+        // Settled after the work started means the user settled it mid-task; keep that.
+        let resumed = matches!(
+            str_field(&task, "status"),
+            Some("pending" | "running" | "waiting")
+        ) && thread["settledOverride"] == "settled"
+            && str_field(&thread, "settledAt")
+                .zip(str_field(&task, "startedAt"))
+                .is_some_and(|(settled, started)| settled <= started);
+        if resumed {
+            thread["settledOverride"] = Value::Null;
+            thread["settledAt"] = Value::Null;
+            thread["unsettledAt"] = json!(now);
+            change(&mut thread, "thread.unsettled");
+        }
+    }
+    Ok(followed)
 }
 
 /// `TurnItemPositionStore.normalize`: each turn item gets a stable timeline position inside its
@@ -1247,6 +1378,18 @@ fn provider_thread_row(payload: &Value) -> Value {
 
 fn or_null(value: &Value, key: &str) -> Value {
     value.get(key).cloned().unwrap_or(Value::Null)
+}
+
+/// Whether a later run owns the provider thread `payload` is a row of.
+pub fn taken_over(connection: &Connection, payload: &Value) -> bool {
+    connection
+        .query_row(
+            "SELECT 1 FROM orchestration_v2_projection_provider_threads
+             WHERE provider_thread_id = ?1 AND last_run_ordinal > ?2",
+            params![str_field(payload, "id"), int(payload, "lastRunOrdinal")],
+            |_| Ok(()),
+        )
+        .is_ok()
 }
 
 /// One projection row's payload.

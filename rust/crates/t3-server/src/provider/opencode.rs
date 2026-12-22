@@ -1,31 +1,41 @@
 //! OpenCode 2 sessions (`packages/provider-opencode/src/server/v2/adapter.ts`, `openSession`): one
-//! shared provider session per instance over the instance's `opencode serve` (`opencode_server.rs`),
-//! one OpenCode session per thread, and one task per running turn that owns the turn's state
-//! (`opencode_adapter.rs`) and takes the server's events for its session from the event router.
+//! shared provider session per instance over the instance's `opencode serve` (`opencode_server.rs`)
+//! and one OpenCode session per thread. The threads' turns, subagents and background work live in
+//! the session's graph (`opencode_graph.rs`), which takes the server's events in order.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, watch};
 
 use super::mcp::McpLease;
-use super::opencode_adapter::{self as adapter, Ctx, DRIVER, OcTurn, Pending};
+use super::opencode_adapter::{self as adapter, Ctx, DRIVER, OcTurn};
+use super::opencode_graph::{self as graph, Begin, Graph, Interrupted, Quiet};
 use super::opencode_server::{self as server, Conn, HttpError, location, with_nulls};
 use super::{
-    ProviderError, Providers, RunStartContext, Started, Writer, begin_run, canonical_session,
-    checkpoint_effects, failed, finalize, instructions, lock, run_settled, session_events,
+    ProviderError, Providers, RunStartContext, begin_run, canonical_session, failed, instructions,
+    lock, read_payload, run_settled, session_events,
 };
-use crate::orchestration::commands::canonical_provider_thread;
+use crate::host::local_servers::has_agent_server_for_threads;
+use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
 use crate::time::now_iso;
 
 const INSTRUCTIONS_KEY: &str = "t3-code";
-const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
-const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
-const REQUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const REQUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+const RECONNECT_ATTEMPTS: usize = 5;
+const EXIT_SETTLE: Duration = Duration::from_millis(50);
+const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+const RECONNECT_WAIT: Duration = Duration::from_secs(30);
+const RECONCILE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Marks a command's provider turn: the history cursor before it.
+pub(super) const COMMAND_CURSOR: &str = "command-cursor:";
 const MCP_TOOL_RELOAD_SETTLE: Duration = Duration::from_millis(250);
 const BACKGROUND_WAIT_NOTE: &str = "To wait for a background shell you started (tests, a build), call `t3_background_wait` with `taskIds: [\"<shellId>\"]` before you end your turn. If it ends only after the user acts, such as approving a sign-in link you sent, also pass `needsUserAction: true`. Do not mark work you leave running, or PRs.";
 /// Prompt rejections OpenCode answers before it queues anything, so no execution end follows.
@@ -39,7 +49,10 @@ const CLEAR_PROMPT_REJECTIONS: [&str; 5] = [
 const STREAM_LOST: &str = "The OpenCode event stream was lost and could not reconnect.";
 const SESSION_GONE: &str =
     "The OpenCode session no longer exists. Send the message again to continue in a new session.";
-const UNANSWERED: &str = "OpenCode is waiting on a request T3 Code couldn't answer.";
+pub(super) const UNANSWERED: &str = "OpenCode is waiting on a request T3 Code couldn't answer.";
+const STILL_STOPPING: &str =
+    "OpenCode is still stopping the previous turn. Send the message again in a moment.";
+const DISMISSED: &str = "The user dismissed this question. Continue without an answer.";
 
 /// A model's context window and variants as one directory's catalog lists them.
 #[derive(Default)]
@@ -48,14 +61,14 @@ struct Catalog {
     variants: HashMap<String, HashSet<String>>,
 }
 
-/// `ThreadState`: one OpenCode session bound to an app thread.
-struct ThreadState {
-    session_id: String,
-    app_thread_id: String,
-    directory: String,
-    agent: String,
-    model: Option<Value>,
-    rules: Option<Value>,
+/// `ThreadState`: one OpenCode session bound to an app thread, a subagent's included.
+pub(super) struct ThreadState {
+    pub(super) session_id: String,
+    pub(super) app_thread_id: String,
+    pub(super) directory: String,
+    pub(super) agent: String,
+    pub(super) model: Option<Value>,
+    pub(super) rules: Option<Value>,
     grants: Vec<Value>,
     instructions: Option<String>,
     title: Option<String>,
@@ -63,57 +76,45 @@ struct ThreadState {
     mcp: Option<(String, String, String)>,
     /// The user's servers as registered for this thread: name and directory (`userMcp`).
     user_mcp: Vec<(String, String)>,
-    active: Option<Active>,
-    stranded_steers: Vec<String>,
+    /// The running turn's provider turn id.
+    pub(super) active: Option<String>,
+    pub(super) stranded_steers: Vec<String>,
     /// A stopped run whose end may still arrive; its end is swallowed.
-    unsettled: bool,
+    pub(super) unsettled: bool,
+    /// That run started, so the next start is another one's.
+    pub(super) unsettled_started: bool,
     /// What the session last loaded the thread for (`providerThreadLoadKey`); a turn with the
     /// same key skips the reload.
     loaded_key: Option<String>,
-}
-
-#[derive(Clone)]
-struct Active {
-    provider_turn_id: String,
-    tx: mpsc::UnboundedSender<Msg>,
-}
-
-enum Msg {
-    Event(Value),
-    Interrupt(oneshot::Sender<Result<(), String>>),
-    Respond {
-        request_id: String,
-        decision: Option<String>,
-        answers: Option<Map<String, Value>>,
-        reply: oneshot::Sender<Result<(), String>>,
-    },
-    Steer {
-        message_id: String,
-        text: String,
-        attachments: Vec<Value>,
-        reply: oneshot::Sender<Result<(), String>>,
-    },
-    PromptFailed(HttpError),
-    StreamLost,
+    /// A forked session's own provider thread id, which its items and snapshots carry until the
+    /// thread is loaded again; the run keeps the id it was created with.
+    own_thread_id: Option<String>,
 }
 
 pub struct OcSession {
-    instance_id: String,
-    provider_session_id: String,
-    conn: Arc<Conn>,
+    me: Weak<OcSession>,
+    pub(super) providers: Weak<Providers>,
+    pub(super) instance_id: String,
+    pub(super) provider_session_id: String,
+    conn: Mutex<Arc<Conn>>,
     payload: Mutex<Value>,
+    pub(super) graph: tokio::sync::Mutex<Graph>,
     threads: Mutex<HashMap<String, Arc<Mutex<ThreadState>>>>,
     /// App threads bound to this session, in bind order.
     bound: Mutex<Vec<String>>,
-    /// Shown requests: runtime request id to the OpenCode session that asked.
-    requests: Mutex<HashMap<String, String>>,
+    gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Sessions whose failed rollback may still be staged.
+    staged_reverts: Mutex<HashSet<String>>,
     catalogs: Mutex<HashMap<String, Catalog>>,
     agent_rules: Mutex<HashMap<String, HashMap<String, Vec<Value>>>>,
     leases: Mutex<HashMap<String, McpLease>>,
     /// The threads' MCP sessions, for the user's tools in their rules.
     mcp: Arc<super::mcp::McpSessions>,
     router: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    gone: std::sync::atomic::AtomicBool,
+    /// Set while the event stream is down and being reconnected.
+    stream_lost: watch::Sender<bool>,
+    last_activity: Mutex<tokio::time::Instant>,
+    gone: AtomicBool,
 }
 
 #[derive(Default)]
@@ -277,7 +278,11 @@ fn same_model(left: &Value, right: Option<&Value>) -> bool {
 }
 
 /// `withReportedModel`: the thread's metadata names the model OpenCode reports.
-fn with_reported_model(thread: &Value, model: &Value, instance_id: &str) -> Option<Value> {
+pub(super) fn with_reported_model(
+    thread: &Value,
+    model: &Value,
+    instance_id: &str,
+) -> Option<Value> {
     if !model.is_object() {
         return None;
     }
@@ -342,7 +347,7 @@ fn trim_message_text(text: &str) -> String {
 }
 
 /// `sessionOfEvent`.
-fn session_of_event(event: &Value) -> Option<String> {
+pub(super) fn session_of_event(event: &Value) -> Option<String> {
     if event["type"] == "form.created" {
         return event["data"]["form"]["sessionID"]
             .as_str()
@@ -351,13 +356,35 @@ fn session_of_event(event: &Value) -> Option<String> {
     event["data"]["sessionID"].as_str().map(str::to_owned)
 }
 
-fn is_execution_end(kind: &str) -> bool {
-    matches!(
-        kind,
-        "session.execution.succeeded"
-            | "session.execution.failed"
-            | "session.execution.interrupted"
+/// `provider/model`.
+pub(super) fn model_slug(model: &Value) -> String {
+    format!(
+        "{}/{}",
+        model["providerID"].as_str().unwrap_or_default(),
+        model["id"].as_str().unwrap_or_default()
     )
+}
+
+fn native_thread_scope(session_id: &str, instance_id: &str) -> String {
+    format!(
+        "provider:{DRIVER}:provider-instance:{}:native-thread:{}",
+        ids::enc(instance_id),
+        ids::enc(session_id)
+    )
+}
+
+/// The provider thread of a subagent's OpenCode session.
+pub(super) fn child_provider_thread_id(session_id: &str, instance_id: &str) -> String {
+    format!(
+        "provider-thread:{}",
+        native_thread_scope(session_id, instance_id)
+    )
+}
+
+/// The T3 thread that shows a subagent's OpenCode session.
+pub(super) fn child_thread_id(session_id: &str, instance_id: &str) -> String {
+    let scope = format!("thread:{}", native_thread_scope(session_id, instance_id));
+    format!("thread:subagent:{}", &digest(&scope)[..16])
 }
 
 fn agent_feedback(providers: &Providers) -> String {
@@ -370,11 +397,7 @@ fn agent_feedback(providers: &Providers) -> String {
 }
 
 fn instance(providers: &Providers, instance_id: &str) -> Value {
-    crate::server_config::read_settings(&providers.engine().config.settings_path())
-        .get("providerInstances")
-        .and_then(|instances| instances.get(instance_id))
-        .cloned()
-        .unwrap_or(Value::Null)
+    super::instance_entry(&providers.engine().config, instance_id)
 }
 
 fn host_cwd() -> std::path::PathBuf {
@@ -402,6 +425,15 @@ fn session_path(session_id: &str, rest: &str) -> String {
 }
 
 impl OcSession {
+    /// The server connection, which a reconnect replaces.
+    pub(super) fn conn(&self) -> Arc<Conn> {
+        lock(&self.conn).clone()
+    }
+
+    pub(super) fn is_waiting(&self) -> bool {
+        lock(&self.payload)["status"] == "waiting"
+    }
+
     fn thread(&self, session_id: &str) -> Option<Arc<Mutex<ThreadState>>> {
         lock(&self.threads).get(session_id).cloned()
     }
@@ -426,7 +458,7 @@ impl OcSession {
 
     /// `setSessionStatus`: the record republished when its status changes, for `thread_id` here
     /// and for every other bound thread in its own commit.
-    fn set_status(&self, thread_id: &str, status: &str, engine: &Arc<super::Engine>) -> Vec<Event> {
+    pub(super) fn set_status(&self, thread_id: &str, status: &str) -> Vec<Event> {
         let payload = {
             let mut payload = lock(&self.payload);
             if payload["status"] == status && payload["lastError"].is_null() {
@@ -442,33 +474,23 @@ impl OcSession {
             .filter(|bound| *bound != thread_id)
             .map(|bound| self.session_event(bound, &payload))
             .collect();
-        if !others.is_empty() {
-            let engine = engine.clone();
+        if !others.is_empty()
+            && let Some(providers) = self.providers.upgrade()
+        {
             tokio::spawn(async move {
                 for event in others {
-                    let _ = engine.write(vec![event], Vec::new()).await;
+                    let _ = providers.engine().write(vec![event], Vec::new()).await;
                 }
             });
         }
         vec![self.session_event(thread_id, &payload)]
     }
 
-    /// The status a settled turn leaves the session in.
-    fn idle_status(&self) -> &'static str {
-        if !lock(&self.requests).is_empty() {
-            return "waiting";
-        }
-        let running = lock(&self.threads)
-            .values()
-            .any(|state| lock(state).active.is_some());
-        if running { "running" } else { "ready" }
-    }
-
     /// `readModels`: the directory's catalog, kept once it lists anything.
     async fn read_models(&self, directory: &str) {
         let listed = tokio::time::timeout(
             INVENTORY_TIMEOUT,
-            self.conn.get("/api/model", &location(directory)),
+            self.conn().get("/api/model", &location(directory)),
         )
         .await;
         let Ok(Ok(listed)) = listed else {
@@ -511,7 +533,7 @@ impl OcSession {
         }
     }
 
-    fn window_of(&self, directory: &str, model: &str) -> Option<i64> {
+    pub(super) fn window_of(&self, directory: &str, model: &str) -> Option<i64> {
         lock(&self.catalogs)
             .get(directory.trim_end_matches('/'))
             .and_then(|catalog| catalog.windows.get(model).copied())
@@ -537,7 +559,7 @@ impl OcSession {
             None => {
                 let listed = tokio::time::timeout(Duration::from_secs(5), async {
                     loop {
-                        if let Ok(list) = self.conn.get("/api/agent", &location(directory)).await
+                        if let Ok(list) = self.conn().get("/api/agent", &location(directory)).await
                             && list["data"].as_array().is_some_and(|data| !data.is_empty())
                         {
                             return list;
@@ -631,7 +653,7 @@ impl OcSession {
     }
 
     /// `writeRules`.
-    async fn write_rules(
+    pub(super) async fn write_rules(
         &self,
         state: &Arc<Mutex<ThreadState>>,
         runtime_mode: &str,
@@ -660,7 +682,7 @@ impl OcSession {
             )
             .await;
         if !same_rules(current.as_ref(), &rules) {
-            self.conn
+            self.conn()
                 .call(
                     reqwest::Method::PATCH,
                     &session_path(&session_id, ""),
@@ -674,6 +696,17 @@ impl OcSession {
             lock(state).rules = Some(rules);
         }
         Ok(())
+    }
+
+    /// A subagent's session, registered like a thread's.
+    pub(super) fn register_child(
+        &self,
+        session_id: &str,
+        app_thread_id: &str,
+        directory: &str,
+    ) -> Arc<Mutex<ThreadState>> {
+        self.thread(session_id)
+            .unwrap_or_else(|| self.register(&json!({"id": session_id}), app_thread_id, directory))
     }
 
     /// `register`.
@@ -722,7 +755,9 @@ impl OcSession {
             active: None,
             stranded_steers: Vec::new(),
             unsettled: false,
+            unsettled_started: false,
             loaded_key: None,
+            own_thread_id: None,
         }));
         lock(&self.threads).insert(session_id, state.clone());
         state
@@ -734,7 +769,7 @@ impl OcSession {
         let path = format!("/api/experimental/mcp/{name}");
         let removed = tokio::time::timeout(
             Duration::from_secs(5),
-            self.conn
+            self.conn()
                 .call(reqwest::Method::DELETE, &path, &location(directory), None),
         )
         .await;
@@ -748,25 +783,8 @@ impl OcSession {
         }
     }
 
-    /// `stopLeftoverRequests`: requests a previous server left open are rejected or cancelled.
-    async fn stop_leftover_requests(&self, state: &Arc<Mutex<ThreadState>>) {
-        let session_id = lock(state).session_id.clone();
-        let listed = tokio::time::timeout(Duration::from_secs(5), async {
-            let permissions = self
-                .conn
-                .get(&session_path(&session_id, "/permission"), &[])
-                .await?;
-            let forms = self
-                .conn
-                .get(&session_path(&session_id, "/form"), &[])
-                .await?;
-            Ok::<_, HttpError>((permissions, forms))
-        })
-        .await;
-        let Ok(Ok((permissions, forms))) = listed else {
-            eprintln!("opencode: could not list a session's open requests");
-            return;
-        };
+    /// A session's open permission requests and forms.
+    async fn open_requests(&self, session_id: &str) -> Result<(Vec<Value>, Vec<Value>), HttpError> {
         let list = |value: &Value| {
             value["data"]
                 .as_array()
@@ -774,11 +792,31 @@ impl OcSession {
                 .cloned()
                 .unwrap_or_default()
         };
-        let (permissions, forms) = (list(&permissions), list(&forms));
+        let conn = self.conn();
+        let permissions = conn
+            .get(&session_path(session_id, "/permission"), &[])
+            .await?;
+        let forms = conn.get(&session_path(session_id, "/form"), &[]).await?;
+        Ok((list(&permissions), list(&forms)))
+    }
+
+    /// `stopLeftoverRequests`: requests a previous server left open are rejected or cancelled.
+    async fn stop_leftover_requests(&self, state: &Arc<Mutex<ThreadState>>) {
+        let session_id = lock(state).session_id.clone();
+        let listed =
+            tokio::time::timeout(Duration::from_secs(5), self.open_requests(&session_id)).await;
+        let Ok(Ok((permissions, forms))) = listed else {
+            eprintln!("opencode: could not list a session's open requests");
+            return;
+        };
         if permissions.is_empty() && forms.is_empty() {
             return;
         }
-        lock(state).unsettled = true;
+        {
+            let mut state = lock(state);
+            state.unsettled = true;
+            state.unsettled_started = false;
+        }
         for request in permissions {
             let id = request["id"].as_str().unwrap_or_default();
             self.stop_stale(&session_id, "permission", id).await;
@@ -790,17 +828,17 @@ impl OcSession {
     }
 
     /// `stopStaleRequest`.
-    async fn stop_stale(&self, session_id: &str, kind: &str, id: &str) {
+    pub(super) async fn stop_stale(&self, session_id: &str, kind: &str, id: &str) {
         let request = async {
             if kind == "permission" {
-                self.conn
+                self.conn()
                     .post(
                         &session_path(session_id, &format!("/permission/{id}/reply")),
                         &with_nulls(json!({"decision": "reject"}), &["message"]),
                     )
                     .await
             } else {
-                self.conn
+                self.conn()
                     .call(
                         reqwest::Method::DELETE,
                         &session_path(session_id, &format!("/form/{id}")),
@@ -815,7 +853,7 @@ impl OcSession {
 
     /// Closes the session: T3's MCP servers are removed and the server is let go.
     async fn close(&self) {
-        self.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.gone.store(true, Ordering::SeqCst);
         if let Some(router) = lock(&self.router).take() {
             router.abort();
         }
@@ -839,68 +877,326 @@ impl OcSession {
         )
         .await;
         lock(&self.leases).clear();
-        server::release(&self.instance_id, &self.conn).await;
+        server::release(&self.instance_id, &self.conn()).await;
     }
 }
 
-/// Routes the server's events to the turn running in the session each names.
-async fn route_events(session: Weak<OcSession>, mut events: mpsc::UnboundedReceiver<Value>) {
-    while let Some(event) = events.recv().await {
+/// `follow`: hands every event of the server to the graph, and reconnects when the stream ends.
+async fn follow(session: Weak<OcSession>, mut events: mpsc::UnboundedReceiver<Value>) {
+    loop {
+        while let Some(event) = events.recv().await {
+            let Some(session) = session.upgrade() else {
+                return;
+            };
+            let Some(providers) = session.providers.upgrade() else {
+                return;
+            };
+            let mut graph = session.graph.lock().await;
+            if session_of_event(&event).is_some_and(|id| graph.is_owned(&id)) {
+                *lock(&session.last_activity) = tokio::time::Instant::now();
+            }
+            Box::pin(graph.handle(&session, event)).await;
+            graph.flush(&providers).await;
+        }
         let Some(session) = session.upgrade() else {
             return;
         };
-        let kind = event["type"].as_str().unwrap_or_default().to_owned();
-        let Some(session_id) = session_of_event(&event) else {
+        let Some(providers) = session.providers.upgrade() else {
+            return;
+        };
+        if session.gone.load(Ordering::SeqCst) {
+            return;
+        }
+        eprintln!("opencode: lost the event stream; reconnecting");
+        session.stream_lost.send_replace(true);
+        session.set_startup_phase(Some("connecting")).await;
+        let next = Box::pin(reconnect(&session, &providers)).await;
+        session.set_startup_phase(None).await;
+        if let Some(next) = next {
+            events = next;
+            session.stream_lost.send_replace(false);
+            continue;
+        }
+        eprintln!("opencode: could not reconnect to the event stream; failing the session");
+        session.gone.store(true, Ordering::SeqCst);
+        let mut graph = session.graph.lock().await;
+        Box::pin(graph.fail_all(&session, STREAM_LOST)).await;
+        graph.flush(&providers).await;
+        drop(graph);
+        session.fail(STREAM_LOST).await;
+        return;
+    }
+}
+
+/// Failures that repeat however long a live server is waited for.
+fn permanent(error: &HttpError) -> bool {
+    matches!(
+        error.tag(),
+        Some("UnauthorizedError" | "InvalidRequestError" | "InvalidCursorError")
+    ) || ((400..500).contains(&error.status) && !matches!(error.status, 408 | 425 | 429))
+}
+
+/// `whileAlive`: retries an owned server's request until it answers or the process exits. The
+/// error says whether trying another server can help.
+async fn while_alive<T, Fut: Future<Output = Result<T, HttpError>>>(
+    conn: &Conn,
+    mut request: impl FnMut() -> Fut,
+) -> Result<T, bool> {
+    if conn.external {
+        return request().await.map_err(|_| true);
+    }
+    let mut exited = conn.exited.clone();
+    let answered = async {
+        let mut delay = RECONNECT_DELAY;
+        loop {
+            match request().await {
+                Ok(answer) => return Ok(answer),
+                Err(error) if permanent(&error) => return Err(false),
+                Err(_) => tokio::time::sleep(delay).await,
+            }
+            delay = (delay * 2).min(Duration::from_secs(30));
+        }
+    };
+    tokio::select! {
+        answer = answered => answer,
+        _ = exited.wait_for(|exited| *exited) => Err(true),
+    }
+}
+
+/// `reconnect`: a server that dropped its stream or restarted is borrowed again, and what
+/// happened meanwhile is read from its history.
+async fn reconnect(
+    session: &Arc<OcSession>,
+    providers: &Arc<Providers>,
+) -> Option<mpsc::UnboundedReceiver<Value>> {
+    let instance_id = session.instance_id.as_str();
+    // A dying server's socket closes just before the process is gone; borrowing it again would
+    // only cost a retry.
+    tokio::time::sleep(EXIT_SETTLE).await;
+    for attempt in 0..RECONNECT_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(RECONNECT_DELAY).await;
+        }
+        let launch =
+            super::status_opencode::launch_of(&instance(providers, instance_id), &host_cwd());
+        let Ok(next) = server::borrow(instance_id, &launch).await else {
             continue;
         };
-        let Some(state) = session.thread(&session_id) else {
-            continue;
+        let events = match while_alive(&next, || next.subscribe()).await {
+            Ok(events) => events,
+            Err(retry) => {
+                server::release(instance_id, &next).await;
+                if retry {
+                    continue;
+                }
+                return None;
+            }
         };
-        let (active, unsettled) = {
-            let mut state = lock(&state);
-            if is_execution_end(&kind) && state.unsettled {
-                state.unsettled = false;
-                continue;
-            }
-            (state.active.clone(), state.unsettled)
+        let previous = std::mem::replace(&mut *lock(&session.conn), next.clone());
+        server::release(instance_id, &previous).await;
+        // A restarted server forgot T3's MCP servers; the next turn adds them again.
+        for state in lock(&session.threads).values() {
+            lock(state).mcp = None;
+        }
+        session.graph.lock().await.forget_leads();
+        let recovered = if next.external {
+            tokio::time::timeout(RECONCILE_TIMEOUT, reconcile(session, providers))
+                .await
+                .map_err(|_| true)
+                .and_then(|result| result.map_err(|_| true))
+        } else {
+            while_alive(&next, || reconcile(session, providers)).await
         };
-        match active {
-            Some(active) => {
-                let _ = active.tx.send(Msg::Event(event));
-            }
-            None if unsettled && (kind == "permission.asked" || kind == "form.created") => {
-                let (kind, id) = if kind == "permission.asked" {
-                    (
-                        "permission",
-                        event["data"]["id"].as_str().unwrap_or_default().to_owned(),
-                    )
-                } else {
-                    (
-                        "form",
-                        event["data"]["form"]["id"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned(),
-                    )
-                };
-                session.stop_stale(&session_id, kind, &id).await;
-            }
-            None => {}
+        match recovered {
+            Ok(()) => return Some(events),
+            Err(true) => {}
+            Err(false) => return None,
         }
     }
-    // Reconnecting is not ported: every running turn fails and the next turn opens a new session.
-    let Some(session) = session.upgrade() else {
-        return;
+    None
+}
+
+/// `reconcile`.
+async fn reconcile(session: &Arc<OcSession>, providers: &Arc<Providers>) -> Result<(), HttpError> {
+    let background = {
+        let graph = session.graph.lock().await;
+        if !graph.needs_reconcile() {
+            return Ok(());
+        }
+        graph.background_roots()
     };
-    session
-        .gone
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let actives: Vec<Active> = lock(&session.threads)
-        .values()
-        .filter_map(|state| lock(state).active.clone())
+    let mut active = session.active_sessions().await?;
+    let running = session.graph.lock().await.begin_reconcile(&active);
+    for turn in &running {
+        let history = match &turn.start {
+            None => Some(Vec::new()),
+            Some(start) => match session.history(&turn.session_id, start.as_deref()).await {
+                Ok(history) => Some(history),
+                Err(error) if error.tag() == Some("SessionNotFoundError") => None,
+                Err(error) => return Err(error),
+            },
+        };
+        if history.is_none() {
+            active.remove(&turn.session_id);
+        }
+        let mut graph = session.graph.lock().await;
+        Box::pin(graph.recover(session, turn, history, &active)).await;
+        graph.flush(providers).await;
+    }
+    let owned: Vec<String> = {
+        let mut graph = session.graph.lock().await;
+        graph.end_lost_background(session, &active, &background);
+        graph.flush(providers).await;
+        active
+            .iter()
+            .filter(|id| graph.is_owned(id))
+            .cloned()
+            .collect()
+    };
+    for root in background {
+        let session = session.clone();
+        tokio::spawn(async move { session.stop_strays(&root).await });
+    }
+    // Replies may settle during these reads; an older snapshot must not ask again.
+    let known: HashSet<String> = session
+        .graph
+        .lock()
+        .await
+        .pending
+        .iter()
+        .map(|entry| entry.native_id.clone())
         .collect();
-    for active in actives {
-        let _ = active.tx.send(Msg::StreamLost);
+    let mut listed = HashMap::new();
+    for id in owned {
+        let requests = session.open_requests(&id).await?;
+        listed.insert(id, requests);
+    }
+    let mut graph = session.graph.lock().await;
+    Box::pin(graph.sync_requests(session, &listed, &known)).await;
+    graph.flush(providers).await;
+    Ok(())
+}
+
+/// Reads what running background shells print, every two seconds.
+async fn poll_shells(session: Weak<OcSession>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let Some(session) = session.upgrade() else {
+            return;
+        };
+        let Some(providers) = session.providers.upgrade() else {
+            return;
+        };
+        if session.gone.load(Ordering::SeqCst) {
+            return;
+        }
+        let shells = session.graph.lock().await.shell_snapshots();
+        for (id, directory, cursor, output) in shells {
+            let read =
+                graph::fetch_shell_output(&session, &id, &directory, cursor, output, false).await;
+            if let Some((next, output)) = read {
+                let mut graph = session.graph.lock().await;
+                graph.grow_shell(&id, cursor, next, output);
+                graph.flush(&providers).await;
+            }
+        }
+    }
+}
+
+/// `ProviderSessionManager`'s idle release: the session closes once none of its threads ran a turn
+/// or reported anything for [`super::IDLE_TIMEOUT`]; while others are busy, only this thread is
+/// unloaded. Background work and a dev server an agent started keep it open.
+pub(super) fn schedule_idle_release(
+    providers: &Arc<Providers>,
+    session: &OcSession,
+    thread_id: &str,
+    session_id: &str,
+    turn_id: u64,
+) {
+    let (providers, session) = (Arc::downgrade(providers), session.me.clone());
+    let (thread_id, session_id) = (thread_id.to_owned(), session_id.to_owned());
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(super::IDLE_TIMEOUT).await;
+            let (Some(providers), Some(session)) = (providers.upgrade(), session.upgrade()) else {
+                return;
+            };
+            if session.gone.load(Ordering::SeqCst) {
+                return;
+            }
+            let quiet = lock(&session.last_activity).elapsed();
+            let (all_idle, own_work, any_work) = {
+                let graph = session.graph.lock().await;
+                // The thread's own next turn starts the next wait.
+                if graph.newest_turn(&session_id) != Some(turn_id) {
+                    return;
+                }
+                (
+                    !graph.any_active(),
+                    graph.has_background(&session_id),
+                    graph.has_any_background(),
+                )
+            };
+            if all_idle {
+                if quiet < super::IDLE_TIMEOUT || any_work {
+                    continue;
+                }
+                let bound = lock(&session.bound).clone();
+                if has_agent_server_for_threads(bound).await {
+                    continue;
+                }
+                release_idle(&providers, &session).await;
+                return;
+            }
+            if own_work || has_agent_server_for_threads(vec![thread_id.clone()]).await {
+                continue;
+            }
+            providers
+                .opencode
+                .detach(&session.provider_session_id, &thread_id)
+                .await;
+            let now = now_iso();
+            let event = Event::new(
+                &thread_id,
+                "provider-session.detached",
+                &now,
+                json!({
+                    "providerSessionId": session.provider_session_id,
+                    "detachedAt": now,
+                    "reason": "Idle thread unloaded from the shared provider session.",
+                }),
+            )
+            .driver(Some(DRIVER))
+            .instance(Some(&session.instance_id));
+            if let Err(error) = providers.engine().write(vec![event], Vec::new()).await {
+                eprintln!("opencode: failed to record the idle detach: {error}");
+            }
+            return;
+        }
+    });
+}
+
+async fn release_idle(providers: &Arc<Providers>, session: &Arc<OcSession>) {
+    {
+        let mut sessions = providers.opencode.by_id.lock().await;
+        let live = sessions
+            .get(&session.provider_session_id)
+            .is_some_and(|live| Arc::ptr_eq(live, session));
+        if !live || session.graph.lock().await.any_active() {
+            return;
+        }
+        sessions.remove(&session.provider_session_id);
+    }
+    session.close().await;
+    let mut payload = lock(&session.payload).clone();
+    payload["status"] = json!("stopped");
+    payload["updatedAt"] = json!(now_iso());
+    let bound = lock(&session.bound).clone();
+    for thread in bound {
+        let events = session_events(&thread, DRIVER, &session.instance_id, &payload, false);
+        if let Err(error) = providers.engine().write(events, Vec::new()).await {
+            eprintln!("opencode: failed to record the idle stop: {error}");
+        }
     }
 }
 
@@ -917,25 +1213,24 @@ impl Sessions {
     async fn open(
         &self,
         providers: &Arc<Providers>,
-        start: &RunStartContext,
+        instance_id: &str,
+        cwd: &str,
+        model: &str,
         provider_session_id: &str,
     ) -> Result<Arc<OcSession>, ProviderError> {
         let mut sessions = self.by_id.lock().await;
         if let Some(session) = sessions.get(provider_session_id)
-            && !session.gone.load(std::sync::atomic::Ordering::SeqCst)
+            && !session.gone.load(Ordering::SeqCst)
         {
             return Ok(session.clone());
         }
         if let Some(stale) = sessions.remove(provider_session_id) {
             stale.close().await;
         }
-        let instance_id = start.instance_id().to_owned();
+        let instance_id = instance_id.to_owned();
         let open_error = |detail: String| {
             eprintln!("opencode: session failed to open: {detail}");
-            ProviderError::SessionOpen {
-                driver: DRIVER.to_owned(),
-                provider_session_id: provider_session_id.to_owned(),
-            }
+            ProviderError::SessionOpen(super::open_failure_text(DRIVER, provider_session_id))
         };
         let launch =
             super::status_opencode::launch_of(&instance(providers, &instance_id), &host_cwd());
@@ -959,17 +1254,20 @@ impl Sessions {
         };
         let now = now_iso();
         let native_goals = semver_at_least(&conn.version, (2, 2, 5));
-        let session = Arc::new(OcSession {
+        let session = Arc::new_cyclic(|me| OcSession {
+            me: me.clone(),
+            providers: Arc::downgrade(providers),
             instance_id: instance_id.clone(),
             provider_session_id: provider_session_id.to_owned(),
-            conn,
+            conn: Mutex::new(conn),
+            graph: tokio::sync::Mutex::new(Graph::default()),
             payload: Mutex::new(canonical_session(json!({
                 "id": provider_session_id,
                 "driver": DRIVER,
                 "providerInstanceId": instance_id,
                 "status": "ready",
-                "cwd": start.cwd,
-                "model": start.model(),
+                "cwd": cwd,
+                "model": model,
                 "capabilities": adapter::capabilities(native_goals),
                 "createdAt": now,
                 "updatedAt": now,
@@ -977,16 +1275,20 @@ impl Sessions {
             }))),
             threads: Mutex::new(HashMap::new()),
             bound: Mutex::new(Vec::new()),
-            requests: Mutex::new(HashMap::new()),
+            gates: Mutex::new(HashMap::new()),
+            staged_reverts: Mutex::new(HashSet::new()),
             catalogs: Mutex::new(HashMap::new()),
             agent_rules: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
             mcp: providers.mcp.clone(),
             router: Mutex::new(None),
-            gone: std::sync::atomic::AtomicBool::new(false),
+            stream_lost: watch::Sender::new(false),
+            last_activity: Mutex::new(tokio::time::Instant::now()),
+            gone: AtomicBool::new(false),
         });
-        *lock(&session.router) = Some(tokio::spawn(route_events(Arc::downgrade(&session), events)));
-        session.read_models(&start.cwd).await;
+        *lock(&session.router) = Some(tokio::spawn(follow(Arc::downgrade(&session), events)));
+        tokio::spawn(poll_shells(Arc::downgrade(&session)));
+        session.read_models(cwd).await;
         sessions.insert(provider_session_id.to_owned(), session.clone());
         Ok(session)
     }
@@ -997,18 +1299,7 @@ impl Sessions {
         provider_turn_id: &str,
     ) -> Option<Result<(), String>> {
         let session = self.get(provider_session_id).await?;
-        let active = lock(&session.threads)
-            .values()
-            .filter_map(|state| lock(state).active.clone())
-            .find(|active| active.provider_turn_id == provider_turn_id);
-        let Some(active) = active else {
-            return Some(Ok(()));
-        };
-        let (reply, answer) = oneshot::channel();
-        if active.tx.send(Msg::Interrupt(reply)).is_err() {
-            return Some(Ok(()));
-        }
-        Some(answer.await.unwrap_or(Ok(())))
+        Some(Box::pin(session.interrupt_turn(provider_turn_id)).await)
     }
 
     /// `steerTurn`.
@@ -1019,25 +1310,7 @@ impl Sessions {
         message: &super::SteerMessage,
     ) -> Option<Result<(), String>> {
         let session = self.get(provider_session_id).await?;
-        let not_active = || format!("OpenCode turn {provider_turn_id} is not active");
-        let active = lock(&session.threads)
-            .values()
-            .filter_map(|state| lock(state).active.clone())
-            .find(|active| active.provider_turn_id == provider_turn_id);
-        let Some(active) = active else {
-            return Some(Err(not_active()));
-        };
-        let (reply, answer) = oneshot::channel();
-        let steer = Msg::Steer {
-            message_id: message.message_id.clone(),
-            text: message.text.clone(),
-            attachments: message.attachments.clone(),
-            reply,
-        };
-        if active.tx.send(steer).is_err() {
-            return Some(Err(not_active()));
-        }
-        Some(answer.await.unwrap_or_else(|_| Err(not_active())))
+        Some(Box::pin(session.steer_turn(provider_turn_id, message)).await)
     }
 
     /// `respondToRuntimeRequest`; `Ok(false)` when no OpenCode session showed the request.
@@ -1051,27 +1324,35 @@ impl Sessions {
         let Some(session) = self.get(provider_session_id).await else {
             return Ok(false);
         };
-        let no_request = || failed(format!("No pending OpenCode request {request_id}"));
-        let asking = lock(&session.requests).get(request_id).cloned();
-        let active = asking
-            .and_then(|session_id| session.thread(&session_id))
-            .and_then(|state| lock(&state).active.clone())
-            .ok_or_else(no_request)?;
-        let (reply, answer) = oneshot::channel();
-        active
-            .tx
-            .send(Msg::Respond {
-                request_id: request_id.to_owned(),
-                decision: decision.map(str::to_owned),
-                answers: answers.cloned(),
-                reply,
-            })
-            .map_err(|_| no_request())?;
-        answer.await.map_err(|_| no_request())?.map_err(failed)?;
+        Box::pin(session.respond(request_id, decision, answers))
+            .await
+            .map_err(failed)?;
         Ok(true)
     }
 
-    /// `unloadThread`: a thread with no running turn is forgotten and its MCP server removed.
+    /// `awaitBackgroundTasks` for the thread's OpenCode session; `None` when it is not live here.
+    pub async fn await_background_tasks(
+        &self,
+        provider_session_id: &str,
+        thread_id: &str,
+        task_ids: &[String],
+        awaited: bool,
+        needs_user_action: bool,
+    ) -> Option<Vec<String>> {
+        let session = self.get(provider_session_id).await?;
+        let providers = session.providers.upgrade()?;
+        let Some(state) = session.thread_for_app(thread_id) else {
+            return Some(Vec::new());
+        };
+        let session_id = lock(&state).session_id.clone();
+        let mut graph = session.graph.lock().await;
+        let matched = graph.await_tasks(&session_id, task_ids, awaited, needs_user_action);
+        graph.flush(&providers).await;
+        Some(matched)
+    }
+
+    /// `unloadThread`: a thread with no running turn or background work is forgotten and its MCP
+    /// server removed.
     pub async fn detach(&self, provider_session_id: &str, thread_id: &str) -> bool {
         let Some(session) = self.get(provider_session_id).await else {
             return false;
@@ -1079,19 +1360,24 @@ impl Sessions {
         let Some(state) = session.thread_for_app(thread_id) else {
             return true;
         };
-        let (session_id, mcp, idle, user_mcp) = {
+        let (session_id, mcp, user_mcp) = {
             let state = lock(&state);
             (
                 state.session_id.clone(),
                 state.mcp.clone(),
-                state.active.is_none(),
                 state.user_mcp.clone(),
             )
         };
-        if !idle {
+        let Some(children) = session.graph.lock().await.unload(&session_id) else {
             return true;
+        };
+        {
+            let mut threads = lock(&session.threads);
+            threads.remove(&session_id);
+            for child in children {
+                threads.remove(&child);
+            }
         }
-        lock(&session.threads).remove(&session_id);
         lock(&session.bound).retain(|bound| bound != thread_id);
         lock(&session.leases).remove(thread_id);
         if let Some((name, directory, _)) = mcp {
@@ -1134,6 +1420,186 @@ impl Sessions {
     }
 }
 
+/// `providerThreadLoadKey`.
+fn load_key(start: &RunStartContext, session_id: &str) -> String {
+    json!({
+        "providerThread": session_id,
+        "modelSelection": start.run["modelSelection"],
+        "runtimePolicy": [start.runtime_mode, start.interaction_mode, start.cwd],
+    })
+    .to_string()
+}
+
+/// `forkThread`: the source's OpenCode session copied up to the forked turn.
+async fn fork_thread(
+    session: &Arc<OcSession>,
+    start: &RunStartContext,
+    fork: &super::native_fork::NativeFork,
+) -> Result<(Arc<Mutex<ThreadState>>, Value), String> {
+    let source = &fork.source_provider_thread;
+    let provider_thread_id = source["id"].as_str().unwrap_or_default();
+    let source_id = source["nativeThreadRef"]["nativeId"]
+        .as_str()
+        .ok_or_else(|| format!("Provider thread {provider_thread_id} has no OpenCode session."))?;
+    let _gate = session.exclusive(source_id).await;
+    session.ensure_quiet(source_id, "fork").await?;
+    let before = match &fork.provider_turn_id {
+        None => None,
+        Some(turn_id) => {
+            let selected = fork
+                .source_provider_turns
+                .iter()
+                .find(|turn| turn["id"] == turn_id.as_str())
+                .ok_or_else(|| format!("OpenCode fork boundary turn {turn_id} was not found"))?;
+            session
+                .boundary_after(
+                    source_id,
+                    &fork.source_provider_turns,
+                    provider_thread_id,
+                    selected["ordinal"].as_i64().unwrap_or_default(),
+                    true,
+                )
+                .await?
+        }
+    };
+    let body = json!({"before": before});
+    let forked = session
+        .conn()
+        .post(&session_path(source_id, "/fork"), &body)
+        .await
+        .map_err(|error| error.message())?;
+    let forked = forked.get("data").cloned().unwrap_or(forked);
+    let state = session.register(&forked, &start.thread_id, &start.cwd);
+    session
+        .write_rules(&state, &start.runtime_mode, &start.interaction_mode)
+        .await
+        .map_err(|error| error.message())?;
+    // A fork inherits the source's directory.
+    let forked_id = forked["id"].as_str().unwrap_or_default();
+    if forked["location"]["directory"]
+        .as_str()
+        .is_some_and(|directory| directory != start.cwd)
+    {
+        session
+            .conn()
+            .post(
+                &session_path(forked_id, "/move"),
+                &json!({"directory": start.cwd}),
+            )
+            .await
+            .map_err(|error| error.message())?;
+    }
+    {
+        let mut state = lock(&state);
+        state.loaded_key = Some(load_key(start, forked_id));
+        state.own_thread_id = Some(format!(
+            "provider-thread:provider:{DRIVER}:native-thread:{}",
+            ids::enc(forked_id)
+        ));
+    }
+    Ok((state, forked["model"].clone()))
+}
+
+/// `rollbackThread`: the provider thread the rewind leaves. Without `rewind` the session only
+/// opens, for the thread's next turn.
+pub(super) async fn rollback_thread(
+    providers: &Arc<Providers>,
+    target: &super::RollbackTarget<'_>,
+) -> Result<Value, ProviderError> {
+    let provider_thread = target.provider_thread;
+    let instance_id = provider_thread["providerInstanceId"]
+        .as_str()
+        .unwrap_or_default();
+    let provider_session_id = provider_thread["providerSessionId"].as_str().map_or_else(
+        || super::session_id_for(DRIVER, instance_id, target.thread_id),
+        str::to_owned,
+    );
+    let session = providers
+        .opencode
+        .open(
+            providers,
+            instance_id,
+            target.cwd,
+            target.model,
+            &provider_session_id,
+        )
+        .await?;
+    if session.bind(target.thread_id) {
+        session
+            .record_attached(providers.engine(), target.thread_id)
+            .await?;
+    }
+    if !target.rewind {
+        return Ok(provider_thread.clone());
+    }
+    let provider_thread_id = provider_thread["id"].as_str().unwrap_or_default();
+    let session_id = provider_thread["nativeThreadRef"]["nativeId"]
+        .as_str()
+        .ok_or_else(|| {
+            failed(format!(
+                "Provider thread {provider_thread_id} has no OpenCode session."
+            ))
+        })?;
+    let _gate = session.exclusive(session_id).await;
+    session
+        .ensure_quiet(session_id, "roll back")
+        .await
+        .map_err(failed)?;
+    if session.thread(session_id).is_none() {
+        let native = session
+            .conn()
+            .get(&session_path(session_id, ""), &[])
+            .await
+            .map_err(|error| failed(error.message()))?;
+        let native = native.get("data").cloned().unwrap_or(native);
+        let directory = native["location"]["directory"]
+            .as_str()
+            .unwrap_or(target.cwd)
+            .to_owned();
+        let state = session.register(&native, target.thread_id, &directory);
+        session.stop_leftover_requests(&state).await;
+        session
+            .ensure_quiet(session_id, "roll back")
+            .await
+            .map_err(failed)?;
+    }
+    let boundary = session
+        .boundary_after(
+            session_id,
+            target.provider_thread_turns,
+            provider_thread_id,
+            target
+                .target_turn
+                .and_then(|turn| turn["ordinal"].as_i64())
+                .unwrap_or_default(),
+            false,
+        )
+        .await
+        .map_err(failed)?;
+    if let Some(boundary) = &boundary {
+        session
+            .roll_back_to(session_id, boundary)
+            .await
+            .map_err(failed)?;
+    }
+    // After a cut, a failed read must not fail the rollback; without one it is the only check.
+    let head = match session.conversation_head(session_id).await {
+        Ok(head) => head,
+        Err(error) if boundary.is_some() => {
+            eprintln!("opencode: could not read the new conversation head: {error}");
+            None
+        }
+        Err(error) => return Err(failed(error)),
+    };
+    let mut snapshot = provider_thread.clone();
+    snapshot["providerSessionId"] = json!(provider_session_id);
+    snapshot["nativeConversationHeadRef"] =
+        head.map_or(Value::Null, |head| adapter::native_ref(&head, "weak"));
+    snapshot["status"] = json!("idle");
+    snapshot["updatedAt"] = json!(now_iso());
+    Ok(snapshot)
+}
+
 /// `ensureThread` / `resumeThread`: the thread's OpenCode session, created or reloaded.
 async fn load_thread(
     session: &Arc<OcSession>,
@@ -1143,24 +1609,16 @@ async fn load_thread(
     let recorded = start.provider_thread["nativeThreadRef"]["nativeId"]
         .as_str()
         .map(str::to_owned);
-    let key = |native_id: &str| {
-        json!({
-            "providerThread": native_id,
-            "modelSelection": start.run["modelSelection"],
-            "runtimePolicy": [start.runtime_mode, start.interaction_mode, directory],
-        })
-        .to_string()
-    };
     if let Some(id) = recorded.as_deref()
         && let Some(state) = session.thread(id)
-        && lock(&state).loaded_key == Some(key(id))
+        && lock(&state).loaded_key == Some(load_key(start, id))
     {
         return Ok((state, Value::Null));
     }
     if let Some(session_id) = recorded {
         session.read_models_once(&directory).await;
         let native = session
-            .conn
+            .conn()
             .get(&session_path(&session_id, ""), &[])
             .await
             .map_err(|error| error.load_message())?;
@@ -1180,7 +1638,7 @@ async fn load_thread(
             .is_some_and(|native| native != directory)
         {
             session
-                .conn
+                .conn()
                 .post(
                     &session_path(&session_id, "/move"),
                     &json!({"directory": directory}),
@@ -1188,7 +1646,11 @@ async fn load_thread(
                 .await
                 .map_err(|error| error.load_message())?;
         }
-        lock(&state).loaded_key = Some(key(&session_id));
+        {
+            let mut state = lock(&state);
+            state.loaded_key = Some(load_key(start, &session_id));
+            state.own_thread_id = None;
+        }
         return Ok((state, native["model"].clone()));
     }
     session.read_models_once(&directory).await;
@@ -1215,7 +1677,7 @@ async fn load_thread(
         &["agent", "id", "metadata", "parentID", "title"],
     );
     let created = session
-        .conn
+        .conn()
         .post("/api/session", &body)
         .await
         .map_err(|error| error.load_message())?;
@@ -1227,7 +1689,7 @@ async fn load_thread(
         "permissions": permissions,
     });
     let state = session.register(&native, &start.thread_id, &directory);
-    lock(&state).loaded_key = Some(key(created["id"].as_str().unwrap_or_default()));
+    lock(&state).loaded_key = Some(load_key(start, created["id"].as_str().unwrap_or_default()));
     Ok((state, created["model"].clone()))
 }
 
@@ -1290,7 +1752,7 @@ async fn prepare_user_mcp(
         // Re-adding an unchanged config keeps its existing connection.
         let added = tokio::time::timeout(
             INVENTORY_TIMEOUT,
-            session.conn.call(
+            session.conn().call(
                 reqwest::Method::PUT,
                 &format!("/api/experimental/mcp/{name}"),
                 &location(directory),
@@ -1305,7 +1767,7 @@ async fn prepare_user_mcp(
             );
         }
     }
-    if fresh && !semver_at_least(&session.conn.version, (2, 2, 6)) {
+    if fresh && !semver_at_least(&session.conn().version, (2, 2, 6)) {
         tokio::time::sleep(MCP_TOOL_RELOAD_SETTLE).await;
     }
 }
@@ -1322,7 +1784,7 @@ async fn prepare_turn(
     let name = mcp_server_name(&start.thread_id);
     let wanted = mcp_session
         .as_ref()
-        .filter(|_| !session.conn.external)
+        .filter(|_| !session.conn().external)
         .map(|config| {
             (
                 name.clone(),
@@ -1344,7 +1806,7 @@ async fn prepare_turn(
         let fresh = lock(state).mcp.is_none();
         let added = tokio::time::timeout(
             INVENTORY_TIMEOUT,
-            session.conn.call(
+            session.conn().call(
                 reqwest::Method::PUT,
                 &format!("/api/experimental/mcp/{name}"),
                 &location(&directory),
@@ -1363,7 +1825,7 @@ async fn prepare_turn(
         } else {
             eprintln!("opencode: could not add T3 Code's MCP server to OpenCode");
         }
-        if mcp_available && fresh && !semver_at_least(&session.conn.version, (2, 2, 6)) {
+        if mcp_available && fresh && !semver_at_least(&session.conn().version, (2, 2, 6)) {
             tokio::time::sleep(MCP_TOOL_RELOAD_SETTLE).await;
         }
     }
@@ -1414,7 +1876,7 @@ async fn prepare_turn(
     };
     if known.as_deref() != Some(value.as_str()) {
         session
-            .conn
+            .conn()
             .call(
                 reqwest::Method::PUT,
                 &format!(
@@ -1438,7 +1900,7 @@ async fn cancel_stranded_steers(session: &OcSession, state: &Arc<Mutex<ThreadSta
     for inbox_id in stranded {
         let cancelled = tokio::time::timeout(
             REQUEST_REPLY_TIMEOUT,
-            session.conn.call(
+            session.conn().call(
                 reqwest::Method::DELETE,
                 &session_path(&session_id, &format!("/inbox/{inbox_id}")),
                 &[],
@@ -1458,7 +1920,7 @@ async fn cancel_stranded_steers(session: &OcSession, state: &Arc<Mutex<ThreadSta
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn start_turn(
     providers: &Arc<Providers>,
-    start: RunStartContext,
+    mut start: RunStartContext,
     run_id: &str,
 ) -> Result<(), ProviderError> {
     let instance_id = start.instance_id().to_owned();
@@ -1466,16 +1928,15 @@ pub(crate) async fn start_turn(
     let engine = providers.engine().clone();
     let session = providers
         .opencode
-        .open(providers, &start, &provider_session_id)
+        .open(
+            providers,
+            &instance_id,
+            &start.cwd,
+            start.model(),
+            &provider_session_id,
+        )
         .await?;
-    let attached = {
-        let mut bound = lock(&session.bound);
-        let attached = !bound.contains(&start.thread_id);
-        if attached {
-            bound.push(start.thread_id.clone());
-        }
-        attached
-    };
+    let attached = session.bind(&start.thread_id);
     if let Some((credential, _)) = start.prepare_mcp(providers, true).await {
         let mut leases = lock(&session.leases);
         if !leases.contains_key(&start.thread_id) {
@@ -1483,32 +1944,53 @@ pub(crate) async fn start_turn(
         }
     }
     if attached {
-        let payload = lock(&session.payload).clone();
-        engine
-            .write(
-                vec![
-                    Event::new(
-                        &start.thread_id,
-                        "provider-session.attached",
-                        &now_iso(),
-                        payload,
-                    )
-                    .driver(Some(DRIVER))
-                    .instance(Some(&instance_id)),
-                ],
-                Vec::new(),
-            )
-            .await
-            .map_err(|error| failed(error.to_string()))?;
+        session.record_attached(&engine, &start.thread_id).await?;
     }
-    let (state, reported_model) = load_thread(&session, &start)
-        .await
-        .map_err(ProviderError::ThreadLoad)?;
+    // A fork's first run forks the source's OpenCode session (`loadProviderThread`).
+    let mut forked = None;
+    if start.provider_thread["nativeThreadRef"]["nativeId"].is_null()
+        && let Some(fork) = start.native_fork.clone()
+    {
+        if fork.eligible {
+            match Box::pin(fork_thread(&session, &start, &fork)).await {
+                Ok(loaded) => forked = Some((fork, loaded)),
+                Err(error) => {
+                    // `ProviderAdapterForkThreadError` wraps the cause, so the notice names the
+                    // thread.
+                    let failure = format!(
+                        "Failed to fork {DRIVER} provider thread {}.",
+                        fork.source_provider_thread["id"]
+                            .as_str()
+                            .unwrap_or_default()
+                    );
+                    if start.will_retry {
+                        return Err(failed(format!("{failure} {error}")));
+                    }
+                    eprintln!(
+                        "provider: Starting a native fork in a fresh native session: {error}"
+                    );
+                    providers
+                        .native_fork_fallback(&mut start, &fork, Some(failure))
+                        .await?;
+                }
+            }
+        } else {
+            providers
+                .native_fork_fallback(&mut start, &fork, None)
+                .await?;
+        }
+    }
+    let (state, reported_model) = match &forked {
+        Some((_, loaded)) => loaded.clone(),
+        None => load_thread(&session, &start)
+            .await
+            .map_err(|error| start.load_failure(error))?,
+    };
     let session_id = lock(&state).session_id.clone();
+    let own_thread_id = lock(&state).own_thread_id.clone();
     if let Some(active) = &lock(&state).active {
         return Err(failed(format!(
-            "OpenCode session {session_id} already has an active turn ({})",
-            active.provider_turn_id
+            "OpenCode session {session_id} already has an active turn ({active})"
         )));
     }
     let handoffs = providers
@@ -1517,6 +1999,7 @@ pub(crate) async fn start_turn(
     let payload = lock(&session.payload).clone();
     let mut events = session_events(&start.thread_id, DRIVER, &instance_id, &payload, false);
     let run_ordinal = start.run["ordinal"].clone();
+    let background = session.graph.lock().await.background_tasks(&session_id);
     let (mut started, begun) = begin_run(
         &start,
         run_id,
@@ -1531,14 +2014,21 @@ pub(crate) async fn start_turn(
                 thread["firstRunOrdinal"] = run_ordinal.clone();
             }
             thread["lastRunOrdinal"] = run_ordinal.clone();
-            thread["pendingBackgroundTasks"] = json!([]);
-            if thread.get("goal").is_none() {
-                thread["goal"] = Value::Null;
+            if own_thread_id.is_none() {
+                thread["pendingBackgroundTasks"] = background.clone();
+                if thread.get("goal").is_none() {
+                    thread["goal"] = Value::Null;
+                }
             }
-            handoffs.shape_running_thread(&start, thread, false);
+            handoffs.shape_running_thread(&start, thread, forked.is_some());
         },
     );
+    let mut begun = begun;
+    if let Some((fork, _)) = &forked {
+        begun.insert(1, fork.consumed_event(&start, &started.provider_thread));
+    }
     events.extend(begun);
+    handoffs.place_recovery_item(&start, run_id, &mut events);
     engine
         .write(events, Vec::new())
         .await
@@ -1563,12 +2053,20 @@ pub(crate) async fn start_turn(
         "msg_t3_turn_{session_id}:{}",
         started.attempt["id"].as_str().unwrap_or_default()
     );
+    let native_ref = if start.provider_continuation {
+        format!(
+            "{session_id}:wake:{}",
+            started.attempt["id"].as_str().unwrap_or_default()
+        )
+    } else {
+        prompt_id.clone()
+    };
     let provider_turn = json!({
-        "id": crate::orchestration::ids::provider_turn(DRIVER, &native_turn_id),
+        "id": ids::provider_turn(DRIVER, &native_turn_id),
         "providerThreadId": started.provider_thread_id,
         "nodeId": started.root_node_id,
         "runAttemptId": started.attempt["id"],
-        "nativeTurnRef": adapter::native_ref(&prompt_id, "weak"),
+        "nativeTurnRef": adapter::native_ref(&native_ref, "weak"),
         "ordinal": start.provider_turn_ordinal,
         "status": "running",
         "startedAt": now_iso(),
@@ -1578,15 +2076,24 @@ pub(crate) async fn start_turn(
     let turn = OcTurn::new(
         Ctx {
             thread_id: start.thread_id.clone(),
-            run_id: run_id.to_owned(),
+            run_id: Some(run_id.to_owned()),
+            event_run_id: run_id.to_owned(),
+            scope: String::new(),
             root_node_id: started.root_node_id.clone(),
-            provider_thread_id: started.provider_thread_id.clone(),
+            provider_thread_id: own_thread_id
+                .clone()
+                .unwrap_or_else(|| started.provider_thread_id.clone()),
             instance_id: instance_id.clone(),
             session_id: session_id.clone(),
         },
         provider_turn,
         window,
     );
+
+    session.wait_for_stream().await?;
+    let gate = session.exclusive(&session_id).await;
+    let awaiting_start = !start.provider_continuation && lock(&state).unsettled;
+    let still_stopping = awaiting_start && session.still_stopping(&state).await?;
 
     // Setup before the turn begins; a failure here fails the run start.
     let setup = async {
@@ -1597,7 +2104,7 @@ pub(crate) async fn start_turn(
         };
         if lock(&state).agent != agent {
             session
-                .conn
+                .conn()
                 .post(
                     &session_path(&session_id, "/agent"),
                     &json!({"agent": agent}),
@@ -1613,7 +2120,7 @@ pub(crate) async fn start_turn(
         if start.title_pinned && !title.is_empty() && lock(&state).title.as_deref() != Some(title) {
             let written = tokio::time::timeout(
                 REQUEST_REPLY_TIMEOUT,
-                session.conn.call(
+                session.conn().call(
                     reqwest::Method::PATCH,
                     &session_path(&session_id, ""),
                     &[],
@@ -1628,11 +2135,23 @@ pub(crate) async fn start_turn(
                 lock(&state).title = Some(title.to_owned());
             }
         }
+        // Running subagents outlive this turn, so their rules follow the thread's.
+        let children = session.graph.lock().await.running_children(&session_id);
+        for child in children {
+            let written = tokio::time::timeout(
+                REQUEST_REPLY_TIMEOUT,
+                session.write_rules(&child, &start.runtime_mode, &start.interaction_mode),
+            )
+            .await;
+            if !matches!(written, Ok(Ok(()))) {
+                eprintln!("opencode: could not write a subagent's rules");
+            }
+        }
         if let Some(model) = session.listed_model_ref(&start.run["modelSelection"], &start.cwd) {
             let current = lock(&state).model.clone();
             if !same_model(&model, current.as_ref()) {
                 session
-                    .conn
+                    .conn()
                     .post(
                         &session_path(&session_id, "/model"),
                         &json!({"model": model}),
@@ -1642,473 +2161,991 @@ pub(crate) async fn start_turn(
             }
         }
         cancel_stranded_steers(&session, &state).await;
+        if lock(&session.staged_reverts).contains(&session_id) {
+            session.clear_revert(&session_id).await;
+        }
         prepare_turn(providers, &session, &state, &start).await
     };
     let malformed = session
         .listed_model_ref(&start.run["modelSelection"], &start.cwd)
         .is_none();
-    if !malformed {
-        setup.await.map_err(|error| failed(error.message()))?;
-    }
-
-    // `beginTurn`.
-    let (tx, rx) = mpsc::unbounded_channel();
-    lock(&state).active = Some(Active {
-        provider_turn_id: turn.provider_turn_id(),
-        tx: tx.clone(),
-    });
-    let mut opening = session.set_status(&start.thread_id, "running", &engine);
-    opening.push(turn.running_event());
     // The adapter's own record carries no context usage; only the run start's write does.
     started.provider_thread["contextUsage"] = Value::Null;
-    let mut thread = started.provider_thread.clone();
-    thread["status"] = json!("active");
-    thread["updatedAt"] = json!(now_iso());
-    let thread = canonical_provider_thread(thread);
-    opening.push(turn.event(
-        "provider-thread.updated",
-        &started.root_node_id,
-        thread.clone(),
-    ));
-    let writer = Writer::new(engine.clone(), started.streaming);
-    writer.emit(opening);
-    let mut runner = TurnRunner {
-        providers: providers.clone(),
-        session: session.clone(),
-        state: state.clone(),
-        turn,
-        started,
-        thread,
-        writer: Some(writer),
-        pending: Vec::new(),
-        steers: HashSet::new(),
-        settled_inbox: HashSet::new(),
-        held_end: None,
-        done: false,
-        stop_seen: false,
+    if !malformed && !still_stopping && !start.provider_continuation {
+        Box::pin(setup)
+            .await
+            .map_err(|error| failed(error.message()))?;
+    } else {
+        drop(setup);
+    }
+
+    let app_thread = {
+        let id = start.thread_id.clone();
+        engine
+            .read(move |connection| {
+                read_payload(
+                    connection,
+                    "orchestration_v2_projection_threads",
+                    "thread_id",
+                    &id,
+                )
+            })
+            .await
+            .map_err(|error| failed(error.to_string()))?
+            .unwrap_or_default()
     };
-    if malformed {
-        let failure = super::cursor_adapter::failure(
-            &format!(
+    let begin = Begin {
+        started,
+        own_thread_id,
+        turn,
+        app_thread,
+        model: start.model().to_owned(),
+        directory: start.cwd.clone(),
+        awaiting_start: awaiting_start && !still_stopping,
+    };
+    let mut graph = session.graph.lock().await;
+    *lock(&session.last_activity) = tokio::time::Instant::now();
+    let turn_id = graph.begin(&session, &state, begin);
+    if start.provider_continuation {
+        let message_id = start.run["userMessageId"].as_str().unwrap_or_default();
+        Box::pin(graph.run_wake(&session, &session_id, message_id)).await;
+    } else if still_stopping || malformed {
+        let failure = if still_stopping {
+            super::cursor_adapter::failure(STILL_STOPPING, "provider_error", None)
+        } else {
+            let message = format!(
                 "OpenCode model '{}' must use provider/model format",
                 start.model()
-            ),
-            "validation_error",
-            None,
-        );
-        runner.finish("failed", Some(failure)).await;
+            );
+            super::cursor_adapter::failure(&message, "validation_error", None)
+        };
+        Box::pin(graph.finish(&session, &session_id, "failed", Some(failure), "reusable")).await;
+    } else {
+        Box::pin(graph.take_running_wake(&session, &session_id)).await;
+    }
+    graph.flush(providers).await;
+    drop(graph);
+    drop(gate);
+    watch_for_stop(&session, &engine, run_id, turn_id);
+    if start.provider_continuation {
+        tokio::spawn(async move { session.stop_strays(&session_id).await });
         return Ok(());
     }
-    // `submit`.
-    let text = start.text.trim().to_owned();
-    let compact = text == "/compact" && start.attachments.is_empty();
-    runner.turn.unsent = false;
-    let conn = session.conn.clone();
-    let prompt_path = if compact {
-        session_path(&session_id, "/compact")
-    } else {
-        session_path(&session_id, "/prompt")
-    };
-    let body = if compact {
-        json!({"id": prompt_id})
-    } else {
-        let mut body = json!({"id": prompt_id});
-        body["text"] = json!(trim_message_text(&super::attachments::text_with_paths(
-            &handoffs.prompt(&start.text),
-            &start.attachments,
-            &providers.engine().config.attachments_dir(),
-        )));
-        let files = prompt_files(&conn, &start.attachments, providers);
-        if !files.is_empty() {
-            body["files"] = json!(files);
-        }
-        with_nulls(body, &["delivery", "resume"])
+    if still_stopping || malformed {
+        return Ok(());
+    }
+    let submission = Submission {
+        session_id,
+        turn_id,
+        prompt_id,
+        text: handoffs.prompt(&start.text),
+        attachments: start.attachments.clone(),
+        directory: start.cwd.clone(),
     };
     tokio::spawn(async move {
-        if let Err(error) = conn.post(&prompt_path, &body).await {
-            let _ = tx.send(Msg::PromptFailed(error));
+        if let Err(error) = Box::pin(session.submit(&submission)).await {
+            Box::pin(session.submit_failed(&submission, &error)).await;
         }
     });
-    tokio::spawn(runner.run(rx));
     Ok(())
 }
 
-struct TurnRunner {
-    providers: Arc<Providers>,
-    session: Arc<OcSession>,
-    state: Arc<Mutex<ThreadState>>,
-    turn: OcTurn,
-    started: Started,
-    /// The provider thread as last published.
-    thread: Value,
-    writer: Option<Writer>,
-    pending: Vec<Pending>,
-    steers: HashSet<String>,
-    settled_inbox: HashSet<String>,
-    held_end: Option<(String, Option<Value>)>,
-    done: bool,
-    stop_seen: bool,
+/// Stops the turn when a command settles its run first.
+fn watch_for_stop(
+    session: &Arc<OcSession>,
+    engine: &Arc<super::Engine>,
+    run_id: &str,
+    turn_id: u64,
+) {
+    let stopped = super::settled_by_command(engine, run_id);
+    let session = Arc::downgrade(session);
+    tokio::spawn(async move {
+        stopped.await;
+        let Some(session) = session.upgrade() else {
+            return;
+        };
+        let stop = session.graph.lock().await.stop_seen(turn_id);
+        if let Some(provider_turn_id) = stop {
+            let _ = Box::pin(session.interrupt_turn(&provider_turn_id)).await;
+        }
+    });
 }
 
-impl TurnRunner {
-    fn emit(&self, events: Vec<Event>) {
-        if let Some(writer) = &self.writer {
-            writer.emit(events);
+/// A turn's prompt on its way to OpenCode.
+struct Submission {
+    session_id: String,
+    turn_id: u64,
+    prompt_id: String,
+    text: String,
+    attachments: Vec<Value>,
+    directory: String,
+}
+
+/// `commandOf`.
+fn command_of(text: &str) -> Option<(&str, &str)> {
+    let rest = text.trim().strip_prefix('/')?;
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    (end > 0).then(|| (&rest[..end], rest[end..].trim_start()))
+}
+
+impl OcSession {
+    /// Binds an app thread to this session; whether it was not bound yet.
+    fn bind(&self, thread_id: &str) -> bool {
+        let mut bound = lock(&self.bound);
+        let new = !bound.iter().any(|known| known == thread_id);
+        if new {
+            bound.push(thread_id.to_owned());
+        }
+        new
+    }
+
+    async fn record_attached(
+        &self,
+        engine: &Arc<super::Engine>,
+        thread_id: &str,
+    ) -> Result<(), ProviderError> {
+        let payload = lock(&self.payload).clone();
+        let event = Event::new(thread_id, "provider-session.attached", &now_iso(), payload)
+            .driver(Some(DRIVER))
+            .instance(Some(&self.instance_id));
+        engine
+            .write(vec![event], Vec::new())
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        Ok(())
+    }
+
+    /// `exclusive`: a turn's setup, a rollback and a fork of one session take turns.
+    async fn exclusive(&self, session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = lock(&self.gates)
+            .entry(session_id.to_owned())
+            .or_default()
+            .clone();
+        gate.lock_owned().await
+    }
+
+    /// `ensureQuiet`: history is only cut or copied while nothing writes to it.
+    async fn ensure_quiet(&self, session_id: &str, verb: &str) -> Result<(), String> {
+        let still_working =
+            || format!("Cannot {verb} OpenCode session {session_id} while it is still working");
+        let quiet = self
+            .graph
+            .lock()
+            .await
+            .quiet(session_id, verb == "roll back");
+        let ask = match quiet {
+            Quiet::Busy => return Err(still_working()),
+            Quiet::Yes => return Ok(()),
+            Quiet::Unknown => None,
+            Quiet::Stopped(turn_id) => Some(turn_id),
+        };
+        let active = tokio::time::timeout(INVENTORY_TIMEOUT, self.active_sessions())
+            .await
+            .map_err(|_| "OpenCode did not answer in time.".to_owned())?
+            .map_err(|error| error.message())?;
+        if active.contains(session_id) {
+            return Err(still_working());
+        }
+        let Some(turn_id) = ask else {
+            return Ok(());
+        };
+        let Some(providers) = self.providers.upgrade() else {
+            return Ok(());
+        };
+        let mut graph = self.graph.lock().await;
+        // A run that started during the check may postdate OpenCode's answer.
+        if graph.newest_turn(session_id) != Some(turn_id) {
+            return Err(still_working());
+        }
+        if graph.active_turn(session_id) == Some(turn_id) {
+            graph.busy.remove(session_id);
+            graph.mark_ended(session_id);
+            Box::pin(graph.finish(self, session_id, "interrupted", None, "reusable")).await;
+            graph.flush(&providers).await;
+        }
+        Ok(())
+    }
+
+    /// `isPrompt`.
+    async fn is_prompt(&self, session_id: &str, message_id: &str) -> Result<bool, String> {
+        let id: String = url::form_urlencoded::byte_serialize(message_id.as_bytes()).collect();
+        let path = session_path(session_id, &format!("/message/{id}"));
+        let read = tokio::time::timeout(REQUEST_REPLY_TIMEOUT, self.conn().get(&path, &[]))
+            .await
+            .map_err(|_| "OpenCode did not answer in time.".to_owned())?;
+        match read {
+            Ok(message) => {
+                let message = message.get("data").cloned().unwrap_or(message);
+                Ok(matches!(
+                    message["type"].as_str(),
+                    Some("user" | "synthetic")
+                ))
+            }
+            Err(error) if error.tag() == Some("MessageNotFoundError") => Ok(false),
+            Err(error) => Err(error.message()),
         }
     }
 
-    fn session_id(&self) -> String {
-        self.turn.ctx.session_id.clone()
-    }
-
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) {
-        let engine = self.providers.engine().clone();
-        let stopped = super::settled_by_command(&engine, &self.started.run_id);
-        tokio::pin!(stopped);
-        while !self.done {
-            tokio::select! {
-                message = rx.recv() => match message {
-                    Some(message) => self.handle(message).await,
-                    None => break,
-                },
-                () = &mut stopped, if !self.stop_seen => {
-                    self.stop_seen = true;
-                    let _ = self.interrupt().await;
-                }
-            }
-        }
-    }
-
-    async fn handle(&mut self, message: Msg) {
-        match message {
-            Msg::Event(event) => self.on_event(&event).await,
-            Msg::Interrupt(reply) => {
-                let result = self.interrupt().await;
-                let _ = reply.send(result);
-            }
-            Msg::Respond {
-                request_id,
-                decision,
-                answers,
-                reply,
-            } => {
-                let result = self
-                    .respond(&request_id, decision.as_deref(), answers.as_ref())
-                    .await;
-                let _ = reply.send(result);
-            }
-            Msg::Steer {
-                message_id,
-                text,
-                attachments,
-                reply,
-            } => {
-                let result = self.steer(&message_id, &text, &attachments).await;
-                let _ = reply.send(result);
-            }
-            Msg::PromptFailed(error) => {
-                if error.tag() == Some("SessionNotFoundError") {
-                    let failure =
-                        super::cursor_adapter::failure(SESSION_GONE, "provider_error", None);
-                    self.finish_with("failed", Some(failure), "broken").await;
-                    let session_id = self.session_id();
-                    lock(&self.session.threads).remove(&session_id);
-                    return;
-                }
-                if !CLEAR_PROMPT_REJECTIONS.contains(&error.tag().unwrap_or_default()) {
-                    lock(&self.state).unsettled = true;
-                }
-                // `makeProviderFailure({ cause })`: none of the client's errors carry curated text.
-                let failure = super::cursor_adapter::failure("", "provider_error", None);
-                self.finish("failed", Some(failure)).await;
-            }
-            Msg::StreamLost => {
-                let failure = super::cursor_adapter::failure(STREAM_LOST, "transport_error", None);
-                self.finish("failed", Some(failure)).await;
-            }
-        }
-    }
-
-    async fn on_event(&mut self, event: &Value) {
-        let kind = event["type"].as_str().unwrap_or_default();
-        let data = &event["data"];
-        match kind {
-            "permission.asked" => self.on_permission(data),
-            "form.created" => self.on_form(&data["form"]).await,
-            "permission.replied" | "form.replied" | "form.cancelled" => {
-                let native_id = if kind == "permission.replied" {
-                    data["requestID"].as_str()
+    /// `boundaryAfter`: the message the first turn after `kept` begins at, `None` at the end.
+    async fn boundary_after(
+        &self,
+        session_id: &str,
+        turns: &[Value],
+        provider_thread_id: &str,
+        kept: i64,
+        fork: bool,
+    ) -> Result<Option<String>, String> {
+        let mut later: Vec<&Value> = turns
+            .iter()
+            .filter(|turn| {
+                turn["providerThreadId"] == provider_thread_id
+                    && turn["ordinal"].as_i64().unwrap_or_default() > kept
+                    && turn["promptDropped"] != true
+                    && !turn["nativeTurnRef"]["nativeId"]
+                        .as_str()
+                        .is_some_and(|id| id.contains(":wake:"))
+            })
+            .collect();
+        later.sort_by_key(|turn| turn["ordinal"].as_i64().unwrap_or_default());
+        for turn in later {
+            let native = turn["nativeTurnRef"]["nativeId"].as_str();
+            if let Some(cursor) = native.and_then(|id| id.strip_prefix(COMMAND_CURSOR)) {
+                let from = if cursor.is_empty() {
+                    ("order", "asc")
                 } else {
-                    data["id"].as_str().or_else(|| data["formID"].as_str())
-                }
-                .unwrap_or_default();
-                let Some(index) = self
-                    .pending
-                    .iter()
-                    .position(|entry| entry.native_id == native_id)
-                else {
-                    return;
+                    ("cursor", cursor)
                 };
-                if self.pending[index].answering {
-                    return;
-                }
-                let answered = kind == "form.replied"
-                    || (kind == "permission.replied" && data["reply"] != "reject");
-                let entry = self.pending.remove(index);
-                let mut events = self
-                    .turn
-                    .settle_request(&entry, if answered { "resolved" } else { "cancelled" });
-                events.splice(0..0, self.forget_request(&entry));
-                self.emit(events);
+                let path = session_path(session_id, "/message");
+                let conn = self.conn();
+                let page = tokio::time::timeout(
+                    REQUEST_REPLY_TIMEOUT,
+                    conn.get(&path, &[from, ("limit", "1")]),
+                )
+                .await
+                .map_err(|_| "OpenCode did not answer in time.".to_owned())?
+                .map_err(|error| error.message())?;
+                return Ok(page["data"][0]["id"].as_str().map(str::to_owned));
             }
-            "session.model.selected" | "session.step.started" => {
-                if kind == "session.model.selected" {
-                    lock(&self.state).model = Some(data["model"].clone());
-                }
-                if let Some(thread) =
-                    with_reported_model(&self.thread, &data["model"], &self.turn.ctx.instance_id)
-                {
-                    let mut thread = thread;
-                    thread["updatedAt"] = json!(now_iso());
-                    self.thread = canonical_provider_thread(thread);
-                    let event = self.turn.event(
-                        "provider-thread.updated",
-                        &self.turn.ctx.root_node_id,
-                        self.thread.clone(),
-                    );
-                    self.emit(vec![event]);
-                }
-                if kind == "session.step.started" {
-                    let events = self.turn.on_event(event);
-                    self.emit(events);
-                }
+            let prompt = native.filter(|id| id.starts_with("msg_"));
+            if let Some(prompt) = prompt
+                && self.is_prompt(session_id, prompt).await?
+            {
+                return Ok(Some(prompt.to_owned()));
             }
-            "session.inbox.cancelled" | "session.inbox.delivered" => {
-                let inbox_id = data["inboxID"].as_str().unwrap_or_default().to_owned();
-                if self.steers.remove(&inbox_id) {
-                    self.settled_inbox.insert(inbox_id);
-                    if kind == "session.inbox.cancelled" {
-                        self.end_if_settled().await;
+            if fork || prompt.is_none() {
+                return Err(
+                    "T3 Code could not locate the exact turn boundary in this OpenCode conversation."
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(None)
+    }
+
+    /// `clearRevert`: OpenCode 2.0.18 runs even an unstaged clear, so its end is waited for.
+    async fn clear_revert(&self, session_id: &str) -> bool {
+        let settled = self.graph.lock().await.watch_clear(session_id);
+        let conn = self.conn();
+        let path = session_path(session_id, "/revert");
+        let cleared = tokio::time::timeout(REQUEST_REPLY_TIMEOUT, async {
+            conn.call(reqwest::Method::DELETE, &path, &[], None)
+                .await
+                .is_ok()
+                && settled.await.is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        self.graph.lock().await.forget_clear(session_id);
+        if cleared {
+            lock(&self.staged_reverts).remove(session_id);
+        }
+        cleared
+    }
+
+    /// `rollBackTo`: only the conversation moves; files are T3's checkpoints'.
+    async fn roll_back_to(&self, session_id: &str, boundary: &str) -> Result<(), String> {
+        let conn = self.conn();
+        let step = |path: String, body: Option<Value>| {
+            let conn = conn.clone();
+            async move {
+                tokio::time::timeout(
+                    REQUEST_REPLY_TIMEOUT,
+                    conn.call(reqwest::Method::POST, &path, &[], body.as_ref()),
+                )
+                .await
+                .map_err(|_| "OpenCode did not answer in time.".to_owned())?
+                .map_err(|error| error.message())
+            }
+        };
+        let stage = step(
+            session_path(session_id, "/revert/stage"),
+            Some(json!({"messageID": boundary, "files": false})),
+        );
+        let result = match stage.await {
+            Ok(_) => step(session_path(session_id, "/revert/commit"), None).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            // A revert left staged would be committed by the next prompt.
+            if !self.clear_revert(session_id).await {
+                lock(&self.staged_reverts).insert(session_id.to_owned());
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The newest prompt left after a rollback.
+    async fn conversation_head(&self, session_id: &str) -> Result<Option<String>, String> {
+        let path = session_path(session_id, "/message");
+        let query = [("type", "user"), ("order", "desc"), ("limit", "1")];
+        let conn = self.conn();
+        let page = tokio::time::timeout(REQUEST_REPLY_TIMEOUT, conn.get(&path, &query))
+            .await
+            .map_err(|_| "OpenCode did not answer in time.".to_owned())?
+            .map_err(|error| error.message())?;
+        Ok(page["data"][0]["id"].as_str().map(str::to_owned))
+    }
+
+    /// `setStartupPhase`, on every bound thread.
+    async fn set_startup_phase(&self, phase: Option<&str>) {
+        let payload = {
+            let mut payload = lock(&self.payload);
+            match phase {
+                Some(phase) => payload["startupPhase"] = json!(phase),
+                None => {
+                    if let Value::Object(fields) = &mut *payload {
+                        fields.remove("startupPhase");
                     }
                 }
             }
-            "session.execution.started" => self.held_end = None,
-            "session.execution.succeeded" => {
-                let status = if self.turn.interrupted {
-                    "interrupted"
-                } else {
-                    "completed"
-                };
-                self.end_execution(status, None).await;
-            }
-            "session.execution.interrupted" => self.end_execution("interrupted", None).await,
-            "session.execution.failed" => {
-                let failure = adapter::error_failure(&data["error"], None);
-                self.end_execution("failed", Some(failure)).await;
-            }
-            _ => {
-                if kind == "session.step.ended" || kind == "session.step.failed" {
-                    self.turn.window = self
-                        .session
-                        .window_of(&lock(&self.state).directory.clone(), &self.model_slug());
-                }
-                let events = self.turn.on_event(event);
-                self.emit(events);
-            }
-        }
-    }
-
-    fn model_slug(&self) -> String {
-        self.started.run["modelSelection"]["model"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
-    }
-
-    /// `forgetRequest`: the session leaves waiting once no request is open.
-    fn forget_request(&self, entry: &Pending) -> Vec<Event> {
-        let request_id = entry.request["id"].as_str().unwrap_or_default();
-        let removed = lock(&self.session.requests).remove(request_id).is_some();
-        let waiting = lock(&self.session.payload)["status"] == "waiting";
-        if removed && waiting && lock(&self.session.requests).is_empty() {
-            return self.session.set_status(
-                &self.turn.ctx.thread_id,
-                "running",
-                self.providers.engine(),
-            );
-        }
-        Vec::new()
-    }
-
-    /// Node persists session updates as they happen while the request waits in the run's commit
-    /// queue, so the waiting session lands ahead of the request.
-    fn show(&mut self, pending: Pending, events: Vec<Event>) {
-        lock(&self.session.requests).insert(
-            pending.request["id"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-            self.session_id(),
-        );
-        self.pending.push(pending);
-        let mut waiting =
-            self.session
-                .set_status(&self.turn.ctx.thread_id, "waiting", self.providers.engine());
-        waiting.extend(events);
-        self.emit(waiting);
-    }
-
-    /// `onPermissionAsked`.
-    fn on_permission(&mut self, data: &Value) {
-        let native_id = data["id"].as_str().unwrap_or_default().to_owned();
-        if self
-            .pending
-            .iter()
-            .any(|entry| entry.native_id == native_id)
-        {
-            return;
-        }
-        let action = data["action"].as_str().unwrap_or_default().to_owned();
-        let tool = data["source"]["id"]
-            .as_str()
-            .and_then(|id| self.turn.tool_name(id));
-        let strings = |value: &Value| -> Vec<String> {
-            value
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect()
+            payload["updatedAt"] = json!(now_iso());
+            payload.clone()
         };
-        let resources = strings(&data["resources"]);
-        let save = strings(&data["save"]);
-        let mut options = vec![
-            json!({"decision": "cancel", "label": "Cancel"}),
-            json!({"decision": "decline", "label": "Decline"}),
-        ];
-        if !save.is_empty() {
-            options.push(json!({"decision": "acceptForSession",
-                "label": adapter::session_grant_label(&action, &save)}));
-        }
-        options.push(json!({"decision": "accept", "label": "Approve"}));
-        let body = json!({
-            "type": "approval_request",
-            "requestKind": adapter::permission_kind(&action, tool.as_deref()),
-            "prompt": if resources.is_empty() { action.clone() } else { resources.join("\n") },
-            "options": options,
-        });
-        let (pending, events) = self.turn.show_request(
-            &self.session.provider_session_id,
-            "permission",
-            &native_id,
-            &action,
-            resources,
-            save,
-            Value::Null,
-            body,
-        );
-        self.show(pending, events);
+        self.publish(&payload).await;
     }
 
-    /// `onFormCreated`.
-    async fn on_form(&mut self, form: &Value) {
-        let native_id = form["id"].as_str().unwrap_or_default().to_owned();
-        if self
-            .pending
-            .iter()
-            .any(|entry| entry.native_id == native_id)
-        {
+    /// Writes a session record on every bound thread.
+    async fn publish(&self, payload: &Value) {
+        let Some(providers) = self.providers.upgrade() else {
             return;
+        };
+        let events: Vec<Event> = lock(&self.bound)
+            .iter()
+            .map(|bound| self.session_event(bound, payload))
+            .collect();
+        for event in events {
+            let _ = providers.engine().write(vec![event], Vec::new()).await;
         }
-        match adapter::form_questions(form) {
-            Ok(questions) => {
-                let (pending, events) = self.turn.show_request(
-                    &self.session.provider_session_id,
-                    "form",
-                    &native_id,
-                    "",
-                    Vec::new(),
-                    Vec::new(),
-                    form.clone(),
-                    json!({"type": "user_input_request", "questions": questions}),
-                );
-                self.show(pending, events);
-            }
-            Err(unsupported) => {
-                eprintln!("opencode: declined a form T3 Code cannot show ({unsupported})");
-                let session_id = self.session_id();
-                let cancelled = tokio::time::timeout(
-                    REQUEST_REPLY_TIMEOUT,
-                    self.session.conn.call(
-                        reqwest::Method::DELETE,
-                        &session_path(&session_id, &format!("/form/{native_id}")),
-                        &[],
-                        None,
-                    ),
-                )
-                .await;
-                if !matches!(cancelled, Ok(Ok(_))) {
-                    self.abandon().await;
-                    return;
+    }
+
+    /// A turn waits out a reconnect, and fails when the stream stays down.
+    async fn wait_for_stream(&self) -> Result<(), ProviderError> {
+        let mut lost = self.stream_lost.subscribe();
+        let live = tokio::time::timeout(RECONNECT_WAIT, lost.wait_for(|lost| !*lost)).await;
+        if matches!(live, Ok(Ok(_))) && !self.gone.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        Err(failed(STREAM_LOST.to_owned()))
+    }
+
+    /// Whether the stopped run a thread waits on still runs; it is interrupted again if so.
+    async fn still_stopping(&self, state: &Arc<Mutex<ThreadState>>) -> Result<bool, ProviderError> {
+        let session_id = lock(state).session_id.clone();
+        let active = tokio::time::timeout(INVENTORY_TIMEOUT, self.active_sessions())
+            .await
+            .map_err(|_| failed("OpenCode did not answer in time.".to_owned()))?
+            .map_err(|error| failed(error.message()))?;
+        if active.contains(&session_id) {
+            self.interrupt_native(&session_id, INTERRUPT_TIMEOUT).await;
+            return Ok(true);
+        }
+        lock(state).unsettled = false;
+        Ok(false)
+    }
+
+    /// The session status `failAll` leaves, on every bound thread.
+    async fn fail(&self, message: &str) {
+        let payload = {
+            let mut payload = lock(&self.payload);
+            payload["status"] = json!("error");
+            payload["lastError"] = json!(message);
+            payload["updatedAt"] = json!(now_iso());
+            payload.clone()
+        };
+        self.publish(&payload).await;
+    }
+
+    /// `client.session.active`: the sessions OpenCode runs right now.
+    async fn active_sessions(&self) -> Result<HashSet<String>, HttpError> {
+        let active = self.conn().get("/api/session/active", &[]).await?;
+        Ok(active["data"]
+            .as_object()
+            .or_else(|| active.as_object())
+            .map(|active| active.keys().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    /// A session's messages, newest first, down to `until`.
+    async fn history(
+        &self,
+        session_id: &str,
+        until: Option<&str>,
+    ) -> Result<Vec<Value>, HttpError> {
+        let path = session_path(session_id, "/message");
+        let mut messages = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = match &cursor {
+                None => {
+                    self.conn()
+                        .get(&path, &[("limit", "50"), ("order", "desc")])
+                        .await?
                 }
-                lock(&self.state).unsettled = true;
-                let failure = super::cursor_adapter::failure(
-                    &format!(
-                        "OpenCode asked for {unsupported}, which T3 Code can't show. The question was declined."
-                    ),
-                    "provider_error",
-                    None,
-                );
-                self.finish("failed", Some(failure)).await;
+                Some(cursor) => {
+                    self.conn()
+                        .get(&path, &[("limit", "50"), ("cursor", cursor)])
+                        .await?
+                }
+            };
+            let data = page["data"].as_array().cloned().unwrap_or_default();
+            let empty = data.is_empty();
+            for message in data {
+                let last = until.is_some_and(|until| message["id"] == until);
+                messages.push(message);
+                if last {
+                    return Ok(messages);
+                }
+            }
+            cursor = page["cursor"]["next"].as_str().map(str::to_owned);
+            if empty || cursor.is_none() {
+                return Ok(messages);
             }
         }
     }
 
-    /// `abandonRequest`.
-    async fn abandon(&mut self) {
-        eprintln!("opencode: could not answer a request; ending its turn");
-        lock(&self.state).unsettled = true;
-        let failure = super::cursor_adapter::failure(UNANSWERED, "provider_error", None);
-        self.finish("failed", Some(failure)).await;
-        let session_id = self.session_id();
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            self.session.conn.call(
+    /// `POST /interrupt`; `None` when OpenCode did not answer in time.
+    pub(super) async fn interrupt_native(
+        &self,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Option<Result<Value, HttpError>> {
+        tokio::time::timeout(
+            timeout,
+            self.conn().call(
                 reqwest::Method::POST,
-                &session_path(&session_id, "/interrupt"),
+                &session_path(session_id, "/interrupt"),
                 &[],
                 None,
             ),
         )
+        .await
+        .ok()
+    }
+
+    /// Whether the session is stopped, or gone, after an interrupt.
+    async fn reached(&self, session_id: &str) -> bool {
+        match self.interrupt_native(session_id, INTERRUPT_TIMEOUT).await {
+            Some(Ok(_)) => true,
+            Some(Err(error)) => error.tag() == Some("SessionNotFoundError"),
+            None => false,
+        }
+    }
+
+    /// Cancels a form; whether OpenCode took it. `message` lets a subagent's step go on.
+    pub(super) async fn cancel_form(
+        &self,
+        session_id: &str,
+        form_id: &str,
+        message: Option<&str>,
+    ) -> bool {
+        let body = message.map(|message| json!({"message": message}));
+        let cancelled = tokio::time::timeout(
+            REQUEST_REPLY_TIMEOUT,
+            self.conn().call(
+                reqwest::Method::DELETE,
+                &session_path(session_id, &format!("/form/{form_id}")),
+                &[],
+                body.as_ref(),
+            ),
+        )
         .await;
+        match cancelled {
+            Ok(Ok(_)) => true,
+            Ok(Err(error)) => request_gone(&error),
+            Err(_) => false,
+        }
+    }
+
+    /// `stopStrays`: children only a dropped wake knew.
+    async fn stop_strays(&self, session_id: &str) {
+        let strays = self.graph.lock().await.strays_of(session_id);
+        for child in strays {
+            if self.reached(&child).await {
+                self.graph.lock().await.forget_stray(&child);
+            }
+        }
+    }
+
+    /// `stopBackground`. Children are interrupted off the lock: a child that does not answer must
+    /// not hold up every event.
+    async fn stop_background(&self, providers: &Arc<Providers>, session_id: &str) {
+        let stop = {
+            let mut graph = self.graph.lock().await;
+            let stop = Box::pin(graph.begin_stop(self, session_id)).await;
+            graph.flush(providers).await;
+            stop
+        };
+        let mut unreached = HashSet::new();
+        let mut asked = HashSet::new();
+        for child in stop.children.iter().flat_map(|(_, children)| children) {
+            if asked.insert(child.clone()) && !self.reached(child).await {
+                unreached.insert(child.clone());
+            }
+        }
+        for caller in &stop.follow_ups {
+            self.interrupt_native(caller, INTERRUPT_TIMEOUT).await;
+        }
+        {
+            let mut graph = self.graph.lock().await;
+            Box::pin(graph.finish_stop(self, session_id, stop, &unreached)).await;
+            graph.flush(providers).await;
+        }
+        self.stop_strays(session_id).await;
+    }
+
+    /// `interruptTurn`. A user's Stop also ends the thread's background work.
+    async fn interrupt_turn(&self, provider_turn_id: &str) -> Result<(), String> {
+        let Some(providers) = self.providers.upgrade() else {
+            return Ok(());
+        };
+        let found = self.graph.lock().await.thread_of_turn(provider_turn_id);
+        let Some((session_id, active)) = found else {
+            return Ok(());
+        };
+        self.stop_background(&providers, &session_id).await;
+        let Some(turn_id) = active else {
+            return Ok(());
+        };
+        if !self
+            .graph
+            .lock()
+            .await
+            .set_interrupted(&session_id, turn_id, true)
+        {
+            return Ok(());
+        }
+        let reply = match self.interrupt_native(&session_id, INTERRUPT_TIMEOUT).await {
+            None => {
+                if self.graph.lock().await.active_turn(&session_id) != Some(turn_id) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "OpenCode did not confirm the interrupt of turn {provider_turn_id} in time."
+                ));
+            }
+            Some(Err(error)) => {
+                self.graph
+                    .lock()
+                    .await
+                    .set_interrupted(&session_id, turn_id, false);
+                return Err(error.message());
+            }
+            Some(Ok(reply)) => reply,
+        };
+        let stopped = reply["interrupted"]
+            .as_bool()
+            .or_else(|| reply["data"]["interrupted"].as_bool())
+            .unwrap_or(false);
+        let mut graph = self.graph.lock().await;
+        if stopped {
+            // Recovery may hold the terminal event behind a blocked history read.
+            if *self.stream_lost.borrow() && graph.active_turn(&session_id) == Some(turn_id) {
+                graph.mark_unsettled(&session_id);
+                Box::pin(graph.finish(self, &session_id, "interrupted", None, "reusable")).await;
+                graph.flush(&providers).await;
+            }
+            return Ok(());
+        }
+        let outcome = Box::pin(graph.interrupted(self, &session_id, turn_id)).await;
+        graph.flush(&providers).await;
+        drop(graph);
+        match outcome {
+            Interrupted::Done => Ok(()),
+            Interrupted::Retract => {
+                if let Some(state) = self.thread(&session_id) {
+                    cancel_stranded_steers(self, &state).await;
+                }
+                Ok(())
+            }
+            Interrupted::Idle => Err(format!(
+                "OpenCode session {session_id} had nothing running to stop"
+            )),
+        }
+    }
+
+    /// `skillsMentioned`: the `$skill` mentions OpenCode knows. A directory it is still scanning
+    /// lists none or some of its skills; its model list answers once the scan has ended.
+    async fn skills_mentioned(&self, directory: &str, text: &str) -> Vec<String> {
+        let mut mentioned: Vec<String> = Vec::new();
+        for (_, _, name) in super::cursor_skills::mentions(text) {
+            if !mentioned.contains(&name) {
+                mentioned.push(name);
+            }
+        }
+        if mentioned.is_empty() {
+            return mentioned;
+        }
+        let mut known = self.list_ids("/api/skill", directory, "id").await;
+        if mentioned.iter().any(|name| !known.contains(name)) {
+            self.read_models(directory).await;
+            known.extend(self.list_ids("/api/skill", directory, "id").await);
+        }
+        mentioned.retain(|name| known.contains(name));
+        mentioned
+    }
+
+    async fn list_ids(&self, path: &str, directory: &str, key: &str) -> HashSet<String> {
+        let listed = tokio::time::timeout(
+            INVENTORY_TIMEOUT,
+            self.conn().get(path, &location(directory)),
+        )
+        .await;
+        let Ok(Ok(listed)) = listed else {
+            return HashSet::new();
+        };
+        listed["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry[key].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// The prompt request's body.
+    async fn prompt_body(
+        &self,
+        id: &str,
+        text: &str,
+        attachments: &[Value],
+        directory: &str,
+        providers: &Providers,
+    ) -> Value {
+        let skills = self.skills_mentioned(directory, text).await;
+        let mut body = json!({"id": id});
+        body["text"] = json!(trim_message_text(&super::attachments::text_with_paths(
+            text,
+            attachments,
+            &providers.engine().config.attachments_dir(),
+        )));
+        let files = prompt_files(&self.conn(), attachments, providers);
+        if !files.is_empty() {
+            body["files"] = json!(files);
+        }
+        if !skills.is_empty() {
+            body["skills"] = skills.iter().map(|id| json!({"id": id})).collect();
+        }
+        body
+    }
+
+    /// `submit`.
+    async fn submit(self: &Arc<Self>, submission: &Submission) -> Result<(), HttpError> {
+        let Some(providers) = self.providers.upgrade() else {
+            return Ok(());
+        };
+        let (session_id, turn_id) = (submission.session_id.as_str(), submission.turn_id);
+        let text = submission.text.trim();
+        let bare = submission.attachments.is_empty();
+        if bare && text == "/compact" {
+            if !self.graph.lock().await.sending(session_id, turn_id) {
+                return Ok(());
+            }
+            let body = with_nulls(json!({"id": submission.prompt_id}), &["delivery"]);
+            self.conn()
+                .post(&session_path(session_id, "/compact"), &body)
+                .await?;
+            return Ok(());
+        }
+        if let Some((name, arguments)) = command_of(text).filter(|_| bare) {
+            let commands = self
+                .list_ids("/api/command", &submission.directory, "name")
+                .await;
+            if commands.contains(name) {
+                return self
+                    .submit_command(&providers, submission, name, arguments)
+                    .await;
+            }
+        }
+        let body = self
+            .prompt_body(
+                &submission.prompt_id,
+                &submission.text,
+                &submission.attachments,
+                &submission.directory,
+                &providers,
+            )
+            .await;
+        if !self.graph.lock().await.sending(session_id, turn_id) {
+            return Ok(());
+        }
+        self.conn()
+            .post(
+                &session_path(session_id, "/prompt"),
+                &with_nulls(body, &["delivery", "resume"]),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// A `/command`: its request takes no prompt id, so the history before it marks its place, and
+    /// it answers only once the whole execution ended.
+    async fn submit_command(
+        self: &Arc<Self>,
+        providers: &Arc<Providers>,
+        submission: &Submission,
+        name: &str,
+        arguments: &str,
+    ) -> Result<(), HttpError> {
+        let (session_id, turn_id) = (submission.session_id.as_str(), submission.turn_id);
+        let messages = session_path(session_id, "/message");
+        let newest = self
+            .conn()
+            .get(&messages, &[("limit", "1"), ("order", "desc")])
+            .await?;
+        let before = newest["data"][0]["id"].as_str().map(str::to_owned);
+        let started = {
+            let mut graph = self.graph.lock().await;
+            if !graph.sending(session_id, turn_id) {
+                return Ok(());
+            }
+            graph.command_boundary(
+                session_id,
+                turn_id,
+                before.clone(),
+                newest["cursor"]["previous"].as_str(),
+            );
+            graph.watch_start(session_id)
+        };
+        let conn = self.conn();
+        let path = session_path(session_id, "/command");
+        let body = with_nulls(json!({"name": name, "text": arguments}), &["delivery"]);
+        let mut reply = tokio::spawn(async move { conn.post(&path, &body).await });
+        tokio::select! {
+            answer = &mut reply => {
+                answer.map_err(|_| HttpError { status: 0, body: Value::Null })??;
+            }
+            // Once started, the execution's events own the turn.
+            Ok(()) = started => return Ok(()),
+        }
+        // A command that never prompts the model starts no execution, so no event ends its turn.
+        if !self.graph.lock().await.command_idle(session_id, turn_id) {
+            return Ok(());
+        }
+        let active = tokio::time::timeout(INVENTORY_TIMEOUT, self.active_sessions()).await;
+        let Ok(Ok(active)) = active else {
+            self.settle_unchecked(providers, submission).await;
+            return Ok(());
+        };
+        if active.contains(session_id) {
+            return Ok(());
+        }
+        let ran = tokio::time::timeout(
+            INVENTORY_TIMEOUT,
+            self.ran_since(session_id, before.as_deref()),
+        )
+        .await;
+        let Ok(Ok(ran)) = ran else {
+            self.settle_unchecked(providers, submission).await;
+            return Ok(());
+        };
+        if ran {
+            return Ok(());
+        }
+        let mut graph = self.graph.lock().await;
+        if graph.command_idle(session_id, turn_id) {
+            let interrupted = graph
+                .turn_mut(session_id, turn_id)
+                .is_some_and(|turn| turn.interrupted);
+            let status = if interrupted {
+                "interrupted"
+            } else {
+                "completed"
+            };
+            Box::pin(graph.end_execution(self, session_id, (status.to_owned(), None))).await;
+            graph.flush(providers).await;
+        }
+        Ok(())
+    }
+
+    /// Whether an execution left anything in the history after `before`.
+    async fn ran_since(&self, session_id: &str, before: Option<&str>) -> Result<bool, HttpError> {
+        let path = session_path(session_id, "/message");
+        let mut cursor: Option<String> = None;
+        loop {
+            let query = match &cursor {
+                None => ("order", "desc"),
+                Some(cursor) => ("cursor", cursor.as_str()),
+            };
+            let page = self.conn().get(&path, &[("limit", "1"), query]).await?;
+            let Some(message) = page["data"].get(0) else {
+                return Ok(false);
+            };
+            if before.is_some_and(|before| message["id"] == before) {
+                return Ok(false);
+            }
+            if matches!(
+                message["type"].as_str(),
+                Some("user" | "assistant" | "idle")
+            ) {
+                return Ok(true);
+            }
+            cursor = page["cursor"]["next"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// A command whose outcome is unknown fails visibly; the next turn checks again.
+    async fn settle_unchecked(&self, providers: &Arc<Providers>, submission: &Submission) {
+        eprintln!("opencode: could not check whether a command ran");
+        let session_id = submission.session_id.as_str();
+        let mut graph = self.graph.lock().await;
+        if !graph.command_idle(session_id, submission.turn_id)
+            || graph.holds_end(submission.turn_id)
+        {
+            return;
+        }
+        graph.mark_unsettled(session_id);
+        let interrupted = graph
+            .turn_mut(session_id, submission.turn_id)
+            .is_some_and(|turn| turn.interrupted);
+        let (status, failure) = if interrupted {
+            ("interrupted", None)
+        } else {
+            let failure = super::cursor_adapter::failure(
+                "T3 Code couldn't confirm how the OpenCode command ended.",
+                "provider_error",
+                None,
+            );
+            ("failed", Some(failure))
+        };
+        Box::pin(graph.finish(self, session_id, status, failure, "reusable")).await;
+        graph.flush(providers).await;
+    }
+
+    /// The prompt never reached OpenCode, or OpenCode refused it.
+    async fn submit_failed(&self, submission: &Submission, error: &HttpError) {
+        let Some(providers) = self.providers.upgrade() else {
+            return;
+        };
+        let session_id = submission.session_id.as_str();
+        let mut graph = self.graph.lock().await;
+        if graph.active_turn(session_id) != Some(submission.turn_id) {
+            return;
+        }
+        if error.tag() == Some("SessionNotFoundError") {
+            let failure = super::cursor_adapter::failure(SESSION_GONE, "provider_error", None);
+            Box::pin(graph.finish(self, session_id, "failed", Some(failure), "broken")).await;
+            graph.flush(&providers).await;
+            graph.unload(session_id);
+            drop(graph);
+            lock(&self.threads).remove(session_id);
+            return;
+        }
+        if !CLEAR_PROMPT_REJECTIONS.contains(&error.tag().unwrap_or_default()) {
+            graph.mark_unsettled(session_id);
+        }
+        // `makeProviderFailure({ cause })`: none of the client's errors carry curated text.
+        let failure = super::cursor_adapter::failure("", "provider_error", None);
+        Box::pin(graph.finish(self, session_id, "failed", Some(failure), "reusable")).await;
+        graph.flush(&providers).await;
+    }
+
+    /// `steerTurn`.
+    async fn steer_turn(
+        &self,
+        provider_turn_id: &str,
+        message: &super::SteerMessage,
+    ) -> Result<(), String> {
+        let not_active = || format!("OpenCode turn {provider_turn_id} is not active");
+        let providers = self.providers.upgrade().ok_or_else(not_active)?;
+        let steer = self
+            .graph
+            .lock()
+            .await
+            .begin_steer(provider_turn_id, &message.message_id)
+            .ok_or_else(not_active)?;
+        if !steer.fresh {
+            return Ok(());
+        }
+        let mut body = self
+            .prompt_body(
+                &steer.inbox_id,
+                &message.text,
+                &message.attachments,
+                &steer.directory,
+                &providers,
+            )
+            .await;
+        body["delivery"] = json!("steer");
+        {
+            let mut graph = self.graph.lock().await;
+            if !graph.steerable(&steer) {
+                Box::pin(graph.drop_steer(self, &steer, false)).await;
+                graph.flush(&providers).await;
+                return Err(not_active());
+            }
+        }
+        let sent = self
+            .conn()
+            .post(
+                &session_path(&steer.session_id, "/prompt"),
+                &with_nulls(body, &["resume"]),
+            )
+            .await;
+        let Err(error) = sent else {
+            return Ok(());
+        };
+        let stranded = !CLEAR_PROMPT_REJECTIONS.contains(&error.tag().unwrap_or_default());
+        let mut graph = self.graph.lock().await;
+        Box::pin(graph.drop_steer(self, &steer, stranded)).await;
+        graph.flush(&providers).await;
+        Err(error.message())
     }
 
     /// `respondToRuntimeRequest`.
     async fn respond(
-        &mut self,
+        &self,
         request_id: &str,
         decision: Option<&str>,
         answers: Option<&Map<String, Value>>,
     ) -> Result<(), String> {
-        let Some(index) = self
-            .pending
-            .iter()
-            .position(|entry| entry.request["id"] == request_id && !entry.answering)
-        else {
-            return Err(format!("No pending OpenCode request {request_id}"));
+        let no_request = || format!("No pending OpenCode request {request_id}");
+        let providers = self.providers.upgrade().ok_or_else(no_request)?;
+        let (entry, asker_id, asker, subagent, modes) = {
+            let mut graph = self.graph.lock().await;
+            let entry = graph
+                .pending
+                .iter_mut()
+                .find(|entry| entry.request["id"] == request_id && !entry.answering)
+                .ok_or_else(no_request)?;
+            if entry.native_type == "permission" && decision.is_none() {
+                return Err(format!(
+                    "OpenCode approval request {request_id} requires a decision"
+                ));
+            }
+            entry.answering = true;
+            let entry = entry.clone();
+            let (asker_id, asker, subagent) = graph.asker(&entry).ok_or_else(no_request)?;
+            let modes = graph.modes_above(&asker_id);
+            (entry, asker_id, asker, subagent, modes)
         };
-        let permission = self.pending[index].native_type == "permission";
-        if permission && decision.is_none() {
-            return Err(format!(
-                "OpenCode approval request {request_id} requires a decision"
-            ));
-        }
-        self.pending[index].answering = true;
-        let entry = self.pending[index].clone();
-        let session_id = self.session_id();
+        let permission = entry.native_type == "permission";
+        let session_id = entry.session_id.as_str();
         if permission && matches!(decision, Some("acceptForSession" | "acceptAlways")) {
             {
-                let mut state = lock(&self.state);
+                let mut state = lock(&asker);
                 for resource in &entry.save {
                     let known = state.grants.iter().any(|grant| {
                         grant["action"] == entry.action.as_str()
@@ -2121,29 +3158,15 @@ impl TurnRunner {
                     }
                 }
             }
-            let (runtime, interaction) = (
-                self.started.attempt["startedModes"]["runtimeMode"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-                self.started.attempt["startedModes"]["interactionMode"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-            );
-            if let Err(error) = self
-                .session
-                .write_rules(&self.state, &runtime, &interaction)
-                .await
-            {
+            if let Err(error) = self.write_rules(&asker, &modes.0, &modes.1).await {
                 eprintln!("opencode: could not save a session grant: {error}");
             }
         }
         if permission && decision == Some("decline") {
             let _ = tokio::time::timeout(
                 REQUEST_REPLY_TIMEOUT,
-                self.session.conn.post(
-                    &session_path(&session_id, "/synthetic"),
+                self.conn().post(
+                    &session_path(session_id, "/synthetic"),
                     &with_nulls(
                         json!({"text": adapter::declined_note(&entry.action, &entry.resources),
                             "delivery": "steer", "resume": false}),
@@ -2153,20 +3176,13 @@ impl TurnRunner {
             )
             .await;
         }
-        let has_form_answer = answers.is_some() && !matches!(decision, Some("decline" | "cancel"));
-        let gone = |error: &HttpError| {
-            matches!(
-                error.tag(),
-                Some(
-                    "PermissionNotFoundError"
-                        | "SessionNotFoundError"
-                        | "FormNotFoundError"
-                        | "FormAlreadySettledError"
-                )
-            )
-        };
-        let delivery = async {
-            if permission {
+        let answer = answers.filter(|_| !matches!(decision, Some("decline" | "cancel")));
+        let delivered = if !permission && answer.is_none() {
+            // Without a message OpenCode aborts the step, and a background subagent never reports.
+            self.cancel_form(session_id, &entry.native_id, subagent.then_some(DISMISSED))
+                .await
+        } else {
+            let (path, body) = if permission {
                 let approves = matches!(
                     decision,
                     Some("accept" | "acceptForSession" | "acceptAlways")
@@ -2177,267 +3193,51 @@ impl TurnRunner {
                 } else {
                     Value::Null
                 };
-                self.session
-                    .conn
-                    .post(
-                        &session_path(
-                            &session_id,
-                            &format!("/permission/{}/reply", entry.native_id),
-                        ),
-                        &body,
-                    )
-                    .await
-            } else if has_form_answer {
-                let answer = adapter::form_answer(&entry.form, answers.unwrap_or(&Map::new()));
-                self.session
-                    .conn
-                    .post(
-                        &session_path(&session_id, &format!("/form/{}/reply", entry.native_id)),
-                        &json!({"answer": answer}),
-                    )
-                    .await
+                (format!("/permission/{}/reply", entry.native_id), body)
             } else {
-                self.session
-                    .conn
-                    .call(
-                        reqwest::Method::DELETE,
-                        &session_path(&session_id, &format!("/form/{}", entry.native_id)),
-                        &[],
-                        None,
-                    )
-                    .await
+                let answer = adapter::form_answer(&entry.form, answer.unwrap_or(&Map::new()));
+                (
+                    format!("/form/{}/reply", entry.native_id),
+                    json!({"answer": answer}),
+                )
+            };
+            let sent = tokio::time::timeout(
+                REQUEST_REPLY_TIMEOUT,
+                self.conn().post(&session_path(session_id, &path), &body),
+            )
+            .await;
+            match sent {
+                Ok(Ok(_)) => true,
+                Ok(Err(error)) => request_gone(&error),
+                Err(_) => false,
             }
         };
-        let delivered = match tokio::time::timeout(REQUEST_REPLY_TIMEOUT, delivery).await {
-            Ok(Ok(_)) => true,
-            Ok(Err(error)) => gone(&error),
-            Err(_) => false,
-        };
-        if let Some(index) = self
-            .pending
-            .iter()
-            .position(|candidate| candidate.request["id"] == request_id)
-        {
-            self.pending.remove(index);
-        }
-        let events = self.forget_request(&entry);
-        self.emit(events);
+        let mut graph = self.graph.lock().await;
+        graph.forget_request(self, &entry.native_id);
         if !delivered {
-            self.abandon().await;
-            if !permission && has_form_answer {
-                return Err(format!(
-                    "Failed to respond to OpenCode request {request_id}."
-                ));
-            }
+            Box::pin(graph.abandon(self, &asker_id)).await;
+        }
+        graph.flush(&providers).await;
+        if !delivered && !permission && answer.is_some() {
+            return Err(format!(
+                "Failed to respond to OpenCode request {request_id}."
+            ));
         }
         Ok(())
     }
+}
 
-    /// `steerTurn`.
-    async fn steer(
-        &mut self,
-        message_id: &str,
-        text: &str,
-        attachments: &[Value],
-    ) -> Result<(), String> {
-        let not_active = || {
-            format!(
-                "OpenCode turn {} is not active",
-                self.turn.provider_turn_id()
-            )
-        };
-        if self.turn.interrupted || self.done {
-            return Err(not_active());
-        }
-        let session_id = self.session_id();
-        let inbox_id = format!("msg_t3_steer_{session_id}:{message_id}");
-        if self.settled_inbox.contains(&inbox_id) {
-            return Ok(());
-        }
-        self.steers.insert(inbox_id.clone());
-        lock(&self.state)
-            .stranded_steers
-            .retain(|id| *id != inbox_id);
-        let mut body = json!({"id": inbox_id});
-        body["text"] = json!(trim_message_text(&super::attachments::text_with_paths(
-            text,
-            attachments,
-            &self.providers.engine().config.attachments_dir(),
-        )));
-        let files = prompt_files(&self.session.conn, attachments, &self.providers);
-        if !files.is_empty() {
-            body["files"] = json!(files);
-        }
-        body["delivery"] = json!("steer");
-        let body = with_nulls(body, &["resume"]);
-        match self
-            .session
-            .conn
-            .post(&session_path(&session_id, "/prompt"), &body)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                self.steers.remove(&inbox_id);
-                lock(&self.state).stranded_steers.push(inbox_id);
-                self.end_if_settled().await;
-                Err(error.message())
-            }
-        }
-    }
-
-    /// `interruptTurn`.
-    async fn interrupt(&mut self) -> Result<(), String> {
-        if self.done {
-            return Ok(());
-        }
-        self.turn.interrupted = true;
-        let session_id = self.session_id();
-        let reply = tokio::time::timeout(
-            INTERRUPT_TIMEOUT,
-            self.session.conn.call(
-                reqwest::Method::POST,
-                &session_path(&session_id, "/interrupt"),
-                &[],
-                None,
-            ),
+/// `permissionGone` / `formGone`: nothing is left to answer.
+fn request_gone(error: &HttpError) -> bool {
+    matches!(
+        error.tag(),
+        Some(
+            "PermissionNotFoundError"
+                | "SessionNotFoundError"
+                | "FormNotFoundError"
+                | "FormAlreadySettledError"
         )
-        .await;
-        let reply = match reply {
-            Err(_) => {
-                return Err(format!(
-                    "OpenCode did not confirm the interrupt of turn {} in time.",
-                    self.turn.provider_turn_id()
-                ));
-            }
-            Ok(Err(error)) => {
-                self.turn.interrupted = false;
-                return Err(error.message());
-            }
-            Ok(Ok(reply)) => reply,
-        };
-        let interrupted = reply["interrupted"]
-            .as_bool()
-            .or_else(|| reply["data"]["interrupted"].as_bool())
-            .unwrap_or(false);
-        if interrupted || self.done {
-            return Ok(());
-        }
-        if self.held_end.is_some() {
-            lock(&self.state).unsettled = true;
-            self.finish("interrupted", None).await;
-            cancel_stranded_steers(&self.session, &self.state).await;
-            return Ok(());
-        }
-        if self.turn.unsent {
-            self.finish("interrupted", None).await;
-            return Ok(());
-        }
-        self.turn.interrupted = false;
-        Err(format!(
-            "OpenCode session {session_id} had nothing running to stop"
-        ))
-    }
-
-    /// `endExecution`: a pending steer starts another execution that owns this turn.
-    async fn end_execution(&mut self, status: &str, failure: Option<Value>) {
-        if status == "completed" && !self.steers.is_empty() {
-            self.held_end = Some((status.to_owned(), failure));
-            return;
-        }
-        self.finish(status, failure).await;
-    }
-
-    /// `endIfSettled`.
-    async fn end_if_settled(&mut self) {
-        if self.steers.is_empty()
-            && let Some((status, failure)) = self.held_end.take()
-        {
-            self.finish(&status, failure).await;
-        }
-    }
-
-    async fn finish(&mut self, status: &str, failure: Option<Value>) {
-        self.finish_with(status, failure, "reusable").await;
-    }
-
-    /// `finishTurn`.
-    async fn finish_with(&mut self, status: &str, failure: Option<Value>, disposition: &str) {
-        if self.done {
-            return;
-        }
-        self.done = true;
-        let prompt_dropped = status == "interrupted" && self.turn.unsent;
-        let mut events = Vec::new();
-        {
-            let mut state = lock(&self.state);
-            state.active = None;
-            state.stranded_steers.extend(self.steers.drain());
-        }
-        for entry in std::mem::take(&mut self.pending) {
-            let request_id = entry.request["id"].as_str().unwrap_or_default().to_owned();
-            lock(&self.session.requests).remove(&request_id);
-            events.extend(self.turn.settle_request(&entry, "cancelled"));
-        }
-        let window = self
-            .session
-            .window_of(&lock(&self.state).directory.clone(), &self.model_slug());
-        if window.is_some() {
-            self.turn.window = window;
-        }
-        let (closing, terminal) = self.turn.finish(status, failure.as_ref(), prompt_dropped);
-        events.extend(closing);
-        let engine = self.providers.engine().clone();
-        // Node persists the session update as it happens, ahead of the burst still queued for the
-        // run, so it lands before this finish's other events.
-        let mut events: Vec<Event> = self
-            .session
-            .set_status(
-                &self.turn.ctx.thread_id,
-                self.session.idle_status(),
-                &engine,
-            )
-            .into_iter()
-            .chain(events)
-            .collect();
-        events.push(terminal);
-        let mut thread = self.thread.clone();
-        thread["status"] = json!(if disposition == "broken" {
-            "error"
-        } else {
-            "idle"
-        });
-        thread["updatedAt"] = json!(now_iso());
-        let thread = canonical_provider_thread(thread);
-        events.push(self.turn.event(
-            "provider-thread.updated",
-            &self.turn.ctx.root_node_id,
-            thread.clone(),
-        ));
-        if let Some(failure) = &failure {
-            events.push(self.turn.failure_item(failure));
-        }
-        if failure
-            .as_ref()
-            .is_some_and(|failure| failure["class"] == "usage_limit")
-        {
-            let status = self.providers.status.clone();
-            let instance_id = self.started.instance_id.clone();
-            tokio::spawn(async move { status.refresh_usage(&instance_id).await });
-        }
-        let Some(writer) = self.writer.take() else {
-            return;
-        };
-        writer.emit(events);
-        let mut started = self.started.clone();
-        started.provider_thread = thread;
-        if self.stop_seen || run_settled(&engine, &started.run_id).await {
-            writer.finish(Vec::new(), Vec::new()).await;
-        } else {
-            let terminal = finalize(&engine, &started, status, Vec::new()).await;
-            writer.finish(terminal, checkpoint_effects(&started)).await;
-        }
-    }
+    )
 }
 
 #[cfg(test)]

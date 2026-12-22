@@ -16,6 +16,8 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 
 use super::child::{GroupChild, next_line};
 
+const READ_FAILED: &str = "Pi RPC read failed: pi process closed stdout.";
+
 /// `TERMINATION_GRACE`: SIGTERM to the group, then SIGKILL.
 const TERMINATION_GRACE: Duration = Duration::from_secs(1);
 /// `PI_ERROR_DETAIL_MAX_CHARS`.
@@ -108,7 +110,7 @@ impl PiClient {
                 let _ = tx.send(record);
             }
             for (_, waiter) in super::lock(&reader_waiters).drain() {
-                let _ = waiter.send(Err("Pi RPC read failed: the process exited.".into()));
+                let _ = waiter.send(Err(READ_FAILED.into()));
             }
         });
         Ok((
@@ -149,9 +151,13 @@ impl PiClient {
         }
         let operation = record["type"].as_str().unwrap_or("request").to_owned();
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(result)) => {
-                result.map_err(|detail| format!("Pi RPC {operation} failed: {detail}"))
-            }
+            Ok(Ok(result)) => result.map_err(|detail| {
+                if detail == READ_FAILED {
+                    detail
+                } else {
+                    format!("Pi RPC {operation} failed: {detail}")
+                }
+            }),
             Ok(Err(_)) => Err(format!("Pi RPC {operation} failed: the process exited.")),
             Err(_) => {
                 super::lock(&self.waiters).remove(&id);
@@ -161,6 +167,17 @@ impl PiClient {
                 ))
             }
         }
+    }
+
+    /// Whether Pi's process ended, waiting briefly: its output closes before it does.
+    pub async fn exited(&self) -> bool {
+        for _ in 0..50 {
+            if !matches!(self.child.lock().await.inner().try_wait(), Ok(None)) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
     }
 
     /// SIGTERM to the group, a short grace, then SIGKILL.

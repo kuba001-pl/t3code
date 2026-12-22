@@ -400,7 +400,7 @@ fn is_amount(text: &str) -> bool {
 }
 
 /// Each `$name` mention: (start of the currency sign, end of the name, name).
-fn mentions(text: &str) -> Vec<(usize, usize, String)> {
+pub(super) fn mentions(text: &str) -> Vec<(usize, usize, String)> {
     let mut found = Vec::new();
     for (at, c) in text.char_indices() {
         if !is_currency(c) {

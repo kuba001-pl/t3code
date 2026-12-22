@@ -1,6 +1,7 @@
 //! The orchestration service the RPC layer calls: launch a thread, dispatch a command, mutate
 //! projects. Commands on one thread are serialized; their effects run on the worker.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -421,7 +422,12 @@ impl Orchestrator {
             kind.as_str(),
             "thread.pull-request-watch.sync" | "link_request.record"
         ) && payload.get("wake").is_some();
-        let live = if kind == "queued-message.promote-to-steer" || continuation.is_some() || wakes {
+        let live = if matches!(
+            kind.as_str(),
+            "queued-message.promote-to-steer" | "thread.stop"
+        ) || continuation.is_some()
+            || wakes
+        {
             self.providers.live_session_ids().await
         } else {
             Vec::new()
@@ -475,6 +481,7 @@ impl Orchestrator {
                         cmd.thread_id,
                         cmd.str("reason"),
                         cmd.bool("stopDelegatedTasks"),
+                        &live.iter().cloned().collect(),
                     ),
                     "queued-message.promote-to-steer" => super::steer::decide_promote(
                         connection,
@@ -1154,6 +1161,12 @@ impl Orchestrator {
                 reason,
                 hold_queue,
             } => {
+                let live: HashSet<String> = self
+                    .providers
+                    .live_session_ids()
+                    .await
+                    .into_iter()
+                    .collect();
                 self.engine
                     .command(owned, move |connection| {
                         let mut plan = commands::decide_interrupt(
@@ -1162,6 +1175,7 @@ impl Orchestrator {
                             &thread_id,
                             Some(&run_id),
                             reason.as_deref(),
+                            Some(&live),
                             hold_queue == Some(true),
                         )?;
                         // Only the Stop button (`holdQueue`) holds the queue and, after the
@@ -1179,6 +1193,12 @@ impl Orchestrator {
                 thread_id,
                 reason,
             } => {
+                let live: HashSet<String> = self
+                    .providers
+                    .live_session_ids()
+                    .await
+                    .into_iter()
+                    .collect();
                 self.engine
                     .command(owned, move |connection| {
                         let mut plan = commands::decide_interrupt(
@@ -1187,6 +1207,7 @@ impl Orchestrator {
                             &thread_id,
                             None,
                             reason.as_deref(),
+                            Some(&live),
                             true,
                         )?;
                         // `dispatchThreadStop` interrupts with `holdQueue` and stops delegated

@@ -13,6 +13,9 @@ use serde_json::{Map, Value, json};
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
 use crate::provider::acp_adapter::with_plan_step_durations;
+use crate::provider::claude_tools::{
+    self, ToolOutput, classify, is_result_error, non_execution_kind, result_entries,
+};
 use crate::time::now_iso;
 
 pub const DRIVER: &str = "claudeAgent";
@@ -76,10 +79,27 @@ pub(crate) struct Tool {
     pub(crate) completed: bool,
     /// `mcpToolPresentation`: `title`, `toolIcon` and `toolSource` for an MCP tool.
     pub(crate) presentation: Value,
-    /// `claudeNativeToolOutputValue` for a dynamic tool's result.
-    pub(crate) output_value: Option<Value>,
+    pub(crate) output: ToolOutput,
+    /// `toolNonExecutionKind`: why Claude says the call never ran.
+    pub(crate) non_execution_kind: Option<String>,
     /// The child thread and its root node, for a subagent's call (no run of its own).
     pub(crate) child: Option<(String, String)>,
+}
+
+impl Tool {
+    /// A call only its result announced.
+    fn unannounced(block: &Value) -> Self {
+        Self {
+            name: claude_tools::name_from_result(block),
+            input: json!({}),
+            started_at: now_iso(),
+            completed: false,
+            presentation: json!({}),
+            output: ToolOutput::default(),
+            non_execution_kind: None,
+            child: None,
+        }
+    }
 }
 
 /// `jsonStringifyForTool`.
@@ -159,6 +179,11 @@ pub struct ClaudeTurn {
     steered_segments: Vec<Value>,
     /// Their ledger growth (`steeredLedgerUsage`); unknown once one segment's is.
     steered_ledger: Option<(i64, i64)>,
+    pub(crate) outcome: super::claude_outcome::Outcome,
+    /// Text still open is being cut off, not finished (`cutOffStreamedText`).
+    cutting_off: bool,
+    /// The last root reply's segment (`assistant.lastReply`).
+    last_reply: Option<String>,
 }
 
 struct StreamUsage {
@@ -458,7 +483,7 @@ fn merge_stream_usage(current: &Value, delta: &Value) -> Value {
     merged
 }
 
-fn native_ref(native_id: &str, strength: &str) -> Value {
+pub(crate) fn native_ref(native_id: &str, strength: &str) -> Value {
     json!({"driver": DRIVER, "nativeId": native_id, "strength": strength})
 }
 
@@ -478,17 +503,6 @@ fn message_id(native_id: &str) -> String {
         "message:provider:{DRIVER}:native-item:{}",
         ids::enc(native_id)
     )
-}
-
-/// `CLAUDE_KNOWN_TOOL_CLASSIFICATIONS`: item type and approval kind per native tool.
-pub fn classify(tool: &str) -> (&'static str, &'static str) {
-    match tool.to_lowercase().as_str() {
-        "bash" => ("command_execution", "command"),
-        "edit" | "multiedit" | "notebookedit" | "write" => ("file_change", "file-change"),
-        "glob" | "grep" | "ls" | "read" => ("dynamic_tool", "file-read"),
-        "webfetch" | "websearch" => ("web_search", "command"),
-        _ => ("dynamic_tool", "command"),
-    }
 }
 
 /// `normalizeMcpText`.
@@ -562,13 +576,18 @@ pub(crate) fn mcp_tool_presentation(tool_name: Option<&str>, meta: &Value) -> Va
     presentation
 }
 
+/// `isClaudeToolUseContentBlock`: `tool_use`, and the calls Anthropic's API runs itself.
+fn is_tool_use(block: &Value) -> bool {
+    block["id"].is_string() && block["name"].is_string() && !block["input"].is_null()
+}
+
 /// `claudeToolPresentationsFromAssistantMessage`: `tool_use_meta` by tool use id.
 fn tool_presentations(frame: &Value) -> HashMap<String, Value> {
     let names: HashMap<&str, String> = frame["message"]["content"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|block| block["type"] == "tool_use")
+        .filter(|block| is_tool_use(block))
         .filter_map(|block| {
             Some((
                 block["id"].as_str()?,
@@ -589,54 +608,6 @@ fn tool_presentations(frame: &Value) -> HashMap<String, Value> {
             Some((id, presentation))
         })
         .collect()
-}
-
-/// `claudeNativeToolOutputValue`: the structured `tool_use_result` when there is one (MCP's
-/// `content` beside it only when that carries images), else the result block's content.
-fn native_output_value(structured: Option<&Value>, content: &Value) -> Option<Value> {
-    let Some(structured) = structured else {
-        return (!content.is_null()).then(|| content.clone());
-    };
-    let empty = match structured {
-        Value::Object(map) => map.is_empty(),
-        Value::Array(items) => items.is_empty(),
-        _ => false,
-    };
-    if empty {
-        return (!content.is_null()).then(|| content.clone());
-    }
-    let has_images = content
-        .as_array()
-        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"));
-    Some(if has_images {
-        json!({"content": content, "structuredContent": structured})
-    } else {
-        structured.clone()
-    })
-}
-
-/// Node's `text.slice(0, units)` without the lone high surrogate a split pair leaves.
-fn utf16_prefix(text: &str, units: usize) -> &str {
-    let mut used = 0;
-    for (index, character) in text.char_indices() {
-        used += character.len_utf16();
-        if used > units {
-            return &text[..index];
-        }
-    }
-    text
-}
-
-fn tool_result_text(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|part| part["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
 }
 
 impl ClaudeTurn {
@@ -673,6 +644,9 @@ impl ClaudeTurn {
             settled: false,
             steered_segments: Vec::new(),
             steered_ledger: Some((0, 0)),
+            outcome: super::claude_outcome::Outcome::default(),
+            cutting_off: false,
+            last_reply: None,
         }
     }
 
@@ -682,6 +656,22 @@ impl ClaudeTurn {
             .node(node)
             .driver(Some(DRIVER))
             .instance(Some(&self.ctx.instance_id))
+    }
+
+    /// The thread showing an open command, whose live output can be followed.
+    pub(crate) fn command_thread(&self, tool_use_id: &str) -> Option<String> {
+        let tool = self.tools.get(tool_use_id)?;
+        (!tool.completed && classify(&tool.name).0 == "command_execution").then(|| {
+            tool.child
+                .as_ref()
+                .map_or_else(|| self.ctx.thread_id.clone(), |(thread, _)| thread.clone())
+        })
+    }
+
+    pub(crate) fn runs_in_subagent(&self, tool_use_id: &str) -> bool {
+        self.tools
+            .get(tool_use_id)
+            .is_some_and(|tool| tool.child.is_some())
     }
 
     pub fn provider_turn(&self) -> Value {
@@ -754,10 +744,6 @@ impl ClaudeTurn {
     /// Routes one stream-json message, replaying the subagent frames its task releases
     /// (`routeSdkMessage`).
     pub fn on_message(&mut self, message: &Value) -> Vec<Event> {
-        // Stop cuts the stream off: frames the CLI sends while closing are not the turn's.
-        if self.interrupted {
-            return Vec::new();
-        }
         self.subagents.note_nested(message);
         // The next tool round's request carries every notice held so far.
         if !self.settled
@@ -809,6 +795,14 @@ impl ClaudeTurn {
     }
 
     fn route_frame(&mut self, message: &Value, replayed: bool) -> Vec<Event> {
+        if message["type"] == super::claude_transcripts::EFFORT_FRAME {
+            return self.on_followed_effort(message);
+        }
+        if !self.settled
+            && let Some(events) = self.on_condition(message)
+        {
+            return events;
+        }
         if message["type"] == "system" {
             match message["subtype"].as_str() {
                 Some("background_tasks_changed") => return self.on_roster_frame(message),
@@ -859,16 +853,27 @@ impl ClaudeTurn {
                 if let Some(uuid) = message["uuid"].as_str() {
                     self.native_message_cursor = Some(uuid.to_owned());
                 }
+                self.note_assistant_error(message);
+                let mut events = if message["message"]["model"] == "<synthetic>" {
+                    Vec::new()
+                } else {
+                    self.retry_recovered()
+                };
+                let text = root_text(&message["message"]);
+                if self.is_command_echo(message, &text) {
+                    return events;
+                }
                 let presentations = tool_presentations(message);
-                self.on_assistant(
+                events.extend(self.on_assistant(
                     &message["message"],
                     message["uuid"].as_str(),
                     &presentations,
-                )
+                ));
+                // Tools Anthropic's API runs report in the reply itself.
+                events.extend(self.on_results(message));
+                events
             }
-            Some("user") if message["parent_tool_use_id"].is_null() => {
-                self.on_user(&message["message"], &message["tool_use_result"])
-            }
+            Some("user") if message["parent_tool_use_id"].is_null() => self.on_results(message),
             _ => Vec::new(),
         }
     }
@@ -882,7 +887,7 @@ impl ClaudeTurn {
             .unwrap_or_default();
         if message["type"] == "assistant" {
             let presentations = tool_presentations(message);
-            for block in content.iter().filter(|block| block["type"] == "tool_use") {
+            for block in content.iter().filter(|block| is_tool_use(block)) {
                 let id = block["id"].as_str().unwrap_or_default().to_owned();
                 let name = block["name"].as_str().unwrap_or_default().to_owned();
                 if name == "Agent" {
@@ -901,54 +906,36 @@ impl ClaudeTurn {
                     started_at: now_iso(),
                     completed: false,
                     presentation,
-                    output_value: None,
+                    output: ToolOutput::default(),
+                    non_execution_kind: None,
                     child: None,
                 };
                 events.extend(self.start_child_tool(parent, &id, tool));
             }
         }
-        let results: Vec<&Value> = content
-            .iter()
-            .filter(|block| block["tool_use_id"].is_string())
-            .collect();
-        let structured = (message["type"] == "user"
-            && results.len() == 1
-            && !message["tool_use_result"].is_null())
-        .then_some(&message["tool_use_result"]);
-        for block in results {
+        for (block, output) in result_entries(message) {
             let id = block["tool_use_id"].as_str().unwrap_or_default();
             // A foreground fork's stream opens with a placeholder result for its own launch.
             if id == parent {
                 continue;
             }
-            let output_value = native_output_value(structured, &block["content"]);
-            let is_error = block["is_error"] == true;
+            let is_error = is_result_error(&block);
             if !self.subagents.tool_calls.contains_key(id) {
                 if let Some(settled) =
-                    self.settle_subagent_call(id, is_error, output_value.as_ref())
+                    self.settle_subagent_call(id, is_error, output.value().as_ref())
                 {
                     events.extend(settled);
                     continue;
                 }
-                let tool = Tool {
-                    name: "tool".into(),
-                    input: json!({}),
-                    started_at: now_iso(),
-                    completed: false,
-                    presentation: json!({}),
-                    output_value: None,
-                    child: None,
-                };
+                let tool = Tool::unannounced(&block);
                 events.extend(self.start_child_tool(parent, id, tool));
             }
             let Some(mut tool) = self.subagents.tool_calls.remove(id) else {
                 continue;
             };
             tool.completed = true;
-            tool.output_value = output_value;
-            let status = if is_error { "failed" } else { "completed" };
-            let output = tool_result_text(&block["content"]);
-            events.extend(self.tool_artifacts(id, &tool, status, Some(output)));
+            let status = self.settle_tool(&mut tool, message, &block, output);
+            events.extend(self.tool_artifacts(id, &tool, &status));
         }
         if message["type"] == "assistant" {
             events.extend(self.on_subagent_assistant(parent, message));
@@ -974,7 +961,9 @@ impl ClaudeTurn {
                     usage: usage.clone(),
                     requested_at: Some(std::time::SystemTime::now()),
                 });
-                self.context_usage(&usage)
+                let mut events = self.retry_recovered();
+                events.extend(self.context_usage(&usage));
+                events
             }
             Some("message_delta") if !event["usage"].is_null() => {
                 let Some(stream) = self.stream_usage.as_mut() else {
@@ -1079,9 +1068,28 @@ impl ClaudeTurn {
         if snapshot["inputTokens"].as_i64().unwrap_or(0) <= 0 {
             return Vec::new();
         }
+        self.outcome.compaction_tokens = None;
         self.native_ref_strong = true;
         self.token_usage = Some(snapshot);
         vec![self.turn_event(self.provider_turn())]
+    }
+
+    /// The context size a compaction left (`emitContextUsage` with a count).
+    pub(crate) fn compacted_usage(&mut self, tokens: i64) -> Vec<Event> {
+        self.native_ref_strong = true;
+        self.token_usage = Some(json!({
+            "usedTokens": tokens,
+            "maxTokens": self.ctx.context_window.or(self.reported_window),
+            "updatedAt": now_iso(),
+        }));
+        vec![self.turn_event(self.provider_turn())]
+    }
+
+    /// The usage streamed before a compaction no longer measures the context.
+    pub(crate) fn forget_stream_usage(&mut self) {
+        if let Some(stream) = &mut self.stream_usage {
+            stream.usage = Value::Null;
+        }
     }
 
     fn on_assistant(
@@ -1107,6 +1115,7 @@ impl ClaudeTurn {
         let mut unstreamed = Vec::new();
         let mut streamed_any = false;
         // The snapshot's blocks complete before its usage is read; its tool calls start after.
+        self.last_reply = None;
         for block in message["content"].as_array().into_iter().flatten() {
             match block["type"].as_str() {
                 Some("text") if fresh => {
@@ -1126,6 +1135,7 @@ impl ClaudeTurn {
                         continue;
                     }
                     events.extend(self.write_segment(&key, true, Some(text)));
+                    self.last_reply = Some(key);
                 }
                 Some("thinking") => {
                     let kind = TextKind::Thinking;
@@ -1164,7 +1174,8 @@ impl ClaudeTurn {
             let snapshot = &message["usage"];
             match self.stream_usage.as_mut() {
                 Some(stream) if stream.message_id == message_id => {
-                    if message_input_tokens(&stream.usage) <= 0
+                    if !stream.usage.is_null()
+                        && message_input_tokens(&stream.usage) <= 0
                         && message_input_tokens(snapshot) > 0
                     {
                         let output = token_count(&snapshot["output_tokens"])
@@ -1188,7 +1199,7 @@ impl ClaudeTurn {
             }
         }
         for block in message["content"].as_array().into_iter().flatten() {
-            if block["type"] != "tool_use" {
+            if !is_tool_use(block) {
                 continue;
             }
             events.extend(self.close_text_segments());
@@ -1205,6 +1216,14 @@ impl ClaudeTurn {
                     &Value::Null,
                 )
             });
+            // A permission request can start the call before its frame names and draws it.
+            if let Some(started) = self.tools.get_mut(&id).filter(|tool| !tool.completed) {
+                if started.presentation.is_null() {
+                    started.presentation = presentation;
+                    events.extend(self.tool_events(&id, "running"));
+                }
+                continue;
+            }
             if name == "TodoWrite" {
                 let steps = todo_steps(&block["input"]);
                 events.extend(self.plan_projection(&id, "todo_list", steps, ""));
@@ -1215,11 +1234,12 @@ impl ClaudeTurn {
                 started_at: now_iso(),
                 completed: false,
                 presentation,
-                output_value: None,
+                output: ToolOutput::default(),
+                non_execution_kind: None,
                 child: None,
             };
             self.tools.insert(id.clone(), tool);
-            events.extend(self.tool_events(&id, "running", None));
+            events.extend(self.tool_events(&id, "running"));
         }
         let text = if streamed_any {
             unstreamed.concat()
@@ -1247,67 +1267,125 @@ impl ClaudeTurn {
                 completed: false,
             });
             events.extend(self.write_segment(uuid, true, Some(text)));
+            self.last_reply = Some(uuid.to_owned());
         }
         events
     }
 
-    fn on_user(&mut self, message: &Value, tool_use_result: &Value) -> Vec<Event> {
-        let mut events = Vec::new();
-        let results = message["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|block| block["type"] == "tool_result")
-            .count();
-        // The SDK's structured `tool_use_result` belongs to a message's only result.
-        let structured = (results == 1 && !tool_use_result.is_null()).then_some(tool_use_result);
-        for block in message["content"].as_array().into_iter().flatten() {
-            if block["type"] != "tool_result" {
-                continue;
+    /// The last reply again, as the run's answer so far or cut off (`publishAssistantArtifacts`).
+    fn republish_reply(&mut self, cut_off: bool) -> Vec<Event> {
+        let Some(key) = (if cut_off {
+            self.last_reply.take()
+        } else {
+            self.last_reply.clone()
+        }) else {
+            return Vec::new();
+        };
+        let cutting_off = std::mem::replace(&mut self.cutting_off, cut_off);
+        let mut events = self.write_segment(&key, true, None);
+        self.cutting_off = cutting_off;
+        if !cut_off && let Some(item) = events.last_mut() {
+            item.payload["phase"] = json!("final_answer");
+        }
+        events
+    }
+
+    /// Claude ended its native turn on this reply; the run goes on only for a steer.
+    pub(crate) fn answer_so_far(&mut self) -> Vec<Event> {
+        self.republish_reply(false)
+    }
+
+    /// Starts the call a permission request names, before its assistant frame arrives.
+    fn start_requested_tool(&mut self, id: &str, request: &Value) -> Vec<Event> {
+        let name = request["tool_name"].as_str().unwrap_or_default();
+        if name == "Agent" || self.tools.contains_key(id) {
+            if name == "Agent" {
+                self.remember_launch(id, &request["input"], None);
             }
-            let Some(id) = block["tool_use_id"].as_str() else {
-                continue;
-            };
+            return Vec::new();
+        }
+        if self.subagents.tool_calls.contains_key(id) {
+            return Vec::new();
+        }
+        let tool = Tool {
+            name: name.to_owned(),
+            input: request["input"].clone(),
+            started_at: now_iso(),
+            completed: false,
+            presentation: Value::Null,
+            output: ToolOutput::default(),
+            non_execution_kind: None,
+            child: None,
+        };
+        self.tools.insert(id.to_owned(), tool);
+        self.tool_events(id, "running")
+    }
+
+    /// The call a permission request is about, for requests that show no card.
+    pub(crate) fn on_requested_tool(&mut self, request: &Value) -> Vec<Event> {
+        let mut events = self.close_text_segments();
+        let id = request["tool_use_id"].as_str().unwrap_or_default();
+        events.extend(self.start_requested_tool(id, request));
+        events
+    }
+
+    /// The settled call's output and status (`settleToolCall`).
+    fn settle_tool(
+        &self,
+        tool: &mut Tool,
+        frame: &Value,
+        block: &Value,
+        output: ToolOutput,
+    ) -> String {
+        let id = block["tool_use_id"].as_str().unwrap_or_default();
+        tool.output = output;
+        tool.non_execution_kind = non_execution_kind(frame, id);
+        match tool.non_execution_kind.as_deref() {
+            Some(kind @ ("cancelled" | "interrupted")) => kind,
+            _ if !is_result_error(block) => "completed",
+            // Stop denies the calls it cuts short; a real error can still arrive after it.
+            Some("user-rejected") if self.interrupted => "interrupted",
+            _ => "failed",
+        }
+        .to_owned()
+    }
+
+    /// The tool results a root frame carries.
+    fn on_results(&mut self, frame: &Value) -> Vec<Event> {
+        let mut events = Vec::new();
+        for (block, output) in result_entries(frame) {
+            let id = block["tool_use_id"].as_str().unwrap_or_default();
             if !self.tools.contains_key(id) {
-                let output = native_output_value(structured, &block["content"]);
                 if let Some(settled) =
-                    self.settle_subagent_call(id, block["is_error"] == true, output.as_ref())
+                    self.settle_subagent_call(id, is_result_error(&block), output.value().as_ref())
                 {
                     events.extend(settled);
+                    continue;
                 }
+                self.tools.insert(id.to_owned(), Tool::unannounced(&block));
+                events.extend(self.tool_events(id, "running"));
+            }
+            let Some(mut tool) = self.tools.get(id).cloned() else {
                 continue;
-            }
-            let status = if block["is_error"] == true {
-                "failed"
-            } else {
-                "completed"
             };
-            let output = tool_result_text(&block["content"]);
-            if let Some(tool) = self.tools.get_mut(id) {
-                tool.output_value = native_output_value(structured, &block["content"]);
-            }
-            events.extend(self.tool_events(id, status, Some(output)));
+            let status = self.settle_tool(&mut tool, frame, &block, output);
+            self.tools.insert(id.to_owned(), tool);
+            events.extend(self.tool_events(id, &status));
         }
         events
     }
 
-    fn tool_events(&mut self, id: &str, status: &str, output: Option<String>) -> Vec<Event> {
+    fn tool_events(&mut self, id: &str, status: &str) -> Vec<Event> {
         let Some(tool) = self.tools.get_mut(id) else {
             return Vec::new();
         };
         tool.completed = status != "running";
         let tool = tool.clone();
-        self.tool_artifacts(id, &tool, status, output)
+        self.tool_artifacts(id, &tool, status)
     }
 
     /// `buildToolCallArtifacts`: a root call runs on the turn; a subagent's on its child thread.
-    pub(crate) fn tool_artifacts(
-        &self,
-        id: &str,
-        tool: &Tool,
-        status: &str,
-        output: Option<String>,
-    ) -> Vec<Event> {
+    pub(crate) fn tool_artifacts(&self, id: &str, tool: &Tool, status: &str) -> Vec<Event> {
         let done = status != "running";
         let (item_type, _) = classify(&tool.name);
         let now = now_iso();
@@ -1348,15 +1426,8 @@ impl ClaudeTurn {
             "completedAt": completed_at,
         });
         let input = &tool.input;
-        let path = input["file_path"]
-            .as_str()
-            .or_else(|| input["path"].as_str())
-            .or_else(|| input["notebook_path"].as_str());
-        let title = if tool.name.eq_ignore_ascii_case("read") {
-            path.map(|p| format!("Read {p}"))
-        } else {
-            tool.presentation["title"].as_str().map(str::to_owned)
-        };
+        let title = claude_tools::title(&tool.name, input)
+            .or_else(|| tool.presentation["title"].as_str().map(str::to_owned));
         let mut item = json!({
             "id": turn_item_id(id),
             "threadId": thread_id,
@@ -1373,35 +1444,36 @@ impl ClaudeTurn {
             "completedAt": completed_at,
             "updatedAt": now,
         });
-        let output = output.filter(|o| !o.is_empty());
+        if let Some(kind) = &tool.non_execution_kind {
+            item["toolNonExecutionKind"] = json!(kind);
+        }
         match item_type {
             "command_execution" => {
                 item["type"] = json!("command_execution");
-                item["input"] = input["command"].clone();
-                if let Some(output) = output {
+                item["input"] = json!(claude_tools::command_input(&tool.name, input));
+                let output = tool.output.command_text();
+                if !output.is_empty() {
                     item["output"] = json!(output);
                 }
             }
             "file_change" => {
                 item["type"] = json!("file_change");
-                item["fileName"] = json!(path.unwrap_or_default());
-                if let Some(output) = output {
+                item["fileName"] = json!(claude_tools::file_name(&tool.name, input));
+                let output = tool.output.file_change_text();
+                if !output.is_empty() {
                     item["diffStr"] = json!(output);
                 }
             }
             "web_search" => {
                 item["type"] = json!("web_search");
-                let first_field = |keys: &[&str]| {
-                    keys.iter()
-                        .find_map(|key| input[*key].as_str().filter(|v| !v.trim().is_empty()))
-                };
+                let value = tool.output.value();
                 // `WebSearchOutput` from the SDK; anything else carries no structured results.
-                let search = tool.output_value.as_ref().filter(|value| {
+                let search = value.as_ref().filter(|value| {
                     value["query"].is_string()
                         && value["results"].is_array()
                         && value["durationSeconds"].is_number()
                 });
-                let pattern = first_field(&["query", "url", "pattern"])
+                let pattern = claude_tools::first_field(input, &["query", "url", "pattern"])
                     .or_else(|| search.and_then(|value| value["query"].as_str()))
                     .filter(|pattern| !pattern.trim().is_empty());
                 if let Some(pattern) = pattern {
@@ -1415,18 +1487,21 @@ impl ClaudeTurn {
                     .flatten()
                     .map(|content| json!({"title": content["title"], "url": content["url"]}))
                     .collect();
-                let fetch_or_failed =
-                    tool.name.eq_ignore_ascii_case("webfetch") || status == "failed";
+                let text = tool.output.text();
                 if !results.is_empty() {
                     item["results"] = json!(results);
-                } else if let Some(text) =
-                    output.filter(|text| fetch_or_failed && !text.trim().is_empty())
+                } else if (claude_tools::normalized_name(&tool.name) == "webfetch"
+                    || status == "failed")
+                    && !text.trim().is_empty()
                 {
                     let mut result = Map::new();
-                    if let Some(url) = first_field(&["url"]) {
-                        result.insert("url".into(), json!(url.trim()));
+                    if let Some(url) = claude_tools::first_field(input, &["url"]) {
+                        result.insert("url".into(), json!(url));
                     }
-                    result.insert("snippet".into(), json!(utf16_prefix(&text, 8_000)));
+                    result.insert(
+                        "snippet".into(),
+                        json!(claude_tools::utf16_prefix(&text, 8_000)),
+                    );
                     item["results"] = json!([result]);
                 }
             }
@@ -1438,11 +1513,12 @@ impl ClaudeTurn {
                     }
                 }
                 item["toolName"] = json!(tool.name);
+                if let Some(path) = claude_tools::viewed_image(&tool.name, input) {
+                    item["viewedImagePath"] = json!(path);
+                }
                 item["input"] = input.clone();
-                if let Some(output) = &tool.output_value {
-                    item["output"] = output.clone();
-                } else if let Some(output) = output {
-                    item["output"] = json!(output);
+                if let Some(output) = tool.output.value() {
+                    item["output"] = output;
                 }
             }
         }
@@ -1486,7 +1562,7 @@ impl ClaudeTurn {
     }
 
     fn write_segment(&mut self, key: &str, completed: bool, text: Option<String>) -> Vec<Event> {
-        let cut_off = completed && self.interrupted;
+        let cut_off = completed && self.cutting_off;
         let Some(segment) = self.segments.iter_mut().find(|s| s.key == key) else {
             return Vec::new();
         };
@@ -1496,6 +1572,9 @@ impl ClaudeTurn {
         segment.dirty = false;
         segment.completed = completed;
         let kind = segment.kind;
+        if kind == TextKind::Text {
+            self.outcome.emitted = true;
+        }
         let started_at = segment.started_at.clone();
         let text = segment.text.clone();
         let now = now_iso();
@@ -1597,7 +1676,12 @@ impl ClaudeTurn {
     }
 
     /// `can_use_tool`: an approval card for the tool call.
-    pub fn begin_approval(&mut self, control_id: &str, request: &Value) -> (Pending, Vec<Event>) {
+    pub fn begin_approval(
+        &mut self,
+        control_id: &str,
+        request: &Value,
+        bypass: bool,
+    ) -> (Pending, Vec<Event>) {
         let tool_use_id = request["tool_use_id"]
             .as_str()
             .unwrap_or_default()
@@ -1606,6 +1690,7 @@ impl ClaudeTurn {
         let input = request["input"].clone();
         let (_, kind) = classify(tool_name);
         let mut events = self.close_text_segments();
+        events.extend(self.start_requested_tool(&tool_use_id, request));
         let now = now_iso();
         let provider_turn_id = self.ctx.provider_turn_id();
         let request_id = ids::runtime_request(DRIVER, &provider_turn_id, &tool_use_id);
@@ -1644,24 +1729,41 @@ impl ClaudeTurn {
             "createdAt": now,
             "resolvedAt": null,
         });
+        // The user approves the command itself; Claude's title only summarizes it.
         let prompt = input["command"]
             .as_str()
-            .or_else(|| input["file_path"].as_str())
-            .or_else(|| input["url"].as_str())
+            .filter(|command| !command.trim().is_empty())
+            .or_else(|| request["title"].as_str())
             .or_else(|| request["description"].as_str())
-            .map(str::to_owned);
+            .or_else(|| request["decision_reason"].as_str())
+            .map_or_else(
+                || claude_tools::summarize_request(tool_name, &input),
+                str::to_owned,
+            );
         let mut extra = Map::new();
         extra.insert("type".into(), json!("approval_request"));
         extra.insert("requestId".into(), json!(request_id));
         extra.insert("requestKind".into(), json!(kind));
-        if let Some(prompt) = prompt {
-            extra.insert("prompt".into(), json!(prompt));
-        }
-        if let Some(reason) = request["decision_reason"]
-            .as_str()
-            .filter(|r| !r.is_empty())
-        {
+        let reason = claude_tools::plain_reason(request);
+        if !reason.is_empty() && reason != prompt {
             extra.insert("reason".into(), json!(reason));
+        }
+        extra.insert("prompt".into(), json!(prompt));
+        if bypass {
+            // Bypass allows all it can, so an ask that still arrives is one it refused.
+            let cause = if request["matched_ask_rule"].is_object() {
+                "ask_rule"
+            } else {
+                "provider_check"
+            };
+            extra.insert("fullAccessOverride".into(), json!(cause));
+        }
+        if request["suppress_always_allow_rule"] == true {
+            extra.insert(
+                "options".into(),
+                json!([{"decision": "decline", "label": "Decline"},
+                    {"decision": "accept", "label": "Approve"}]),
+            );
         }
         let mut item = json!({
             "id": ids::approval_turn_item(&request_id),
@@ -1714,6 +1816,7 @@ impl ClaudeTurn {
             .to_owned();
         let input = request["input"].clone();
         let mut events = self.close_text_segments();
+        events.extend(self.start_requested_tool(&tool_use_id, request));
         let now = now_iso();
         let provider_turn_id = self.ctx.provider_turn_id();
         let request_id = ids::runtime_request(DRIVER, &provider_turn_id, &tool_use_id);
@@ -1920,14 +2023,19 @@ impl ClaudeTurn {
             .stream_usage
             .as_ref()
             .map(|stream| stream.usage.clone())
+            .filter(|usage| !usage.is_null())
         else {
-            return Vec::new();
+            return self
+                .outcome
+                .compaction_tokens
+                .map_or_else(Vec::new, |tokens| self.compacted_usage(tokens));
         };
         self.context_usage(&usage)
     }
 
     /// A result whose usage joins the steered segments (`absorbHeldResult`).
     pub fn absorb_segment(&mut self, result: &Value, ledger: Option<(i64, i64)>) {
+        self.absorb_fallback();
         self.steered_segments.push(result["usage"].clone());
         self.steered_ledger = add_ledger(self.steered_ledger, ledger);
     }
@@ -1935,15 +2043,23 @@ impl ClaudeTurn {
     /// The result of a segment a steer aborted: its streamed reply is cut off.
     pub fn steer_abort(&mut self, result: &Value, ledger: Option<(i64, i64)>) -> Vec<Event> {
         let events = if result["terminal_reason"] == "aborted_streaming" {
-            let interrupted = std::mem::replace(&mut self.interrupted, true);
-            let events = self.close_text_segments();
-            self.interrupted = interrupted;
+            let cutting_off = std::mem::replace(&mut self.cutting_off, true);
+            let mut events = self.close_text_segments();
+            self.cutting_off = cutting_off;
+            events.extend(self.republish_reply(true));
             events
         } else {
+            self.last_reply = None;
             Vec::new()
         };
         self.absorb_segment(result, ledger);
         events
+    }
+
+    /// A `system_notice` row on the turn.
+    pub fn notice(&self, key: &str, text: &str) -> Event {
+        let native_id = format!("{key}:{}", self.ctx.provider_turn_id());
+        self.notice_item(&native_id, "weak", text, text)
     }
 
     pub fn finish(
@@ -1952,23 +2068,39 @@ impl ClaudeTurn {
         result: Option<&Value>,
         ledger: Option<(i64, i64)>,
     ) -> Vec<Event> {
+        self.cutting_off = status != "completed";
         let mut events = self.close_text_segments();
-        if status != "completed" {
-            let open: Vec<String> = self
-                .tools
-                .iter()
-                .filter(|(_, tool)| !tool.completed)
-                .map(|(id, _)| id.clone())
-                .collect();
-            let stopped = if status == "interrupted" {
-                "interrupted"
-            } else {
-                status
-            };
-            for id in open {
-                events.extend(self.tool_events(&id, stopped, None));
-            }
+        events.extend(self.end_compaction(status, result));
+        // A call with no result by the end of a finished turn never ran.
+        let ended = if status == "completed" {
+            "failed"
+        } else {
+            status
+        };
+        let mut open: Vec<(String, String)> = self
+            .tools
+            .iter()
+            .filter(|(_, tool)| !tool.completed)
+            .map(|(id, tool)| (tool.started_at.clone(), id.clone()))
+            .collect();
+        open.sort();
+        for (_, id) in open {
+            events.extend(self.tool_events(&id, ended));
         }
+        if let Some((id, text)) = self.take_fallback() {
+            self.segments.push(Segment {
+                key: id.clone(),
+                kind: TextKind::Text,
+                message_id: id.clone(),
+                started_at: self.turn_started_at.clone(),
+                text: String::new(),
+                dirty: false,
+                completed: false,
+            });
+            self.cutting_off = false;
+            events.extend(self.write_segment(&id, true, Some(text)));
+        }
+        events.extend(self.end_retry(status));
         let completed_at = now_iso();
         let mut turn = self.provider_turn();
         if let Value::Object(turn) = &mut turn {
@@ -1996,6 +2128,20 @@ impl ClaudeTurn {
         );
         events.push(self.turn_event(turn));
         events
+    }
+}
+
+/// `textFromClaudeContent`.
+fn root_text(message: &Value) -> String {
+    match &message["content"] {
+        Value::String(text) => text.clone(),
+        content => content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect(),
     }
 }
 
@@ -2266,6 +2412,7 @@ mod tests {
             "req-1",
             &json!({"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "toolu_1",
                 "input": {"command": "printf hi > a"}, "decision_reason": "writes a file"}),
+            false,
         );
         assert_eq!(events[0].payload["parentNodeId"], node_id("toolu_1"));
         assert_eq!(pending.turn_item["prompt"], "printf hi > a");

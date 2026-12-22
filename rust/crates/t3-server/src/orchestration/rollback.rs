@@ -21,6 +21,8 @@ pub struct Prepared {
     pub target_ordinal: i64,
     /// The provider turn the conversation is kept up to; none rewinds to the thread start.
     pub target_turn: Option<Value>,
+    /// The kept run was a `/compact` command.
+    pub target_compacted: bool,
     /// The provider thread's turns still in its conversation (rolled-back attempts left out).
     pub provider_thread_turns: Vec<Value>,
     pub runs_to_rollback: Vec<Value>,
@@ -523,6 +525,16 @@ pub fn prepare(
             && str_field(turn, "runAttemptId")
                 .is_none_or(|attempt| !rolled_back_attempts.iter().any(|id| id == attempt))
     });
+    let target_compacted = kept_target_turn.is_some()
+        && payloads(
+            connection,
+            "SELECT payload_json FROM orchestration_v2_projection_runs
+             WHERE thread_id = ?1 AND ordinal = ?2 AND status != 'rolled_back'",
+            rusqlite::params![thread_id, target_ordinal],
+        )
+        .map_err(sql_error)?
+        .first()
+        .is_some_and(|run| crate::provider::is_compaction_run(connection, run).unwrap_or_default());
     let provider_never_started =
         provider_thread["nativeThreadRef"]["nativeId"].is_null() && !kept_turns;
     let root_dir = super::commands::project_root(
@@ -537,6 +549,7 @@ pub fn prepare(
         cwd,
         target_ordinal,
         target_turn: kept_target_turn,
+        target_compacted,
         provider_thread_turns,
         runs_to_rollback,
         root_nodes,

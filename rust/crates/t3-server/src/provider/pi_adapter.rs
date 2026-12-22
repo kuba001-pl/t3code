@@ -129,6 +129,10 @@ pub struct PiTurn {
     tool_started: HashMap<String, String>,
     pub interrupted: bool,
     pub native_aborted: bool,
+    /// The turn ended: its run takes no more nodes, so a late notice stands alone.
+    pub settled: bool,
+    /// The last compaction was cancelled.
+    pub compaction_cancelled: bool,
     pub saw_activity: bool,
     pub settle_when_idle: bool,
     pub command_only: bool,
@@ -157,6 +161,8 @@ impl PiTurn {
             tool_started: HashMap::new(),
             interrupted: false,
             native_aborted: false,
+            settled: false,
+            compaction_cancelled: false,
             saw_activity: false,
             settle_when_idle: false,
             command_only: false,
@@ -679,6 +685,7 @@ impl PiTurn {
                 started_at: now_iso(),
             }
         });
+        self.compaction_cancelled = event["aborted"] == true;
         let result = &event["result"];
         if result.is_null() {
             if event["aborted"] == true {
@@ -831,7 +838,6 @@ impl PiTurn {
         };
         self.take_ordinal();
         let now = now_iso();
-        let node = self.item_node(&native, "system", "completed", &now, Some(&now));
         let mut item = self.base_item(&native, &now, &now);
         item["status"] = json!("completed");
         item["completedAt"] = json!(now);
@@ -841,6 +847,11 @@ impl PiTurn {
         if let Some(level) = level {
             item["level"] = json!(level);
         }
+        if self.settled {
+            item["nodeId"] = Value::Null;
+            return vec![self.item_event(item)];
+        }
+        let node = self.item_node(&native, "system", "completed", &now, Some(&now));
         vec![node, self.item_event(item)]
     }
 
@@ -1088,55 +1099,20 @@ pub struct TreeRefs {
 
 /// `walkPiBranch` over a `get_entries` listing from `leaf` back to `stop`.
 pub fn tree_refs(listing: &Value, stop: Option<&str>, cursor_was_stale: bool) -> Option<TreeRefs> {
-    let entries = listing["entries"].as_array()?;
-    let leaf = match &listing["leafId"] {
-        Value::String(leaf) => Some(leaf.clone()),
-        Value::Null => None,
-        _ => return None,
-    };
-    let mut by_id: HashMap<&str, (Option<&str>, bool)> = HashMap::new();
-    for entry in entries {
-        let id = entry["id"].as_str()?;
-        let parent = match &entry["parentId"] {
-            Value::String(parent) => Some(parent.as_str()),
-            Value::Null => None,
-            _ => return None,
-        };
-        let user = entry["type"] == "message" && entry["message"]["role"] == "user";
-        if by_id.insert(id, (parent, user)).is_some() {
-            return None;
-        }
-    }
-    let mut visited = std::collections::HashSet::new();
-    let mut user_ids = Vec::new();
-    let mut current = leaf.as_deref();
-    while let Some(id) = current {
-        if Some(id) == stop {
-            break;
-        }
-        let Some((parent, user)) = by_id.get(id) else {
-            break;
-        };
-        if !visited.insert(id) {
-            return None;
-        }
-        if *user {
-            user_ids.push(id.to_owned());
-        }
-        current = *parent;
-    }
+    let listing = super::pi_history::Listing::of(listing)?;
+    let walk = listing.walk(listing.leaf.as_deref(), stop)?;
     let native_turn_ref = if cursor_was_stale {
         None
-    } else if let Some(first) = user_ids.last() {
+    } else if let Some(first) = walk.user_ids.last() {
         Some(native_ref(first, "strong"))
-    } else if visited.is_empty() {
+    } else if walk.entry_count == 0 {
         Some(Value::Null)
     } else {
         None
     };
     Some(TreeRefs {
         native_turn_ref,
-        leaf_id: leaf,
+        leaf_id: listing.leaf,
     })
 }
 

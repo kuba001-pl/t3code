@@ -62,6 +62,34 @@ pub fn locate(config_dir: &Path, session_id: &str) -> Option<PathBuf> {
     newest.map(|(_, path)| path)
 }
 
+/// `claudeTranscriptState` is `empty`: Claude stored the session, but not one message of it, so
+/// it will not resume it.
+pub fn transcript_is_empty(config_dir: &Path, session_id: &str) -> bool {
+    let Ok(projects) = std::fs::read_dir(config_dir.join("projects")) else {
+        return false;
+    };
+    let mut found = false;
+    for project in projects.flatten() {
+        let path = project.path().join(format!("{session_id}.jsonl"));
+        if !path.exists() {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            return false;
+        };
+        for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
+            let Ok(line) = line else { return false };
+            if serde_json::from_str::<Value>(line.trim())
+                .is_ok_and(|entry| entry["type"] == "user" || entry["type"] == "assistant")
+            {
+                return false;
+            }
+        }
+        found = true;
+    }
+    found
+}
+
 fn parse_lines(text: &str) -> Vec<Value> {
     text.lines()
         .filter(|line| !line.trim().is_empty())

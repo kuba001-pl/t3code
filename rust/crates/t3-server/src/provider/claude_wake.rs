@@ -21,6 +21,9 @@ pub struct Wake {
     pub offered: bool,
     /// The last held task notification's summary, the wake message's text.
     pub detail: Option<String>,
+    /// A user turn's result also ended the held wake, so no result of its own is coming
+    /// (`absorbedWakes`).
+    pub absorbed: bool,
 }
 
 impl Wake {
@@ -41,6 +44,15 @@ impl Wake {
         self.user_turns += 1;
         let turn = self.user_turns;
         self.reports.retain(|(_, _, recorded)| recorded + 1 >= turn);
+    }
+
+    /// `markAbsorbedWake`: Claude runs one root turn at a time, so a user turn's result also ends
+    /// a wake it folded in.
+    pub fn mark_absorbed<'a>(&mut self, held: impl DoubleEndedIterator<Item = &'a Value>) {
+        self.absorbed |= held
+            .rev()
+            .take_while(|frame| frame["type"] != "result")
+            .any(super::claude_echo::is_root_turn_frame);
     }
 
     /// `clearWakeReports`.

@@ -187,6 +187,21 @@ impl Engine {
 
     /// `EventSink.write`: provider and worker events without a receipt.
     pub async fn write(&self, events: Vec<Event>, effects: Vec<Effect>) -> Result<(), CommitError> {
+        self.write_events(events, effects, false).await
+    }
+
+    /// `EventSink.writeIfProviderThreadOwner`: what an ended turn still reports. Its provider
+    /// thread row is dropped once a later run took the thread over.
+    pub async fn write_owned(&self, events: Vec<Event>) -> Result<(), CommitError> {
+        self.write_events(events, Vec::new(), true).await
+    }
+
+    async fn write_events(
+        &self,
+        mut events: Vec<Event>,
+        effects: Vec<Effect>,
+        owned: bool,
+    ) -> Result<(), CommitError> {
         if events.is_empty() && effects.is_empty() {
             return Ok(());
         }
@@ -195,6 +210,12 @@ impl Engine {
         let has_effects = !effects.is_empty();
         let outcome = tokio::task::spawn_blocking(move || {
             db.write(|connection| {
+                if owned {
+                    events.retain(|event| {
+                        event.kind != "provider-thread.updated"
+                            || !sink::taken_over(connection, &event.payload)
+                    });
+                }
                 sink::commit(connection, None, events, &effects).map_err(|error| match error {
                     SinkError::Sqlite(error) => error,
                     SinkError::Conflict(message) => {

@@ -69,9 +69,13 @@ pub fn provider_session(instance_id: &str, thread_id: &str) -> String {
 
 /// The provider thread a run reserves before its agent reports a native id.
 pub fn pending_provider_thread(driver: &str, run_id: &str) -> String {
+    provider_thread(driver, &format!("pending:{run_id}"))
+}
+
+pub fn provider_thread(driver: &str, native_thread_id: &str) -> String {
     format!(
         "provider-thread:provider:{driver}:native-thread:{}",
-        enc(&format!("pending:{run_id}"))
+        enc(native_thread_id)
     )
 }
 
@@ -100,6 +104,15 @@ pub fn runtime_request(driver: &str, provider_turn_id: &str, native_request_id: 
     format!(
         "runtime-request:provider:{driver}:provider-turn:{}:native-request:{}:{}",
         enc(provider_turn_id),
+        enc(native_request_id),
+        uuid()
+    )
+}
+
+/// A request no provider turn owns.
+pub fn runless_runtime_request(driver: &str, native_request_id: &str) -> String {
+    format!(
+        "runtime-request:provider:{driver}:native-request:{}:{}",
         enc(native_request_id),
         uuid()
     )

@@ -16,8 +16,10 @@ use super::cursor_worker::{RunItem, Worker, WorkerFailure, WorkerPool};
 use super::mcp::McpLease;
 use super::{
     ProviderError, Providers, RunStartContext, Started, Writer, begin_run, canonical_session,
-    checkpoint_effects, failed, finalize, lock, run_settled, session_events,
+    checkpoint_effects, failed, finalize, lock, run_settled, session_events, superseded,
+    superseded_events,
 };
+use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::sink::Event;
 use crate::orchestration::{ids, str_field};
 use crate::time::now_iso;
@@ -376,11 +378,7 @@ async fn close_agent(pool: &WorkerPool, live: &LiveAgent) {
 
 /// The instance's settings entry.
 fn instance(providers: &Providers, instance_id: &str) -> Value {
-    crate::server_config::read_settings(&providers.engine().config.settings_path())
-        .get("providerInstances")
-        .and_then(|instances| instances.get(instance_id))
-        .cloned()
-        .unwrap_or(Value::Null)
+    super::instance_entry(&providers.engine().config, instance_id)
 }
 
 /// A variable of the instance's environment over the server's
@@ -1016,7 +1014,7 @@ pub(crate) async fn start_turn(
         &mut emitted,
     )
     .await
-    .map_err(ProviderError::ThreadLoad)?;
+    .map_err(|error| start.load_failure(error))?;
     if !attached {
         let payload = canonical_session(session.reported_payload());
         emitted.extend(session_events(
@@ -1190,7 +1188,20 @@ pub(crate) async fn start_turn(
     if !compacted {
         *lock(&session.interrupted) = None;
     }
+    let app_thread = {
+        let thread_id = start.thread_id.clone();
+        engine
+            .read(move |connection| {
+                Ok(crate::orchestration::mutations::load_thread(connection, &thread_id).ok())
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(Value::Null)
+    };
     let ctx = CursorContext {
+        app_thread,
+        model_selection: start.run["modelSelection"].clone(),
         thread_id: start.thread_id.clone(),
         run_id: run_id.to_owned(),
         root_node_id: started.root_node_id.clone(),
@@ -1251,9 +1262,16 @@ fn schedule_idle_stop(
     generation: u64,
 ) {
     tokio::spawn(async move {
-        tokio::time::sleep(super::IDLE_TIMEOUT).await;
-        if session.turns.load(Ordering::SeqCst) != generation || lock(&session.active).is_some() {
-            return;
+        loop {
+            tokio::time::sleep(super::IDLE_TIMEOUT).await;
+            if session.turns.load(Ordering::SeqCst) != generation || lock(&session.active).is_some()
+            {
+                return;
+            }
+            // Closing the session would kill a dev server its agent started.
+            if !has_agent_server_for_threads(vec![session.thread_id.clone()]).await {
+                break;
+            }
         }
         {
             let mut sessions = providers.cursor.by_session.lock().await;
@@ -1445,14 +1463,14 @@ async fn run_turn(
         let instance_id = started.instance_id.clone();
         tokio::spawn(async move { status.refresh_usage(&instance_id).await });
     }
-    writer.emit(turn.finish(
+    let ended = turn.finish(
         status,
         failure,
         context_usage,
         prompt_dropped,
         &run_ordinal,
         json!([]),
-    ));
+    );
     if turn.summary_completed {
         *lock(&session.told) = Some(Told::forgotten(&turn.agent_id));
         if let Some(previous) = lock(&session.interrupted).as_mut()
@@ -1485,7 +1503,14 @@ async fn run_turn(
             },
         });
     }
+    // A restart starts the next turn as soon as this one is recorded ended.
     *lock(&session.active) = None;
+    let restarted = superseded(&engine, &started).await;
+    writer.emit(if restarted {
+        superseded_events(ended)
+    } else {
+        ended
+    });
     // `reportAgentGone`.
     let mut terminal = Vec::new();
     if lock(&session.startup_phase).is_none()
@@ -1499,7 +1524,7 @@ async fn run_turn(
     if !had_goal && let Value::Object(thread) = &mut started.provider_thread {
         thread.remove("goal");
     }
-    if stop_seen || run_settled(&engine, &started.run_id).await {
+    if restarted || stop_seen || run_settled(&engine, &started.run_id).await {
         writer.finish(terminal, Vec::new()).await;
     } else {
         let terminal = finalize(&engine, &started, status, terminal).await;

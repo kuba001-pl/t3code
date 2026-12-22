@@ -7,7 +7,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::engine::{OwnedCommand, Plan};
+use super::engine::OwnedCommand;
 use super::runtime::Orchestrator;
 use super::sink::Event;
 use super::{ids, parse_payload, str_field};
@@ -662,6 +662,8 @@ fn release_session_events(
          LEFT JOIN orchestration_v2_projection_provider_session_bindings b
            ON b.provider_session_id = s.provider_session_id
          WHERE s.status IN ('starting', 'ready', 'running')
+           -- A Muse session whose thread did not load stays registered.
+           OR (s.status = 'error' AND json_extract(s.payload_json, '$.driver') = 'muse')
          ORDER BY s.provider_session_id, b.rowid",
     )?;
     let rows = statement.query_map([], |row| {
@@ -973,7 +975,7 @@ async fn start_run(
         StartError::Provider(error) => (
             error.to_string(),
             match error {
-                crate::provider::ProviderError::SessionOpen { .. } => StartFailure::SessionOpen,
+                crate::provider::ProviderError::SessionOpen(_) => StartFailure::SessionOpen,
                 crate::provider::ProviderError::ThreadLoad(_) => StartFailure::ThreadLoad,
                 _ => StartFailure::Other,
             },
@@ -1021,15 +1023,22 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         }
         // `providerTurnControl.interruptAndAwaitTerminal`, then the run's new attempt starts.
         "provider-turn.restart" => {
-            orchestrator
+            let ended = orchestrator
                 .providers
                 .interrupt_and_await(
                     str_field(payload, "providerSessionId").unwrap_or_default(),
+                    str_field(payload, "providerThreadId").unwrap_or_default(),
                     str_field(payload, "providerTurnId").unwrap_or_default(),
+                    str_field(payload, "interruptedAttemptId").unwrap_or_default(),
                 )
                 .await;
-            let run_id = str_field(payload, "runId").unwrap_or_default();
-            start_run(&orchestrator, &effect.thread_id, run_id, will_retry).await
+            match ended {
+                Ok(()) => {
+                    let run_id = str_field(payload, "runId").unwrap_or_default();
+                    start_run(&orchestrator, &effect.thread_id, run_id, will_retry).await
+                }
+                Err(error) => Err(error),
+            }
         }
         "provider-turn.steer" => execute_steer(&orchestrator, &effect).await,
         "provider-runtime.continue" => {
@@ -1051,11 +1060,22 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                 .providers
                 .interrupt(
                     str_field(payload, "providerSessionId").unwrap_or_default(),
+                    str_field(payload, "providerThreadId").unwrap_or_default(),
                     str_field(payload, "providerTurnId").unwrap_or_default(),
                 )
                 .await
                 .map_err(|error| error.to_string());
-            // `thread.background-work.settle`: nothing is left running beyond the turn.
+            let live = orchestrator
+                .providers
+                .live_session_ids()
+                .await
+                .into_iter()
+                .collect();
+            let thread_id = effect.thread_id.clone();
+            let provider_thread_id = str_field(payload, "providerThreadId").map(str::to_owned);
+            let provider_turn_id = str_field(payload, "providerTurnId")
+                .unwrap_or_default()
+                .to_owned();
             let settled = orchestrator
                 .engine
                 .command(
@@ -1064,7 +1084,16 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                         command_type: "thread.background-work.settle".into(),
                         thread_id: effect.thread_id.clone(),
                     },
-                    |_| Ok(Plan::default()),
+                    // A turn still ending settles its run and work itself.
+                    move |connection| {
+                        super::force_stop::settle_after_interrupt(
+                            connection,
+                            &thread_id,
+                            provider_thread_id.as_deref(),
+                            &provider_turn_id,
+                            &live,
+                        )
+                    },
                 )
                 .await;
             interrupted.and(settled.map(|_| ()).map_err(|error| error.to_string()))
@@ -1458,7 +1487,7 @@ async fn execute_rollback(
             .unwrap_or_default()
             .to_owned(),
     );
-    let (session_payload, model, subagent, project_id) = orchestrator
+    let (session_payload, model, runtime_mode, subagent, project_id) = orchestrator
         .engine
         .read(move |connection| {
             let session = super::sink::read_payload(
@@ -1486,7 +1515,12 @@ async fn execute_rollback(
                 .and_then(|thread| str_field(thread, "projectId"))
                 .unwrap_or_default()
                 .to_owned();
-            Ok((session, model, subagent, project_id))
+            let runtime_mode = thread
+                .as_ref()
+                .and_then(|thread| str_field(thread, "runtimeMode"))
+                .unwrap_or_default()
+                .to_owned();
+            Ok((session, model, runtime_mode, subagent, project_id))
         })
         .await
         .map_err(|error| generic(error.to_string()))?;
@@ -1497,11 +1531,13 @@ async fn execute_rollback(
             project_id: &project_id,
             cwd: &prepared.cwd,
             model: &model,
+            runtime_mode: &runtime_mode,
             provider_thread: &prepared.provider_thread,
             session_payload,
             subagent,
             rewind: prepared.rewinds_provider(),
             target_turn: prepared.target_turn.as_ref(),
+            target_compacted: prepared.target_compacted,
             provider_thread_turns: &prepared.provider_thread_turns,
         })
         .await
@@ -1669,8 +1705,13 @@ async fn fail_run(
                 "updatedAt": now,
                 "type": "error",
                 "title": title,
-                "failure": {"class": "provider_error", "code": code, "message": reason,
-                    "retryable": null},
+                "failure": crate::provider::failure::Failure {
+                    class: Some("provider_error"),
+                    code,
+                    message: Some(reason),
+                    ..Default::default()
+                }
+                .build(),
             }),
         )));
         events.push(tag(Event::new(

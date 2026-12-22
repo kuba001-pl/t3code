@@ -5,7 +5,7 @@
 //! The CLI is the user's own install and login; this server never reads its credentials.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,13 +14,15 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use super::claude_adapter::{self, ClaudeContext, ClaudeTurn, Pending};
+use super::claude_tools;
 use super::instructions;
 use super::mcp::McpLease;
 use super::stream_json::StreamJsonClient;
 use super::{
     ProviderError, Providers, RunStartContext, Started, Writer, begin_run, canonical_session,
-    checkpoint_effects, failed, finalize, instance_config, lock, run_settled, session_events,
+    checkpoint_effects, failed, finalize, instance_entry, lock, run_settled, session_events,
 };
+use crate::host::local_servers::has_agent_server_for_threads;
 use crate::mcp::sessions::McpProviderSessionConfig;
 use crate::orchestration::{ids, str_field};
 use crate::server_config::read_settings;
@@ -74,12 +76,13 @@ pub struct Launch {
     pub launch_args: Vec<String>,
 }
 
-pub fn launch_base(config: &Value) -> Launch {
+pub fn launch_base(instance: &Value) -> Launch {
+    let config = &instance["config"];
     let binary = str_field(config, "binaryPath")
         .filter(|path| !path.trim().is_empty())
         .unwrap_or("claude")
         .to_owned();
-    let mut env = Vec::new();
+    let mut env = super::acp_flavor::instance_env(instance);
     if let Some(home) = str_field(config, "homePath").filter(|path| !path.trim().is_empty()) {
         env.push((
             "CLAUDE_CONFIG_DIR".to_owned(),
@@ -89,6 +92,7 @@ pub fn launch_base(config: &Value) -> Launch {
     // Claude Code reads its entrypoint from the process env, not its settings `env`, so a
     // settings override is applied here (`mergeClaudeProcessEnvironment`).
     if config["enabled"] != false
+        && instance["enabled"] != false
         && let Some(entrypoint) = settings_entrypoint(&env)
     {
         env.push(("CLAUDE_CODE_ENTRYPOINT".to_owned(), entrypoint));
@@ -225,6 +229,8 @@ pub(crate) const AGENT_SDK_VERSION: &str = "0.3.321";
 const T3_MCP_TOOL_TIMEOUT_MS: u64 = 65 * 60 * 1000;
 /// `CLAUDE_T3_MCP_TOOL_WILDCARD`: T3's tools are pre-approved (`claudeMcpQueryOverrides`).
 const T3_MCP_TOOL_WILDCARD: &str = "mcp__t3-code__*";
+/// `CLAUDE_BOOT_TIMEOUT`.
+const BOOT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// `CLAUDE_MCP_REGISTRATION_TIMEOUT`.
 const MCP_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -397,7 +403,10 @@ fn conversation_head(start: &RunStartContext) -> Option<&str> {
 pub struct ClaudeSession {
     client: Arc<StreamJsonClient>,
     thread_id: String,
-    native_id: String,
+    /// The native session the CLI is on, and the ones it was on before (`clearedNativeSessions`):
+    /// /clear moves a live process to a new session id.
+    native_id: Mutex<String>,
+    left_native_ids: Mutex<Vec<String>>,
     /// The live selection: the API model id and the flag settings last applied.
     selection: tokio::sync::Mutex<(String, Value)>,
     payload: Value,
@@ -407,13 +416,20 @@ pub struct ClaudeSession {
     phase: Mutex<Option<&'static str>>,
     /// Turns started; the idle stop only fires if none started since.
     turns: AtomicU64,
+    last_activity: Mutex<tokio::time::Instant>,
     resumed: bool,
     /// The CLI was closed (Stop closes the query); the next turn resumes in a new process.
     process_gone: std::sync::atomic::AtomicBool,
+    /// T3 closed the CLI, so its end is no crash (`ClaudeLiveQueryContext.stopping`).
+    stopping: std::sync::atomic::AtomicBool,
     /// The ledger this process's next result grows from.
     ledger: Mutex<Option<claude_adapter::Ledger>>,
     /// The process sent its first `init` (`receivedInit`).
     received_init: std::sync::atomic::AtomicBool,
+    /// The process sent anything at all, so its exit is not a failed start.
+    answered: std::sync::atomic::AtomicBool,
+    /// How this CLI echoes prompt uuids (`promptEchoMode`).
+    echo_mode: Mutex<super::claude_echo::EchoMode>,
     /// This process's hold on the thread's MCP credential, released when the CLI ends.
     mcp: Mutex<Option<McpLease>>,
     /// The `SubagentStart` hook's callback id and the context it answers with.
@@ -428,17 +444,44 @@ pub struct ClaudeSession {
     subagents: Mutex<super::claude_subagents::Registry>,
     /// The last finished turn: a running subagent's frames read while idle still belong to it.
     settled: Mutex<Option<ClaudeTurn>>,
-    /// Checkpoints of ended runs whose background subagents still run, by run.
-    held_checkpoints: Mutex<HashMap<String, Vec<crate::orchestration::sink::Effect>>>,
     /// `awaitBackgroundTasks` calls for whichever reader holds the roster: the running turn,
     /// or the between-turns reader.
     waits: Mutex<Vec<WaitRequest>>,
     wait_ready: tokio::sync::Notify,
+    cwd: String,
+    /// Where the CLI's commands write their output, and the ones being read (`taskOutputTails`).
+    output_root: PathBuf,
+    tails: Mutex<super::claude_output_tail::Tails>,
+    /// The permission mode the CLI was launched in, and the one its first `init` reported.
+    requested_mode: &'static str,
+    opened_mode: Mutex<Option<String>>,
     /// The title the native session last took (`appliedSessionTitles`); `claude --resume` shows it.
     applied_title: Mutex<Option<String>>,
 }
 
 impl ClaudeSession {
+    fn native_id(&self) -> String {
+        lock(&self.native_id).clone()
+    }
+
+    /// `adoptNativeSessionId`: `init` named another native session than the one T3 opened.
+    fn adopt_native_id(&self, providers: &Providers, native_id: &str) {
+        let left = std::mem::replace(&mut *lock(&self.native_id), native_id.to_owned());
+        let mut ledgers = lock(&providers.claude.ledgers);
+        if let Some(ledger) = ledgers.remove(&left) {
+            ledgers.insert(native_id.to_owned(), ledger);
+        }
+        lock(&self.left_native_ids).push(left);
+    }
+
+    /// Whether `native_id` is this session under its current or an earlier id.
+    fn is_native(&self, native_id: &str) -> bool {
+        *lock(&self.native_id) == native_id
+            || lock(&self.left_native_ids)
+                .iter()
+                .any(|left| left == native_id)
+    }
+
     /// `applySessionTitle`: renames the native session unless it already has `title`. A failed or
     /// timed-out rename forgets the applied title so the next turn sends it again.
     async fn apply_title(&self, title: &str) {
@@ -492,17 +535,106 @@ fn apply_waits(session: &ClaudeSession, turn: &mut ClaudeTurn) -> Vec<Event> {
 }
 
 impl ClaudeSession {
-    /// Closes the CLI; the credential it held ends with it.
-    /// The held checkpoints of runs whose last subagent just settled.
-    fn release_checkpoints(&self, runs: Vec<String>) -> Vec<crate::orchestration::sink::Effect> {
-        let mut held = lock(&self.held_checkpoints);
-        runs.iter()
-            .filter_map(|run| held.remove(run))
-            .flatten()
-            .collect()
+    /// Ends the subagents a closed CLI ran, on the turn that last ran.
+    fn end_subagents(&self, interrupted: bool) -> Vec<Event> {
+        let mut registry = lock(&self.subagents);
+        let mut stash = lock(&self.stash);
+        let mut settled = lock(&self.settled);
+        let Some(turn) = settled.as_mut() else {
+            return Vec::new();
+        };
+        turn.subagents = std::mem::take(&mut *registry);
+        let status = if interrupted { "cancelled" } else { "failed" };
+        let events = turn.end_subagents(status, stash.make_contiguous());
+        *registry = std::mem::take(&mut turn.subagents);
+        events
     }
 
+    /// The CLI ended by itself while no turn ran: the thread's agent hears what work it lost, and
+    /// the next turn resumes the session in a new process.
+    async fn exited_idle(&self, engine: &crate::orchestration::engine::Engine) {
+        *lock(&self.phase) = Some("launch");
+        let mut events = vec![phase_event(&self.thread_id, &self.payload, Some("launch"))];
+        let mut effects = Vec::new();
+        let context = lock(&self.settled).as_ref().map(|turn| turn.ctx.clone());
+        let lost: Vec<Value> = {
+            let mut registry = lock(&self.subagents);
+            let mut stash = lock(&self.stash);
+            let wakes = registry.wake.offered;
+            let reported: HashSet<String> = stash
+                .make_contiguous()
+                .iter()
+                .filter(|frame| wakes && frame["subtype"] == "task_notification")
+                .filter_map(|frame| frame["task_id"].as_str().map(str::to_owned))
+                .collect();
+            let tasks = registry.roster.published();
+            registry.roster.end_turn("", false);
+            tasks
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|task| {
+                    !task["taskId"]
+                        .as_str()
+                        .is_some_and(|id| reported.contains(id))
+                })
+                .cloned()
+                .collect()
+        };
+        if let Some(ctx) = context {
+            let thread_id = self.thread_id.clone();
+            let provider_thread_id = ctx.provider_thread_id.clone();
+            let recorded = engine
+                .read(move |connection| {
+                    let note = crate::orchestration::background_note::lost_work(
+                        connection,
+                        &thread_id,
+                        &provider_thread_id,
+                        &lost,
+                    )?;
+                    let thread = crate::orchestration::sink::read_payload(
+                        connection,
+                        "orchestration_v2_projection_provider_threads",
+                        "provider_thread_id",
+                        &provider_thread_id,
+                    )?;
+                    Ok::<_, rusqlite::Error>((note, thread))
+                })
+                .await;
+            match recorded {
+                Ok(((notes, continuations), thread)) => {
+                    events.extend(notes);
+                    effects.extend(continuations);
+                    if let Some(mut thread) = thread.filter(|thread| {
+                        thread["pendingBackgroundTasks"]
+                            .as_array()
+                            .is_some_and(|tasks| !tasks.is_empty())
+                    }) {
+                        let now = crate::time::now_iso();
+                        thread["status"] = json!("idle");
+                        thread["pendingBackgroundTasks"] = json!([]);
+                        thread["updatedAt"] = json!(now);
+                        events.push(
+                            Event::new(&self.thread_id, "provider-thread.updated", &now, thread)
+                                .run(Some(&ctx.run_id))
+                                .node(Some(&ctx.root_node_id))
+                                .instance(Some(&ctx.instance_id))
+                                .driver(Some("claudeAgent")),
+                        );
+                    }
+                }
+                Err(error) => eprintln!("claude: lost work not read: {error}"),
+            }
+        }
+        events.extend(self.end_subagents(false));
+        if let Err(error) = engine.write(events, effects).await {
+            eprintln!("claude: failed to record the CLI's exit: {error}");
+        }
+    }
+
+    /// Closes the CLI; the credential it held ends with it.
     async fn close(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
         self.client.close().await;
         lock(&self.mcp).take();
     }
@@ -515,8 +647,12 @@ struct ActiveTurn {
     thread_id: String,
     run_id: String,
     instance_id: String,
-    /// Steers Claude has not started yet: prompt uuid and message id (`pendingSteers`).
-    steers: Mutex<Vec<(String, String)>>,
+    /// The prompt's uuid; a continuation sends none.
+    prompt_uuid: Option<String>,
+    /// Steers Claude has not started yet (`pendingSteers`).
+    steers: Mutex<Vec<Steer>>,
+    /// Every steer sent this turn, read or not (`steerUuids`).
+    steer_uuids: Mutex<HashSet<String>>,
     /// A steer was sent this turn (`steeredTurns`).
     steered: std::sync::atomic::AtomicBool,
     root_node_id: String,
@@ -524,11 +660,23 @@ struct ActiveTurn {
     provider_thread: Mutex<Value>,
 }
 
+struct Steer {
+    uuid: String,
+    message_id: String,
+    text: String,
+}
+
 #[derive(Default)]
 pub struct Sessions {
     by_session: tokio::sync::Mutex<HashMap<String, Arc<ClaudeSession>>>,
     /// Each Claude session's model ledger, kept across its processes (`modelLedgers`).
     ledgers: Mutex<HashMap<String, claude_adapter::Ledger>>,
+    /// Native sessions already told Auto is unavailable (`announcedAutoFallbacks`).
+    auto_fallbacks: Mutex<HashSet<String>>,
+    /// Native sessions Claude could not find (`missingNativeThreads`).
+    missing: Mutex<HashSet<String>>,
+    /// The records of sessions whose process never opened, for the next turn that opens one.
+    unopened: Mutex<HashMap<String, Value>>,
     /// Context windows Claude Code reported, per instance and model.
     windows: Mutex<HashMap<(String, String), i64>>,
     latest_plans: claude_adapter::LatestPlans,
@@ -651,7 +799,12 @@ impl Sessions {
         };
         let content = user_content.content;
         let uuid = ids::uuid();
-        lock(&active.steers).push((uuid.clone(), message.message_id.clone()));
+        lock(&active.steers).push(Steer {
+            uuid: uuid.clone(),
+            message_id: message.message_id.clone(),
+            text: message.text.clone(),
+        });
+        lock(&active.steer_uuids).insert(uuid.clone());
         active.steered.store(true, Ordering::Relaxed);
         steer_status(
             providers.engine(),
@@ -699,7 +852,7 @@ impl Sessions {
             if (next_effort || !live_effort)
                 && let Err(error) = session.apply_selection(selection).await
             {
-                lock(&active.steers).retain(|(id, _)| *id != uuid);
+                lock(&active.steers).retain(|steer| steer.uuid != uuid);
                 return Some(Err(error.to_string()));
             }
         }
@@ -711,12 +864,18 @@ impl Sessions {
             )
             .await;
         Some(sent.map_err(|error| {
-            lock(&active.steers).retain(|(id, _)| *id != uuid);
+            lock(&active.steers).retain(|steer| steer.uuid != uuid);
             error.to_string()
         }))
     }
 
-    pub async fn interrupt(&self, provider_session_id: &str, provider_turn_id: &str) -> bool {
+    /// `interruptTurn`.
+    pub async fn interrupt(
+        &self,
+        engine: &crate::orchestration::engine::Engine,
+        provider_session_id: &str,
+        provider_turn_id: &str,
+    ) -> bool {
         let Some(session) = self
             .by_session
             .lock()
@@ -726,11 +885,29 @@ impl Sessions {
         else {
             return false;
         };
-        if let Some(active) = lock(&session.active).clone()
-            && active.provider_turn_id == provider_turn_id
-        {
-            let _ = active.interrupt.send(());
+        if let Some(active) = lock(&session.active).clone() {
+            if active.provider_turn_id == provider_turn_id {
+                let _ = active.interrupt.send(());
+            }
+            return true;
         }
+        // Work that outlived its turn runs in the CLI, so Stop ends the process and any wake it
+        // had pending; the next turn resumes the session in a new one.
+        if !session.process_gone.swap(true, Ordering::Relaxed) {
+            session.close().await;
+            *lock(&session.phase) = Some("launch");
+            let mut events = vec![phase_event(
+                &session.thread_id,
+                &session.payload,
+                Some("launch"),
+            )];
+            events.extend(session.end_subagents(true));
+            if let Err(error) = engine.write(events, Vec::new()).await {
+                eprintln!("claude: failed to record the stop: {error}");
+            }
+        }
+        *lock(&session.subagents) = super::claude_subagents::Registry::default();
+        lock(&session.stash).clear();
         true
     }
 
@@ -751,7 +928,7 @@ impl Sessions {
         else {
             return;
         };
-        if session.native_id != native_id || session.process_gone.load(Ordering::Relaxed) {
+        if !session.is_native(native_id) || session.process_gone.load(Ordering::Relaxed) {
             return;
         }
         session.apply_title(title).await;
@@ -885,7 +1062,10 @@ async fn open_session(
     reported: Option<&'static str>,
     applied_title: Option<String>,
 ) -> Result<Arc<ClaudeSession>, ProviderError> {
-    let base = launch_base(&instance_config(providers.engine(), start.instance_id()));
+    let base = launch_base(&instance_entry(
+        &providers.engine().config,
+        start.instance_id(),
+    ));
     let open_phase = if resume { "resume" } else { "launch" };
     let write = |phase| {
         providers.engine().write(
@@ -974,16 +1154,23 @@ async fn open_session(
     initialize["promptSuggestions"] = json!(suggests);
     initialize["supportedDialogKinds"] = json!(["resume_return"]);
     let initialized =
-        match tokio::time::timeout(Duration::from_secs(60), client.control(initialize)).await {
+        match tokio::time::timeout(BOOT_TIMEOUT, client.control(initialize)).await {
             Ok(Ok(_)) => Ok(()),
-            Ok(Err(error)) => Err(failed(error.to_string())),
-            Err(_) => Err(failed(
-                "Claude Code did not answer initialize within 60 seconds.",
-            )),
+            Ok(Err(_)) => {
+                let failure = client.exit_failure(false).await;
+                Err(str_field(&failure, "message")
+                    .unwrap_or(super::START_FAILED)
+                    .to_owned())
+            }
+            Err(_) => Err("Claude timed out while starting up. Retry the turn; if it keeps failing, check Claude and the server logs.".to_owned()),
         };
-    if let Err(error) = initialized {
+    if let Err(message) = initialized {
         client.kill().await;
-        return Err(error);
+        if mcp_servers.is_some() {
+            let _ = write("mcp").await;
+        }
+        let _ = write(open_phase).await;
+        return Err(ProviderError::Known(message));
     }
     if let Some(servers) = mcp_servers {
         let _ = write("mcp").await;
@@ -997,8 +1184,8 @@ async fn open_session(
         match registered {
             Err(_) => {
                 client.kill().await;
-                return Err(failed(
-                    "Claude Code did not register T3 Code's MCP server within 90 seconds.",
+                return Err(ProviderError::Known(
+                    "Claude timed out while registering its MCP tools. Retry the turn; if it keeps failing, check Claude and the server logs.".to_owned(),
                 ));
             }
             Ok(Ok(result)) => {
@@ -1029,7 +1216,8 @@ async fn open_session(
     Ok(Arc::new(ClaudeSession {
         client,
         thread_id: start.thread_id.clone(),
-        native_id,
+        native_id: Mutex::new(native_id),
+        left_native_ids: Mutex::default(),
         selection: tokio::sync::Mutex::new((
             api_model(start),
             flag_settings(&start.run["modelSelection"]),
@@ -1041,18 +1229,26 @@ async fn open_session(
         turns: AtomicU64::new(0),
         resumed: resume,
         process_gone: std::sync::atomic::AtomicBool::new(false),
+        stopping: std::sync::atomic::AtomicBool::new(false),
         ledger: Mutex::new(ledger),
         received_init: std::sync::atomic::AtomicBool::new(false),
+        answered: std::sync::atomic::AtomicBool::new(false),
+        echo_mode: Mutex::default(),
         mcp: Mutex::new(lease),
         subagent_hook,
         suggests,
         stash: Mutex::new(std::collections::VecDeque::new()),
+        last_activity: Mutex::new(tokio::time::Instant::now()),
         turn_wanted: tokio::sync::Notify::new(),
         subagents: Mutex::new(super::claude_subagents::Registry::default()),
         settled: Mutex::new(None),
-        held_checkpoints: Mutex::new(HashMap::new()),
         waits: Mutex::new(Vec::new()),
         wait_ready: tokio::sync::Notify::new(),
+        cwd: start.cwd.clone(),
+        output_root: super::claude_output_tail::output_root(&base.env, &start.cwd),
+        tails: Mutex::default(),
+        requested_mode: permission_mode(&start.runtime_mode, &start.interaction_mode),
+        opened_mode: Mutex::new(None),
         applied_title: Mutex::new(applied_title),
     }))
 }
@@ -1068,7 +1264,10 @@ fn fork_session(
     let source_native = str_field(&source["nativeThreadRef"], "nativeId").ok_or_else(|| {
         format!("Provider thread {source_id} is missing a native Claude session id.")
     })?;
-    let base = launch_base(&instance_config(providers.engine(), start.instance_id()));
+    let base = launch_base(&instance_entry(
+        &providers.engine().config,
+        start.instance_id(),
+    ));
     let config_dir =
         super::claude_fork::config_dir(&base.env).ok_or("Claude has no config directory.")?;
     let recorded = fork_up_to_message_id(fork)?;
@@ -1128,6 +1327,14 @@ fn fork_up_to_message_id(fork: &super::native_fork::NativeFork) -> Result<Option
             )
         });
     }
+    // Compaction answers with no message, so its boundary is the turn before it.
+    if fork.compacted
+        && let Some(cursor) = turns[..boundary]
+            .last()
+            .and_then(|turn| super::rollback::claude_turn_cursor(turn))
+    {
+        return Ok(Some(cursor.to_owned()));
+    }
     Err(format!(
         "Cannot fork Claude thread from prior provider turn {turn_id}: no SDK assistant message cursor was recorded for that turn."
     ))
@@ -1150,6 +1357,27 @@ pub(crate) async fn start_turn(
         .await
         .get(&provider_session_id)
         .cloned();
+    let gone = previous
+        .as_ref()
+        .is_none_or(|session| session.process_gone.load(Ordering::Relaxed));
+    if let Some(native) = start.provider_thread["nativeThreadRef"]["nativeId"]
+        .as_str()
+        .filter(|_| gone)
+    {
+        if lock(&providers.claude.missing).contains(native) {
+            return Err(ProviderError::ResumeLost(format!(
+                "Claude Code has no conversation {native} to resume."
+            )));
+        }
+        let env = launch_base(&instance_entry(&providers.engine().config, &instance_id)).env;
+        if super::claude_fork::config_dir(&env)
+            .is_some_and(|dir| super::claude_fork::transcript_is_empty(&dir, native))
+        {
+            return Err(ProviderError::ResumeLost(format!(
+                "Claude Code saved no messages in conversation {native}."
+            )));
+        }
+    }
     // A fork's first run forks the source's Claude session (`loadProviderThread`).
     let mut forked = None;
     if previous.is_none()
@@ -1204,11 +1432,11 @@ pub(crate) async fn start_turn(
     // A rewind to the thread start gives the thread a new, empty native session.
     let reset = previous
         .as_ref()
-        .is_some_and(|session| thread_native.is_some_and(|native| native != session.native_id));
+        .is_some_and(|session| thread_native.is_some_and(|native| !session.is_native(native)));
     let head = conversation_head(&start);
     // A pinned head decides where a fresh process resumes.
     let live = previous.clone().filter(|session| {
-        !reset && head.is_none() && !session.process_gone.load(Ordering::Relaxed)
+        !start.recover && !reset && head.is_none() && !session.process_gone.load(Ordering::Relaxed)
     });
     if let Some(stale) = previous
         .as_ref()
@@ -1216,23 +1444,31 @@ pub(crate) async fn start_turn(
     {
         stale.process_gone.store(true, Ordering::Relaxed);
         stale.close().await;
+    } else if let Some(closing) = previous.as_ref().filter(|_| live.is_none()) {
+        // Stop may still be waiting for this CLI to exit.
+        closing.close().await;
     }
-    let recorded = if reset {
+    let recorded = if start.recover {
+        None
+    } else if reset {
         thread_native.map(str::to_owned)
     } else {
         previous
             .as_ref()
-            .map(|session| session.native_id.clone())
+            .map(|session| session.native_id())
             .or_else(|| thread_native.map(str::to_owned))
     };
     let resume = live.is_none()
         && recorded.is_some()
         && (!reset || head.is_some() || start.provider_turn_ordinal > 1 || forked.is_some());
     let native_id = recorded.unwrap_or_else(ids::uuid);
-    let payload = previous.as_ref().map_or_else(
-        || session_payload(&start, &provider_session_id),
-        |session| session.payload.clone(),
-    );
+    let unopened = lock(&providers.claude.unopened).remove(&provider_session_id);
+    let known = previous.is_some() || unopened.is_some();
+    let payload = previous
+        .as_ref()
+        .map(|session| session.payload.clone())
+        .or(unopened)
+        .unwrap_or_else(|| session_payload(&start, &provider_session_id));
     // With no CLI running the record shows the next turn's `launch` (`nextTurnLaunches`).
     let mut shown = payload.clone();
     if live.is_none() {
@@ -1262,9 +1498,10 @@ pub(crate) async fn start_turn(
         "claudeAgent",
         &instance_id,
         &canonical_session(shown),
-        previous.is_none(),
+        !known,
     );
     let forked_thread = forked.is_some();
+    let fresh = start.provider_thread["nativeThreadRef"]["nativeId"].is_null();
     let (started, begun) = begin_run(
         &start,
         run_id,
@@ -1272,11 +1509,6 @@ pub(crate) async fn start_turn(
         &provider_session_id,
         &native_id,
         |thread| {
-            // The attachment budget carries over while the native session lasts.
-            let mut metadata = thread["nativeMetadata"]
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
             // A fork's thread is the one `forkThread` returned (`makeProviderThread`): no title,
             // goal or background tasks yet.
             if forked_thread {
@@ -1284,10 +1516,10 @@ pub(crate) async fn start_turn(
                     fields.remove("goal");
                     fields.remove("pendingBackgroundTasks");
                 }
-            } else {
-                metadata.insert("title".into(), json!(title));
+            } else if fresh {
+                // `ensureThread` titles the session it creates; a recorded one keeps its metadata.
+                thread["nativeMetadata"]["title"] = json!(title);
             }
-            thread["nativeMetadata"] = Value::Object(metadata);
             handoffs.shape_running_thread(&start, thread, true);
         },
     );
@@ -1296,6 +1528,7 @@ pub(crate) async fn start_turn(
         begun.insert(1, fork.consumed_event(&start, &started.provider_thread));
     }
     events.extend(begun);
+    handoffs.place_recovery_item(&start, run_id, &mut events);
     providers
         .engine()
         .write(events, Vec::new())
@@ -1314,7 +1547,7 @@ pub(crate) async fn start_turn(
             let applied_title = if resume {
                 previous
                     .as_ref()
-                    .filter(|session| session.native_id == native_id)
+                    .filter(|session| session.is_native(&native_id))
                     .and_then(|session| lock(&session.applied_title).clone())
                     .or_else(|| {
                         str_field(&start.provider_thread["nativeMetadata"], "title")
@@ -1326,13 +1559,39 @@ pub(crate) async fn start_turn(
             let session = open_session(
                 providers,
                 &start,
-                payload,
-                native_id,
+                payload.clone(),
+                native_id.clone(),
                 resume,
                 reported,
                 applied_title,
             )
-            .await?;
+            .await;
+            let session = match session {
+                Ok(session) => session,
+                // The run is already running: `startRootRun`'s failed terminal settles it.
+                Err(error) => {
+                    eprintln!("provider: claude session failed to open: {error}");
+                    let message = match &error {
+                        ProviderError::Known(message) => message,
+                        _ => super::START_FAILED,
+                    };
+                    if message == super::stream_json::CONVERSATION_NOT_FOUND {
+                        lock(&providers.claude.missing).insert(native_id);
+                    }
+                    if previous.is_none() {
+                        lock(&providers.claude.unopened).insert(provider_session_id, payload);
+                    }
+                    let events =
+                        super::failed_start_terminal_with(providers.engine(), &started, message)
+                            .await;
+                    providers
+                        .engine()
+                        .write(events, checkpoint_effects(&started))
+                        .await
+                        .map_err(|error| failed(error.to_string()))?;
+                    return Ok(());
+                }
+            };
             providers
                 .claude
                 .by_session
@@ -1382,26 +1641,35 @@ pub(crate) async fn start_turn(
         latest_plans: providers.claude.latest_plans.clone(),
     };
     let mut turn = ClaudeTurn::new(ctx);
-    // A newer run takes the provider thread over, so the ended runs it still held stop
-    // ingesting and capture their checkpoints (`providerThreadOwnerLost`).
-    let released: Vec<_> = lock(&session.held_checkpoints)
-        .drain()
-        .flat_map(|(_, effects)| effects)
-        .collect();
-    if !released.is_empty() {
-        providers
-            .engine()
-            .write(Vec::new(), released)
-            .await
-            .map_err(|error| failed(error.to_string()))?;
-    }
     turn.subagents = std::mem::take(&mut *lock(&session.subagents));
+    turn.subagents.transcripts = {
+        let base = launch_base(&instance_entry(&providers.engine().config, &instance_id));
+        super::claude_fork::config_dir(&base.env).map(|config_dir| {
+            super::claude_transcripts::Transcripts {
+                config_dir: Path::new(&start.cwd).join(config_dir),
+                session_id: lock(&session.native_id).clone(),
+            }
+        })
+    };
     turn.continuation = start.provider_continuation;
     if turn.continuation {
         turn.subagents.wake.offered = false;
     } else {
         turn.subagents.wake.start_user_turn();
     }
+    turn.outcome.compact_command =
+        start.attachments.is_empty() && start.raw_text.trim().to_lowercase() == "/compact";
+    turn.outcome.signed_out = {
+        let base = launch_base(&instance_entry(&providers.engine().config, &instance_id));
+        let config_dir = base
+            .env
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "CLAUDE_CONFIG_DIR")
+            .map(|(_, dir)| dir.clone())
+            .or_else(|| std::env::var("CLAUDE_CONFIG_DIR").ok());
+        super::claude_outcome::signed_out_message(config_dir.as_deref(), &start.cwd)
+    };
     turn.run_model_selection = start.run["modelSelection"].clone();
     turn.app_thread = {
         let thread_id = start.thread_id.clone();
@@ -1420,6 +1688,10 @@ pub(crate) async fn start_turn(
     if clears_phase {
         events.push(phase_event(&start.thread_id, &session.payload, None));
     }
+    // An init that arrived before this turn attached, as on a reused session.
+    if let Some(notice) = auto_fallback_notice(providers, &session, turn.continuation) {
+        events.push(turn.notice("auto-mode-unavailable", &notice));
+    }
     events.push(turn.started_event());
     // A continuation sends no prompt, so its budget and thread stay as they were.
     let (sent_bytes, sent_pages) = if turn.continuation {
@@ -1436,7 +1708,8 @@ pub(crate) async fn start_turn(
         thread["nativeMetadata"]["forkHeadMessageId"] = fork_head;
     }
     thread["goal"] = Value::Null;
-    thread["pendingBackgroundTasks"] = turn.subagents.roster.published();
+    let stored = thread["pendingBackgroundTasks"].take();
+    thread["pendingBackgroundTasks"] = turn.subagents.roster.published_over(&stored);
     thread["updatedAt"] = json!(crate::time::now_iso());
     let thread = crate::orchestration::commands::canonical_provider_thread(thread);
     turn.provider_thread = thread.clone();
@@ -1465,7 +1738,9 @@ pub(crate) async fn start_turn(
         thread_id: start.thread_id.clone(),
         run_id: run_id.to_owned(),
         instance_id: instance_id.clone(),
+        prompt_uuid: (!turn.continuation).then(ids::uuid),
         steers: Mutex::new(Vec::new()),
+        steer_uuids: Mutex::default(),
         steered: std::sync::atomic::AtomicBool::new(false),
         root_node_id: turn.ctx.root_node_id.clone(),
         provider_thread: Mutex::new(thread.clone()),
@@ -1473,12 +1748,12 @@ pub(crate) async fn start_turn(
     *lock(&session.active) = Some(active.clone());
     // Frames answering this prompt are the turn's, not the idle reader's.
     session.turn_wanted.notify_waiters();
-    if !turn.continuation {
+    if active.prompt_uuid.is_some() {
         session
             .client
             .send(
                 &json!({"type": "user", "message": {"role": "user", "content": user_content.content},
-                "parent_tool_use_id": null, "uuid": ids::uuid()}),
+                "parent_tool_use_id": null, "uuid": active.prompt_uuid}),
             )
             .await
             .map_err(|error| failed(error.to_string()))?;
@@ -1510,7 +1785,145 @@ fn restores_model_ledger(version: Option<&str>) -> bool {
     version.is_some_and(|version| parse(version) >= vec![2, 1, 280])
 }
 
+/// `announceAutoFallback`: Claude says at init whether it runs in Auto; the notice shows once per
+/// native session.
+fn auto_fallback_notice(
+    providers: &Providers,
+    session: &ClaudeSession,
+    continuation: bool,
+) -> Option<String> {
+    let opened = lock(&session.opened_mode).clone()?;
+    if session.requested_mode != "auto"
+        || opened == "auto"
+        || continuation
+        || !lock(&providers.claude.auto_fallbacks).insert(session.native_id())
+    {
+        return None;
+    }
+    let base = launch_base(&instance_entry(
+        &providers.engine().config,
+        session.payload["providerInstanceId"]
+            .as_str()
+            .unwrap_or_default(),
+    ));
+    let reason = super::claude_fork::config_dir(&base.env).and_then(|config_dir| {
+        super::claude_modes::mode_availability(
+            &config_dir,
+            Path::new(&session.cwd),
+            &base.launch_args,
+        )
+        .auto_disabled_by
+    });
+    Some(super::claude_modes::auto_unavailable_notice(reason))
+}
+
+/// The ledger growth `ClaudeSession::arrived` measured, kept on the result frame itself.
+const GROWTH: &str = "t3LedgerGrowth";
+
+fn growth_of(result: &Value) -> Option<(i64, i64)> {
+    Some((result[GROWTH][0].as_i64()?, result[GROWTH][1].as_i64()?))
+}
+
 impl ClaudeSession {
+    /// What a frame changes when it arrives, however long a turn then holds it.
+    fn arrived(&self, providers: &Providers, mut frame: Value) -> Value {
+        *lock(&self.last_activity) = tokio::time::Instant::now();
+        if frame["type"] == "result" {
+            if let Some((input, output)) = self.record_result(providers, &frame) {
+                frame[GROWTH] = json!([input, output]);
+            }
+        } else if frame["type"] == "system" && frame["subtype"] == "init" {
+            if let Some(reported) = str_field(&frame, "session_id")
+                && !reported.is_empty()
+                && !self.process_gone.load(Ordering::Relaxed)
+                && *lock(&self.native_id) != reported
+            {
+                self.adopt_native_id(providers, reported);
+            }
+            if self.received_init.swap(true, Ordering::Relaxed) {
+                return frame;
+            }
+            *lock(&self.opened_mode) = Some(
+                frame["permissionMode"]
+                    .as_str()
+                    .unwrap_or(self.requested_mode)
+                    .to_owned(),
+            );
+            // An older CLI's resume starts its ledger from zero.
+            if self.resumed && !restores_model_ledger(frame["claude_code_version"].as_str()) {
+                *lock(&self.ledger) = Some(Vec::new());
+            }
+        }
+        frame
+    }
+
+    /// A tool result ends its command's tail, after a last read.
+    async fn end_tails(&self, message: &Value) {
+        if message["type"] != "user" || lock(&self.tails).is_empty() {
+            return;
+        }
+        let results: Vec<&str> = message["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["tool_use_id"].as_str())
+            .collect();
+        let ending = lock(&self.tails).take(|id| results.contains(&id));
+        ending.finish().await;
+    }
+
+    /// Follows a foreground command's output file from its `task_started` until it settles.
+    async fn tail_output(&self, providers: &Providers, turn: &ClaudeTurn, message: &Value) {
+        self.end_tails(message).await;
+        // Older Claude Code builds omit `is_backgrounded` on foreground calls.
+        if message["type"] != "system"
+            || message["subtype"] != "task_started"
+            || message["task_type"] != "local_bash"
+            || message["is_backgrounded"] == true
+        {
+            return;
+        }
+        let (Some(call), Some(task), Some(session_id)) = (
+            str_field(message, "tool_use_id"),
+            str_field(message, "task_id"),
+            str_field(message, "session_id"),
+        ) else {
+            return;
+        };
+        let Some(thread_id) = turn.command_thread(call) else {
+            return;
+        };
+        let mut tails = lock(&self.tails);
+        if tails.has(call) {
+            return;
+        }
+        let hub = providers.command_output.clone();
+        let item_id = claude_adapter::turn_item_id(call);
+        tails.start(
+            call,
+            self.output_root.clone(),
+            session_id,
+            task,
+            move |chunk| hub.append(&thread_id, &item_id, chunk),
+        );
+    }
+
+    /// `hasPendingBackgroundWork`: this process ends its shells and subagents with it.
+    fn has_pending_background_work(&self) -> bool {
+        if self.process_gone.load(Ordering::Relaxed) {
+            return false;
+        }
+        let subagents = lock(&self.subagents);
+        subagents.has_running()
+            || subagents.roster.has_pending_work()
+            || lock(&self.stash).iter().any(|frame| {
+                matches!(
+                    frame["type"].as_str(),
+                    Some("user" | "assistant" | "result")
+                )
+            })
+    }
+
     /// Advances the ledger to this result's `modelUsage` and returns its growth.
     fn record_result(&self, providers: &Providers, result: &Value) -> Option<(i64, i64)> {
         let current = claude_adapter::model_ledger(&result["modelUsage"]);
@@ -1525,10 +1938,10 @@ impl ClaudeSession {
         let mut ledgers = lock(&providers.claude.ledgers);
         match ledger.as_ref() {
             Some(ledger) => {
-                ledgers.insert(self.native_id.clone(), ledger.clone());
+                ledgers.insert(self.native_id(), ledger.clone());
             }
             None => {
-                ledgers.remove(&self.native_id);
+                ledgers.remove(&self.native_id());
             }
         }
         growth
@@ -1542,7 +1955,24 @@ fn schedule_idle_stop(
     generation: u64,
 ) {
     tokio::spawn(async move {
-        tokio::time::sleep(super::IDLE_TIMEOUT).await;
+        *lock(&session.last_activity) = tokio::time::Instant::now();
+        loop {
+            let quiet_until = *lock(&session.last_activity) + super::IDLE_TIMEOUT;
+            tokio::time::sleep_until(quiet_until).await;
+            if session.turns.load(Ordering::Relaxed) != generation {
+                return;
+            }
+            // Background work reports through this process, so each frame restarts the wait.
+            if lock(&session.last_activity).elapsed() < super::IDLE_TIMEOUT {
+                continue;
+            }
+            if !session.has_pending_background_work()
+                && !has_agent_server_for_threads(vec![session.thread_id.clone()]).await
+            {
+                break;
+            }
+            tokio::time::sleep(super::IDLE_TIMEOUT).await;
+        }
         stop_idle(&providers, &session, &provider_session_id, generation).await;
     });
 }
@@ -1581,6 +2011,62 @@ async fn record_stopped(engine: &crate::orchestration::engine::Engine, session: 
     }
 }
 
+/// `CLAUDE_WAKE_TURN_START_DEADLINE`.
+const WAKE_TURN_START_DEADLINE: Duration = Duration::from_secs(120);
+
+/// `interruptTurn`: asks Claude to stop, then closes the query; its last frames still count.
+fn stop_process(session: &Arc<ClaudeSession>) {
+    session.process_gone.store(true, Ordering::Relaxed);
+    let session = session.clone();
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            session.client.control(json!({"subtype": "interrupt"})),
+        )
+        .await;
+        session.close().await;
+    });
+}
+
+/// `bufferWakeMessage`: keeps a wake's frame for a continuation run and asks for that run once
+/// the wake has begun.
+fn hold_wake_frame(
+    providers: &Providers,
+    session: &ClaudeSession,
+    registry: &mut super::claude_subagents::Registry,
+    thread_id: &str,
+    frame: Value,
+) {
+    let mut stash = lock(&session.stash);
+    let (hold, offers) = registry.on_idle_frame(&frame, stash.make_contiguous());
+    if hold {
+        stash.push_back(frame);
+    }
+    drop(stash);
+    if offers {
+        offer_wake(providers, registry, thread_id);
+    }
+}
+
+/// `offerWakeContinuation`.
+fn offer_wake(
+    providers: &Providers,
+    registry: &mut super::claude_subagents::Registry,
+    thread_id: &str,
+) {
+    if std::mem::replace(&mut registry.wake.offered, true) {
+        return;
+    }
+    let message_id = format!(
+        "message:thread:{}:ordinal:1:{}",
+        ids::enc(thread_id),
+        ids::uuid()
+    );
+    providers
+        .continuations
+        .offer(registry.wake.continuation(thread_id, &message_id));
+}
+
 use crate::orchestration::sink::Event;
 
 #[allow(clippy::too_many_arguments)]
@@ -1600,7 +2086,24 @@ async fn run_turn(
     // The turn counter already moved, so a reader that has not started waiting yet stops too.
     session.turn_wanted.notify_waiters();
     let mut inbound = session.inbound.lock().await;
-    let mut replay = std::mem::take(&mut *lock(&session.stash));
+    // A held wake waits for a continuation of its own; a user turn leaves it.
+    let mut wake = if turn.continuation {
+        let absorbed = std::mem::take(&mut turn.subagents.wake.absorbed);
+        super::claude_echo::drain_wake(&mut lock(&session.stash), absorbed, |task| {
+            turn.subagents.roster.replayed(task)
+        })
+    } else {
+        super::claude_echo::WakeReplay::default()
+    };
+    let mut gate = super::claude_echo::PromptGate::new(active.prompt_uuid.clone());
+    let mut released: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
+    let mut wake_shown = !turn.continuation;
+    let mut wake_started = !turn.continuation;
+    let wake_deadline = tokio::time::Instant::now() + WAKE_TURN_START_DEADLINE;
+    let mut failure: Option<Value> = None;
+    let mut prompt_dropped = false;
+    // The attachment budget a running compaction will remove (`budget.compacting`).
+    let mut compacting: Option<Value> = None;
     let mut flush_at: Option<tokio::time::Instant> = None;
     // Stop that found no provider turn settles the run itself; the turn then stops at once.
     let stopped = super::settled_by_command(&engine, &started.run_id);
@@ -1608,7 +2111,21 @@ async fn run_turn(
     let mut settled_by_stop = false;
     let mut held_result: Option<(Value, Option<(i64, i64)>)> = None;
     let (status, result, ledger) = loop {
-        turn.idle_frame = !replay.is_empty();
+        if !wake_shown && wake.frames.is_empty() {
+            wake_shown = true;
+            if wake.ends {
+                break ("completed", None, None);
+            }
+            writer.emit(vec![turn.current_thread()]);
+        }
+        turn.idle_frame = !wake.frames.is_empty();
+        let silence = turn.silence_deadline();
+        let silent = async {
+            match silence {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         let flush = async {
             match flush_at {
                 Some(at) => tokio::time::sleep_until(at).await,
@@ -1617,15 +2134,43 @@ async fn run_turn(
         };
         tokio::select! {
             // Frames read between turns come first; one is taken only when this branch is polled.
-            message = async { match replay.pop_front() { Some(message) => Some(message), None => inbound.recv().await } } => match message {
-                None => break (if turn.interrupted { "interrupted" } else { "failed" }, None, None),
-                Some(message) => {
+            message = async {
+                if let Some(message) = released.pop_front().or_else(|| wake.frames.pop_front()) {
+                    return Some((message, true));
+                }
+                inbound.recv().await.map(|message| (session.arrived(&providers, message), false))
+            } => match message {
+                None => {
+                    released.extend(gate.release());
+                    if !released.is_empty() {
+                        continue;
+                    }
+                    prompt_dropped = !session.resumed && !session.received_init.load(Ordering::Relaxed);
+                    if turn.interrupted {
+                        break ("interrupted", None, None);
+                    }
+                    let ended = client.exit_failure(session.answered.load(Ordering::Relaxed)).await;
+                    if ended["message"] == super::stream_json::CONVERSATION_NOT_FOUND {
+                        lock(&providers.claude.missing).insert(session.native_id());
+                    }
+                    failure = Some(ended);
+                    break ("failed", None, None);
+                }
+                Some((message, decided)) => {
+                if message["type"] == super::claude_transcripts::EFFORT_FRAME {
+                    writer.emit(turn.on_message(&message));
+                    continue;
+                }
+                if !decided && message["type"] != "control_request" {
+                    session.answered.store(true, Ordering::Relaxed);
+                }
+                wake_started = wake_started || super::claude_echo::is_root_turn_frame(&message);
                 if !lock(&active.steers).is_empty() {
                     let (accepted, dropped) = steer_acceptance(&message);
                     for uuid in accepted {
                         let found = {
                             let mut steers = lock(&active.steers);
-                            steers.iter().position(|(id, _)| *id == uuid).map(|at| steers.remove(at).1)
+                            steers.iter().position(|steer| steer.uuid == uuid).map(|at| steers.remove(at).message_id)
                         };
                         if let Some(message_id) = found {
                             // Claude answers this steer now; that answer's result ends the turn.
@@ -1640,7 +2185,7 @@ async fn run_turn(
                         let gone = {
                             let mut steers = lock(&active.steers);
                             let before = steers.len();
-                            steers.retain(|(id, _)| *id != uuid);
+                            steers.retain(|steer| steer.uuid != uuid);
                             steers.len() != before && steers.is_empty()
                         };
                         if gone && let Some((held, ledger)) = held_result.take() {
@@ -1648,33 +2193,47 @@ async fn run_turn(
                         }
                     }
                 }
+                let message = if decided {
+                    message
+                } else {
+                    use super::claude_echo::Gate;
+                    let verdict = gate.admit(
+                        &mut lock(&session.echo_mode),
+                        &lock(&active.steer_uuids),
+                        message,
+                    );
+                    match verdict {
+                        Gate::Pass(message) => message,
+                        Gate::Release(frames) => {
+                            released.extend(frames);
+                            continue;
+                        }
+                        Gate::Held => continue,
+                        Gate::OtherTurn(notification) => {
+                            if notification {
+                                turn.subagents.wake.clear_reports();
+                            }
+                            continue;
+                        }
+                        Gate::Wake(frames) => {
+                            for frame in frames {
+                                hold_wake_frame(&providers, &session, &mut turn.subagents, &active.thread_id, frame);
+                            }
+                            continue;
+                        }
+                        Gate::NeverStarted => {
+                            failure = Some(super::failure::Failure {
+                                class: Some("provider_error"),
+                                message: Some("Claude acknowledged the message but never started a turn for it."),
+                                ..Default::default()
+                            }.build());
+                            break ("failed", None, None);
+                        }
+                    }
+                };
+                turn.watch_request(&message, active.prompt_uuid.as_deref());
+                session.tail_output(&providers, &turn, &message).await;
                 match message["type"].as_str() {
-                    // A steer cuts the segment it interrupts short; the turn goes on for the steer.
-                    Some("result")
-                        if active.steered.load(Ordering::Relaxed)
-                            && !turn.interrupted
-                            && matches!(message["terminal_reason"].as_str(), Some("aborted_streaming" | "aborted_tools")) =>
-                    {
-                        let ledger = session.record_result(&providers, &message);
-                        if let Some((held, held_ledger)) = held_result.take() {
-                            turn.absorb_segment(&held, held_ledger);
-                        }
-                        writer.emit(turn.steer_abort(&message, ledger));
-                    }
-                    // Claude ends its native turn but still owes a steer it echoed it will read.
-                    Some("result")
-                        if !lock(&active.steers).is_empty()
-                            && !turn.interrupted
-                            && message["subtype"] == "success"
-                            && message["is_error"] != true
-                            && !steer_acceptance(&message).0.is_empty() =>
-                    {
-                        let ledger = session.record_result(&providers, &message);
-                        if let Some((held, held_ledger)) = held_result.take() {
-                            turn.absorb_segment(&held, held_ledger);
-                        }
-                        held_result = Some((message, ledger));
-                    }
                     // A task notification's own result ends no user turn; one that took turns
                     // answered the notification, so its reports are spent.
                     Some("result") if message["origin"]["kind"] == "task-notification" && !turn.continuation && message["num_turns"] == 0 => {}
@@ -1682,14 +2241,8 @@ async fn run_turn(
                         if message["origin"]["kind"] == "task-notification" && !turn.continuation {
                             turn.subagents.wake.clear_reports();
                         }
-                        let status = if turn.interrupted {
-                            "interrupted"
-                        } else if message["is_error"] == true || message["subtype"] != "success" {
-                            "failed"
-                        } else {
-                            "completed"
-                        };
-                        let ledger = session.record_result(&providers, &message);
+                        turn.note_result_text(&message);
+                        let ledger = growth_of(&message);
                         let windows = claude_adapter::reported_windows(&message["modelUsage"]);
                         let instance = session.payload["providerInstanceId"].as_str().unwrap_or_default().to_owned();
                         let mut fresh = false;
@@ -1699,15 +2252,75 @@ async fn run_turn(
                         if fresh {
                             writer.emit(turn.republish_usage());
                         }
+                        if let Some((held, held_ledger)) = held_result.take() {
+                            turn.absorb_segment(&held, held_ledger);
+                        }
+                        // A steer cuts the segment it interrupts short; the turn goes on for the steer.
+                        if !turn.interrupted
+                            && active.steered.load(Ordering::Relaxed)
+                            && matches!(message["terminal_reason"].as_str(), Some("aborted_streaming" | "aborted_tools"))
+                        {
+                            writer.emit(turn.steer_abort(&message, ledger));
+                            continue;
+                        }
+                        active.steered.store(false, Ordering::Relaxed);
+                        writer.emit(turn.models_from_transcripts());
+                        if !turn.continuation {
+                            turn.subagents.wake.mark_absorbed(lock(&session.stash).iter());
+                        }
+                        let (status, reason) = turn.settle_result(&message);
+                        // Claude ends its native turn but still owes a steer it echoed it will read.
+                        if status == "completed"
+                            && reason.is_none()
+                            && !lock(&active.steers).is_empty()
+                            && !steer_acceptance(&message).0.is_empty()
+                        {
+                            writer.emit(turn.answer_so_far());
+                            held_result = Some((message, ledger));
+                            continue;
+                        }
+                        failure = reason;
+                        if status == "failed"
+                            && message["num_turns"] == 0
+                            && !session.resumed
+                            && !session.received_init.load(Ordering::Relaxed)
+                        {
+                            prompt_dropped = true;
+                            session.process_gone.store(true, Ordering::Relaxed);
+                            session.close().await;
+                        }
                         break (status, Some(message), ledger);
                     }
                     Some("system") if message["subtype"] == "init" => {
-                        // An older CLI's resume starts its ledger from zero, once per process.
-                        if !session.received_init.swap(true, Ordering::Relaxed)
-                            && session.resumed
-                            && !restores_model_ledger(message["claude_code_version"].as_str())
+                        let native_id = session.native_id();
+                        if turn.provider_thread["nativeThreadRef"]["nativeId"] != native_id.as_str() {
+                            let mut thread = lock(&active.provider_thread);
+                            for thread in [&mut turn.provider_thread, &mut *thread] {
+                                thread["nativeThreadRef"] =
+                                    claude_adapter::native_ref(&native_id, "strong");
+                                thread["nativeConversationHeadRef"] = Value::Null;
+                            }
+                            drop(thread);
+                            writer.emit(turn.roster_update());
+                        }
+                        if let Some(notice) =
+                            auto_fallback_notice(&providers, &session, turn.continuation)
                         {
-                            *lock(&session.ledger) = Some(Vec::new());
+                            writer.emit(vec![turn.notice("auto-mode-unavailable", &notice)]);
+                        }
+                    }
+                    // Claude withdraws a request it no longer needs, such as one a hook answered.
+                    Some("control_cancel_request") => {
+                        let withdrawn = {
+                            let mut pending = lock(&active.pending);
+                            let id = pending
+                                .iter()
+                                .find(|(_, request)| message["request_id"] == request.control_id)
+                                .map(|(id, _)| id.clone());
+                            id.and_then(|id| pending.remove(&id))
+                        };
+                        if let Some(request) = withdrawn {
+                            writer.emit(turn.cancel_events(&request));
                         }
                     }
                     Some("control_request") => {
@@ -1717,7 +2330,9 @@ async fn run_turn(
                             Some("can_use_tool") if request["tool_name"] == "ExitPlanMode" => {
                                 if let Some(markdown) = claude_adapter::proposed_plan(&request["input"]) {
                                     let tool_use_id = request["tool_use_id"].as_str().unwrap_or_default();
-                                    writer.emit(turn.plan_projection(tool_use_id, "proposed_plan", Vec::new(), &markdown));
+                                    let mut events = turn.on_requested_tool(request);
+                                    events.extend(turn.plan_projection(tool_use_id, "proposed_plan", Vec::new(), &markdown));
+                                    writer.emit(events);
                                 }
                                 let _ = client
                                     .respond(&control_id, json!({"behavior": "deny",
@@ -1725,11 +2340,22 @@ async fn run_turn(
                                         "toolUseID": request["tool_use_id"]}))
                                     .await;
                             }
+                            Some("can_use_tool")
+                                if session.requested_mode == "bypassPermissions"
+                                    && claude_tools::removal_denial(request).is_some() =>
+                            {
+                                writer.emit(turn.on_requested_tool(request));
+                                let _ = client
+                                    .respond(&control_id, json!({"behavior": "deny",
+                                        "message": claude_tools::removal_denial(request),
+                                        "toolUseID": request["tool_use_id"]}))
+                                    .await;
+                            }
                             Some("can_use_tool") => {
                                 let (pending, events) = if request["tool_name"] == "AskUserQuestion" {
                                     turn.begin_user_input(&control_id, request)
                                 } else {
-                                    turn.begin_approval(&control_id, request)
+                                    turn.begin_approval(&control_id, request, session.requested_mode == "bypassPermissions")
                                 };
                                 let request_id = str_field(&pending.request, "id").unwrap_or_default().to_owned();
                                 lock(&active.pending).insert(request_id, pending);
@@ -1755,14 +2381,26 @@ async fn run_turn(
                         }
                     }
                     _ => {
+                        if message["type"] == "system"
+                            && let Some(thread) = compaction_budget(&message, &active, &mut compacting)
+                        {
+                            turn.provider_thread["nativeMetadata"] = thread;
+                            writer.emit(turn.roster_update());
+                        }
+                        if turn.subagents.awaits_flush(&message) {
+                            tokio::time::sleep(super::claude_transcripts::FLUSH).await;
+                        }
                         writer.emit(turn.on_message(&message));
-                        let closed = std::mem::take(&mut turn.subagents.newly_closed);
-                        if !closed.is_empty() {
-                            writer.flush().await;
-                            let effects = session.release_checkpoints(closed);
-                            if !effects.is_empty() && let Err(error) = engine.write(Vec::new(), effects).await {
-                                eprintln!("claude held checkpoint: {error}");
-                            }
+                        if let Some((task, run)) = turn.effort_to_follow(&message)
+                            && let Some(transcripts) = turn.subagents.transcripts.clone()
+                        {
+                            super::claude_transcripts::follow_effort(
+                                transcripts,
+                                turn.subagents.running.clone(),
+                                client.frames.clone(),
+                                task,
+                                run,
+                            );
                         }
                     }
                 }
@@ -1775,10 +2413,16 @@ async fn run_turn(
                     let _ = client.respond(&request.control_id, claude_adapter::permission_result(&request, Some("cancel"), None)).await;
                     writer.emit(turn.cancel_events(&request));
                 }
-                let _ = client.control(json!({"subtype": "interrupt"})).await;
-                // Stop closes the query; the CLI's exit settles the turn.
-                session.process_gone.store(true, Ordering::Relaxed);
-                session.close().await;
+                stop_process(&session);
+            }
+            () = silent => {
+                turn.expire_silence();
+                turn.interrupted = true;
+                stop_process(&session);
+            }
+            () = tokio::time::sleep_until(wake_deadline), if !wake_started => {
+                eprintln!("claude: a wake's turn never opened");
+                break ("completed", None, None);
             }
             () = &mut stopped, if !settled_by_stop => {
                 settled_by_stop = true;
@@ -1800,24 +2444,34 @@ async fn run_turn(
         }
     };
     drop(inbound);
+    let ending = lock(&session.tails).take(|id| !turn.runs_in_subagent(id));
+    ending.finish().await;
     let (status, result, ledger) = match (result, held_result) {
         (None, Some((held, held_ledger))) if status != "interrupted" => {
+            failure = None;
             ("completed", Some(held), held_ledger)
         }
         (result, _) => (status, result, ledger),
     };
+    let status = match turn.outcome.budget_failure.take() {
+        Some(silence) if status == "interrupted" => {
+            failure = Some(silence);
+            "failed"
+        }
+        _ => status,
+    };
     *lock(&session.active) = None;
     // A steer still unread settles with the turn (`finalizeActiveTurn`'s dropped steers).
-    let unread: Vec<(String, String)> = std::mem::take(&mut *lock(&active.steers));
+    let unread: Vec<Steer> = std::mem::take(&mut *lock(&active.steers));
     if !unread.is_empty() {
         writer.flush().await;
-        for (_, message_id) in unread {
+        for steer in &unread {
             let status = if status == "completed" {
                 "completed"
             } else {
                 "cancelled"
             };
-            steer_status(&engine, &active, &message_id, status, false).await;
+            steer_status(&engine, &active, &steer.message_id, status, false).await;
         }
     }
     let pending: Vec<Pending> = lock(&active.pending).drain().map(|(_, p)| p).collect();
@@ -1827,16 +2481,46 @@ async fn run_turn(
     }
     let cursor_recorded = turn.native_message_cursor.is_some();
     let mut finished = turn.finish(status, result.as_ref(), ledger);
-    // Node captures a run's checkpoint when its ingestion ends, after its subagents settle.
-    let held = turn.subagents.holds_run(&started.run_id);
+    if prompt_dropped
+        && status != "completed"
+        && let Some(settled) = finished.last_mut()
+    {
+        settled.payload["promptDropped"] = json!(true);
+    }
+    // Only a CLI proven to echo prompts can leave a steer unconfirmed.
+    let echoes = matches!(
+        *lock(&session.echo_mode),
+        super::claude_echo::EchoMode::Early | super::claude_echo::EchoMode::ResultOnly
+    );
+    if status == "interrupted" && echoes {
+        for steer in &unread {
+            let text = format!(
+                "Claude did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: \"{}\"",
+                steer.text
+            );
+            let notice = turn.notice_item(
+                &format!("unread-steer:{}", steer.uuid),
+                "weak",
+                "Steer delivery not confirmed",
+                &text,
+            );
+            finished.insert(finished.len() - 1, notice);
+        }
+    }
     // Background tasks outlive a failed turn while the process that ran it stays open.
     let keeps_tasks = status == "completed"
         || (status == "failed" && !session.process_gone.load(Ordering::Relaxed));
     let turn_id = turn.ctx.provider_turn_id();
     turn.subagents.roster.end_turn(&turn_id, keeps_tasks);
     started.provider_thread["pendingBackgroundTasks"] = turn.subagents.roster.published();
-    started.provider_thread["nativeMetadata"] =
-        lock(&active.provider_thread)["nativeMetadata"].clone();
+    {
+        let current = lock(&active.provider_thread);
+        started.provider_thread["nativeMetadata"] = current["nativeMetadata"].clone();
+        if started.provider_thread["nativeThreadRef"] != current["nativeThreadRef"] {
+            started.provider_thread["nativeThreadRef"] = current["nativeThreadRef"].clone();
+            started.provider_thread["nativeConversationHeadRef"] = Value::Null;
+        }
+    }
     *lock(&session.subagents) = std::mem::take(&mut turn.subagents);
     if session.process_gone.load(Ordering::Relaxed) {
         // With no CLI left, the session shows the next turn's launch (`nextTurnLaunches`).
@@ -1859,8 +2543,7 @@ async fn run_turn(
     }
     let mut thread = started.provider_thread.clone();
     thread["updatedAt"] = json!(crate::time::now_iso());
-    // A closed query leaves no active turn on the thread.
-    if session.process_gone.load(Ordering::Relaxed) {
+    if status != "completed" {
         thread["status"] = json!("idle");
     }
     terminal.push(
@@ -1873,21 +2556,28 @@ async fn run_turn(
             ))
             .driver(Some("claudeAgent")),
     );
+    if status == "failed" {
+        terminal.push(turn.failure_item(failure));
+    }
     if settled_by_stop || run_settled(&engine, &started.run_id).await {
         // The command that stopped the run already settled it and captured its checkpoint.
         writer.finish(terminal, Vec::new()).await;
     } else {
         let settled = finalize(&engine, &started, status, terminal).await;
-        let effects = checkpoint_effects(&started);
-        let effects = if held {
-            lock(&session.held_checkpoints).insert(started.run_id.clone(), effects);
-            Vec::new()
-        } else {
-            effects
-        };
-        writer.finish(settled, effects).await;
+        writer.finish(settled, checkpoint_effects(&started)).await;
     }
-    if result.is_none() && !session.process_gone.load(Ordering::Relaxed) {
+    turn.settled = true;
+    *lock(&session.settled) = Some(turn);
+    let exited = result.is_none() && !session.process_gone.load(Ordering::Relaxed);
+    if exited || session.process_gone.load(Ordering::Relaxed) {
+        let events = session.end_subagents(status == "interrupted");
+        if !events.is_empty()
+            && let Err(error) = engine.write(events, Vec::new()).await
+        {
+            eprintln!("claude: failed to end the closed CLI's subagents: {error}");
+        }
+    }
+    if exited {
         // The CLI exited: the next turn resumes the session in a new process.
         lock(&session.mcp).take();
         providers
@@ -1897,8 +2587,6 @@ async fn run_turn(
             .await
             .remove(&provider_session_id);
     } else {
-        turn.settled = true;
-        *lock(&session.settled) = Some(turn);
         read_between_turns(
             providers.clone(),
             session.clone(),
@@ -1939,7 +2627,7 @@ async fn steer_status(
 
 /// `claudeEchoedPromptUuids` and `claudePromptLifecycle`: prompts a frame shows Claude started,
 /// and prompts it dropped unread.
-fn steer_acceptance(message: &Value) -> (Vec<String>, Option<String>) {
+pub(super) fn steer_acceptance(message: &Value) -> (Vec<String>, Option<String>) {
     if message["type"] == "command_lifecycle" {
         let uuid = message["command_uuid"].as_str().map(str::to_owned);
         return match message["state"].as_str() {
@@ -1960,6 +2648,38 @@ fn steer_acceptance(message: &Value) -> (Vec<String>, Option<String>) {
             .collect(),
     };
     (echoed, None)
+}
+
+/// The attachment budget a compaction leaves (`pdfBudgets`), when this frame ends one. The
+/// compaction removes what was committed when it started; later offers stay in the history.
+fn compaction_budget(
+    message: &Value,
+    active: &ActiveTurn,
+    compacting: &mut Option<Value>,
+) -> Option<Value> {
+    let mut thread = lock(&active.provider_thread);
+    let budget = &thread["nativeMetadata"]["claudeAttachmentBudget"];
+    if message["subtype"] == "status" {
+        if message["status"] == "compacting" {
+            compacting.get_or_insert_with(|| budget.clone());
+        } else if !message["compact_result"].is_null() && message["compact_result"] != "success" {
+            *compacting = None;
+        }
+        return None;
+    }
+    if message["subtype"] != "compact_boundary" {
+        return None;
+    }
+    let removed = compacting.take().unwrap_or_else(|| budget.clone());
+    let kept = &message["compact_metadata"];
+    // A partial compaction cannot say which attachments it kept, so all of them still count.
+    if kept["preserved_segment"].is_null() && kept["preserved_messages"].is_null() {
+        let left =
+            |key: &str| budget[key].as_i64().unwrap_or(0) - removed[key].as_i64().unwrap_or(0);
+        let next = json!({"bytesUsed": left("bytesUsed"), "pagesUsed": left("pagesUsed")});
+        thread["nativeMetadata"]["claudeAttachmentBudget"] = next;
+    }
+    Some(thread["nativeMetadata"].clone())
 }
 
 /// `settledTurnForSubagentFrame` and the idle roster: frames the finished turn still owns.
@@ -2032,7 +2752,7 @@ fn read_between_turns(
                         }
                     };
                     if !events.is_empty()
-                        && let Err(error) = providers.engine().write(events, Vec::new()).await
+                        && let Err(error) = providers.engine().write_owned(events).await
                     {
                         eprintln!("claude background wait: {error}");
                     }
@@ -2040,8 +2760,36 @@ fn read_between_turns(
                 }
             };
             let Some(message) = message else {
+                if !session.stopping.load(Ordering::Relaxed)
+                    && !session.process_gone.swap(true, Ordering::Relaxed)
+                {
+                    session.exited_idle(providers.engine()).await;
+                }
                 break;
             };
+            if message["type"] == super::claude_transcripts::EFFORT_FRAME {
+                let events = {
+                    let mut registry = lock(&session.subagents);
+                    let mut settled = lock(&session.settled);
+                    settled.as_mut().map_or_else(Vec::new, |turn| {
+                        turn.subagents = std::mem::take(&mut *registry);
+                        turn.idle_frame = true;
+                        let events = turn.on_message(&message);
+                        *registry = std::mem::take(&mut turn.subagents);
+                        events
+                    })
+                };
+                if let Err(error) = providers.engine().write_owned(events).await {
+                    eprintln!("claude subagent effort: {error}");
+                }
+                continue;
+            }
+            let message = session.arrived(&providers, message);
+            session.end_tails(&message).await;
+            let unflushed = lock(&session.subagents).awaits_flush(&message);
+            if unflushed {
+                tokio::time::sleep(super::claude_transcripts::FLUSH).await;
+            }
             if message["type"] == "prompt_suggestion" {
                 let text = message["suggestion"].as_str().unwrap_or_default().trim();
                 if suggest && !text.is_empty() && lock(&session.active).is_none() {
@@ -2049,7 +2797,7 @@ fn read_between_turns(
                 }
                 continue;
             }
-            let (events, effects) = {
+            let events = {
                 let mut registry = lock(&session.subagents);
                 let mut stash = lock(&session.stash);
                 let mut settled = lock(&session.settled);
@@ -2091,25 +2839,16 @@ fn read_between_turns(
                     events.extend(turn.on_roster_frame(&message));
                     *registry = std::mem::take(&mut turn.subagents);
                 }
-                let closed = std::mem::take(&mut registry.newly_closed);
                 if hold {
                     stash.push_back(message);
                 }
-                if offers && !registry.wake.offered {
-                    registry.wake.offered = true;
-                    let message_id = format!(
-                        "message:thread:{}:ordinal:1:{}",
-                        ids::enc(&thread_id),
-                        ids::uuid()
-                    );
-                    providers
-                        .continuations
-                        .offer(registry.wake.continuation(&thread_id, &message_id));
+                if offers {
+                    offer_wake(&providers, &mut registry, &thread_id);
                 }
-                (events, session.release_checkpoints(closed))
+                events
             };
-            if !(events.is_empty() && effects.is_empty())
-                && let Err(error) = providers.engine().write(events, effects).await
+            if !events.is_empty()
+                && let Err(error) = providers.engine().write_owned(events).await
             {
                 eprintln!("claude idle subagent frame: {error}");
             }

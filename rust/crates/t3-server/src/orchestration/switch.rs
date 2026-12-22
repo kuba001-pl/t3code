@@ -22,10 +22,23 @@ fn sql(error: rusqlite::Error) -> Refusal {
 
 /// `modelSelectionsEqual`.
 pub(crate) fn same_selection(left: &Value, right: &Value) -> bool {
+    // A stable sort: readers use the first entry for an id, so same-id order counts.
+    let options = |selection: &Value| {
+        let mut options: Vec<(String, Value)> = selection["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|option| {
+                let id = str_field(option, "id").unwrap_or_default().to_owned();
+                (id, option["value"].clone())
+            })
+            .collect();
+        options.sort_by(|a, b| a.0.cmp(&b.0));
+        options
+    };
     left["instanceId"] == right["instanceId"]
         && left["model"] == right["model"]
-        && left.get("options").filter(|o| !o.is_null())
-            == right.get("options").filter(|o| !o.is_null())
+        && options(left) == options(right)
 }
 
 /// The thread event a message's own model pick records before its run.

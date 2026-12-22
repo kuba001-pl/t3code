@@ -364,6 +364,30 @@ pub enum StopError {
 }
 
 impl Scanner {
+    /// `hasAgentServerForThreads`: whether an agent of one of `thread_ids` started a server that
+    /// still listens. Ownership is read afresh, since a reused pid must not pin a session. A
+    /// terminal carries its thread's id too, but what runs there belongs to the terminal.
+    pub async fn has_agent_server_for_threads(&self, thread_ids: Vec<String>) -> bool {
+        if thread_ids.is_empty()
+            || cfg!(windows)
+            || std::env::var(PORT_DISCOVERY_ENV).as_deref() == Ok("0")
+        {
+            return false;
+        }
+        let terminals = self.terminal_owners();
+        tokio::task::spawn_blocking(move || {
+            let mut caches = Caches::default();
+            scan_unix_listeners(&mut caches, true, &terminals);
+            caches
+                .agent_threads
+                .values()
+                .flatten()
+                .any(|listener| !listener.is_agent_cli && thread_ids.contains(&listener.thread_id))
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// `stopServer`: SIGTERM, then SIGKILL, for the job behind a listed server.
     pub async fn stop_server(&self, pid: u32, port: u16) -> Result<(), StopError> {
         self.signal_until_stopped(pid, port).await?;
