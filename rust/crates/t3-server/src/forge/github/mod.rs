@@ -99,7 +99,7 @@ pub enum GitHubError {
     /// The app sign-in could not be refreshed (`GitHubAppSessionError`).
     AppSession {
         host: String,
-        cause: String,
+        cause: Value,
     },
     CliTimeout {
         host: String,
@@ -257,7 +257,7 @@ impl GitHubError {
             defect["cause"] = cause.clone();
         }
         if let GitHubError::AppSession { cause, .. } = self {
-            defect["cause"] = json!({"name": "Error", "message": cause});
+            defect["cause"] = cause.clone();
         }
         defect
     }

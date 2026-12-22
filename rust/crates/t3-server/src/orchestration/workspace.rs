@@ -373,6 +373,8 @@ struct Created {
     /// The root of the task folder the worktree belongs to.
     task_folder: Option<String>,
     rename: Option<tokio::task::JoinHandle<()>>,
+    /// A rename ran, so the checkout may be on a branch of another name.
+    renamed: bool,
     recorded: bool,
     released: bool,
 }
@@ -522,8 +524,9 @@ impl Orchestrator {
                 rename.abort();
                 let _ = rename.await;
             }
-            // A rename that got through left the checkout on a branch of another name.
-            if let Ok(Some(branch)) = driver::current_branch(&path).await {
+            if created.renamed
+                && let Ok(Some(branch)) = driver::current_branch(&path).await
+            {
                 created.branch = Some(branch);
             }
             self.remove_abandoned(&inputs, &path, &created).await;
@@ -924,6 +927,7 @@ impl Orchestrator {
             }
             _ => None,
         };
+        created.renamed = created.rename.is_some();
         if worktree_path.is_some() {
             self.progress(inputs, "setup").await?;
         }

@@ -142,16 +142,14 @@ fn sign_in_error(host: &str, reason: &str, detail: impl Into<String>) -> Value {
     })
 }
 
-fn caused_by(mut error: Value, cause: &str) -> Value {
-    error["cause"] = json!({"name": "Error", "message": cause});
-    error
-}
-
 impl App {
     fn sign_ins(&self) -> Map<String, Value> {
-        self.state.host.settings.saved_hydrated()["sourceControlHosts"]["github"]["signIns"]
-            .as_object()
-            .cloned()
+        self.state
+            .host
+            .settings
+            .saved_hydrated()
+            .get("sourceControlHosts")
+            .and_then(|hosts| hosts["github"]["signIns"].as_object().cloned())
             .unwrap_or_default()
     }
 
@@ -207,19 +205,26 @@ impl App {
         host: &str,
         path: &str,
         fields: &[(&str, &str)],
-    ) -> Result<Value, String> {
+    ) -> Result<Value, Value> {
         let body = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("client_id", &self.client_id)
             .extend_pairs(fields)
             .finish();
         let (client, over_socket) = super::http_client().await;
-        // The URL is left out: these requests carry no secret in it, but their errors name it.
-        let failed = |error: reqwest::Error| error.without_url().to_string();
+        let url = super::wire_url(&format!("https://{host}{path}"), *over_socket);
+        let failed = |error: reqwest::Error| {
+            let what = match error.status() {
+                Some(status) => {
+                    let code = status.as_u16();
+                    format!("StatusCode: non 2xx status code ({code} POST {url})")
+                }
+                None if error.is_decode() => format!("Decode error (200 POST {url})"),
+                None => format!("Transport error (POST {url})"),
+            };
+            json!({"name": "HttpClientError", "message": what})
+        };
         let response = client
-            .post(super::wire_url(
-                &format!("https://{host}{path}"),
-                *over_socket,
-            ))
+            .post(&url)
             .timeout(REQUEST_TIMEOUT)
             .header("accept", "application/json")
             .header("user-agent", "t3code")
@@ -233,7 +238,7 @@ impl App {
         if answer.is_object() {
             Ok(answer)
         } else {
-            Err("GitHub's answer was not an object.".into())
+            Err(json!({"name": "Error", "message": "GitHub's answer was not an object."}))
         }
     }
 
@@ -252,7 +257,7 @@ impl App {
             let _ = self.replace_session(host, session, None).await;
             return Ok(None);
         };
-        let failed = |cause: String| GitHubError::AppSession {
+        let failed = |cause: Value| GitHubError::AppSession {
             host: host.to_owned(),
             cause,
         };
@@ -275,9 +280,8 @@ impl App {
         }
         let Some(next) = AppSession::from_answer(&answer) else {
             let reason = error.unwrap_or("no token");
-            return Err(failed(format!(
-                "GitHub did not refresh the sign-in ({reason})."
-            )));
+            let message = format!("GitHub did not refresh the sign-in ({reason}).");
+            return Err(failed(json!({"name": "Error", "message": message})));
         };
         // GitHub has retired the old pair, so an unsaved new one is still the only usable token.
         for attempt in 0.. {
@@ -580,14 +584,10 @@ pub async fn begin(raw_host: &str) -> Result<Value, Value> {
         .post_form(&host, "/login/device/code", &[])
         .await
         .map_err(|cause| {
-            caused_by(
-                sign_in_error(
-                    &host,
-                    "failed",
-                    "The server could not reach GitHub to start the sign-in.",
-                ),
-                &cause,
-            )
+            let detail = "The server could not reach GitHub to start the sign-in.";
+            let mut error = sign_in_error(&host, "failed", detail);
+            error["cause"] = cause;
+            error
         })?;
     let text = |key: &str| code[key].as_str();
     let (Some(device_code), Some(user_code), Some(verification_uri), Some(expires_in)) = (

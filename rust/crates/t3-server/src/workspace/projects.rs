@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 use super::paths;
 use crate::SharedState;
+use crate::mcp::tools::project_write;
 use crate::vcs::driver::{self, Opts};
 use crate::vcs::writer::fold_latin_diacritics;
 
@@ -297,26 +298,39 @@ pub async fn ensure_scratch(state: &SharedState) -> Result<Value, Value> {
         return Ok(json!({"projectId": existing}));
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let created = state
-        .orchestrator
-        .mutate_project(json!({"type": "project.create", "commandId": format!("scratch-project:{id}"), "projectId": id, "title": "No project", "workspaceRoot": workspace_root}))
-        .await;
+    let created = project_write::create_project(
+        state,
+        &object(json!({"commandId": format!("scratch-project:{id}"), "projectId": id, "title": "No project", "workspaceRoot": workspace_root})),
+    )
+    .await;
     match created {
         Ok(project) => {
             let project_id = project["id"].as_str().unwrap_or(&id).to_owned();
-            let _ = state
-                .orchestrator
-                .mutate_project(json!({"type": "project.update", "commandId": format!("scratch-project-icon:{id}"), "projectId": project_id, "projectIcon": {"kind": "lucide", "name": "message-square-dashed", "color": "gray"}}))
-                .await;
+            let _ = project_write::update_project(
+                state,
+                &object(json!({"commandId": format!("scratch-project-icon:{id}"), "projectId": project_id, "projectIcon": {"kind": "lucide", "name": "message-square-dashed", "color": "gray"}})),
+            )
+            .await;
             Ok(json!({"projectId": project_id}))
         }
-        Err(message) => match project_by_root(state, &workspace_root).await {
+        Err(failure) => match project_by_root(state, &workspace_root).await {
             Some(winner) => Ok(json!({"projectId": winner})),
             None => {
                 let text = "Failed to create the project for threads without a project.";
-                Err(dispatch_error(text, "ScratchProjectError", &message))
+                Err(dispatch_error(
+                    text,
+                    "ScratchProjectError",
+                    &failure.message(),
+                ))
             }
         },
+    }
+}
+
+fn object(value: Value) -> serde_json::Map<String, Value> {
+    match value {
+        Value::Object(fields) => fields,
+        _ => serde_json::Map::new(),
     }
 }
 
@@ -429,10 +443,11 @@ pub async fn create_new(state: &SharedState, name: &str) -> Result<Value, Value>
         }
     };
     let id = uuid::Uuid::new_v4().to_string();
-    let created = state
-        .orchestrator
-        .mutate_project(json!({"type": "project.create", "commandId": format!("named-project:{id}"), "projectId": id, "title": name, "workspaceRoot": workspace_root}))
-        .await;
+    let created = project_write::create_project(
+        state,
+        &object(json!({"commandId": format!("named-project:{id}"), "projectId": id, "title": name, "workspaceRoot": workspace_root})),
+    )
+    .await;
     match created {
         Ok(project) => {
             let mut result = json!({"projectId": project["id"].as_str().unwrap_or(&id), "workspaceRoot": workspace_root});
@@ -441,14 +456,14 @@ pub async fn create_new(state: &SharedState, name: &str) -> Result<Value, Value>
             }
             Ok(result)
         }
-        Err(message) => {
+        Err(failure) => {
             if project_by_root(state, &workspace_root).await.is_none() {
                 remove();
             }
             Err(dispatch_error(
                 "Failed to create the project.",
                 "NamedProjectCreateError",
-                &message,
+                &failure.message(),
             ))
         }
     }

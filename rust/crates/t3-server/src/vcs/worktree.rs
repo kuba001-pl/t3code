@@ -6,15 +6,15 @@ use super::driver::{self, GitCommandError, Opts, trim_ascii};
 
 /// `hasCommit`: whether `ref^{commit}` resolves.
 pub async fn has_commit(cwd: &str, ref_name: &str) -> Result<bool, GitCommandError> {
+    let operation = "GitWorkflowService.hasCommit";
     let target = format!("{ref_name}^{{commit}}");
-    driver::exec(
-        "GitWorkflowService.hasCommit",
-        cwd,
-        &["rev-parse", "--verify", &target],
-        Opts::lenient(),
-    )
-    .await
-    .map(|result| result.exit_code == 0)
+    let args = ["rev-parse", "--verify", &target];
+    let result = driver::exec(operation, cwd, &args, Opts::lenient()).await?;
+    if result.exit_code != 0 && result.stderr.contains("not a git repository") {
+        let detail = "Failed to resolve the VCS driver for this Git command.";
+        return Err(GitCommandError::new(operation, "vcs-route", cwd, detail));
+    }
+    Ok(result.exit_code == 0)
 }
 
 /// `GitVcsDriver.resolveCommit`: the commit `revision` names.

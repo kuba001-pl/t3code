@@ -106,6 +106,15 @@ pub fn integer(value: &Value) -> Decoded {
     Ok(value.clone())
 }
 
+/// `PositiveInt`.
+pub fn positive(value: &Value) -> Decoded {
+    let decoded = integer(value)?;
+    if decoded.as_f64().is_some_and(|number| number < 1.0) {
+        return Err("Expected a value greater than or equal to 1".into());
+    }
+    Ok(decoded)
+}
+
 pub fn literal(options: &'static [&'static str]) -> impl Fn(&Value) -> Decoded {
     move |value| {
         if value.as_str().is_some_and(|text| options.contains(&text)) {

@@ -7,12 +7,14 @@ use t3_protocol::rpc::{CauseReason, Exit};
 
 use crate::SharedState;
 use crate::auth::{Session, legacy_parent};
+use crate::mcp::tools::project_write;
 use crate::orchestration::engine::CommitError;
 use crate::orchestration::provider_gate;
+use crate::orchestration::runtime::ProjectFailure;
 use crate::orchestration::thread::{ThreadReadError, read_thread_projection_slice};
 use crate::orchestration::thread_stream::{self, read_opening};
 use crate::orchestration::{live, shell, shell_trim};
-use crate::schema::{Presence::*, object, trimmed};
+use crate::schema::{Field, Presence::*, literal, object, positive, trimmed};
 use crate::server_config;
 use crate::workspace::wire::non_blank;
 
@@ -167,6 +169,55 @@ fn payload_scopes(tag: &str, payload: &Value) -> &'static [&'static str] {
         return &["settings:write"];
     }
     &[]
+}
+
+/// `projects.mutate`.
+async fn mutate_project(state: &SharedState, payload: Value) -> Reply {
+    let Value::Object(mut input) = payload else {
+        return Reply::Exit(die("Expected ProjectMutation"));
+    };
+    for key in ["title", "workspaceRoot"] {
+        if let Some(Value::String(text)) = input.get_mut(key) {
+            *text = text.trim().to_owned();
+        }
+    }
+    // Not in the contract: only the server's own workspace recovery asks for this check.
+    input.remove("expectedMissingWorkspaceRoot");
+    let text = |key: &str| {
+        let value = input.get(key).and_then(Value::as_str);
+        value.unwrap_or_default().to_owned()
+    };
+    let (project_id, command_id) = (text("projectId"), text("commandId"));
+    let outcome = match text("type").as_str() {
+        _ if project_id.is_empty() || command_id.is_empty() => Err(ProjectFailure::Failed),
+        "project.create" => project_write::create_project(state, &input).await,
+        "project.update" => project_write::update_project(state, &input).await,
+        "project.delete" => {
+            let force = input.get("force") == Some(&Value::Bool(true));
+            project_write::delete_project(state, &project_id, &command_id, force).await
+        }
+        _ => Err(ProjectFailure::Failed),
+    };
+    match outcome {
+        Ok(project) => {
+            if input["type"] == "project.delete" {
+                // A deleted project's clone record and unfinished checkout go with it.
+                crate::forge::project_clone::discard(&project_id).await;
+            }
+            success(project)
+        }
+        Err(failure) => {
+            let mut error = json!({
+                "_tag": "ProjectMutationError",
+                "commandId": command_id,
+                "message": failure.message(),
+            });
+            if let Some(cause) = failure.cause(&project_id) {
+                error["cause"] = cause;
+            }
+            Reply::Exit(fail(error))
+        }
+    }
 }
 
 fn authorization_error(scope: &str) -> Value {
@@ -394,60 +445,7 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         "orchestration.launchThread" => launch_thread(state, payload).await,
         "orchestration.forceStopThread" => force_stop_thread(state, &payload).await,
         "orchestration.stopWorkflow" => stop_workflow(state, &payload).await,
-        "projects.mutate" => {
-            let command_id = payload.get("commandId").cloned().unwrap_or(Value::Null);
-            let deleted = (payload["type"] == "project.delete")
-                .then(|| payload["projectId"].as_str().map(str::to_owned))
-                .flatten();
-            let threads_gone = match (&deleted, command_id.as_str()) {
-                (Some(project_id), Some(command_id)) => {
-                    crate::mcp::tools::project_write::delete_project_threads(
-                        state,
-                        project_id,
-                        command_id,
-                        payload["force"] == true,
-                    )
-                    .await
-                    .map_err(|failure| (failure.message(), failure.cause(project_id)))
-                }
-                _ => Ok(false),
-            };
-            let outcome = match threads_gone {
-                Ok(first_delete) => state
-                    .orchestrator
-                    .mutate_project_with_cause(payload)
-                    .await
-                    .map(|project| (project, first_delete)),
-                Err(failure) => Err(failure),
-            };
-            match outcome {
-                Ok((project, first_delete)) => {
-                    // A deleted project's clone record and unfinished checkout go with it.
-                    if let Some(project_id) = deleted {
-                        if first_delete {
-                            crate::mcp::tools::project_write::clear_project_settings_overrides(
-                                state,
-                                &project_id,
-                            )
-                            .await;
-                        }
-                        crate::forge::project_clone::discard(&project_id).await;
-                    }
-                    success(project)
-                }
-                Err((message, cause)) => {
-                    let mut error = json!({
-                        "_tag": "ProjectMutationError",
-                        "commandId": command_id,
-                        "message": message,
-                    });
-                    if let Some(cause) = cause {
-                        error["cause"] = cause;
-                    }
-                    Reply::Exit(fail(error))
-                }
-            }
-        }
+        "projects.mutate" => mutate_project(state, payload).await,
         "orchestration.getArchivedShellSnapshot" => {
             match state.read(shell::read_archived_shell_snapshot).await {
                 Ok(mut snapshot) => {
@@ -1194,7 +1192,37 @@ fn with_creation_provenance(payload: &mut Value) {
     command.insert("creationSource".to_owned(), source);
 }
 
-async fn dispatch_command(state: &SharedState, mut payload: Value) -> Reply {
+/// The two commands clients send from a pull request's address, decoded whole: a number or name
+/// that is not one would otherwise be stored on the thread.
+fn decode_link_command(payload: Value) -> Result<Value, String> {
+    let kind = match payload["type"].as_str() {
+        Some("thread.pull-request.link") => literal(&["thread.pull-request.link"]),
+        Some("thread.pull-request.unlink") => literal(&["thread.pull-request.unlink"]),
+        _ => return Ok(payload),
+    };
+    let source = literal(&["manual", "created", "agent", "stack", "stack-dismissed"]);
+    let name = trimmed(usize::MAX);
+    let mut fields: Vec<Field<'_>> = vec![
+        ("type", Required, &kind),
+        ("commandId", Required, &name),
+        ("threadId", Required, &name),
+        ("host", Required, &name),
+        ("repository", Required, &name),
+        ("number", Required, &positive),
+    ];
+    if payload["type"] == "thread.pull-request.link" {
+        fields.push(("url", Required, &name));
+        fields.push(("source", Required, &source));
+        fields.push(("repositoryWebUrl", Optional, &name));
+    }
+    object(&payload, "OrchestrationV2Command", &fields)
+}
+
+async fn dispatch_command(state: &SharedState, payload: Value) -> Reply {
+    let mut payload = match decode_link_command(payload) {
+        Ok(payload) => payload,
+        Err(issue) => return Reply::Exit(die(issue)),
+    };
     with_creation_provenance(&mut payload);
     let claimed = match crate::host::assets::claim::prepare_command(state, &mut payload).await {
         Ok(claimed) => claimed,
