@@ -33,6 +33,7 @@ mod issues;
 mod keybindings;
 mod mentions;
 mod menu;
+mod message_footer;
 mod model_name;
 mod open_vsx;
 mod palette;

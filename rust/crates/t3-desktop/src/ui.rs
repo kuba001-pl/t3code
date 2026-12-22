@@ -277,6 +277,27 @@ pub fn tip(
     move |_, cx| gpui_kit::AppContext::new(cx, |_| Tip(text.clone())).into()
 }
 
+/// `topbar-scroll-fade`: what scrolls away under a header fades out over its last 24px. The
+/// CSS mask's curve, as two straight pieces.
+pub fn top_fade(background: Hsla) -> gpui_kit::Div {
+    let piece = |from: f32, to: f32, height: f32| {
+        div()
+            .h(px(height))
+            .bg(gpui_kit::linear_gradient(
+                180.,
+                gpui_kit::linear_color_stop(background.opacity(from), 0.),
+                gpui_kit::linear_color_stop(background.opacity(to), 1.),
+            ))
+    };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right(px(8.))
+        .child(piece(1., 0.4, 10.))
+        .child(piece(0.4, 0., 12.))
+}
+
 /// A menu or picker surface (`dropdown-glass`, `rounded-lg`, the menu shadow).
 pub fn popup(theme: &Theme) -> gpui_kit::Div {
     let (border, shadow) = if theme.is_dark() {

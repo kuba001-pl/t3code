@@ -282,7 +282,7 @@ impl Node {
     }
 
     /// The runs below this one, parents first.
-    fn below(&self) -> Vec<&Node> {
+    pub fn below(&self) -> Vec<&Node> {
         self.children
             .iter()
             .flat_map(|child| std::iter::once(child).chain(child.below()))

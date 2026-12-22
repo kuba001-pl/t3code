@@ -233,6 +233,11 @@ pub struct OpenPullRequest {
 
 impl EventEmitter<OpenPullRequest> for Session {}
 
+/// A thread's "Open run": the workspace shows the workflow run the thread is a step of.
+pub struct OpenWorkflowRun(pub String);
+
+impl EventEmitter<OpenWorkflowRun> for Session {}
+
 /// A snooze menu's "Custom…": the workspace opens the custom snooze dialog for these threads.
 pub struct RequestCustomSnooze(pub Vec<ThreadId>);
 
@@ -1701,10 +1706,6 @@ impl Session {
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Option<String>, &mut Context<Self>) + 'static,
     ) {
-        let Some(client) = self.client.clone() else {
-            on_done(self, Some("Not connected.".into()), cx);
-            return;
-        };
         let mut payload = json!({
             "type": kind,
             "commandId": new_id(),
@@ -1713,6 +1714,19 @@ impl Session {
         if let (Some(payload), Value::Object(fields)) = (payload.as_object_mut(), fields) {
             payload.extend(fields);
         }
+        self.command(payload, cx, on_done);
+    }
+
+    fn command(
+        &mut self,
+        payload: Value,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Option<String>, &mut Context<Self>) + 'static,
+    ) {
+        let Some(client) = self.client.clone() else {
+            on_done(self, Some("Not connected.".into()), cx);
+            return;
+        };
         let epoch = self.epoch.subscribe();
         let request = bridge::spawn(resend_after_socket_loss(client, epoch, move |client| {
             let payload = payload.clone();
@@ -1733,6 +1747,66 @@ impl Session {
             });
         })
         .detach();
+    }
+
+    pub fn show_workflow_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        if let Some(host) = &self.host {
+            host.update(cx, |host, cx| host.show_workflow_run(run_id, cx));
+            return;
+        }
+        cx.emit(OpenWorkflowRun(run_id));
+        self.open_page(Page::Workflows, cx);
+    }
+
+    /// `onForkFromRun`: a new thread that starts from what `run` ended with, opened once made.
+    pub fn fork_from_run(&mut self, source: ThreadId, run: RunId, cx: &mut Context<Self>) {
+        let title = self
+            .shell
+            .threads
+            .get(&source)
+            .map(|thread| format!("{} fork", thread.title));
+        let mut fields = json!({"sourcePoint": {"type": "run", "runId": run}});
+        if let Some(title) = title {
+            fields["title"] = title.into();
+        }
+        self.fork(source, fields, "Failed to fork this response.", cx, |this, fork, cx| {
+            this.select_thread(fork, cx);
+        });
+    }
+
+    /// `thread.fork`; `on_done` gets the new thread's id.
+    pub fn fork(
+        &mut self,
+        source: ThreadId,
+        fields: Value,
+        failure: &'static str,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, ThreadId, &mut Context<Self>) + 'static,
+    ) {
+        let target: ThreadId = new_id();
+        let mut payload = json!({
+            "type": "thread.fork",
+            "commandId": new_id(),
+            "createdBy": "user",
+            "creationSource": "web",
+            "sourceThreadId": source,
+            "targetThreadId": target,
+        });
+        if let (Some(payload), Value::Object(fields)) = (payload.as_object_mut(), fields) {
+            payload.extend(fields);
+        }
+        self.command(payload, cx, move |this, error, cx| match error {
+            Some(error) => crate::toast::show(
+                crate::toast::Toast::new(crate::toast::Kind::Error, failure).description(error),
+                cx,
+            ),
+            None => on_done(this, target, cx),
+        });
+    }
+
+    /// Whether this is a second session on another's connection ([`Self::hosted`]).
+    pub fn is_hosted(&self) -> bool {
+        self.host.is_some()
     }
 
     /// A unary call whose answer comes back on the session.

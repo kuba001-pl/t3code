@@ -173,14 +173,15 @@ pub fn local_offset() -> i64 {
 /// "9:00 AM". The list is CLDR's locales whose default hour cycle is `h12`.
 pub fn hour12() -> bool {
     static HOUR12: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HOUR12.get_or_init(|| {
-        let locale = ["LC_ALL", "LC_TIME", "LANG"]
-            .into_iter()
-            .filter_map(|name| std::env::var(name).ok())
-            .find(|value| !value.is_empty())
-            .unwrap_or_default();
-        locale_uses_12_hour(&locale)
-    })
+    *HOUR12.get_or_init(|| locale_uses_12_hour(&time_locale()))
+}
+
+fn time_locale() -> String {
+    ["LC_ALL", "LC_TIME", "LANG"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
 }
 
 fn locale_uses_12_hour(locale: &str) -> bool {
@@ -225,6 +226,49 @@ pub fn clock(iso: &str) -> String {
         h => h,
     };
     format!("{hour12}:{minute:02} {suffix}")
+}
+
+/// `formatDayAwareTimestamp`: the time alone today, "yesterday at 16:49", then "12/18 16:49".
+pub fn day_clock(iso: &str) -> String {
+    let Some(at) = parse_iso(iso) else {
+        return String::new();
+    };
+    let clock = clock(iso);
+    let day = (at + local_offset()).div_euclid(86_400);
+    let today = (now() + local_offset()).div_euclid(86_400);
+    match today - day {
+        ..=0 => clock,
+        1 => format!("yesterday at {clock}"),
+        _ => {
+            let (year, month, date) = civil_from_days(day);
+            let same_year = civil_from_days(today).0 == year;
+            format!(
+                "{} {clock}",
+                numeric_date(&time_locale(), (!same_year).then_some(year), month, date)
+            )
+        }
+    }
+}
+
+/// A numeric date in the locale's order: month first in the United States, else day first.
+fn numeric_date(locale: &str, year: Option<i64>, month: i64, day: i64) -> String {
+    let tag = locale.split(['.', '@']).next().unwrap_or_default();
+    let (first, second, separator) = match tag {
+        "" | "C" | "POSIX" | "en" | "en_US" | "en-US" => (month, day, '/'),
+        tag if ["en", "fr", "es", "it", "pt"].iter().any(|l| tag.starts_with(l)) => {
+            (day, month, '/')
+        }
+        _ => (day, month, '.'),
+    };
+    let second = if separator == '.' {
+        format!("{second:02}")
+    } else {
+        second.to_string()
+    };
+    match year {
+        Some(year) => format!("{first}{separator}{second}{separator}{year}"),
+        None => format!("{first}{separator}{second}"),
+    }
 }
 
 pub fn now() -> i64 {

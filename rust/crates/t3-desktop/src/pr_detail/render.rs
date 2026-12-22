@@ -1446,9 +1446,6 @@ impl PrDetail {
                 );
         let labels = detail["labels"].as_array().cloned().unwrap_or_default();
         let meta = div()
-            .pt(px(10.))
-            .px_4()
-            .pb_1()
             .flex()
             .flex_col()
             .gap_2()
@@ -1589,7 +1586,14 @@ impl PrDetail {
         div()
             .flex()
             .flex_col()
-            .child(meta)
+            .child(
+                div()
+                    .pt(px(10.))
+                    .px_4()
+                    .pb_1()
+                    .child(meta)
+                    .child(self.runs_about.clone()),
+            )
             .child(description)
             .child(checks_section)
             .child(self.comments_section(detail, theme, now, cx))

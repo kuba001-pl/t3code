@@ -657,16 +657,24 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn timeline(&self, model: &ThreadModel) -> AnyElement {
+    fn timeline(&self, model: &ThreadModel, cx: &App) -> AnyElement {
         let model_entity = self.model.clone();
         let session = self.session.clone();
         let tail = (self.insets.bottom - self.composer_height.get()).max(0.);
-        list(model.list.clone(), move |ix, _window, cx| {
-            render_row(ix, &model_entity, &session, tail, cx)
-        })
-        .flex_1()
-        .w_full()
-        .into_any_element()
+        div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                list(model.list.clone(), move |ix, _window, cx| {
+                    render_row(ix, &model_entity, &session, tail, cx)
+                })
+                .size_full(),
+            )
+            .child(crate::ui::top_fade(theme(cx).background))
+            .into_any_element()
     }
 }
 
@@ -809,7 +817,7 @@ impl Render for ThreadView {
                 let body = if model.rows().is_empty() {
                     self.no_messages(cx)
                 } else {
-                    self.timeline(model)
+                    self.timeline(model, cx)
                 };
                 root.when(!self.embedded, |root| {
                     root.child(self.header(title, Some(&detail.thread.project_id), cx))
@@ -900,7 +908,7 @@ fn render_row(
             let terminal = !is_live(item_ref, detail)
                 && matches!(model.rows().get(ix + 1), None | Some(Row::User(_)));
             (
-                assistant_message(&detail.rows[*item].item, terminal, &theme),
+                assistant_message(item_ref, terminal, session, &theme, cx),
                 px(if terminal { 16. } else { 8. }),
             )
         }
@@ -1084,31 +1092,12 @@ fn render_row(
                 px(if next_is_work { 0. } else { 8. }),
             )
         }
-        Row::Meta(item) => {
-            let at = time::clock(&detail.rows[*item].item.base.updated_at);
-            let action = |name: &'static str| {
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(24.))
-                    .child(icon(name, px(14.), theme.muted_foreground))
-            };
-            (
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(24.))
-                    .px_1()
-                    .child(action("copy"))
-                    .child(action("git-fork"))
-                    .child(action("reply"))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(at))
-                    .into_any_element(),
-                px(16.),
-            )
-        }
+        Row::Meta(item) => (
+            crate::message_footer::assistant(&detail.rows[*item].item, session, &theme, cx)
+                .mx_1()
+                .into_any_element(),
+            px(16.),
+        ),
         Row::Interrupted(item) => {
             let item = &detail.rows[*item].item;
             let reason = match &item.body {
@@ -1144,7 +1133,13 @@ fn render_row(
         (None, None)
     };
     let end = if last { px(24. + tail) } else { px(0.) };
-    let lane = content_lane(content).when(ix == 0, |lane| lane.pt(px(24.)));
+    let origin = (ix == 0)
+        .then(|| origin_divider(&detail.thread.extra, session, &theme))
+        .flatten();
+    let lane = match origin {
+        Some(origin) => content_lane(div().pt_2().child(origin).child(content)),
+        None => content_lane(content).when(ix == 0, |lane| lane.pt(px(24.))),
+    };
     if status.is_none() && waiting.is_none() {
         return lane.pb(bottom + end).into_any_element();
     }
@@ -1154,6 +1149,77 @@ fn render_row(
         .children(waiting)
         .pb(end)
         .into_any_element()
+}
+
+/// `TimelineSystemDivider` over the first row: the workflow run this thread is a step of.
+fn origin_divider(
+    extra: &t3_client::t3_protocol::serde_util::Extra,
+    session: &Entity<Session>,
+    theme: &Theme,
+) -> Option<gpui_kit::Div> {
+    let run = extra.get("workflowRun")?;
+    let run_id = run["runId"].as_str()?.to_owned();
+    let title = format!("{} · {}", run["workflow"].as_str()?, run["step"].as_str()?);
+    let session = session.clone();
+    let (hover, ink) = (theme.accent, theme.foreground);
+    let rule = || {
+        div()
+            .flex_1()
+            .h(px(1.))
+            .bg(theme.border.opacity(0.7))
+    };
+    Some(
+        div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .py_2()
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .text_color(theme.muted_foreground)
+            .child(rule())
+            .child(
+                div()
+                    .id("thread-origin")
+                    .flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .py_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border.opacity(0.7))
+                    .bg(theme.background)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover).text_color(ink))
+                    .tooltip(crate::ui::tip("Open run"))
+                    .on_click(move |_, _, cx| {
+                        let run_id = run_id.clone();
+                        session.update(cx, |session, cx| session.show_workflow_run(run_id, cx));
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(icon("bot", px(12.), theme.muted_foreground))
+                            .child("Step of the workflow run"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(320.))
+                            .truncate()
+                            .opacity(0.7)
+                            .child(format!("·\u{a0}{title}")),
+                    ),
+            )
+            .child(rule()),
+    )
 }
 
 /// `ThreadStatusLine`: the open thread is snoozed or settled, with the way back.
@@ -1248,6 +1314,7 @@ fn user_message(
     let bubble = !above || !attached.stand_alone(text, extra.get("context"));
     let files_open = expanded.contains(&crate::sent_attachments::fold_key(&item.base.id));
     div()
+        .group(crate::message_footer::GROUP)
         .flex()
         .flex_col()
         .items_end()
@@ -1299,8 +1366,7 @@ fn user_message(
                     }),
             )
         })
-        // The hover-only time and actions row still takes its space (`TimelineUserMessageRow`).
-        .child(div().h(px(24.)))
+        .child(crate::message_footer::user(item, text, theme))
         .into_any_element()
 }
 
@@ -1420,6 +1486,7 @@ pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
                 .text_color(if level >= 6 { muted } else { heading_color })
         })
         .with_code_block(code_block)
+        .with_list_style(StyleRefinement::default().text_color(theme.foreground.opacity(0.9)))
         .with_table(table)
         .with_table_head(table_head)
         .with_table_cell(table_cell)
@@ -1442,11 +1509,18 @@ pub fn inline_code_style(theme: &Theme) -> StyleRefinement {
         .font_family(MONO_FONT)
 }
 
-fn assistant_message(item: &TurnItem, terminal: bool, theme: &Theme) -> AnyElement {
+fn assistant_message(
+    item: &TurnItem,
+    terminal: bool,
+    session: &Entity<Session>,
+    theme: &Theme,
+    cx: &App,
+) -> AnyElement {
     let TurnItemBody::AssistantMessage { text, .. } = &item.body else {
         return div().into_any_element();
     };
     div()
+        .group(crate::message_footer::GROUP)
         .px_1()
         .py(px(2.))
         .text_sm()
@@ -1461,9 +1535,13 @@ fn assistant_message(item: &TurnItem, terminal: bool, theme: &Theme) -> AnyEleme
             .markdown_extensions(crate::code_block::extensions())
             .table_actions(crate::table_copy::actions),
         )
-        // The footer (copy, fork, reply, time) shows on hover; its row keeps its space.
         .when(terminal, |message| {
-            message.child(div().mt(px(6.)).h(px(24.)))
+            message.child(
+                crate::message_footer::assistant(item, session, theme, cx)
+                    .mt(px(6.))
+                    .opacity(0.)
+                    .group_hover(crate::message_footer::GROUP, |style| style.opacity(1.)),
+            )
         })
         .into_any_element()
 }

@@ -3,10 +3,12 @@
 //!
 //! The runs themselves are in `workflows/runs.rs` and `workflows/feed.rs`.
 
+mod about;
 mod feed;
 mod model;
 mod runs;
 
+pub use about::RunsAbout;
 pub use model::Subject;
 
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};

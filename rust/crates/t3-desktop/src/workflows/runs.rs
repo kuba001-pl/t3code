@@ -86,6 +86,8 @@ pub(super) struct Runs {
     layer_scroll: ScrollHandle,
     detail_scroll: ScrollHandle,
     scrolled_to: Option<String>,
+    /// The pause card that was brought into view (`revealOnMount`).
+    revealed: std::rc::Rc<std::cell::RefCell<Option<String>>>,
     claimed: bool,
     picks: usize,
     tick: Option<(bool, Task<()>)>,
@@ -354,6 +356,7 @@ impl Runs {
             layer_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             scrolled_to: None,
+            revealed: Default::default(),
             claimed: false,
             picks: 0,
             tick: None,
@@ -670,6 +673,7 @@ impl WorkflowsView {
         let moved = row.as_ref().map(|row| &row.key) != self.runs.picked.as_ref().map(|r| &r.key);
         if moved {
             self.runs.linked = None;
+            self.runs.revealed.take();
             let reads_run = self.runs.run_open || row.as_ref().is_some_and(|row| row.ask.is_none());
             if !reads_run {
                 self.stop_reading_layer(window, cx);
@@ -685,8 +689,9 @@ impl WorkflowsView {
     }
 
     /// Shows another run, such as the one a run was started by.
-    pub(super) fn open_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+    pub fn open_run(&mut self, run_id: String, cx: &mut Context<Self>) {
         self.runs.named = Some(run_id);
+        self.runs.revealed.take();
         self.runs.linked = None;
         self.runs.run_open = false;
         self.runs.layer_scroll.set_offset(Default::default());
@@ -783,6 +788,41 @@ impl WorkflowsView {
         self.runs.linked = None;
         self.stop_reading_layer(window, cx);
         cx.notify();
+    }
+
+    /// Scrolls the run so that what is drawn under this is in view when the run opens
+    /// (`scrollIntoView({ block: "nearest" })`).
+    pub(super) fn reveal(&self, card: String, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let scroll = self.runs.layer_scroll.clone();
+        let revealed = self.runs.revealed.clone();
+        let view = cx.entity().downgrade();
+        gpui_kit::canvas(
+            move |bounds, _, cx| {
+                let port = scroll.bounds();
+                if port.size.height <= px(0.) || revealed.borrow().as_ref() == Some(&card) {
+                    return;
+                }
+                *revealed.borrow_mut() = Some(card);
+                let above = bounds.top() - port.top();
+                let below = bounds.bottom() - port.bottom();
+                let taller = bounds.size.height > port.size.height;
+                let by = match (above < px(0.), below > px(0.)) {
+                    (true, false) if taller => below,
+                    (true, false) => above,
+                    (false, true) if taller => above,
+                    (false, true) => below,
+                    _ => return,
+                };
+                let offset = scroll.offset();
+                scroll.set_offset(gpui_kit::point(offset.x, offset.y - by));
+                cx.defer(move |cx| {
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                });
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full()
     }
 
     fn toggle_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {

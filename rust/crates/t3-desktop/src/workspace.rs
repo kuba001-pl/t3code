@@ -314,6 +314,19 @@ impl Workspace {
         cx.subscribe_in(
             &session,
             window,
+            |this, _, event: &crate::session::OpenWorkflowRun, window, cx| {
+                if this.workflows.is_none() {
+                    this.workflows = Some(this.make_workflows(window, cx));
+                }
+                if let Some(view) = &this.workflows {
+                    view.update(cx, |view, cx| view.open_run(event.0.clone(), cx));
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
             |this, _, event: &crate::session::RequestCustomSnooze, window, cx| {
                 this.open_custom_snooze(event.0.clone(), window, cx);
             },

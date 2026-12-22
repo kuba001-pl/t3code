@@ -46,7 +46,7 @@ pub(super) fn workflow_chip(name: &str, theme: &Theme) -> AnyElement {
 }
 
 /// `WorkflowStateWord`.
-fn state_word(node: &Node, theme: &Theme) -> AnyElement {
+pub(super) fn state_word(node: &Node, theme: &Theme) -> AnyElement {
     let (word, tone) = model::run_state(node);
     let ink = match tone {
         Tone::Input => theme.warning_foreground,
@@ -491,11 +491,10 @@ impl WorkflowsView {
         let Some(shell) = self.agent_thread(beat.thread.as_ref(), cx) else {
             return ("working", false);
         };
-        let flag =
-            |name: &str| shell.extra.get(name).and_then(serde_json::Value::as_bool) == Some(true);
-        if flag("hasPendingUserInput") {
+        let indicator = t3_client::store::ThreadIndicator::of(shell);
+        if indicator == t3_client::store::ThreadIndicator::Input {
             ("Asks you", true)
-        } else if flag("hasPendingApprovals") {
+        } else if indicator == t3_client::store::ThreadIndicator::Approval {
             ("waits for your approval", true)
         } else if matches!(
             shell
@@ -585,12 +584,18 @@ impl WorkflowsView {
         );
         line.lead = match beat.kind.as_str() {
             "agent" => shell.map(|shell| {
-                crate::ui::provider_icon(
+                let glyph = crate::ui::provider_icon(
                     &shell.provider_instance_id,
                     self.session.read(cx),
                     px(14.),
                     theme,
-                )
+                );
+                div()
+                    .flex()
+                    .h(px(24.))
+                    .items_center()
+                    .child(glyph)
+                    .into_any_element()
             }),
             "run" => Some(workflow_chip(
                 beat.child.as_ref().map_or(&beat.name, |run| &run.workflow),
@@ -1039,7 +1044,10 @@ impl WorkflowsView {
             }))
         });
         div()
+            .relative()
             .min_w_0()
+            // The steps load after the run: the card counts as new once it names one.
+            .child(self.reveal(format!("{}:{}", run.run_id, beat.is_some()), cx))
             .child(card_head(
                 Some(icon("circle-alert", px(14.), theme.destructive).into_any_element()),
                 beat.map_or_else(

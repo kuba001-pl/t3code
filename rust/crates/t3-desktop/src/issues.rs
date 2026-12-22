@@ -173,6 +173,7 @@ pub struct IssuesView {
     selected: Option<IssueRef>,
     panel_open: bool,
     detail: Option<Value>,
+    runs_about: Entity<crate::workflows::RunsAbout>,
     detail_loading: bool,
     detail_error: Option<String>,
     detail_task: Option<Task<()>>,
@@ -305,6 +306,7 @@ impl IssuesView {
             ),
         ];
         Self {
+            runs_about: cx.new(|_| crate::workflows::RunsAbout::new(session.clone())),
             session,
             alone: false,
             search,
@@ -513,6 +515,13 @@ impl IssuesView {
                     Some((Ok(detail), threads)) => {
                         // A fresh read starts the comment pages again (`createIssueCommentPager`).
                         this.forget_older();
+                        let mut issue = reference.input();
+                        if issue["host"].is_null() {
+                            issue["host"] = detail["host"].clone();
+                        }
+                        let about = json!({"subject": detail["url"], "issue": issue});
+                        this.runs_about
+                            .update(cx, |runs, cx| runs.show(about, cx));
                         this.detail = Some(detail);
                         this.detail_error = None;
                         this.linked_threads = threads
@@ -2465,7 +2474,8 @@ impl IssuesView {
                     .child(actor(&author, theme))
                     .child(dot(theme))
                     .child(format!("opened {opened}")),
-            );
+            )
+            .child(self.runs_about.clone());
         let description = self.description(detail, theme, cx);
         let field = |icon_name: &'static str, label: &'static str, value: AnyElement| {
             div()

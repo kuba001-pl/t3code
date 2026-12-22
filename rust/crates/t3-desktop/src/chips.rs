@@ -433,6 +433,11 @@ pub fn without_references(text: &str) -> String {
     CONTEXT_LINK.replace_all(text, "").into_owned()
 }
 
+/// `replaceComposerContextReferences`: each reference as its label.
+pub fn with_labels(text: &str) -> String {
+    CONTEXT_LINK.replace_all(text, "$2").into_owned()
+}
+
 /// `text` without the references to one context record.
 pub fn without_reference(text: &str, context_id: &str) -> String {
     CONTEXT_LINK
