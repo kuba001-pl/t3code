@@ -922,6 +922,7 @@ fn render_row(
             )
         }
         Row::Working { started_at } => {
+            model.working_drawn.set(true);
             let elapsed = started_at
                 .as_deref()
                 .and_then(time::parse_iso_ms)

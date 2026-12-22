@@ -2384,6 +2384,9 @@ pub struct ThreadModel {
     delta_mismatches: u8,
     /// Repaints the "Working for" row once a second, only while a run is live.
     ticker: Option<Task<()>>,
+    /// The "Working for" row was drawn since its last tick. A thread hidden behind another screen
+    /// doesn't draw it, so its ticks repaint nothing.
+    pub working_drawn: std::cell::Cell<bool>,
 }
 
 impl ThreadModel {
@@ -2403,6 +2406,7 @@ impl ThreadModel {
             resume: ResumeCursor::default(),
             delta_mismatches: 0,
             ticker: None,
+            working_drawn: std::cell::Cell::new(false),
         }
     }
 
@@ -2596,8 +2600,10 @@ impl ThreadModel {
                             this.ticker = None;
                             return false;
                         };
-                        this.list.splice(ix..ix + 1, 1);
-                        cx.notify();
+                        if this.working_drawn.take() {
+                            this.list.splice(ix..ix + 1, 1);
+                            cx.notify();
+                        }
                         true
                     })
                     .unwrap_or(false);
