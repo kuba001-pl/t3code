@@ -28,6 +28,7 @@ mod provider_sections;
 mod provider_setup;
 mod providers;
 mod source_control;
+mod theme_collection;
 mod threads;
 mod voice;
 pub mod wizard;

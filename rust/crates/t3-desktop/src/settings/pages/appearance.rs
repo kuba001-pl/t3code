@@ -231,7 +231,10 @@ type Glow = ((f32, f32), (f32, f32), f32, [f32; 3]);
 
 /// `ThemePreviewCircle` for a saved theme: its canvas with an accent and an action glow,
 /// blurred. The built-in themes ship as captures of the same drawing.
-fn orb_image(colors: &palette::Colors, dark: bool) -> std::sync::Arc<gpui_kit::RenderImage> {
+pub(super) fn orb_image(
+    colors: &palette::Colors,
+    dark: bool,
+) -> std::sync::Arc<gpui_kit::RenderImage> {
     type Cache = std::collections::HashMap<String, std::sync::Arc<gpui_kit::RenderImage>>;
     thread_local! {
         static ORBS: std::cell::RefCell<Cache> = std::cell::RefCell::default();
@@ -323,10 +326,10 @@ fn orb_image(colors: &palette::Colors, dark: bool) -> std::sync::Arc<gpui_kit::R
 
 /// A card's theme: T3 Code (`None`), a built-in one or a saved one.
 #[derive(Clone)]
-struct Card {
-    id: Option<String>,
-    label: String,
-    saved: Option<Value>,
+pub(super) struct Card {
+    pub id: Option<String>,
+    pub label: String,
+    pub saved: Option<Value>,
 }
 
 fn use_theme(card: &Card, cx: &mut gpui_kit::App) {
@@ -339,7 +342,7 @@ fn use_theme(card: &Card, cx: &mut gpui_kit::App) {
 }
 
 /// `assignHalf`: one appearance's owner.
-fn assign(id: Option<String>, mode: Appearance, cx: &mut gpui_kit::App) {
+pub(super) fn assign(id: Option<String>, mode: Appearance, cx: &mut gpui_kit::App) {
     let mut light = crate::theme_half(Appearance::Light, cx);
     let mut dark = crate::theme_half(Appearance::Dark, cx);
     match mode {
@@ -347,6 +350,100 @@ fn assign(id: Option<String>, mode: Appearance, cx: &mut gpui_kit::App) {
         Appearance::Dark => dark = id,
     }
     set_halves(light, dark, cx);
+}
+
+/// A card's Duplicate and, for a saved theme, Edit, Export and Remove. `collection` is the id of
+/// a card that shows several themes.
+pub(super) fn card_actions(
+    card: &Card,
+    collection: Option<String>,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> Div {
+    let slug = card.id.clone().unwrap_or_else(|| "t3-code".into());
+    let action = |name: &str, glyph: &'static str, label: &'static str, ink: Hsla| {
+        let hover = theme.accent;
+        div()
+            .id(SharedString::from(format!("theme-{name}-{slug}")))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(24.))
+            .rounded(px(6.))
+            .hover(move |style| style.bg(hover))
+            .tooltip(crate::ui::tip(label))
+            .child(crate::ui::icon(glyph, px(14.), ink))
+    };
+    let duplicate = Session {
+        editing: None,
+        seed: card.id.clone(),
+        name: Some(format!("{} copy", card.label)),
+    };
+    let mut actions = div().flex().flex_none().items_center().gap_1().child(
+        action("copy", "copy", "Duplicate theme", theme.muted_foreground).on_click(cx.listener(
+            move |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.emit(SettingsEvent::EditTheme(duplicate.clone()));
+            },
+        )),
+    );
+    if let (Some(saved), Some(id)) = (card.saved.clone(), card.id.clone()) {
+        let edit = Session {
+            editing: Some(id.clone()),
+            ..Session::default()
+        };
+        let title = format!("Remove “{}”?", card.label);
+        actions = actions
+            .child(
+                action("edit", "pen-line", "Edit theme", theme.muted_foreground).on_click(
+                    cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(SettingsEvent::EditTheme(edit.clone()));
+                    }),
+                ),
+            )
+            .child(
+                action(
+                    "export",
+                    "upload",
+                    "Export theme file",
+                    theme.muted_foreground,
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    export(&saved, cx);
+                })),
+            )
+            .child(
+                action(
+                    "remove",
+                    "trash-2",
+                    if collection.is_some() {
+                        "Remove themes"
+                    } else {
+                        "Remove theme"
+                    },
+                    theme.muted_foreground,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(collection) = &collection {
+                        super::theme_collection::ask(this, collection, cx);
+                        return;
+                    }
+                    let id = id.clone();
+                    cx.emit(SettingsEvent::Confirm {
+                        title: title.clone().into(),
+                        description: "You can bring it back anytime by importing its JSON file."
+                            .into(),
+                        action: ConfirmAction::Run(std::rc::Rc::new(move |_, cx| {
+                            remove(&id, cx);
+                        })),
+                    });
+                })),
+            );
+    }
+    actions
 }
 
 /// `ThemeLibraryCard` with `ThemePreviewCircles`: an orb per appearance, ringed when that theme
@@ -438,72 +535,7 @@ fn theme_card(
                 })
         })
         .collect();
-    let action = |name: &str, glyph: &'static str, label: &'static str, ink: Hsla| {
-        let hover = theme.accent;
-        div()
-            .id(SharedString::from(format!("theme-{name}-{slug}")))
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(24.))
-            .rounded(px(6.))
-            .hover(move |style| style.bg(hover))
-            .tooltip(crate::ui::tip(label))
-            .child(crate::ui::icon(glyph, px(14.), ink).opacity(0.8))
-    };
-    let duplicate = Session {
-        editing: None,
-        seed: card.id.clone(),
-        name: Some(format!("{} copy", card.label)),
-    };
-    let mut actions = div().flex().flex_none().items_center().gap_1().child(
-        action("copy", "copy", "Duplicate theme", theme.foreground).on_click(cx.listener(
-            move |_, _, _, cx| {
-                cx.stop_propagation();
-                cx.emit(SettingsEvent::EditTheme(duplicate.clone()));
-            },
-        )),
-    );
-    if let (Some(saved), Some(id)) = (card.saved.clone(), card.id.clone()) {
-        let edit = Session {
-            editing: Some(id.clone()),
-            ..Session::default()
-        };
-        let title = format!("Remove “{}”?", card.label);
-        actions = actions
-            .child(
-                action("edit", "pen-line", "Edit theme", theme.foreground).on_click(cx.listener(
-                    move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        cx.emit(SettingsEvent::EditTheme(edit.clone()));
-                    },
-                )),
-            )
-            .child(
-                action("export", "upload", "Export theme file", theme.foreground).on_click(
-                    cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        export(&saved, cx);
-                    }),
-                ),
-            )
-            .child(
-                action("remove", "trash-2", "Remove theme", theme.error_foreground).on_click(
-                    cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        let id = id.clone();
-                        cx.emit(SettingsEvent::Confirm {
-                            title: title.clone().into(),
-                            description:
-                                "You can bring it back anytime by importing its JSON file.".into(),
-                            action: ConfirmAction::Run(std::rc::Rc::new(move |_, cx| {
-                                remove(&id, cx);
-                            })),
-                        });
-                    }),
-                ),
-            );
-    }
+    let actions = card_actions(&card, None, theme, cx);
     let used = card.clone();
     div()
         .id(SharedString::from(format!("theme-card-{slug}")))
@@ -571,7 +603,7 @@ fn export(theme: &Value, cx: &mut Context<SettingsView>) {
     .detach();
 }
 
-fn remove(id: &str, cx: &mut Context<SettingsView>) {
+pub(super) fn remove(id: &str, cx: &mut Context<SettingsView>) {
     let keep = |mode: Appearance, cx: &mut Context<SettingsView>| {
         crate::theme_half(mode, cx).filter(|owner| owner != id)
     };
@@ -848,18 +880,34 @@ pub fn render(
             for (id, label) in maintainer_themes() {
                 library.push(named(Some(id), label, None));
             }
+            let mut collections: Vec<Vec<Card>> = Vec::new();
             for saved in palette::custom(cx) {
                 let text = |key: &str| saved[key].as_str().unwrap_or_default().to_owned();
-                library.push(named(
-                    Some(&text("id")),
-                    &text("label"),
-                    Some(saved.clone()),
-                ));
+                let card = named(Some(&text("id")), &text("label"), Some(saved.clone()));
+                let group = &saved["collection"]["id"];
+                let same = |themes: &&mut Vec<Card>| {
+                    group.is_string()
+                        && themes[0]
+                            .saved
+                            .as_ref()
+                            .is_some_and(|first| &first["collection"]["id"] == group)
+                };
+                match collections.iter_mut().find(same) {
+                    Some(themes) => themes.push(card),
+                    None => collections.push(vec![card]),
+                }
             }
-            let cards: Vec<_> = library
+            let mut cards: Vec<_> = library
                 .into_iter()
                 .map(|card| theme_card(card, &owners, theme, cx))
                 .collect();
+            for mut themes in collections {
+                cards.push(if themes.len() == 1 {
+                    theme_card(themes.remove(0), &owners, theme, cx)
+                } else {
+                    super::theme_collection::card(view, &themes, &owners, theme, cx)
+                });
+            }
             // `repeat(auto-fit, minmax(16rem, 1fr))`: three to a row in the settings pane.
             let mut rows = div().flex().flex_col().gap_2();
             let mut cards = cards.into_iter().peekable();

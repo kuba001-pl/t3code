@@ -93,7 +93,7 @@ pub fn icon_button(
             };
             base.border_1()
                 .border_color(theme.input)
-                .bg(crate::settings::widgets::field_bg(theme))
+                .bg(crate::settings::widgets::outline_bg(theme))
                 .text_color(theme.foreground)
                 .hover(move |style| style.bg(hover))
         }

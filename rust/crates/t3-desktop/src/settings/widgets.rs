@@ -352,6 +352,15 @@ pub fn field_bg(theme: &Theme) -> Hsla {
     }
 }
 
+/// An outline button's fill: `bg-popover`, or the field's tint in dark.
+pub fn outline_bg(theme: &Theme) -> Hsla {
+    if theme.is_dark() {
+        field_bg(theme)
+    } else {
+        theme.popover
+    }
+}
+
 /// `SelectTrigger size="sm"`: 28px, `px-2.5`, text-sm, a 14px chevron at 70% on the right.
 pub fn select_trigger(
     id: impl Into<ElementId>,
@@ -371,11 +380,11 @@ pub fn select_trigger(
         .flex_none()
         .items_center()
         .justify_between()
-        .gap_2()
+        .gap(px(4.))
         .w(px(width))
         .h(px(28.))
-        .pl(px(10.))
-        .pr(px(10.))
+        .pl(px(9.))
+        .pr(px(5.))
         .rounded(RADIUS)
         .border_1()
         .border_color(theme.input)
@@ -452,7 +461,7 @@ pub fn outline_button_with(
         .rounded(RADIUS)
         .border_1()
         .border_color(theme.input)
-        .bg(field_bg(theme))
+        .bg(outline_bg(theme))
         .shadow(shadow_xs(theme))
         .when(small, |button| button.text_xs().line_height(px(16.)))
         .when(!small, |button| button.text_sm().line_height(px(20.)))

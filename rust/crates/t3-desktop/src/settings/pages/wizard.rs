@@ -44,6 +44,7 @@ pub fn overlay(
     let kind = kind(view)?;
     let card = match kind.as_str() {
         "add-provider" => super::add_provider::render(view, theme, window, cx),
+        "theme-remove" => super::theme_collection::remove_dialog(view, theme, cx),
         other => super::dialogs::render(other, view, theme, window, cx)?,
     };
     Some(
@@ -94,6 +95,29 @@ pub fn card(
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
+    alert_card(id, max_width, children, theme)
+        .child(
+            div().absolute().top_2().right_2().child(
+                widgets::ghost_button(
+                    SharedString::from(format!("{id}-close")),
+                    Some("x"),
+                    None,
+                    28.,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| close(this, cx))),
+            ),
+        )
+        .into_any_element()
+}
+
+/// `AlertDialogPopup`: the card without a close button.
+pub fn alert_card(
+    id: &str,
+    max_width: f32,
+    children: Vec<AnyElement>,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     let border = if theme.is_dark() {
         gpui_kit::white().opacity(0.08)
     } else {
@@ -123,19 +147,6 @@ pub fn card(
             cx.stop_propagation();
         })
         .children(children)
-        .child(
-            div().absolute().top_2().right_2().child(
-                widgets::ghost_button(
-                    SharedString::from(format!("{id}-close")),
-                    Some("x"),
-                    None,
-                    28.,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| close(this, cx))),
-            ),
-        )
-        .into_any_element()
 }
 
 /// `DialogHeader` / `WizardHeader`: title, description, then the step strip.
