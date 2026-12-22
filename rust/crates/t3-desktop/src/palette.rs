@@ -2746,7 +2746,7 @@ impl Render for Palette {
                         div().flex_none().px_2().py(px(6.)).child(
                             div()
                                 .relative()
-                                .h(px(34.))
+                                .h(px(36.))
                                 .pl(px(32.))
                                 .when(accessory.is_some(), |row| {
                                     row.pr(px(if will_create || browse_highlighted {
@@ -2759,14 +2759,14 @@ impl Render for Palette {
                                     div()
                                         .absolute()
                                         .left(px(10.))
-                                        .top(px(9.))
+                                        .top(px(10.))
                                         .child(search_icon),
                                 )
                                 .child(
                                     Input::new(&self.input)
                                         .appearance(false)
                                         .px_0()
-                                        .h(px(34.))
+                                        .h(px(36.))
                                         .text_sm(),
                                 )
                                 .children(accessory),

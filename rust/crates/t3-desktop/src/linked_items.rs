@@ -18,6 +18,7 @@ use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
 use crate::assets::MONO_FONT;
+use crate::branch_toolbar::pr_state_glyph;
 use crate::context_menu::{self, Item, KeyOutcome, MenuState};
 use crate::dialog::{self, Dismissed};
 use crate::pr_detail::{self, PrRef};
@@ -206,6 +207,75 @@ fn lines(links: &[Value]) -> Vec<Line> {
                 })
         })
         .collect()
+}
+
+/// `ThreadPullRequestsMiniList`, the foot of a thread's hover card.
+pub fn mini_list(links: &[Value], theme: &Theme) -> Option<gpui_kit::Div> {
+    const SHOWN: usize = 8;
+    let lines = lines(links);
+    if lines.is_empty() {
+        return None;
+    }
+    let hidden = lines.len().saturating_sub(SHOWN);
+    let rows = lines.into_iter().take(SHOWN).map(|line| {
+        let snapshot = &line.link["snapshot"];
+        let state = match text(snapshot, "state") {
+            "open" if snapshot["isDraft"] == Value::Bool(true) => "draft",
+            state => state,
+        };
+        let (glyph, tone) = if state.is_empty() {
+            (pr_state_glyph("open", theme).0, theme.muted_foreground)
+        } else {
+            pr_state_glyph(state, theme)
+        };
+        let title = snapshot["title"]
+            .as_str()
+            .unwrap_or_else(|| text(&line.link, "repository"));
+        div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .pl(px(12. * line.depth.min(3) as f32))
+            .child(icon(glyph, px(12.), tone))
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(MONO_FONT)
+                    .child(format!("#{}", line.link["number"])),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.foreground.opacity(0.75))
+                    .child(title.to_owned()),
+            )
+            .children(line.stack.map(|(native, size)| {
+                let kind = if native { "stack" } else { "chain" };
+                div()
+                    .ml_auto()
+                    .flex_none()
+                    .pl_1()
+                    .text_size(px(10.))
+                    .child(format!("{kind} · {size}"))
+            }))
+    });
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt_2()
+            .pl(px(2.))
+            .border_t_1()
+            .border_color(theme.border.opacity(0.6))
+            .text_color(theme.muted_foreground)
+            .children(rows)
+            .when(hidden > 0, |list| {
+                list.child(div().px_1().child(format!("+{hidden} more")))
+            }),
+    )
 }
 
 pub enum LinkedItemsEvent {

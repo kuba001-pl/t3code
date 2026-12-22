@@ -157,5 +157,8 @@ fn card(session: &Session, thread: &ThreadShell, theme: &Theme) -> AnyElement {
     if let Some((text, tone)) = error {
         lines.push(line(icon("circle-alert", px(12.), tone), text, tone));
     }
-    thread_card(title, lines, theme).into_any_element()
+    let links: Vec<Value> = crate::pr_detail::links(thread).cloned().collect();
+    thread_card(title, lines, theme)
+        .children(crate::linked_items::mini_list(&links, theme))
+        .into_any_element()
 }
