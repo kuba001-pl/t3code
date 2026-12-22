@@ -200,7 +200,7 @@ pub(crate) async fn session_ended(state: SharedState, session: Session) {
 }
 
 async fn environment(State(state): State<SharedState>) -> Response {
-    json_response(StatusCode::OK, state.descriptor.clone())
+    json_response(StatusCode::OK, state.descriptor())
 }
 
 /// `WEBHOOK_MAX_BODY_BYTES`.

@@ -131,7 +131,7 @@ async fn environment_access(state: &SharedState, caller: &Caller) -> Result<(), 
 pub async fn read(state: &SharedState, caller: &Caller) -> ToolResult {
     environment_access(state, caller).await?;
     let settings = state.host.settings.get();
-    let descriptor = &state.descriptor;
+    let descriptor = state.descriptor();
     ok(json!({
         "environmentId": descriptor["environmentId"],
         "label": descriptor["label"],

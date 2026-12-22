@@ -361,7 +361,7 @@ async fn run(state: &SharedState, input: &Call<'_>) -> Result<Result<Value, Valu
         encode_uri_component(&format!(
             "{}{}",
             super::CLIENT_NAME_PREFIX,
-            state.descriptor["label"].as_str().unwrap_or_default()
+            state.descriptor()["label"].as_str().unwrap_or_default()
         )),
     ));
     let body = json!({

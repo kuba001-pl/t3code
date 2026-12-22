@@ -338,7 +338,7 @@ fn placeholder(
 
 pub struct ConfigInputs<'a> {
     pub config: &'a ServerConfig,
-    pub descriptor: &'a Value,
+    pub descriptor: Value,
     pub auth_descriptor: &'a Value,
     pub client: SettingsClient,
     pub upload_route: UploadRoute,

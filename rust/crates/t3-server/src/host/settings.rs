@@ -364,6 +364,8 @@ pub struct SettingsStore {
     database: Option<PathBuf>,
     lock: Mutex<()>,
     changes: broadcast::Sender<Map<String, Value>>,
+    /// The settings subscribers last heard of.
+    published: std::sync::Mutex<Option<Map<String, Value>>>,
 }
 
 /// A `projection_projects` row's legacy per-project settings (`LegacyProjectSettingsRow`).
@@ -540,6 +542,7 @@ impl SettingsStore {
             database: None,
             lock: Mutex::new(()),
             changes: broadcast::channel(16).0,
+            published: std::sync::Mutex::default(),
         }
     }
 
@@ -813,8 +816,54 @@ impl SettingsStore {
         let mut effective = next;
         managed_policy::apply_to(&mut effective);
         resolve_text_generation(&mut effective);
-        let _ = self.changes.send(effective.clone());
+        self.publish(&effective);
         Ok(effective)
+    }
+
+    fn publish(&self, settings: &Map<String, Value>) {
+        let mut published = self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *published = Some(settings.clone());
+        let _ = self.changes.send(settings.clone());
+    }
+
+    /// Tells subscribers about edits other programs make to the settings file. Checks its times
+    /// each second rather than watching the folder, where the database writes all the time. A
+    /// file that is unreadable, or half written, changes nothing until it parses again.
+    pub async fn watch_file(&self) {
+        let stamp = || {
+            let file = std::fs::metadata(&self.path).ok()?;
+            Some((file.modified().ok()?, file.len()))
+        };
+        let mut seen = stamp();
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(|| self.get());
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let now = stamp();
+            if now == seen {
+                continue;
+            }
+            let _guard = self.lock.lock().await;
+            if self.read_file().is_err() {
+                continue;
+            }
+            seen = now;
+            let settings = self.get();
+            let known = self
+                .published
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                == Some(&settings);
+            if !known {
+                self.publish(&settings);
+            }
+        }
     }
 
     fn apply_secret_changes(&self, changes: &[Change]) -> Result<Rollback, SettingsError> {

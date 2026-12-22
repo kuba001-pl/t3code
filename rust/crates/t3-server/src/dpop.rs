@@ -54,10 +54,15 @@ impl DpopFailure {
 }
 
 /// Handlers see only headers, so the method and address a proof must name travel in this one.
-/// [`stamp_target`] drops whatever a client sent under it.
+/// [`stamp_target`] drops whatever a client sent under it. Webhooks are left alone: they carry no
+/// proof, and their headers reach the delivery log and the prompt, where the address would give
+/// away the hook's token.
 const TARGET_HEADER: &str = "t3-request-target";
 
 pub async fn stamp_target(mut request: Request, next: Next) -> Response {
+    if request.uri().path().starts_with("/api/hooks/") {
+        return next.run(request).await;
+    }
     let target = HeaderValue::from_str(&format!("{} {}", request.method(), request.uri()));
     let headers = request.headers_mut();
     headers.remove(TARGET_HEADER);

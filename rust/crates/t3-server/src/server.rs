@@ -97,13 +97,8 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     let environment_id = environment::load_or_create_environment_id(&config.state_dir)
         .map_err(io("read environment-id"))?;
     let settings = server_config::read_settings(&config.settings_path());
-    let label = settings
-        .get("environmentName")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map_or_else(|| environment::machine_label(&config.cwd), str::to_owned);
-    let descriptor = environment::descriptor(&environment_id, &label);
+    let machine_descriptor =
+        environment::descriptor(&environment_id, &environment::machine_label(&config.cwd));
 
     let listener = bind(&config).await?;
     let port = listener.local_addr().map_err(io("local address"))?.port();
@@ -134,13 +129,16 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         db,
         auth,
         environment_id,
-        descriptor: descriptor.clone(),
+        machine_descriptor: machine_descriptor.clone(),
         devices: crate::device::DeviceService::new(
             config.state_dir.clone(),
             crate::host::settings::SettingsStore::new(config.settings_path(), config.secrets_dir()),
         ),
         orchestrator: orchestrator.clone(),
-        host: crate::host::HostState::new(&config, &descriptor),
+        host: crate::host::HostState::new(
+            &config,
+            &environment::named(&machine_descriptor, &settings),
+        ),
         mcp: Default::default(),
         mcp_oauth,
         workflows: Default::default(),
@@ -154,6 +152,8 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     }
     let serving = state.clone();
     state.host.settings.sweep_orphaned_project_overrides().await;
+    let watched = state.clone();
+    tokio::spawn(async move { watched.host.settings.watch_file().await });
     crate::host::telemetry::start(&state);
     crate::dpop::start_marker_sweep(config.secrets_dir());
     crate::host::cleanup::start(&state);

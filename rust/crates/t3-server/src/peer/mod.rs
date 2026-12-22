@@ -690,7 +690,8 @@ pub async fn link(
     if !limits_hold(&peer) {
         return Err(outdated(peer_label));
     }
-    let own_label = text(&state.descriptor, "label");
+    let own = state.descriptor();
+    let own_label = text(&own, "label");
     let issued = sign_in(&primary, input, &format!("{CLIENT_NAME_PREFIX}{own_label}")).await?;
     let now = time::now_ms();
     let linked = Link {

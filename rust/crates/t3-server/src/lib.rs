@@ -70,7 +70,8 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub auth: Auth,
     pub environment_id: String,
-    pub descriptor: Value,
+    /// The descriptor under the machine's own name; [`AppState::descriptor`] is what clients get.
+    pub machine_descriptor: Value,
     pub devices: device::DeviceService,
     pub orchestrator: Arc<orchestration::runtime::Orchestrator>,
     pub host: host::HostState,
@@ -82,10 +83,16 @@ pub struct AppState {
 pub type SharedState = Arc<AppState>;
 
 impl AppState {
+    /// `ServerEnvironment.getDescriptor`: `environmentName` renames this environment live, and
+    /// empty means the machine's name.
+    pub fn descriptor(&self) -> Value {
+        environment::named(&self.machine_descriptor, &self.host.settings.get())
+    }
+
     pub fn config_inputs(&self, session: &auth::Session) -> server_config::ConfigInputs<'_> {
         server_config::ConfigInputs {
             config: &self.config,
-            descriptor: &self.descriptor,
+            descriptor: self.descriptor(),
             auth_descriptor: &self.auth.descriptor,
             client: session.settings_client,
             upload_route: session.upload_route,

@@ -1136,6 +1136,22 @@ fn decode_mcp_server(server: &mut Value) {
     }
 }
 
+/// `EnvironmentName` in a patch: a trimmed string of at most 64 characters.
+pub fn decode_environment_name(patch: &mut Map<String, Value>) -> Result<(), String> {
+    let Some(name) = patch.get_mut("environmentName") else {
+        return Ok(());
+    };
+    let why = match name.as_str().map(super::telemetry::js_trim) {
+        Some(text) if text.encode_utf16().count() <= 64 => {
+            *name = json!(text);
+            return Ok(());
+        }
+        Some(_) => "Expected a value with a length of at most 64",
+        None => "Expected string",
+    };
+    Err(format!("{why}\n  at [\"patch\"][\"environmentName\"]"))
+}
+
 /// `UsageLimitSourceConfig` in a patch: the first field a client got wrong.
 /// An optional one sent as null counts as left out.
 pub fn check_usage_limit_sources(patch: &mut Map<String, Value>) -> Result<(), String> {

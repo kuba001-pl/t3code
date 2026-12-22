@@ -162,8 +162,7 @@ fn machine_kind() -> Option<&'static str> {
 
 /// Capabilities this server implements, in Node's order. Keep this list honest: each one changes
 /// client behavior. Left out because the feature is missing: hostPressure off Linux, providerWorkspaceSnapshotsOnDemand,
-/// modelCatalogRefresh, serverBrowser, environmentName (read only at
-/// startup), voice, mcpHostedApproval.
+/// modelCatalogRefresh, serverBrowser, voice, mcpHostedApproval.
 fn capabilities() -> Value {
     let mut capabilities = Map::new();
     for name in [
@@ -240,6 +239,7 @@ fn capabilities() -> Value {
         "scheduledTaskGateScripts",
         "npmReleaseLookup",
         "previewTunnelSetting",
+        "environmentName",
         "peerLinks",
         "threadGroups",
         "mcpModeLimitHeader",
@@ -267,6 +267,16 @@ fn capabilities() -> Value {
     // Clients seed Live Activities unless told that this server publishes none.
     capabilities.insert("agentActivityPublishing".into(), json!(false));
     Value::Object(capabilities)
+}
+
+/// The descriptor under the name the settings give this environment, else as it is.
+pub fn named(descriptor: &Value, settings: &Map<String, Value>) -> Value {
+    let mut descriptor = descriptor.clone();
+    let name = settings.get("environmentName").and_then(Value::as_str);
+    if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
+        descriptor["label"] = json!(name);
+    }
+    descriptor
 }
 
 pub fn descriptor(environment_id: &str, label: &str) -> Value {

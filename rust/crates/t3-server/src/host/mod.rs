@@ -293,6 +293,7 @@ async fn handle(
             let mut patch = patch.clone();
             settings_patch::decode_mcp_server_names(&mut patch).map_err(die)?;
             settings_patch::check_usage_limit_sources(&mut patch).map_err(die)?;
+            settings_patch::decode_environment_name(&mut patch).map_err(die)?;
             let mutation = payload.get("providerInstanceMutation");
             match host.settings.update(&patch, mutation).await {
                 Ok(next) => success(settings::update_result(
@@ -485,31 +486,16 @@ async fn handle(
     })
 }
 
-/// `subscribeServerConfig`: the snapshot, then provider statuses after each probe round and the
-/// settings after each change (`settingsPatched` for sparse subscribers).
-fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Value) -> Reply {
-    let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let client = session.settings_client;
-    let sparse = payload.get("sparseSettings") == Some(&json!(true))
-        && payload
-            .get("settingsDefaultsDigest")
-            .and_then(Value::as_str)
-            == Some(settings::defaults_digest());
+/// The snapshot event with these redacted settings, `compact` being sparse settings and only the
+/// keybindings that differ from the defaults.
+fn config_snapshot(
+    state: &SharedState,
+    session: &Session,
+    payload: &Value,
+    (sparse, overrides_only): (bool, bool),
+    settings: &Map<String, Value>,
+) -> Value {
     let mut first = server_config::first_event(&state.config_inputs(session), payload);
-    let mut rounds = state.orchestrator.providers.status.subscribe();
-    let mut changes = state.host.settings.subscribe();
-    let config = state.config.clone();
-    let mut last_sent = crate::settings_redaction::redact(&state.host.settings.get(), client);
-    let overrides_only = payload.get("keybindingsOverridesOnly") == Some(&json!(true))
-        && payload
-            .get("keybindingsDefaultsDigest")
-            .and_then(Value::as_str)
-            == Some(keybindings::defaults_digest());
-    let mut keybinding_changes = state.host.keybinding_changes.subscribe();
-    let mut pressure =
-        (payload.get("hostPressure") == Some(&json!(true))).then(|| pressure::subscribe(state));
-    let mut themes = (payload.get("environmentThemes") == Some(&json!(true)))
-        .then(|| crate::mcp::tools::theme::Changes::new(state));
     let loaded = keybindings::load(&state.config.keybindings_path());
     let compacted = overrides_only
         .then(|| keybindings::extract_overrides(&loaded.keybindings))
@@ -537,12 +523,54 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
         if sparse {
             snapshot.insert(
                 "sparseSettings".into(),
-                Value::Object(settings::encode_sparse(&last_sent)),
+                Value::Object(settings::encode_sparse(settings)),
             );
         } else {
-            snapshot.insert("settings".into(), Value::Object(last_sent.clone()));
+            snapshot.insert("settings".into(), Value::Object(settings.clone()));
         }
     }
+    first
+}
+
+/// `subscribeServerConfig`: the snapshot, then provider statuses after each probe round and the
+/// settings after each change (`settingsPatched` for sparse subscribers).
+fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Value) -> Reply {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let client = session.settings_client;
+    let sparse = payload.get("sparseSettings") == Some(&json!(true))
+        && payload
+            .get("settingsDefaultsDigest")
+            .and_then(Value::as_str)
+            == Some(settings::defaults_digest());
+    let mut rounds = state.orchestrator.providers.status.subscribe();
+    let mut changes = state.host.settings.subscribe();
+    let config = state.config.clone();
+    let machine_descriptor = state.machine_descriptor.clone();
+    let mut last_sent = crate::settings_redaction::redact(&state.host.settings.get(), client);
+    let overrides_only = payload.get("keybindingsOverridesOnly") == Some(&json!(true))
+        && payload
+            .get("keybindingsDefaultsDigest")
+            .and_then(Value::as_str)
+            == Some(keybindings::defaults_digest());
+    let mut keybinding_changes = state.host.keybinding_changes.subscribe();
+    let mut pressure =
+        (payload.get("hostPressure") == Some(&json!(true))).then(|| pressure::subscribe(state));
+    let mut themes = (payload.get("environmentThemes") == Some(&json!(true)))
+        .then(|| crate::mcp::tools::theme::Changes::new(state));
+    let snapshot = {
+        let (state, session, payload) = (state.clone(), session.clone(), payload.clone());
+        move |settings: &Map<String, Value>| {
+            config_snapshot(
+                &state,
+                &session,
+                &payload,
+                (sparse, overrides_only),
+                settings,
+            )
+        }
+    };
+    let mut first = snapshot(&last_sent);
+    let mut label = first["config"]["environment"]["label"].clone();
     let sources = &state.host.usage_sources;
     let mut usage =
         (payload.get("usageLimitSources") == Some(&json!(true))).then(|| sources.subscribe());
@@ -603,7 +631,18 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
                         Err(_) => return,
                     };
                     let redacted = crate::settings_redaction::redact(&next, client);
-                    let event = if sparse {
+                    // Clients read this environment's name from snapshots, so a rename resends one.
+                    let renamed = crate::environment::named(&machine_descriptor, &next);
+                    let event = if renamed["label"] != label {
+                        label = renamed["label"].clone();
+                        let mut event = snapshot(&redacted);
+                        if let Some(coverage) = &coverage
+                            && let Some(providers) = event["config"]["providers"].as_array_mut()
+                        {
+                            usage_sources::with_commands(providers, &coverage.borrow());
+                        }
+                        event
+                    } else if sparse {
                         json!({"version": 1, "type": "settingsPatched",
                             "payload": settings::diff_wire(&last_sent, &redacted)})
                     } else {
