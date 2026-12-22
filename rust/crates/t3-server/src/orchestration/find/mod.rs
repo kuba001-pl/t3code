@@ -598,35 +598,3 @@ fn answer(
         })),
     })
 }
-
-#[cfg(test)]
-mod differential {
-    use super::*;
-
-    #[test]
-    #[ignore]
-    fn find_differential() {
-        let read = |key: &str| std::env::var(key).unwrap();
-        let cases: Vec<Value> =
-            serde_json::from_str(&std::fs::read_to_string(read("FIND_CASES")).unwrap()).unwrap();
-        let started = std::time::Instant::now();
-        let out: Vec<Vec<String>> = cases
-            .iter()
-            .map(|case| {
-                let context = Context {
-                    cwd: case["cwd"].as_str().map(str::to_owned),
-                    is_dark: case["theme"].as_str().map(|theme| theme == "dark"),
-                    skills: labelled(case["skills"].as_array().unwrap()),
-                };
-                let text = case["text"].as_str().unwrap();
-                match case["role"].as_str().unwrap() {
-                    "user" => text::of_user_message(text, case["hasContext"] == true, &context),
-                    "plan" => text::of_plan(text, &context),
-                    _ => text::of_reply(text, case["streaming"] == true, &context),
-                }
-            })
-            .collect();
-        eprintln!("{} cases {:?}", cases.len(), started.elapsed());
-        std::fs::write(read("FIND_OUT"), serde_json::to_string(&out).unwrap()).unwrap();
-    }
-}

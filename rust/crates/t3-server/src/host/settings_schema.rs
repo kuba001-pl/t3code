@@ -115,7 +115,7 @@ impl std::fmt::Display for Issues {
 type Decoded = Result<Value, Issues>;
 
 /// How much of a type is checked. Node reads a field that has a default in two passes, the first
-/// of which looks at the types inside it only.
+/// of which looks at the types inside it and at the checks on values stored as they are.
 #[derive(Clone, Copy, PartialEq)]
 enum Pass {
     Types,
@@ -127,9 +127,16 @@ pub fn decode(kind: &'static Value, value: &Value) -> Decoded {
     decode_in(Pass::Full, kind, value)
 }
 
-fn other_type(kind: &Value) -> Issues {
+fn other_type(kind: &'static Value, value: &Value) -> Issues {
     if let Some(says) = kind["says"].as_str() {
-        return Issues::one(says);
+        match kind["is"].as_str() {
+            // None of the options reads a value of a type they do take.
+            Some("union") if has_type_of(kind, value) => {
+                return Issues::one(says.trim_end_matches(" | undefined"));
+            }
+            Some("literals") if has_type_of(kind, value) => {}
+            _ => return Issues::one(says),
+        }
     }
     let expected = match kind["is"].as_str() {
         Some("literal") => kind["value"].to_string(),
@@ -168,14 +175,19 @@ fn decode_rewritten(from: &str, pass: Pass, kind: &'static Value, value: &Value)
                     .get("provider")
                     .filter(|provider| provider.is_string())
             });
-            if let Some(instance) = instance {
-                selection["instanceId"] = instance.clone();
+            if pass == Pass::Full && instance.is_none() {
+                return Err(Issues::one("Expected string").under_key("instanceId"));
             }
+            selection["instanceId"] = json!(instance);
             if let Some(options) = source.get("options").filter(|options| !options.is_null()) {
                 let field = fields(kind)
                     .iter()
                     .find(|field| name_of(field) == "options");
                 if let Some(field) = field {
+                    if !has_type_of(&field["type"], options) {
+                        let says = kind["optionsSay"].as_str().unwrap_or_default();
+                        return Err(Issues::one(says).under_key("options"));
+                    }
                     decode_field_in(pass, field, options)
                         .map_err(|issues| issues.under_key("options"))?;
                 }
@@ -221,12 +233,12 @@ fn decode_rewritten(from: &str, pass: Pass, kind: &'static Value, value: &Value)
             }
             Ok(variable)
         }
-        _ => Err(other_type(kind)),
+        _ => Err(other_type(kind, value)),
     }
 }
 
 fn decode_plain(pass: Pass, kind: &'static Value, value: &Value) -> Decoded {
-    let refused = || other_type(kind);
+    let refused = || other_type(kind, value);
     let same = |accepted: bool| accepted.then(|| value.clone()).ok_or_else(refused);
     match kind["is"].as_str().unwrap_or_default() {
         "null" => same(value.is_null()),
@@ -249,24 +261,37 @@ fn decode_plain(pass: Pass, kind: &'static Value, value: &Value) -> Decoded {
     }
 }
 
-/// Whether a union reads `value` as `kind`: by its type and, for objects, by their literal fields.
-fn is_candidate(kind: &'static Value, value: &Value) -> bool {
+/// Whether `value` has the JSON type `kind` is of, whatever it holds.
+fn has_type_of(kind: &'static Value, value: &Value) -> bool {
     match kind["from"].as_str() {
         Some("writingStyle") => return value.is_string(),
         Some("optionsById") => return value.is_object(),
         _ => {}
     }
+    let same_type = |other: &Value| std::mem::discriminant(other) == std::mem::discriminant(value);
     match kind["is"].as_str().unwrap_or_default() {
         "null" => value.is_null(),
         "boolean" => value.is_boolean(),
-        "literal" => same_json(value, &kind["value"]),
+        "literal" => same_type(&kind["value"]),
         "literals" => kind["values"]
             .as_array()
-            .is_some_and(|options| options.iter().any(|option| same_json(value, option))),
+            .is_some_and(|options| options.iter().any(same_type)),
         "string" => value.is_string(),
         "number" => value.is_number(),
         "array" => value.is_array(),
-        "union" => members(kind).iter().any(|kind| is_candidate(kind, value)),
+        "object" => value.is_object(),
+        "union" => members(kind).iter().any(|kind| has_type_of(kind, value)),
+        _ => true,
+    }
+}
+
+/// Whether a union reads `value` as `kind`: by its type and, for objects, by their literal fields.
+fn is_candidate(kind: &'static Value, value: &Value) -> bool {
+    if kind.get("from").is_some() {
+        return has_type_of(kind, value);
+    }
+    match kind["is"].as_str().unwrap_or_default() {
+        "literal" => same_json(value, &kind["value"]),
         "object" => {
             let tags = || {
                 fields(kind).iter().filter(|field| {
@@ -282,7 +307,7 @@ fn is_candidate(kind: &'static Value, value: &Value) -> bool {
                         .is_none_or(|value| same_json(value, &field["type"]["value"]))
                 })
         }
-        _ => true,
+        _ => has_type_of(kind, value),
     }
 }
 
@@ -306,10 +331,14 @@ fn decode_union(pass: Pass, kind: &'static Value, value: &Value) -> Decoded {
         }
     }
     Err(if issues.is_empty() {
-        other_type(kind)
+        other_type(kind, value)
     } else {
         Issues(issues)
     })
+}
+
+fn is_unchecked(pass: Pass, kind: &Value) -> bool {
+    pass == Pass::Types && kind["early"] != true
 }
 
 fn check_size(kind: &Value, size: f64, noun: &str) -> Result<(), Issues> {
@@ -358,7 +387,7 @@ fn size(length: usize) -> f64 {
 }
 
 fn decode_string(pass: Pass, kind: &Value, raw: &str) -> Result<String, Issues> {
-    if pass == Pass::Types {
+    if is_unchecked(pass, kind) {
         return Ok(raw.to_owned());
     }
     let text = if kind["trim"] == true {
@@ -418,7 +447,7 @@ fn is_plain_http_url(text: &str) -> bool {
 }
 
 fn decode_number(pass: Pass, kind: &Value, value: f64) -> Decoded {
-    if pass == Pass::Types {
+    if is_unchecked(pass, kind) {
         return Ok(write_number(value));
     }
     if kind["int"] == true && (value.fract() != 0.0 || value.abs() > MAX_SAFE_INTEGER) {
@@ -451,7 +480,7 @@ fn decode_array(pass: Pass, kind: &'static Value, items: &[Value]) -> Decoded {
             Err(issues) => return Err(issues.under(&format!("[{index}]"))),
         }
     }
-    if pass == Pass::Full {
+    if !is_unchecked(pass, kind) {
         check_size(kind, size(decoded.len()), LENGTH)?;
         let refusal = match kind["filter"].as_str() {
             Some("uniqueIds") => {
@@ -546,7 +575,7 @@ fn decode_object(pass: Pass, kind: &'static Value, object: &Map<String, Value>) 
             decoded.insert(name.as_str().unwrap_or(key).to_owned(), value);
         }
     }
-    if pass == Pass::Full && kind["filter"] == "idleBelowSession" {
+    if !is_unchecked(pass, kind) && kind["filter"] == "idleBelowSession" {
         let minutes = |key: &str| decoded.get(key).and_then(Value::as_f64);
         if minutes("idleMinutes") >= minutes("maxSessionMinutes") {
             return Err(Issues::one(

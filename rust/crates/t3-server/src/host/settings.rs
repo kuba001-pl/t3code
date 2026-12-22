@@ -866,35 +866,3 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
-
-#[cfg(test)]
-mod differential {
-    #[test]
-    #[ignore]
-    fn settings_match_node() {
-        use serde_json::{Value, json};
-        let dir = std::env::var("G12_SETTINGS").unwrap();
-        let cases: Vec<Value> =
-            serde_json::from_str(&std::fs::read_to_string(format!("{dir}/cases.json")).unwrap())
-                .unwrap();
-        let out: Vec<Value> = cases
-            .iter()
-            .map(|case| {
-                if let Some(text) = case["file"].as_str() {
-                    let file = super::settings_file::SettingsFile::parse(text);
-                    json!({"failure": file.failure, "settings": file.settings})
-                } else {
-                    match super::settings_schema::decode_update(&case["update"]) {
-                        Ok(value) => json!({"failure": null, "settings": value}),
-                        Err(issues) => json!({"failure": issues.to_string()}),
-                    }
-                }
-            })
-            .collect();
-        std::fs::write(
-            format!("{dir}/rust.json"),
-            serde_json::to_string(&out).unwrap(),
-        )
-        .unwrap();
-    }
-}

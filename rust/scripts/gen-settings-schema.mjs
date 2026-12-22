@@ -8,6 +8,7 @@ const contracts = `${root}/packages/contracts`;
 const { DEFAULT_SERVER_SETTINGS, ProjectSettingsOverrides, ServerSettings, WS_METHODS, WsRpcGroup } = await import(`${contracts}/src/index.ts`);
 const require = createRequire(`${contracts}/package.json`);
 const Schema = await import(require.resolve("effect/Schema"));
+const { toEncoded } = await import(require.resolve("effect/SchemaAST"));
 const Exit = await import(require.resolve("effect/Exit"));
 
 // Filters the schema leaves unnamed; `settings_schema.rs` implements each under this name.
@@ -59,25 +60,31 @@ const kindOf = (ast, path) => {
     case "Arrays": { if (ast.elements.length) unknown.push(`${path}: tuple`); 
       const out = checksOf(ast, { is: "array", item: describe(ast.rest[0], `${path}[]`) }, path);
       // Some lists drop the entries they do not know.
-      if (out.item.is !== "any" && [[true], [-1.5], ["\u0000"]].every((value) => decode(ast, value)?.value.length === 0)) out.drops = true;
+      if (out.item.is !== "any" && [[true], [-1.5], [out.item.is === "string" ? null : "\u0000"]].every((value) => decode(ast, value)?.value.length === 0)) {
+        out.drops = true;
+        if (decode(ast, [" a "])?.value[0] === "a") out.item.trim = true;
+      }
       return out; }
     case "Objects": {
       const out = checksOf(ast, { is: "object" }, path);
       if (ast.propertySignatures.length) out.fields = ast.propertySignatures.map(({ name, type }) => {
         const field = { name: String(name), type: describe(type, `${path}.${String(name)}`) };
-        const missing = decode(type, undefined);
-        const optional = type.context?.isOptional === true || (missing && missing.value === undefined);
-        if (missing && missing.value !== undefined) {
-          try { field.default = encode(type, missing.value); } catch { unknown.push(`${path}.${String(name)}: default ${JSON.stringify(missing.value)}`); }
+        const struct = Schema.Struct({ [name]: Schema.make(type) });
+        const read = (value) => decode(struct.ast, value)?.value;
+        const missing = read({});
+        const optional = type.context?.isOptional === true || (missing && missing[name] === undefined);
+        if (missing && missing[name] !== undefined) {
+          // A default that is written as nothing stays out.
+          const written = encode(struct.ast, missing)[name];
+          if (written === undefined) field.optional = true; else field.default = written;
         }
         else if (optional) field.optional = true;
         // The types inside are checked before anything else.
         if (type.encoding) field.twice = true;
         // A forward-compatible field reads a value it does not know as null, or as left out.
-        const struct = Schema.Struct({ [name]: Schema.make(type) });
-        const inside = (value) => decode(struct.ast, { [name]: value })?.value;
+        const inside = (value) => read({ [name]: value });
         const odd = [true, -1.5, "\u0000"].map(inside);
-        if (!["any", "string"].includes(field.type.is) && odd.every(Boolean)) field.unknownAs = odd[0][name] === null ? "null" : "missing";
+        if (!["any", "string"].includes(field.type.is) && odd.every(Boolean)) field.unknownAs = encode(struct.ast, odd[0])[name] === null ? "null" : "missing";
         const none = inside(null);
         if (none && Schema.encodeUnknownSync(struct)(none)[name] === undefined) field.omitsNull = true;
         return field;
@@ -91,10 +98,11 @@ const kindOf = (ast, path) => {
 };
 
 // Shapes a value is rewritten from before its type applies; `settings_schema.rs` has each.
+const olderSelection = (ast) => ast.encoding?.map(({ to }) => to).find((to) => to._tag === "Objects" && to.propertySignatures.some(({ name }) => name === "provider"));
 const rewrittenFrom = (ast, kind) => {
   const from = ast.encoding?.[0]?.to;
   const names = (kind?.fields ?? []).map(({ name }) => name).join();
-  if (names === "instanceId,model,options") return "modelSelection";
+  if (names === "instanceId,model,options" && olderSelection(ast)) return "modelSelection";
   if (names === "mode,customInstructions,followChangeRequestTemplates" && from?._tag === "String") return "writingStyle";
   if (kind?.is === "array" && from?._tag === "Objects") return "optionsById";
   if (from?._tag === "Objects" && from.propertySignatures.some(({ name }) => name === "secret")) return "environmentVariable";
@@ -106,12 +114,21 @@ const describe = (ast, path) => {
   if (from === "environmentVariable") kind = kindOf(ast.encoding[0].to, path);
   if (from) kind.from = from;
   if (!kind || kind.is === "any") return kind;
+  // Checks on a type stored as it is come before any default applies.
+  const bare = checksOf(toEncoded(ast), {}, path);
+  if (Object.keys(bare).length > 0) kind.early = true;
+  if (from === "modelSelection") kind.optionsSay = says(olderSelection(ast).propertySignatures.find(({ name }) => name === "options").type);
   const usual = kind.is === "literal" ? JSON.stringify(kind.value) : kind.is === "literals" ? kind.values.map((value) => JSON.stringify(value)).join(" | ") : USUAL[kind.is];
   const said = says(ast);
   return said === undefined || said === `Expected ${usual}` ? kind : { ...kind, says: said };
 };
 
 const { fields } = describe(ServerSettings.ast, "");
+// `PersistedServerSettings` still reads the retired "token".
+for (const owner of [fields, fields.find(({ name }) => name === "projectSettingsOverrides").type.entries.value.fields]) {
+  const { type } = owner.find(({ name }) => name === "responseStreamingMode");
+  type.says = (type.says ?? 'Expected "turn" | "paragraph"').replace('"paragraph"', '"paragraph" | "token"');
+}
 const update = describe(WsRpcGroup.requests.get(WS_METHODS.serverUpdateSettings).payloadSchema.ast, "update");
 for (const note of unknown) console.error(note);
 const builtIn = Schema.encodeSync(ServerSettings)(DEFAULT_SERVER_SETTINGS);
