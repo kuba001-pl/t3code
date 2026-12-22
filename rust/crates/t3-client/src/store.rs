@@ -81,21 +81,7 @@ impl ShellState {
             }
             ShellStreamItem::Snapshot { snapshot, .. } => {
                 feed.cursor = snapshot.snapshot_sequence;
-                self.threads.retain(|_, thread| thread.server != server);
-                self.threads.extend(
-                    snapshot
-                        .threads
-                        .into_iter()
-                        .map(|thread| (thread.id.clone(), ThreadShell { server, ..thread })),
-                );
-                let at = self.projects.iter().position(|p| p.server == server);
-                self.projects.retain(|project| project.server != server);
-                let at = at.unwrap_or(self.projects.len());
-                let projects = snapshot.projects.into_iter();
-                self.projects.splice(
-                    at..at,
-                    projects.map(|project| ProjectShell { server, ..project }),
-                );
+                self.hold(server, snapshot.projects, snapshot.threads);
                 true
             }
             delta => {
@@ -126,6 +112,30 @@ impl ShellState {
     /// stay until it arrives.
     pub fn resubscribed(&mut self, server: ServerKey) {
         self.feeds.insert(server, Feed::default());
+    }
+
+    /// Replaces one server's rows: with its snapshot, or, until that arrives, with rows kept from
+    /// an earlier run.
+    pub fn hold(
+        &mut self,
+        server: ServerKey,
+        projects: Vec<ProjectShell>,
+        threads: Vec<ThreadShell>,
+    ) {
+        self.threads.retain(|_, thread| thread.server != server);
+        self.threads.extend(
+            (threads.into_iter())
+                .map(|thread| (thread.id.clone(), ThreadShell { server, ..thread })),
+        );
+        let at = self.projects.iter().position(|p| p.server == server);
+        self.projects.retain(|project| project.server != server);
+        let at = at.unwrap_or(self.projects.len());
+        self.projects.splice(
+            at..at,
+            projects
+                .into_iter()
+                .map(|project| ProjectShell { server, ..project }),
+        );
     }
 
     /// Drops everything one server sent.

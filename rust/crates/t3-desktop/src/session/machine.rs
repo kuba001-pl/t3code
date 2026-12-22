@@ -248,7 +248,7 @@ impl Machine {
     }
 
     /// Applies one config event; whether anything a view reads changed.
-    fn apply(&mut self, event: ServerConfigEvent) -> bool {
+    pub(super) fn apply(&mut self, event: ServerConfigEvent) -> bool {
         match event {
             ServerConfigEvent::Snapshot { config }
             | ServerConfigEvent::CompactSnapshot { config } => {
@@ -308,6 +308,8 @@ pub(super) struct Link {
     _open: watch::Sender<()>,
     shell: Option<(Pump, Task<()>)>,
     grace: Option<Task<()>>,
+    /// Waits to write down what the machine sent.
+    pub(super) keep: Option<Task<()>>,
     _config: Option<(Pump, Task<()>)>,
     _status: Task<()>,
 }
@@ -411,6 +413,7 @@ impl Session {
             self.add_machine(saved, cx);
         }
         self.current = self.primary().key;
+        self.restore_kept(cx);
     }
 
     fn add_machine(&mut self, saved: SavedEnvironment, cx: &mut Context<Self>) -> ServerKey {
@@ -465,6 +468,7 @@ impl Session {
             _open: open,
             shell: None,
             grace: None,
+            keep: None,
             _config: config,
             _status: watch,
         };
@@ -481,7 +485,11 @@ impl Session {
         self.shell_version += 1;
         self.config_version += 1;
         let machine = self.machine_mut(key);
-        *machine = Machine::new(key, machine.saved.clone());
+        *machine = Machine {
+            server_config: std::mem::take(&mut machine.server_config),
+            server_settings: std::mem::take(&mut machine.server_settings),
+            ..Machine::new(key, machine.saved.clone())
+        };
         self.leave_missing(key, cx);
         cx.notify();
     }
@@ -598,6 +606,7 @@ impl Session {
         }
         if changed {
             self.config_version += 1;
+            self.keep_soon(key, cx);
             cx.notify();
         }
     }
@@ -690,6 +699,7 @@ impl Session {
         }
         if changed {
             self.shell_version += 1;
+            self.keep_soon(key, cx);
             self.load_favicons(cx);
             self.open_first_draft(cx);
             self.finish_side_chat(cx);
@@ -730,7 +740,7 @@ impl Session {
     /// Like the web app's root route: with nothing open, a new thread in the latest project. It
     /// waits for the machines still making their first attempt, so the pick does not depend on
     /// which of them answers first.
-    fn open_first_draft(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_first_draft(&mut self, cx: &mut Context<Self>) {
         if self.selection != Selection::None || self.host.is_some() || self.is_loading() {
             return;
         }
@@ -852,6 +862,9 @@ impl Session {
             .map(|project| project.id.clone())
             .collect();
         self.unlink(key, cx);
+        if let Some(id) = self.machine(key).environment_id() {
+            super::cache::forget(id);
+        }
         // After the composer has put away what it was showing.
         cx.defer(move |cx| crate::composer::SavedDrafts::forget(&threads, &projects, cx));
         self.machines.retain(|machine| machine.key != key);

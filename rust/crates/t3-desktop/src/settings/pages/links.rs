@@ -978,11 +978,12 @@ fn access_picker(
         })
         .collect();
     let current = Value::from(dialog.access.value());
-    let select = view.select(
+    let select = view.select_as(
         "dialog-link-access",
         &current,
         choices,
         398.,
+        true,
         theme,
         cx,
         |this, value, cx| {
@@ -1127,11 +1128,12 @@ fn machine_select(
         Pick::Address => ANOTHER,
         Pick::Nothing => "",
     };
-    let select = view.select(
+    let select = view.select_as(
         "dialog-link-machine",
         &Value::from(current),
         choices,
         398.,
+        true,
         theme,
         cx,
         |this, value, cx| {

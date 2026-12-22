@@ -667,6 +667,22 @@ impl SettingsView {
         cx: &mut Context<Self>,
         on_pick: impl Fn(&mut Self, Value, &mut Context<Self>) + Clone + 'static,
     ) -> AnyElement {
+        self.select_as(id, current, options, width, false, theme, cx, on_pick)
+    }
+
+    /// `Select`, in the 32 px default size with `tall`, else in the 28 px `sm` size.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_as(
+        &self,
+        id: &str,
+        current: &Value,
+        options: Vec<Choice>,
+        width: f32,
+        tall: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+        on_pick: impl Fn(&mut Self, Value, &mut Context<Self>) + Clone + 'static,
+    ) -> AnyElement {
         let menu_id = SharedString::from(format!("{id}-select"));
         let open = self.open_menu.as_ref() == Some(&menu_id);
         let picked = options.iter().find(|choice| &choice.value == current);
@@ -690,12 +706,16 @@ impl SettingsView {
                 crate::ui::icon(name, px(14.), theme.muted_foreground).into_any_element()
             })
         };
-        let trigger = widgets::select_trigger(menu_id.clone(), lead, label, width, theme).on_click(
-            cx.listener({
+        let placeholder = picked.is_some_and(|choice| choice.disabled);
+        let trigger = widgets::select_trigger(menu_id.clone(), lead, label, width, theme)
+            .when(tall, |trigger| trigger.h(px(32.)).pl(px(11.)).pr(px(7.)))
+            .when(placeholder, |trigger| {
+                trigger.text_color(theme.muted_foreground)
+            })
+            .on_click(cx.listener({
                 let menu_id = menu_id.clone();
                 move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
-            }),
-        );
+            }));
         let popup = open.then(|| {
             let rows: Vec<AnyElement> = options
                 .into_iter()

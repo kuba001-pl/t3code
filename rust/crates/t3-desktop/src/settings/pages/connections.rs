@@ -8,6 +8,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ServerKey;
 
+use crate::session::Machine;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
@@ -274,6 +275,44 @@ pub(super) fn permissions(
         .into_any_element()
 }
 
+/// Whether a machine lets other devices open its local servers.
+fn preview_tunnel(
+    key: ServerKey,
+    machine: &Machine,
+    can_write: bool,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    const SETTING: &str = "enablePreviewTunnel";
+    let policy = &machine.server_config["managedPolicy"];
+    let organization = policy["organization"].as_str().unwrap_or_default();
+    let denied = policy["limits"]["previewTunnel"] == false;
+    let locked = (policy["lockedSettings"].as_array())
+        .is_some_and(|locked| locked.iter().any(|path| path == SETTING));
+    let managed = if denied {
+        Some(format!(
+            "{organization}'s policy does not allow opening this machine's local servers on other devices."
+        ))
+    } else {
+        locked.then(|| format!("Managed by {organization}."))
+    };
+    let on = !denied && machine.server_settings[SETTING] != false;
+    let disabled = !can_write || managed.is_some();
+    let switch = widgets::switch("preview-tunnel", on, disabled, theme).when(!disabled, |switch| {
+        switch.on_click(cx.listener(move |this, _, _, cx| {
+            this.save_on(vec![key], json!({ SETTING: !on }), cx, |_, _, _| {});
+        }))
+    });
+    let switch = match managed {
+        Some(reason) => switch.tip(reason).into_any_element(),
+        None => switch.into_any_element(),
+    };
+    Row::new("Preview tunnel")
+        .description("Lets other devices open this machine's local servers: browser tabs loaded on the device, Open on this device, and port forwarding. Off: browser tabs stream from this machine.")
+        .control(switch)
+        .render(theme)
+}
+
 pub fn access(
     view: &mut SettingsView,
     theme: &Theme,
@@ -331,14 +370,11 @@ pub fn access(
             Row::new("Version")
                 .description(format!("{version} · {base}"))
                 .control(
-                    widgets::outline_button(
-                        "copy-relaunch",
-                        None,
-                        "Copy relaunch command",
-                        false,
-                        theme,
-                    )
-                    .opacity(0.64),
+                    div()
+                        .text_xs()
+                        .line_height(px(16.))
+                        .text_color(theme.muted_foreground)
+                        .child("Up to date"),
                 )
                 .render(theme),
         );
@@ -358,6 +394,9 @@ pub fn access(
                 .control(copy("copy-mcp-url", "Copy", mcp_url))
                 .render(theme),
         );
+    }
+    if machine.server_config["environment"]["capabilities"]["previewTunnelSetting"] == true {
+        rows.push(preview_tunnel(key, &machine, can_write, theme, cx));
     }
     rows.push(
         div()

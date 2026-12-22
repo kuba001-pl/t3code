@@ -34,6 +34,7 @@ use t3_client::{
 use tokio::sync::watch;
 
 mod arrange;
+mod cache;
 pub mod diagnosis;
 mod hosted;
 pub mod machine;
