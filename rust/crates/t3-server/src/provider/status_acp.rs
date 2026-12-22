@@ -1058,12 +1058,16 @@ fn untested(found: &registry::Inspection, config: &Value) -> Value {
 }
 
 /// `checkAcpRegistryProviderReadiness`: an installed agent can run before its test session ends.
-pub(super) async fn readiness(instance: &Value, server: &ServerConfig) -> Value {
-    let found = registry::inspect(&server.base_dir, &server.caches_dir(), instance).await;
+pub(super) async fn readiness(id: &str, instance: &Value, server: &ServerConfig) -> Value {
+    let caches = server.caches_dir();
+    let found = registry::inspect(&server.base_dir, &caches, instance).await;
     let mut fields = untested(&found, &instance["config"]);
     if found.ready {
         fields["message"] =
             json!("Checking ACP authentication, models, and commands in the background...");
+        if Confirmed::of(&caches, id, instance).get() {
+            fields["auth"]["status"] = json!("authenticated");
+        }
     }
     if let Some(url) = found.documentation_url {
         fields["setup"]["documentationUrl"] = json!(url);

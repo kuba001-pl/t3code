@@ -211,6 +211,7 @@ impl RegistryAuth {
         if !authenticated {
             super::status_acp::forget_learned(&caches, &self.instance_id);
         }
+        self.status.forget_test(&self.instance_id);
         self.status.refresh_only(Some(&self.instance_id)).await;
     }
 

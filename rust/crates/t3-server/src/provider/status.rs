@@ -257,8 +257,33 @@ struct Instance {
     enrichment: std::sync::Mutex<Enrichment>,
     /// The newest enrichment generation that ended (published or superseded).
     done: watch::Sender<u64>,
+    /// The last test session of an ACP agent that worked.
+    tested: std::sync::Mutex<Option<Tested>>,
     /// The last account-wide usage a running CLI reported; probes of that driver cannot fetch it.
     reported_usage: std::sync::Mutex<Option<UsageReport>>,
+}
+
+/// `AcpRegistryEnrichmentCache`: which agent was tested, and until when that counts.
+struct Tested {
+    agent: String,
+    until: tokio::time::Instant,
+}
+
+impl Tested {
+    fn agent(instance: &Value, version: &Value) -> String {
+        format!("{version} {instance}")
+    }
+
+    /// `acpRegistryProbeTtlMs`: an agent that listed no models yet is asked again soon.
+    fn new(instance: &Value, snapshot: &Value) -> Option<Self> {
+        let listed = snapshot["models"].as_array().into_iter().flatten();
+        let few = listed.filter(|model| model["isCustom"] != true).count() <= 1;
+        let kept = Duration::from_secs(if few { 30 } else { 15 * 60 });
+        (snapshot["status"] == "ready").then(|| Self {
+            agent: Self::agent(instance, &snapshot["version"]),
+            until: tokio::time::Instant::now() + kept,
+        })
+    }
 }
 
 /// `ProviderUsageLimitsReport`: every window of the account, and its plan.
@@ -292,6 +317,13 @@ enum Check {
     Periodic,
     /// Someone waits for it, version lookup included.
     Requested,
+}
+
+#[derive(PartialEq)]
+enum Progress {
+    Done,
+    /// The agent shows as installed; its test session is still to come, and nobody waits for it.
+    Testing,
 }
 
 /// `refreshOnInterval`: OpenCode is looked at again only while its state is not known.
@@ -626,8 +658,14 @@ impl Status {
         find(&self.refresh_only(Some(instance_id)).await)
     }
 
+    /// `invalidateEnrichmentCache`: the next check of this ACP agent opens a test session.
+    pub(super) fn forget_test(&self, instance_id: &str) {
+        *super::lock(&self.shared.instance(instance_id).tested) = None;
+    }
+
     /// A rebuilt instance's first check: published before its version lookup ends.
     pub async fn recheck(&self, instance_id: &str) {
+        self.forget_test(instance_id);
         let settings = read_settings(&self.config.settings_path());
         super::secret_references::read(&settings, Some(instance_id), false).await;
         self.probe(Some(instance_id), Check::Background).await;
@@ -649,6 +687,13 @@ impl Status {
     /// `invalidateModelCaches`.
     pub(super) async fn forget_models(&self, only: Option<&str>) {
         self.reload_catalog().await;
+        for provider in self.providers() {
+            let id = str_field(&provider, "instanceId").unwrap_or_default();
+            if provider["driver"] == "acpRegistry" && only.is_none_or(|only| only == id) {
+                super::status_acp::forget_learned(&self.config.caches_dir(), id);
+                self.forget_test(id);
+            }
+        }
         let Some(instance_id) = only else {
             super::maintenance::invalidate_all();
             return;
@@ -766,7 +811,25 @@ impl Status {
                     .unwrap_or_default()
                     .to_owned();
                 let instance = configured.get(&instance_id).cloned().unwrap_or(Value::Null);
-                self.probe_one(placeholder, instance_id, instance, enable_checks, how)
+                async move {
+                    let check = |how| {
+                        let (config, shared) = (self.config.clone(), self.shared.clone());
+                        let (placeholder, id) = (placeholder.clone(), instance_id.clone());
+                        let instance = instance.clone();
+                        Self::probe_one(
+                            config,
+                            shared,
+                            placeholder,
+                            id,
+                            instance,
+                            enable_checks,
+                            how,
+                        )
+                    };
+                    if check(how).await == Progress::Testing {
+                        tokio::spawn(check(Check::Background));
+                    }
+                }
             });
         futures_util::future::join_all(probes).await;
         if only.is_none() {
@@ -777,16 +840,17 @@ impl Status {
     }
 
     async fn probe_one(
-        &self,
+        config: ServerConfig,
+        shared: Arc<Shared>,
         placeholder: Value,
         instance_id: String,
         instance: Value,
         enable_checks: bool,
         how: Check,
-    ) {
+    ) -> Progress {
         let requested = how == Check::Requested;
-        let caches = self.config.caches_dir();
-        let state = self.shared.instance(&instance_id);
+        let caches = config.caches_dir();
+        let state = shared.instance(&instance_id);
         let generation = {
             let _probing = state.probing.lock().await;
             // The snapshot this probe updates: the last one written, else the pending one.
@@ -796,16 +860,40 @@ impl Status {
                         && cached["enabled"] == placeholder["enabled"]
                 })
                 .unwrap_or_else(|| placeholder.clone());
-            if placeholder["driver"] == "acpRegistry"
-                && placeholder["enabled"] == true
-                && cached_snapshot(&caches, &instance_id).is_none()
-            {
-                let mut first = placeholder.clone();
-                let fields = super::status_acp::readiness(&instance, &self.config).await;
-                add_checked(&mut first, fields);
-                self.shared.write(&instance_id, &first);
+            let is_acp = placeholder["driver"] == "acpRegistry" && placeholder["enabled"] == true;
+            if is_acp {
+                let fields = super::status_acp::readiness(&instance_id, &instance, &config).await;
+                let known = cached_snapshot(&caches, &instance_id);
+                if fields["installed"] == true {
+                    let agent = Tested::agent(&instance, &fields["version"]);
+                    let tested = super::lock(&state.tested).as_ref().is_some_and(|tested| {
+                        tested.agent == agent && tested.until > tokio::time::Instant::now()
+                    });
+                    if let Some(mut known) = known.clone().filter(|_| tested) {
+                        known["checkedAt"] = json!(now_iso());
+                        shared.write(&instance_id, &known);
+                        return Progress::Done;
+                    }
+                }
+                let testing = requested && fields["installed"] == true;
+                if known.is_none() || testing {
+                    let mut first = placeholder.clone();
+                    add_checked(&mut first, fields);
+                    if known.is_some() {
+                        first["slashCommands"] = previous["slashCommands"].clone();
+                        first["skills"] = previous["skills"].clone();
+                        first = super::status_merge::merge(Some(&previous), first);
+                    }
+                    shared.write(&instance_id, &first);
+                }
+                if testing {
+                    return Progress::Testing;
+                }
             }
-            let snapshot = probe_instance(placeholder, &instance, &self.config).await;
+            let snapshot = probe_instance(placeholder, &instance, &config).await;
+            if is_acp {
+                *super::lock(&state.tested) = Tested::new(&instance, &snapshot);
+            }
             // One failed periodic check over a ready provider is often transient, so it is
             // repeated before it shows.
             if how == Check::Periodic
@@ -814,7 +902,7 @@ impl Status {
                 && snapshot["auth"]["status"] != "unauthenticated"
             {
                 *super::lock(&state.recheck) = true;
-                return;
+                return Progress::Done;
             }
             let driver = str_field(&snapshot, "driver")
                 .unwrap_or_default()
@@ -835,7 +923,7 @@ impl Status {
                 if enriches && requested {
                     enrichment.pending = Some(snapshot.clone());
                 } else {
-                    self.shared.publish_probe(&instance_id, snapshot.clone());
+                    shared.publish_probe(&instance_id, snapshot.clone());
                 }
                 enrichment.generation
             };
@@ -843,9 +931,9 @@ impl Status {
                 state
                     .done
                     .send_modify(|done| *done = (*done).max(generation));
-                return;
+                return Progress::Done;
             }
-            let shared = self.shared.clone();
+            let shared = shared.clone();
             let id = instance_id.clone();
             let npm_cache = caches.join("npm");
             // Not cancelled by a newer check: a lookup in flight is shared through the
@@ -878,7 +966,7 @@ impl Status {
             generation
         };
         if !requested {
-            return;
+            return Progress::Done;
         }
         // `awaitEnrichment`: a requested refresh shows the looked-up version when it comes in
         // time, else the checked snapshot as it is.
@@ -889,8 +977,9 @@ impl Status {
         )
         .await;
         if !matches!(finished, Ok(Ok(_))) {
-            self.shared.publish_pending(&instance_id, generation);
+            shared.publish_pending(&instance_id, generation);
         }
+        Progress::Done
     }
 }
 
