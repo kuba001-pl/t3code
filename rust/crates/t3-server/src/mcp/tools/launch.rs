@@ -12,11 +12,11 @@ use super::modes::{
     refuse_agent_mode_pick, require_advertised_model, resolve_interaction_mode,
     resolve_runtime_mode, validate_model_options,
 };
-use super::send::{restart_continuation, rows, run_outcome, terminal};
+use super::send::{WaitOptions, run_outcome, wait_for_run};
 use super::{failure, ok};
 use crate::SharedState;
 use crate::mcp::{Caller, ToolResult};
-use crate::orchestration::engine::{CommitError, Published};
+use crate::orchestration::engine::CommitError;
 use crate::orchestration::{attachments, str_field};
 use crate::server_config;
 
@@ -188,9 +188,31 @@ async fn set_group(
         .is_ok()
 }
 
-/// `groupSpawnedThread` for a single launch: an ungrouped parent joins a new group first, and
-/// leaves it again when the child cannot join.
+/// Puts a thread just created here in its parent's group. The command id is the thread's, so it
+/// joins a launch group once, and never again after the user moves it.
 pub(super) async fn group_spawned_thread(state: &SharedState, parent_id: &str, child_id: &str) {
+    group_with_parent(state, parent_id, None, async |group| {
+        set_group(
+            state,
+            format!("spawn-group:child:{child_id}"),
+            child_id,
+            &group,
+            &Value::Null,
+        )
+        .await
+    })
+    .await;
+}
+
+/// `groupSpawnedThread` for a single launch: an ungrouped parent joins a new group first, and
+/// leaves it again when the child cannot join. A linked launch cannot tell whether it is a retry,
+/// so it passes `once`, a key that lets the parent's command run one time per launched thread.
+pub(super) async fn group_with_parent(
+    state: &SharedState,
+    parent_id: &str,
+    once: Option<&str>,
+    join_child: impl AsyncFnOnce(Value) -> bool,
+) {
     let Ok(Some(parent)) = access::shell(state, parent_id).await else {
         return;
     };
@@ -203,37 +225,42 @@ pub(super) async fn group_spawned_thread(state: &SharedState, parent_id: &str, c
     let Some(mut group) = current.clone().or_else(|| made.clone()) else {
         return;
     };
-    if made.is_some() {
-        let claimed = set_group(
+    let mut claimed = false;
+    if made.is_some() || once.is_some() {
+        let command_id = match once {
+            Some(once) => format!("spawn-group:launch:{once}"),
+            None => format!("spawn-group:launch:{}", uuid::Uuid::new_v4()),
+        };
+        if once.is_some() && was_decided(state, &command_id).await {
+            return;
+        }
+        claimed = set_group(
             state,
-            format!("spawn-group:launch:{}", uuid::Uuid::new_v4()),
+            command_id,
             parent_id,
             &group,
-            &Value::Null,
+            &current.clone().unwrap_or(Value::Null),
         )
         .await;
         if !claimed {
             // Another launch or the user changed the parent's group first; the child follows it.
+            // An unchanged group was refused for another reason.
             let now = access::shell(state, parent_id)
                 .await
                 .ok()
                 .flatten()
                 .and_then(|p| p.get("group").filter(|g| !g.is_null()).cloned());
             match now {
-                Some(now) => group = now,
-                None => return,
+                Some(now) if Some(&now) != current.as_ref() => group = now,
+                _ => return,
             }
         }
     }
-    let joined = set_group(
-        state,
-        format!("spawn-group:child:{child_id}"),
-        child_id,
-        &group,
-        &Value::Null,
-    )
-    .await;
-    if !joined && let Some(made) = made {
+    let joined = join_child(group).await;
+    if !joined
+        && claimed
+        && let Some(made) = made
+    {
         let _ = set_group(
             state,
             format!("spawn-group:undo:{}", uuid::Uuid::new_v4()),
@@ -245,45 +272,127 @@ pub(super) async fn group_spawned_thread(state: &SharedState, parent_id: &str, c
     }
 }
 
-/// `waitForThread` for one run, until it ends: its outcome, or `None` at the deadline.
-async fn settled_outcome(state: &SharedState, thread_id: &str, run_id: &str) -> Option<Value> {
-    let mut updates = state.orchestrator.engine.subscribe();
-    let deadline = tokio::time::Instant::now() + NOTICE_WAIT;
-    loop {
-        let runs = rows(
+/// Whether this command already ran or was refused.
+async fn was_decided(state: &SharedState, command_id: &str) -> bool {
+    let id = command_id.to_owned();
+    state
+        .read(move |connection| {
+            connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM orchestration_command_receipts WHERE command_id = ?1)",
+                [id],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap_or(false)
+}
+
+/// The outcome of a launched run and the work it delegated, once both end.
+async fn settled_outcome(state: &SharedState, thread_id: &str, run_id: &str) -> Option<String> {
+    let waited = wait_for_run(
+        state,
+        thread_id,
+        Some(run_id),
+        &WaitOptions {
+            until_output: false,
+            until_delegated: true,
+            timeout_ms: NOTICE_WAIT.as_millis() as u64,
+        },
+    )
+    .await
+    .ok()
+    .filter(|waited| !waited.timed_out)?;
+    let run = waited.result_run.or(waited.run)?;
+    run_outcome(&run).as_str().map(str::to_owned)
+}
+
+/// The same for a run in a linked environment, asked for in waits short enough for any route.
+async fn settled_there(
+    state: &SharedState,
+    caller: &Caller,
+    environment_id: &str,
+    launched: &Value,
+) -> Option<String> {
+    let arguments = json!({
+        "threadId": launched["threadId"], "runId": launched["runId"],
+        "timeoutMs": 45_000, "untilDelegatedWorkSettled": true,
+    });
+    let follow = async {
+        loop {
+            let waited = crate::peer::forward::forward(
+                state,
+                caller,
+                "t3_thread_wait",
+                environment_id,
+                arguments.as_object().cloned().unwrap_or_default(),
+            )
+            .await
+            .ok()?;
+            if waited["timedOut"] != true {
+                let status = waited["resultRun"]["status"].as_str();
+                return status.or(waited["status"].as_str()).map(str::to_owned);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    tokio::time::timeout(NOTICE_WAIT, follow).await.ok()?
+}
+
+/// What this environment does after a launch in a linked one (`afterForwarding`): the notice its
+/// caller asked for, and the caller's thread group.
+pub async fn after_forwarded_launch(
+    state: &SharedState,
+    caller: &Caller,
+    environment_id: &str,
+    args: &Map<String, Value>,
+    launched: &Value,
+) {
+    let (Some(thread), Some(child)) = (&caller.thread, str_field(launched, "threadId")) else {
+        return;
+    };
+    if args.get("notifyOnCompletion") == Some(&json!(true)) && !launched["runId"].is_null() {
+        let (state, caller) = (state.clone(), caller.clone());
+        let (environment_id, launched) = (environment_id.to_owned(), launched.clone());
+        tokio::spawn(async move {
+            if let Some(status) = settled_there(&state, &caller, &environment_id, &launched).await
+                && let Some(thread) = &caller.thread
+            {
+                let text = |key: &str| str_field(&launched, key).unwrap_or_default().to_owned();
+                let notice = Notice {
+                    caller_id: thread.thread_id.clone(),
+                    thread_id: text("threadId"),
+                    run_id: text("runId"),
+                    link: str_field(&launched, "link")
+                        .unwrap_or(&text("threadId"))
+                        .to_owned(),
+                };
+                notify(&state, notice, Some(&environment_id), &status).await;
+            }
+        });
+    }
+    // A task or a workflow step there belongs to its run here, not to a group.
+    if !caller.flags.thread_groups
+        || args.contains_key("delegatedFrom")
+        || args.contains_key("workflowRun")
+    {
+        return;
+    }
+    let once = format!("{environment_id}:{child}");
+    group_with_parent(state, &thread.thread_id, Some(&once), async |group| {
+        // The machine there refuses while its Thread groups is off, and an older one has no such
+        // tool.
+        let join = json!({"threadId": child, "action": "group", "group": group});
+        crate::peer::forward::call(
             state,
-            "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1",
-            thread_id,
+            caller,
+            "t3_thread_group",
+            environment_id,
+            join.as_object().cloned().unwrap_or_default(),
         )
         .await
-        .ok()?;
-        let run = runs.iter().find(|run| run["id"] == run_id)?;
-        let run = restart_continuation(&runs, run);
-        if terminal(run["status"].as_str().unwrap_or_default()) {
-            return Some(run_outcome(run));
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return None;
-        }
-        let woke = tokio::time::timeout_at(deadline, async {
-            loop {
-                match updates.recv().await {
-                    Ok(published) => {
-                        if matches!(&*published, Published::Thread { thread_id: id, .. } if id == thread_id)
-                        {
-                            return;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return,
-                    Err(_) => std::future::pending::<()>().await,
-                }
-            }
-        })
-        .await;
-        if woke.is_err() {
-            return None;
-        }
-    }
+        .is_ok()
+    })
+    .await;
 }
 
 struct Notice {
@@ -298,43 +407,54 @@ struct Notice {
 fn notify_when_launch_ends(state: &SharedState, notice: Notice) {
     let state = state.clone();
     tokio::spawn(async move {
-        let Some(status) = settled_outcome(&state, &notice.thread_id, &notice.run_id).await else {
-            return;
-        };
-        let status = status.as_str().unwrap_or_default().to_owned();
-        match access::shell(&state, &notice.caller_id).await {
-            Ok(Some(caller)) if caller["archivedAt"].is_null() => {}
-            _ => return,
+        if let Some(status) = settled_outcome(&state, &notice.thread_id, &notice.run_id).await {
+            notify(&state, notice, None, &status).await;
         }
-        let key = format!("here:{}:{}", notice.thread_id, notice.run_id);
-        let outcome = match status.as_str() {
-            "completed" | "failed" => status.as_str(),
-            "cancelled" | "interrupted" => "cancelled",
-            _ => "unknown",
-        };
-        let _ = state
-            .orchestrator
-            .dispatch_json(json!({
-                "type": "message.dispatch",
-                "commandId": format!("server:launch-notice:{key}"),
-                "threadId": notice.caller_id,
-                "messageId": format!("message:launch-notice:{key}"),
-                "text": format!(
-                    "The thread you launched, {}, ended: {status}. Read it with t3_thread_read threadId {}.",
-                    notice.link, notice.thread_id
-                ),
-                "notification": {
-                    "source": {"kind": "system"},
-                    "outcome": outcome,
-                    "summary": format!("Launched thread {status}"),
-                },
-                "attachments": [],
-                "dispatchMode": {"type": "queue_after_active"},
-                "createdBy": "agent",
-                "creationSource": "server",
-            }))
-            .await;
     });
+}
+
+async fn notify(state: &SharedState, notice: Notice, environment_id: Option<&str>, status: &str) {
+    // An archived or deleted caller is not woken.
+    match access::shell(state, &notice.caller_id).await {
+        Ok(Some(caller)) if caller["archivedAt"].is_null() => {}
+        _ => return,
+    }
+    let key = format!(
+        "{}:{}:{}",
+        environment_id.unwrap_or("here"),
+        notice.thread_id,
+        notice.run_id
+    );
+    let whereabouts = environment_id
+        .map(|id| format!(" environmentId {id}"))
+        .unwrap_or_default();
+    let outcome = match status {
+        "completed" | "failed" => status,
+        "cancelled" | "interrupted" => "cancelled",
+        _ => "unknown",
+    };
+    let _ = state
+        .orchestrator
+        .dispatch_json(json!({
+            "type": "message.dispatch",
+            "commandId": format!("server:launch-notice:{key}"),
+            "threadId": notice.caller_id,
+            "messageId": format!("message:launch-notice:{key}"),
+            "text": format!(
+                "The thread you launched, {}, ended: {status}. Read it with t3_thread_read threadId {}{whereabouts}.",
+                notice.link, notice.thread_id
+            ),
+            "notification": {
+                "source": {"kind": "system"},
+                "outcome": outcome,
+                "summary": format!("Launched thread {status}"),
+            },
+            "attachments": [],
+            "dispatchMode": {"type": "queue_after_active"},
+            "createdBy": "agent",
+            "creationSource": "server",
+        }))
+        .await;
 }
 
 fn invalid(message: &str) -> Value {

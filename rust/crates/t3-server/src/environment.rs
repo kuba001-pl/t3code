@@ -164,7 +164,7 @@ fn machine_kind() -> Option<&'static str> {
 /// client behavior. Left out because the feature is missing: accessTokenRenewal and
 /// sessionKeyPairing (no DPoP), hostPressure off Linux, providerWorkspaceSnapshotsOnDemand,
 /// modelCatalogRefresh, previewTunnelSetting, serverBrowser, environmentName (read only at
-/// startup), voice, linked environments, mcpHostedApproval.
+/// startup), voice, mcpHostedApproval.
 fn capabilities() -> Value {
     let mut capabilities = Map::new();
     for name in [
@@ -238,10 +238,17 @@ fn capabilities() -> Value {
         "scheduledTaskThreadModes",
         "scheduledTaskGateScripts",
         "npmReleaseLookup",
+        "peerLinks",
         "threadGroups",
+        "mcpModeLimitHeader",
+        "linkFence",
+        "linkThreadStream",
+        "linkClientPairing",
+        "linkPairingForLink",
         "threadImport",
         "runScopedThreadWait",
         "mcpApprovalCodes",
+        "peerLinkPairingCodes",
         "shellThreadFamilies",
         "shellOlderSettled",
         "htmlPreviewTheme",

@@ -618,34 +618,36 @@ pub(super) fn run_outcome(run: &Value) -> Value {
     }
 }
 
+/// `validateThreadWaitTimeoutMs`.
+pub fn wait_timeout(asked: Option<&Value>) -> Result<u64, Value> {
+    let Some(ms) = asked.and_then(Value::as_f64) else {
+        return Ok(DEFAULT_WAIT_TIMEOUT_MS);
+    };
+    let given = asked.map(Value::to_string).unwrap_or_default();
+    let refusal = if ms.is_nan() || ms < 1.0 {
+        format!(
+            "timeoutMs ({given}) must be between 1 and {MAX_WAIT_TIMEOUT_MS} ms for t3_thread_wait (default {DEFAULT_WAIT_TIMEOUT_MS})."
+        )
+    } else if ms > MAX_WAIT_TIMEOUT_MS as f64 {
+        format!(
+            "timeoutMs ({given}) exceeds the {MAX_WAIT_TIMEOUT_MS} ms maximum for t3_thread_wait. Pass timeoutMs <= {MAX_WAIT_TIMEOUT_MS} (default {DEFAULT_WAIT_TIMEOUT_MS}) and call again on timeout."
+        )
+    } else {
+        return Ok(ms as u64);
+    };
+    Err(failure("invalid_request", &refusal))
+}
+
 pub async fn wait(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     let thread_id = str_field(args, "threadId").unwrap_or_default().to_owned();
     let (_, _) = scoped_target(state, caller, &thread_id).await?;
-    let timeout_ms = match args.get("timeoutMs").and_then(Value::as_f64) {
-        None => DEFAULT_WAIT_TIMEOUT_MS,
+    let asked = args.get("timeoutMs");
+    let timeout_ms = match asked.and_then(Value::as_f64) {
         // Older linked peers send 50 s wait slices and treat invalid_request as terminal.
         Some(ms) if caller.client.as_ref().is_some_and(|client| client.linked) => {
             ms.clamp(1.0, MAX_WAIT_TIMEOUT_MS as f64) as u64
         }
-        Some(ms) if ms.is_nan() || ms < 1.0 => {
-            return Err(failure(
-                "invalid_request",
-                &format!(
-                    "timeoutMs ({}) must be between 1 and {MAX_WAIT_TIMEOUT_MS} ms for t3_thread_wait (default {DEFAULT_WAIT_TIMEOUT_MS}).",
-                    args["timeoutMs"]
-                ),
-            ));
-        }
-        Some(ms) if ms > MAX_WAIT_TIMEOUT_MS as f64 => {
-            return Err(failure(
-                "invalid_request",
-                &format!(
-                    "timeoutMs ({}) exceeds the {MAX_WAIT_TIMEOUT_MS} ms maximum for t3_thread_wait. Pass timeoutMs <= {MAX_WAIT_TIMEOUT_MS} (default {DEFAULT_WAIT_TIMEOUT_MS}) and call again on timeout.",
-                    args["timeoutMs"]
-                ),
-            ));
-        }
-        Some(ms) => ms as u64,
+        _ => wait_timeout(asked)?,
     };
     let requested = str_field(args, "runId");
     let waited = wait_for_run(

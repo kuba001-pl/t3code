@@ -57,7 +57,7 @@ pub(super) async fn acts_as_caller<'a>(
 }
 
 /// `stableCommandId`.
-pub(super) fn stable_command_id(caller: &Caller, key: &str, operation: &str) -> String {
+pub(crate) fn stable_command_id(caller: &Caller, key: &str, operation: &str) -> String {
     let part = super::threads::uri_component;
     format!(
         "command:mcp:{}:{}:{}",
@@ -72,7 +72,7 @@ fn orchestration_error(message: String) -> Value {
 }
 
 /// `latestActiveRun`.
-pub(super) fn latest_active_run(runs: &[Value]) -> Option<&Value> {
+pub(crate) fn latest_active_run(runs: &[Value]) -> Option<&Value> {
     runs.iter()
         .filter(|run| crate::orchestration::mutations::is_active_run(run))
         .max_by_key(|run| run["ordinal"].as_i64().unwrap_or_default())
@@ -676,7 +676,7 @@ async fn read_task(
     Ok(read.result)
 }
 
-pub(super) async fn read_runs(state: &SharedState, thread_id: &str) -> Result<Vec<Value>, Value> {
+pub(crate) async fn read_runs(state: &SharedState, thread_id: &str) -> Result<Vec<Value>, Value> {
     let id = thread_id.to_owned();
     read(state, move |connection| {
         runs(connection, &id).map_err(refusal)

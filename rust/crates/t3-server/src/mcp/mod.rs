@@ -525,7 +525,7 @@ async fn admit(state: &SharedState, headers: &HeaderMap) -> Result<Caller, Respo
 }
 
 /// Says on `response` when the calling link's session now ends.
-fn with_link_expiry(mut response: Response, expires_at: Option<i64>) -> Response {
+pub fn with_link_expiry(mut response: Response, expires_at: Option<i64>) -> Response {
     if let Some(value) =
         expires_at.and_then(|at| HeaderValue::from_str(&crate::time::format_iso(at)).ok())
     {
@@ -1438,8 +1438,12 @@ async fn run_tool(
             *value = json!(maximum);
         }
     }
-    if let Some(refusal) = linked_environment_refusal(state, caller, name, &mut fields) {
-        return Ok(tool_result(name, Err(refusal)));
+    if let Some(target) = linked_environment(state, name, &mut fields) {
+        let result = tools::forwarded::call(state, caller, name, &target, fields).await;
+        if !caller.input.has_request() {
+            note_failure(caller, name, &result);
+        }
+        return Ok(tool_result(name, result));
     }
     let args = Value::Object(fields);
     for toolkit in TOOLKITS.iter().filter(|toolkit| (toolkit.enabled)(caller)) {
@@ -1516,35 +1520,19 @@ const OWN_ENVIRONMENT_ARGUMENT: [&str; 3] = [
     "t3_thread_handoff",
 ];
 
-/// `McpToolAccess.routed`: a call naming this environment runs here without the target; one
-/// naming another goes to that linked environment, and this server links none.
-fn linked_environment_refusal(
+/// `McpToolAccess.routed`: the linked environment a call names. One naming this environment runs
+/// here, without the target.
+fn linked_environment(
     state: &SharedState,
-    caller: &Caller,
     name: &str,
     fields: &mut serde_json::Map<String, Value>,
-) -> Option<Value> {
+) -> Option<String> {
     if OWN_ENVIRONMENT_ARGUMENT.contains(&name) {
         return None;
     }
     let target = fields.get("environmentId")?.as_str()?.to_owned();
     fields.remove("environmentId");
-    if target == state.environment_id {
-        return None;
-    }
-    if !caller.flags.linked_environments {
-        return Some(json!({
-            "_tag": "OrchestratorMcpFailure",
-            "code": "capability_denied",
-            "message": "Linked environments is turned off on this machine by its organization's policy, so no tool can act on another machine. Leave out environmentId to work here.",
-        }));
-    }
-    Some(tools::failure(
-        "invalid_request",
-        &format!(
-            "This environment is not linked to {target}. t3_environment_links lists the linked ones."
-        ),
-    ))
+    (target != state.environment_id).then_some(target)
 }
 
 /// The checks the TS input schemas add beyond JSON Schema (`Schema.makeFilter`), for the tools

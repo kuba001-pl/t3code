@@ -15,8 +15,6 @@ use crate::mcp::{Caller, ToolResult};
 use crate::orchestration::str_field;
 
 const INSTRUCTIONS_LIMIT: usize = 4000;
-const NOT_LISTED: &str =
-    "Not listed: not linked yet. Call t3_environment_link with a hint from the user's words.";
 
 fn invalid(message: &str) -> Value {
     failure("invalid_request", message)
@@ -526,44 +524,22 @@ pub async fn update_server(state: &SharedState, caller: &Caller, args: &Value) -
     ok(servers_view(saved.get("mcpServers")))
 }
 
-/// `PeerForwarding.links`: this server stores no links.
 pub async fn links(state: &SharedState, caller: &Caller) -> ToolResult {
-    access::read_caller(state, caller).await?;
-    ok(json!({
-        "environmentId": state.environment_id,
-        "links": [],
-        "notListed": NOT_LISTED,
-    }))
+    ok(crate::peer::forward::links(state, caller).await?)
 }
 
-/// `PeerLinks.unlink` with no link stored.
 pub async fn unlink(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     writes::environment_writer(state, caller).await?;
-    ok(json!({
-        "environmentId": args["environmentId"],
-        "removed": false,
-        "endedThere": false,
-    }))
+    let environment_id = args["environmentId"].as_str().unwrap_or_default();
+    let (removed, ended) = crate::peer::unlink(state, environment_id)
+        .await
+        .map_err(|error| failure("orchestration_error", &error.message))?;
+    ok(json!({"environmentId": environment_id, "removed": removed, "endedThere": ended}))
 }
 
-/// `PeerLinkRequests.request`, up to the card it would show.
 pub async fn link(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     writes::environment_writer(state, caller).await?;
-    if caller.thread.is_none() {
-        return Err(failure(
-            "thread_credential_required",
-            "t3_environment_link acts as the calling T3 thread, so it needs an agent running inside T3 Code. This MCP client signed in from outside a thread.",
-        ));
-    }
-    if args.get("url").is_some() && args.get("environmentId").is_some() {
-        return Err(invalid(
-            "Pass either environmentId or url, not both. Pass neither to let the user pick the machine.",
-        ));
-    }
-    Err(failure(
-        "orchestration_error",
-        "Linking environments is not available on this server yet.",
-    ))
+    ok(crate::peer::requests::request(state, caller, args).await?)
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ use crate::orchestration::thread::{
 };
 use crate::orchestration::{live, shell, shell_trim};
 use crate::server_config;
+use crate::workspace::wire::non_blank;
 
 pub enum Reply {
     /// Ends the request (unary result, or a stream's failure).
@@ -71,6 +72,7 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "orchestration.getTurnDiff"
         | "orchestration.getFullThreadDiff"
         | "orchestration.getThreadProjection"
+        | "orchestration.getTurnItem"
         | "orchestration.searchThreads" => (READ, Kind::Unary),
         "orchestration.subscribeShell"
         | "orchestration.subscribeThread"
@@ -503,6 +505,7 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         }
         "orchestration.subscribeThread" => subscribe_thread(state, payload).await,
         "orchestration.getThreadProjection" => get_thread_projection(state, payload).await,
+        "orchestration.getTurnItem" => get_turn_item(state, &payload).await,
         "orchestration.subscribePromptSuggestion" => {
             let Some(thread_id) = payload
                 .get("threadId")
@@ -937,6 +940,30 @@ async fn get_thread_projection(state: &SharedState, payload: Value) -> Reply {
             "threadId": thread_id,
             "message": format!("Failed to load orchestration V2 thread {thread_id}"),
             "cause": cause,
+        }))),
+    }
+}
+
+/// `orchestration.getTurnItem`: one item in full, for a row the reader opens.
+async fn get_turn_item(state: &SharedState, payload: &Value) -> Reply {
+    let field = |key: &str| non_blank(payload, key).map(|id| id.trim().to_owned());
+    let (thread_id, item_id) = match (field("threadId"), field("itemId")) {
+        (Ok(thread_id), Ok(item_id)) => (thread_id, item_id),
+        (Err(reply), _) | (_, Err(reply)) => return reply,
+    };
+    let read_id = thread_id.clone();
+    let item = state
+        .read(move |connection| {
+            crate::orchestration::thread::read_turn_item(connection, &read_id, &item_id)
+        })
+        .await;
+    match item {
+        Ok(item) => success(item),
+        Err(error) => Reply::Exit(fail(json!({
+            "_tag": "OrchestrationV2GetThreadProjectionError",
+            "threadId": thread_id,
+            "message": "Failed to load turn item",
+            "cause": {"name": "OrchestratorProjectionError", "message": error.to_string()},
         }))),
     }
 }

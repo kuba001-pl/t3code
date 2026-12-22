@@ -569,6 +569,24 @@ pub fn read_thread_snapshot(
     })
 }
 
+/// `getTurnItem`: one item of the thread in full, or null.
+pub fn read_turn_item(
+    connection: &Connection,
+    thread_id: &str,
+    item_id: &str,
+) -> rusqlite::Result<Value> {
+    let item = super::sink::read_payload(
+        connection,
+        "orchestration_v2_projection_turn_items",
+        "turn_item_id",
+        item_id,
+    )?
+    .filter(|item| item["threadId"] == thread_id);
+    Ok(json!({
+        "item": item.map_or(Value::Null, |item| super::wire::project_turn_item_detail(&item)),
+    }))
+}
+
 /// The projection arrays `orchestration.getThreadProjection` can return, in wire order.
 const PROJECTION_FIELDS: [&str; 15] = [
     "runs",

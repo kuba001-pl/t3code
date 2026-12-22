@@ -2,6 +2,8 @@
 
 use serde_json::{Value, json};
 
+use super::relay;
+use super::requests::{self, Answer};
 use super::{LinkError, LinkInput};
 use crate::SharedState;
 use crate::auth::Session;
@@ -74,6 +76,50 @@ fn link_input(payload: &Value) -> Result<LinkInput, Reply> {
     })
 }
 
+/// `PeerLinkThreadInput`.
+fn thread_target(payload: &Value) -> Result<(String, String), Reply> {
+    Ok((
+        trimmed(payload, "environmentId")?,
+        trimmed(payload, "threadId")?,
+    ))
+}
+
+/// `PeerLinkRequestAnswerInput.answer`.
+fn request_answer(answer: Option<&Value>) -> Result<Answer, Reply> {
+    let Some(answer) = answer else {
+        return Err(die("Missing key\n  at [\"answer\"]"));
+    };
+    match answer["type"].as_str() {
+        Some("decline") => Ok(Answer::Decline),
+        Some("use-existing") => Ok(Answer::UseExisting(trimmed(answer, "environmentId")?)),
+        Some("link") => {
+            let urls: Vec<String> = answer["urls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|url| url.trim().to_owned())
+                .filter(|url| !url.is_empty())
+                .collect();
+            if urls.is_empty() || Some(urls.len()) != answer["urls"].as_array().map(Vec::len) {
+                return Err(die(
+                    "Expected a non-blank string\n  at [\"answer\"][\"urls\"]",
+                ));
+            }
+            Ok(Answer::Link(LinkInput {
+                urls,
+                pairing_code: trimmed(answer, "pairingCode")?,
+                access: access(answer)?,
+                expected_environment_id: optional(answer, "environmentId")?,
+                expected_label: optional(answer, "label")?,
+            }))
+        }
+        _ => Err(die(
+            "Expected \"link\" | \"use-existing\" | \"decline\"\n  at [\"answer\"][\"type\"]",
+        )),
+    }
+}
+
 fn answer(result: Result<Value, LinkError>) -> Reply {
     match result {
         Ok(value) => success(value),
@@ -89,10 +135,15 @@ pub async fn dispatch(
 ) -> Option<Reply> {
     let scopes: &[&str] = match tag {
         "peerLinks.list" => &["access:read"],
-        "peerLinks.names" => &["orchestration:read"],
-        "peerLinks.link" | "peerLinks.unlink" | "peerLinks.pairClient" | "peerLinks.pairLink" => {
-            &["access:write"]
-        }
+        "peerLinks.names"
+        | "peerLinks.subscribeThread"
+        | "peerLinks.threadHistoryPage"
+        | "peerLinks.threadItem" => &["orchestration:read"],
+        "peerLinks.link"
+        | "peerLinks.unlink"
+        | "peerLinks.pairClient"
+        | "peerLinks.pairLink"
+        | "peerLinks.answerRequest" => &["access:write"],
         _ => return None,
     };
     if let Some(denied) = require(session, scopes) {
@@ -129,6 +180,37 @@ async fn handle(
                     .await
                     .map(|(link, _)| link.to_json()),
             )
+        }
+        "peerLinks.answerRequest" => {
+            let thread_id = trimmed(payload, "threadId")?;
+            let item_id = trimmed(payload, "turnItemId")?;
+            let answer = request_answer(payload.get("answer"))?;
+            match requests::answer(state, &thread_id, &item_id, &answer).await {
+                Ok(()) => success(Value::Null),
+                Err(error) => fail(error),
+            }
+        }
+        "peerLinks.subscribeThread" => {
+            let (environment_id, thread_id) = thread_target(payload)?;
+            let accepts = |key: &str| payload.get(key) == Some(&json!(true));
+            relay::subscribe(
+                state,
+                &environment_id,
+                &thread_id,
+                accepts("acceptCompactTurnItems"),
+                accepts("acceptDedupedBodies"),
+            )
+            .await
+        }
+        "peerLinks.threadHistoryPage" => {
+            let (environment_id, thread_id) = thread_target(payload)?;
+            let cursor = trimmed(payload, "cursor")?;
+            relay::history_page(state, &environment_id, &thread_id, &cursor).await
+        }
+        "peerLinks.threadItem" => {
+            let (environment_id, thread_id) = thread_target(payload)?;
+            let item_id = trimmed(payload, "itemId")?;
+            relay::item(state, &environment_id, &thread_id, &item_id).await
         }
         "peerLinks.unlink" => {
             let id = trimmed(payload, "environmentId")?;

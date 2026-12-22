@@ -10,9 +10,14 @@ use rusqlite::{OptionalExtension as _, Row, params};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+pub mod client;
+pub mod forward;
 pub mod hosts;
 pub mod pairing;
+pub mod relay;
+pub mod requests;
 pub mod rpc;
+pub mod serve;
 
 use crate::SharedState;
 use crate::host::managed_policy::links_disabled;

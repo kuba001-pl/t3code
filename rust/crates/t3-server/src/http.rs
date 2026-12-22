@@ -58,6 +58,7 @@ pub fn router(state: SharedState) -> Router {
         .merge(crate::host::mcp_relay::routes())
         .merge(crate::mcp_oauth::routes())
         .merge(crate::peer::pairing::routes())
+        .merge(crate::peer::serve::routes())
         .merge(crate::host::assets::routes())
         .merge(crate::guest::http::routes())
         .fallback(crate::static_app::handle)

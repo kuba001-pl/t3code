@@ -18,8 +18,8 @@ use crate::orchestration::str_field;
 const PREFIX: &str = "/api/guest";
 const JSON_MAX_BODY_BYTES: usize = 64 * 1024;
 const MULTIPART_MAX_BYTES: usize = super::uploads::GUEST_MESSAGE_MAX_ATTACHMENT_BYTES + 64 * 1024;
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
-const ACCESS_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+pub(crate) const ACCESS_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
@@ -78,7 +78,7 @@ fn empty(status: u16) -> Response {
 }
 
 /// `URLSearchParams(query).get(name)`.
-fn param(query: Option<&str>, name: &str) -> Option<String> {
+pub(crate) fn param(query: Option<&str>, name: &str) -> Option<String> {
     url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
         .find(|(key, _)| key == name)
         .map(|(_, value)| value.into_owned())
@@ -349,11 +349,11 @@ async fn messages(State(state): State<SharedState>, request: Request) -> Respons
     }
 }
 
-fn sse_frame(value: &Value) -> Bytes {
+pub(crate) fn sse_frame(value: &Value) -> Bytes {
     Bytes::from(format!("data: {value}\n\n"))
 }
 
-fn event_stream(rx: tokio::sync::mpsc::Receiver<Bytes>) -> Response {
+pub(crate) fn event_stream(rx: tokio::sync::mpsc::Receiver<Bytes>) -> Response {
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv()
             .await
@@ -394,16 +394,25 @@ fn opening_snapshot(
     query: Option<&str>,
     share_id: &str,
 ) -> Value {
+    bounded_snapshot(projection, sequence, query, |rows| {
+        super::remember_sent(share_id, rows.iter().map(|row| &row["item"]));
+    })
+}
+
+/// The snapshot item of a stream whose reader takes a bounded one. `sent` sees its visible rows
+/// before `dedupeBodies` blanks matching assistant reply text on the wire.
+pub(crate) fn bounded_snapshot(
+    projection: &Value,
+    sequence: i64,
+    query: Option<&str>,
+    sent: impl FnOnce(&[Value]),
+) -> Value {
     let flag = |name: &str| param(query, name).as_deref() == Some("1");
     let bounded = super::paging::bounded_projection(projection, sequence);
-    // Registered before `dedupeBodies` blanks matching assistant reply text on the wire.
-    super::remember_sent(
-        share_id,
+    sent(
         bounded.projection["visibleTurnItems"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .map(|row| &row["item"]),
+            .map_or(&[][..], Vec::as_slice),
     );
     let mut projection = bounded.projection;
     if flag("dedupeBodies") {

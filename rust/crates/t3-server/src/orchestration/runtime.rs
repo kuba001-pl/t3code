@@ -407,13 +407,15 @@ impl Orchestrator {
         let continuation = (kind == "thread.metadata.update")
             .then(|| metadata_update_continuation(&payload))
             .flatten();
-        let watch_wake = kind == "thread.pull-request-watch.sync" && payload.get("wake").is_some();
-        let live =
-            if kind == "queued-message.promote-to-steer" || continuation.is_some() || watch_wake {
-                self.providers.live_session_ids().await
-            } else {
-                Vec::new()
-            };
+        let wakes = matches!(
+            kind.as_str(),
+            "thread.pull-request-watch.sync" | "link_request.record"
+        ) && payload.get("wake").is_some();
+        let live = if kind == "queued-message.promote-to-steer" || continuation.is_some() || wakes {
+            self.providers.live_session_ids().await
+        } else {
+            Vec::new()
+        };
         let busy = if MUTATIONS.contains(&kind.as_str()) {
             self.providers.busy_session_ids().await
         } else {
@@ -498,6 +500,9 @@ impl Orchestrator {
                     "handoff_request.record" => {
                         super::handoff_request::decide_record(connection, cmd.value, &now)
                     }
+                    "link_request.record" => super::link_request::decide_record(
+                        connection, cmd.value, &now, &live, &settings,
+                    ),
                     "secret_request.record" => {
                         super::secret_request::decide_record(connection, cmd.value, &now)
                     }
@@ -526,30 +531,7 @@ impl Orchestrator {
                             let queued = commands::decide_message_dispatch(
                                 connection, message, &live, &settings,
                             )?;
-                            // The message's thread changes apply on top of the update's.
-                            let updated = plan
-                                .events
-                                .iter()
-                                .rev()
-                                .find(|event| event.kind == "thread.metadata-updated")
-                                .map(|event| event.payload.clone());
-                            for mut event in queued.events {
-                                if let Some(updated) = &updated
-                                    && event.kind.starts_with("thread.")
-                                    && event.payload["id"] == before["id"]
-                                    && let Some(fields) = event.payload.as_object()
-                                {
-                                    let mut merged = updated.clone();
-                                    for (key, value) in fields {
-                                        if before.get(key) != Some(value) {
-                                            merged[key] = value.clone();
-                                        }
-                                    }
-                                    event.payload = merged;
-                                }
-                                plan.events.push(event);
-                            }
-                            plan.effects.extend(queued.effects);
+                            plan.append_over(queued, &before);
                         }
                         Ok(plan)
                     }
@@ -1388,6 +1370,7 @@ const CLIENT_COMMANDS: &[&str] = &[
 const SERVER_COMMANDS: &[&str] = &[
     "feedback_request.record",
     "handoff_request.record",
+    "link_request.record",
     "secret_request.record",
     "thread.pull-request-watch.sync",
     "thread.pull-request-watch.checks-reopen",

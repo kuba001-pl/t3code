@@ -1654,6 +1654,9 @@ pub fn decide_thread_mutation_with(
     if cmd.kind == "thread.archive" {
         events.extend(archive_cancellations(connection, tid, now)?);
     }
+    if matches!(cmd.kind, "thread.archive" | "thread.settle") {
+        events.extend(super::link_request::close_pending(connection, tid, now)?);
+    }
     if !sessions.is_empty() {
         let reason = match cmd.kind {
             "thread.archive" => "Thread archived.",
@@ -2901,6 +2904,9 @@ pub fn hold_stopped_thread(
             thread,
         ));
     }
+    events.extend(super::link_request::close_pending(
+        connection, thread_id, now,
+    )?);
     Ok(events)
 }
 

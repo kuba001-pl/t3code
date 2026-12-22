@@ -32,6 +32,36 @@ pub struct Plan {
     pub effects: Vec<Effect>,
 }
 
+impl Plan {
+    /// Adds a message decided in the same commit. It was decided from `before`, the stored
+    /// thread, so its thread changes apply on top of this plan's.
+    pub fn append_over(&mut self, message: Plan, before: &Value) {
+        let updated = self
+            .events
+            .iter()
+            .rev()
+            .find(|event| event.kind.starts_with("thread.") && event.payload["id"] == before["id"])
+            .map(|event| event.payload.clone());
+        for mut event in message.events {
+            if let Some(updated) = &updated
+                && event.kind.starts_with("thread.")
+                && event.payload["id"] == before["id"]
+                && let Some(fields) = event.payload.as_object()
+            {
+                let mut merged = updated.clone();
+                for (key, value) in fields {
+                    if before.get(key) != Some(value) {
+                        merged[key] = value.clone();
+                    }
+                }
+                event.payload = merged;
+            }
+            self.events.push(event);
+        }
+        self.effects.extend(message.effects);
+    }
+}
+
 /// A command the decider refused; recorded as a rejected receipt so a retry fails the same way.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
