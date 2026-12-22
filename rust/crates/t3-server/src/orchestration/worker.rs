@@ -1384,7 +1384,7 @@ async fn execute_rollback(
             .unwrap_or_default()
             .to_owned(),
     );
-    let (session_payload, model, subagent, project_id) = orchestrator
+    let (session_payload, model, runtime_mode, subagent, project_id) = orchestrator
         .engine
         .read(move |connection| {
             let session = super::sink::read_payload(
@@ -1412,7 +1412,12 @@ async fn execute_rollback(
                 .and_then(|thread| str_field(thread, "projectId"))
                 .unwrap_or_default()
                 .to_owned();
-            Ok((session, model, subagent, project_id))
+            let runtime_mode = thread
+                .as_ref()
+                .and_then(|thread| str_field(thread, "runtimeMode"))
+                .unwrap_or_default()
+                .to_owned();
+            Ok((session, model, runtime_mode, subagent, project_id))
         })
         .await
         .map_err(|error| generic(error.to_string()))?;
@@ -1423,11 +1428,13 @@ async fn execute_rollback(
             project_id: &project_id,
             cwd: &prepared.cwd,
             model: &model,
+            runtime_mode: &runtime_mode,
             provider_thread: &prepared.provider_thread,
             session_payload,
             subagent,
             rewind: prepared.rewinds_provider(),
             target_turn: prepared.target_turn.as_ref(),
+            target_compacted: prepared.target_compacted,
             provider_thread_turns: &prepared.provider_thread_turns,
         })
         .await

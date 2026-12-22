@@ -1796,6 +1796,7 @@ async fn run_turn(
                     }
                 }
                 Some(Inbound::Notification { method, params }) => {
+                    seed_resumed_child(&engine, &session, &params["item"]).await;
                     let (events, unknown) = session.subagent_items(&root, &method, &params, &tag);
                     writer.emit(events);
                     for native in unknown {
@@ -2269,6 +2270,7 @@ async fn late_notification(
     let ingest = lock(&session.subagents).lineage_active(&root_native)
         && !(thread == root_native && method == "item/started");
     if ingest {
+        seed_resumed_child(providers.engine(), session, &params["item"]).await;
         let child_turn_ended = method == "turn/completed"
             && thread != root_native
             && params["turn"]["id"]
@@ -2455,6 +2457,34 @@ fn spawn_model_lookup(
         };
         let _ = write_by_thread(&engine, events).await;
     });
+}
+
+/// A child a fresh app-server resumes continues after the turns stored before this session;
+/// ordinals are unique per provider thread (`readLatestProviderTurnOrdinal`).
+async fn seed_resumed_child(engine: &super::Engine, session: &CodexSession, item: &Value) {
+    if item["type"] != "subAgentActivity" || item["kind"] != "interacted" {
+        return;
+    }
+    let Some(agent) = item["agentThreadId"].as_str() else {
+        return;
+    };
+    if lock(&session.subagents).subagents.contains_key(agent) {
+        return;
+    }
+    let provider_thread = super::codex_subagents::provider_thread_id(agent);
+    let id = provider_thread.clone();
+    let latest = engine
+        .read(move |connection| {
+            connection.query_row(
+                "SELECT COALESCE(MAX(ordinal), 0) FROM orchestration_v2_projection_provider_turns
+                 WHERE provider_thread_id = ?1",
+                [id],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .await
+        .unwrap_or(0);
+    lock(&session.subagents).seed_ordinal(provider_thread, latest);
 }
 
 impl CodexSession {

@@ -29,9 +29,9 @@ use crate::orchestration::{ids, str_field};
 use crate::time::now_iso;
 
 /// `PI_REQUEST_TIMEOUT_MS`.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// `PI_SESSION_TIMEOUT_MS`: lifecycle requests wait on extension hooks.
-const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Probes and bookkeeping that must not hold a turn's end.
 const SHORT_TIMEOUT: Duration = Duration::from_secs(2);
 /// `PI_IDLE_CACHE_WARMING_MS`: Pi stays up while its prompt cache is warm.
@@ -137,13 +137,15 @@ pub struct PiSession {
     client: Arc<PiClient>,
     inbound: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
     thread_id: String,
-    payload: Mutex<Value>,
+    pub(super) payload: Mutex<Value>,
     selection: tokio::sync::Mutex<Selection>,
     /// The session file Pi has open (`nativeThreadRef`).
-    native_thread_id: Mutex<String>,
+    pub(super) native_thread_id: Mutex<String>,
     /// `lastKnownLeaf` and `leafCursorStale`.
     leaf: Mutex<(Option<String>, bool)>,
-    active: Mutex<Option<Arc<ActiveTurn>>>,
+    /// A rewind moved Pi to another file, so the next turn binds the thread again.
+    rebind: AtomicBool,
+    pub(super) active: Mutex<Option<Arc<ActiveTurn>>>,
     turns: AtomicU64,
     next_prompt: AtomicU64,
     /// Dialogs answered "for this session" (`sessionApprovals`).
@@ -333,8 +335,119 @@ impl Sessions {
     }
 }
 
+/// How this instance starts Pi.
+pub(super) struct LaunchSettings {
+    pub binary: String,
+    pub launch_args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+pub(super) fn launch_settings(
+    providers: &Providers,
+    instance_id: &str,
+) -> Result<LaunchSettings, String> {
+    let instance = super::instance_entry(&providers.engine().config, instance_id);
+    let config = &instance["config"];
+    Ok(LaunchSettings {
+        binary: str_field(config, "binaryPath")
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or("pi")
+            .to_owned(),
+        launch_args: pi_launch::resolve_launch_args(
+            str_field(config, "launchArgs").unwrap_or_default(),
+        )?,
+        env: super::acp_flavor::instance_env(&instance),
+    })
+}
+
+/// `rollbackThread`: opens the session when it is not live, then rewinds it.
+pub(super) async fn rollback_thread(
+    providers: &Arc<Providers>,
+    target: &super::rollback::RollbackTarget<'_>,
+    start: RunStartContext,
+    provider_session_id: &str,
+) -> Result<(Vec<Event>, Value), ProviderError> {
+    let live = providers
+        .pi
+        .by_session
+        .lock()
+        .await
+        .get(provider_session_id)
+        .cloned()
+        .filter(|session| !session.gone.load(Ordering::SeqCst));
+    let mut events = Vec::new();
+    let session = match live {
+        Some(session) => session,
+        None => {
+            let session = open_session(providers, &start, provider_session_id, None).await?;
+            providers
+                .pi
+                .by_session
+                .lock()
+                .await
+                .insert(provider_session_id.to_owned(), session.clone());
+            let payload = canonical_session(lock(&session.payload).clone());
+            events = session_events(
+                target.thread_id,
+                DRIVER,
+                start.instance_id(),
+                &payload,
+                true,
+            );
+            session
+        }
+    };
+    if !target.rewind {
+        return Ok((events, target.provider_thread.clone()));
+    }
+    let generation = session.turns.load(Ordering::SeqCst);
+    let (moved, snapshot) = super::pi_history::rollback(providers, &session, target)
+        .await
+        .map_err(failed)?;
+    events.extend(moved);
+    session.rebind.store(true, Ordering::SeqCst);
+    schedule_idle_stop(
+        providers.clone(),
+        session,
+        provider_session_id.to_owned(),
+        generation,
+    );
+    Ok((events, snapshot))
+}
+
 impl PiSession {
-    async fn close(&self) {
+    /// The session now holds another file: what the last one was set up with is gone.
+    pub(super) async fn moved_to(
+        &self,
+        file: &str,
+        leaf: Option<String>,
+        leaf_unknown: bool,
+    ) -> Vec<Event> {
+        *lock(&self.native_thread_id) = file.to_owned();
+        *lock(&self.leaf) = (leaf, leaf_unknown);
+        {
+            let mut selection = self.selection.lock().await;
+            selection.applied_model = None;
+            selection.applied_thinking = None;
+            selection.applied_session_name = None;
+        }
+        // Extensions announce their statuses again for the new session.
+        let before = lock(&self.payload)["extensionStatuses"].clone();
+        lock(&self.payload)["extensionStatuses"] = json!([]);
+        let mut inbound = self.inbound.lock().await;
+        while let Ok(record) = inbound.try_recv() {
+            if record["type"] == "extension_ui_request" && record["method"] == "setStatus" {
+                self.extension_status(&record);
+            }
+        }
+        if lock(&self.payload)["extensionStatuses"] == before {
+            Vec::new()
+        } else {
+            vec![self.update(|_| {})]
+        }
+    }
+
+    pub(super) async fn close(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
         self.gone.store(true, Ordering::SeqCst);
         self.client.terminate().await;
@@ -373,7 +486,7 @@ impl PiSession {
         })
     }
 
-    async fn request(&self, record: Value, timeout: Duration) -> Result<Value, String> {
+    pub(super) async fn request(&self, record: Value, timeout: Duration) -> Result<Value, String> {
         self.client.request(record, timeout).await
     }
 
@@ -420,7 +533,7 @@ impl PiSession {
                 let restored = self
                     .request(
                         json!({"type": "set_model", "provider": provider, "modelId": model_id}),
-                        SESSION_TIMEOUT,
+                        LIFECYCLE_TIMEOUT,
                     )
                     .await?;
                 selection.applied_thinking = None;
@@ -450,7 +563,7 @@ impl PiSession {
             let selected = self
                 .request(
                     json!({"type": "set_model", "provider": provider, "modelId": model_id}),
-                    SESSION_TIMEOUT,
+                    LIFECYCLE_TIMEOUT,
                 )
                 .await?;
             // Pi resets thinking to the target model's default on set_model.
@@ -617,7 +730,7 @@ fn strip_ansi(text: &str) -> String {
 }
 
 /// A relative `sessionFile` (a relative `--session-dir`) is relative to Pi's cwd.
-fn resolve(cwd: &str, file: &str) -> String {
+pub(super) fn resolve(cwd: &str, file: &str) -> String {
     let path = Path::new(file);
     if path.is_absolute() {
         file.to_owned()
@@ -627,7 +740,7 @@ fn resolve(cwd: &str, file: &str) -> String {
 }
 
 /// `sessionHeaderNamesCwd`: a session file from another cwd must not be spawned on directly.
-fn session_header_names_cwd(file: &str, cwd: &str) -> bool {
+pub(super) fn session_header_names_cwd(file: &str, cwd: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(file) else {
         return true;
     };
@@ -667,24 +780,17 @@ async fn open_session(
     providers: &Arc<Providers>,
     start: &RunStartContext,
     provider_session_id: &str,
+    fork: Option<&super::native_fork::NativeFork>,
 ) -> Result<Arc<PiSession>, ProviderError> {
-    let instance = super::instance_entry(&providers.engine().config, start.instance_id());
-    let config = &instance["config"];
     if start.interaction_mode == "plan" {
         return Err(failed("Pi does not support dedicated Plan mode"));
     }
-    let binary = str_field(config, "binaryPath")
-        .filter(|path| !path.trim().is_empty())
-        .unwrap_or("pi")
-        .to_owned();
-    let launch_args =
-        pi_launch::resolve_launch_args(str_field(config, "launchArgs").unwrap_or_default())
-            .map_err(failed)?;
+    let settings = launch_settings(providers, start.instance_id()).map_err(failed)?;
     // The permission hook rides in the extension even without MCP, or Supervised is unrestricted.
     let extension = pi_launch::materialize_extension(&providers.engine().config.caches_dir())
         .map_err(|error| failed(format!("Failed to write T3 Code's Pi extension: {error}")))?;
     let extension = extension.display().to_string();
-    let resume_id = start.provider_thread["nativeThreadRef"]["nativeId"]
+    let mut resume_id = start.provider_thread["nativeThreadRef"]["nativeId"]
         .as_str()
         .map(str::to_owned);
     let initial_session = resume_id
@@ -695,7 +801,7 @@ async fn open_session(
         .as_ref()
         .map(|(credential, _)| providers.mcp.hold(credential));
     let built = RpcLaunch {
-        launch_args: &launch_args,
+        launch_args: &settings.launch_args,
         mcp: prepared.as_ref().map(|(credential, _)| credential),
         extension_path: Some(&extension),
         session_path: initial_session.as_deref(),
@@ -703,11 +809,11 @@ async fn open_session(
         ..Default::default()
     }
     .build();
-    let mut env = super::acp_flavor::instance_env(&instance);
+    let mut env = settings.env;
     env.push(("T3CODE_THREAD_ID".into(), start.thread_id.clone()));
     env.extend(built.env);
     let (client, inbound) = PiClient::spawn(
-        &binary,
+        &settings.binary,
         &built.args,
         &PathBuf::from(&start.cwd),
         &env,
@@ -735,6 +841,7 @@ async fn open_session(
         selection: tokio::sync::Mutex::new(Selection::default()),
         native_thread_id: Mutex::new(String::new()),
         leaf: Mutex::new((None, false)),
+        rebind: AtomicBool::new(false),
         active: Mutex::new(None),
         turns: AtomicU64::new(0),
         next_prompt: AtomicU64::new(0),
@@ -743,6 +850,17 @@ async fn open_session(
         stop_requested: AtomicBool::new(false),
         gone: AtomicBool::new(false),
     });
+    if let Some(fork) = fork {
+        match super::pi_history::fork_session(providers, start.instance_id(), &start.cwd, fork)
+            .await
+        {
+            Ok(file) => resume_id = Some(file),
+            Err(error) => {
+                session.close().await;
+                return Err(failed(error));
+            }
+        }
+    }
     match register_thread(
         providers,
         &session,
@@ -772,7 +890,7 @@ async fn register_thread(
     let mut state = if resume_id.is_some() {
         Some(
             session
-                .request(json!({"type": "get_state"}), SESSION_TIMEOUT)
+                .request(json!({"type": "get_state"}), LIFECYCLE_TIMEOUT)
                 .await?,
         )
     } else {
@@ -784,6 +902,21 @@ async fn register_thread(
             .and_then(|state| str_field(state, "sessionFile"))
             .map(|file| resolve(&start.cwd, file));
         if !(spawned_on_resume && live.as_deref() == Some(resolve(&start.cwd, resume).as_str())) {
+            let sent = super::pi_history::file_in_cwd(
+                providers,
+                start.instance_id(),
+                &start.cwd,
+                resume,
+            )
+            .await?;
+            {
+                let mut selection = session.selection.lock().await;
+                selection.applied_model = None;
+                selection.applied_thinking = None;
+                selection.applied_session_name = None;
+                selection.baseline_model = None;
+                selection.baseline_thinking = None;
+            }
             let engine = providers.engine();
             let phase = |phase: Option<&str>| {
                 session.update(|payload| match phase {
@@ -798,8 +931,8 @@ async fn register_thread(
             let _ = engine.write(vec![phase(Some("resume"))], Vec::new()).await;
             let switched = session
                 .request(
-                    json!({"type": "switch_session", "sessionPath": resume}),
-                    SESSION_TIMEOUT,
+                    json!({"type": "switch_session", "sessionPath": sent}),
+                    LIFECYCLE_TIMEOUT,
                 )
                 .await;
             let _ = engine.write(vec![phase(None)], Vec::new()).await;
@@ -819,16 +952,24 @@ async fn register_thread(
     };
     {
         let mut selection = session.selection.lock().await;
-        session.discover(&mut selection).await;
+        if selection.discovered.is_none() {
+            session.discover(&mut selection).await;
+        }
         selection.context_window = selection.remember(&state["model"]);
-        if let (Some(provider), Some(model)) = (
+        // Our own choices never become Pi's defaults.
+        if selection.baseline_model.is_none()
+            && selection.applied_model.is_none()
+            && let (Some(provider), Some(model)) = (
             str_field(&state["model"], "provider"),
             str_field(&state["model"], "id"),
-        ) {
+        )
+        {
             selection.baseline_model = Some((provider.to_owned(), model.to_owned()));
         }
-        selection.baseline_thinking = str_field(&state, "thinkingLevel").map(str::to_owned);
-        selection.applied_thinking = selection.baseline_thinking.clone();
+        if selection.baseline_thinking.is_none() && selection.applied_thinking.is_none() {
+            selection.baseline_thinking = str_field(&state, "thinkingLevel").map(str::to_owned);
+            selection.applied_thinking = selection.baseline_thinking.clone();
+        }
     }
     let file = str_field(&state, "sessionFile")
         .ok_or_else(|| "get_state returned no persisted sessionFile".to_owned())?;
@@ -849,7 +990,7 @@ async fn register_thread(
 /// The `provider-turn.start` effect for a Pi run.
 pub(crate) async fn start_turn(
     providers: &Arc<Providers>,
-    start: RunStartContext,
+    mut start: RunStartContext,
     run_id: &str,
 ) -> Result<(), ProviderError> {
     if start.interaction_mode == "plan" {
@@ -868,10 +1009,57 @@ pub(crate) async fn start_turn(
         .cloned()
         .filter(|session| !session.gone.load(Ordering::SeqCst));
     let attached = live.is_none();
+    let mut forked = None;
     let session = match live {
-        Some(session) => session,
+        Some(session) => {
+            if session.rebind.swap(false, Ordering::SeqCst) {
+                let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
+                    .as_str()
+                    .map(str::to_owned);
+                register_thread(providers, &session, &start, resume, true)
+                    .await
+                    .map_err(failed)?;
+            }
+            session
+        }
         None => {
-            let session = open_session(providers, &start, &provider_session_id).await?;
+            let fork = start
+                .native_fork
+                .clone()
+                .filter(|_| start.provider_thread["nativeThreadRef"].is_null());
+            let mut opened = None;
+            if let Some(fork) = fork {
+                let mut failure = None;
+                if fork.eligible {
+                    match open_session(providers, &start, &provider_session_id, Some(&fork)).await {
+                        Ok(session) => opened = Some(session),
+                        Err(error) => {
+                            let message = format!(
+                                "Failed to fork {DRIVER} provider thread {}.",
+                                str_field(&fork.source_provider_thread, "id").unwrap_or_default()
+                            );
+                            if start.will_retry {
+                                return Err(failed(format!("{message} {error}")));
+                            }
+                            eprintln!(
+                                "provider: Starting a native fork in a fresh native session: {error}"
+                            );
+                            failure = Some(message);
+                        }
+                    }
+                }
+                if opened.is_some() {
+                    forked = Some(fork);
+                } else {
+                    providers
+                        .native_fork_fallback(&mut start, &fork, failure)
+                        .await?;
+                }
+            }
+            let session = match opened {
+                Some(session) => session,
+                None => open_session(providers, &start, &provider_session_id, None).await?,
+            };
             providers
                 .pi
                 .by_session
@@ -908,6 +1096,10 @@ pub(crate) async fn start_turn(
             handoffs.shape_running_thread(&start, thread, false);
         },
     );
+    let mut begun = begun;
+    if let Some(fork) = &forked {
+        begun.insert(1, fork.consumed_event(&start, &started.provider_thread));
+    }
     events.extend(begun);
     providers
         .engine()

@@ -44,7 +44,8 @@ pub struct Subagent {
     turn_item_id: String,
     provider_turn_id: String,
     run_tool_use_id: Option<String>,
-    child_thread: Option<Value>,
+    /// Its child thread was offered to the store.
+    child_offered: bool,
     effort: Option<String>,
     result_native_item_id: String,
     last_assistant_text: Option<String>,
@@ -749,7 +750,7 @@ impl ClaudeTurn {
                 ),
                 provider_turn_id: self.ctx.provider_turn_id(),
                 run_tool_use_id: Some(launch.clone()),
-                child_thread: None,
+                child_offered: false,
                 effort: None,
                 result_native_item_id: format!("{native_item_id}:result"),
                 last_assistant_text: None,
@@ -777,9 +778,13 @@ impl ClaudeTurn {
     /// A followed subagent's effort, unless it settled or moved to another run meanwhile.
     pub(crate) fn on_followed_effort(&mut self, message: &Value) -> Vec<Event> {
         let task_id = message["task_id"].as_str().unwrap_or_default().to_owned();
-        let current = self.subagents.by_task.get(&task_id).is_some_and(|subagent| {
-            subagent.running() && subagent.task["runId"] == message["run_id"]
-        });
+        let current = self
+            .subagents
+            .by_task
+            .get(&task_id)
+            .is_some_and(|subagent| {
+                subagent.running() && subagent.task["runId"] == message["run_id"]
+            });
         if !current {
             return Vec::new();
         }
@@ -1309,7 +1314,7 @@ impl ClaudeTurn {
                     .clone()
                     .or_else(|| existing.run_tool_use_id.clone()),
             },
-            child_thread: existing.as_ref().and_then(|e| e.child_thread.clone()),
+            child_offered: existing.as_ref().is_some_and(|e| e.child_offered),
             effort: effort.clone(),
             result_native_item_id: match (&existing, &input.native_run_id) {
                 (None, _) => format!("{native_item_id}:result"),
@@ -1376,7 +1381,7 @@ impl ClaudeTurn {
                 .task_by_tool_use
                 .insert(tool_use_id.clone(), input.task_id.clone());
         }
-        if subagent.child_thread.is_none() {
+        if !subagent.child_offered {
             let workflow_title = None::<String>;
             let title = crate::orchestration::delegation::subagent_thread_title(
                 str_field(&self.app_thread, "title").unwrap_or_default(),
@@ -1399,13 +1404,19 @@ impl ClaudeTurn {
                 &title,
                 &now,
             );
-            events.push(self.child_event(
+            let created = self.child_event(
                 &child_thread_id,
                 "thread.created",
                 &self.ctx.root_node_id,
-                child.clone(),
-            ));
-            subagent.child_thread = Some(child);
+                child,
+            );
+            // Recovery cannot tell whether the child thread was already persisted.
+            events.push(if existing.is_some() {
+                created.create_only()
+            } else {
+                created
+            });
+            subagent.child_offered = true;
         }
         let task_thread = str_field(&task, "threadId").unwrap_or_default().to_owned();
         let node = |status: &str, completed_at: &Value| {
@@ -1436,7 +1447,6 @@ impl ClaudeTurn {
             ));
         }
         events.push(self.child_event(&task_thread, "subagent.updated", &node_id, task.clone()));
-        events.extend(self.sync_child_model(&mut subagent));
         if lifecycle_changed {
             events.push(self.child_event(
                 &child_thread_id,
@@ -1542,41 +1552,6 @@ impl ClaudeTurn {
         }
         self.subagents.by_task.insert(input.task_id, subagent);
         events
-    }
-
-    /// `syncSubagentThreadModel`: a child thread follows the model its subagent reports.
-    fn sync_child_model(&self, subagent: &mut Subagent) -> Vec<Event> {
-        let Some(thread) = subagent.child_thread.as_mut() else {
-            return Vec::new();
-        };
-        let model = &subagent.task["model"];
-        if model.is_null() && subagent.task.get("modelSelection").is_none() {
-            return Vec::new();
-        }
-        let current = thread["modelSelection"].clone();
-        let reported = subagent
-            .task
-            .get("modelSelection")
-            .cloned()
-            .unwrap_or_else(|| {
-                if model.is_null() || *model == current["model"] {
-                    current.clone()
-                } else {
-                    json!({"instanceId": current["instanceId"], "model": model})
-                }
-            });
-        if reported == current {
-            return Vec::new();
-        }
-        thread["modelSelection"] = reported;
-        thread["updatedAt"] = json!(now_iso());
-        let thread = thread.clone();
-        vec![self.child_event(
-            &subagent.child_thread_id,
-            "thread.model-selection-updated",
-            &self.ctx.root_node_id,
-            thread,
-        )]
     }
 }
 

@@ -521,6 +521,11 @@ impl Registry {
         (events, needs_model)
     }
 
+    pub fn seed_ordinal(&mut self, provider_thread_id: String, latest: i64) {
+        let next = self.next_ordinals.entry(provider_thread_id).or_insert(0);
+        *next = latest.max(*next);
+    }
+
     /// `registerSubagentActivity` for a `subAgentActivity` item; `parent` is the turn it arrived
     /// on, absent for lifecycle reports of a known child.
     pub fn activity(
@@ -550,7 +555,7 @@ impl Registry {
                 .count() as i64
                 + 1;
             let item_id = item["id"].as_str().unwrap_or_default();
-            let (events, needs_model) = self.register(
+            let (mut events, needs_model) = self.register(
                 parent,
                 agent,
                 &format!("{item_id}:{agent}"),
@@ -563,6 +568,9 @@ impl Registry {
                 false,
                 tag,
             );
+            for event in &mut events {
+                event.create_only = resumed && event.kind == "thread.created";
+            }
             return (events, needs_model.then(|| agent.to_owned()));
         }
         if !registered {

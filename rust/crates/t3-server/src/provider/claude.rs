@@ -1256,6 +1256,14 @@ fn fork_up_to_message_id(fork: &super::native_fork::NativeFork) -> Result<Option
             )
         });
     }
+    // Compaction answers with no message, so its boundary is the turn before it.
+    if fork.compacted
+        && let Some(cursor) = turns[..boundary]
+            .last()
+            .and_then(|turn| super::rollback::claude_turn_cursor(turn))
+    {
+        return Ok(Some(cursor.to_owned()));
+    }
     Err(format!(
         "Cannot fork Claude thread from prior provider turn {turn_id}: no SDK assistant message cursor was recorded for that turn."
     ))
@@ -1514,7 +1522,7 @@ pub(crate) async fn start_turn(
         let base = launch_base(&instance_entry(&providers.engine().config, &instance_id));
         super::claude_fork::config_dir(&base.env).map(|config_dir| {
             super::claude_transcripts::Transcripts {
-                config_dir: std::path::Path::new(&start.cwd).join(config_dir),
+                config_dir: Path::new(&start.cwd).join(config_dir),
                 session_id: lock(&session.native_id).clone(),
             }
         })

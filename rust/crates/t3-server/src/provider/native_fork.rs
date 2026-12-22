@@ -25,8 +25,29 @@ pub(crate) struct NativeFork {
     /// The source thread's provider turns, without rolled-back ones.
     pub source_provider_turns: Vec<Value>,
     pub provider_turn_id: Option<String>,
+    /// The source run was a `/compact` command (`isCompactionCommandMessage`).
+    pub compacted: bool,
     /// The source run finished and nothing later blocks a native fork.
     pub eligible: bool,
+}
+
+/// `isCompactionCommandMessage` for the message that started a run.
+pub(crate) fn is_compaction_run(connection: &Connection, run: &Value) -> rusqlite::Result<bool> {
+    let Some(message_id) = str_field(run, "userMessageId") else {
+        return Ok(false);
+    };
+    let message = crate::orchestration::sink::read_payload(
+        connection,
+        "orchestration_v2_projection_messages",
+        "message_id",
+        message_id,
+    )?;
+    Ok(message.is_some_and(|message| {
+        message["role"] == "user"
+            && message["attachments"].as_array().is_none_or(Vec::is_empty)
+            && str_field(&message, "text")
+                .is_some_and(|text| text.trim().to_lowercase() == "/compact")
+    }))
 }
 
 impl NativeFork {
@@ -137,6 +158,7 @@ impl NativeFork {
             })
             .cloned()
             .collect();
+        let compacted = is_compaction_run(connection, &source_run)?;
         Ok(Some(Self {
             transfer,
             source_thread_id,
@@ -144,6 +166,7 @@ impl NativeFork {
             source_provider_thread,
             source_provider_turns,
             provider_turn_id,
+            compacted,
             eligible,
         }))
     }
