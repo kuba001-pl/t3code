@@ -34,6 +34,7 @@ pub mod notification;
 pub mod opens;
 pub mod output;
 pub mod pr_watch;
+pub mod provider_gate;
 pub mod queued_start;
 pub mod remote_task;
 pub mod restart;

@@ -523,6 +523,11 @@ pub async fn list_text_generator_models(
     payload: &Value,
 ) -> Result<Value, Value> {
     let fail = |detail: String| json!({"_tag": "TextGeneratorError", "detail": detail});
+    if super::managed_policy::has_driver_allow_list() {
+        return Err(fail(
+            "Your organization's provider policy turns off text generators.".into(),
+        ));
+    }
     let id = payload
         .get("id")
         .and_then(Value::as_str)

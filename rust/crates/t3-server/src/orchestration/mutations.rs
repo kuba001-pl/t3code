@@ -228,19 +228,6 @@ fn live_sessions(connection: &Connection, thread_id: &str) -> Result<Vec<Value>,
     .collect())
 }
 
-/// The provider instance a selection names (`ProviderAdapterRegistry.get`), with its driver and
-/// whether it is enabled.
-fn switch_target(settings: &Map<String, Value>, instance: &str) -> Result<Value, Refusal> {
-    crate::server_config::read_providers(std::path::Path::new("/nonexistent"), settings)
-        .into_iter()
-        .find(|provider| str_field(provider, "instanceId") == Some(instance))
-        .ok_or_else(|| {
-            Refusal(format!(
-                "No orchestration provider adapter is registered for {instance}."
-            ))
-        })
-}
-
 fn detach_events(
     cmd: &Cmd<'_>,
     sessions: &[Value],
@@ -1215,7 +1202,7 @@ pub fn decide_thread_mutation_with(
             // `ProviderSwitchService.plan`: another instance never continues this one's native
             // thread (its continuation key names the instance), so the next turn starts a session
             // of its own with a handoff and every other instance's session is released.
-            let target_meta = switch_target(settings, instance)?;
+            let target_meta = super::provider_gate::adapter(settings, instance)?;
             if target_meta["enabled"] != json!(true) {
                 return refuse("The target provider instance is unavailable.");
             }
@@ -1224,7 +1211,7 @@ pub fn decide_thread_mutation_with(
                 .filter(|session| str_field(session, "providerInstanceId") != Some(instance))
                 .collect()
         } else {
-            switch_target(settings, instance)?;
+            super::provider_gate::adapter(settings, instance)?;
             // A session that cannot switch models in place restarts for the new one.
             live_sessions(connection, tid)?
                 .into_iter()

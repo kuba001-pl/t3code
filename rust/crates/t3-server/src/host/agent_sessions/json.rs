@@ -148,6 +148,64 @@ impl<'de> Visitor<'de> for Reader<'_> {
     }
 }
 
+const MAX_DEPTH: usize = 128;
+
+/// How deeply a record nests, skipped fields included: serde does not limit those.
+#[derive(Default)]
+struct Depth {
+    now: usize,
+    deepest: usize,
+    in_string: bool,
+    escaped: bool,
+}
+
+impl Depth {
+    fn feed(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if *byte == b'\\' {
+                    self.escaped = true;
+                } else if *byte == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => self.in_string = true,
+                b'[' | b'{' => {
+                    self.now += 1;
+                    self.deepest = self.deepest.max(self.now);
+                }
+                b']' | b'}' => self.now = self.now.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+
+    fn check(&self, value: Value) -> Result<Value, Unread> {
+        if self.deepest > MAX_DEPTH {
+            Err(Unread::Limit)
+        } else {
+            Ok(value)
+        }
+    }
+}
+
+struct Measured<'a, R> {
+    input: R,
+    depth: &'a mut Depth,
+}
+
+impl<R: Read> Read for Measured<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.input.read(buffer)?;
+        self.depth.feed(&buffer[..count]);
+        Ok(count)
+    }
+}
+
 fn finish(result: serde_json::Result<Value>) -> Result<Value, Unread> {
     result.map_err(|error| {
         let text = error.to_string();
@@ -168,13 +226,16 @@ pub fn read_line(line: &[u8], select: &'static Select, left: &Cell<u64>) -> Resu
         finish(value.and_then(|value| input.end().map(|()| value)))
     };
     let text = String::from_utf8_lossy(line);
-    match read(&text) {
+    let value = match read(&text) {
         Err(Unread::Malformed) => match without_lone_surrogates(&text) {
             Some(text) => read(&text),
             None => Err(Unread::Malformed),
         },
         done => done,
-    }
+    }?;
+    let mut depth = Depth::default();
+    depth.feed(line);
+    depth.check(value)
 }
 
 /// Reads the value of the named field alone, without a budget.
@@ -204,9 +265,16 @@ pub fn read_stream(
     select: &'static Select,
     left: &Cell<u64>,
 ) -> Result<Value, Unread> {
-    let mut input = serde_json::Deserializer::from_reader(input);
+    let mut depth = Depth::default();
+    let measured = Measured {
+        input,
+        depth: &mut depth,
+    };
+    let mut input = serde_json::Deserializer::from_reader(measured);
     let value = Reader { select, left }.deserialize(&mut input);
-    finish(value.and_then(|value| input.end().map(|()| value)))
+    let value = finish(value.and_then(|value| input.end().map(|()| value)));
+    drop(input);
+    depth.check(value?)
 }
 
 /// JavaScript reads half an emoji (`\ud83d` alone), which serde refuses; it is stored as U+FFFD.

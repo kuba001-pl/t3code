@@ -869,6 +869,31 @@ const MISSING_WORKSPACE_MESSAGE_PREFIX: &str =
     "This thread's workspace folder no longer exists or is not a directory: ";
 
 /// Why a start ended before its turn ran.
+/// A run prepared before the managed policy arrived does not start on a provider it blocks.
+async fn refuse_disallowed(orchestrator: &Orchestrator, run_id: &str) -> Result<(), StartError> {
+    if !crate::host::managed_policy::has_driver_allow_list() {
+        return Ok(());
+    }
+    let id = run_id.to_owned();
+    let run = orchestrator
+        .engine
+        .read(move |connection| {
+            super::sink::read_payload(
+                connection,
+                "orchestration_v2_projection_runs",
+                "run_id",
+                &id,
+            )
+        })
+        .await
+        .map_err(|error| StartError::Provider(error.into()))?
+        .unwrap_or_default();
+    let instance = str_field(&run, "providerInstanceId").unwrap_or_default();
+    super::provider_gate::adapter(&orchestrator.settings(), instance)
+        .map(drop)
+        .map_err(|refusal| StartError::Provider(crate::provider::ProviderError::Failed(refusal.0)))
+}
+
 enum StartError {
     Workspace(worktree_restore::StartFailure),
     Provider(crate::provider::ProviderError),
@@ -901,6 +926,7 @@ async fn start_run(
         result = async {
             let _lease = worktree_restore::prepare_turn(&orchestrator.engine, thread_id).await?;
             worktree_restore::check_workspace(&orchestrator.engine, thread_id).await?;
+            refuse_disallowed(orchestrator, run_id).await?;
             orchestrator
                 .providers
                 .start_turn(run_id, will_retry)

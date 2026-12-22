@@ -8,6 +8,7 @@ use t3_protocol::rpc::{CauseReason, Exit};
 use crate::SharedState;
 use crate::auth::{Session, legacy_parent};
 use crate::orchestration::engine::CommitError;
+use crate::orchestration::provider_gate;
 use crate::orchestration::thread::{
     ThreadReadError, read_thread_projection_slice, read_thread_snapshot,
 };
@@ -238,6 +239,13 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
                 return Reply::Exit(die(
                     "Expected a string matching the RegExp ^[a-z0-9][a-z0-9._-]*$\n  at [\"agentId\"]",
                 ));
+            }
+            if let Some(blocked) = crate::host::managed_policy::disallowed_driver("acpRegistry") {
+                return Reply::Exit(fail(json!({
+                    "_tag": "AcpRegistryOperationError",
+                    "reason": "install_failed",
+                    "message": blocked,
+                })));
             }
             let config = &state.orchestrator.engine.config;
             match crate::provider::acp_registry_install::prepare(
@@ -1035,6 +1043,11 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
             "cause": {"name": "ProjectionStoreThreadNotFoundError", "message": refusal.0},
         });
     } else if let CommitError::Refused(refusal) = error
+        && let Some(cause) =
+            provider_gate::refusal_cause(&refusal.0, command_id.as_str().unwrap_or_default())
+    {
+        wire["cause"] = cause;
+    } else if let CommitError::Refused(refusal) = error
         && command_type == "queued-run.edit"
     {
         // A refused edit is reported as rejected, so clients drop it instead of retrying.
@@ -1219,24 +1232,26 @@ async fn launch_thread(state: &SharedState, mut payload: Value) -> Reply {
             "sequence": launched.sequence,
         })),
         Err(CommitError::Refused(refusal))
-            if crate::host::managed_policy::is_ceiling_refusal(&refusal.0) =>
+            if let Some(cause) = launch_refusal_cause(&refusal.0, &payload["commandId"]) =>
         {
-            let command_id = payload.get("commandId").cloned().unwrap_or(Value::Null);
+            // Checked before the launch began: the refusal itself is what the user reads.
+            let before = cause["name"] == "ThreadManagementProviderInstanceDisabledError";
             Reply::Exit(fail(json!({
                 "_tag": "OrchestrationV2ThreadLaunchError",
-                "commandId": command_id,
-                "projectId": payload.get("projectId").cloned().unwrap_or(Value::Null),
-                "message": "Failed to launch thread",
-                "cause": {
-                    "name": "ThreadLaunchError",
-                    "message": format!(
-                        "Thread launch {} failed during create-thread.",
-                        command_id.as_str().unwrap_or_default()
-                    ),
-                    "cause": {
-                        "name": "OrchestratorRuntimeModeAboveCeilingError",
-                        "message": refusal.0,
-                    },
+                "commandId": payload["commandId"],
+                "projectId": payload["projectId"],
+                "message": if before { &refusal.0 } else { "Failed to launch thread" },
+                "cause": if before {
+                    cause
+                } else {
+                    json!({
+                        "name": "ThreadLaunchError",
+                        "message": format!(
+                            "Thread launch {} failed during create-thread.",
+                            payload["commandId"].as_str().unwrap_or_default()
+                        ),
+                        "cause": cause,
+                    })
                 },
             })))
         }
@@ -1248,6 +1263,17 @@ async fn launch_thread(state: &SharedState, mut payload: Value) -> Reply {
             "detail": error.to_string(),
         }))),
     }
+}
+
+/// The tagged error Node raises for a launch it refuses on its runtime mode or provider.
+fn launch_refusal_cause(refusal: &str, command_id: &Value) -> Option<Value> {
+    if crate::host::managed_policy::is_ceiling_refusal(refusal) {
+        return Some(json!({
+            "name": "OrchestratorRuntimeModeAboveCeilingError",
+            "message": refusal,
+        }));
+    }
+    provider_gate::refusal_cause(refusal, command_id.as_str().unwrap_or_default())
 }
 
 /// `ThreadMessageIntake.launchThread`: the first message's pending uploads, claimed for the

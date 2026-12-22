@@ -135,7 +135,7 @@ impl Orchestrator {
             .get()
     }
 
-    fn settings(&self) -> Map<String, Value> {
+    pub(super) fn settings(&self) -> Map<String, Value> {
         read_settings(&self.engine.config.settings_path())
     }
 
@@ -202,19 +202,17 @@ impl Orchestrator {
         let had_receipt = {
             let command_id = launch.command_id.clone();
             self.engine
-                .read(move |connection| {
-                    connection
-                        .query_row(
-                            "SELECT 1 FROM orchestration_command_receipts WHERE command_id = ?1",
-                            [command_id],
-                            |_| Ok(()),
-                        )
-                        .optional()
-                        .map(|row| row.is_some())
-                })
+                .read(move |connection| super::provider_gate::has_receipt(connection, &command_id))
                 .await
                 .map_err(CommitError::from)?
         };
+        if !had_receipt {
+            self.refuse_provider(
+                Some(launch.project_id.as_str()),
+                &launch.model_selection.instance_id,
+                launch.initial_message.is_some(),
+            )?;
+        }
         if !had_receipt && matches!(launch.workspace_strategy, WorkspaceStrategy::Root { .. }) {
             self.use_scratch_folder(&mut launch, &thread_id).await?;
         }
@@ -354,12 +352,14 @@ impl Orchestrator {
     /// `orchestration.dispatchCommand`: the turn-flow commands decode into their typed form, the
     /// thread commands are decided from the JSON payload.
     pub async fn dispatch_json(&self, payload: Value) -> Result<i64, CommitError> {
+        self.refuse_blocked_provider(&payload).await?;
         self.dispatch_json_from(payload, false).await
     }
 
     /// [`Self::dispatch_json`] for the server's own reactors and services, which may also send
     /// the server-only commands (`OrchestrationV2ServerCommand`) clients cannot.
     pub async fn dispatch_server_json(&self, payload: Value) -> Result<i64, CommitError> {
+        self.refuse_blocked_provider(&payload).await?;
         self.dispatch_json_from(payload, true).await
     }
 
@@ -675,7 +675,7 @@ impl Orchestrator {
             .read(move |connection| Ok(super::delivery::wake_dispatch(connection, &id, &run)))
             .await;
         if let Ok(Ok(Some(command))) = dispatch
-            && let Err(error) = Box::pin(self.dispatch_json(command)).await
+            && let Err(error) = Box::pin(self.dispatch_json_from(command, false)).await
         {
             eprintln!("delegated completion wake on {thread_id} failed: {error}");
         }
