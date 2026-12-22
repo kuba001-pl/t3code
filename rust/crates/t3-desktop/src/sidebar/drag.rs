@@ -33,10 +33,9 @@ const HEADING: f32 = 37.;
 const SHELF: f32 = 32.;
 const LABEL: f32 = 23.;
 const HINT: f32 = 37.;
-const SHELF_SPACE: f32 = 8.;
 const ACTIVATION: f32 = 6.;
 /// The labels and hints a drag adds, kept scrollable so the range never shrinks under the pointer.
-const EXTRA_RANGE: f32 = 120.;
+const EXTRA_RANGE: f32 = 112.;
 
 #[derive(Clone, PartialEq)]
 pub(super) enum Key {
@@ -70,6 +69,8 @@ struct List {
     rects: Vec<Option<(f32, f32)>>,
     /// The height the list keeps while rows move.
     total: f32,
+    /// The shelves stand apart from the rows, at the end of a list with room to spare.
+    apart: bool,
     pinned_keys: Keys,
     active_keys: Keys,
     /// A dragged group's threads that hold a place of their own.
@@ -150,7 +151,7 @@ fn heights(items: &[Item], labels: bool, skip: &Range<usize>) -> Vec<Option<f32>
 
 /// The room above the first shelf in a list `total` high.
 fn shelf_space(total: f32, rows: impl Iterator<Item = f32>) -> f32 {
-    (total - rows.sum::<f32>()).max(SHELF_SPACE)
+    (total - rows.sum::<f32>()).max(0.)
 }
 
 fn rects(items: &[Item], heights: &[Option<f32>], total: f32) -> Vec<Option<(f32, f32)>> {
@@ -311,8 +312,11 @@ impl Drag {
     /// The lifted row's top from the first row, kept inside the list and its viewport.
     fn lift(&self, view: View) -> f32 {
         let wanted = f32::from(self.pointer.y) - self.grab - view.start;
-        let bottom = (view.bottom - view.start - self.height())
-            .min(self.list.total.max(self.block_height()) - self.block_height());
+        let mut bottom = view.bottom - view.start - self.height();
+        if !self.labels() {
+            // The rows under a heading stay above the end of the list.
+            bottom = bottom.min(self.list.total - self.block_height());
+        }
         wanted
             .min(bottom)
             .max(view.top - view.start)
@@ -463,10 +467,10 @@ impl Drag {
     /// [`Self::shown`] with each item's top.
     fn placed(&self) -> Vec<(Shown<'_>, f32, f32)> {
         let shown = self.shown();
-        let mut space = Some(shelf_space(
-            self.list.total,
-            shown.iter().map(|(_, height)| *height),
-        ));
+        let mut space = self
+            .list
+            .apart
+            .then(|| shelf_space(self.list.total, shown.iter().map(|(_, height)| *height)));
         let mut top = 0.;
         shown
             .into_iter()
@@ -508,6 +512,7 @@ struct View {
 /// The lifted thread's own look.
 #[derive(Clone, Copy)]
 pub(super) struct Lifted {
+    pub hovered: bool,
     /// The drop puts it in a group, so it sits at a member's depth.
     pub in_group: bool,
     pub shows_pin: bool,
@@ -515,28 +520,28 @@ pub(super) struct Lifted {
 }
 
 impl Lifted {
-    /// `dragDestination`: what the drop will do, in the row's status slot.
-    pub fn badge(self, theme: &Theme) -> Option<AnyElement> {
-        let (glyph, label) = self.verb?;
-        Some(
-            div()
-                .flex()
-                .flex_none()
-                .h(px(20.))
-                .items_center()
-                .gap_1()
-                .px(px(5.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(theme.primary.opacity(0.4))
-                .bg(theme.primary.opacity(0.1))
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.primary)
-                .child(icon(glyph, px(12.), theme.primary))
-                .child(label)
-                .into_any_element(),
-        )
+    /// `dragDestination`: what the drop will do, in the row's otherwise empty status slot.
+    pub fn badge(self, theme: &Theme) -> AnyElement {
+        let Some((glyph, label)) = self.verb else {
+            return div().into_any_element();
+        };
+        div()
+            .flex()
+            .flex_none()
+            .h(px(20.))
+            .items_center()
+            .gap_1()
+            .px(px(5.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(theme.primary.opacity(0.4))
+            .bg(theme.primary.opacity(0.1))
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.primary)
+            .child(icon(glyph, px(12.), theme.primary))
+            .child(label)
+            .into_any_element()
     }
 }
 
@@ -693,7 +698,7 @@ impl Sidebar {
         let normal = probed + now[shelf..].iter().flatten().sum::<f32>();
         let (top, _) = rects(&items, &now, normal)[active]?;
         let heights = heights(&items, labels, &none);
-        let natural = heights.iter().flatten().sum::<f32>() + SHELF_SPACE;
+        let natural = heights.iter().flatten().sum::<f32>();
         let total = normal.max(natural);
         let (pinned_keys, active_keys) =
             thread_list::drop_keys(shell, &self.shelves.active, session.thread_groups());
@@ -702,6 +707,7 @@ impl Sidebar {
             items,
             active,
             total,
+            apart: normal > natural + 1.,
             pinned_keys,
             active_keys,
             members,
@@ -830,6 +836,7 @@ impl Sidebar {
                 return;
             };
             list.total = list.total.max(drag.list.total);
+            list.apart = drag.list.apart;
             drag.valid = vec![None; list.items.len()];
             drag.list = list;
             drag.rest();
@@ -1052,7 +1059,10 @@ impl Sidebar {
             return None;
         }
         let verb = drag.verb();
+        let view = self.view();
+        let top = view.start + drag.lift(view);
         Some(Lifted {
+            hovered: (top..top + drag.height()).contains(&f32::from(drag.pointer.y)),
             in_group: drag.target.section != Section::Settled && drag.target.group.is_some(),
             shows_pin: drag.target.section == Section::Pinned && verb.is_none(),
             verb,
@@ -1114,12 +1124,9 @@ impl Sidebar {
                     heading = Some(outline);
                     row
                 }
-                Shown::Item(
-                    _,
-                    Item::Thread {
-                        id, section, group, ..
-                    },
-                ) => {
+                Shown::Item(Item::Thread {
+                    id, section, group, ..
+                }) => {
                     let Some(thread) = rows.session.shell.threads.get(id) else {
                         continue;
                     };
@@ -1137,7 +1144,10 @@ impl Sidebar {
             };
             list.push(row);
         }
-        list.push(div().flex_none().h(px(EXTRA_RANGE)).into_any_element());
+        // Kept from the pickup, so a row that lands elsewhere does not move the end.
+        let extra = if labels { EXTRA_RANGE } else { 0. };
+        let end = (drag.list.total + extra - bottom).max(0.);
+        list.push(div().flex_none().h(px(end)).into_any_element());
         list
     }
 

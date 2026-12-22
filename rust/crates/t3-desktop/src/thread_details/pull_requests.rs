@@ -10,6 +10,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement, Styled, Task, div, px,
 };
 use serde_json::{Value, json};
+use t3_client::t3_protocol::common::ProjectId;
 
 use super::git_logic::Terms;
 use super::{Menu, Request, ThreadDetails, rows};
@@ -232,10 +233,14 @@ impl Row {
 impl ThreadDetails {
     fn thread_rows(&self, cx: &App) -> Option<Rows> {
         let session = self.session.read(cx);
-        let Selection::Thread(id) = &session.selection else {
-            return None;
+        let thread = match &session.selection {
+            Selection::Thread(id) => session.shell.threads.get(id)?,
+            Selection::Draft { project, .. } => {
+                let pr = self.toolbar.read(cx).displayed_pr()?;
+                return Self::branch_row(project, pr);
+            }
+            Selection::None => return None,
         };
-        let thread = session.shell.threads.get(id)?;
         let project = &thread.project_id;
         if let Some(current) = pr_detail::current_link(thread) {
             let first = Row::of_link(project, current)?;
@@ -258,7 +263,10 @@ impl ThreadDetails {
             .get("branchPullRequest")
             .filter(|pr| pr.is_object());
         let status = toolbar.status.remote.as_ref().map(|remote| &remote["pr"]);
-        let pr = branch.or(status.filter(|pr| pr.is_object()))?;
+        Self::branch_row(project, branch.or(status.filter(|pr| pr.is_object()))?)
+    }
+
+    fn branch_row(project: &ProjectId, pr: &Value) -> Option<Rows> {
         let url = pr["url"].as_str()?;
         let state = pr["state"].as_str().or(pr["snapshot"]["state"].as_str());
         let title = pr["title"].as_str().or(pr["snapshot"]["title"].as_str());

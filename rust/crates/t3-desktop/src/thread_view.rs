@@ -695,6 +695,9 @@ impl ThreadView {
                     .border_color(theme.primary.opacity(0.6))
                     .bg(theme.primary.opacity(0.035))
                     .invisible()
+                    // GPUI applies a group's drag style only to an element with a hitbox, which
+                    // a cursor gives it.
+                    .cursor_default()
                     .group_drag_over::<ExternalPaths>(GROUP, Styled::visible)
                     .child(
                         div()

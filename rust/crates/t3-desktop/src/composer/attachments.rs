@@ -507,7 +507,6 @@ impl Composer {
     pub fn attach_bytes(&mut self, file: &AttachFile, window: &mut Window, cx: &mut Context<Self>) {
         let incoming = Incoming::bytes(&file.name, &file.mime, file.bytes.to_vec());
         self.stage(self.attachment_key(cx), vec![incoming], window, cx);
-        self.focus(window, cx);
     }
 
     /// `stageComposerAttachments`.

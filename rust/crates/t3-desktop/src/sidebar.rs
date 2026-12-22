@@ -557,7 +557,7 @@ impl Sidebar {
         let controls =
             show_controls.then(|| self.row_controls(thread, section, menu_open, false, theme, cx));
         let lifted = self.lifted(&thread.id);
-        let badge = lifted.and_then(|lifted| lifted.badge(theme));
+        let badge = lifted.map(|lifted| lifted.badge(theme));
         let trailing =
             div()
                 .relative()
@@ -580,7 +580,7 @@ impl Sidebar {
                 row.pl(px(20.))
             })
             .child(
-                self.surface(look.active, look.draft, menu_open, lifted.is_some(), theme)
+                self.surface(look.active, look.draft, menu_open, lifted, theme)
                     .flex()
                     .flex_col()
                     .h(px(78.))
@@ -658,7 +658,9 @@ impl Sidebar {
                 }),
             )
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered || this.hovered.as_ref() == Some(&hover_id) {
+                if this.dragging().is_none()
+                    && (*hovered || this.hovered.as_ref() == Some(&hover_id))
+                {
                     this.hovered = hovered.then(|| hover_id.clone());
                     if *hovered {
                         this.rest_on_row(&hover_id, cx);
@@ -695,13 +697,15 @@ impl Sidebar {
         active: bool,
         draft: bool,
         menu_open: bool,
-        lifted: bool,
+        lifted: Option<drag::Lifted>,
         theme: &Theme,
     ) -> gpui_kit::Div {
-        if lifted {
+        if let Some(lifted) = lifted {
+            let hover = lifted.hovered.then_some(theme.sidebar_row_hover);
+            let base = theme.sidebar.blend(hover.unwrap_or_default());
             return div()
                 .rounded(ROW_RADIUS)
-                .bg(theme.sidebar.blend(theme.sidebar_row_active))
+                .bg(base.blend(theme.sidebar_row_active))
                 .shadow_lg();
         }
         let (rest, hover) = if draft {
@@ -769,7 +773,10 @@ impl Sidebar {
                 FontWeight::MEDIUM
             },
             // A receded title comes forward under the pointer (`group-hover:text-foreground`).
-            color: if recede && self.hovered.as_ref() != Some(&thread.id) {
+            color: if recede
+                && self.hovered.as_ref() != Some(&thread.id)
+                && self.lifted(&thread.id).is_none()
+            {
                 theme.sidebar_foreground.opacity(0.75)
             } else {
                 theme.sidebar_foreground
@@ -855,8 +862,8 @@ impl Sidebar {
             .as_deref()
             .unwrap_or_else(|| t3_client::store::activity_timestamp(thread));
         let lifted = self.lifted(&thread.id);
-        let trailing = if let Some(badge) = lifted.and_then(|lifted| lifted.badge(theme)) {
-            badge
+        let trailing = if let Some(lifted) = lifted {
+            lifted.badge(theme)
         } else if hovered {
             self.row_controls(thread, section, false, false, theme, cx)
         } else if section == Section::Snoozed {
@@ -877,7 +884,7 @@ impl Sidebar {
                 row.pl(px(20.))
             })
             .child(
-                self.surface(active, draft, false, lifted.is_some(), theme)
+                self.surface(active, draft, false, lifted, theme)
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -1633,7 +1640,6 @@ impl Render for Sidebar {
                     div()
                         .relative()
                         .flex_1()
-                        .min_h(px(8.))
                         .child(probed(true, |probes| &probes.shelf)),
                 );
         }

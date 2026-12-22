@@ -418,12 +418,16 @@ impl BranchToolbar {
         if self.worktree_path.is_some() {
             return self.chosen.clone();
         }
+        // A draft follows its checkout (`resolveLiveThreadBranchUpdate`).
+        if self.thread.is_none() {
+            return self.current();
+        }
         self.picked.clone()
     }
 
-    /// `resolveDisplayedThreadPr`: the checkout's open pull request, while the draft's branch is
+    /// `resolveDisplayedThreadPr`: the checkout's open pull request, while the thread's branch is
     /// the one shown and the one checked out.
-    fn displayed_pr(&self) -> Option<&Value> {
+    pub fn displayed_pr(&self) -> Option<&Value> {
         let branch = self.thread_branch()?;
         if self.active_branch().as_deref() != Some(branch.as_str())
             || self.current().as_deref() != Some(branch.as_str())

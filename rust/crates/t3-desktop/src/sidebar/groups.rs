@@ -372,9 +372,8 @@ impl Sidebar {
         let settled = section == Section::Settled;
         let menu_open = self.snooze_menu.as_ref() == Some(&thread.id);
         let hovered = self.hovered.as_ref() == Some(&thread.id);
-        let badge = lifted.and_then(|lifted| lifted.badge(theme));
-        let trailing = if badge.is_some() {
-            badge
+        let trailing = if let Some(lifted) = lifted {
+            Some(lifted.badge(theme))
         } else if hovered || menu_open {
             Some(self.row_controls(thread, section, menu_open, true, theme, cx))
         } else if section == Section::Snoozed {
@@ -439,7 +438,7 @@ impl Sidebar {
             .mb(px(1.))
             .when(in_group, |row| row.pl(px(20.)).child(rail))
             .child(
-                self.surface(look.active, look.draft, menu_open, lifted.is_some(), theme)
+                self.surface(look.active, look.draft, menu_open, lifted, theme)
                     .flex()
                     .flex_col()
                     .pl(px(12.))

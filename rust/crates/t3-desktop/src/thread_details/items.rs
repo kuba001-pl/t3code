@@ -291,7 +291,9 @@ impl ThreadDetails {
                         }
                     })
                     .when(self.dragging != Some(block), |rule| {
-                        rule.group_drag_over::<DragBlock>(target, move |style| style.bg(line))
+                        // The cursor gives it the hitbox a group's drag style needs.
+                        rule.cursor_default()
+                            .group_drag_over::<DragBlock>(target, move |style| style.bg(line))
                     }),
             )
             .on_drop(cx.listener(move |this, dragged: &DragBlock, _, cx| {
