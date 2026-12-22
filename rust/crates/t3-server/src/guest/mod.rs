@@ -4,10 +4,10 @@
 //! the share revokes every token. Guest routes also need T3 Connect to still serve the link's
 //! hostname.
 
-mod coalesce;
-mod compact;
+pub(crate) mod coalesce;
+pub(crate) mod compact;
 pub mod http;
-mod paging;
+pub(crate) mod paging;
 mod uploads;
 
 use std::collections::HashMap;
@@ -558,6 +558,34 @@ pub async fn item(state: &SharedState, session: &str, item_id: &str) -> Result<V
     Ok(json!({"item": item}))
 }
 
+/// `getThreadHistoryPage`: the turns before `cursor`; `None` when they cannot be read.
+pub(crate) async fn history_page(
+    state: &SharedState,
+    thread_id: &str,
+    cursor: &str,
+) -> Option<Value> {
+    let read_id = thread_id.to_owned();
+    let snapshot = state
+        .read(move |connection| {
+            Ok(crate::orchestration::thread::read_thread_snapshot(connection, &read_id).ok())
+        })
+        .await
+        .ok()
+        .flatten()?;
+    let rows = |key: &str| {
+        snapshot.projection[key]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+    };
+    paging::history_page(
+        rows("visibleTurnItems"),
+        thread_id,
+        rows("subagents"),
+        cursor,
+        snapshot.snapshot_sequence,
+    )
+}
+
 /// `history`: older turns of the shared thread, as the owner's client pages them from the
 /// snapshot's `historyCursor`.
 pub async fn history(
@@ -568,30 +596,9 @@ pub async fn history(
 ) -> Result<Value, Access> {
     let Authorized { thread, share } = authorize(state, session, false).await?;
     let thread_id = str_field(&thread, "id").unwrap_or_default().to_owned();
-    let read_id = thread_id.clone();
-    let snapshot = state
-        .read(move |connection| {
-            Ok(crate::orchestration::thread::read_thread_snapshot(connection, &read_id).ok())
-        })
+    let mut page = history_page(state, &thread_id, cursor)
         .await
-        .ok()
-        .flatten()
         .ok_or(Access::Unavailable)?;
-    let projection = &snapshot.projection;
-    let rows = projection["visibleTurnItems"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    let subagents = projection["subagents"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    let mut page = paging::history_page(
-        rows,
-        &thread_id,
-        subagents,
-        cursor,
-        snapshot.snapshot_sequence,
-    )
-    .ok_or(Access::Unavailable)?;
     let share_id = str_field(&share, "id").unwrap_or_default();
     remember_sent(
         share_id,

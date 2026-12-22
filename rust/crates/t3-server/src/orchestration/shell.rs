@@ -833,7 +833,7 @@ fn scoped_provider_threads<'a>(
 }
 
 /// `derivePendingBackgroundWork` (`packages/shared/src/orchestrationV2PendingBackgroundWork.ts`).
-fn derive_pending_background_work(
+pub(super) fn derive_pending_background_work(
     latest_run_status: Option<&str>,
     provider_threads: &[Value],
     items: &[Value],
@@ -1685,6 +1685,28 @@ pub fn read_project_shells(connection: &Connection) -> rusqlite::Result<Vec<Valu
     rows.collect()
 }
 
+/// `getThreadTitles`, or with `projects` `getThreadLinkMetadata`: the live threads among `ids`.
+pub fn read_thread_names(
+    connection: &Connection,
+    ids: &str,
+    projects: bool,
+) -> rusqlite::Result<Value> {
+    let mut statement = connection.prepare_cached(
+        "SELECT thread_id, title, project_id FROM orchestration_v2_projection_threads
+         WHERE deleted_at IS NULL AND thread_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let rows = statement.query_map([ids], |row| {
+        let title: String = row.get(1)?;
+        let value = if projects {
+            json!({"title": title, "projectId": row.get::<_, String>(2)?})
+        } else {
+            json!(title)
+        };
+        Ok((row.get(0)?, value))
+    })?;
+    Ok(Value::Object(rows.collect::<rusqlite::Result<_>>()?))
+}
+
 /// The application event high-water mark the shell cursor follows.
 pub fn latest_application_sequence(connection: &Connection) -> rusqlite::Result<i64> {
     connection.query_row(
@@ -1697,9 +1719,16 @@ pub fn latest_application_sequence(connection: &Connection) -> rusqlite::Result<
     )
 }
 
-/// The authoritative plain shell snapshot (`buildActiveShellSnapshot`, no trim options).
-pub fn read_shell_snapshot(connection: &Connection) -> rusqlite::Result<Value> {
-    let threads = read_thread_shells(connection, Location::Active)?;
+/// The authoritative plain shell snapshot (`buildActiveShellSnapshot`), of every active thread or
+/// only of `thread_ids`.
+pub fn read_shell_snapshot(
+    connection: &Connection,
+    thread_ids: Option<&[String]>,
+) -> rusqlite::Result<Value> {
+    let threads = match thread_ids {
+        None => read_thread_shells(connection, Location::Active)?,
+        Some(ids) => read_active_thread_shells(connection, ids)?,
+    };
     let projects = read_project_shells(connection)?;
     let sequence = latest_application_sequence(connection)?;
     Ok(json!({

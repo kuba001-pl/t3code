@@ -94,6 +94,24 @@ pub fn provider_option_descriptors(provider: Option<&Value>) -> Vec<&Value> {
         .collect()
 }
 
+fn is_agent_mode_pick(selection: &Value, descriptors: &[&Value]) -> bool {
+    selection["id"] == ACP_SESSION_MODE_OPTION_ID
+        || descriptors
+            .iter()
+            .any(|d| d["id"] == selection["id"] && d["role"] == "mode")
+}
+
+/// `withoutAgentModePicks`.
+pub fn without_agent_mode_picks(options: &Value, descriptors: &[&Value]) -> Value {
+    options
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|selection| !is_agent_mode_pick(selection, descriptors))
+        .cloned()
+        .collect()
+}
+
 /// `refuseAgentModePick`: only a full-access caller may set an agent's own session mode.
 pub fn refuse_agent_mode_pick(
     caller_runtime_mode: &str,
@@ -114,12 +132,7 @@ pub fn refuse_agent_mode_pick(
         .into_iter()
         .flatten()
         .find(|selection| {
-            let id = str_field(selection, "id").unwrap_or_default();
-            let mode_pick = id == ACP_SESSION_MODE_OPTION_ID
-                || descriptors
-                    .iter()
-                    .any(|d| d["id"] == id && d["role"] == "mode");
-            mode_pick
+            is_agent_mode_pick(selection, descriptors)
                 && !held
                     .iter()
                     .any(|h| h["id"] == selection["id"] && h["value"] == selection["value"])

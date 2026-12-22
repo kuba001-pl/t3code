@@ -49,6 +49,25 @@ pub fn images(output: &Value) -> Vec<(String, Option<&str>)> {
         .collect()
 }
 
+/// `omitToolOutputImageData`.
+pub fn without_data(output: &Value) -> Value {
+    let omit = |block: &Value| match read_block(block) {
+        Some((mime, Some(_))) => serde_json::json!({"type": "image", "mimeType": mime}),
+        _ => block.clone(),
+    };
+    match output {
+        Value::Array(blocks) => Value::Array(blocks.iter().map(omit).collect()),
+        Value::Object(map) if map.get("content").is_some_and(Value::is_array) => {
+            let mut out = output.clone();
+            if let Some(blocks) = out["content"].as_array_mut() {
+                blocks.iter_mut().for_each(|block| *block = omit(block));
+            }
+            out
+        }
+        other => omit(other),
+    }
+}
+
 /// Node's `Buffer.from(data, "base64")`: lenient, standard or URL alphabet, stops at padding.
 fn decode_lenient(data: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() * 3 / 4);

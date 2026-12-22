@@ -14,6 +14,7 @@ use super::str_field;
 
 const MAX_WIRE_CHECKPOINT_FILES: usize = 200;
 const MAX_DETAIL_STRING_BYTES: usize = 32_768;
+const MAX_ON_DEMAND_BYTES: usize = 256 * 1024;
 const MAX_DYNAMIC_VALUE_BYTES: usize = 16_384;
 const TRUNCATION_MARKER: &str = "\n… output truncated for transport";
 
@@ -723,6 +724,99 @@ pub fn project_turn_item(item: &Value) -> Value {
         _ => return item.clone(),
     }
     Value::Object(projected)
+}
+
+fn bound_dynamic_value(value: &Value) -> Value {
+    let text = match value.as_str() {
+        Some(text) => text.to_owned(),
+        None => {
+            let text = value.to_string();
+            if text.len() <= MAX_ON_DEMAND_BYTES {
+                return value.clone();
+            }
+            text
+        }
+    };
+    json!(truncate_detail(&text, MAX_ON_DEMAND_BYTES))
+}
+
+/// `boundToolResult`: without image data, which the image asset route serves; a cut output keeps
+/// its images' markers in order.
+fn bound_tool_result(output: &Value) -> Value {
+    let omitted = crate::host::assets::tool_images::without_data(output);
+    let bounded = bound_dynamic_value(&omitted);
+    if !bounded.is_string() || omitted.is_string() {
+        return bounded;
+    }
+    let images = crate::host::assets::tool_images::images(&omitted);
+    if images.is_empty() {
+        return bounded;
+    }
+    let mut blocks = vec![json!({"type": "text", "text": bounded})];
+    blocks.extend(
+        images
+            .iter()
+            .map(|(mime, _)| json!({"type": "image", "mimeType": mime})),
+    );
+    Value::Array(blocks)
+}
+
+/// `boundToolOutput`: an MCP app receives its result with its image data unless that is too large
+/// to send.
+fn bound_tool_output(output: &Value) -> Value {
+    match (output.get("result"), read_mcp_app(output.get("t3McpApp"))) {
+        (Some(result), Some(app)) => {
+            let fits = bound_dynamic_value(result) == *result;
+            json!({
+                "t3McpApp": app,
+                "result": if fits { result.clone() } else { bound_tool_result(result) },
+            })
+        }
+        _ => bound_tool_result(output),
+    }
+}
+
+/// `projectTurnItemForDetail`: one item in full, for a row the reader opens.
+pub fn project_turn_item_detail(item: &Value) -> Value {
+    let kind = item["type"].as_str().unwrap_or_default();
+    if kind == "handoff" {
+        return project_turn_item(item);
+    }
+    let mut detail = if kind == "file_change" {
+        project_turn_item(item)
+    } else {
+        item.clone()
+    };
+    let mut cut = |key: &str| {
+        if let Some(text) = item.get(key).and_then(Value::as_str) {
+            detail[key] = json!(truncate_detail(text, MAX_ON_DEMAND_BYTES));
+        }
+    };
+    match kind {
+        "notification" if item["source"]["kind"] == "command" => cut("detail"),
+        "command_execution" => ["input", "output"].into_iter().for_each(cut),
+        "subagent" => ["prompt", "progress", "result"].into_iter().for_each(cut),
+        "file_change" => {
+            cut("diffStr");
+            if item["diffStr"]
+                .as_str()
+                .is_none_or(|diff| js_trim(diff).is_empty())
+            {
+                cut("oldStr");
+                cut("newStr");
+            }
+        }
+        "dynamic_tool" => {
+            if let Some(input) = item.get("input") {
+                detail["input"] = bound_dynamic_value(input);
+            }
+            if let Some(output) = item.get("output") {
+                detail["output"] = bound_tool_output(output);
+            }
+        }
+        _ => {}
+    }
+    detail
 }
 
 #[cfg(test)]

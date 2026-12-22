@@ -521,6 +521,8 @@ const HELD_CAPACITY: usize = 2_048;
 struct SummaryCaches {
     /// `refEpoch`: bumped by `invalidate`, so held and cached reads of the old epoch miss.
     epochs: HashMap<String, u64>,
+    /// Added to each reference's own, for refreshes that reach all of them.
+    epoch: u64,
     /// `readCache`: summaries read in the last minute, by epoch and reference.
     reads: HashMap<String, (i64, Value)>,
     /// `lastGoodSummary`: the newest summary read, by epoch and reference, oldest first.
@@ -545,15 +547,17 @@ pub fn invalidate(key: &str) {
     super::pr_detail::forget(Some(key));
 }
 
+/// `refreshProjectState`: every reference's reads are read again.
+pub fn invalidate_all() {
+    let mut caches = summary_caches().lock().expect("summaries");
+    caches.epoch += 1;
+    caches.reads.clear();
+}
+
 /// The reference's current epoch, for caches keyed like `refCacheKey`.
 pub fn ref_epoch(key: &str) -> u64 {
-    summary_caches()
-        .lock()
-        .expect("summaries")
-        .epochs
-        .get(key)
-        .copied()
-        .unwrap_or(0)
+    let caches = summary_caches().lock().expect("summaries");
+    caches.epoch + caches.epochs.get(key).copied().unwrap_or(0)
 }
 
 /// `supersedesReading`.
@@ -752,7 +756,7 @@ fn schema_at(path: &str, expected: &str, value: &Value) -> String {
     if value.is_null() {
         format!("Missing key\n  at {path}")
     } else {
-        format!("Expected {expected}, got {value}\n  at {path}")
+        format!("Expected {expected}\n  at {path}")
     }
 }
 
@@ -771,10 +775,8 @@ fn str_at<'a>(value: &'a Value, path: &str) -> Result<&'a str, String> {
 
 /// `decodePullRequestStacksJson`: the first stack a stacks read lists; an unreadable answer
 /// carries the schema's complaint.
-fn decode_stack(raw: &Value) -> Result<Value, String> {
-    let stacks = raw
-        .as_array()
-        .ok_or_else(|| format!("Expected array, got {raw}"))?;
+pub(super) fn decode_stack(raw: &Value) -> Result<Value, String> {
+    let stacks = raw.as_array().ok_or_else(|| "Expected array".to_owned())?;
     let Some(stack) = stacks.first() else {
         return Ok(Value::Null);
     };

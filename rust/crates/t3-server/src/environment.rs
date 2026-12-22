@@ -161,19 +161,16 @@ fn machine_kind() -> Option<&'static str> {
 }
 
 /// Capabilities this server implements, in Node's order. Keep this list honest: each one changes
-/// client behavior. Left out because the feature is missing: accessTokenRenewal and
-/// sessionKeyPairing (no DPoP), storageCleanup, storageCleanupRun, projectWorktreeCleanup and
-/// settledWorktreeCleanup (worktree and file rules are not applied), hostPressure,
-/// environmentThemes, usageLimitSources, providerWorkspaceSnapshotsOnDemand, modelCatalogRefresh,
-/// threadWorkspaceMoves, pullRequestStackActions, localServerStop, previewTunnelSetting, serverBrowser, environmentName
-/// (read only at startup), voice, linked environments, shellThreadFamilies, shellOlderSettled,
-/// mcpHostedApproval, wsAckWindow.
+/// client behavior. Left out because the feature is missing: hostPressure off Linux, providerWorkspaceSnapshotsOnDemand,
+/// modelCatalogRefresh, serverBrowser, voice, mcpHostedApproval.
 fn capabilities() -> Value {
     let mut capabilities = Map::new();
     for name in [
         "repositoryIdentity",
         "connectionProbe",
         "attachmentUploads",
+        "accessTokenRenewal",
+        "sessionKeyPairing",
         "questionAttachments",
     ] {
         capabilities.insert(name.into(), json!(true));
@@ -196,10 +193,14 @@ fn capabilities() -> Value {
         "requiredWorktreeBootstrap",
         "threadSettlement",
         "threadAutoSettlement",
+        "storageCleanup",
+        "storageCleanupRun",
         "databaseStorage",
         "otlpEndpointCheck",
         "textGeneratorUpdates",
         "secretSourceCheck",
+        "projectWorktreeCleanup",
+        "settledWorktreeCleanup",
         "worktreesDirectory",
         "threadAutoSettlementScope",
         "threadRestartContinuation",
@@ -207,6 +208,8 @@ fn capabilities() -> Value {
         "projectProviderInstanceOverrides",
         "threadSnooze",
         "threadForceStop",
+        "environmentThemes",
+        "usageLimitSources",
         "usagePriceOverrides",
         "usageModelAliases",
         "threadPinning",
@@ -219,9 +222,11 @@ fn capabilities() -> Value {
         "threadVisitedTracking",
         "threadPullRequests",
         "threadPullRequestWatch",
+        "pullRequestStackActions",
         "threadPullRequestLinking",
         "serverResolvedCommandContext",
         "threadStop",
+        "threadWorkspaceMoves",
         "environmentIcon",
         "projectCloneTracking",
         "projectOrganization",
@@ -233,16 +238,45 @@ fn capabilities() -> Value {
         "scheduledTaskThreadModes",
         "scheduledTaskGateScripts",
         "npmReleaseLookup",
+        "previewTunnelSetting",
+        "environmentName",
+        "peerLinks",
         "threadGroups",
+        "mcpModeLimitHeader",
+        "linkFence",
+        "linkThreadStream",
+        "linkClientPairing",
+        "linkPairingForLink",
+        "threadImport",
         "runScopedThreadWait",
         "mcpApprovalCodes",
+        "peerLinkPairingCodes",
+        "shellThreadFamilies",
+        "shellOlderSettled",
         "htmlPreviewTheme",
         "agentFeedback",
     ];
     capabilities.extend(names.map(|name| (name.to_owned(), json!(true))));
+    if cfg!(target_os = "linux") {
+        capabilities.insert("hostPressure".into(), json!(true));
+    }
+    if !cfg!(windows) {
+        capabilities.insert("localServerStop".into(), json!(true));
+    }
+    capabilities.insert("wsAckWindow".into(), json!(crate::ws::MAX_ACK_WINDOW));
     // Clients seed Live Activities unless told that this server publishes none.
     capabilities.insert("agentActivityPublishing".into(), json!(false));
     Value::Object(capabilities)
+}
+
+/// The descriptor under the name the settings give this environment, else as it is.
+pub fn named(descriptor: &Value, settings: &Map<String, Value>) -> Value {
+    let mut descriptor = descriptor.clone();
+    let name = settings.get("environmentName").and_then(Value::as_str);
+    if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
+        descriptor["label"] = json!(name);
+    }
+    descriptor
 }
 
 pub fn descriptor(environment_id: &str, label: &str) -> Value {

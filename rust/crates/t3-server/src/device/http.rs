@@ -11,12 +11,20 @@
 //! - `GET vendor/t3/api/local-frames?device=`: for the desktop app on this machine, the screen
 //!   through shared memory, unencoded (this server only; see [`local_frames`]).
 //! - `GET vendor/serve-sim/helper/ws?device=`: input. Client tags 0x03 touch, 0x04 button,
-//!   0x06 HID key; the server sends 0x82 screen config, then 0x83 input admitted.
+//!   0x06 HID key, 0x07 orientation; the server sends 0x82 screen config, then 0x83 input
+//!   admitted.
 //! - `GET vendor/serve-sim/helper/<device>/stream.mjpeg`: the same screens as MJPEG
 //!   (`multipart/x-mixed-replace`), for a browser without WebCodecs.
 //! - `GET vendor/serve-emu/ws?device=`: Android video (H.264 in SEMU packets) and input
 //!   ([`super::emu`]); `video=0` carries input only.
 //! - `GET|POST vendor/serve-{sim,emu}/api/screenshot?device=`: a PNG.
+//! - `GET vendor/serve-sim/helper/<device>/ax`, `GET vendor/serve-emu/api/accessibility?device=`:
+//!   the elements the panel's accessibility frames outline.
+//! - `GET|POST vendor/serve-emu/api/fold?device=`: an Android foldable's posture.
+//!
+//! The iPhone Duo's hinge and panel feeds are not served: serve-sim reads and moves the hinge
+//! through Xcode's private frameworks. The panel shows those controls only when the screen config
+//! says `supportsHingeAngle`, which this one never does.
 //!
 //! Auth is the session cookie or bearer, or a `wsTicket` minted for `media`.
 
@@ -33,15 +41,15 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{any, get};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use t3_devices::Button;
 
 use super::input::{Gesture, Phase};
-use super::{DeviceError, HUB_BASE_PATH, video};
+use super::{DeviceError, HOST_ID, HUB_BASE_PATH, video};
 use crate::SharedState;
-use crate::auth::{CredentialFailure, MCP_CLIENT_SUBJECT, Session};
+use crate::auth::Session;
 
 const READ: &str = "orchestration:read";
 const OPERATE: &str = "orchestration:operate";
@@ -53,6 +61,7 @@ const TAG_SEED: u8 = 4;
 const TAG_TOUCH: u8 = 0x03;
 const TAG_BUTTON: u8 = 0x04;
 const TAG_KEY: u8 = 0x06;
+const TAG_ORIENTATION: u8 = 0x07;
 const TAG_SCREEN_CONFIG: u8 = 0x82;
 const TAG_INPUT_ADMITTED: u8 = 0x83;
 
@@ -71,6 +80,18 @@ pub fn routes() -> Router<SharedState> {
             &format!("{base}/vendor/serve-sim/helper/{{device}}/stream.mjpeg"),
             get(mjpeg_stream),
         )
+        .route(
+            &format!("{base}/vendor/serve-sim/helper/{{device}}/ax"),
+            get(apple_accessibility),
+        )
+        .route(
+            &format!("{base}/vendor/serve-emu/api/accessibility"),
+            get(android_accessibility),
+        )
+        .route(
+            &format!("{base}/vendor/serve-emu/api/fold"),
+            get(read_fold).post(set_fold),
+        )
         .route(&format!("{base}/vendor/serve-emu/ws"), get(emu_socket))
         .route(
             &format!("{base}/vendor/t3/api/local-frames"),
@@ -80,50 +101,26 @@ pub fn routes() -> Router<SharedState> {
             &format!("{base}/vendor/{{vendor}}/api/screenshot"),
             get(screenshot).post(screenshot),
         )
+        .route(
+            &format!("{base}/{{*path}}"),
+            any(|| async { (StatusCode::NOT_FOUND, "Not Found") }),
+        )
+        .method_not_allowed_fallback(|| async {
+            (StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
+        })
 }
 
-async fn authenticate(
+/// Checks the request's credential, then gives Node's answer while no hub runs.
+async fn admit(
     state: &SharedState,
     headers: &HeaderMap,
     query: &HashMap<String, String>,
     scope: &str,
 ) -> Result<Session, Response> {
-    let ticket = query
-        .get("wsTicket")
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty());
-    let (inner, headers) = (state.clone(), headers.clone());
-    let session = state
-        .read(move |connection| {
-            Ok(match ticket {
-                // `authenticate` refuses MCP and peer-link sessions; a ticket minted for one is
-                // refused the same way.
-                Some(ticket) => inner
-                    .auth
-                    .verify_ticket_for(connection, &ticket, "media")
-                    .and_then(|session| {
-                        if session.subject == MCP_CLIENT_SUBJECT {
-                            Err(CredentialFailure::Invalid)
-                        } else {
-                            Ok(session)
-                        }
-                    }),
-                None => inner.auth.authenticate(connection, &headers),
-            })
-        })
-        .await
-        .unwrap_or(Err(CredentialFailure::Invalid))
-        .map_err(crate::http::auth_failure)?;
-    if !session.has_scope(scope) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            axum::Json(json!({
-                "_tag": "EnvironmentAuthorizationError",
-                "message": format!("The authenticated token is missing required scope: {scope}."),
-                "requiredPermission": scope,
-            })),
-        )
-            .into_response());
+    let session = crate::http::authenticate_media(state, headers, query, scope).await?;
+    let known_host = query.get("hostId").is_none_or(|host| host == HOST_ID);
+    if !known_host || !state.devices.hub_running() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, super::HUB_OFF).into_response());
     }
     Ok(session)
 }
@@ -154,9 +151,10 @@ async fn avcc_stream(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = authenticate(&state, &headers, &query, READ).await {
-        return response;
-    }
+    let session = match admit(&state, &headers, &query, READ).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
     let hub = match state.devices.watch(&device).await {
         Ok(hub) => hub,
         Err(error) => return device_error(&error),
@@ -175,7 +173,7 @@ async fn avcc_stream(
         video::codec().await
     };
     let mut frames = hub.state();
-    let body = async_stream(move |tx| async move {
+    let body = async_stream(closing(&state, session), move |tx| async move {
         // The hub lives as long as this body: dropping the response stops the source.
         let _hub = hub;
         let mut sent: Option<Arc<super::LiveFrame>> = None;
@@ -255,15 +253,16 @@ async fn mjpeg_stream(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = authenticate(&state, &headers, &query, READ).await {
-        return response;
-    }
+    let session = match admit(&state, &headers, &query, READ).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
     let hub = match state.devices.watch(&device).await {
         Ok(hub) => hub,
         Err(error) => return device_error(&error),
     };
     let mut frames = hub.state();
-    let body = async_stream(move |tx| async move {
+    let body = async_stream(closing(&state, session), move |tx| async move {
         let _hub = hub;
         let mut sent: Option<Arc<super::LiveFrame>> = None;
         loop {
@@ -356,9 +355,10 @@ async fn local_frames(
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    if let Err(response) = authenticate(&state, &headers, &query, READ).await {
-        return response;
-    }
+    let session = match admit(&state, &headers, &query, READ).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
     let Some(device) = query.get("device") else {
         return (StatusCode::BAD_REQUEST, "device is required").into_response();
     };
@@ -400,7 +400,7 @@ async fn local_frames(
         return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
     }
     let first = format!("{}\n", json!({"proof": viewer.proof.to_string_lossy()}));
-    let body = async_stream(move |tx| async move {
+    let body = async_stream(closing(&state, session), move |tx| async move {
         let _viewer = viewer;
         if tx.send(Bytes::from(first)).await.is_err() {
             return;
@@ -470,7 +470,7 @@ async fn emu_socket(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let session = match authenticate(&state, &headers, &query, READ).await {
+    let session = match admit(&state, &headers, &query, READ).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -490,17 +490,43 @@ async fn emu_socket(
     } else {
         None
     };
-    upgrade.on_upgrade(move |socket| super::emu::serve(socket, hub, input, video))
+    let stopped = closing(&state, session);
+    upgrade.on_upgrade(move |socket| async move {
+        tokio::select! {
+            () = super::emu::serve(socket, hub, input, video) => {}
+            () = stopped => {}
+        }
+    })
 }
 
-/// A body fed by `produce` through a small channel; the producer stops when the client goes.
-fn async_stream<F, Fut>(produce: F) -> Body
+/// Completes when a viewer or an input socket must go: device support is turned off, or its
+/// session ends.
+fn closing(state: &SharedState, session: Session) -> impl Future<Output = ()> + Send + 'static {
+    let stopped = state.devices.stopped();
+    let ended = crate::http::session_ended(state.clone(), session);
+    async move {
+        tokio::select! {
+            () = stopped => {}
+            () = ended => {}
+        }
+    }
+}
+
+/// A body fed by `produce` through a small channel; the producer stops when the client goes, or
+/// when `stopped` completes.
+fn async_stream<F, Fut>(stopped: impl Future<Output = ()> + Send + 'static, produce: F) -> Body
 where
     F: FnOnce(tokio::sync::mpsc::Sender<Bytes>) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(2);
-    tokio::spawn(produce(tx));
+    let produced = produce(tx);
+    tokio::spawn(async move {
+        tokio::select! {
+            () = produced => {}
+            () = stopped => {}
+        }
+    });
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv()
             .await
@@ -515,7 +541,7 @@ async fn screenshot(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = authenticate(&state, &headers, &query, READ).await {
+    if let Err(response) = admit(&state, &headers, &query, READ).await {
         return response;
     }
     let Some(device) = query.get("device") else {
@@ -534,15 +560,151 @@ async fn screenshot(
     }
 }
 
+/// A hub answer: data for this origin's own pages only, never a page itself.
+fn hub_json(status: StatusCode, body: Value) -> Response {
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, "no-store, no-transform"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; sandbox",
+            ),
+        ],
+        axum::Json(body),
+    )
+        .into_response()
+}
+
+async fn apple_accessibility(
+    State(state): State<SharedState>,
+    Path(device): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = admit(&state, &headers, &query, READ).await {
+        return response;
+    }
+    let (device, backend) = match state.devices.locate(&device).await {
+        Ok(found) => found,
+        Err(error) => return device_error(&error),
+    };
+    match backend
+        .accessibility(&device.id, &crate::time::now_iso())
+        .await
+    {
+        Ok(tree) => hub_json(StatusCode::OK, tree),
+        Err(error) => hub_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "ax_unavailable", "message": error.to_string()}),
+        ),
+    }
+}
+
+/// serve-emu's answer: the value, or its error with a 400.
+async fn emu_answer<Fut>(
+    state: &SharedState,
+    query: &HashMap<String, String>,
+    ask: impl FnOnce(String, Arc<dyn t3_devices::DeviceBackend>) -> Fut,
+) -> Response
+where
+    Fut: Future<Output = Result<Value, String>>,
+{
+    let Some(device) = query.get("device") else {
+        return (StatusCode::BAD_REQUEST, "device is required").into_response();
+    };
+    let (device, backend) = match state.devices.locate(device).await {
+        Ok(found) => found,
+        Err(error) => return device_error(&error),
+    };
+    match ask(device.id, backend).await {
+        Ok(answer) => hub_json(StatusCode::OK, answer),
+        Err(error) => hub_json(
+            StatusCode::BAD_REQUEST,
+            json!({"ok": false, "error": error}),
+        ),
+    }
+}
+
+async fn android_accessibility(
+    State(state): State<SharedState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = admit(&state, &headers, &query, READ).await {
+        return response;
+    }
+    emu_answer(&state, &query, async |device, backend| {
+        let at = crate::time::now_iso();
+        let answer = backend.accessibility(&device, &at).await;
+        answer.map_err(|error| error.to_string())
+    })
+    .await
+}
+
+async fn read_fold(
+    State(state): State<SharedState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = admit(&state, &headers, &query, READ).await {
+        return response;
+    }
+    emu_answer(&state, &query, async |device, backend| {
+        let fold = backend.fold(&device, None).await;
+        fold.map(|fold| json!({"ok": true, "fold": fold}))
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+/// `parseFoldRequest`, for the postures the panel's buttons send. An exact `hingeAngle`, which no
+/// T3 client sends, is refused.
+fn fold_request(body: &[u8]) -> Result<t3_devices::FoldPosture, String> {
+    let body: Value =
+        serde_json::from_slice(body).map_err(|_| "request body is not valid JSON".to_owned())?;
+    let Some(body) = body.as_object() else {
+        return Err("fold payload must be an object".into());
+    };
+    if body.contains_key("hingeAngle") {
+        return Err("This server sets a posture only, not a hinge angle".into());
+    }
+    match body.get("posture").and_then(Value::as_str) {
+        Some("closed") => Ok(t3_devices::FoldPosture::Closed),
+        Some("opened") => Ok(t3_devices::FoldPosture::Opened),
+        _ => Err("posture must be closed or opened".into()),
+    }
+}
+
+async fn set_fold(
+    State(state): State<SharedState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = admit(&state, &headers, &query, OPERATE).await {
+        return response;
+    }
+    emu_answer(&state, &query, async |device, backend| {
+        let posture = fold_request(&body)?;
+        let fold = backend.fold(&device, Some(posture)).await;
+        fold.map(|fold| json!({"ok": true, "fold": fold}))
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
 async fn input_socket(
     State(state): State<SharedState>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    if let Err(response) = authenticate(&state, &headers, &query, OPERATE).await {
-        return response;
-    }
+    let session = match admit(&state, &headers, &query, OPERATE).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
     let Some(device) = query.get("device").cloned() else {
         return (StatusCode::BAD_REQUEST, "device is required").into_response();
     };
@@ -555,18 +717,28 @@ async fn input_socket(
         Err(error) => return device_error(&error),
     };
     let unavailable = state.devices.input_unavailable(summary.platform);
+    let stopped = closing(&state, session);
     upgrade.on_upgrade(move |socket| async move {
-        input_connection(socket, state, summary.id, backend, queue, unavailable).await;
+        tokio::select! {
+            () = input_connection(socket, state, summary.id, backend, queue, unavailable) => {}
+            () = stopped => {}
+        }
     })
 }
 
-/// The 0x82 screen config: the screen's size in its current orientation.
-fn screen_config(width: u32, height: u32, unavailable: bool) -> Value {
-    let mut config = json!({
-        "width": width,
-        "height": height,
-        "orientation": if width > height { "landscape_left" } else { "portrait" },
-    });
+/// The 0x82 screen config: the screen's size, and the orientation `turned` to if the client asked
+/// for one. An Apple framebuffer can stay portrait while the device is on its side; the panel
+/// turns such a picture by the orientation.
+fn screen_config(width: u32, height: u32, turned: Option<&str>, unavailable: bool) -> Value {
+    let landscape = width > height;
+    let orientation = turned
+        .filter(|turned| !landscape || turned.starts_with("landscape"))
+        .unwrap_or(if landscape {
+            "landscape_left"
+        } else {
+            "portrait"
+        });
+    let mut config = json!({"width": width, "height": height, "orientation": orientation});
     if unavailable {
         config["inputUnavailable"] = json!(true);
     }
@@ -600,7 +772,8 @@ async fn input_connection(
     let (mut sink, mut stream) = socket.split();
     let (width, height) = backend.display_size(&device).await.unwrap_or((0, 0));
     if width > 0 && height > 0 {
-        let config = screen_config(width, height, unavailable.is_some());
+        let turned = state.devices.turned(&device);
+        let config = screen_config(width, height, turned.as_deref(), unavailable.is_some());
         let _ = sink.send(tagged(TAG_SCREEN_CONFIG, &config)).await;
     }
     let _ = sink
@@ -627,7 +800,9 @@ async fn input_connection(
                     landscape = now;
                     queue.resized();
                     if let Ok((width, height)) = backend.display_size(&device).await {
-                        let config = screen_config(width, height, unavailable.is_some());
+                        let turned = state.devices.turned(&device);
+                        let config =
+                            screen_config(width, height, turned.as_deref(), unavailable.is_some());
                         if sink.send(tagged(TAG_SCREEN_CONFIG, &config)).await.is_err() {
                             return;
                         }
@@ -650,10 +825,38 @@ async fn input_connection(
         if unavailable.is_some() {
             continue;
         }
+        if let Some(orientation) = parse_orientation(&bytes) {
+            if let Err(error) = backend.orient(&device, &orientation).await {
+                eprintln!("t3-server: rotate {device}: {error}");
+                continue;
+            }
+            state.devices.set_turned(&device, orientation.clone());
+            queue.resized();
+            if let Ok((width, height)) = backend.display_size(&device).await {
+                let config = screen_config(width, height, Some(&orientation), false);
+                if sink.send(tagged(TAG_SCREEN_CONFIG, &config)).await.is_err() {
+                    return;
+                }
+            }
+            continue;
+        }
         if let Some(gesture) = parse_gesture(&bytes) {
             queue.send(gesture);
         }
     }
+}
+
+fn parse_orientation(bytes: &[u8]) -> Option<String> {
+    let payload: Value = serde_json::from_slice(bytes.strip_prefix(&[TAG_ORIENTATION])?).ok()?;
+    let orientation = payload.get("orientation")?.as_str()?;
+    [
+        "portrait",
+        "landscape_left",
+        "portrait_upside_down",
+        "landscape_right",
+    ]
+    .contains(&orientation)
+    .then(|| orientation.to_owned())
 }
 
 fn parse_gesture(bytes: &[u8]) -> Option<Gesture> {
@@ -722,11 +925,18 @@ mod tests {
     #[test]
     fn screen_config_follows_rotation() {
         assert_eq!(
-            screen_config(2400, 1080, false),
+            screen_config(2400, 1080, None, false),
             json!({"width": 2400, "height": 1080, "orientation": "landscape_left"})
         );
-        assert_eq!(screen_config(1080, 2400, true)["orientation"], "portrait");
-        assert_eq!(screen_config(1080, 2400, true)["inputUnavailable"], true);
+        assert_eq!(
+            screen_config(1080, 2400, None, true),
+            json!({"width": 1080, "height": 2400, "orientation": "portrait", "inputUnavailable": true})
+        );
+        // An Apple framebuffer that stays portrait is turned by the panel; a turn back by hand is
+        // believed over the last request.
+        let turned = |w, h, to| screen_config(w, h, Some(to), false)["orientation"].clone();
+        assert_eq!(turned(1080, 2400, "landscape_right"), "landscape_right");
+        assert_eq!(turned(2400, 1080, "portrait"), "landscape_left");
         let frame = |w, h| super::super::live::LiveState {
             frame: Some(Arc::new(super::super::LiveFrame::new(
                 w,

@@ -17,9 +17,8 @@ fn invalid(message: &str) -> Value {
     failure("invalid_request", message)
 }
 
-/// `scheduledTaskSummary`. No server here hands out a webhook URL (no T3 Connect relay), so
-/// `mayRun` never adds one.
-fn summary(task: &Value, with_prompt: bool) -> Value {
+/// `scheduledTaskSummary`.
+fn summary(task: &Value, with_prompt: bool, may_run: bool) -> Value {
     let mut out = Map::new();
     out.insert("scheduledTaskId".into(), task["id"].clone());
     out.insert("title".into(), task["title"].clone());
@@ -36,6 +35,13 @@ fn summary(task: &Value, with_prompt: bool) -> Value {
     out.insert("schedule".into(), task["schedule"].clone());
     out.insert("nextRunAt".into(), task["nextRunAt"].clone());
     out.insert("lastRunStatus".into(), task["lastRunStatus"].clone());
+    let blocked = task.get("blockedByPolicy").filter(|b| b.is_string());
+    if may_run
+        && blocked.is_none()
+        && let Some(url) = task["webhook"]["url"].as_str()
+    {
+        out.insert("webhookUrl".into(), json!(url));
+    }
     if let Some(webhook) = task.get("webhook").filter(|w| w.is_object()) {
         out.insert(
             "webhookSignature".into(),
@@ -45,6 +51,9 @@ fn summary(task: &Value, with_prompt: bool) -> Value {
                 "none"
             }),
         );
+    }
+    if let Some(blocked) = blocked {
+        out.insert("blockedByPolicy".into(), blocked.clone());
     }
     Value::Object(out)
 }
@@ -252,8 +261,9 @@ pub async fn schedule(state: &SharedState, caller: &Caller, args: &Value) -> Too
 }
 
 async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    // `startsThreads`, refused for linked callers (none reach this server).
-    access::writing_caller(state, caller).await?;
+    // `startsThreads`: a run starts long after its caller, with nothing to carry a link.
+    let writer = access::writing_caller(state, caller).await?;
+    access::assert_not_linked(caller, &writer, "schedule tasks in this environment")?;
     let (Some(prompt), Some(schedule)) = (str_field(args, "prompt"), schedule_arg(args)) else {
         return Err(invalid(
             "A new scheduled task needs `prompt` and `schedule`.",
@@ -365,14 +375,15 @@ async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolResul
                 &format!("Could not schedule task: {}", e.message),
             )
         })?;
-    ok(summary(&task, true))
+    // `summarizeScheduledTask`: only a caller that may start the task's runs gets its URL.
+    let may_run = access::refuse_read_only_client(caller).is_ok()
+        && access::assert_live_caller(caller, &context).is_ok()
+        && require_within_limits(state, &task, &context).await.is_ok();
+    ok(summary(&task, true, may_run))
 }
 
 async fn update(state: &SharedState, caller: &Caller, id: &str, args: &Value) -> ToolResult {
-    // `writes`: an orchestrating, live caller.
-    access::refuse_read_only_client(caller)?;
-    let context = access::read_caller(state, caller).await?;
-    access::assert_live_caller(caller, &context)?;
+    let context = super::writes::threadless_writer(state, caller).await?;
     let existing = load_task(state, id, &context).await?;
     let project_id = str_field(&existing, "projectId")
         .unwrap_or_default()
@@ -462,7 +473,7 @@ async fn update(state: &SharedState, caller: &Caller, id: &str, args: &Value) ->
                 &format!("Could not update scheduled task: {}", e.message),
             )
         })?;
-    ok(summary(&task, true))
+    ok(summary(&task, true, false))
 }
 
 /// `list_scheduled_tasks`.
@@ -488,16 +499,14 @@ pub async fn list(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
                 .is_none_or(|project| task["projectId"] == project)
                 && id.is_none_or(|id| task["id"] == id)
         })
-        .map(|task| summary(task, id.is_some()))
+        .map(|task| summary(task, id.is_some(), false))
         .collect();
     ok(json!({"tasks": rows}))
 }
 
 /// `delete_scheduled_task`.
 pub async fn delete(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    access::refuse_read_only_client(caller)?;
-    let context = access::read_caller(state, caller).await?;
-    access::assert_live_caller(caller, &context)?;
+    let context = super::writes::threadless_writer(state, caller).await?;
     let id = str_field(args, "scheduledTaskId").unwrap_or_default();
     let existing = load_task(state, id, &context).await?;
     live_for_other_project(

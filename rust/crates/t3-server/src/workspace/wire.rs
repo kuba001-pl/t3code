@@ -53,6 +53,26 @@ pub fn io_defect(error: &std::io::Error, syscall: &str, path: &str) -> Value {
     json!({"name": "Error", "message": node_io_message(error, syscall, path)})
 }
 
+/// An `effect/FileSystem` failure as a `Defect`: `PlatformError` around Node's own error.
+pub fn platform_defect(error: &std::io::Error, method: &str, syscall: &str, path: &str) -> Value {
+    let reason = match errno_code(error) {
+        Some("ENOENT") => "NotFound",
+        Some("EACCES" | "EPERM") => "PermissionDenied",
+        Some("EEXIST") => "AlreadyExists",
+        Some("EISDIR" | "ENOTDIR") => "BadResource",
+        Some("EBUSY") => "Busy",
+        _ => "Unknown",
+    };
+    json!({
+        "name": "PlatformError",
+        "message": format!("{reason}: FileSystem.{method} ({path})"),
+        "cause": {
+            "name": "Error",
+            "message": node_io_message(error, syscall, path),
+        },
+    })
+}
+
 /// A plain `Error` defect.
 pub fn error_defect(message: impl Into<String>) -> Value {
     json!({"name": "Error", "message": message.into()})
@@ -109,8 +129,7 @@ pub fn non_blank<'a>(payload: &'a Value, key: &str) -> Result<&'a str, Reply> {
     let value = str_field(payload, key)?;
     if value.trim().is_empty() {
         return Err(die(format!(
-            "Expected a value with a length of at least 1, got \"{}\"\n  at [\"{key}\"]",
-            value.trim()
+            "Expected a non-blank string\n  at [\"{key}\"]"
         )));
     }
     Ok(value)

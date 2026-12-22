@@ -2,8 +2,8 @@
 //! defaults under the sparse `settings.json`), updates that persist credentials to the secret
 //! store and write the sparse file atomically, and a change feed for `subscribeServerConfig`.
 //!
-//! Not ported: managed policies (the server refuses to start under one), load-time migrations of
-//! legacy provider settings, and the file watcher (edits by another process show on next read).
+//! Not ported: load-time migrations of legacy provider settings, and the file watcher (edits by
+//! another process show on next read).
 
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -11,6 +11,8 @@ use std::sync::LazyLock;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, broadcast};
 
+use super::managed_policy;
+use super::managed_providers::Refused;
 use super::settings_patch;
 use super::settings_secrets::{self, Change};
 use crate::secrets::SecretStore;
@@ -62,7 +64,7 @@ const LEGACY_PROJECT_KEYS: &[&str] = &[
 ];
 
 /// Keys written whole when they differ from the default (`ATOMIC_SETTINGS_KEYS`).
-fn is_atomic(key: &str) -> bool {
+pub(super) fn is_atomic(key: &str) -> bool {
     matches!(
         key,
         "backgroundActivity"
@@ -203,14 +205,22 @@ fn text_generation_model(driver: &str) -> &'static str {
 
 /// `resolveTextGenerationProvider`: a disabled text generation provider falls back to the first
 /// enabled default instance (then configured instances) of a text-capable driver.
-fn resolve_text_generation(settings: &mut Map<String, Value>) {
+pub fn resolve_text_generation(settings: &mut Map<String, Value>) {
+    let allowed = |settings: &Map<String, Value>, instance_id: &str| {
+        let driver = settings
+            .get("providerInstances")
+            .and_then(|instances| instances.get(instance_id))
+            .and_then(|instance| instance["driver"].as_str())
+            .unwrap_or(instance_id);
+        managed_policy::driver_allowed(driver)
+    };
     let instance_id = settings
         .get("textGenerationModelSelection")
         .and_then(|s| s.get("instanceId"))
         .and_then(Value::as_str)
         .unwrap_or("codex")
         .to_owned();
-    if enabled_instance(settings, &instance_id) {
+    if enabled_instance(settings, &instance_id) && allowed(settings, &instance_id) {
         return;
     }
     const DRIVERS: [&str; 7] = [
@@ -244,7 +254,7 @@ fn resolve_text_generation(settings: &mut Map<String, Value>) {
         if configured_driver.is_some_and(|d| d != driver) {
             continue;
         }
-        if enabled_instance(settings, &id) {
+        if enabled_instance(settings, &id) && allowed(settings, &id) {
             settings.insert(
                 "textGenerationModelSelection".into(),
                 json!({"instanceId": id, "model": text_generation_model(&driver)}),
@@ -280,7 +290,11 @@ fn migrate_provider_display_names(settings: &mut Map<String, Value>) {
 pub struct SettingsError {
     pub operation: &'static str,
     pub provider_instance_id: Option<String>,
-    pub cause: Option<String>,
+    pub cause: Option<Box<str>>,
+    /// The policy's refusal: the locked setting, or the provider's label, and who manages it.
+    pub managed_setting: Option<String>,
+    pub provider_label: Option<String>,
+    pub managed_by: Option<Box<str>>,
 }
 
 impl SettingsError {
@@ -289,6 +303,28 @@ impl SettingsError {
             operation,
             provider_instance_id: None,
             cause: None,
+            managed_setting: None,
+            provider_label: None,
+            managed_by: None,
+        }
+    }
+
+    /// A write the managed policy refuses.
+    fn refused(refusal: Refused, organization: &str) -> Self {
+        let refused = match refusal {
+            Refused::Locked { path } => Self {
+                managed_setting: Some(path),
+                ..Self::new("write-managed-setting")
+            },
+            Refused::Disallowed { instance_id, label } => Self {
+                provider_instance_id: Some(instance_id),
+                provider_label: Some(label),
+                ..Self::new("use-disallowed-provider")
+            },
+        };
+        Self {
+            managed_by: Some(organization.into()),
+            ..refused
         }
     }
 
@@ -305,6 +341,15 @@ impl SettingsError {
         if let Some(cause) = &self.cause {
             error["cause"] = json!({"name": "Error", "message": cause});
         }
+        for (key, value) in [
+            ("managedSetting", self.managed_setting.as_deref()),
+            ("providerLabel", self.provider_label.as_deref()),
+            ("managedBy", self.managed_by.as_deref()),
+        ] {
+            if let Some(value) = value {
+                error[key] = json!(value);
+            }
+        }
         error
     }
 }
@@ -319,6 +364,8 @@ pub struct SettingsStore {
     database: Option<PathBuf>,
     lock: Mutex<()>,
     changes: broadcast::Sender<Map<String, Value>>,
+    /// The settings subscribers last heard of.
+    published: std::sync::Mutex<Option<Map<String, Value>>>,
 }
 
 /// A `projection_projects` row's legacy per-project settings (`LegacyProjectSettingsRow`).
@@ -495,6 +542,7 @@ impl SettingsStore {
             database: None,
             lock: Mutex::new(()),
             changes: broadcast::channel(16).0,
+            published: std::sync::Mutex::default(),
         }
     }
 
@@ -520,7 +568,7 @@ impl SettingsStore {
             return Ok(settings);
         }
         let rows = read_legacy_project_rows(database).map_err(|error| SettingsError {
-            cause: Some(error.to_string()),
+            cause: Some(error.to_string().into()),
             ..SettingsError::new("read-project-settings")
         })?;
         if fold_legacy_project_settings(&mut settings, &stored, &rows) {
@@ -592,18 +640,25 @@ impl SettingsStore {
     }
 
     fn write_file(&self, settings: &Map<String, Value>) -> Result<(), SettingsError> {
-        let stripped = strip_for_file(
+        let managed = managed_policy::current().map(|policy| &policy.settings);
+        let built_in = managed.map_or_else(defaults, |managed| &managed.built_in);
+        let mut stripped = strip_for_file(
             &Value::Object(settings.clone()),
-            Some(&Value::Object(defaults().clone())),
+            Some(&Value::Object(built_in.clone())),
             true,
         )
         .unwrap_or_else(|| json!({}));
+        if let Some(managed) = managed {
+            managed.keep_stored(&mut stripped, settings, || {
+                self.read_file().ok().map(Value::Object)
+            });
+        }
         let text = format!(
             "{}\n",
             serde_json::to_string_pretty(&stripped).expect("settings encode")
         );
         write_atomically(&self.path, &text).map_err(|error| SettingsError {
-            cause: Some(error.to_string()),
+            cause: Some(error.to_string().into()),
             ..SettingsError::new("write-file")
         })
     }
@@ -615,13 +670,13 @@ impl SettingsStore {
                 Ok(Value::Object(map)) => Ok(map),
                 Ok(_) => Ok(Map::new()),
                 Err(error) => Err(SettingsError {
-                    cause: Some(error.to_string()),
+                    cause: Some(error.to_string().into()),
                     ..SettingsError::new("read-file")
                 }),
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
             Err(error) => Err(SettingsError {
-                cause: Some(error.to_string()),
+                cause: Some(error.to_string().into()),
                 ..SettingsError::new("read-file")
             }),
         }
@@ -629,6 +684,10 @@ impl SettingsStore {
 
     /// Stored settings with defaults under them, normalized (no fallback resolution).
     fn decode(stored: &Map<String, Value>) -> Map<String, Value> {
+        let mut stored = stored.clone();
+        if let Some(policy) = managed_policy::current() {
+            policy.settings.with_defaults(&mut stored);
+        }
         let mut merged = settings_patch::deep_merge(
             &Value::Object(defaults().clone()),
             &Value::Object(stored.clone()),
@@ -652,8 +711,8 @@ impl SettingsStore {
     /// The effective full settings (`getSettings`), credentials still as stored markers.
     pub fn get(&self) -> Map<String, Value> {
         let mut settings = Self::decode(&self.read_file().unwrap_or_default());
+        managed_policy::apply_to(&mut settings);
         resolve_text_generation(&mut settings);
-        super::managed_policy::apply_limits(&mut settings);
         settings
     }
 
@@ -704,7 +763,7 @@ impl SettingsStore {
                 continue;
             };
             return Err(SettingsError {
-                cause: Some(problem),
+                cause: Some(problem.into()),
                 ..SettingsError::new("write-secret-provider")
             });
         }
@@ -738,6 +797,15 @@ impl SettingsStore {
         settings_secrets::with_echoed_references(&current, &mut updated);
         updated = in_schema_order(updated);
         settings_patch::normalize(&mut updated);
+        // Vetted before secrets: a variable the policy hides from clients is not one they removed.
+        if let Some(policy) = managed_policy::current() {
+            updated = policy
+                .settings
+                .vet_write(&current, updated, patch)
+                .map_err(|path| Refused::Locked { path })
+                .and_then(|updated| policy.providers.vet_write(&current, updated))
+                .map_err(|refusal| SettingsError::refused(refusal, policy.organization()))?;
+        }
         let (mut next, changes) = settings_secrets::plan(&current, &updated);
         settings_patch::normalize(&mut next);
         let rollback = self.apply_secret_changes(&changes)?;
@@ -746,9 +814,56 @@ impl SettingsStore {
             return Err(error);
         }
         let mut effective = next;
+        managed_policy::apply_to(&mut effective);
         resolve_text_generation(&mut effective);
-        let _ = self.changes.send(effective.clone());
+        self.publish(&effective);
         Ok(effective)
+    }
+
+    fn publish(&self, settings: &Map<String, Value>) {
+        let mut published = self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *published = Some(settings.clone());
+        let _ = self.changes.send(settings.clone());
+    }
+
+    /// Tells subscribers about edits other programs make to the settings file. Checks its times
+    /// each second rather than watching the folder, where the database writes all the time. A
+    /// file that is unreadable, or half written, changes nothing until it parses again.
+    pub async fn watch_file(&self) {
+        let stamp = || {
+            let file = std::fs::metadata(&self.path).ok()?;
+            Some((file.modified().ok()?, file.len()))
+        };
+        let mut seen = stamp();
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(|| self.get());
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let now = stamp();
+            if now == seen {
+                continue;
+            }
+            let _guard = self.lock.lock().await;
+            if self.read_file().is_err() {
+                continue;
+            }
+            seen = now;
+            let settings = self.get();
+            let known = self
+                .published
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                == Some(&settings);
+            if !known {
+                self.publish(&settings);
+            }
+        }
     }
 
     fn apply_secret_changes(&self, changes: &[Change]) -> Result<Rollback, SettingsError> {
@@ -773,7 +888,7 @@ impl SettingsStore {
             if let Err(error) = outcome {
                 self.rollback(applied);
                 return Err(SettingsError {
-                    cause: Some(error.to_string()),
+                    cause: Some(error.to_string().into()),
                     ..SettingsError::new(if result.is_some() {
                         "write-secret"
                     } else {

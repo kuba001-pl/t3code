@@ -1206,6 +1206,7 @@ fn stop_for_queued_command(
         thread_id,
         Some(target_run_id),
         Some(reason),
+        false,
     ) {
         plan.effects
             .retain(|effect| effect.request["type"] != json!("delegated-tasks.stop"));

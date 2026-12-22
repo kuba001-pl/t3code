@@ -136,8 +136,18 @@ fn resolve_host(args: &Value) -> Result<(), Value> {
     }
 }
 
+fn require_support(state: &SharedState) -> Result<(), Value> {
+    if state.devices.device_settings().enabled {
+        return Ok(());
+    }
+    Err(unavailable(
+        "Device support is off. Ask the user to enable it in the Device panel before installing or starting device tools.",
+    ))
+}
+
 async fn list(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     let thread = require_device(caller)?;
+    require_support(state)?;
     resolve_host(args)?;
     let devices = &state.devices;
     devices.ensure_listed().await;
@@ -206,12 +216,19 @@ async fn pick(state: &SharedState, args: &Value) -> Result<DeviceSummary, Value>
 
 async fn open(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     let thread = require_device(caller)?;
+    require_support(state)?;
     resolve_host(args)?;
     let devices = &state.devices;
     devices.ensure_listed().await;
     let target = pick(state, args).await?;
+    // Agent access is checked again here: it can be turned off while a session runs.
+    if !devices.device_settings().agent_access || !devices.hub_running() {
+        return Err(unavailable(
+            "Agent device access requires enabled device support, agent access, and an available simulator platform on this host.",
+        ));
+    }
     let session = devices
-        .open(thread, &target.id, true)
+        .open(thread, &target.id, None, true)
         .await
         .map_err(|e| e.wire())?;
     let (device, _) = devices

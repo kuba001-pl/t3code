@@ -4,13 +4,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 
 use super::parse::{
-    self, Owner, Server, Snapshot, has_devtools_port_argument, js_trim, local_server_key,
+    self, Owner, Server, Snapshot, Terminal, has_devtools_port_argument, js_trim, local_server_key,
     normalize_configured_urls, parse_lsof_output, parse_proc_environ_thread, parse_proc_net_tcp,
     parse_proc_stat, project, servers_equal, url_port, web_probe_cache_key,
 };
@@ -27,6 +27,8 @@ const WEB_PROBE_CACHE_TTL_MS: i64 = 15_000;
 const WEB_PROBE_CONCURRENCY: usize = 16;
 const PS_TIMEOUT: Duration = Duration::from_secs(5);
 const PS_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const STOP_GRACE: Duration = Duration::from_secs(3);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// A listener with an agent thread in its environment; `is_agent_cli` marks the CLI's own ports.
 #[derive(Clone, Debug)]
@@ -54,10 +56,16 @@ struct Caches {
     /// An agent that exited, or a cache cleared with a marked listener, owes one listener read.
     /// So does startup, for agents that ran before a restart.
     agent_scan_pending: bool,
+    /// The last scan ran beside a live provider session, whose end owes one more read.
+    agents_ran: bool,
 }
 
 /// Each listening socket's inode and its holder's pid and process name, in discovery order.
 type SocketOwners = Vec<(String, (u32, Option<String>))>;
+
+/// `trackAgent`'s count: whether a provider session is live.
+pub type AgentsRunning =
+    Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, bool> + Send + Sync>;
 
 type Notify = mpsc::UnboundedSender<Vec<Server>>;
 
@@ -73,6 +81,8 @@ struct State {
     retain_count: usize,
     /// Bumped on each idle-to-retained transition so only the latest poll loop keeps running.
     generation: u64,
+    /// Each terminal's processes while it runs a command.
+    terminals: HashMap<(String, String), Vec<u32>>,
 }
 
 pub struct Scanner {
@@ -81,6 +91,7 @@ pub struct Scanner {
     next_listener: AtomicU64,
     listener_discovery: bool,
     http: reqwest::Client,
+    agents_running: OnceLock<AgentsRunning>,
 }
 
 struct ScanResult {
@@ -102,7 +113,43 @@ impl Scanner {
                 .timeout(WEB_PROBE_TIMEOUT)
                 .build()
                 .expect("http client"),
+            agents_running: OnceLock::new(),
         }
+    }
+
+    pub fn set_agents_running(&self, agents_running: AgentsRunning) {
+        let _ = self.agents_running.set(agents_running);
+    }
+
+    /// `registerTerminalProcesses`: no processes drops the terminal.
+    pub fn register_terminal(&self, thread_id: &str, terminal_id: &str, processes: Vec<u32>) {
+        let key = (thread_id.to_owned(), terminal_id.to_owned());
+        let mut state = self.state.lock().expect("scanner state");
+        if processes.is_empty() {
+            state.terminals.remove(&key);
+        } else {
+            state.terminals.insert(key, processes);
+        }
+    }
+
+    fn terminal_owners(&self) -> HashMap<u32, Owner> {
+        let state = self.state.lock().expect("scanner state");
+        let mut owners = HashMap::new();
+        for ((thread_id, terminal_id), processes) in &state.terminals {
+            for pid in processes {
+                owners.insert(
+                    *pid,
+                    Owner {
+                        terminal: Some(Terminal {
+                            thread_id: thread_id.clone(),
+                            terminal_id: terminal_id.clone(),
+                        }),
+                        agent: None,
+                    },
+                );
+            }
+        }
+        owners
     }
 
     /// `scan`: one caller's view of a fresh scan.
@@ -123,14 +170,24 @@ impl Scanner {
         }
         // A server an agent started can outlive the agent, so listeners are read while the last
         // scan still found one.
-        let agents_possible =
-            caches.agent_scan_pending || caches.agent_threads.values().any(Option::is_some);
-        if configured_urls.is_empty() && !agents_possible {
+        let agents_running = match self.agents_running.get() {
+            Some(running) => running().await,
+            None => false,
+        };
+        if caches.agents_ran && !agents_running {
+            caches.agent_scan_pending = true;
+        }
+        caches.agents_ran = agents_running;
+        let agents_possible = agents_running
+            || caches.agent_scan_pending
+            || caches.agent_threads.values().any(Option::is_some);
+        let terminals = self.terminal_owners();
+        if terminals.is_empty() && configured_urls.is_empty() && !agents_possible {
             return Snapshot::default();
         }
         let mut owned = std::mem::take(caches);
         let (owned, result) = tokio::task::spawn_blocking(move || {
-            let result = scan_unix_listeners(&mut owned, agents_possible);
+            let result = scan_unix_listeners(&mut owned, agents_possible, &terminals);
             (owned, result)
         })
         .await
@@ -297,6 +354,157 @@ impl Scanner {
     }
 }
 
+/// Why `stopServer` refused; the wire's `reason`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StopError {
+    NotFound,
+    SharedGroup,
+    Unsupported,
+    SignalFailed(Option<String>),
+}
+
+impl Scanner {
+    /// `stopServer`: SIGTERM, then SIGKILL, for the job behind a listed server.
+    pub async fn stop_server(&self, pid: u32, port: u16) -> Result<(), StopError> {
+        self.signal_until_stopped(pid, port).await?;
+        // Subscribers see the server leave now rather than on the next poll.
+        if self.state.lock().expect("scanner state").retain_count > 0 {
+            self.poll_tick().await;
+        }
+        Ok(())
+    }
+
+    async fn signal_until_stopped(&self, pid: u32, port: u16) -> Result<(), StopError> {
+        if cfg!(windows) {
+            return Err(StopError::Unsupported);
+        }
+        {
+            // A socket can outlive its cached owner, and the pid comes from a client, so both
+            // are read again before a signal is sent.
+            let mut caches = self.caches.lock().await;
+            caches.socket_owners.retain(|(_, (owner, _))| *owner != pid);
+            caches.agent_threads.remove(&pid);
+            caches.agent_scan_pending = true;
+        }
+        let listed = self
+            .scan(&[])
+            .await
+            .iter()
+            .any(|server| server.pid == Some(pid) && server.port == port && server.is_owned());
+        if !listed {
+            return Err(StopError::NotFound);
+        }
+        let table = read_group_table().await?;
+        let pid = i64::from(pid);
+        if !table.contains_key(&pid) {
+            return Ok(());
+        }
+        let group = stoppable_process_group(&table, pid, i64::from(std::process::id()))
+            .ok_or(StopError::SharedGroup)?;
+        if !signal_group(group, rustix::process::Signal::TERM)? {
+            return Ok(());
+        }
+        // While one of the group's original members is still in it, the group has not been
+        // reused, so SIGKILL goes only to the job that ignored SIGTERM.
+        let members: Vec<i64> = table
+            .iter()
+            .filter(|(_, row)| row.group == group)
+            .map(|(pid, _)| *pid)
+            .collect();
+        let deadline = tokio::time::Instant::now() + STOP_GRACE;
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(STOP_POLL_INTERVAL).await;
+            let running = read_group_table().await.is_ok_and(|current| {
+                members
+                    .iter()
+                    .any(|pid| current.get(pid).is_some_and(|row| row.group == group))
+            });
+            if !running {
+                return Ok(());
+            }
+        }
+        signal_group(group, rustix::process::Signal::KILL)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GroupRow {
+    parent: i64,
+    group: i64,
+}
+
+/// Fails when `ps` does, so an empty table never reads as every process having exited.
+async fn read_group_table() -> Result<HashMap<i64, GroupRow>, StopError> {
+    let run = tokio::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid="])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(PS_TIMEOUT, run)
+        .await
+        .map_err(|_| StopError::SignalFailed(Some("ps timed out".into())))?
+        .map_err(|error| StopError::SignalFailed(Some(error.to_string())))?;
+    if !output.status.success() || output.stdout.len() > PS_MAX_OUTPUT_BYTES {
+        return Err(StopError::SignalFailed(None));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().map(str::parse::<i64>);
+            let (Some(Ok(pid)), Some(Ok(parent)), Some(Ok(group))) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return None;
+            };
+            Some((pid, GroupRow { parent, group }))
+        })
+        .collect())
+}
+
+/// `stoppableProcessGroup`: `None` when the group also holds this server, one of its ancestors,
+/// or a direct child of it (agent CLIs and terminal shells).
+fn stoppable_process_group(table: &HashMap<i64, GroupRow>, pid: i64, server: i64) -> Option<i64> {
+    let group = table.get(&pid)?.group;
+    if group <= 1 {
+        return None;
+    }
+    let mut guarded = HashSet::from([server]);
+    let mut parent = table.get(&server).map(|row| row.parent);
+    while let Some(ancestor) = parent.filter(|pid| *pid > 1) {
+        if !guarded.insert(ancestor) {
+            break;
+        }
+        parent = table.get(&ancestor).map(|row| row.parent);
+    }
+    let shared = table
+        .iter()
+        .any(|(pid, row)| row.group == group && (guarded.contains(pid) || row.parent == server));
+    (!shared).then_some(group)
+}
+
+/// False when the whole group already exited.
+fn signal_group(group: i64, signal: rustix::process::Signal) -> Result<bool, StopError> {
+    let Some(group) = i32::try_from(group)
+        .ok()
+        .filter(|group| *group > 1)
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return Ok(false);
+    };
+    match rustix::process::kill_process_group(group, signal) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::SRCH) => Ok(false),
+        Err(error) => Err(StopError::SignalFailed(Some(
+            if error == rustix::io::Errno::PERM {
+                "kill EPERM".into()
+            } else {
+                error.to_string()
+            },
+        ))),
+    }
+}
+
 fn clear_owner_caches(caches: &mut Caches) {
     caches.socket_owners.clear();
     caches.socket_owner_misses.clear();
@@ -397,8 +605,12 @@ fn read_string(path: &str) -> std::io::Result<String> {
 }
 
 /// `scanUnixListeners`: `/proc` first, then `lsof`; with lsof missing, a bounded `/proc` walk.
-fn scan_unix_listeners(caches: &mut Caches, agents_possible: bool) -> ScanResult {
-    if let Some(result) = scan_proc_listeners(caches, agents_possible) {
+fn scan_unix_listeners(
+    caches: &mut Caches,
+    agents_possible: bool,
+    terminals: &HashMap<u32, Owner>,
+) -> ScanResult {
+    if let Some(result) = scan_proc_listeners(caches, agents_possible, terminals) {
         return result;
     }
     if caches.lsof_missing {
@@ -411,42 +623,55 @@ fn scan_unix_listeners(caches: &mut Caches, agents_possible: bool) -> ScanResult
         LSOF_MAX_OUTPUT_BYTES,
     ) {
         Ok(stdout) => {
-            let owners = resolve_owners(caches, agents_possible, &parse::lsof_process_ids(&stdout));
+            let owners = resolve_owners(
+                caches,
+                agents_possible,
+                terminals,
+                &parse::lsof_process_ids(&stdout),
+            );
             ScanResult {
                 listeners: parse_lsof_output(&stdout, &owners),
             }
         }
         Err(CommandError::NotFound) => {
             caches.lsof_missing = true;
-            scan_proc_listeners(caches, agents_possible).unwrap_or(ScanResult { listeners: vec![] })
+            scan_proc_listeners(caches, agents_possible, terminals)
+                .unwrap_or(ScanResult { listeners: vec![] })
         }
         Err(CommandError::Failed) => ScanResult { listeners: vec![] },
     }
 }
 
-/// `resolveOwners`: terminal owners (none are registered here) plus agent-started listeners.
-fn resolve_owners(caches: &mut Caches, agents_possible: bool, pids: &[u32]) -> HashMap<u32, Owner> {
+/// `resolveOwners`: terminal owners plus agent-started listeners.
+fn resolve_owners(
+    caches: &mut Caches,
+    agents_possible: bool,
+    terminals: &HashMap<u32, Owner>,
+    pids: &[u32],
+) -> HashMap<u32, Owner> {
+    let mut owners = terminals.clone();
     if !agents_possible {
-        return HashMap::new();
+        return owners;
     }
     // Runs only once a listener snapshot exists, so a failed read leaves the scan pending.
     caches.agent_scan_pending = false;
-    let threads = read_agent_threads(caches, pids);
-    threads
-        .into_iter()
-        .filter_map(|(pid, listener)| {
-            let listener = listener?;
-            (!listener.is_agent_cli).then_some({
-                (
-                    pid,
-                    Owner {
-                        terminal: None,
-                        agent: Some(listener.thread_id),
-                    },
-                )
-            })
-        })
-        .collect()
+    let unowned: Vec<u32> = pids
+        .iter()
+        .copied()
+        .filter(|pid| !terminals.contains_key(pid))
+        .collect();
+    for (pid, listener) in read_agent_threads(caches, &unowned) {
+        if let Some(listener) = listener.filter(|listener| !listener.is_agent_cli) {
+            owners.insert(
+                pid,
+                Owner {
+                    terminal: None,
+                    agent: Some(listener.thread_id),
+                },
+            );
+        }
+    }
+    owners
 }
 
 /// An agent CLI is spawned directly by this server, so its own ports are not servers it started.
@@ -640,7 +865,11 @@ fn find_socket_owners(inodes: &HashSet<String>, lsof_missing: bool) -> Option<So
 }
 
 /// `scanProcListeners`: Linux listeners from `/proc/net/tcp{,6}` with their owning processes.
-fn scan_proc_listeners(caches: &mut Caches, agents_possible: bool) -> Option<ScanResult> {
+fn scan_proc_listeners(
+    caches: &mut Caches,
+    agents_possible: bool,
+    terminals: &HashMap<u32, Owner>,
+) -> Option<ScanResult> {
     if !cfg!(target_os = "linux") {
         return None;
     }
@@ -703,7 +932,7 @@ fn scan_proc_listeners(caches: &mut Caches, agents_possible: bool) -> Option<Sca
             pids.push(*pid);
         }
     }
-    let server_owners = resolve_owners(caches, agents_possible, &pids);
+    let server_owners = resolve_owners(caches, agents_possible, terminals, &pids);
     let mut seen: Vec<Server> = Vec::new();
     for (port, inode) in &listeners {
         let socket_owner = owners

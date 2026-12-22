@@ -4,10 +4,12 @@
 
 pub mod access;
 pub mod agent_mcp;
+mod agent_sessions;
 pub mod agent_tools;
 pub mod assets;
 pub mod background;
 pub mod checks;
+pub mod cleanup;
 pub mod connect_tunnel;
 pub mod host_resources;
 pub mod keybindings;
@@ -15,13 +17,18 @@ pub mod lifecycle;
 pub mod local_servers;
 pub mod login_shell;
 pub mod managed_policy;
+mod managed_providers;
+mod managed_settings;
 pub mod mcp_client_oauth;
 pub mod mcp_gateway;
 pub mod mcp_relay;
+pub mod pressure;
+pub mod preview_tunnel;
 pub mod relay_client;
 pub mod server_icons;
 pub mod settings;
 pub mod settings_patch;
+mod settings_schema;
 pub mod settings_secrets;
 pub mod source_control_discovery;
 pub mod storage;
@@ -29,6 +36,7 @@ pub mod telemetry;
 pub mod tools_list;
 pub mod triage;
 pub mod usage;
+pub mod usage_sources;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -54,12 +62,13 @@ pub struct HostState {
     lifecycle: Vec<Value>,
     preview_themes: Mutex<HashMap<String, Vec<(u64, Value)>>>,
     next_theme: std::sync::atomic::AtomicU64,
-    /// The latest storage cleanup report (`StorageCleanup.reports`).
-    pub cleanup_reports: tokio::sync::watch::Sender<Value>,
-    /// One storage sweep at a time (`makeDrainableWorker`).
-    pub cleanup_sweep: tokio::sync::Mutex<()>,
+    pub cleanup: cleanup::Cleanup,
     /// `{keybindings, issues}` after each keybindings write (`Keybindings.streamChanges`).
     keybinding_changes: tokio::sync::broadcast::Sender<Value>,
+    /// Usage limits from hubs and quota servers.
+    pub usage_sources: usage_sources::Sources,
+    /// The agent sessions the last scan found.
+    agent_sessions: agent_sessions::Cache,
 }
 
 impl HostState {
@@ -72,12 +81,10 @@ impl HostState {
             lifecycle: lifecycle::events(config, environment, &crate::time::now_iso()),
             preview_themes: Mutex::new(HashMap::new()),
             next_theme: std::sync::atomic::AtomicU64::new(0),
-            cleanup_reports: tokio::sync::watch::Sender::new(storage::empty_report(
-                "automatic",
-                &crate::time::now_iso(),
-            )),
-            cleanup_sweep: tokio::sync::Mutex::new(()),
+            cleanup: cleanup::Cleanup::default(),
             keybinding_changes: tokio::sync::broadcast::channel(8).0,
+            usage_sources: usage_sources::Sources::default(),
+            agent_sessions: agent_sessions::Cache::default(),
         }
     }
 
@@ -216,6 +223,7 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
         | "mcpGateway.signIn.complete"
         | "mcpGateway.signOut"
         | "provider.mcpSignIn.start"
+        | "provider.consumeResetCredit"
         | "provider.mcpSignIn.complete" => vec![PROVIDERS_MANAGE],
         "server.prepareTriage" => vec![OPERATE],
         "cloud.getRelayClientStatus" => vec!["relay:read"],
@@ -228,7 +236,8 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
                 vec![OPERATE]
             }
         }
-        "agentFeedback.answerRequest" => vec![OPERATE],
+        "agentFeedback.answerRequest" | "agentSessions.import" => vec![OPERATE],
+        "agentSessions.scan" => vec![READ],
         "threadHandoff.options" => vec![READ],
         // A guest link hands thread access to someone outside, like a pairing link.
         "guestShare.create" => vec![ACCESS_WRITE, READ],
@@ -283,6 +292,8 @@ async fn handle(
             };
             let mut patch = patch.clone();
             settings_patch::decode_mcp_server_names(&mut patch).map_err(die)?;
+            settings_patch::check_usage_limit_sources(&mut patch).map_err(die)?;
+            settings_patch::decode_environment_name(&mut patch).map_err(die)?;
             let mutation = payload.get("providerInstanceMutation");
             match host.settings.update(&patch, mutation).await {
                 Ok(next) => success(settings::update_result(
@@ -396,8 +407,8 @@ async fn handle(
         ),
         "server.getDatabaseStorage" => storage::subscribe_database_storage(state),
         "server.reclaimDatabaseSpace" => fail(storage::reclaim_error(&state.config)),
-        "server.getStorageCleanupReport" => storage::subscribe_cleanup_reports(state),
-        "server.runStorageCleanup" => success(storage::run_cleanup(state).await),
+        "server.getStorageCleanupReport" => cleanup::subscribe_reports(state),
+        "server.runStorageCleanup" => success(cleanup::run_now(state).await),
         "server.upsertKeybinding" | "server.removeKeybinding" => {
             let path = state.config.keybindings_path();
             let result = if tag == "server.upsertKeybinding" {
@@ -426,6 +437,10 @@ async fn handle(
             "_tag": "ServerSelfUpdateError",
             "reason": "This server cannot commit a desktop app update.",
         })),
+        "agentSessions.scan" | "agentSessions.import" => {
+            agent_sessions::dispatch(state, tag, payload).await
+        }
+        "provider.consumeResetCredit" => usage_sources::consume_reset_credit(state, payload).await,
         "secrets.answerRequest" => answer_secret_request(state, payload).await,
         "guestShare.create" => {
             let thread_id = match payload.get("threadId") {
@@ -471,27 +486,16 @@ async fn handle(
     })
 }
 
-/// `subscribeServerConfig`: the snapshot, then provider statuses after each probe round and the
-/// settings after each change (`settingsPatched` for sparse subscribers).
-fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Value) -> Reply {
-    let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let client = session.settings_client;
-    let sparse = payload.get("sparseSettings") == Some(&json!(true))
-        && payload
-            .get("settingsDefaultsDigest")
-            .and_then(Value::as_str)
-            == Some(settings::defaults_digest());
+/// The snapshot event with these redacted settings, `compact` being sparse settings and only the
+/// keybindings that differ from the defaults.
+fn config_snapshot(
+    state: &SharedState,
+    session: &Session,
+    payload: &Value,
+    (sparse, overrides_only): (bool, bool),
+    settings: &Map<String, Value>,
+) -> Value {
     let mut first = server_config::first_event(&state.config_inputs(session), payload);
-    let mut rounds = state.orchestrator.providers.status.subscribe();
-    let mut changes = state.host.settings.subscribe();
-    let config = state.config.clone();
-    let mut last_sent = crate::settings_redaction::redact(&state.host.settings.get(), client);
-    let overrides_only = payload.get("keybindingsOverridesOnly") == Some(&json!(true))
-        && payload
-            .get("keybindingsDefaultsDigest")
-            .and_then(Value::as_str)
-            == Some(keybindings::defaults_digest());
-    let mut keybinding_changes = state.host.keybinding_changes.subscribe();
     let loaded = keybindings::load(&state.config.keybindings_path());
     let compacted = overrides_only
         .then(|| keybindings::extract_overrides(&loaded.keybindings))
@@ -519,33 +523,100 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
         if sparse {
             snapshot.insert(
                 "sparseSettings".into(),
-                Value::Object(settings::encode_sparse(&last_sent)),
+                Value::Object(settings::encode_sparse(settings)),
             );
         } else {
-            snapshot.insert("settings".into(), Value::Object(last_sent.clone()));
+            snapshot.insert("settings".into(), Value::Object(settings.clone()));
         }
+    }
+    first
+}
+
+/// `subscribeServerConfig`: the snapshot, then provider statuses after each probe round and the
+/// settings after each change (`settingsPatched` for sparse subscribers).
+fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Value) -> Reply {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let client = session.settings_client;
+    let sparse = payload.get("sparseSettings") == Some(&json!(true))
+        && payload
+            .get("settingsDefaultsDigest")
+            .and_then(Value::as_str)
+            == Some(settings::defaults_digest());
+    let mut rounds = state.orchestrator.providers.status.subscribe();
+    let mut changes = state.host.settings.subscribe();
+    let config = state.config.clone();
+    let machine_descriptor = state.machine_descriptor.clone();
+    let mut last_sent = crate::settings_redaction::redact(&state.host.settings.get(), client);
+    let overrides_only = payload.get("keybindingsOverridesOnly") == Some(&json!(true))
+        && payload
+            .get("keybindingsDefaultsDigest")
+            .and_then(Value::as_str)
+            == Some(keybindings::defaults_digest());
+    let mut keybinding_changes = state.host.keybinding_changes.subscribe();
+    let mut pressure =
+        (payload.get("hostPressure") == Some(&json!(true))).then(|| pressure::subscribe(state));
+    let mut themes = (payload.get("environmentThemes") == Some(&json!(true)))
+        .then(|| crate::mcp::tools::theme::Changes::new(state));
+    let snapshot = {
+        let (state, session, payload) = (state.clone(), session.clone(), payload.clone());
+        move |settings: &Map<String, Value>| {
+            config_snapshot(
+                &state,
+                &session,
+                &payload,
+                (sparse, overrides_only),
+                settings,
+            )
+        }
+    };
+    let mut first = snapshot(&last_sent);
+    let mut label = first["config"]["environment"]["label"].clone();
+    let sources = &state.host.usage_sources;
+    let mut usage =
+        (payload.get("usageLimitSources") == Some(&json!(true))).then(|| sources.subscribe());
+    let mut last_usage: Option<Vec<Value>> = None;
+    let stamps_only = payload.get("checkStampDeltas") == Some(&json!(true));
+    // Limits a source reports put `/usage-limits` in the provider lists.
+    let mut coverage =
+        (payload.get("usageLimitsCommand") == Some(&json!(true))).then(|| sources.subscribe());
+    if let Some(coverage) = &mut coverage
+        && let Some(providers) = first["config"]["providers"].as_array_mut()
+    {
+        usage_sources::with_commands(providers, &coverage.borrow_and_update());
     }
     // Provider lists already sent are not sent again (`Stream.changesWith`), and a burst of
     // changes sends only its last list (`PROVIDER_STATUS_DEBOUNCE_MS`).
     let mut last_providers = first["config"]["providers"].clone();
+    let mut providers_due: Option<tokio::time::Instant> = None;
     tokio::spawn(async move {
         if tx.send(vec![first]).await.is_err() {
             return;
         }
         loop {
             let event = tokio::select! {
-                changed = rounds.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    loop {
-                        tokio::select! {
-                            again = rounds.changed() => if again.is_err() { return },
-                            () = tokio::time::sleep(std::time::Duration::from_millis(200)) => break,
+                Some(()) = async {
+                    tokio::select! {
+                        changed = rounds.changed() => changed.ok(),
+                        Some(changed) = async { Some(coverage.as_mut()?.changed().await) } => {
+                            changed.ok()
                         }
                     }
+                } => {
+                    let wait = std::time::Duration::from_millis(200);
+                    providers_due = Some(tokio::time::Instant::now() + wait);
+                    continue;
+                }
+                Some(()) = async {
+                    tokio::time::sleep_until(providers_due?).await;
+                    Some(())
+                } => {
+                    providers_due = None;
                     let settings = server_config::read_settings(&config.settings_path());
-                    let providers = Value::Array(server_config::read_providers(&config.caches_dir(), &settings));
+                    let mut providers = server_config::read_providers(&config.caches_dir(), &settings);
+                    if let Some(coverage) = &mut coverage {
+                        usage_sources::with_commands(&mut providers, &coverage.borrow());
+                    }
+                    let providers = Value::Array(providers);
                     if providers == last_providers {
                         continue;
                     }
@@ -560,7 +631,18 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
                         Err(_) => return,
                     };
                     let redacted = crate::settings_redaction::redact(&next, client);
-                    let event = if sparse {
+                    // Clients read this environment's name from snapshots, so a rename resends one.
+                    let renamed = crate::environment::named(&machine_descriptor, &next);
+                    let event = if renamed["label"] != label {
+                        label = renamed["label"].clone();
+                        let mut event = snapshot(&redacted);
+                        if let Some(coverage) = &coverage
+                            && let Some(providers) = event["config"]["providers"].as_array_mut()
+                        {
+                            usage_sources::with_commands(providers, &coverage.borrow());
+                        }
+                        event
+                    } else if sparse {
                         json!({"version": 1, "type": "settingsPatched",
                             "payload": settings::diff_wire(&last_sent, &redacted)})
                     } else {
@@ -582,6 +664,31 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
                             "overridesOnly": true});
                     }
                     json!({"version": 1, "type": "keybindingsUpdated", "payload": payload})
+                }
+                Some(themes) = async { Some(themes.as_mut()?.next().await) } => {
+                    json!({"version": 1, "type": "environmentThemesUpdated",
+                        "payload": {"themes": themes}})
+                }
+                Some(sources) = async {
+                    let usage = usage.as_mut()?;
+                    usage.changed().await.ok()?;
+                    Some(usage.borrow_and_update().clone())
+                } => {
+                    let stamps = last_usage
+                        .as_ref()
+                        .filter(|_| stamps_only)
+                        .and_then(|last| usage_sources::check_stamps(last, &sources));
+                    last_usage = Some(sources.clone());
+                    match stamps {
+                        Some(stamps) if stamps.is_empty() => continue,
+                        Some(stamps) => json!({"version": 1, "type": "checkStampsUpdated",
+                            "payload": {"usageLimitSources": stamps}}),
+                        None => json!({"version": 1, "type": "usageLimitSourcesUpdated",
+                            "payload": {"sources": usage_sources::on_wire(&sources)}}),
+                    }
+                }
+                Some(payload) = async { pressure.as_mut()?.next().await } => {
+                    json!({"version": 1, "type": "hostPressureUpdated", "payload": payload})
                 }
                 () = tx.closed() => return,
             };

@@ -459,6 +459,7 @@ pub fn decide_launch(
     if launch.extra.get("titleRenamed") == Some(&json!(true)) {
         thread["titleRenamed"] = json!(true);
     }
+    stamp_launch_origin(&mut thread, launch);
     thread["deletedAt"] = Value::Null;
     let mut events = vec![
         Event::new(thread_id, "thread.created", &now, thread.clone()).instance(Some(&instance_id)),
@@ -600,6 +601,21 @@ pub fn decide_launch(
     Ok(Plan { events, effects })
 }
 
+/// What a launch the server itself built carries: the caller's tools, the link it came through,
+/// and its remote parent, which only linked work names.
+fn stamp_launch_origin(thread: &mut Value, launch: &ThreadLaunch) {
+    let given = |key: &str| launch.extra.get(key).filter(|value| !value.is_null());
+    if let Some(overrides) = given("toolOverrides") {
+        thread["toolOverrides"] = overrides.clone();
+    }
+    if let Some(origin) = given("linkOrigin") {
+        thread["linkOrigin"] = origin.clone();
+        if let Some(from) = given("delegatedFrom") {
+            thread["delegatedFrom"] = from.clone();
+        }
+    }
+}
+
 /// `thread.create` without an `initialMessage`: the thread alone; its workspace step follows.
 fn decide_bare_launch(
     connection: &Connection,
@@ -644,9 +660,7 @@ fn decide_bare_launch(
     if launch.extra.get("titleRenamed") == Some(&json!(true)) {
         thread["titleRenamed"] = json!(true);
     }
-    if let Some(overrides) = launch.extra.get("toolOverrides").filter(|o| !o.is_null()) {
-        thread["toolOverrides"] = overrides.clone();
-    }
+    stamp_launch_origin(&mut thread, launch);
     thread["deletedAt"] = Value::Null;
     Ok(Plan {
         events: vec![
@@ -1195,7 +1209,7 @@ fn output_schema(command: &MessageDispatch) -> Result<Option<Value>, Refusal> {
 }
 
 /// `projectionStore.hasRunInterruptRequest`: a Stop reached the run.
-fn run_interrupted(
+pub(super) fn run_interrupted(
     connection: &Connection,
     thread_id: &str,
     run_id: &str,
@@ -1724,14 +1738,17 @@ pub fn decide_message_dispatch(
     }
     let mut message_events = start.message_events();
     // The thread that sent it is on the message and its item (`senderThreadId`).
-    if let Some(sender) = command
-        .extra
-        .get("senderThreadId")
-        .filter(|s| s.is_string())
-    {
+    // A linked environment's thread that sent it is on both too (`linkedSender`).
+    let sender = [
+        ("senderThreadId", Value::is_string as fn(&Value) -> bool),
+        ("linkedSender", Value::is_object),
+    ]
+    .into_iter()
+    .find_map(|(key, given)| Some((key, command.extra.get(key).filter(|s| given(s))?)));
+    if let Some((sender_key, sender)) = sender {
         for event in &mut message_events {
             if event.kind == "message.updated" {
-                event.payload["senderThreadId"] = sender.clone();
+                event.payload[sender_key] = sender.clone();
                 event.payload = super::delegation::canonical_message(event.payload.take());
             } else if let Value::Object(fields) = &mut event.payload {
                 let mut ordered = Map::new();
@@ -1739,7 +1756,7 @@ pub fn decide_message_dispatch(
                     let after = key == "messageId";
                     ordered.insert(key, value);
                     if after {
-                        ordered.insert("senderThreadId".into(), sender.clone());
+                        ordered.insert(sender_key.into(), sender.clone());
                     }
                 }
                 *fields = ordered;
@@ -2169,6 +2186,9 @@ fn decide_queue_message(
         .filter(|s| s.is_string())
     {
         message["senderThreadId"] = sender.clone();
+    }
+    if let Some(sender) = command.extra.get("linkedSender").filter(|s| s.is_object()) {
+        message["linkedSender"] = sender.clone();
     }
     if follows_thread {
         message["followsThreadSelection"] = json!(true);
@@ -2652,13 +2672,15 @@ pub(super) fn next_turn_item_ordinal(
         .map_err(sql)
 }
 
-/// `run.interrupt` (and `thread.stop` on the thread's active run).
+/// `run.interrupt` (and `thread.stop` on the thread's active run). `hold_queue`: Stop, which also
+/// holds the queue and drops every result still owed to the thread.
 pub fn decide_interrupt(
     connection: &Connection,
     command_id: &str,
     thread_id: &str,
     run_id: Option<&str>,
     reason: Option<&str>,
+    hold_queue: bool,
 ) -> Result<Plan, Refusal> {
     let run = match run_id {
         Some(run_id) => require(
@@ -2738,6 +2760,17 @@ pub fn decide_interrupt(
             .run(Some(&run_id))
             .node(Some(&node_id))
             .instance(instance.as_deref())
+    };
+    let stop_remaining = |events: &mut Vec<Event>| -> Result<(), Refusal> {
+        if !hold_queue {
+            return super::cohort::dispose_interrupted(connection, thread_id, &run, &now, events);
+        }
+        let message = super::delivery::message_by_id(
+            connection,
+            str_field(&run, "userMessageId").unwrap_or_default(),
+        )?;
+        let owner = super::cohort::wake_owner(message.as_ref()).map_or(run_id.clone(), |o| o.0);
+        super::mutations::hold_stopped_thread(connection, thread_id, Some(&owner), &now, events)
     };
     let stop_tasks = Effect {
         id: format!("effect:{command_id}:delegated-tasks.stop"),
@@ -2831,7 +2864,13 @@ pub fn decide_interrupt(
             settle(root),
         )));
         let dismissed = super::secret_request::dismiss_pending(connection, thread_id, &run, &now)?;
-        events.push(tag(Event::new(thread_id, "run.updated", &now, settle(run))));
+        events.push(tag(Event::new(
+            thread_id,
+            "run.updated",
+            &now,
+            settle(run.clone()),
+        )));
+        stop_remaining(&mut events)?;
         events.extend(dismissed);
         let mut effects = vec![stop_tasks];
         if let Some(scope_id) = scope_id {
@@ -2849,6 +2888,7 @@ pub fn decide_interrupt(
         &now,
         request_item,
     ))];
+    stop_remaining(&mut events)?;
     events.extend(super::secret_request::dismiss_pending(
         connection, thread_id, &run, &now,
     )?);
@@ -3112,13 +3152,11 @@ pub fn decide_thread_stop(
             thread_id,
             str_field(target, "id"),
             reason,
+            true,
         )
     {
         plan.effects
             .retain(|effect| effect.request["type"] != json!("delegated-tasks.stop"));
-        plan.events.extend(super::mutations::hold_stopped_thread(
-            connection, thread_id, &now,
-        )?);
         plan.effects.extend(stop_tasks);
         return Ok(plan);
     }
@@ -3135,9 +3173,7 @@ pub fn decide_thread_stop(
         let ended = str_field(run, "id") != target_id;
         mark_stopped_run(connection, thread_id, run, reason, ended, &now, &mut events)?;
     }
-    events.extend(super::mutations::hold_stopped_thread(
-        connection, thread_id, &now,
-    )?);
+    super::mutations::hold_stopped_thread(connection, thread_id, None, &now, &mut events)?;
     Ok(Plan {
         events,
         effects: stop_tasks.into_iter().collect(),

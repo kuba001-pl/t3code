@@ -922,7 +922,7 @@ pub async fn interrupt(state: &SharedState, caller: &Caller, args: &Value) -> To
             &format!("Thread {thread_id} was not found."),
         ));
     };
-    access::assert_target_within_limits(&context.limits, &target)?;
+    access::assert_target_within_limits(caller, &context.limits, &target)?;
     let key = str_field(args, "clientRequestId")
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -1062,7 +1062,7 @@ pub async fn force_stop(state: &SharedState, caller: &Caller, args: &Value) -> T
             &format!("Thread {thread_id} was not found."),
         ));
     };
-    access::assert_target_within_limits(&context.limits, &target)?;
+    access::assert_target_within_limits(caller, &context.limits, &target)?;
     match force_stop(&state.orchestrator, &thread_id, str_field(args, "runId")).await {
         Ok(result) => ok(result),
         Err(error) => Err(failure(

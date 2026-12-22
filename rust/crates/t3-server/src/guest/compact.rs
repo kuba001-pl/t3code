@@ -235,6 +235,57 @@ pub fn encode_id_table(mut value: Value, key: Option<&str>) -> Value {
     }
 }
 
+/// `expandRecordIds`: undoes [`intern_ids`] on a value read from another server.
+pub fn expand_ids(container: &mut Value, ids: &[Value]) {
+    fn resolve(value: &mut Value, ids: &[Value]) {
+        if let Some(at) = value.as_u64() {
+            *value = usize::try_from(at)
+                .ok()
+                .and_then(|at| ids.get(at))
+                .cloned()
+                .unwrap_or(Value::Null);
+        }
+    }
+    fn record(value: &mut Value, ids: &[Value]) {
+        for (key, value) in value.as_object_mut().into_iter().flatten() {
+            if is_id_key(key) {
+                resolve(value, ids);
+            } else if key.ends_with("Ids")
+                && let Some(list) = value.as_array_mut()
+            {
+                list.iter_mut().for_each(|entry| resolve(entry, ids));
+            } else if key == "item" {
+                record(value, ids);
+            }
+        }
+    }
+    for (_, value) in container.as_object_mut().into_iter().flatten() {
+        match value {
+            Value::Array(list) => list.iter_mut().for_each(|entry| record(entry, ids)),
+            value => record(value, ids),
+        }
+    }
+}
+
+/// The `withRecordIdTable` decoder for a value whose records sit under `key`, or at the top.
+pub fn decode_id_table(value: &mut Value, key: Option<&str>) {
+    let Some(Value::Array(ids)) = value
+        .as_object_mut()
+        .filter(|object| object.get("ids").is_some_and(Value::is_array))
+        .and_then(|object| object.shift_remove("ids"))
+    else {
+        return;
+    };
+    match key {
+        None => expand_ids(value, &ids),
+        Some(key) => {
+            if let Some(records) = value.get_mut(key) {
+                expand_ids(records, &ids);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

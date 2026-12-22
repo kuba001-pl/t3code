@@ -122,6 +122,7 @@ impl Worker {
             "dbPath": state.config.db_path(),
             "workflowsDir": state.config.base_dir.join("workflows"),
             "environmentId": state.environment_id,
+            "linksDisabled": crate::host::managed_policy::links_disabled(),
             "settings": state.host.settings.get(),
         }));
         let (ready, is_ready) = oneshot::channel();

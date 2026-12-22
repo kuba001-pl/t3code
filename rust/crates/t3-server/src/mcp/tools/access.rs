@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::failure;
 use crate::SharedState;
-use crate::mcp::Caller;
+use crate::mcp::{Caller, ClientCaller};
 use crate::orchestration::shell::read_thread_shell;
 
 /// `threadLinkFor`: an outside client gets its hosted app's link; a thread gets a Markdown link.
@@ -154,28 +154,131 @@ pub struct Context {
     pub limits: Limits,
 }
 
-/// `clientModeCeiling`: an outside client acts in default mode, up to its approved access.
+/// `clientModeCeiling`: an outside client acts in default mode, up to its approved access and
+/// within the narrower modes this request asked for.
 fn client_limits(caller: &Caller) -> Limits {
-    let access = caller
-        .client
-        .as_ref()
-        .map_or("read-only", |client| client.access.as_str());
-    let mut runtime_mode = if access == "read-only" {
-        "approval-required"
-    } else {
-        access
+    let client = caller.client.as_ref();
+    let approved = match client.map(|client| client.access.as_str()) {
+        None | Some("read-only") => "approval-required",
+        Some(access) => access,
     };
-    // `withRuntimeModeCeiling`: a client approved above an administrator's ceiling acts as if it
-    // had narrowed itself to it.
-    if let Some((_, ceiling)) = crate::host::managed_policy::runtime_mode_ceiling()
-        && runtime_mode_above(runtime_mode, ceiling)
-    {
-        runtime_mode = ceiling;
-    }
+    let (runtime, interaction) = narrowed_to(client).unwrap_or((approved, "default"));
     Limits {
-        runtime_mode: runtime_mode.into(),
-        interaction_mode: "default".into(),
+        runtime_mode: if runtime_mode_above(approved, runtime) {
+            runtime
+        } else {
+            approved
+        }
+        .into(),
+        interaction_mode: interaction.into(),
     }
+}
+
+/// `withRuntimeModeCeiling`: the modes a client asked for on this request, where an
+/// administrator's ceiling counts as asked for, so what it starts is not refused for a mode it
+/// never chose.
+fn narrowed_to(client: Option<&ClientCaller>) -> Option<(&str, &str)> {
+    let asked = client
+        .and_then(|client| client.narrowed_to.as_ref())
+        .map(|(runtime, interaction)| (runtime.as_str(), interaction.as_str()));
+    let Some((_, ceiling)) = crate::host::managed_policy::runtime_mode_ceiling() else {
+        return asked;
+    };
+    Some(match asked {
+        Some((runtime, interaction)) if runtime_mode_above(ceiling, runtime) => {
+            (runtime, interaction)
+        }
+        Some((_, interaction)) => (ceiling, interaction),
+        None => (ceiling, "default"),
+    })
+}
+
+/// `callerLinkOrigin`: the link a caller acts for, its own session or the one that started its
+/// thread.
+pub fn link_origin(caller: &Caller, context: &Context) -> Option<Value> {
+    let own = context
+        .shell
+        .as_ref()
+        .and_then(|shell| shell.get("linkOrigin"))
+        .filter(|origin| origin.is_object());
+    own.cloned().or_else(|| {
+        let client = caller.client.as_ref().filter(|client| client.linked)?;
+        Some(json!({
+            "sessionId": client.session_id, "label": client.label, "access": client.access,
+        }))
+    })
+}
+
+/// `linkOriginIsFenced`: below full access, work a link starts here may change only work from
+/// the same link. It is a routing rule for T3's tools: agents run as this machine's user, so a
+/// full-access link is not fenced, nor a moved thread its user here adopted.
+pub fn is_fenced(origin: &Value) -> bool {
+    origin.is_object() && origin["access"] != "full-access" && origin["adopted"] != true
+}
+
+fn fencing_origin(caller: &Caller, context: &Context) -> Option<Value> {
+    link_origin(caller, context).filter(is_fenced)
+}
+
+fn outside_link(origin: &Value, message: &str) -> String {
+    format!(
+        "This work was started from {} through a linked environment, so {message} A link paired with full access is not limited this way.",
+        origin["label"].as_str().unwrap_or_default()
+    )
+}
+
+/// `assertSameLink`: a thread a fenced caller may change is one its own link started.
+fn assert_same_link(caller: &Caller, context: &Context, target: &Value) -> Result<(), Value> {
+    match fencing_origin(caller, context) {
+        Some(origin) if target["linkOrigin"]["sessionId"] != origin["sessionId"] => Err(failure(
+            "capability_denied",
+            &outside_link(&origin, "it may change only threads that link started."),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `assertNotLinked`: fenced work never changes what this environment already has.
+pub fn assert_not_linked(caller: &Caller, context: &Context, what: &str) -> Result<(), Value> {
+    match fencing_origin(caller, context) {
+        Some(origin) => Err(failure(
+            "capability_denied",
+            &outside_link(&origin, &format!("it cannot {what}.")),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `assertFullAccessNamingLink`'s message: a fenced caller is held below full access by its link,
+/// not its thread, so the refusal names the link.
+pub fn full_access_message(
+    caller: &Caller,
+    context: &Context,
+    message: &str,
+    what: &str,
+) -> String {
+    match fencing_origin(caller, context) {
+        None => message.to_owned(),
+        Some(origin) => {
+            let access = origin["access"]
+                .as_str()
+                .map(|access| format!("{access} "))
+                .unwrap_or_default();
+            outside_link(
+                &origin,
+                &format!(
+                    "it has that link's {access}access, which is below the full access needed to {what}."
+                ),
+            )
+        }
+    }
+}
+
+/// `writesWithCapability`: a live writing caller whose work is not a fenced link's.
+pub async fn capability_writer(state: &SharedState, caller: &Caller) -> Result<Context, Value> {
+    let context = writing_caller(state, caller).await?;
+    assert_not_linked(caller, &context, "start work here that is not its link's")?;
+    Ok(context)
 }
 
 /// `loadCaller` (threadAccess): the calling thread must still exist.
@@ -318,29 +421,51 @@ fn interaction_rank(mode: &str) -> u8 {
     u8::from(mode != "plan")
 }
 
-/// `assertTargetWithinLimits` (without peer links).
-pub fn assert_target_within_limits(limits: &Limits, target: &Value) -> Result<(), Value> {
+/// `refusedByLinkAccess`: a peer link's approved access, not the caller's own modes, refused a
+/// target running above it.
+fn refused_by_link_access(client: Option<&ClientCaller>, runtime: &str) -> bool {
+    client.is_some_and(|client| {
+        client.linked
+            && client.access != "read-only"
+            && runtime_mode_above(runtime, &client.access)
+            && narrowed_to(Some(client))
+                .is_none_or(|(asked, _)| runtime_mode_above(asked, &client.access))
+    })
+}
+
+/// `assertTargetWithinLimits`.
+pub fn assert_target_within_limits(
+    caller: &Caller,
+    limits: &Limits,
+    target: &Value,
+) -> Result<(), Value> {
     let runtime = target["runtimeMode"].as_str().unwrap_or_default();
     let interaction = target["interactionMode"].as_str().unwrap_or_default();
     let code = if runtime_mode_above(runtime, &limits.runtime_mode) {
-        Some("runtime_mode_escalation_denied")
+        "runtime_mode_escalation_denied"
     } else if interaction_rank(interaction) > interaction_rank(&limits.interaction_mode) {
-        Some("interaction_mode_escalation_denied")
+        "interaction_mode_escalation_denied"
     } else {
-        None
+        return Ok(());
     };
-    match code {
-        None => Ok(()),
-        Some(code) => Err(failure(
-            code,
-            &format!(
-                "Thread \"{}\" runs in {runtime}/{interaction}, above this caller's {}/{} limit. For linked calls, this limit is also capped by the link's approved access. This call does not create an approval request. Have the user act directly in the target thread through an authorized client.",
-                target["id"].as_str().unwrap_or_default(),
-                limits.runtime_mode,
-                limits.interaction_mode
-            ),
-        )),
-    }
+    let id = target["id"].as_str().unwrap_or_default();
+    let limit = &limits.runtime_mode;
+    let above = if refused_by_link_access(caller.client.as_ref(), runtime) {
+        format!(
+            "above the environment link's approved {limit} access, not the caller's own mode. Link the environments again with broader access to allow this."
+        )
+    } else {
+        format!(
+            "above this caller's {limit}/{} limit. For linked calls, this limit is also capped by the link's approved access.",
+            limits.interaction_mode
+        )
+    };
+    Err(failure(
+        code,
+        &format!(
+            "Thread \"{id}\" runs in {runtime}/{interaction}, {above} This call does not create an approval request. Have the user act directly in the target thread through an authorized client."
+        ),
+    ))
 }
 
 /// `writesThreads`' checks: a live writing caller, and each named other thread within its limits.
@@ -355,7 +480,8 @@ pub async fn writes_threads(
             continue;
         }
         if let Some(target) = shell(state, thread_id).await? {
-            assert_target_within_limits(&context.limits, &target)?;
+            assert_target_within_limits(caller, &context.limits, &target)?;
+            assert_same_link(caller, &context, &target)?;
         }
     }
     Ok(context)
@@ -386,7 +512,12 @@ pub fn target_thread(context: &Context, thread_id: Option<&str>) -> Result<Strin
 
 /// `threadNotFound`, without link suggestions.
 pub fn thread_not_found(caller: &Caller, message: &str) -> Value {
-    let links_hint = if caller.client.as_ref().is_some_and(|c| c.linked) {
+    // A peer link's caller would be pointed at this machine's links, and a fenced one may not
+    // use them.
+    let links_hint = if !caller.flags.linked_environments
+        || caller.flags.fenced
+        || caller.client.as_ref().is_some_and(|c| c.linked)
+    {
         ""
     } else {
         " Thread ids belong to one environment: for a thread on a linked one, find it with `t3_environment_links` and pass its `environmentId` to a tool that takes one."

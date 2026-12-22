@@ -20,6 +20,27 @@ const BRACKETED_PASTE_ON: &str = "\x1b[?2004h";
 const BRACKETED_PASTE_OFF: &str = "\x1b[?2004l";
 const SHELL_QUIET_FALLBACK: Duration = Duration::from_secs(3);
 
+/// Whether a link below full access started the thread. A project's own commands never run for
+/// such work, and an unreadable origin counts as an error rather than as nobody's.
+pub fn started_by_fenced_link(
+    connection: &rusqlite::Connection,
+    thread_id: &str,
+) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension as _;
+    let origin: Option<Option<String>> = connection
+        .query_row(
+            "SELECT json_extract(payload_json, '$.linkOrigin')
+             FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(origin
+        .flatten()
+        .and_then(|origin| serde_json::from_str::<Value>(&origin).ok())
+        .is_some_and(|origin| crate::mcp::tools::access::is_fenced(&origin)))
+}
+
 /// `resolveProjectScripts`: the project's scripts as settings override them.
 pub fn resolve_scripts(
     settings: &Map<String, Value>,
@@ -230,16 +251,21 @@ pub struct Started {
 }
 
 impl Started {
+    /// How an observed script ends: its exit code, `Some(None)` without one, `None` unobserved.
+    pub async fn exit_code(&mut self) -> Option<Option<i64>> {
+        let completion = self.completion.take()?;
+        Some(completion.await.ok().flatten())
+    }
+
     /// `awaitCompletion`: records the exit on the setup stage; a synchronous script that fails
     /// fails the preparation.
     pub async fn await_completion(&mut self, setup: Option<&Setup>) -> Result<(), String> {
-        let Some(completion) = self.completion.take() else {
+        let Some(exit) = self.exit_code().await else {
             if let Some(setup) = setup {
                 setup.stage_status("setup-script", "done", None);
             }
             return Ok(());
         };
-        let exit = completion.await.ok().flatten();
         let detail = format!(
             "exited with {}",
             exit.map_or("no exit code".to_owned(), |code| code.to_string())

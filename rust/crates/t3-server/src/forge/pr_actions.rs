@@ -2,8 +2,8 @@
 //! `GitHubPullRequestApi.runPullRequestAction`): the service's refusals and permission read,
 //! then the mutation the action names; the reply is the pull request's summary when asked.
 //!
-//! Gaps: stack actions (`runGitHubStackAction`), `approve-workflows`, and rewriting the merge
-//! message without agent credits answer that this server cannot run them yet.
+//! Gaps: `approve-workflows` answers that this server cannot run it yet, and a merge keeps agent
+//! credits in its message whatever `removeAgentCreditsOnMerge` says.
 
 use serde_json::{Map, Value, json};
 
@@ -31,6 +31,91 @@ const ACTIONS: [&str; 11] = [
     "revert",
     "approve-workflows",
 ];
+
+fn positive_int(value: &Value, expected: &str, path: &str) -> Result<(), String> {
+    match value.as_f64() {
+        None => Err(format!("Expected {expected}\n  at {path}")),
+        Some(n) if n.fract() != 0.0 => Err(format!("Expected an integer\n  at {path}")),
+        Some(n) if n < 1.0 => Err(format!(
+            "Expected a value greater than or equal to 1\n  at {path}"
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// `PullRequestActionInput`'s fields before the reference.
+pub fn check_stack(payload: &Value) -> Result<(), String> {
+    if !payload["stackNumber"].is_null() {
+        positive_int(
+            &payload["stackNumber"],
+            "number | null",
+            "[\"stackNumber\"]",
+        )?;
+    }
+    let heads = match &payload["expectedStackHeads"] {
+        Value::Null => return Ok(()),
+        Value::Array(heads) => heads,
+        _ => return Err("Expected array | null\n  at [\"expectedStackHeads\"]".to_owned()),
+    };
+    for (index, head) in heads.iter().enumerate() {
+        let at = |key: &str| format!("[\"expectedStackHeads\"][{index}][\"{key}\"]");
+        if !head.is_object() {
+            return Err(format!(
+                "Expected object\n  at [\"expectedStackHeads\"][{index}]"
+            ));
+        }
+        for key in ["number", "headSha"] {
+            if head.get(key).is_none() {
+                return Err(format!("Missing key\n  at {}", at(key)));
+            }
+            if key == "number" {
+                positive_int(&head[key], "number", &at(key))?;
+            }
+        }
+        match head["headSha"].as_str() {
+            None => return Err(format!("Expected string\n  at {}", at("headSha"))),
+            Some(sha) if sha.trim().is_empty() => {
+                return Err(format!(
+                    "Expected a non-blank string\n  at {}",
+                    at("headSha")
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// `PullRequestActionInput`'s fields after the reference.
+pub fn check_action(payload: &Value) -> Result<(), String> {
+    let literal = |key: &str, allowed: &[&str]| {
+        if payload[key].as_str().is_some_and(|v| allowed.contains(&v)) {
+            return Ok(());
+        }
+        let allowed: Vec<String> = allowed.iter().map(|a| format!("\"{a}\"")).collect();
+        Err(format!(
+            "Expected {}\n  at [\"{key}\"]",
+            allowed.join(" | ")
+        ))
+    };
+    if payload.get("action").is_none() {
+        return Err("Missing key\n  at [\"action\"]".to_owned());
+    }
+    literal("action", &ACTIONS)?;
+    if !payload["mergeMethod"].is_null() {
+        literal(
+            "mergeMethod",
+            &["merge", "squash", "rebase", "fast-forward"],
+        )?;
+    }
+    if !payload["updateMethod"].is_null() {
+        literal("updateMethod", &["merge", "rebase"])?;
+    }
+    match &payload["replyWithSummary"] {
+        Value::Null | Value::Bool(true) => Ok(()),
+        _ => Err("Expected true | null\n  at [\"replyWithSummary\"]".to_owned()),
+    }
+}
 
 fn access_refusal(action: &str) -> &'static str {
     match action {
@@ -95,7 +180,7 @@ fn refused(number: u64, reason: &str) -> GitHubError {
     }
 }
 
-fn merge_method(method: Option<&str>) -> &'static str {
+pub(super) fn merge_method(method: Option<&str>) -> &'static str {
     match method {
         Some("squash") => "SQUASH",
         Some("rebase") => "REBASE",
@@ -104,7 +189,7 @@ fn merge_method(method: Option<&str>) -> &'static str {
 }
 
 /// `toPullRequestActionSummary` of the pull request a mutation answered with.
-fn action_summary(raw: &Value) -> Option<Value> {
+pub(super) fn action_summary(raw: &Value) -> Option<Value> {
     if !raw.is_object() {
         return None;
     }
@@ -433,6 +518,12 @@ async fn run_action(
             &format!("This host cannot {action} a change request."),
         ));
     }
+    if payload["mergeMethod"] == "fast-forward" {
+        return Err(operation_error(
+            operation,
+            "This host cannot merge with the fast-forward strategy.",
+        ));
+    }
     let settings = crate::forge::settings(state);
     let number = reference.number;
     if action == "delete-branch" {
@@ -488,7 +579,14 @@ async fn run_action(
         operation,
     )
     .await?;
-    if stack || action == "approve-workflows" {
+    if stack {
+        let ran = super::pr_stack_actions::run(&settings, project, number, payload).await;
+        super::pull_requests::refresh_project_state();
+        return ran
+            .map(|_| None)
+            .map_err(|e| github_failure(operation, "runAction", &e));
+    }
+    if action == "approve-workflows" {
         return Err(operation_error(
             operation,
             "This action is not supported by this server yet.",
@@ -539,6 +637,19 @@ pub async fn dispatch(
     let result = run_action(state, &project, reference, payload).await;
     super::pull_requests::refresh_after_mutation(state, payload).await;
     let summary = result?;
+    // A merge can merely enqueue the pull request. Reading a merged one here moves its links, and
+    // with them the threads it settles, without waiting for the next sync.
+    if payload["action"] == "merge"
+        && !summary
+            .as_ref()
+            .is_some_and(|s| s["state"] == "merged" && !s["mergedAt"].is_null())
+    {
+        let options = super::pr_reads::SummaryOptions {
+            bypass_cache: true,
+            ..Default::default()
+        };
+        let _ = super::pr_reads::summary_with(state, reference, options).await;
+    }
     Ok(if payload["replyWithSummary"] == json!(true) {
         summary.unwrap_or(Value::Null)
     } else {

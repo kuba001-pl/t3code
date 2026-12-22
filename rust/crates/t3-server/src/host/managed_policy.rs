@@ -1,12 +1,14 @@
 //! `ManagedPolicy` (`apps/server/src/policy/ManagedPolicy.ts`, `@t3tools/shared/managedPolicyFile`,
 //! `contracts/managedPolicy.ts`): the administrator's machine-wide policy file, read once at
 //! startup. A file this server cannot fully enforce stops it instead of leaving it looking
-//! managed: unknown keys, invalid values, and the parts of Node's schema not ported here
-//! (managed settings, provider limits).
+//! managed: unknown keys, invalid values, and settings or provider limits it cannot apply.
 
 use std::sync::OnceLock;
 
 use serde_json::{Map, Value, json};
+
+use super::managed_providers::ManagedProviders;
+use super::managed_settings::ManagedSettings;
 
 /// `SERVER_EXIT_CODE_MANAGED_POLICY`.
 pub const EXIT_CODE: i32 = 77;
@@ -35,6 +37,19 @@ pub struct Policy {
     pub document: Value,
     /// `ManagedPolicySummary`: what clients are told.
     pub summary: Value,
+    pub(super) settings: ManagedSettings,
+    pub(super) providers: ManagedProviders,
+}
+
+impl Policy {
+    /// Fills the policy's defaults into a parsed settings file (`withDefaults`).
+    pub fn fill_defaults(&self, stored: &mut Map<String, Value>) {
+        self.settings.with_defaults(stored);
+    }
+
+    pub(super) fn organization(&self) -> &str {
+        self.document["organization"].as_str().unwrap_or_default()
+    }
 }
 
 static POLICY: OnceLock<Option<Policy>> = OnceLock::new();
@@ -96,14 +111,18 @@ pub fn load(path: &str) -> Result<Option<Policy>, String> {
         serde_json::from_str(&text).map_err(|_| schema("Expected a valid JSON string"))?;
     let document = decode(&raw).map_err(|detail| schema(&detail))?;
     let document = with_retired_links_setting(document);
-    if let Some(reason) = unenforceable(&document) {
-        return Err(file_error(path, &reason));
-    }
-    let summary = summarize(&document);
+    let ceiling = document["limits"]["maxRuntimeMode"].as_str();
+    let settings = ManagedSettings::new(document["settings"].as_object(), ceiling)
+        .map_err(|reason| file_error(path, &reason))?;
+    let providers = ManagedProviders::new(document["limits"].get("providers"), ceiling)
+        .map_err(|reason| file_error(path, &reason))?;
+    let summary = summarize(&document, &settings, &providers);
     Ok(Some(Policy {
         path: path.to_owned(),
         document,
         summary,
+        settings,
+        providers,
     }))
 }
 
@@ -278,10 +297,9 @@ fn decode_limits(value: &Value, path: &[String]) -> Result<Value, String> {
         }
     }
     if let Some(providers) = map.get("providers") {
-        // Shape only: this server refuses a policy that limits providers (`unenforceable`).
         out.insert(
             "providers".into(),
-            object(providers, &child(path, "providers"))?.clone().into(),
+            decode_providers(providers, &child(path, "providers"))?,
         );
     }
     if let Some(updates) = map.get("updates") {
@@ -314,6 +332,157 @@ fn child_index(path: &[String], index: usize) -> Vec<String> {
     let mut next = path.to_vec();
     next.push(index.to_string());
     next
+}
+
+/// A trimmed name of a limited length made of the given characters after its first.
+fn slug(
+    value: &Value,
+    max: usize,
+    first: fn(char) -> bool,
+    rest: fn(char) -> bool,
+    pattern: &str,
+    path: &[String],
+) -> Result<String, String> {
+    let name = trimmed(value, path)?;
+    let name = name.as_str().unwrap_or_default();
+    if name.encode_utf16().count() > max {
+        return Err(located(
+            &format!("Expected a value with a length of at most {max}"),
+            path,
+        ));
+    }
+    if !(name.starts_with(first) && name.chars().all(rest)) {
+        return Err(located(
+            &format!("Expected a string matching the RegExp {pattern}"),
+            path,
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+fn driver_kind(value: &Value, path: &[String]) -> Result<String, String> {
+    slug(
+        value,
+        64,
+        |c| c.is_ascii_alphabetic(),
+        |c| c.is_ascii_alphanumeric() || c == '_' || c == '-',
+        "^[a-zA-Z][a-zA-Z0-9_-]*$",
+        path,
+    )
+}
+
+/// `ManagedProviderLimits`.
+fn decode_providers(value: &Value, path: &[String]) -> Result<Value, String> {
+    let map = object(value, path)?;
+    let mut out = Map::new();
+    if let Some(drivers) = map.get("allowedDrivers") {
+        let here = child(path, "allowedDrivers");
+        let list = drivers
+            .as_array()
+            .ok_or_else(|| located("Expected array", &here))?;
+        if list.is_empty() {
+            return Err(located("Missing key", &child_index(&here, 0)));
+        }
+        let decoded = list
+            .iter()
+            .enumerate()
+            .map(|(index, driver)| driver_kind(driver, &child_index(&here, index)))
+            .collect::<Result<Vec<_>, _>>()?;
+        out.insert("allowedDrivers".into(), json!(decoded));
+    }
+    if let Some(instances) = map.get("instances") {
+        let here = child(path, "instances");
+        let mut decoded = Map::new();
+        for (driver, pin) in object(instances, &here)? {
+            let inside = child(&here, driver);
+            let driver = driver_kind(&json!(driver), &inside)?;
+            decoded.insert(driver, decode_pin(pin, &inside)?);
+        }
+        out.insert("instances".into(), Value::Object(decoded));
+    }
+    no_excess(map, &["allowedDrivers", "instances"], path)?;
+    Ok(Value::Object(out))
+}
+
+/// `ManagedProviderInstance`.
+fn decode_pin(value: &Value, path: &[String]) -> Result<Value, String> {
+    let map = object(value, path)?;
+    let mut out = Map::new();
+    let locked = map
+        .get("locked")
+        .ok_or_else(|| located("Missing key", &child(path, "locked")))?;
+    out.insert("locked".into(), boolean(locked, &child(path, "locked"))?);
+    if let Some(environment) = map.get("environment") {
+        let here = child(path, "environment");
+        let variables = environment
+            .as_array()
+            .ok_or_else(|| located("Expected array", &here))?
+            .iter()
+            .enumerate()
+            .map(|(index, variable)| decode_pinned_variable(variable, &child_index(&here, index)))
+            .collect::<Result<Vec<_>, _>>()?;
+        out.insert("environment".into(), Value::Array(variables));
+    }
+    if let Some(binary) = map.get("binaryPath") {
+        out.insert(
+            "binaryPath".into(),
+            trimmed(binary, &child(path, "binaryPath"))?,
+        );
+    }
+    if let Some(arguments) = map.get("launchArgs") {
+        let here = child(path, "launchArgs");
+        let raw = arguments
+            .as_str()
+            .ok_or_else(|| located("Expected string", &here))?;
+        let text = trim_unescaped_edges(raw);
+        if crate::mcp_oauth::js_trim(text).is_empty() {
+            return Err(located("Expected a non-blank string", &here));
+        }
+        out.insert("launchArgs".into(), json!(text));
+    }
+    no_excess(
+        map,
+        &["locked", "environment", "binaryPath", "launchArgs"],
+        path,
+    )?;
+    Ok(Value::Object(out))
+}
+
+fn decode_pinned_variable(value: &Value, path: &[String]) -> Result<Value, String> {
+    let map = object(value, path)?;
+    let name = map
+        .get("name")
+        .ok_or_else(|| located("Missing key", &child(path, "name")))?;
+    let name = slug(
+        name,
+        128,
+        |c| c.is_ascii_alphabetic() || c == '_',
+        |c| c.is_ascii_alphanumeric() || c == '_',
+        "^[a-zA-Z_][a-zA-Z0-9_]*$",
+        &child(path, "name"),
+    )?;
+    let here = child(path, "value");
+    let value = map
+        .get("value")
+        .ok_or_else(|| located("Missing key", &here))?;
+    let value = value
+        .as_str()
+        .ok_or_else(|| located("Expected string", &here))?;
+    no_excess(map, &["name", "value"], path)?;
+    Ok(json!({"name": name, "value": value}))
+}
+
+/// `trimUnescapedCliArgEdges`: a trailing escaped space stays.
+fn trim_unescaped_edges(raw: &str) -> &str {
+    let trimmed = crate::mcp_oauth::js_trim(raw);
+    let start = raw.find(trimmed).unwrap_or_default();
+    let rest = &raw[start + trimmed.len()..];
+    match rest.chars().next() {
+        Some(space) if trimmed.ends_with('\\') => {
+            &raw[start..start + trimmed.len() + space.len_utf8()]
+        }
+        _ => trimmed,
+    }
 }
 
 fn decode_updates(value: &Value, path: &[String]) -> Result<Value, String> {
@@ -370,119 +539,31 @@ fn with_retired_links_setting(mut document: Value) -> Value {
     document
 }
 
-/// The parts of Node's policy this server cannot enforce yet, as a refusal reason. Starting
-/// anyway would look managed without being managed.
-fn unenforceable(document: &Value) -> Option<String> {
-    if let Some(settings) = document["settings"].as_object()
-        && let Some(path) = settings.keys().next()
-    {
-        let segments: Vec<&str> = path.split('.').collect();
-        if segments.iter().any(|segment| segment.is_empty()) {
-            return Some(format!("\"{path}\" is not a settings path"));
-        }
-        if !super::settings::defaults().contains_key(segments[0]) {
-            return Some(format!(
-                "\"{path}\" is not a setting this version can manage"
-            ));
-        }
-        return Some(format!(
-            "\"{path}\" is a managed setting, which this server cannot enforce yet"
-        ));
+/// Every settings value that leaves the store carries the policy (`toEffective`): locks, then
+/// provider limits. Works over full settings and the sparse file form.
+pub fn apply_to(settings: &mut Map<String, Value>) {
+    if let Some(policy) = current() {
+        policy.settings.apply_locks(settings);
+        policy.providers.apply(settings);
     }
-    if document["limits"].get("providers").is_some() {
-        return Some(
-            "limits.providers is a provider limit, which this server cannot enforce yet".into(),
-        );
-    }
-    None
 }
 
-/// Every driver's launch fields a runtime-mode ceiling takes from users (`lockedInstanceFields`
-/// under `maxRuntimeMode`: each driver's launch configuration and whole `environment` belong to
-/// the administrator), as Node lists them.
-const CEILING_LOCKED_INSTANCE_FIELDS: &[(&str, &[&str])] = &[
-    (
-        "codex",
-        &[
-            "config.binaryPath",
-            "config.launchArgs",
-            "config.homePath",
-            "config.shadowHomePath",
-            "environment",
-        ],
-    ),
-    (
-        "claudeAgent",
-        &[
-            "config.binaryPath",
-            "config.launchArgs",
-            "config.homePath",
-            "environment",
-        ],
-    ),
-    ("antigravity", &["config.binaryPath", "environment"]),
-    ("cursor", &["config.binaryPath", "environment"]),
-    ("fx", &["config.binaryPath", "environment"]),
-    ("kiro", &["config.binaryPath", "environment"]),
-    ("muse", &["config.binaryPath", "environment"]),
-    (
-        "opencode",
-        &["config.binaryPath", "config.serverUrl", "environment"],
-    ),
-    (
-        "pi",
-        &["config.binaryPath", "config.launchArgs", "environment"],
-    ),
-    (
-        "acpRegistry",
-        &["config.commandPath", "config.commandArgs", "environment"],
-    ),
-];
+/// Whether `driver` may run under the policy (`isDriverAllowed`).
+pub fn driver_allowed(driver: &str) -> bool {
+    current().is_none_or(|policy| policy.providers.allows(driver))
+}
 
-/// `ManagedProviders.applyLimits` under a runtime-mode ceiling with no pinned instances: every
-/// known driver's instance loses its launch fields and environment, so nothing a user set can
-/// launch an agent past the ceiling (`overlayInstance`).
-pub fn apply_limits(settings: &mut Map<String, Value>) {
-    let Some(policy) = current() else {
-        return;
-    };
-    if policy.document["limits"].get("maxRuntimeMode").is_none() {
-        return;
-    }
-    let Some(Value::Object(instances)) = settings.get_mut("providerInstances") else {
-        return;
-    };
-    for instance in instances.values_mut() {
-        let Some(envelope) = instance.as_object_mut() else {
-            continue;
-        };
-        let driver = envelope
-            .get("driver")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let Some((_, fields)) = CEILING_LOCKED_INSTANCE_FIELDS
-            .iter()
-            .find(|(known, _)| *known == driver)
-        else {
-            continue;
-        };
-        let had_config = envelope.contains_key("config");
-        let mut config = envelope
-            .remove("config")
-            .and_then(|config| config.as_object().cloned())
-            .unwrap_or_default();
-        for field in fields
-            .iter()
-            .filter_map(|field| field.strip_prefix("config."))
-        {
-            config.remove(field);
-        }
-        envelope.remove("environment");
-        if had_config || !config.is_empty() {
-            envelope.insert("config".into(), Value::Object(config));
-        }
-    }
+/// Why the policy keeps `driver` from running (`disallowedDriverReason`).
+pub fn disallowed_driver(driver: &str) -> Option<String> {
+    let policy = current()?;
+    policy
+        .providers
+        .disallowed_reason(policy.organization(), driver)
+}
+
+/// Whether the policy names the drivers that may run, which also turns text generators off.
+pub fn has_driver_allow_list() -> bool {
+    current().is_some_and(|policy| policy.providers.has_allow_list())
 }
 
 /// `ManagedPolicyRefusedError.message`.
@@ -557,13 +638,13 @@ pub fn allows_connect(document: &Value) -> bool {
 }
 
 /// `summarizeLimits` and the summary around it: only what clients may see.
-fn summarize(document: &Value) -> Value {
+fn summarize(document: &Value, settings: &ManagedSettings, providers: &ManagedProviders) -> Value {
     let mut summary = Map::new();
     summary.insert("organization".into(), document["organization"].clone());
     if let Some(url) = document.get("supportUrl") {
         summary.insert("supportUrl".into(), url.clone());
     }
-    summary.insert("lockedSettings".into(), json!([]));
+    summary.insert("lockedSettings".into(), json!(settings.locked_paths()));
     if let Some(limits) = document.get("limits").and_then(Value::as_object) {
         let mut out = Map::new();
         if let Some(mode) = limits.get("maxRuntimeMode") {
@@ -581,12 +662,8 @@ fn summarize(document: &Value) -> Value {
                 out.insert((*name).into(), value.clone());
             }
         }
-        if limits.contains_key("maxRuntimeMode") {
-            let locked: Map<String, Value> = CEILING_LOCKED_INSTANCE_FIELDS
-                .iter()
-                .map(|(driver, fields)| ((*driver).to_owned(), json!(fields)))
-                .collect();
-            out.insert("providers".into(), json!({"lockedInstanceFields": locked}));
+        if let Some(providers) = providers.summary() {
+            out.insert("providers".into(), providers);
         }
         if let Some(updates) = limits.get("updates") {
             let mut kept = Map::new();

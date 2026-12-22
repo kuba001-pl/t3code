@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use crate::auth::UploadRoute;
 use crate::config::ServerConfig;
 use crate::host::assets::upload::MAX_DIRECT_FILE_BYTES;
+use crate::host::managed_policy;
 use crate::settings_redaction::{self, SettingsClient};
 use crate::time;
 
@@ -69,19 +70,23 @@ fn display_name(driver: &str) -> &str {
 }
 
 /// `settings.json`: the sparse (non-default) settings the Node server persists.
-/// A managed policy's provider limits are laid over it, as Node's `getSettings` does.
+/// A managed policy is laid over it, as Node's `getSettings` does.
 pub fn read_settings(path: &Path) -> Map<String, Value> {
     let mut settings = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
-    crate::host::managed_policy::apply_limits(&mut settings);
+    if let Some(policy) = managed_policy::current() {
+        policy.fill_defaults(&mut settings);
+        managed_policy::apply_to(&mut settings);
+        crate::host::settings::resolve_text_generation(&mut settings);
+    }
     settings
 }
 
 /// `resolveProviderInstanceEnabled` / the unconfigured-default rule.
-fn instance_enabled(instance_id: &str, instance: Option<&Value>) -> bool {
+pub fn instance_enabled(instance_id: &str, instance: Option<&Value>) -> bool {
     let Some(instance) = instance else {
         return matches!(instance_id, "codex" | "claudeAgent");
     };
@@ -166,6 +171,14 @@ pub fn read_providers(caches_dir: &Path, settings: &Map<String, Value>) -> Vec<V
                 .and_then(Value::as_str)
                 .unwrap_or_else(|| display_name(&driver))
                 .to_owned();
+            if let Some(reason) = managed_policy::disallowed_driver(&driver) {
+                let name = instance
+                    .and_then(|instance| instance["displayName"].as_str())
+                    .map(crate::mcp_oauth::js_trim)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(&driver);
+                return unavailable(&instance_id, &driver, name, instance, &reason, &checked_at);
+            }
             let cached = std::fs::read_to_string(caches_dir.join(format!("{instance_id}.json")))
                 .ok()
                 .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -325,7 +338,7 @@ fn placeholder(
 
 pub struct ConfigInputs<'a> {
     pub config: &'a ServerConfig,
-    pub descriptor: &'a Value,
+    pub descriptor: Value,
     pub auth_descriptor: &'a Value,
     pub client: SettingsClient,
     pub upload_route: UploadRoute,
@@ -337,6 +350,13 @@ pub struct ConfigInputs<'a> {
 fn feature_flags(object: &mut Map<String, Value>) {
     // Cold thread opens go socket-only: `subscribeThread` answers with a full snapshot.
     object.insert("threadSnapshotPagination".into(), json!(true));
+    for name in [
+        "shellThreadFamilies",
+        "threadLinkMetadata",
+        "shellOlderSettled",
+    ] {
+        object.insert(name.into(), json!(true));
+    }
 }
 
 /// `FeatureFlags` from `T3CODE_FEATURE_FLAGS` (`name[=value],...`; a bare name is on). A value
@@ -428,7 +448,7 @@ pub fn build_config(inputs: &ConfigInputs<'_>, compact: bool) -> Value {
     } else {
         object.insert("settings".into(), Value::Object(settings));
     }
-    if let Some(policy) = crate::host::managed_policy::current() {
+    if let Some(policy) = managed_policy::current() {
         object.insert("managedPolicy".into(), policy.summary.clone());
     }
     feature_flags(&mut object);

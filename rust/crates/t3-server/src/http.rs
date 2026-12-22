@@ -11,12 +11,13 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 
 use crate::auth::{
     self, ConsumeFailure, CredentialFailure, Session, SessionMethod, client_metadata, trace_id,
 };
-use crate::orchestration::shell;
+use crate::orchestration::shell_trim;
 use crate::{SharedState, time};
 
 pub fn router(state: SharedState) -> Router {
@@ -56,11 +57,15 @@ pub fn router(state: SharedState) -> Router {
         .merge(crate::mcp::routes())
         .merge(crate::host::mcp_relay::routes())
         .merge(crate::mcp_oauth::routes())
+        .merge(crate::peer::pairing::routes())
+        .merge(crate::peer::serve::routes())
         .merge(crate::host::assets::routes())
+        .merge(crate::host::preview_tunnel::routes())
         .merge(crate::guest::http::routes())
         .fallback(crate::static_app::handle)
         .layer(middleware::from_fn_with_state(state.clone(), cors))
         .layer(middleware::from_fn(crate::http_compression::compress))
+        .layer(middleware::from_fn(crate::dpop::stamp_target))
         .with_state(state)
 }
 
@@ -76,7 +81,32 @@ fn no_store(mut response: Response) -> Response {
 }
 
 pub fn auth_failure(failure: CredentialFailure) -> Response {
+    if failure == CredentialFailure::Unavailable {
+        return internal_error("internal_error", "The credential could not be checked.");
+    }
     json_response(StatusCode::UNAUTHORIZED, failure.body())
+}
+
+fn dpop_challenge(mut response: Response) -> Response {
+    if response.status() == StatusCode::UNAUTHORIZED {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("DPoP"));
+    }
+    response
+}
+
+/// `appendDpopChallengeOnUnauthorized`: an API route's refusal tells a DPoP client to sign again.
+fn denied(headers: &HeaderMap, failure: CredentialFailure) -> Response {
+    let response = auth_failure(failure);
+    let signed = auth::header(headers, "authorization")
+        .and_then(|value| value.get(..5))
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("dpop "));
+    if signed {
+        dpop_challenge(response)
+    } else {
+        response
+    }
 }
 
 fn request_invalid(reason: &str) -> Response {
@@ -92,7 +122,7 @@ fn schema_error() -> Response {
     StatusCode::BAD_REQUEST.into_response()
 }
 
-fn scope_required(scope: &str) -> Response {
+pub(crate) fn scope_required(scope: &str) -> Response {
     json_response(
         StatusCode::FORBIDDEN,
         json!({
@@ -121,11 +151,56 @@ async fn authenticate(
     state
         .read(move |connection| Ok(inner.auth.authenticate(connection, &headers)))
         .await
-        .unwrap_or(Err(CredentialFailure::Invalid))
+        .unwrap_or(Err(CredentialFailure::Unavailable))
+}
+
+/// `authenticateMediaRequest`: `<img>` and WebSockets cannot set headers, so media routes also
+/// take a short-lived `wsTicket`.
+pub(crate) async fn authenticate_media(
+    state: &SharedState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+    scope: &str,
+) -> Result<Session, Response> {
+    let (inner, headers, query) = (state.clone(), headers.clone(), query.clone());
+    let session = state
+        .read(move |connection| {
+            Ok(inner
+                .auth
+                .authenticate_upgrade(connection, &headers, &query, "media"))
+        })
+        .await
+        .unwrap_or(Err(CredentialFailure::Unavailable))
+        .map_err(auth_failure)?;
+    if session.has_scope(scope) {
+        Ok(session)
+    } else {
+        Err(scope_required(scope))
+    }
+}
+
+/// `awaitInvalidation`: completes once `session` may no longer hold a connection open. Changes
+/// made here wake it at once; the timer covers expiry and other processes, such as the CLI.
+pub(crate) async fn session_ended(state: SharedState, session: Session) {
+    const RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
+    let mut changes = state.auth.access_changes.subscribe();
+    let mut chain = vec![session.session_id.clone()];
+    loop {
+        let (inner, current) = (state.clone(), session.clone());
+        let live = state
+            .read(move |connection| {
+                let live = inner.auth.socket_is_live(connection, &current, &mut chain);
+                Ok(live.then_some(chain))
+            })
+            .await;
+        let Ok(Some(used)) = live else { return };
+        chain = used;
+        let _ = tokio::time::timeout(RECHECK, changes.changed()).await;
+    }
 }
 
 async fn environment(State(state): State<SharedState>) -> Response {
-    json_response(StatusCode::OK, state.descriptor.clone())
+    json_response(StatusCode::OK, state.descriptor())
 }
 
 /// `WEBHOOK_MAX_BODY_BYTES`.
@@ -142,15 +217,30 @@ fn hook_response(status: u16, body: Value, outcome: &str) -> Response {
     response
 }
 
-/// `webhookRoute.ts`, for the hooks of workflows. Scheduled tasks' hooks are not received by this
-/// server yet, so theirs answer as unknown.
+/// Reads the rest of a refused body: closing the connection while the sender still writes would
+/// lose it the answer.
+fn discard(mut rest: axum::body::BodyDataStream) {
+    tokio::spawn(async move { while let Some(Ok(_)) = rest.next().await {} });
+}
+
+/// `webhookRoute.ts`: the hooks of scheduled tasks and workflows. The signature is checked over
+/// the exact body bytes.
 async fn webhook(
     State(state): State<SharedState>,
     Path((hook_id, token)): Path<(String, String)>,
     request: Request,
 ) -> Response {
     let (parts, body) = request.into_parts();
-    if !matches!(parts.method.as_str(), "GET" | "POST" | "PUT" | "PATCH") {
+    // Node's router knows no other method here, so those answer as an unknown path (and without
+    // the `allow` header axum adds to a method router's refusals).
+    if !matches!(
+        parts.method,
+        Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH
+    ) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // The router answers HEAD with the GET route; link checkers probe with HEAD.
+    if parts.method == Method::HEAD {
         let mut response = hook_response(
             405,
             json!({"error": "method_not_allowed"}),
@@ -166,25 +256,28 @@ async fn webhook(
         .headers
         .get(header::CONTENT_LENGTH)
         .and_then(|length| length.to_str().ok()?.parse::<usize>().ok());
+    let mut stream = body.into_data_stream();
     if length.is_some_and(|length| length > WEBHOOK_MAX_BODY) {
+        discard(stream);
         return hook_response(413, json!({"error": "body_too_large"}), "body_too_large");
     }
-    let Ok(body) = axum::body::to_bytes(body, WEBHOOK_MAX_BODY).await else {
-        return hook_response(
-            413,
-            json!({"error": "body_too_large_or_unreadable"}),
-            "body_too_large",
-        );
-    };
-    if !hook_id.starts_with("wf-") {
-        return hook_response(404, json!({"error": "hook_not_found"}), "not_found");
-    }
-    if crate::host::managed_policy::capability_denial("webhookTasks").is_some() {
-        return hook_response(
-            403,
-            json!({"error": "blocked_by_policy"}),
-            "blocked_by_policy",
-        );
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let unreadable = match chunk {
+            Ok(chunk) if body.len() + chunk.len() <= WEBHOOK_MAX_BODY => {
+                body.extend_from_slice(&chunk);
+                false
+            }
+            _ => true,
+        };
+        if unreadable {
+            discard(stream);
+            return hook_response(
+                413,
+                json!({"error": "body_too_large_or_unreadable"}),
+                "body_too_large",
+            );
+        }
     }
     let mut headers = serde_json::Map::new();
     for name in parts.headers.keys() {
@@ -200,20 +293,61 @@ async fn webhook(
             .collect();
         headers.insert(name.as_str().to_owned(), json!(values.join(", ")));
     }
-    let answer = crate::workflows::deliver_hook(
-        &state,
-        &json!({
-            "hookId": hook_id,
-            "token": token,
-            "request": {
-                "method": parts.method.as_str(),
-                "headers": headers,
-                "query": parts.uri.query().unwrap_or_default(),
-                "body": String::from_utf8_lossy(&body),
+    let query = parts.uri.query().unwrap_or_default().to_owned();
+    let relay = crate::scheduled_tasks::webhook::verify_relay_delivery(
+        &state.config.secrets_dir(),
+        &state.environment_id,
+        &headers,
+        &hook_id,
+    );
+    if !hook_id.starts_with("wf-") {
+        use crate::scheduled_tasks::{webhook, webhook_template::WebhookRequest};
+        let answer = webhook::trigger(
+            &state,
+            webhook::Delivery {
+                token,
+                request: WebhookRequest {
+                    method: parts.method.as_str().to_owned(),
+                    path: format!(
+                        "/api/hooks/{}",
+                        crate::mcp::tools::threads::uri_component(&hook_id)
+                    ),
+                    query,
+                    headers,
+                    body_text: encoding_rs::UTF_8
+                        .decode_with_bom_removal(&body)
+                        .0
+                        .into_owned(),
+                },
+                hook_id,
+                body,
+                relay,
             },
-        }),
-    )
-    .await;
+        )
+        .await;
+        return hook_response(answer.status, answer.body, answer.outcome);
+    }
+    if crate::host::managed_policy::capability_denial("webhookTasks").is_some() {
+        return hook_response(
+            403,
+            json!({"error": "blocked_by_policy"}),
+            "blocked_by_policy",
+        );
+    }
+    let mut delivery = json!({
+        "hookId": hook_id,
+        "token": token,
+        "request": {
+            "method": parts.method.as_str(),
+            "headers": headers,
+            "query": query,
+            "body": encoding_rs::UTF_8.decode_with_bom_removal(&body).0,
+        },
+    });
+    if let Some(relay) = relay {
+        delivery["deliveryId"] = json!(format!("relay:{}", relay.id));
+    }
+    let answer = crate::workflows::deliver_hook(&state, &delivery).await;
     let status = answer["status"].as_u64().unwrap_or(500) as u16;
     let mut response = hook_response(
         status,
@@ -305,13 +439,14 @@ async fn browser_session(
     let inner = state.clone();
     let result = state
         .write(move |connection| {
-            let grant = match inner
-                .auth
-                .consume_pairing_credential(connection, &credential, None)
-            {
-                Ok(grant) => grant,
-                Err(failure) => return Ok(Err(failure)),
-            };
+            let grant =
+                match inner
+                    .auth
+                    .consume_pairing_credential(connection, &credential, None, None)
+                {
+                    Ok(grant) => grant,
+                    Err(failure) => return Ok(Err(failure)),
+                };
             if let Some(previous) = previous {
                 connection.execute(
                     "UPDATE auth_sessions SET revoked_at = ?1 WHERE session_id = ?2 AND method = ?3
@@ -357,9 +492,9 @@ async fn browser_session(
             }
             no_store(response)
         }
-        Ok(Err(ConsumeFailure::ScopeNotGranted)) => no_store(request_invalid("scope_not_granted")),
-        Ok(Err(ConsumeFailure::Invalid)) => no_store(auth_failure(CredentialFailure::Invalid)),
-        Err(error) => no_store(internal_error("access_token_issuance_failed", error)),
+        Ok(Err(ConsumeFailure::ScopeNotGranted)) => request_invalid("scope_not_granted"),
+        Ok(Err(ConsumeFailure::Invalid)) => auth_failure(CredentialFailure::Invalid),
+        Err(error) => internal_error("browser_session_issuance_failed", error),
     }
 }
 
@@ -390,6 +525,11 @@ async fn oauth_token(
     {
         return schema_error();
     }
+    let renews = match field("subject_token_type") {
+        Some(t3_protocol::http::BOOTSTRAP_TOKEN_TYPE) => false,
+        Some(t3_protocol::http::ACCESS_TOKEN_TYPE) => true,
+        _ => return schema_error(),
+    };
     // `parseOAuthScope` then `filter(Schema.is(AuthGrantScope))`: unknown scopes are dropped.
     let requested_scopes = match text("scope") {
         None => None,
@@ -400,37 +540,39 @@ async fn oauth_token(
                     .filter(|scope| auth::is_grant_scope(scope))
                     .collect();
                 if known.is_empty() {
-                    return no_store(request_invalid("invalid_scope"));
+                    return request_invalid("invalid_scope");
                 }
                 Some(known)
             }
-            None => return no_store(request_invalid("invalid_scope")),
+            None => return request_invalid("invalid_scope"),
         },
     };
-    if headers.contains_key("dpop") {
-        // This server does not verify DPoP proofs; it never advertises accessTokenRenewal.
-        let mut response = auth_failure(CredentialFailure::Invalid);
-        response
-            .headers_mut()
-            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("DPoP"));
-        return no_store(response);
-    }
-    match field("subject_token_type") {
-        Some(t3_protocol::http::BOOTSTRAP_TOKEN_TYPE) => {}
-        // Renewing an access token needs a DPoP proof.
-        Some(t3_protocol::http::ACCESS_TOKEN_TYPE) => {
-            if requested_scopes.is_some() {
-                return no_store(request_invalid("invalid_scope"));
-            }
-            let mut response = auth_failure(CredentialFailure::Invalid);
-            response
-                .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("DPoP"));
-            return no_store(response);
+    let proof = if headers.contains_key("dpop") {
+        match crate::dpop::check_request(&headers, None, None, None) {
+            Ok(proof) => Some(proof),
+            Err(failure) => return dpop_challenge(auth_failure(failure)),
         }
-        _ => return schema_error(),
-    }
+    } else {
+        None
+    };
     let credential = text("subject_token").unwrap_or_default().to_owned();
+    if renews {
+        if requested_scopes.is_some() {
+            return no_store(request_invalid("invalid_scope"));
+        }
+        let Some(proof) = proof else {
+            return no_store(dpop_challenge(auth_failure(CredentialFailure::Invalid)));
+        };
+        let inner = state.clone();
+        let renewed = state
+            .write(move |connection| inner.auth.renew(connection, &credential, &proof))
+            .await;
+        return no_store(match renewed {
+            Ok(Ok((issued, scopes))) => access_token(&issued, &scopes, true),
+            Ok(Err(failure)) => auth_failure(failure),
+            Err(error) => internal_error("access_token_issuance_failed", error),
+        });
+    }
     let client = client_metadata(
         &headers,
         Some(peer.ip()),
@@ -439,45 +581,70 @@ async fn oauth_token(
         text("client_os").map(str::to_owned),
     );
     let inner = state.clone();
+    let bound = proof.is_some();
     let result = state
         .write(move |connection| {
+            let key = proof.as_ref().map(|proof| proof.thumbprint.as_str());
             let grant = match inner.auth.consume_pairing_credential(
                 connection,
                 &credential,
                 requested_scopes.as_deref(),
+                key,
             ) {
                 Ok(grant) => grant,
-                Err(failure) => return Ok(Err(failure)),
+                Err(ConsumeFailure::ScopeNotGranted) => {
+                    return Ok(Err(request_invalid("scope_not_granted")));
+                }
+                Err(ConsumeFailure::Invalid) => {
+                    return Ok(Err(auth_failure(CredentialFailure::Invalid)));
+                }
             };
+            if let Some(proof) = &proof
+                && let Err(failure) = inner.auth.spend_binding_proof(&grant.subject, proof)
+            {
+                return Ok(Err(auth_failure(failure)));
+            }
             let client = auth::ClientMetadata {
                 label: grant.label.clone().or(client.label),
                 ..client
             };
-            let issued = inner.auth.issue_session(
+            let issued = inner.auth.issue(
                 connection,
-                &grant.subject,
-                &grant.scopes,
-                SessionMethod::Bearer,
-                &client,
+                &auth::NewSession {
+                    subject: &grant.subject,
+                    scopes: &grant.scopes,
+                    method: match key {
+                        Some(_) => SessionMethod::Dpop,
+                        None => SessionMethod::Bearer,
+                    },
+                    client: &client,
+                    runtime_mode_ceiling: None,
+                    peer_link: false,
+                    proof_key: key,
+                },
             )?;
             Ok(Ok((issued, grant.scopes)))
         })
         .await;
     match result {
-        Ok(Ok((issued, scopes))) => no_store(json_response(
-            StatusCode::OK,
-            json!({
-                "access_token": issued.token,
-                "issued_token_type": t3_protocol::http::ACCESS_TOKEN_TYPE,
-                "token_type": "Bearer",
-                "expires_in": (issued.expires_at_ms - time::now_ms()).div_euclid(1000),
-                "scope": scopes.join(" "),
-            }),
-        )),
-        Ok(Err(ConsumeFailure::ScopeNotGranted)) => no_store(request_invalid("scope_not_granted")),
-        Ok(Err(ConsumeFailure::Invalid)) => no_store(auth_failure(CredentialFailure::Invalid)),
+        Ok(Ok((issued, scopes))) => no_store(access_token(&issued, &scopes, bound)),
+        Ok(Err(refused)) => no_store(refused),
         Err(error) => no_store(internal_error("access_token_issuance_failed", error)),
     }
+}
+
+/// `toAccessTokenResult`.
+fn access_token(issued: &auth::IssuedSession, scopes: &[String], bound: bool) -> Response {
+    json_response(
+        StatusCode::OK,
+        json!({
+            "access_token": issued.token,
+            "issued_token_type": t3_protocol::http::ACCESS_TOKEN_TYPE,
+            "token_type": if bound { "DPoP" } else { "Bearer" },
+            "expires_in": ((issued.expires_at_ms - time::now_ms()) / 1000).max(0),
+            "scope": scopes.join(" "),
+        }),
+    )
 }
 
 /// `application/x-www-form-urlencoded` → map (`+` is a space).
@@ -514,15 +681,13 @@ fn serde_urlencoded_pairs(body: &[u8]) -> Option<HashMap<String, String>> {
 async fn issue_ticket(state: SharedState, headers: HeaderMap, audience: Option<&str>) -> Response {
     match authenticate(&state, &headers).await {
         Ok(session) => {
-            let (ticket, expires_at) = state
-                .auth
-                .issue_websocket_ticket(&session.session_id, audience);
+            let (ticket, expires_at) = state.auth.issue_websocket_ticket(&session, audience);
             no_store(json_response(
                 StatusCode::OK,
                 json!({"ticket": ticket, "expiresAt": time::format_iso(expires_at)}),
             ))
         }
-        Err(failure) => auth_failure(failure),
+        Err(failure) => denied(&headers, failure),
     }
 }
 
@@ -549,7 +714,7 @@ async fn pairing_token(
 ) -> Response {
     let session = match authenticate(&state, &headers).await {
         Ok(session) => session,
-        Err(failure) => return auth_failure(failure),
+        Err(failure) => return denied(&headers, failure),
     };
     if !session.has_scope("access:write") {
         return scope_required("access:write");
@@ -627,8 +792,8 @@ async fn pairing_token(
     if let Some(missing) = scopes.iter().find(|scope| !session.has_scope(scope)) {
         return scope_required(missing);
     }
-    if bind_to_session_key {
-        // Only a DPoP session has a key, and this server issues none.
+    let proof_key = session.proof_key.filter(|_| bind_to_session_key);
+    if bind_to_session_key && proof_key.is_none() {
         return request_invalid("session_key_required");
     }
     if let Some(message) = crate::host::managed_policy::pairing_refusal() {
@@ -650,13 +815,15 @@ async fn pairing_token(
                     (!peer_link).then_some(prefix),
                     label_for_row.as_deref(),
                     auth::PAIRING_TTL_MS,
+                    proof_key.as_deref(),
                 ),
                 None => inner.auth.create_pairing_link(
                     connection,
                     &scopes,
-                    "one-time-token",
+                    auth::PAIRING_LINK_SUBJECT,
                     label_for_row.as_deref(),
                     auth::PAIRING_TTL_MS,
+                    proof_key.as_deref(),
                 ),
             }
         })
@@ -674,9 +841,9 @@ async fn pairing_token(
                     body["purpose"] = json!("peer-link");
                 }
             }
-            no_store(json_response(StatusCode::OK, body))
+            json_response(StatusCode::OK, body)
         }
-        Err(error) => internal_error("pairing_link_creation_failed", error),
+        Err(error) => internal_error("pairing_credential_issuance_failed", error),
     }
 }
 
@@ -689,7 +856,7 @@ async fn revoke_pairing_link(
 ) -> Response {
     let session = match authenticate(&state, &headers).await {
         Ok(session) => session,
-        Err(failure) => return auth_failure(failure),
+        Err(failure) => return denied(&headers, failure),
     };
     if !session.has_scope("access:write") {
         return scope_required("access:write");
@@ -741,7 +908,7 @@ async fn approve_connect_device(
 ) -> Response {
     let session = match authenticate(&state, &headers).await {
         Ok(session) => session,
-        Err(failure) => return auth_failure(failure),
+        Err(failure) => return denied(&headers, failure),
     };
     if !session.has_scope("access:write") {
         return scope_required("access:write");
@@ -784,7 +951,7 @@ async fn revoke_connect_device(
 ) -> Response {
     let session = match authenticate(&state, &headers).await {
         Ok(session) => session,
-        Err(failure) => return auth_failure(failure),
+        Err(failure) => return denied(&headers, failure),
     };
     if !session.has_scope("access:write") {
         return scope_required("access:write");
@@ -895,7 +1062,7 @@ async fn revoke_client(
 ) -> Response {
     let session = match authenticate(&state, &headers).await {
         Ok(session) => session,
-        Err(failure) => return auth_failure(failure),
+        Err(failure) => return denied(&headers, failure),
     };
     if !session.has_scope("access:write") {
         return scope_required("access:write");
@@ -939,7 +1106,7 @@ async fn revoke_client(
 async fn revoke_other_clients(State(state): State<SharedState>, headers: HeaderMap) -> Response {
     let session = match authenticate(&state, &headers).await {
         Ok(session) => session,
-        Err(failure) => return auth_failure(failure),
+        Err(failure) => return denied(&headers, failure),
     };
     if !session.has_scope("access:write") {
         return scope_required("access:write");
@@ -973,12 +1140,12 @@ async fn revoke_other_clients(State(state): State<SharedState>, headers: HeaderM
 async fn orchestration_shell(
     State(state): State<SharedState>,
     headers: HeaderMap,
-    Query(_query): Query<HashMap<String, String>>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     // Authentication runs before the header is decoded, as Effect's HttpApi security does.
     let session = match authenticate(&state, &headers).await {
         Ok(session) => session,
-        Err(failure) => return auth_failure(failure),
+        Err(failure) => return denied(&headers, failure),
     };
     if auth::header(&headers, t3_protocol::http::ORCHESTRATION_PROTOCOL_HEADER) != Some("2") {
         return schema_error();
@@ -987,7 +1154,15 @@ async fn orchestration_shell(
         return scope_required("orchestration:read");
     }
     // `resumeFrom` is ignored: the answer is always a full snapshot, never `{resumable: true}`.
-    match state.read(shell::read_shell_snapshot).await {
+    let asked = |key: &str| query.get(key).is_some_and(|value| value == "1");
+    let trims = shell_trim::Trims {
+        idle_subagents: asked("omitIdleSubagents"),
+        older_settled: asked("omitOlderSettled"),
+    };
+    match state
+        .read(move |connection| shell_trim::read_subscriber_snapshot(connection, trims))
+        .await
+    {
         Ok(snapshot) => json_response(StatusCode::OK, snapshot),
         Err(error) => internal_error("shell_snapshot_failed", error),
     }
@@ -1001,7 +1176,7 @@ async fn pull_request_diff(
     body: axum::body::Bytes,
 ) -> Response {
     if let Err(failure) = authenticate(&state, &headers).await {
-        return auth_failure(failure);
+        return denied(&headers, failure);
     }
     let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
         return schema_error();
@@ -1021,6 +1196,11 @@ const ALLOWED_HEADERS: &str = "authorization,b3,traceparent,content-type,content
 /// `http.ts:491-531`: non-credentialed wildcard CORS, plus credentialed CORS for the dev origin
 /// and the desktop renderer origins when a dev URL is set.
 async fn cors(State(state): State<SharedState>, request: Request, next: Next) -> Response {
+    // MCP refuses every browser origin itself, so nothing here may answer for it.
+    let path = request.uri().path();
+    if path == "/mcp" || path.starts_with(crate::host::mcp_relay::PATH_PREFIX) {
+        return next.run(request).await;
+    }
     let origin = auth::header(request.headers(), "origin").map(str::to_owned);
     let credentialed = state.config.is_dev()
         && origin

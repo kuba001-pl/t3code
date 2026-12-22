@@ -49,7 +49,7 @@ impl AndroidBackend {
             .or_else(|| process::which(name))
     }
 
-    fn adb(&self) -> Result<Command> {
+    pub(crate) fn adb(&self) -> Result<Command> {
         let adb = self.tool("platform-tools", "adb").ok_or_else(|| {
             Error::Unavailable(
                 "Android Platform-Tools (adb) not found. Install them with sdkmanager or set ANDROID_HOME."
@@ -138,15 +138,19 @@ impl AndroidBackend {
         let props = self
             .shell(
                 serial,
-                "getprop ro.build.version.release; getprop ro.product.model",
+                "getprop ro.build.version.release; getprop ro.product.model; \
+                 getprop ro.product.manufacturer",
             )
             .await?;
         let mut props = props.lines();
         let os_version = non_empty(props.next());
         let model = non_empty(props.next());
-        let name = match self.avd_name(serial).await {
-            Some(avd) => avd,
-            None => model.clone().unwrap_or_else(|| serial.to_owned()),
+        let manufacturer = non_empty(props.next());
+        let name = match (self.avd_name(serial).await, &model, manufacturer) {
+            (Some(avd), _, _) => avd,
+            (None, Some(model), Some(manufacturer)) => format!("{manufacturer} {model}"),
+            (None, Some(model), None) => model.clone(),
+            (None, None, _) => serial.to_owned(),
         };
         Ok(Device {
             id: serial.to_owned(),
@@ -707,6 +711,20 @@ impl DeviceBackend for AndroidBackend {
             )
             .await?;
         Ok(parse_android_settings(&out))
+    }
+
+    async fn accessibility(&self, id: &str, captured_at: &str) -> Result<serde_json::Value> {
+        let serial = self.serial(id).await?;
+        crate::hub::android_accessibility(self, &serial, captured_at).await
+    }
+
+    async fn fold(
+        &self,
+        id: &str,
+        posture: Option<crate::FoldPosture>,
+    ) -> Result<serde_json::Value> {
+        let serial = self.serial(id).await?;
+        crate::hub::fold(self, &serial, posture).await
     }
 
     /// `setOrientation` in `DeviceActions.ts`: an emulator turns by tilting its accelerometer

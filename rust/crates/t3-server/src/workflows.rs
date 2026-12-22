@@ -163,17 +163,26 @@ pub fn start(state: &SharedState) {
     });
 }
 
-type FolderWatch = (
+/// A folder's changes; `true` when the folder itself was removed or moved away.
+pub type FolderWatch = (
     notify::RecommendedWatcher,
-    tokio::sync::mpsc::UnboundedReceiver<()>,
+    tokio::sync::mpsc::UnboundedReceiver<bool>,
 );
 
-fn watch_folder(directory: &Path) -> Option<FolderWatch> {
+pub fn watch_folder(directory: &Path) -> Option<FolderWatch> {
     use notify::Watcher;
     let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+    let folder = directory.to_owned();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        if event.is_ok_and(|event| !event.kind.is_access()) {
-            let _ = tx.send(());
+        if let Ok(event) = event
+            && !event.kind.is_access()
+        {
+            let moved = event.kind.is_remove()
+                || matches!(
+                    event.kind,
+                    notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                );
+            let _ = tx.send(moved && event.paths.contains(&folder));
         }
     })
     .ok()?;
@@ -558,12 +567,19 @@ pub async fn tool(
     // The engine checks this again; with none up, a refusal still comes before anything else.
     if !matches!(action, "list" | "read" | "questions" | "store") {
         let access = crate::mcp::tools::access::writing_caller(state, caller).await?;
+        let what = "start or change workflow runs, or read hook paths";
+        crate::mcp::tools::access::assert_not_linked(caller, &access, what)?;
+        // `assertBroadestAccess`: full access, or an administrator's ceiling below it.
+        let broadest = crate::host::managed_policy::runtime_mode_ceiling()
+            .map_or("full-access", |(_, ceiling)| ceiling);
         let limits = &access.limits;
-        if limits.runtime_mode != "full-access" || limits.interaction_mode != "default" {
+        if crate::mcp::tools::access::runtime_mode_above(broadest, &limits.runtime_mode)
+            || limits.interaction_mode != "default"
+        {
             return Err(crate::mcp::tools::failure(
                 "capability_denied",
                 &format!(
-                    "Only a caller with full-access/default access can start or change workflow runs, or read hook paths, because that work picks its own modes. This caller is limited to {}/{}.",
+                    "Only a caller with {broadest}/default access can {what}, because that work picks its own modes. This caller is limited to {}/{}.",
                     limits.runtime_mode, limits.interaction_mode
                 ),
             ));

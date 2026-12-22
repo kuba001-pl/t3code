@@ -15,7 +15,7 @@ mod rates;
 mod reader;
 mod record;
 mod scan;
-mod sources;
+pub(super) mod sources;
 mod tz;
 
 use std::collections::{HashMap, HashSet};
@@ -479,7 +479,7 @@ fn js_json(value: &Value) -> String {
 }
 
 /// ECMAScript `Number::toString`.
-fn js_number(value: f64) -> String {
+pub(crate) fn js_number(value: f64) -> String {
     if value == 0.0 {
         return "0".into();
     }

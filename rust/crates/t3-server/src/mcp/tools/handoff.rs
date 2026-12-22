@@ -413,6 +413,17 @@ async fn run_setup_script(
     project_cwd: &str,
     worktree_path: &str,
 ) -> Value {
+    let owner = thread_id.to_owned();
+    let fenced = state
+        .read(move |connection| {
+            crate::orchestration::setup_script::started_by_fenced_link(connection, &owner)
+        })
+        .await;
+    match fenced {
+        Ok(false) => {}
+        Ok(true) => return json!({"status": "skipped"}),
+        Err(error) => return json!({"status": "failed", "detail": error.to_string()}),
+    }
     let settings = state.host.settings.get();
     let scripts = crate::orchestration::setup_script::resolve_scripts(
         &settings,

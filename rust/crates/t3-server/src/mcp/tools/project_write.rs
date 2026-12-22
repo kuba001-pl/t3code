@@ -22,7 +22,7 @@ fn invalid(message: &str) -> Value {
 /// `projectFailure`.
 fn project_failure(error: ProjectFailure) -> Value {
     let message = match error {
-        ProjectFailure::Failed => return access::unavailable(),
+        ProjectFailure::Failed | ProjectFailure::Root(_) => return access::unavailable(),
         ProjectFailure::Invalid(detail) => detail,
         ProjectFailure::NotFound => "The project was not found.".into(),
         ProjectFailure::Conflict { .. } => {
@@ -37,17 +37,8 @@ fn project_failure(error: ProjectFailure) -> Value {
 
 /// `WorkspacePaths.normalizeWorkspaceRoot`: `~` expanded, resolved, and an existing folder.
 fn normalize_root(root: &str, create_if_missing: bool) -> Result<String, ProjectFailure> {
-    let resolved = paths::resolve(&[&paths::expand_home(root.trim())]);
-    let path = std::path::Path::new(&resolved);
-    let mut metadata = std::fs::metadata(path);
-    if metadata.is_err() && create_if_missing {
-        std::fs::create_dir_all(path).map_err(|_| ProjectFailure::Failed)?;
-        metadata = std::fs::metadata(path);
-    }
-    match metadata {
-        Ok(info) if info.is_dir() => Ok(resolved),
-        _ => Err(ProjectFailure::Failed),
-    }
+    paths::normalize_workspace_root(root.trim(), create_if_missing)
+        .map_err(|error| ProjectFailure::Root(error.defect()))
 }
 
 fn real_path(path: &str) -> String {
@@ -209,7 +200,7 @@ async fn read_committed(
 }
 
 /// `ProjectService.create`.
-async fn create_project(
+pub(crate) async fn create_project(
     state: &SharedState,
     input: &Map<String, Value>,
 ) -> Result<Value, ProjectFailure> {
@@ -259,7 +250,7 @@ fn with_settings(state: &SharedState, project: Value) -> Value {
 }
 
 pub async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    writes::environment_writer(state, caller).await?;
+    writes::environment_adder(state, caller).await?;
     let mut input = args.as_object().cloned().unwrap_or_default();
     let model_given = input
         .get("defaultModelSelection")
@@ -332,7 +323,7 @@ pub async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
 }
 
 /// `ProjectService.update`.
-async fn update_project(
+pub(crate) async fn update_project(
     state: &SharedState,
     input: &Map<String, Value>,
 ) -> Result<Value, ProjectFailure> {
@@ -352,6 +343,22 @@ async fn update_project(
         None => previous_root.clone(),
         Some(root) => normalize_root(root, false)?,
     };
+    if let Some(expected) = input.get("expectedMissingWorkspaceRoot") {
+        let present = match std::fs::metadata(&previous_root) {
+            Ok(found) => found.is_dir(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => {
+                return Err(ProjectFailure::Invalid(format!(
+                    "Could not check the project directory: {previous_root}"
+                )));
+            }
+        };
+        if present || *expected != existing["workspaceRoot"] {
+            return Err(ProjectFailure::Invalid(
+                "The project directory is available. Reopen the thread and try again.".into(),
+            ));
+        }
+    }
     let mut command = Map::new();
     command.insert("type".into(), json!("project.update"));
     command.insert("commandId".into(), input["commandId"].clone());
@@ -426,13 +433,14 @@ pub(crate) async fn is_scratch_project(state: &SharedState, project_id: &str) ->
     root == scratch || root == real_path(&scratch)
 }
 
-/// `ProjectService.delete`: the project's threads first (with `force`), then the project.
-async fn delete_project(
+/// `ProjectService.delete` up to the project itself: its threads go first (with `force`). Says
+/// whether this is the project's first delete.
+pub(crate) async fn delete_project_threads(
     state: &SharedState,
     project_id: &str,
     command_id: &str,
     force: bool,
-) -> Result<Value, ProjectFailure> {
+) -> Result<bool, ProjectFailure> {
     let id = project_id.to_owned();
     let existing = state
         .read(move |connection| crate::orchestration::runtime::read_project_row(connection, &id))
@@ -471,6 +479,16 @@ async fn delete_project(
                 .map_err(|_| ProjectFailure::Failed)?;
         }
     }
+    Ok(first_delete)
+}
+
+async fn delete_project(
+    state: &SharedState,
+    project_id: &str,
+    command_id: &str,
+    force: bool,
+) -> Result<Value, ProjectFailure> {
+    let first_delete = delete_project_threads(state, project_id, command_id, force).await?;
     state
         .orchestrator
         .commit_project_mutation(&json!({
@@ -483,22 +501,6 @@ async fn delete_project(
         clear_project_settings_overrides(state, project_id).await;
     }
     read_committed(state, project_id, true).await
-}
-
-/// Whether `project_id` has a project row that is not deleted (a delete of it is the first).
-pub(crate) async fn is_live_project(state: &SharedState, project_id: &str) -> bool {
-    let id = project_id.to_owned();
-    state
-        .read(move |connection| {
-            connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM projection_projects
-                   WHERE project_id = ?1 AND deleted_at IS NULL)",
-                [id],
-                |row| row.get::<_, bool>(0),
-            )
-        })
-        .await
-        .unwrap_or(false)
 }
 
 /// `clearProjectSettingsOverrides` (`deletedProjectOverridePatch`), best effort.
