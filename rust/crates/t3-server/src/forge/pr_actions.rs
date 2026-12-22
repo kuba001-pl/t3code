@@ -536,13 +536,32 @@ async fn cleaned_message(
     Ok((cleaned != text).then(|| (cleaned, message["headRefOid"].clone())))
 }
 
-/// `runAction`'s refusals, then the action; a summary when the action answered with one.
+/// `runAction`: a branch is deleted only by the verified account that reaches its repository.
 async fn run_action(
     state: &SharedState,
     project: &ListProject,
     reference: &Ref,
     payload: &Value,
 ) -> Result<Option<Value>, Value> {
+    check_supported(payload)?;
+    let account = if payload["action"] == "delete-branch" {
+        let settings = crate::forge::settings(state);
+        let verified = super::pr_reads::verified_credential(
+            &settings,
+            &project.host,
+            Some(&project.repository),
+        )
+        .await
+        .map_err(|error| github_failure("runAction", "routeIdentity", &error))?;
+        Some(verified.credential)
+    } else {
+        None
+    };
+    github::pinned(account, perform(state, project, reference, payload)).await
+}
+
+/// `runAction`'s refusals that need no read.
+fn check_supported(payload: &Value) -> Result<(), Value> {
     let operation = "runAction";
     let action = payload["action"].as_str().unwrap_or_default();
     let stack = !payload["stackNumber"].is_null();
@@ -570,11 +589,21 @@ async fn run_action(
             "This host cannot merge with the fast-forward strategy.",
         ));
     }
+    Ok(())
+}
+
+/// The action itself; a summary when it answered with one.
+async fn perform(
+    state: &SharedState,
+    project: &ListProject,
+    reference: &Ref,
+    payload: &Value,
+) -> Result<Option<Value>, Value> {
+    let operation = "runAction";
+    let action = payload["action"].as_str().unwrap_or_default();
+    let stack = !payload["stackNumber"].is_null();
     let settings = crate::forge::settings(state);
     let number = reference.number;
-    if action == "delete-branch" {
-        verify_credential(&settings, project).await?;
-    }
     let viewer = if action == "update-branch" {
         match super::pr_detail::viewer_permissions_with_branch(&settings, project, number).await {
             Ok(viewer) => Ok(viewer),
@@ -655,34 +684,6 @@ async fn run_action(
     .await
     .map_err(|e| github_failure(operation, "runAction", &e))?;
     Ok(summary.map(|raw| to_summary(project, &raw, observed_at)))
-}
-
-/// `withVerifiedCredential` for a branch deletion: the repository's credential is verified once
-/// per ten minutes before it deletes anything.
-async fn verify_credential(settings: &Value, project: &ListProject) -> Result<(), Value> {
-    static VERIFIED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
-        std::sync::OnceLock::new();
-    let verified = VERIFIED.get_or_init(Default::default);
-    let key = format!(
-        "{}\0{}",
-        project.host.to_lowercase(),
-        project.repository.to_lowercase()
-    );
-    let now = crate::time::now_ms();
-    if verified
-        .lock()
-        .expect("verified credentials")
-        .get(&key)
-        .is_some_and(|at| now - at < 10 * 60_000)
-    {
-        return Ok(());
-    }
-    super::pr_reads::routing_identity_of(settings, &project.host).await?;
-    verified
-        .lock()
-        .expect("verified credentials")
-        .insert(key, now);
-    Ok(())
 }
 
 /// `runActionAndInvalidate`: readers refresh whether the action ran or was refused.

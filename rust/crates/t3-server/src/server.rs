@@ -121,7 +121,10 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
                 db: db.clone(),
             }),
         });
-    crate::forge::identity::use_settings(config.settings_path());
+    crate::forge::identity::use_settings(crate::host::settings::SettingsStore::new(
+        config.settings_path(),
+        config.secrets_dir(),
+    ));
     orchestrator.start().await?;
     crate::workspace::projects::probe_scratch_root(&config.base_dir).await;
     let state = Arc::new(AppState {
@@ -163,6 +166,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     crate::host::cleanup::start(&state);
     crate::host::storage::start(&state);
     crate::host::usage_sources::start(&state);
+    crate::forge::github::app::start(&state);
     crate::forge::pr_linked::start(&state);
     crate::scheduled_tasks::start(&state);
     crate::peer::delegation::start(&state);

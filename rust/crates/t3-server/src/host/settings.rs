@@ -587,7 +587,15 @@ impl SettingsStore {
     /// The effective settings with saved credentials read back from the secret store, for the
     /// server's own use (text generators, checks); never for the wire.
     pub fn get_hydrated(&self) -> Map<String, Value> {
-        let mut settings = self.get();
+        self.hydrated(self.get())
+    }
+
+    /// `get_hydrated` with the settings the user saved only, without the defaults.
+    pub fn saved_hydrated(&self) -> Map<String, Value> {
+        self.hydrated(crate::server_config::read_settings(&self.path))
+    }
+
+    fn hydrated(&self, mut settings: Map<String, Value>) -> Map<String, Value> {
         settings_secrets::hydrate(&mut settings, &|name| {
             self.secrets
                 .get(name)

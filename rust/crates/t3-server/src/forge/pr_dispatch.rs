@@ -539,49 +539,62 @@ pub async fn dispatch(
             Some(key) => reply(super::pr_linked::linked_pull_request_threads(state, key).await),
         });
     }
-    if let Err(error) = verify_account(state, &reference).await {
-        return Some(fail(error));
-    }
+    let account = match verify_account(state, &reference).await {
+        Ok(account) => account,
+        Err(error) => return Some(fail(error)),
+    };
+    let run = on_pull_request(state, scope, tag, &reference, payload);
+    Some(super::github::pinned(account, run).await)
+}
+
+/// A call about one pull request, under the account it named.
+async fn on_pull_request(
+    state: &SharedState,
+    scope: &str,
+    tag: &str,
+    reference: &Ref,
+    payload: &Value,
+) -> Reply {
     if let Some(write) = tag.strip_prefix("pullRequests.")
         && WRITE == scope
     {
-        return Some(reply(if write == "runAction" {
-            super::pr_actions::dispatch(state, &reference, payload).await
+        return reply(if write == "runAction" {
+            super::pr_actions::dispatch(state, reference, payload).await
         } else {
-            super::pr_writes::dispatch(state, write, &reference, payload).await
-        }));
+            super::pr_writes::dispatch(state, write, reference, payload).await
+        });
     }
-    Some(match tag {
-        "pullRequests.detail" => reply(super::pr_detail::detail(state, &reference).await),
-        "pullRequests.checks" => reply(super::pr_detail::checks(state, &reference).await),
+    match tag {
+        "pullRequests.detail" => reply(super::pr_detail::detail(state, reference).await),
+        "pullRequests.checks" => reply(super::pr_detail::checks(state, reference).await),
         "pullRequests.reviewerCandidates" => match optional_query(payload) {
             Ok(query) => {
-                reply(details::reviewer_candidates(state, &reference, query.as_deref()).await)
+                reply(details::reviewer_candidates(state, reference, query.as_deref()).await)
             }
             Err(reply) => reply,
         },
-        "pullRequests.labelCandidates" => reply(details::label_candidates(state, &reference).await),
-        "pullRequests.filesViewed" => reply(details::files_viewed(state, &reference).await),
-        "pullRequests.changeBreakdown" => reply(details::change_breakdown(state, &reference).await),
+        "pullRequests.labelCandidates" => reply(details::label_candidates(state, reference).await),
+        "pullRequests.filesViewed" => reply(details::files_viewed(state, reference).await),
+        "pullRequests.changeBreakdown" => reply(details::change_breakdown(state, reference).await),
         "pullRequests.threadComments" => {
             let thread = match required_str(payload, "threadId") {
                 Ok(v) => v,
-                Err(reply) => return Some(reply),
+                Err(reply) => return reply,
             };
             let cursor = match required_str(payload, "cursor") {
                 Ok(v) => v,
-                Err(reply) => return Some(reply),
+                Err(reply) => return reply,
             };
-            reply(details::thread_comments(state, &reference, thread, cursor).await)
+            reply(details::thread_comments(state, reference, thread, cursor).await)
         }
-        "pullRequests.activity" => reply(super::pr_activity::activity(state, &reference).await),
+        "pullRequests.activity" => reply(super::pr_activity::activity(state, reference).await),
         "pullRequests.diffFileContents" => {
             if let Err(reply) = diff_file_input(payload) {
-                return Some(reply);
+                return reply;
             }
-            reply(super::pr_diff::diff_file_contents(state, &reference, payload).await)
+            reply(super::pr_diff::diff_file_contents(state, reference, payload).await)
         }
-        "pullRequests.reviewGuide" => reply(review_guide(state, &reference).await),
-        _ => reply(generate_review_guide(state, &reference).await),
-    })
+        "pullRequests.reviewGuide" => reply(review_guide(state, reference).await),
+        _ => reply(generate_review_guide(state, reference).await),
+    }
 }

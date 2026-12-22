@@ -36,7 +36,9 @@ fn asks_statuses(host: &str) -> bool {
 fn reason_for(error: &GitHubError) -> &'static str {
     match error {
         GitHubError::CliMissing { .. } => "missing-tool",
-        GitHubError::NotSignedIn { .. } | GitHubError::Authentication { .. } => "unauthenticated",
+        GitHubError::NotSignedIn { .. }
+        | GitHubError::HostDisabled { .. }
+        | GitHubError::Authentication { .. } => "unauthenticated",
         GitHubError::RateLimit { .. } | GitHubError::Paused { .. } => "rate-limited",
         GitHubError::NotFound { .. } => "not-found",
         _ => "failed",

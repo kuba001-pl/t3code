@@ -33,11 +33,18 @@ const DEFAULT_REPOSITORIES_MAX: usize = 8;
 pub struct TaskFolderError {
     pub operation: &'static str,
     pub detail: String,
+    /// The Git failure behind it, as a client reads it.
+    pub cause: Option<Value>,
 }
 
 impl TaskFolderError {
     pub fn to_wire(&self) -> Value {
-        json!({"_tag": "TaskFolderError", "detail": self.detail, "operation": self.operation})
+        let mut wire =
+            json!({"_tag": "TaskFolderError", "detail": self.detail, "operation": self.operation});
+        if let Some(cause) = &self.cause {
+            wire["cause"] = cause.clone();
+        }
+        wire
     }
 }
 
@@ -47,6 +54,7 @@ fn refuse<T>(operation: &'static str, detail: impl Into<String>) -> Result<T> {
     Err(TaskFolderError {
         operation,
         detail: detail.into(),
+        cause: None,
     })
 }
 
@@ -54,17 +62,26 @@ fn failed<E: Detail>(operation: &'static str, prefix: &str) -> impl Fn(E) -> Tas
     move |error| TaskFolderError {
         operation,
         detail: format!("{prefix}: {}", error.detail()),
+        cause: error.cause(),
     }
 }
 
 /// `failureDetail`.
 trait Detail {
     fn detail(&self) -> String;
+
+    fn cause(&self) -> Option<Value> {
+        None
+    }
 }
 
 impl Detail for GitCommandError {
     fn detail(&self) -> String {
         self.detail.clone()
+    }
+
+    fn cause(&self) -> Option<Value> {
+        Some(json!({"name": "GitCommandError", "message": self.message()}))
     }
 }
 
@@ -323,6 +340,7 @@ fn free_branch_name<'a>(
         .ok_or_else(|| TaskFolderError {
             operation: "create",
             detail: format!("No branch name based on \"{branch}\" is free in every repository."),
+            cause: None,
         })
 }
 
@@ -674,6 +692,7 @@ async fn fill(
     let unread = |_| TaskFolderError {
         operation: "read",
         detail: "Could not read task folders.".into(),
+        cause: None,
     };
     folders::put(engine, folder).await.map_err(unread)?;
     watcher.claimed(folder, branch);
@@ -806,6 +825,7 @@ async fn lay_out(
         .map_err(|detail| TaskFolderError {
             operation: "create",
             detail,
+            cause: None,
         })
 }
 
@@ -1248,12 +1268,13 @@ pub async fn add_repository(
         .map_err(failed(OPERATION, "Could not list branches"))?
         .contains(&branch);
     let made_branch = (!existing).then_some(branch.as_str());
-    let made = add_checkout(engine, &checkout, &branch, existing, from_origin).await;
+    let made = add_checkout(engine, &checkout, &branch, existing, from_origin)
+        .await
+        .map_err(|error| {
+            failed(OPERATION, &format!("Could not create the {name} worktree"))(error)
+        });
     let stored = match made {
-        Err(detail) => Err(TaskFolderError {
-            operation: OPERATION,
-            detail: format!("Could not create the {name} worktree: {detail}"),
-        }),
+        Err(error) => Err(error),
         Ok(()) => {
             folder.repositories.push(recorded(&checkout, &name));
             folders::put(engine, &folder)
@@ -1261,6 +1282,7 @@ pub async fn add_repository(
                 .map_err(|_| TaskFolderError {
                     operation: "read",
                     detail: "Could not read task folders.".into(),
+                    cause: None,
                 })
         }
     };
@@ -1287,8 +1309,11 @@ async fn add_checkout(
     branch: &str,
     existing: bool,
     from_origin: bool,
-) -> std::result::Result<(), String> {
-    std::fs::create_dir_all(paths::dirname(&checkout.worktree)).map_err(|e| e.to_string())?;
+) -> std::result::Result<(), GitCommandError> {
+    let folder = paths::dirname(&checkout.worktree);
+    std::fs::create_dir_all(&folder).map_err(|error| {
+        GitCommandError::new("add-repository", "mkdir", &folder, error.to_string())
+    })?;
     let made = async {
         if existing {
             // The thread's branch is already there, so it is checked out, not started again.
@@ -1301,7 +1326,7 @@ async fn add_checkout(
         let start = repository_start(&checkout.repository, from_origin, None).await?;
         create_worktree(engine, checkout, &start, Some(branch), None).await
     };
-    made.await.map_err(|error| error.detail)
+    made.await
 }
 
 pub enum RemoveError {
@@ -1322,6 +1347,7 @@ pub async fn remove_worktree(
         RemoveError::Folder(TaskFolderError {
             operation: "remove",
             detail,
+            cause: None,
         })
     };
     let target = paths::resolve(&[cwd, path]);
@@ -1331,6 +1357,7 @@ pub async fn remove_worktree(
             RemoveError::Folder(TaskFolderError {
                 operation: "read",
                 detail: "Could not read task folders.".into(),
+                cause: None,
             })
         })?
         .filter(|folder| target == folder.root || target == folder.project_path);

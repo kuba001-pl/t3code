@@ -48,7 +48,9 @@ pub fn from_github_error(error: &GitHubError, not_found: &str) -> ReadFailure {
             "No GitHub credential on the server. Set GH_TOKEN, or install the GitHub CLI and run `gh auth login`.".to_owned(),
             Some("missing-tool"),
         ),
-        GitHubError::NotSignedIn { .. } => (error.message(), Some("unauthenticated")),
+        GitHubError::NotSignedIn { .. } | GitHubError::HostDisabled { .. } => {
+            (error.message(), Some("unauthenticated"))
+        }
         GitHubError::Authentication { .. } => (
             "GitHub is not authenticated. Run `gh auth login` (or set GH_TOKEN) and retry.".to_owned(),
             Some("unauthenticated"),
@@ -80,6 +82,7 @@ pub fn from_github_error(error: &GitHubError, not_found: &str) -> ReadFailure {
         GitHubError::Request { .. } => (non_empty(error.message()), Some("unreachable")),
         GitHubError::CliFailed { .. }
         | GitHubError::CliTimeout { .. }
+        | GitHubError::AppSession { .. }
         | GitHubError::Other { .. } => {
             (non_empty(error.message()), None)
         }

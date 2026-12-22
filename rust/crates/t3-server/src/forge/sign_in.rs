@@ -1,59 +1,37 @@
 //! `sourceControl.signIn*`, `appAccess`, `starred` and `star` (`SourceControlSignIn.ts`).
-//!
-//! Only GitHub's driver signs in or stars, and its app sign-in is on only with the
-//! `github_app_client_id` feature flag, which this server treats as unset (see
-//! `host/source_control_discovery.rs`): every sign-in is refused and access reads `signed-out`.
+//! Only GitHub's driver signs in or stars.
 
 use serde_json::{Value, json};
 
 use crate::SharedState;
 use crate::auth::Session;
-use crate::forge::github::{self, Request};
+use crate::forge::github::{self, Request, app};
 use crate::rpc::Reply;
 use crate::workspace::wire::{fail, require, success};
 
 const READ: &str = "orchestration:read";
 const SETTINGS_WRITE: &str = "settings:write";
 const SOURCE_CONTROL_WRITE: &str = "source-control:write";
-/// `APP_SIGN_IN.appName`.
-const APP_NAME: &str = "T3 Code for GitHub";
-
-fn sign_in_error(provider: &str, host: &str, reason: &str, detail: String) -> Value {
-    json!({
-        "_tag": "SourceControlSignInError",
-        "provider": provider,
-        "host": host,
-        "reason": reason,
-        "detail": detail,
-    })
-}
-
-/// `signInFor` and the GitHub app sign-in with no client ID.
-fn sign_in(tag: &str, provider: &str, raw_host: &str) -> Result<Value, Value> {
+/// `signInFor`, then the driver's own answer.
+async fn sign_in(tag: &str, provider: &str, host: &str) -> Result<Value, Value> {
     if provider != "github" {
-        return Err(sign_in_error(
-            provider,
-            raw_host,
-            "unsupported",
-            format!("This server cannot sign in to {provider}. Use a token or the host's CLI."),
-        ));
+        return Err(json!({
+            "_tag": "SourceControlSignInError",
+            "provider": provider,
+            "host": host,
+            "reason": "unsupported",
+            "detail": format!(
+                "This server cannot sign in to {provider}. Use a token or the host's CLI."
+            ),
+        }));
     }
-    let host = raw_host.trim().to_lowercase();
     match tag {
-        "sourceControl.signInStart" => Err(sign_in_error(
-            provider,
-            &host,
-            "unsupported",
-            format!("This server is not set up to sign in with {APP_NAME}."),
-        )),
-        // Nothing can have started, so nothing is pending.
-        "sourceControl.signInWait" => Err(sign_in_error(
-            provider,
-            &host,
-            "not-started",
-            "No sign-in is in progress. Start again.".into(),
-        )),
-        _ => Ok(Value::Null),
+        "sourceControl.signInStart" => app::begin(host).await,
+        "sourceControl.signInWait" => app::wait(host).await,
+        _ => {
+            app::cancel(host);
+            Ok(Value::Null)
+        }
     }
 }
 
@@ -130,12 +108,18 @@ pub async fn dispatch(
     let field = |key: &str| payload[key].as_str().unwrap_or_default().trim();
     let (provider, host, repository) = (field("provider"), field("host"), field("repository"));
     Some(match tag {
-        "sourceControl.appAccess" => success(json!({"status": "signed-out"})),
+        "sourceControl.appAccess" => success(json!({
+            "status": if provider == "github" {
+                app::access(host, repository).await
+            } else {
+                "signed-out"
+            },
+        })),
         "sourceControl.starred" | "sourceControl.star" => success(json!(
             provider == "github"
                 && star_request(state, host, repository, tag == "sourceControl.star").await
         )),
-        _ => match sign_in(tag, provider, host) {
+        _ => match sign_in(tag, provider, host).await {
             Ok(value) => success(value),
             Err(error) => fail(error),
         },

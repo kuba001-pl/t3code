@@ -408,21 +408,14 @@ async fn routing_identity(state: &SharedState, host: &str) -> Result<Value, Valu
         return Err(unsupported());
     }
     let settings = crate::forge::settings(state);
-    let user = github::rest_get(&settings, &host, "getRoutingIdentity", "user", true)
+    let verified = super::pr_reads::verified_credential(&settings, &host, None)
         .await
         .map_err(|error| {
-            json!({
-                "_tag": "PullRequestOperationError",
-                "operation": "routeIdentity",
-                "detail": error.message(),
-            })
+            super::pr_reads::github_failure("routeIdentity", "routeIdentity", &error)
         })?;
-    let (Some(id), Some(login)) = (user["id"].as_u64(), user["login"].as_str()) else {
-        return Err(unsupported());
-    };
     Ok(json!({
-        "accountId": id.to_string(),
-        "viewer": login,
+        "accountId": verified.account_id,
+        "viewer": verified.credential.account,
         "host": host,
         "provider": "github",
     }))
@@ -497,10 +490,12 @@ pub async fn dispatch(
                 Ok(reference) => reference,
                 Err(reply) => return Some(reply),
             };
-            let result = async {
-                if tag != "pullRequests.routing" {
-                    super::pr_reads::verify_account(state, &reference).await?;
-                }
+            let account = if tag == "pullRequests.routing" {
+                Ok(None)
+            } else {
+                super::pr_reads::verify_account(state, &reference).await
+            };
+            let read = async {
                 match tag {
                     "pullRequests.routing" => super::pr_reads::routing(state, &reference).await,
                     "pullRequests.preview" => super::pr_reads::preview(state, &reference).await,
@@ -517,8 +512,11 @@ pub async fn dispatch(
                         .await
                     }
                 }
-            }
-            .await;
+            };
+            let result = match account {
+                Ok(account) => github::pinned(account, read).await,
+                Err(error) => Err(error),
+            };
             match result {
                 Ok(value) => success(value),
                 Err(error) => fail(error),

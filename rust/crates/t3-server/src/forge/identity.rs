@@ -4,7 +4,6 @@
 //! hostname names neither stays `unknown`, and a Forgejo identity carries no `webUrl`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Map, Value, json};
@@ -14,6 +13,7 @@ use super::remote::{
     canonical_repository_path, is_ssh_remote_url, normalize_git_remote_url, parse_git_remote_host,
     parse_git_remote_repository,
 };
+use crate::host::settings::SettingsStore;
 use crate::vcs::driver::{self, Opts};
 use crate::vcs::process;
 
@@ -27,11 +27,11 @@ fn cache() -> &'static Mutex<Held> {
     CACHE.get_or_init(Default::default)
 }
 
-/// The settings file whose GitHub hosts `refine` reads; set once when the server starts.
-static SETTINGS: OnceLock<PathBuf> = OnceLock::new();
+/// The settings whose GitHub hosts `refine` reads; set once when the server starts.
+static SETTINGS: OnceLock<SettingsStore> = OnceLock::new();
 
-pub fn use_settings(path: PathBuf) {
-    let _ = SETTINGS.set(path);
+pub fn use_settings(settings: SettingsStore) {
+    let _ = SETTINGS.set(settings);
 }
 
 /// `withoutRemoteUrlCredentials`.
@@ -512,7 +512,7 @@ async fn refine(mut identity: Value) -> Value {
             let Some(host) = parse_git_remote_host(url).map(|remote| remote.host) else {
                 return identity;
             };
-            let settings = Value::Object(crate::server_config::read_settings(settings));
+            let settings = Value::Object(settings.saved_hydrated());
             if super::github::knows_host(&settings, &host).await {
                 identity["provider"] = json!("github");
             }

@@ -63,9 +63,7 @@ pub fn nfc(text: &str) -> String {
 
 /// The server settings the forge reads credentials and host choices from.
 pub fn settings(state: &SharedState) -> Value {
-    Value::Object(crate::server_config::read_settings(
-        &state.config.settings_path(),
-    ))
+    Value::Object(state.host.settings.saved_hydrated())
 }
 
 /// Handles `tag` if it belongs to this tranche.

@@ -4,10 +4,8 @@
 //!
 //! Gaps against Node:
 //! - No login-shell PATH refresh before probing; executables resolve on this process's PATH.
-//! - Feature flags are not read: TanStack Source (`tanstack_source`) is never listed and the GitHub
-//!   app sign-in (`github_app_client_id`) is treated as off, so `appSignIn` is never set.
+//! - TanStack Source (the `tanstack_source` feature flag) is never listed.
 //! - The macOS wrong-CPU (`EBADARCH`) install hint is not produced.
-//! - HTTP failure messages for the GitHub token check are approximated from the status code.
 //!
 //! `settings` must hold credentials as `getWithSecrets` does: literals resolved, secret references
 //! as `{provider, reference}` (which read as unresolved, like Node when the provider is locked).
@@ -119,6 +117,7 @@ struct Item {
     install_hint: String,
     detail: Option<String>,
     auth: Auth,
+    app_sign_in: bool,
 }
 
 impl Item {
@@ -134,6 +133,9 @@ impl Item {
         object.insert("installHint".into(), json!(self.install_hint));
         object.insert("detail".into(), option(self.detail.as_deref()));
         object.insert("auth".into(), self.auth.to_json());
+        if self.app_sign_in {
+            object.insert("appSignIn".into(), json!(true));
+        }
         Value::Object(object)
     }
 }
@@ -533,6 +535,7 @@ async fn probe_provider(spec: &CliSpec, cwd: &Path) -> (Item, Option<AuthInput>)
             install_hint: spec.install_hint.clone(),
             detail: None,
             auth: unknown_auth(None),
+            app_sign_in: false,
         };
         return (missing(item), None);
     }
@@ -573,6 +576,7 @@ async fn probe_version(spec: &CliSpec, cwd: &Path) -> Item {
         install_hint: spec.install_hint.clone(),
         detail: None,
         auth: unknown_auth(None),
+        app_sign_in: false,
     };
     match result {
         Ok(output) => Item {
@@ -687,6 +691,7 @@ fn http_client(timeout: Duration) -> Option<reqwest::Client> {
 
 mod github {
     use super::*;
+    use crate::forge::github::{self, GitHubError, app};
 
     pub(super) const INSTALL_HINT: &str = "Install the GitHub command-line tool (`gh`) via https://cli.github.com/ or your package manager (for example `brew install gh`).";
 
@@ -981,56 +986,31 @@ mod github {
 
     enum Viewer {
         Login(String),
-        /// Answered, but not with a readable account.
-        Unreadable,
         Refused,
         Failed(String),
     }
 
-    async fn viewer(token: &str) -> Viewer {
-        let Some(client) = http_client(Duration::from_secs(30)) else {
-            return Viewer::Failed("Could not reach GitHub at github.com.".into());
-        };
-        let response = client
-            .get("https://api.github.com/user")
-            .bearer_auth(token)
-            .header("accept", "application/vnd.github+json")
-            .send()
-            .await;
-        let Ok(response) = response else {
-            return Viewer::Failed("Could not reach GitHub at github.com.".into());
-        };
-        let status = response.status().as_u16();
-        let remaining_zero = response
-            .headers()
-            .get("x-ratelimit-remaining")
-            .is_some_and(|v| v.as_bytes() == b"0");
-        let body = response.text().await.unwrap_or_default();
-        let parsed: Option<Value> = serde_json::from_str(&body).ok();
-        match status {
-            200..=299 => parsed
-                .as_ref()
-                .and_then(|v| v.get("login"))
-                .and_then(Value::as_str)
-                .map_or(Viewer::Unreadable, |login| Viewer::Login(login.to_owned())),
-            401 => Viewer::Refused,
-            429 => Viewer::Failed("GitHub API rate limit exceeded.".into()),
-            403 if remaining_zero => Viewer::Failed("GitHub API rate limit exceeded.".into()),
-            _ => {
-                let message = parsed
-                    .as_ref()
-                    .and_then(|v| v.get("message"))
-                    .and_then(Value::as_str)
-                    .filter(|m| !m.is_empty());
-                Viewer::Failed(match message {
-                    Some(message) => format!("GitHub returned an error: {message}"),
-                    None => format!("GitHub returned HTTP {status}."),
-                })
-            }
+    /// The account behind whichever credential github.com requests use.
+    async fn viewer(all: &Map<String, Value>) -> Viewer {
+        let settings = Value::Object(all.clone());
+        match github::rest_get(&settings, "github.com", "discovery", "user", false).await {
+            Ok(user) => user["login"]
+                .as_str()
+                .map_or(Viewer::Refused, |login| Viewer::Login(login.to_owned())),
+            Err(GitHubError::Authentication { .. }) => Viewer::Refused,
+            Err(error) => Viewer::Failed(error.message()),
         }
     }
 
+    /// `probe`, saying whether clients may offer the app sign-in.
     pub(super) async fn probe(cwd: &Path, all: &Map<String, Value>) -> Item {
+        Item {
+            app_sign_in: app::enabled(),
+            ..probe_credentials(cwd, all).await
+        }
+    }
+
+    async fn probe_credentials(cwd: &Path, all: &Map<String, Value>) -> Item {
         let settings = read_settings(host_settings(all, "github"));
         let parse_settings = settings.clone();
         let spec = CliSpec {
@@ -1067,61 +1047,70 @@ mod github {
             Ok(token) => token,
         };
         let saved_token = !saved.is_empty();
-        let variable = environment_token_variable();
+        let signed_in = !saved_token
+            && app::enabled()
+            && host_settings(all, "github")
+                .and_then(|saved| saved["signIns"]["github.com"].as_str())
+                .is_some_and(|session| !js_trim(session).is_empty());
+        let app_name = app::NAME;
         let token_source = if saved_token {
-            Some("the token saved in Settings")
+            "the token saved in Settings".to_owned()
+        } else if signed_in {
+            format!("the {app_name} sign-in")
+        } else if let Some(variable) = environment_token_variable() {
+            variable.to_owned()
         } else {
-            variable
-        };
-        let Some(token_source) = token_source.filter(|_| dot_com_enabled) else {
             return cli;
         };
-        let token = if saved_token {
-            saved
-        } else {
-            variable
-                .and_then(env_value)
-                .map(|v| js_trim(&v).to_owned())
-                .unwrap_or_default()
-        };
-        let variable = variable.unwrap_or_default();
-        let auth = match viewer(&token).await {
-            Viewer::Login(login) => provider_auth(
+        if !dot_com_enabled {
+            return cli;
+        }
+        let (status, account, detail) = match viewer(all).await {
+            Viewer::Login(login) => (
                 "authenticated",
-                Some(&login),
-                Some("github.com"),
-                Some(&if saved_token {
+                Some(login),
+                if saved_token {
                     "Using the token saved in Settings; it overrides GH_TOKEN and the gh login."
                         .to_owned()
+                } else if signed_in {
+                    format!("Signed in with {app_name}.")
                 } else {
                     format!(
-                        "Using {variable} from the server environment; it overrides the account chosen in Settings."
+                        "Using {token_source} from the server environment; it overrides the account chosen in Settings."
                     )
-                }),
+                },
             ),
-            Viewer::Failed(message) => provider_auth(
+            Viewer::Failed(message) => (
                 "unknown",
                 None,
-                Some("github.com"),
-                Some(&if saved_token {
+                if saved_token || signed_in {
                     format!("Could not check {token_source}: {message}")
                 } else {
                     format!("Could not check the token in {token_source}: {message}")
-                }),
+                },
             ),
-            Viewer::Refused | Viewer::Unreadable => provider_auth(
+            Viewer::Refused => (
                 "unauthenticated",
                 None,
-                Some("github.com"),
-                Some(&if saved_token {
+                if saved_token {
                     "GitHub refused the token saved in Settings. Replace or remove it in Settings → Source control & issues.".to_owned()
+                } else if signed_in {
+                    format!(
+                        "GitHub refused the {app_name} sign-in. Sign in again in Settings → Source control & issues."
+                    )
                 } else {
                     format!(
                         "GitHub refused the token in {token_source}. Replace it, or unset it to use `gh auth login`."
                     )
-                }),
+                },
             ),
         };
+        let auth = provider_auth(
+            status,
+            account.as_deref(),
+            Some("github.com"),
+            Some(&detail),
+        );
         Item {
             available: true,
             auth: Auth {
@@ -2285,6 +2274,7 @@ mod bitbucket {
             install_hint: "Add a Bitbucket token in Settings → Source control & issues.".into(),
             detail: None,
             auth,
+            app_sign_in: false,
         }
     }
 }

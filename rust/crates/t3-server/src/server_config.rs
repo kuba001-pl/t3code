@@ -356,32 +356,52 @@ fn feature_flags(object: &mut Map<String, Value>) {
     }
 }
 
-/// `FeatureFlags` from `T3CODE_FEATURE_FLAGS` (`name[=value],...`; a bare name is on). A value
-/// that is not a boolean turns every flag off, as Node ignores an invalid list.
-fn server_feature_flags() -> Value {
-    let list = std::env::var("T3CODE_FEATURE_FLAGS").unwrap_or_default();
-    let mut flags = Map::new();
-    for entry in list.split(',') {
-        let (name, value) = entry.split_once('=').unwrap_or((entry, "true"));
-        let name = name.trim();
-        if !name.is_empty() {
-            flags.insert(name.to_owned(), json!(value.trim()));
-        }
-    }
-    let boolean = |name: &str| -> Option<bool> {
-        match flags.get(name).and_then(Value::as_str) {
-            None => Some(false),
-            Some("true" | "yes" | "on" | "1" | "y") => Some(true),
-            Some("false" | "no" | "off" | "0" | "n") => Some(false),
-            Some(_) => None,
-        }
+/// `FeatureFlags` from `T3CODE_FEATURE_FLAGS` (`name[=value],...`; a bare name is on).
+#[derive(Default)]
+struct ServerFlags {
+    secret_providers: bool,
+    tanstack_source: bool,
+    github_app_client_id: Option<String>,
+}
+
+fn server_flags() -> &'static ServerFlags {
+    static FLAGS: std::sync::OnceLock<ServerFlags> = std::sync::OnceLock::new();
+    FLAGS.get_or_init(|| {
+        parse_flags(&std::env::var("T3CODE_FEATURE_FLAGS").unwrap_or_default()).unwrap_or_default()
+    })
+}
+
+/// `None` for a list with a value that is not a boolean: Node ignores all of it.
+fn parse_flags(list: &str) -> Option<ServerFlags> {
+    let flags: std::collections::HashMap<&str, &str> = list
+        .split(',')
+        .map(|entry| entry.split_once('=').unwrap_or((entry, "true")))
+        .map(|(name, value)| (name.trim(), value.trim()))
+        .collect();
+    let boolean = |name: &str| match flags.get(name) {
+        None => Some(false),
+        Some(&("true" | "yes" | "on" | "1" | "y")) => Some(true),
+        Some(&("false" | "no" | "off" | "0" | "n")) => Some(false),
+        Some(_) => None,
     };
-    match (boolean("secret_providers"), boolean("tanstack_source")) {
-        (Some(secret_providers), Some(tanstack_source)) => {
-            json!({"secretProviders": secret_providers, "tanstackSource": tanstack_source})
-        }
-        _ => json!({"secretProviders": false, "tanstackSource": false}),
-    }
+    Some(ServerFlags {
+        secret_providers: boolean("secret_providers")?,
+        tanstack_source: boolean("tanstack_source")?,
+        github_app_client_id: flags
+            .get("github_app_client_id")
+            .filter(|id| !id.is_empty())
+            .map(|id| (*id).to_owned()),
+    })
+}
+
+/// The public client ID of the T3 Code for GitHub app; without one its sign-in is off.
+pub fn github_app_client_id() -> Option<String> {
+    server_flags().github_app_client_id.clone()
+}
+
+fn server_feature_flags() -> Value {
+    let flags = server_flags();
+    json!({"secretProviders": flags.secret_providers, "tanstackSource": flags.tanstack_source})
 }
 
 /// The config snapshot. `compact` selects the defaults shortcut (`compactSnapshot`), which every

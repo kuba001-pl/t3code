@@ -412,7 +412,8 @@ async fn cascade(
     layers: &[Layer],
     merged_head: Option<&str>,
 ) -> Result<(), GitHubError> {
-    let credential = github::credential(settings, &project.host).await?;
+    let credential =
+        github::app::credential_for(settings, &project.host, &project.repository).await?;
     let first = &layers[0];
     let directory = tempfile::Builder::new()
         .prefix("t3-stack-rebase-")
