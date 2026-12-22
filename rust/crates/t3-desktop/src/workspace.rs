@@ -738,7 +738,9 @@ impl Workspace {
         };
         let side_chat = event.threads.first().is_some_and(|id| {
             let threads = &self.session.read(cx).shell.threads;
-            threads.get(id).is_some_and(|thread| thread.is_side_chat())
+            threads
+                .get(id)
+                .is_some_and(t3_client::t3_protocol::shell::ThreadShell::is_side_chat)
         });
         let run = move |this: &mut Self, cx: &mut Context<Self>| {
             this.session.update(cx, |session, cx| {

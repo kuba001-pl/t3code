@@ -2322,7 +2322,7 @@ impl Render for Composer {
                     .items_center()
                     .px_2()
                     .pb_2()
-                    .when(question.is_some(), |footer| footer.pt_2())
+                    .when(question.is_some(), Styled::pt_2)
                     .children(self.attach_button(&theme, cx))
                     .child(div().flex_1())
                     .child(div().relative().min_w_0().child(picker_trigger).children(

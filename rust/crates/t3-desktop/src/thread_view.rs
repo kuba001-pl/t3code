@@ -1174,7 +1174,7 @@ fn origin_divider(
     let (label, glyph, detail, action, open): (_, _, _, _, Option<OpenOrigin>) = {
         let session = session.read(cx);
         let shell = session.shell.threads.get(&thread.id);
-        let side_chat = shell.is_some_and(|shell| shell.is_side_chat());
+        let side_chat = shell.is_some_and(t3_client::t3_protocol::shell::ThreadShell::is_side_chat);
         let parent = shell
             .filter(|shell| {
                 side_chat || shell.lineage.relationship_to_parent.as_deref() == Some("subagent")

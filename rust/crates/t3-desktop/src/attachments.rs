@@ -258,7 +258,7 @@ pub fn decode(bytes: &[u8]) -> Option<DynamicImage> {
 
 pub fn render_image(image: &DynamicImage) -> Arc<RenderImage> {
     let mut data = image.to_rgba8();
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Arc::new(RenderImage::new(vec![image::Frame::new(data)]))

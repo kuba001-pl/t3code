@@ -407,7 +407,7 @@ impl RightPanel {
         .detach();
         cx.observe(&session, |this, _, cx| this.sync(cx)).detach();
         cx.subscribe(&session, |this, _, event: &OpenSideChat, cx| {
-            let state = this.threads.entry(event.parent.to_string()).or_default();
+            let state = this.threads.entry(event.parent.clone()).or_default();
             state.show(Surface::thread(&event.chat));
             this.focus_side_chat = true;
             this.add_menu_open = false;

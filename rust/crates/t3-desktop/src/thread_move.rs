@@ -90,6 +90,9 @@ fn notice(text: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
         .child(text.into())
 }
 
+/// What a thread can move to: its title, and the folder under it.
+type Row = (Target, String, Option<String>);
+
 #[derive(Clone, PartialEq)]
 enum Target {
     Project(String),
@@ -137,7 +140,7 @@ impl MoveDialog {
     }
 
     /// The thread's folder, and what it can move to that the search matches.
-    fn targets(&self, cx: &App) -> (Option<String>, Vec<(Target, String, Option<String>)>) {
+    fn targets(&self, cx: &App) -> (Option<String>, Vec<Row>) {
         let session = self.session.read(cx);
         let Some(thread) = session.shell.threads.get(&self.thread) else {
             return (None, Vec::new());

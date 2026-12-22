@@ -463,7 +463,7 @@ impl Render for Lightbox {
             .bg(gpui_kit::black().opacity(0.75))
             .occlude()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event, window, cx| this.key(event, window, cx)))
+            .on_key_down(cx.listener(Self::key))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.emit(Closed)),

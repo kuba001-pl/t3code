@@ -347,7 +347,7 @@ pub fn css_shadow(color: Hsla, y: f32, blur: f32, spread: f32) -> gpui_kit::BoxS
 /// GPUI's `shadow_*` presets carry Tailwind's numbers unconverted; see [`css_shadow`].
 pub fn css_blur<E: Styled>(mut element: E) -> E {
     for shadow in element.style().box_shadow.iter_mut().flatten() {
-        shadow.blur_radius = shadow.blur_radius / 2.;
+        shadow.blur_radius /= 2.;
     }
     element
 }

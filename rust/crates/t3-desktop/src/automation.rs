@@ -157,7 +157,7 @@ fn run(
             composer.attach_paths(vec![rest.into()], window, cx);
         }),
         "attach-menu" => {
-            composer.update(cx, |composer, cx| composer.toggle_attach_menu(window, cx))
+            composer.update(cx, |composer, cx| composer.toggle_attach_menu(window, cx));
         }
         "attach-open" | "attach-remove" => {
             let index: usize = rest.parse().map_err(|_| "attach-open <n>")?;

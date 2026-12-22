@@ -209,7 +209,7 @@ impl Session {
             .shell
             .threads
             .get(chat)
-            .is_some_and(|thread| thread.is_side_chat())
+            .is_some_and(t3_client::t3_protocol::shell::ThreadShell::is_side_chat)
         {
             self.thread_command(
                 "thread.delete",

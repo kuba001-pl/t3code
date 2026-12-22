@@ -83,14 +83,14 @@ pub fn parse(syntax: Syntax, text: &str) -> Names {
     };
     let mut start = 0;
     let (mut line_start, mut line_first) = (0, 0);
-    for record in t3_highlights::tokenize(syntax.0, text).chunks_exact(2) {
-        let end = to_byte(record[0] as usize);
-        if record[1] == u32::MAX {
+    for &[end, token] in t3_highlights::tokenize(syntax.0, text).as_chunks::<2>().0 {
+        let end = to_byte(end as usize);
+        if token == u32::MAX {
             if start - line_start >= MAX_LINE {
                 names.truncate(line_first);
             }
             (line_start, line_first) = (end, names.len());
-        } else if let Some(name) = tables::TOKENS.get(record[1] as usize)
+        } else if let Some(name) = tables::TOKENS.get(token as usize)
             && !text[start..end].trim().is_empty()
         {
             names.push((start..end, name));
