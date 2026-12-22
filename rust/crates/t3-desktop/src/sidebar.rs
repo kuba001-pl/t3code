@@ -461,7 +461,7 @@ impl Sidebar {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation()
+                    cx.stop_propagation();
                 })
                 .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
                     if event.keystroke.key == "escape" {

@@ -1140,7 +1140,7 @@ impl WorkflowsView {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .on_key_down(cx.listener(|this, event, window, cx| this.runs_key(event, window, cx)))
+            .on_key_down(cx.listener(Self::runs_key))
             .children(notice)
             .child(
                 div()
@@ -1243,6 +1243,7 @@ impl WorkflowsView {
     }
 
     /// `Select size="sm"` of the filter bar, its popup opened over the trigger.
+    #[allow(clippy::too_many_arguments)]
     fn picker(
         &self,
         which: Picker,
@@ -1440,7 +1441,7 @@ impl WorkflowsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let empty = shown.rows.is_empty().then(|| {
+        let empty = shown.rows.is_empty().then_some({
             if !self.queue {
                 "No run matches the filter."
             } else if shown.open.is_empty() {
@@ -2358,7 +2359,7 @@ fn row_item(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .when(done, |title| title.line_through())
+                .when(done, Styled::line_through)
                 .child(row.title()),
         )
         .children(node.map(|node| run_track(node, theme)))

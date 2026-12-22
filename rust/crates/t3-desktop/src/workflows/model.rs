@@ -562,7 +562,7 @@ pub fn whole_seconds(ms: i64) -> i64 {
 /// `WorkflowFeedRow`.
 #[derive(Clone, Debug)]
 pub enum Row {
-    Beat(Beat),
+    Beat(Box<Beat>),
     Quick {
         steps: Vec<Step>,
         start_ms: i64,
@@ -631,7 +631,7 @@ pub fn feed(run: &Run, steps: &[Step], children: &[Run], now_ms: i64) -> Vec<Row
             continue;
         }
         flush(&mut quick, &mut rows);
-        rows.push(Row::Beat(Beat {
+        rows.push(Row::Beat(Box::new(Beat {
             kind: if child.is_some() {
                 "run".into()
             } else {
@@ -652,7 +652,7 @@ pub fn feed(run: &Run, steps: &[Step], children: &[Run], now_ms: i64) -> Vec<Row
             }),
             child: child.cloned(),
             parallel: false,
-        }));
+        })));
     }
     flush(&mut quick, &mut rows);
     let spans: Vec<(i64, i64)> = rows
@@ -681,7 +681,7 @@ fn together(rows: Vec<Row>) -> Vec<Row> {
         let mut beats = std::mem::take(group);
         match beats.len() {
             0 => {}
-            1 => fed.extend(beats.pop().map(Row::Beat)),
+            1 => fed.extend(beats.pop().map(|beat| Row::Beat(Box::new(beat)))),
             _ => fed.push(Row::Together(beats)),
         }
     };
@@ -690,12 +690,12 @@ fn together(rows: Vec<Row>) -> Vec<Row> {
             Row::Beat(beat) => {
                 if !group.is_empty() && beat.parallel && beat.start_ms < until {
                     until = until.max(beat.open_end());
-                    group.push(beat);
+                    group.push(*beat);
                     continue;
                 }
                 flush(&mut group, &mut fed);
                 until = beat.open_end();
-                group = vec![beat];
+                group = vec![*beat];
             }
             other => {
                 flush(&mut group, &mut fed);
@@ -710,7 +710,7 @@ fn together(rows: Vec<Row>) -> Vec<Row> {
 pub fn beats(rows: &[Row]) -> Vec<&Beat> {
     rows.iter()
         .flat_map(|row| match row {
-            Row::Beat(beat) => vec![beat],
+            Row::Beat(beat) => vec![&**beat],
             Row::Together(beats) => beats.iter().collect(),
             Row::Quick { .. } => Vec::new(),
         })

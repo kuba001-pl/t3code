@@ -490,7 +490,9 @@ fn text_mate_rules(source: &str) -> Result<Vec<Value>, String> {
         match node.tag_name().name() {
             "dict" => Value::Object(
                 children
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .filter(|pair| pair[0].tag_name().name() == "key")
                     .map(|pair| {
                         (

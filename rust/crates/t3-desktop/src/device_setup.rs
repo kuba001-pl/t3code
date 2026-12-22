@@ -411,6 +411,7 @@ impl DeviceSetup {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn switch_row(
         &self,
         id: &'static str,

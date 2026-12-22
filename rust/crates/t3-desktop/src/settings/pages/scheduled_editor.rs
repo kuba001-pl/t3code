@@ -2772,7 +2772,7 @@ pub fn render(
     let runs_on = select(
         view,
         "sched-environment",
-        Some(icon(machine, px(16.), theme.foreground).into_any_element()),
+        Some(icon(machine, px(16.), theme.muted_foreground).into_any_element()),
         environment.clone().into(),
         vec![("this".into(), environment.into(), None)],
         "this",

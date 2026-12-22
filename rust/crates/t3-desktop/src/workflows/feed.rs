@@ -491,7 +491,8 @@ impl WorkflowsView {
         let Some(shell) = self.agent_thread(beat.thread.as_ref(), cx) else {
             return ("working", false);
         };
-        let flag = |name: &str| shell.extra.get(name).and_then(|flag| flag.as_bool()) == Some(true);
+        let flag =
+            |name: &str| shell.extra.get(name).and_then(serde_json::Value::as_bool) == Some(true);
         if flag("hasPendingUserInput") {
             ("Asks you", true)
         } else if flag("hasPendingApprovals") {
@@ -1558,7 +1559,7 @@ impl WorkflowsView {
                 .mt_4()
                 .flex()
                 .gap_4()
-                .when(!wide, |body| body.flex_col())
+                .when(!wide, Styled::flex_col)
                 .child(
                     div()
                         .flex_none()

@@ -733,11 +733,10 @@ fn id(theme: &Value) -> &str {
     theme["id"].as_str().unwrap_or_default()
 }
 
+type PairedId<'a> = &'a dyn Fn(&Value, &Value) -> String;
+
 /// `pairVsCodeThemes`: a light and a dark theme of one name become one theme with both modes.
-pub fn pair(
-    themes: Vec<Value>,
-    paired_id: Option<&dyn Fn(&Value, &Value) -> String>,
-) -> Vec<Value> {
+pub fn pair(themes: Vec<Value>, paired_id: Option<PairedId>) -> Vec<Value> {
     static APPEARANCE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)(?-u:\b)(?:light|dark)(?-u:\b)").expect("pattern"));
     let stem = |label: &str| {
