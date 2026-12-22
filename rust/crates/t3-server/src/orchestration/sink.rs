@@ -364,8 +364,7 @@ fn keep_recorded_answer(connection: &Connection, event: &mut Event) -> rusqlite:
     let stored = read_payload(connection, table, column, id)?
         .and_then(|mut stored| stored.get_mut(key).map(Value::take))
         .filter(|answer| {
-            !answer.is_null()
-                && (key == "answers" || answer["requestId"] == payload["requestId"])
+            !answer.is_null() && (key == "answers" || answer["requestId"] == payload["requestId"])
         });
     if let Some(answer) = stored {
         payload[key] = answer;

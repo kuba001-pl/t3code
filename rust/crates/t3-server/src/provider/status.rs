@@ -1479,54 +1479,58 @@ pub fn claude_effort(model: &str, options: &Value) -> Option<String> {
     }
 }
 
-/// `claudeLiveSelectionFlagSettings(compileClaudeModelSelection(...))`: what
-/// `apply_flag_settings` carries for a live selection change.
-pub fn claude_flag_settings(model: &str, options: &Value) -> Value {
+/// `compileClaudeModelSelection(...).settings`: the selection's switches as Claude settings.
+pub fn claude_selection_settings(model: &str, options: &Value) -> Map<String, Value> {
     let selected = |id: &str| {
         options
             .as_array()
             .and_then(|list| list.iter().find(|o| o["id"] == id))
             .map(|o| o["value"].clone())
     };
+    let entry = claude_catalog_entry(model);
     let descriptor = |id: &str| {
-        claude_catalog_entry(model).and_then(|(_, profile)| {
+        entry.and_then(|(_, profile)| {
             profile["capabilities"]["optionDescriptors"]
                 .as_array()?
                 .iter()
                 .find(|d| d["id"] == id && d["type"] == "boolean")
-                .cloned()
         })
     };
-    let fast_mode = descriptor("fastMode").map(|_| {
-        selected("fastMode")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false)
-    });
-    let ultracode = descriptor("ultracode").and_then(|descriptor| {
-        let raw = if selected("effort")
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .as_deref()
-            == Some("ultracode")
-        {
+    let mut settings = Map::new();
+    if (entry.is_none() || descriptor("thinking").is_some())
+        && let Some(thinking) = selected("thinking").filter(Value::is_boolean)
+    {
+        settings.insert("alwaysThinkingEnabled".into(), thinking);
+    }
+    if descriptor("fastMode").is_some() {
+        let fast = selected("fastMode").filter(Value::is_boolean);
+        settings.insert("fastMode".into(), fast.unwrap_or(Value::Bool(false)));
+    }
+    if let Some(descriptor) = descriptor("ultracode") {
+        let raw = if selected("effort").is_some_and(|effort| effort == "ultracode") {
             selected("ultracode").or(Some(Value::Bool(true)))
         } else {
             selected("ultracode")
         };
-        raw.unwrap_or_else(|| descriptor["currentValue"].clone())
-            .as_bool()
-    });
+        let ultracode = raw.unwrap_or_else(|| descriptor["currentValue"].clone());
+        if ultracode.is_boolean() {
+            settings.insert("ultracode".into(), ultracode);
+        }
+    }
+    settings
+}
+
+/// `claudeLiveSelectionFlagSettings(compileClaudeModelSelection(...))`: what
+/// `apply_flag_settings` carries for a live selection change.
+pub fn claude_flag_settings(model: &str, options: &Value) -> Value {
+    let selection = claude_selection_settings(model, options);
+    let switch = |id: &str| selection.get(id).cloned().unwrap_or(Value::Null);
     let mut settings = Map::new();
     if let Some(effort) = claude_effort(model, options) {
         settings.insert("effortLevel".into(), Value::String(effort));
     }
-    settings.insert(
-        "fastMode".into(),
-        fast_mode.map_or(Value::Null, Value::Bool),
-    );
-    settings.insert(
-        "ultracode".into(),
-        ultracode.map_or(Value::Null, Value::Bool),
-    );
+    settings.insert("fastMode".into(), switch("fastMode"));
+    settings.insert("ultracode".into(), switch("ultracode"));
     Value::Object(settings)
 }
 

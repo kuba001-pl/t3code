@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
 use crate::provider::acp_adapter::with_plan_step_durations;
+use crate::provider::claude_launch::auto_compact_threshold;
 use crate::provider::claude_tools::{
     self, ToolOutput, classify, is_result_error, non_execution_kind, result_entries,
 };
@@ -36,6 +37,9 @@ pub struct ClaudeContext {
     pub context_window: Option<i64>,
     /// The latest plan of each kind per thread (`latestPlanByKind`), kept across turns.
     pub latest_plans: LatestPlans,
+    pub tasks: super::claude_tasks::Tasks,
+    /// The tokens Claude compacts at, when a setting names them.
+    pub auto_compact_window: Option<i64>,
 }
 
 /// `latestPlanByKind`: `<threadId>:<kind>` → the plan artifact last emitted.
@@ -936,6 +940,7 @@ impl ClaudeTurn {
             tool.completed = true;
             let status = self.settle_tool(&mut tool, message, &block, output);
             events.extend(self.tool_artifacts(id, &tool, &status));
+            events.extend(self.task_list(&tool, &block));
         }
         if message["type"] == "assistant" {
             events.extend(self.on_subagent_assistant(parent, message));
@@ -1019,9 +1024,10 @@ impl ClaudeTurn {
             .unwrap_or(usage);
         let input = message_input_tokens(sample);
         let output = token_count(&sample["output_tokens"]).unwrap_or(0);
+        let max_tokens = self.ctx.context_window.or(self.reported_window);
         let mut snapshot = json!({
             "usedTokens": input + output,
-            "maxTokens": self.ctx.context_window.or(self.reported_window),
+            "maxTokens": max_tokens,
             "inputTokens": input,
             "cachedInputTokens": token_count(&sample["cache_read_input_tokens"]).unwrap_or(0),
             "outputTokens": output,
@@ -1045,6 +1051,11 @@ impl ClaudeTurn {
         };
         if let Some(ttl) = ttl_ms {
             snapshot["promptCacheTtlMs"] = json!(ttl);
+        }
+        if let Some(threshold) = auto_compact_threshold(self.ctx.auto_compact_window, max_tokens) {
+            snapshot["autoCompactThreshold"] = json!(threshold);
+        }
+        if let Some(ttl) = ttl_ms {
             // The cache lifetime starts with the request, not when its response ends.
             if let Some(at) = requested_at {
                 let expires = at + std::time::Duration::from_millis(ttl);
@@ -1077,11 +1088,13 @@ impl ClaudeTurn {
     /// The context size a compaction left (`emitContextUsage` with a count).
     pub(crate) fn compacted_usage(&mut self, tokens: i64) -> Vec<Event> {
         self.native_ref_strong = true;
-        self.token_usage = Some(json!({
-            "usedTokens": tokens,
-            "maxTokens": self.ctx.context_window.or(self.reported_window),
-            "updatedAt": now_iso(),
-        }));
+        let max_tokens = self.ctx.context_window.or(self.reported_window);
+        let mut usage = json!({"usedTokens": tokens, "maxTokens": max_tokens});
+        if let Some(threshold) = auto_compact_threshold(self.ctx.auto_compact_window, max_tokens) {
+            usage["autoCompactThreshold"] = json!(threshold);
+        }
+        usage["updatedAt"] = json!(now_iso());
+        self.token_usage = Some(usage);
         vec![self.turn_event(self.provider_turn())]
     }
 
@@ -1369,10 +1382,28 @@ impl ClaudeTurn {
                 continue;
             };
             let status = self.settle_tool(&mut tool, frame, &block, output);
-            self.tools.insert(id.to_owned(), tool);
+            self.tools.insert(id.to_owned(), tool.clone());
             events.extend(self.tool_events(id, &status));
+            events.extend(self.task_list(&tool, &block));
         }
         events
+    }
+
+    /// A task tool's change to the turn's todo list. Failed or never-run calls changed nothing.
+    fn task_list(&mut self, tool: &Tool, block: &Value) -> Vec<Event> {
+        if tool.non_execution_kind.is_some() || is_result_error(block) {
+            return Vec::new();
+        }
+        let output = tool.output.value();
+        let steps = self
+            .ctx
+            .tasks
+            .settle(&tool.name, &tool.input, output.as_ref());
+        let Some(steps) = steps else {
+            return Vec::new();
+        };
+        let item = format!("claude-tasks:{}", self.ctx.provider_turn_id());
+        self.plan_projection(&item, "todo_list", steps, "")
     }
 
     fn tool_events(&mut self, id: &str, status: &str) -> Vec<Event> {
@@ -2366,6 +2397,8 @@ mod tests {
                 &Value::Null,
             ),
             latest_plans: LatestPlans::default(),
+            tasks: super::super::claude_tasks::Tasks::default(),
+            auto_compact_window: None,
         }
     }
 

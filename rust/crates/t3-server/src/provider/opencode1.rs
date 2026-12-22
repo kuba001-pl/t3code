@@ -1799,8 +1799,7 @@ pub(super) async fn start_turn(
     }
     let mut forked = None;
     let fresh = start.provider_thread["nativeThreadRef"]["nativeId"].is_null();
-    if fresh && let Some(fork) = start.native_fork.clone()
-    {
+    if fresh && let Some(fork) = start.native_fork.clone() {
         let mut reason = None;
         if fork.eligible {
             match session.fork_thread(&start, &fork).await {
