@@ -80,6 +80,7 @@ pub struct AppState {
     pub mcp_oauth: mcp_oauth::McpOAuth,
     pub workflows: workflow_worker::Engine,
     pub finder: orchestration::find::Finder,
+    pub settle_scripts: orchestration::settle_scripts::SettleScripts,
 }
 
 pub type SharedState = Arc<AppState>;

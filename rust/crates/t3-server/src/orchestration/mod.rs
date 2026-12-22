@@ -46,6 +46,7 @@ pub mod rollback;
 pub mod runtime;
 pub mod search;
 pub mod secret_request;
+pub mod settle_scripts;
 pub mod settlement;
 pub mod setup_script;
 pub mod shell;

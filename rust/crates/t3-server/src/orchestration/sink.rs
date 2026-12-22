@@ -601,6 +601,9 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
     let json = p.to_string();
     match event.kind {
         kind if kind.starts_with("thread.") => {
+            if kind == "thread.settled" {
+                super::settle_scripts::queue_with_settlement(connection, p)?;
+            }
             connection.execute(
                 "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title,
                    default_provider, provider_instance_id, runtime_mode, interaction_mode,

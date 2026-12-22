@@ -209,19 +209,10 @@ impl<'a> Sweep<'a> {
             .count()
     }
 
-    /// `pendingSettleScripts.has`. This server runs none itself, but keeps what Node queued.
-    async fn settle_script_queued(&self, ids: Vec<String>) -> Result<bool, Fault> {
-        let queued: Vec<String> = self
-            .input
-            .state
-            .read(|connection| {
-                connection
-                    .prepare("SELECT thread_id FROM pending_settle_scripts")?
-                    .query_map([], |row| row.get(0))?
-                    .collect()
-            })
-            .await?;
-        Ok(ids.iter().any(|id| queued.contains(id)))
+    /// `pendingSettleScripts.has`.
+    async fn settle_script_queued(&self, ids: &[String]) -> Result<bool, Fault> {
+        let pending = crate::orchestration::settle_scripts::pending(&self.input.state).await?;
+        Ok(ids.iter().any(|id| pending.contains(id)))
     }
 
     /// `containsProjectRoot`.
@@ -348,7 +339,7 @@ impl<'a> Sweep<'a> {
         if self.has_terminal(guarded) {
             return Ok(Some(wait_for_stop("open terminal")));
         }
-        if self.settle_script_queued(latest.clone()).await? {
+        if self.settle_script_queued(&latest).await? {
             return Ok(Some(wait_for_stop("settle script is queued")));
         }
         if candidate.deleted {
@@ -910,8 +901,8 @@ impl<'a> Sweep<'a> {
         if self.has_terminal(&guarded) {
             return Ok(wait_for_stop("open terminal"));
         }
-        let ids = members.iter().map(|member| id(member).to_owned()).collect();
-        if self.settle_script_queued(ids).await? {
+        let ids: Vec<String> = members.iter().map(|member| id(member).to_owned()).collect();
+        if self.settle_script_queued(&ids).await? {
             return Ok(wait_for_stop("settle script is queued"));
         }
         let chain = if candidate.deleted {

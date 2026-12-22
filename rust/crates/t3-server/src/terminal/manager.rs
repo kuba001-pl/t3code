@@ -132,6 +132,10 @@ struct State {
     /// What the history file holds, so a debounced write only appends new output.
     persisted: Option<history::Cursor>,
     closed: bool,
+    shell: String,
+    /// Settling the thread closes this terminal, whatever it runs.
+    stop_on_settle: bool,
+    input_count: u64,
 }
 
 pub struct Session {
@@ -190,6 +194,17 @@ impl State {
         self.sequence += 1;
         self.updated_at = crate::time::now_iso();
         self.sequence
+    }
+
+    /// `terminalActivityMark`.
+    fn activity_mark(&self) -> u64 {
+        self.sequence + self.input_count
+    }
+
+    fn set_stop_on_settle(&mut self, input: &Value) {
+        if let Some(stop) = input["stopOnSettle"].as_bool() {
+            self.stop_on_settle = stop;
+        }
     }
 }
 
@@ -427,6 +442,14 @@ fn read_process_table() -> ProcessTable {
     table
 }
 
+/// The process table read off the runtime; `None` when `/proc` cannot be read.
+async fn process_table() -> Option<ProcessTable> {
+    tokio::task::spawn_blocking(read_process_table)
+        .await
+        .ok()
+        .filter(|table| !table.command.is_empty())
+}
+
 fn foreground_group(pid: u32) -> Option<i64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let close = stat.rfind(')')?;
@@ -467,16 +490,85 @@ fn inspect_subprocess(table: &ProcessTable, pid: u32, shell: &str) -> (bool, Opt
 }
 
 impl Manager {
-    /// `hasActiveSubprocess`: a thread's terminal still runs a program (as last polled), which
-    /// keeps the thread from settling.
-    pub fn has_active_subprocess(&self, thread_id: &str) -> bool {
+    /// A thread's running terminals, with each one's shell process.
+    fn running(&self, thread_id: &str) -> Vec<(Arc<Session>, u32)> {
         lock(&self.sessions)
-            .iter()
-            .filter(|((thread, _), _)| thread == thread_id)
-            .any(|(_, session)| {
+            .values()
+            .filter(|session| session.thread_id == thread_id)
+            .filter_map(|session| {
                 let state = lock(&session.state);
-                state.status == "running" && state.running_subprocess
+                let pid = state.pid.filter(|_| state.status == "running")?;
+                Some((session.clone(), pid))
             })
+            .collect()
+    }
+
+    /// `hasActiveSubprocess`: a thread's terminal still runs a program, which keeps the thread
+    /// from settling. Settling closes `stopOnSettle` terminals, so their work does not count.
+    pub async fn has_active_subprocess(&self, thread_id: &str) -> bool {
+        let mut running = self.running(thread_id);
+        running.retain(|(session, _)| !lock(&session.state).stop_on_settle);
+        if running.is_empty() {
+            return false;
+        }
+        let table = process_table().await;
+        running.iter().any(|(session, pid)| {
+            let state = lock(&session.state);
+            match &table {
+                Some(table) => inspect_subprocess(table, *pid, &state.shell).0,
+                None => state.running_subprocess,
+            }
+        })
+    }
+
+    /// `closeIdle`: closes the thread's terminals (or the one) that run nothing. It inspects now,
+    /// so a command started after the last poll still protects its terminal.
+    pub async fn close_idle(self: &Arc<Self>, thread_id: &str, terminal_id: Option<&str>) {
+        let mut running = self.running(thread_id);
+        running.retain(|(session, _)| terminal_id.is_none_or(|id| id == session.terminal_id));
+        if running.is_empty() {
+            return;
+        }
+        let marks: Vec<u64> = running
+            .iter()
+            .map(|(session, _)| lock(&session.state).activity_mark())
+            .collect();
+        let Some(table) = process_table().await else {
+            eprintln!("terminal: failed to close idle terminals: no process list");
+            return;
+        };
+        for ((session, pid), mark) in running.iter().zip(marks) {
+            let busy = {
+                let state = lock(&session.state);
+                inspect_subprocess(&table, *pid, &state.shell).0 || state.activity_mark() != mark
+            };
+            if !busy {
+                self.close(&json!({"threadId": thread_id, "terminalId": session.terminal_id}))
+                    .await;
+            }
+        }
+    }
+
+    /// `closeOnSettle`.
+    pub async fn close_on_settle(self: &Arc<Self>, thread_id: &str) {
+        let stopped: Vec<String> = lock(&self.sessions)
+            .values()
+            .filter(|session| session.thread_id == thread_id && lock(&session.state).stop_on_settle)
+            .map(|session| session.terminal_id.clone())
+            .collect();
+        for terminal_id in stopped {
+            self.close(&json!({"threadId": thread_id, "terminalId": terminal_id}))
+                .await;
+        }
+        self.close_idle(thread_id, None).await;
+    }
+
+    /// A running terminal's shell and its process (`getShell`).
+    pub fn shell(&self, thread_id: &str, terminal_id: &str) -> Option<(String, u32)> {
+        let session = self.session(thread_id, terminal_id)?;
+        let state = lock(&session.state);
+        let pid = state.pid.filter(|_| state.status == "running")?;
+        Some((state.shell.clone(), pid))
     }
 
     pub fn set_logs_dir(&self, dir: PathBuf) {
@@ -782,6 +874,7 @@ impl Manager {
             state.writer = Some(writer);
             state.master = Some(pair.master);
             state.killer = Some(killer);
+            state.shell = used_shell;
             state.running_subprocess = false;
             state.child_label = None;
             state.startup_error = None;
@@ -828,7 +921,6 @@ impl Manager {
         let this = self.clone();
         let pumped = session.clone();
         tokio::spawn(async move { this.pump(pumped, rx, exit_rx, pid).await });
-        let _ = used_shell;
         lock(&session.state).cwd = cwd;
         self.ensure_poller();
         Ok(())
@@ -944,13 +1036,9 @@ impl Manager {
             if running.is_empty() {
                 return;
             }
-            let table = tokio::task::spawn_blocking(read_process_table)
-                .await
-                .unwrap_or(ProcessTable {
-                    children: HashMap::new(),
-                    command: HashMap::new(),
-                });
-            let shell = std::env::var("SHELL").unwrap_or_default();
+            let Some(table) = process_table().await else {
+                continue;
+            };
             for session in running {
                 let event = {
                     let mut state = lock(&session.state);
@@ -958,7 +1046,7 @@ impl Manager {
                     if state.closed || state.status != "running" {
                         continue;
                     }
-                    let (running_sub, label) = inspect_subprocess(&table, pid, &shell);
+                    let (running_sub, label) = inspect_subprocess(&table, pid, &state.shell);
                     register_processes(
                         &session,
                         if running_sub {
@@ -1027,6 +1115,9 @@ impl Manager {
                 persist_scheduled: false,
                 persisted: None,
                 closed: false,
+                shell: String::new(),
+                stop_on_settle: input["stopOnSettle"] == true,
+                input_count: 0,
             }),
         })
     }
@@ -1058,6 +1149,7 @@ impl Manager {
         let cwd = input["cwd"].as_str().unwrap_or_default();
         if let Some(session) = self.session(thread_id, terminal_id) {
             let running = lock(&session.state).status == "running";
+            lock(&session.state).set_stop_on_settle(input);
             if running {
                 if let (Some(cols), Some(rows)) = (input["cols"].as_u64(), input["rows"].as_u64()) {
                     self.resize_session(&session, cols as u16, rows as u16);
@@ -1134,6 +1226,10 @@ impl Manager {
                         (input["cols"].as_u64(), input["rows"].as_u64())
                 {
                     self.resize_session(&session, cols as u16, rows as u16);
+                }
+                // Resuming replays the first attach, which can predate a newer setting.
+                if open && input["resume"] != true {
+                    lock(&session.state).set_stop_on_settle(input);
                 }
                 session
             }
@@ -1241,6 +1337,7 @@ impl Manager {
             data.as_bytes().to_vec()
         };
         let pid = state.pid.unwrap_or(0);
+        state.input_count += 1;
         let writer = state.writer.as_mut().expect("checked");
         writer
             .write_all(&bytes)

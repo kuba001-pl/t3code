@@ -143,6 +143,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         mcp_oauth,
         workflows: Default::default(),
         finder: Default::default(),
+        settle_scripts: Default::default(),
     });
     orchestrator.attach(&state);
     if let Some(policy) = managed_policy::current() {
