@@ -1694,6 +1694,9 @@ pub(crate) async fn start_turn(
         .as_ref()
         .is_some_and(|session| thread_native.is_some_and(|native| !session.is_native(native)));
     let head = conversation_head(&start);
+    let open = previous
+        .as_ref()
+        .is_some_and(|session| !session.process_gone.load(Ordering::Relaxed));
     // A pinned head decides where a fresh process resumes.
     let mut live = previous.clone().filter(|session| {
         !start.recover && !reset && head.is_none() && !session.process_gone.load(Ordering::Relaxed)
@@ -1741,7 +1744,7 @@ pub(crate) async fn start_turn(
         .unwrap_or_else(|| session_payload(&start, &provider_session_id));
     // With no CLI running the record shows the next turn's `launch` (`nextTurnLaunches`).
     let mut shown = payload.clone();
-    if live.is_none() {
+    if !open {
         shown["startupPhase"] = json!("launch");
     }
     let handoffs = providers

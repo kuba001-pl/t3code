@@ -1524,8 +1524,11 @@ impl ClaudeTurn {
             }
         }
         // Node applies a running subagent's frame read while the root was idle to the settled
-        // turn (`settledTurnForSubagentFrame`), so it counts for no later turn.
-        let counts = self.event_run.is_none() || !self.idle_frame;
+        // turn (`settledTurnForSubagentFrame`), so it counts for no later turn. A workflow's end
+        // waits for the turn it wakes.
+        let counts = self.event_run.is_none()
+            || !self.idle_frame
+            || (workflow.is_some() && input.status != "running");
         if counts {
             self.turn_subagent_tasks.insert(input.task_id.clone());
         }

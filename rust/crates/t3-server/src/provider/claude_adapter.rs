@@ -2157,7 +2157,12 @@ impl ClaudeTurn {
             superseded["status"] = json!("superseded");
             let superseded = with_plan_step_durations(&superseded, Some(&stored), &now);
             let previous_node = superseded["nodeId"].as_str().map(str::to_owned);
-            events.push(self.event("plan.updated", previous_node.as_deref(), superseded));
+            // The replaced list stays with the run that made it.
+            let run = superseded["runId"].as_str().map(str::to_owned);
+            events.push(
+                self.event("plan.updated", previous_node.as_deref(), superseded)
+                    .run(run.as_deref()),
+            );
         }
         events.push(self.event("node.updated", Some(&node_id), node));
         events.push(self.event("plan.updated", Some(&node_id), plan));

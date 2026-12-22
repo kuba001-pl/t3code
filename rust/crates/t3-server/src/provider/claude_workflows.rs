@@ -768,7 +768,8 @@ impl ClaudeTurn {
                 &label,
                 &created_at,
             );
-            events.push(self.child_event(&child.thread, "thread.created", &node_id, thread));
+            let root = str_field(project.parent, "rootNodeId").unwrap_or(&self.ctx.root_node_id);
+            events.push(self.child_event(&child.thread, "thread.created", root, thread));
         }
         if !known || before.prompt != prompt {
             events.extend(self.conversation_message(

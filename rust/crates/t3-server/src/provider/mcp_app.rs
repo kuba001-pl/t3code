@@ -167,7 +167,9 @@ pub(crate) fn snapshot(
     let id = store::create_id(thread_id, Some("html"))?;
     let path = store::resolve_relative(attachments, &format!("{id}.html"))?;
     let csp = read_csp(&ui["csp"]);
-    if let Err(error) = std::fs::write(&path, with_policy(&html, csp.as_ref())) {
+    let written = std::fs::create_dir_all(attachments)
+        .and_then(|()| std::fs::write(&path, with_policy(&html, csp.as_ref())));
+    if let Err(error) = written {
         eprintln!("mcp app document not written: {error}");
         let _ = std::fs::remove_file(&path);
         return None;

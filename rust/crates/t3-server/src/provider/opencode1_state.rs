@@ -1003,12 +1003,15 @@ impl State {
         let mut record = begin.started.provider_thread.clone();
         if let Some(own) = &begin.own_thread_id {
             record["id"] = json!(own);
-            // A fork's record is the adapter's own, which always names both.
+            // A fork's record is the adapter's own, which always names these.
             if record.get("goal").is_none() {
                 record["goal"] = Value::Null;
             }
             if record.get("pendingBackgroundTasks").is_none() {
                 record["pendingBackgroundTasks"] = json!([]);
+            }
+            if record.get("nativeMetadata").is_none() {
+                record["nativeMetadata"] = Value::Null;
             }
         }
         self.runs

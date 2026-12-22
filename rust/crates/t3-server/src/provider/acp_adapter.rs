@@ -1174,6 +1174,9 @@ pub fn with_plan_step_durations(
     previous: Option<&Value>,
     occurred_at: &str,
 ) -> Value {
+    if !plan["steps"].is_array() {
+        return plan.clone();
+    }
     let occurred_ms = crate::time::parse_iso(occurred_at).unwrap_or_default();
     let previous_steps: Vec<Value> = previous
         .and_then(|p| p["steps"].as_array().cloned())
