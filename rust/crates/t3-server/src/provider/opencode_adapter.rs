@@ -20,6 +20,33 @@ pub fn native_ref(native_id: &str, strength: &str) -> Value {
     json!({"driver": DRIVER, "nativeId": native_id, "strength": strength})
 }
 
+/// `OpenCodeProviderCapabilitiesV2`: OpenCode 1.x serves one thread per session.
+pub fn capabilities_v1() -> Value {
+    let mut value = capabilities(false);
+    for (group, key, supported) in [
+        (
+            "sessions",
+            "supportsMultipleProviderThreadsPerSession",
+            false,
+        ),
+        ("sessions", "supportsRuntimeModeSwitchInSession", false),
+        ("threads", "canForkFromSubagentThread", true),
+        ("streaming", "streamsToolOutput", true),
+        ("tools", "supportsMcpTools", true),
+        ("subagents", "canForkSubagentThread", true),
+        ("context", "canGenerateSummaries", true),
+    ] {
+        value[group][key] = json!(supported);
+    }
+    if let Some(tools) = value["tools"].as_object_mut() {
+        tools.shift_remove("supportsBackgroundWait");
+    }
+    if let Some(turns) = value["turns"].as_object_mut() {
+        turns.shift_remove("supportsNativeGoals");
+    }
+    value
+}
+
 /// `OpenCode2ProviderCapabilities` with `supportsNativeGoals` for the server's version.
 pub fn capabilities(native_goals: bool) -> Value {
     json!({
@@ -306,7 +333,7 @@ enum ToolKind {
 
 /// `openCodeToolProjectionKind`.
 fn tool_kind(name: &str) -> ToolKind {
-    if name.starts_with("mcp__") {
+    if name.starts_with("mcp__") || super::acp_tools::t3_tool_id(name).is_some() {
         return ToolKind::Dynamic;
     }
     let normalized = name.to_lowercase();
@@ -335,7 +362,7 @@ fn tool_kind(name: &str) -> ToolKind {
 }
 
 /// `openCodeCommandFailed`.
-fn command_failed(name: &str, metadata: &Value) -> bool {
+pub(super) fn command_failed(name: &str, metadata: &Value) -> bool {
     tool_kind(name) == ToolKind::Command
         && record_number(metadata, &["exit", "exitCode"])
             .and_then(|code| code.as_f64())
@@ -378,12 +405,41 @@ fn search_preview(output: &str) -> String {
     String::from_utf16_lossy(&units[..end])
 }
 
+/// `openCodeToolOutput`: the text, with the images among the files a tool returned.
+pub(super) fn tool_output(output: Option<&str>, files: &[Value]) -> Option<Value> {
+    const MAX_IMAGES: usize = 8;
+    static IMAGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^data:(image/(?:gif|jpeg|png|webp));base64,([a-z0-9+/]+={0,2})$")
+            .expect("image data url")
+    });
+    let images = files
+        .iter()
+        .filter_map(|file| {
+            let data = IMAGE.captures(file["url"].as_str()?)?;
+            let mime = file["mime"].as_str()?.to_lowercase();
+            (data[1].to_lowercase() == mime)
+                .then(|| json!({"type": "image", "mimeType": mime, "data": &data[2]}))
+        })
+        .take(MAX_IMAGES)
+        .collect::<Vec<_>>();
+    if images.is_empty() {
+        return output.map(|output| json!(output));
+    }
+    let mut content = Vec::with_capacity(images.len() + 1);
+    if let Some(output) = output.filter(|output| !output.is_empty()) {
+        content.push(json!({"type": "text", "text": output}));
+    }
+    content.extend(images);
+    Some(json!({"content": content}))
+}
+
 /// `openCodeToolTurnItem` over an item base.
-fn tool_item(
+pub(super) fn tool_item(
     mut item: Map<String, Value>,
     name: &str,
     input: &Value,
     output: Option<&str>,
+    files: &[Value],
     metadata: &Value,
 ) -> Value {
     let status_failed = item.get("status") == Some(&json!("failed"));
@@ -483,10 +539,15 @@ fn tool_item(
                 item.insert("pattern".into(), json!(pattern));
             }
             if let (Some(output), Some(root)) = (output.filter(|o| !o.trim().is_empty()), root) {
-                item.insert(
-                    "results".into(),
-                    json!([{"fileName": root, "preview": search_preview(output)}]),
+                // Glob lists paths, and a file name like `rules:12:strict.ts` reads as a match.
+                let matches = (!listing)
+                    .then(|| super::acp_tools::parse_grep_output(output, &root, false))
+                    .flatten();
+                let results = matches.map_or_else(
+                    || json!([{"fileName": root, "preview": search_preview(output)}]),
+                    Value::Array,
                 );
+                item.insert("results".into(), results);
             }
         }
         ToolKind::WebSearch => {
@@ -519,8 +580,8 @@ fn tool_item(
             item.insert("type".into(), json!("dynamic_tool"));
             item.insert("toolName".into(), json!(name));
             item.insert("input".into(), input.clone());
-            if let Some(output) = cleaned {
-                item.insert("output".into(), json!(output));
+            if let Some(output) = tool_output(cleaned.as_deref(), files) {
+                item.insert("output".into(), output);
             }
         }
     }
@@ -741,7 +802,7 @@ impl OcTurn {
     }
 
     /// `itemBase`.
-    fn item_base(
+    pub(super) fn item_base(
         &mut self,
         native_id: &str,
         status: &str,
@@ -995,7 +1056,7 @@ impl OcTurn {
         } else {
             &Value::Null
         };
-        let item = tool_item(base, &name, &input, output, completed_metadata);
+        let item = tool_item(base, &name, &input, output, &[], completed_metadata);
         events.push(self.event(
             "turn-item.updated",
             &ids::provider_node(DRIVER, &native_id),
@@ -1701,35 +1762,40 @@ impl OcTurn {
             item["requestId"] = json!(request_id);
             item["requestKind"] = body["requestKind"].clone();
             item["prompt"] = body["prompt"].clone();
-            item["options"] = body["options"].clone();
+            if let Some(options) = body.get("options") {
+                item["options"] = options.clone();
+            }
         } else {
             item["title"] = json!("User input");
             item["type"] = json!("user_input_request");
             item["requestId"] = json!(request_id);
             item["questions"] = body["questions"].clone();
         }
-        let events = vec![
-            self.event("node.updated", &node_id, node.clone()),
-            self.event("turn-item.updated", &node_id, item.clone()),
-            self.event("runtime-request.updated", &node_id, request.clone()),
-        ];
-        (
-            Pending {
-                session_id: String::new(),
-                turn: 0,
-                request,
-                item,
-                node,
-                native_type,
-                native_id: native_id.to_owned(),
-                action: action.to_owned(),
-                resources,
-                save,
-                form,
-                answering: false,
-            },
-            events,
-        )
+        let pending = Pending {
+            session_id: String::new(),
+            turn: 0,
+            request,
+            item,
+            node,
+            native_type,
+            native_id: native_id.to_owned(),
+            action: action.to_owned(),
+            resources,
+            save,
+            form,
+            answering: false,
+        };
+        let events = self.request_events(&pending);
+        (pending, events)
+    }
+
+    pub fn request_events(&self, pending: &Pending) -> Vec<Event> {
+        let node_id = pending.node["id"].as_str().unwrap_or_default();
+        vec![
+            self.event("node.updated", node_id, pending.node.clone()),
+            self.event("turn-item.updated", node_id, pending.item.clone()),
+            self.event("runtime-request.updated", node_id, pending.request.clone()),
+        ]
     }
 
     /// `settleRequest` for a request OpenCode settled without T3's answer.

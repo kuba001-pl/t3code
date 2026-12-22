@@ -1322,6 +1322,12 @@ t3_project_read t3_project_create t3_project_update t3_project_delete t3_project
 t3_attachment_prepare_upload t3_attachment_discard t3_thread_send_attachments html_preview \
 html_render send_to_user";
 
+/// `resolveT3McpToolId`: the T3 tool a provider's tool name refers to.
+pub(super) fn t3_tool_id(name: &str) -> Option<&'static str> {
+    static TOOLS: LazyLock<Vec<&str>> = LazyLock::new(|| T3_TOOLS.split(' ').collect());
+    crate::orchestration::mcp_tools::resolve_t3_tool_among(Some(name), &TOOLS)
+}
+
 fn is_t3_tool(name: &str) -> bool {
     T3_TOOLS.split(' ').any(|tool| tool == name)
 }

@@ -959,7 +959,7 @@ async fn while_alive<T, Fut: Future<Output = Result<T, HttpError>>>(
     };
     tokio::select! {
         answer = answered => answer,
-        _ = exited.wait_for(|exited| *exited) => Err(true),
+        _ = exited.wait_for(Option::is_some) => Err(true),
     }
 }
 

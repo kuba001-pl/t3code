@@ -8,15 +8,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use super::notification::{Report, background_work_notification};
 use super::opencode::{self, OcSession, ThreadState};
 use super::opencode_adapter::{self as adapter, Ctx, DRIVER, OcTurn, Pending, ShellTool};
 use super::opencode_server::location;
-use super::{
-    Providers, Started, Writer, checkpoint_effects, finalize, lock, run_settled, superseded,
-};
+use super::opencode_runs::RunOutput;
+use super::{Providers, Started, lock, superseded};
 use crate::orchestration::commands::canonical_provider_thread;
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
@@ -179,23 +178,6 @@ struct Turn {
     before: Option<Option<String>>,
 }
 
-/// A root turn's run and where its events go.
-struct Root {
-    started: Started,
-    provider_turn_id: String,
-    /// The run's commit queue until it settles.
-    writer: Option<Writer>,
-    /// Takes what background work reports once the run settled; it is written after the run's end.
-    late: Option<mpsc::UnboundedSender<Late>>,
-    settled: bool,
-    stop_seen: bool,
-}
-
-enum Late {
-    Events(Vec<Event>),
-    Flush(oneshot::Sender<()>),
-}
-
 struct Shell {
     owner: String,
     turn: u64,
@@ -214,7 +196,7 @@ pub(super) struct Graph {
     nodes: Vec<Node>,
     turns: HashMap<u64, Turn>,
     calls: HashMap<u64, Call>,
-    roots: HashMap<u64, Root>,
+    roots: HashMap<u64, RunOutput>,
     pub(super) pending: Vec<Pending>,
     shells: Vec<(String, Shell)>,
     /// What OpenCode said of each shell: its status and exit code.
@@ -1230,25 +1212,7 @@ impl Graph {
         let Some(root) = self.roots.get_mut(&turn_id) else {
             return;
         };
-        root.settled = true;
-        let Some(writer) = root.writer.take() else {
-            return;
-        };
-        let mut started = root.started.clone();
-        if let Some(thread) = thread
-            && thread["id"] == started.provider_thread["id"]
-        {
-            started.provider_thread = thread;
-        }
-        let (late, events) = mpsc::unbounded_channel();
-        root.late = Some(late);
-        let ending = Ending {
-            started,
-            status: status.to_owned(),
-            stop_seen: root.stop_seen,
-            writer,
-        };
-        tokio::spawn(settle_run(providers.engine().clone(), ending, events));
+        root.settle(providers.engine(), status, thread);
         opencode::schedule_idle_release(&providers, session, &app_thread_id, session_id, turn_id);
         self.collect();
     }
@@ -1320,33 +1284,16 @@ impl Graph {
         self.emit_batch(providers, current, batch);
         for (root, command) in std::mem::take(&mut self.offers) {
             if let Some(root) = self.roots.get(&root) {
-                if let Some(late) = &root.late {
-                    let (done, flushed) = oneshot::channel();
-                    let _ = late.send(Late::Flush(done));
-                    let _ = flushed.await;
-                } else if let Some(writer) = &root.writer {
-                    writer.flush().await;
-                }
+                root.flush().await;
             }
             providers.continuations.offer(command);
         }
     }
 
     fn emit_batch(&mut self, providers: &Arc<Providers>, root: Option<u64>, batch: Vec<Event>) {
-        if batch.is_empty() {
-            return;
+        if let Some(root) = root.and_then(|root| self.roots.get_mut(&root)) {
+            root.emit(providers.engine(), batch);
         }
-        let Some(root) = root.and_then(|root| self.roots.get_mut(&root)) else {
-            return;
-        };
-        if let Some(late) = &root.late {
-            let _ = late.send(Late::Events(batch));
-            return;
-        }
-        let streaming = root.started.streaming;
-        root.writer
-            .get_or_insert_with(|| Writer::new(providers.engine().clone(), streaming))
-            .emit(batch);
     }
 
     /// `beginTurn`.
@@ -1364,14 +1311,7 @@ impl Graph {
         lock(state).active = Some(provider_turn_id.clone());
         self.roots.insert(
             id,
-            Root {
-                started: begin.started.clone(),
-                provider_turn_id,
-                writer: None,
-                late: None,
-                settled: false,
-                stop_seen: false,
-            },
+            RunOutput::new(begin.started.clone(), provider_turn_id),
         );
         self.turns.insert(
             id,
@@ -3596,53 +3536,6 @@ pub(super) struct Steer {
     pub(super) directory: String,
     /// `false` once OpenCode took this steer.
     pub(super) fresh: bool,
-}
-
-struct Ending {
-    started: Started,
-    status: String,
-    stop_seen: bool,
-    writer: Writer,
-}
-
-/// Settles a finished turn's run, then writes what its background work still reports.
-async fn settle_run(
-    engine: Arc<super::Engine>,
-    ending: Ending,
-    mut late: mpsc::UnboundedReceiver<Late>,
-) {
-    let Ending {
-        started,
-        status,
-        stop_seen,
-        writer,
-    } = ending;
-    if stop_seen
-        || superseded(&engine, &started).await
-        || run_settled(&engine, &started.run_id).await
-    {
-        writer.finish(Vec::new(), Vec::new()).await;
-    } else {
-        let terminal = finalize(&engine, &started, &status, Vec::new()).await;
-        writer.finish(terminal, checkpoint_effects(&started)).await;
-    }
-    let mut writer: Option<Writer> = None;
-    while let Some(message) = late.recv().await {
-        match message {
-            Late::Events(events) => writer
-                .get_or_insert_with(|| Writer::new(engine.clone(), started.streaming))
-                .emit(events),
-            Late::Flush(done) => {
-                if let Some(writer) = &writer {
-                    writer.flush().await;
-                }
-                let _ = done.send(());
-            }
-        }
-    }
-    if let Some(writer) = writer {
-        writer.finish(Vec::new(), Vec::new()).await;
-    }
 }
 
 fn terminal(status: &str) -> &'static str {
