@@ -486,7 +486,7 @@ impl MuseTurn {
 
     /// The subagent record, its node and its row (`subagent.updated`, `node.updated`,
     /// `turn_item.updated`).
-    fn agent_events(&self, base: Map<String, Value>, agent: &Agent<'_>) -> Vec<Event> {
+    fn agent_events(&mut self, base: Map<String, Value>, agent: &Agent<'_>) -> Vec<Event> {
         let node_id = base["nodeId"].as_str().unwrap_or_default().to_owned();
         let task_ref = native_ref(agent.task_id);
         let subagent = json!({
@@ -543,11 +543,10 @@ impl MuseTurn {
         item["childThreadId"] = json!(agent.child_thread_id);
         item["prompt"] = json!(agent.prompt);
         item["result"] = json!(agent.result);
-        vec![
-            self.event("subagent.updated", Some(&node_id), subagent),
-            self.event("node.updated", Some(&node_id), node),
-            self.event("turn-item.updated", Some(&node_id), item),
-        ]
+        let mut events = vec![self.event("subagent.updated", Some(&node_id), subagent)];
+        events.extend(self.node_event(node));
+        events.push(self.event("turn-item.updated", Some(&node_id), item));
+        events
     }
 
     /// `publishNativeSubagent`.
@@ -595,26 +594,26 @@ impl MuseTurn {
                     .then(|| text_of(item, "failureReason"))
                     .flatten()
             });
-        events.extend(
-            self.agent_events(
-                base,
-                &Agent {
-                    parent_node_id: &self.ctx.root_node_id,
-                    parent_item_id: None,
-                    child_thread_id: self
-                        .shared
-                        .children
-                        .get(item_id)
-                        .map(|child| child.thread_id.as_str()),
-                    task_id: background_task_id(item),
-                    prompt,
-                    title: &title,
-                    status,
-                    result,
-                    completed_at: completed_at.as_deref(),
-                },
-            ),
-        );
+        let root_node_id = self.ctx.root_node_id.clone();
+        let child_thread_id = self
+            .shared
+            .children
+            .get(item_id)
+            .map(|child| child.thread_id.clone());
+        events.extend(self.agent_events(
+            base,
+            &Agent {
+                parent_node_id: &root_node_id,
+                parent_item_id: None,
+                child_thread_id: child_thread_id.as_deref(),
+                task_id: background_task_id(item),
+                prompt,
+                title: &title,
+                status,
+                result,
+                completed_at: completed_at.as_deref(),
+            },
+        ));
         if let Some(mut child) = self.shared.children.remove(item_id) {
             if child.status != status {
                 child.status = status.to_owned();

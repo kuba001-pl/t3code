@@ -491,8 +491,8 @@ impl CodexSession {
                     }
                 }
             }
-            // A child's usage reports follow its turn/started at once, before its turn task runs.
-            "turn/started" if lock(&self.child_roots).contains_key(thread) => {
+            // A turn's usage reports can follow its turn/started at once, before its task runs.
+            "turn/started" => {
                 lock(&self.usage)
                     .entry(thread.to_owned())
                     .or_default()

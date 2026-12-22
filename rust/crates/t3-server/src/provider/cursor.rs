@@ -1448,14 +1448,14 @@ async fn run_turn(
         let instance_id = started.instance_id.clone();
         tokio::spawn(async move { status.refresh_usage(&instance_id).await });
     }
-    writer.emit(turn.finish(
+    let ended = turn.finish(
         status,
         failure,
         context_usage,
         prompt_dropped,
         &run_ordinal,
         json!([]),
-    ));
+    );
     if turn.summary_completed {
         *lock(&session.told) = Some(Told::forgotten(&turn.agent_id));
         if let Some(previous) = lock(&session.interrupted).as_mut()
@@ -1488,7 +1488,9 @@ async fn run_turn(
             },
         });
     }
+    // A restart starts the next turn as soon as this one is recorded ended.
     *lock(&session.active) = None;
+    writer.emit(ended);
     // `reportAgentGone`.
     let mut terminal = Vec::new();
     if lock(&session.startup_phase).is_none()

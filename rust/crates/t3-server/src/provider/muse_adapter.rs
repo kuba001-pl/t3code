@@ -416,6 +416,8 @@ pub struct MuseTurn {
     pub interrupt_requested: bool,
     pub compact: bool,
     pub finished: Option<Finished>,
+    /// The nodes as last written: an unchanged node is not written again (`isNodeStored`).
+    stored_nodes: HashMap<String, Value>,
 }
 
 impl MuseTurn {
@@ -444,6 +446,7 @@ impl MuseTurn {
             interrupt_requested: false,
             compact,
             finished: None,
+            stored_nodes: HashMap::new(),
         }
     }
 
@@ -461,6 +464,16 @@ impl MuseTurn {
             .node(node_id)
             .driver(Some(DRIVER))
             .instance(Some(&self.ctx.instance_id))
+    }
+
+    /// `node.updated`, unless the node is stored as it is.
+    pub(super) fn node_event(&mut self, node: Value) -> Option<Event> {
+        let id = text_of(&node, "id")?.to_owned();
+        if self.stored_nodes.get(&id) == Some(&node) {
+            return None;
+        }
+        self.stored_nodes.insert(id.clone(), node.clone());
+        Some(self.event("node.updated", Some(&id), node))
     }
 
     pub fn turn_event(&self) -> Event {
@@ -624,27 +637,24 @@ impl MuseTurn {
             "reasoning" => "reasoning",
             _ => "tool_call",
         };
-        events.push(self.event(
-            "node.updated",
-            Some(&node_id),
-            json!({
-                "id": node_id,
-                "threadId": self.ctx.thread_id,
-                "runId": self.ctx.run_id,
-                "parentNodeId": self.ctx.root_node_id,
-                "rootNodeId": self.ctx.root_node_id,
-                "kind": node_kind,
-                "status": status,
-                "countsForRun": false,
-                "providerThreadId": self.ctx.provider_thread_id,
-                "providerTurnId": self.provider_turn_id(),
-                "nativeItemRef": base["nativeItemRef"],
-                "runtimeRequestId": null,
-                "checkpointScopeId": null,
-                "startedAt": base["startedAt"],
-                "completedAt": base["completedAt"],
-            }),
-        ));
+        let node = json!({
+            "id": node_id,
+            "threadId": self.ctx.thread_id,
+            "runId": self.ctx.run_id,
+            "parentNodeId": self.ctx.root_node_id,
+            "rootNodeId": self.ctx.root_node_id,
+            "kind": node_kind,
+            "status": status,
+            "countsForRun": false,
+            "providerThreadId": self.ctx.provider_thread_id,
+            "providerTurnId": self.provider_turn_id(),
+            "nativeItemRef": base["nativeItemRef"],
+            "runtimeRequestId": null,
+            "checkpointScopeId": null,
+            "startedAt": base["startedAt"],
+            "completedAt": base["completedAt"],
+        });
+        events.extend(self.node_event(node));
         events.push(self.event(
             "turn-item.updated",
             Some(&node_id),
@@ -1145,8 +1155,8 @@ impl MuseTurn {
         item.insert("completedAt".into(), Value::Null);
         item.insert("runId".into(), run_id);
         item.insert("providerTurnId".into(), provider_turn_id);
-        item.insert("nativeItemRef".into(), native_ref(&native_id));
         if child {
+            item.insert("nativeItemRef".into(), native_ref(&native_id));
             item.insert("startedAt".into(), created_at.clone());
         }
         if question {

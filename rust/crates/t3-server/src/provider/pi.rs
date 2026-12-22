@@ -912,15 +912,7 @@ async fn open_session(
             }
         }
     }
-    match register_thread(
-        providers,
-        &session,
-        start,
-        resume_id,
-        initial_session.is_some(),
-    )
-    .await
-    {
+    match register_thread(providers, &session, start, resume_id).await {
         Ok(()) => Ok(session),
         Err(error) => {
             session.close().await;
@@ -936,7 +928,6 @@ async fn register_thread(
     session: &PiSession,
     start: &RunStartContext,
     resume_id: Option<String>,
-    spawned_on_resume: bool,
 ) -> Result<(), String> {
     let mut state = if resume_id.is_some() {
         Some(
@@ -952,7 +943,7 @@ async fn register_thread(
             .as_ref()
             .and_then(|state| str_field(state, "sessionFile"))
             .map(|file| resolve(&start.cwd, file));
-        if !(spawned_on_resume && live.as_deref() == Some(resolve(&start.cwd, resume).as_str())) {
+        if live.as_deref() != Some(resolve(&start.cwd, resume).as_str()) {
             let sent =
                 super::pi_history::file_in_cwd(providers, start.instance_id(), &start.cwd, resume)
                     .await?;
@@ -1063,7 +1054,7 @@ pub(crate) async fn start_turn(
                 let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
                     .as_str()
                     .map(str::to_owned);
-                register_thread(providers, &session, &start, resume, true)
+                register_thread(providers, &session, &start, resume)
                     .await
                     .map_err(failed)?;
             }

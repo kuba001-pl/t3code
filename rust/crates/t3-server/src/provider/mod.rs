@@ -292,6 +292,8 @@ impl Session {
 
 /// `ProviderSessionManager` stops a resumable session after this long without a turn.
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a restart waits for the interrupted turn to end.
+const INTERRUPT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct ActiveTurn {
     provider_turn_id: String,
@@ -2086,17 +2088,79 @@ impl Providers {
 
     /// `providerTurnControl.interruptAndAwaitTerminal`: cancels the turn and returns once its
     /// terminal events are written.
-    pub async fn interrupt_and_await(&self, provider_session_id: &str, provider_turn_id: &str) {
+    pub async fn interrupt_and_await(
+        &self,
+        provider_session_id: &str,
+        provider_thread_id: &str,
+        provider_turn_id: &str,
+        attempt_id: &str,
+    ) -> Result<(), String> {
         let session = self.sessions.lock().await.get(provider_session_id).cloned();
-        let Some(active) = session.and_then(|session| lock(&session.active).clone()) else {
-            return;
+        let Some(session) = session else {
+            if !self
+                .live_session_ids()
+                .await
+                .iter()
+                .any(|id| id == provider_session_id)
+            {
+                return Ok(());
+            }
+            self.interrupt(provider_session_id, provider_thread_id, provider_turn_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            return self.await_turn_settled(provider_turn_id, attempt_id).await;
+        };
+        let Some(active) = lock(&session.active).clone() else {
+            return Ok(());
         };
         if active.provider_turn_id != provider_turn_id {
-            return;
+            return Ok(());
         }
         let mut ended = active.ended.subscribe();
         let _ = active.interrupt.send(());
         let _ = ended.wait_for(|ended| *ended).await;
+        Ok(())
+    }
+
+    /// `awaitSettled`: neither the provider turn nor its attempt runs any more.
+    async fn await_turn_settled(
+        &self,
+        provider_turn_id: &str,
+        attempt_id: &str,
+    ) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + INTERRUPT_CONFIRMATION_TIMEOUT;
+        loop {
+            let (turn_id, attempt) = (provider_turn_id.to_owned(), attempt_id.to_owned());
+            let settled = self
+                .engine
+                .read(move |connection| {
+                    let running = |table, key, id: &str| {
+                        read_payload(connection, table, key, id).map(|row| {
+                            row.is_some_and(|row| str_field(&row, "status") == Some("running"))
+                        })
+                    };
+                    Ok(!running(
+                        "orchestration_v2_projection_provider_turns",
+                        "provider_turn_id",
+                        &turn_id,
+                    )? && !running(
+                        "orchestration_v2_projection_run_attempts",
+                        "attempt_id",
+                        &attempt,
+                    )?)
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            if settled {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "Provider turn {provider_turn_id} did not terminalize before restart."
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Force stop's `agentScope.kill`: the agent processes serving only `thread_id` among

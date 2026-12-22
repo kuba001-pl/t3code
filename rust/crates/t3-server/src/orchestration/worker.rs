@@ -935,15 +935,22 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         }
         // `providerTurnControl.interruptAndAwaitTerminal`, then the run's new attempt starts.
         "provider-turn.restart" => {
-            orchestrator
+            let ended = orchestrator
                 .providers
                 .interrupt_and_await(
                     str_field(payload, "providerSessionId").unwrap_or_default(),
+                    str_field(payload, "providerThreadId").unwrap_or_default(),
                     str_field(payload, "providerTurnId").unwrap_or_default(),
+                    str_field(payload, "interruptedAttemptId").unwrap_or_default(),
                 )
                 .await;
-            let run_id = str_field(payload, "runId").unwrap_or_default();
-            start_run(&orchestrator, &effect.thread_id, run_id, will_retry).await
+            match ended {
+                Ok(()) => {
+                    let run_id = str_field(payload, "runId").unwrap_or_default();
+                    start_run(&orchestrator, &effect.thread_id, run_id, will_retry).await
+                }
+                Err(error) => Err(error),
+            }
         }
         "provider-turn.steer" => execute_steer(&orchestrator, &effect).await,
         "provider-runtime.continue" => {
