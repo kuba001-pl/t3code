@@ -2,18 +2,20 @@
 //! (`packages/provider-acp/src/server/adapter.ts`: `appendText`/`writeTextSegment`, `emitTool`
 //! with `buildAcpStandardToolTurnItem`, `emitPlan`, `beginApprovalRequest`,
 //! `beginUserInputRequest`), plus the ingestor's plan step timing
-//! (`ProviderEventIngestor.withPlanStepDurations`).
-//!
-//! Ported for what ACP agents send in practice: text and thought chunks, standard tool kinds
-//! (read, search, execute, edit/delete/move, fetch, other), todo plans, permission requests and
-//! form elicitations. MCP tool presentation, subagents, steering and compaction are not ported.
+//! (`ProviderEventIngestor.withPlanStepDurations`). Tool calls are in [`super::acp_tools`],
+//! permission rules in [`super::acp_permission`].
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::acp::AcpError;
+use super::acp_flavor;
 use super::acp_flavor::FlavorKind;
+use super::acp_permission::{self, Disposition};
+use super::acp_tools::{self, Pace, ToolState};
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
 use crate::time::now_iso;
@@ -33,6 +35,8 @@ pub struct TurnContext {
     pub native_turn_id: String,
     pub native_thread_id: String,
     pub runtime_mode: String,
+    pub cwd: String,
+    pub flavor: FlavorKind,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,8 +58,11 @@ struct Segment {
 
 #[derive(Default)]
 struct Tool {
-    data: Map<String, Value>,
+    state: Option<ToolState>,
+    pace: Pace,
     started_at: Option<String>,
+    /// fx reported the call's failure as Stop's own cancellation.
+    stopped: bool,
 }
 
 struct PlanState {
@@ -93,6 +100,12 @@ pub struct AcpTurn {
     /// Named segments already closed, reopened when their message continues.
     closed_named: HashMap<(TextKind, String), Segment>,
     tools: HashMap<String, Tool>,
+    /// The tools' ids in the order the agent started them.
+    tool_order: Vec<String>,
+    /// The reply's closed segments since the last tool call (`closingAssistantSegments`).
+    closing: Vec<Segment>,
+    /// The nodes as last written: an unchanged node is not written again (`isNodeStored`).
+    nodes: HashMap<String, Value>,
     plans: HashMap<String, PlanState>,
     /// `nextElicitationOrdinal`: one counter per session, shared by its turns.
     elicitations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -110,6 +123,9 @@ impl AcpTurn {
             next_segment: HashMap::new(),
             closed_named: HashMap::new(),
             tools: HashMap::new(),
+            tool_order: Vec::new(),
+            closing: Vec::new(),
+            nodes: HashMap::new(),
             plans: HashMap::new(),
             elicitations: std::sync::Arc::default(),
             interrupted: false,
@@ -152,18 +168,18 @@ impl AcpTurn {
         let kind = update["sessionUpdate"].as_str().unwrap_or_default();
         match kind {
             "agent_message_chunk" | "agent_thought_chunk" => {
-                let content = &update["content"];
-                match (content["type"].as_str(), content["text"].as_str()) {
-                    (Some("text"), Some(text)) => self.append_text(
-                        if kind == "agent_message_chunk" {
-                            TextKind::Assistant
-                        } else {
-                            TextKind::Reasoning
-                        },
-                        text,
+                let kind = if kind == "agent_message_chunk" {
+                    TextKind::Assistant
+                } else {
+                    TextKind::Reasoning
+                };
+                match acp_tools::display_text(&update["content"]) {
+                    Some(text) => self.append_text(
+                        kind,
+                        &text,
                         update["messageId"].as_str().filter(|id| !id.is_empty()),
                     ),
-                    _ => Vec::new(),
+                    None => Vec::new(),
                 }
             }
             "tool_call" | "tool_call_update" => self.on_tool(update),
@@ -240,7 +256,7 @@ impl AcpTurn {
         if segment.emitted {
             segment.dirty = true;
         } else {
-            events.extend(self.write_text(kind, false));
+            events.extend(self.write_text(kind, false, false));
         }
         events
     }
@@ -259,7 +275,7 @@ impl AcpTurn {
             .collect();
         dirty
             .into_iter()
-            .flat_map(|kind| self.write_text(kind, false))
+            .flat_map(|kind| self.write_text(kind, false, false))
             .collect()
     }
 
@@ -267,54 +283,59 @@ impl AcpTurn {
         if !self.current.contains_key(&kind) {
             return Vec::new();
         }
-        let events = self.write_text(kind, true);
-        if let Some(segment) = self.current.remove(&kind)
-            && let Some(id) = segment.source_message_id.clone()
-        {
-            self.closed_named.insert((kind, id), segment);
+        let events = self.write_text(kind, true, false);
+        if let Some(segment) = self.current.remove(&kind) {
+            if kind == TextKind::Assistant {
+                self.closing
+                    .retain(|closed| closed.native_item_id != segment.native_item_id);
+                self.closing.push(segment.clone());
+            }
+            if let Some(id) = segment.source_message_id.clone() {
+                self.closed_named.insert((kind, id), segment);
+            }
         }
         events
     }
 
-    /// Tools an interrupted turn leaves open (`stoppedStatus` in `emitTool`).
+    /// Tools an interrupted turn leaves open (`terminalizeOpenRunOwnedItems`).
     pub fn interrupt_open_tools(&mut self) -> Vec<Event> {
-        self.end_open_tools(|id| json!({"toolCallId": id, "stopped": true}))
+        self.end_open_tools("interrupted", |_| true)
+    }
+
+    /// `terminalizeOpenForegroundTools(context)`: a reply that ended leaves no tool running.
+    pub fn complete_open_tools(&mut self) -> Vec<Event> {
+        self.end_open_tools("completed", |_| true)
     }
 
     /// `terminalizeOpenForegroundTools(context, "failed")`: the agent died under its tools.
     pub fn fail_open_tools(&mut self) -> Vec<Event> {
-        self.end_open_tools(|id| json!({"toolCallId": id, "status": "failed"}))
+        self.end_open_tools("failed", |_| true)
     }
 
     /// `terminalizeOpenForegroundTools(context, "failed", {unstartedOnly})`: an agent that answered
     /// the prompt with an error may still finish the tools it started, never pending ones.
     pub fn fail_unstarted_tools(&mut self) -> Vec<Event> {
-        let pending: Vec<String> = self
-            .tools
-            .iter()
-            .filter(|(_, tool)| tool.data.get("status").and_then(Value::as_str) == Some("pending"))
-            .map(|(id, _)| id.clone())
-            .collect();
-        pending
-            .into_iter()
-            .flat_map(|id| self.on_tool(&json!({"toolCallId": id, "status": "failed"})))
-            .collect()
+        self.end_open_tools("failed", |tool| tool.status == Some("pending"))
     }
 
-    fn end_open_tools(&mut self, end: impl Fn(&str) -> Value) -> Vec<Event> {
+    fn end_open_tools(
+        &mut self,
+        status: &'static str,
+        ends: impl Fn(&ToolState) -> bool,
+    ) -> Vec<Event> {
         let open: Vec<String> = self
-            .tools
+            .tool_order
             .iter()
-            .filter(|(_, tool)| {
-                !matches!(
-                    tool.data.get("status").and_then(Value::as_str),
-                    Some("completed" | "failed")
-                )
+            .filter(|id| {
+                self.tools
+                    .get(*id)
+                    .and_then(|tool| tool.state.as_ref())
+                    .is_some_and(|tool| !tool.ended() && ends(tool))
             })
-            .map(|(id, _)| id.clone())
+            .cloned()
             .collect();
         open.into_iter()
-            .flat_map(|id| self.on_tool(&end(&id)))
+            .flat_map(|id| self.write_tool(&id, status))
             .collect()
     }
 
@@ -358,7 +379,45 @@ impl AcpTurn {
         events
     }
 
-    fn write_text(&mut self, kind: TextKind, completed: bool) -> Vec<Event> {
+    /// `markClosingAssistantSegments`: a reply the agent went on past without a tool call is
+    /// still an answer, except a short progress note before a full one.
+    pub fn mark_final_replies(&mut self) -> Vec<Event> {
+        let closing = std::mem::take(&mut self.closing);
+        let Some((last, earlier)) = closing.split_last() else {
+            return Vec::new();
+        };
+        let length = |text: &str| text.trim().encode_utf16().count();
+        let last_length = length(&last.text);
+        let mut events = Vec::new();
+        for segment in earlier {
+            let own_length = length(&segment.text);
+            if own_length == 0
+                || (own_length < 180
+                    && last_length > own_length * 2
+                    && looks_like_interim_narration(&segment.text))
+            {
+                continue;
+            }
+            self.current.insert(TextKind::Assistant, segment.clone());
+            events.extend(self.write_text(TextKind::Assistant, true, true));
+            self.current.remove(&TextKind::Assistant);
+        }
+        events
+    }
+
+    /// Leaves out the nodes stored as they are.
+    pub fn without_stored_nodes(&mut self, mut events: Vec<Event>) -> Vec<Event> {
+        events.retain(|event| {
+            if event.kind != "node.updated" {
+                return true;
+            }
+            let id = event.payload["id"].as_str().unwrap_or_default().to_owned();
+            self.nodes.insert(id, event.payload.clone()).as_ref() != Some(&event.payload)
+        });
+        events
+    }
+
+    fn write_text(&mut self, kind: TextKind, completed: bool, final_answer: bool) -> Vec<Event> {
         let ctx = self.ctx.clone();
         let Some(segment) = self.current.get_mut(&kind) else {
             return Vec::new();
@@ -443,16 +502,14 @@ impl AcpTurn {
                         "updatedAt": now,
                     }),
                 ));
-                events.push(self.event(
-                    "turn-item.updated",
-                    Some(&node_id),
-                    base(json!({
-                        "type": "assistant_message",
-                        "messageId": message_id,
-                        "text": text,
-                        "streaming": !completed,
-                    })),
-                ));
+                let mut extra = json!({"type": "assistant_message"});
+                if final_answer {
+                    extra["phase"] = json!("final_answer");
+                }
+                extra["messageId"] = json!(message_id);
+                extra["text"] = json!(text);
+                extra["streaming"] = json!(!completed);
+                events.push(self.event("turn-item.updated", Some(&node_id), base(extra)));
             }
             TextKind::Reasoning => {
                 events.push(self.event(
@@ -476,38 +533,54 @@ impl AcpTurn {
                 events.extend(self.close_text(kind));
             }
         }
+        self.closing.clear();
         events
     }
 
+    /// `emitTool` of an agent's update.
     fn on_tool(&mut self, update: &Value) -> Vec<Event> {
-        let Some(tool_call_id) = update["toolCallId"].as_str().map(str::to_owned) else {
+        let fallback = (update["sessionUpdate"] == "tool_call").then_some("pending");
+        let Some(next) = acp_tools::parse(update, fallback) else {
             return Vec::new();
         };
+        let id = next.id.clone();
+        if !self.tools.contains_key(&id) {
+            self.tool_order.push(id.clone());
+        }
+        let tool = self.tools.entry(id.clone()).or_default();
+        let merged = acp_tools::merge(tool.state.as_ref(), next);
+        let shown = tool.pace.shows(tool.state.as_ref(), &merged);
+        // A failure racing Stop needs fx's own cancellation mark before it counts as stopped.
+        let open = tool.state.as_ref().is_none_or(|before| !before.ended());
+        if self.interrupted && open && merged.status == Some("failed") {
+            tool.stopped = self.ctx.flavor != FlavorKind::Fx || acp_flavor::fx_cancelled(update);
+        }
+        let status = merged.item_status(tool.stopped);
+        tool.state = Some(merged);
+        if shown {
+            self.write_tool(&id, status)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn write_tool(&mut self, tool_call_id: &str, status: &'static str) -> Vec<Event> {
         let mut events = Vec::new();
-        let is_new = !self.tools.contains_key(&tool_call_id);
-        if is_new {
+        if self
+            .tools
+            .get(tool_call_id)
+            .is_none_or(|tool| tool.started_at.is_none())
+        {
             events.extend(self.close_text_for_new_tool());
         }
-        let tool = self.tools.entry(tool_call_id.clone()).or_default();
-        if let Value::Object(update) = update {
-            for (key, value) in update {
-                if matches!(key.as_str(), "sessionUpdate" | "toolCallId" | "stopped")
-                    || value.is_null()
-                {
-                    continue;
-                }
-                tool.data.insert(key.clone(), value.clone());
-            }
-        }
+        let Some(tool) = self.tools.get_mut(tool_call_id) else {
+            return events;
+        };
+        let Some(state) = tool.state.clone() else {
+            return events;
+        };
         let now = now_iso();
         let started_at = tool.started_at.get_or_insert_with(|| now.clone()).clone();
-        let data = Value::Object(tool.data.clone());
-        // A tool still open when Stop ends the turn shows as interrupted.
-        let status = if update["stopped"] == json!(true) {
-            "interrupted"
-        } else {
-            tool_status(data["status"].as_str())
-        };
         let completed_at = if matches!(status, "completed" | "failed" | "interrupted") {
             json!(now)
         } else {
@@ -517,7 +590,7 @@ impl AcpTurn {
         let key = self.key(&native_item_id);
         let ctx = &self.ctx;
         let node_id = ids::provider_node(&ctx.driver, &key);
-        let native_ref = self.native_ref(&tool_call_id, "strong");
+        let native_ref = self.native_ref(tool_call_id, "strong");
         events.push(self.event(
             "node.updated",
             Some(&node_id),
@@ -550,12 +623,15 @@ impl AcpTurn {
             "parentItemId": null,
             "ordinal": 0,
             "status": status,
-            "title": tool_title(&data).map_or(Value::Null, Value::String),
+            "title": state.title,
             "startedAt": started_at,
             "completedAt": completed_at,
             "updatedAt": now,
         });
-        standard_tool_item(&mut item, &data, status);
+        match acp_tools::mcp_call(&state) {
+            Some(call) => acp_tools::mcp_item(&mut item, &state, call, status),
+            None => acp_tools::standard_item(&mut item, &state, status, &self.ctx.cwd),
+        }
         events.push(self.event("turn-item.updated", Some(&node_id), item));
         events
     }
@@ -618,6 +694,7 @@ impl AcpTurn {
             "steps": steps,
         });
         let stamped = with_plan_step_durations(&plan, state.latest.as_ref(), &now);
+        let stamped_steps = stamped["steps"].clone();
         state.latest = Some(stamped.clone());
         let completed_at = if completed { json!(now) } else { Value::Null };
         let status = if completed { "completed" } else { "running" };
@@ -665,7 +742,7 @@ impl AcpTurn {
                 "updatedAt": now,
                 "type": "todo_list",
                 "planId": plan_id,
-                "steps": plan["steps"],
+                "steps": stamped_steps,
             }),
         ));
         events
@@ -678,40 +755,43 @@ impl AcpTurn {
         transport_id: Value,
         params: &Value,
     ) -> Result<(PendingRequest, Vec<Event>), Option<String>> {
-        let tool_call = &params["toolCall"];
-        let tool_call_id = tool_call["toolCallId"].as_str().unwrap_or_default();
-        let mut merged = self
+        let tool_call_id = params["toolCall"]["toolCallId"]
+            .as_str()
+            .unwrap_or_default();
+        let tracked = self
             .tools
             .get(tool_call_id)
-            .map(|tool| tool.data.clone())
-            .unwrap_or_default();
-        if let Value::Object(fields) = tool_call {
-            for (key, value) in fields {
-                if !value.is_null() {
-                    merged.insert(key.clone(), value.clone());
-                }
-            }
-        }
-        let merged = Value::Object(merged);
+            .and_then(|tool| tool.state.as_ref());
+        let params = &acp_permission::with_tracked_call(params, tracked);
+        let call = &params["toolCall"];
         let options = params["options"].as_array().cloned().unwrap_or_default();
-        let kind = merged["kind"].as_str().unwrap_or("other");
-        // `acpPermissionDisposition`: reads never ask; full access selects allow-once.
-        if matches!(kind, "read" | "search") || self.ctx.runtime_mode == "full-access" {
-            return Err(select_option(&options, "allow_once"));
+        let kind = if params["subject"]["type"] == "command" {
+            Some("execute")
+        } else {
+            call["kind"].as_str()
+        };
+        let paths = acp_permission::changed_paths(call);
+        let paths = match tracked {
+            Some(tracked) => acp_permission::merge_paths(paths, tracked.changed_paths.clone()),
+            None => paths,
+        };
+        if acp_permission::disposition(
+            self.ctx.flavor,
+            &self.ctx.runtime_mode,
+            &self.ctx.cwd,
+            kind,
+            &paths,
+            &options,
+        ) == Disposition::Allow
+        {
+            // Allow-always can persist beyond the session.
+            return Err(select_option(&options, "allow_once")
+                .or_else(|| select_option(&options, "allow_always")));
         }
         let mut events = self.close_all_text();
-        let request_kind = match kind {
-            "execute" => "command",
-            "read" | "search" | "fetch" => "file-read",
-            "edit" | "delete" | "move" => "file-change",
-            _ => "command",
-        };
-        let prompt = match kind {
-            "execute" => tool_command(&merged),
-            "edit" | "delete" | "move" | "read" | "fetch" => tool_path(&merged),
-            _ => None,
-        }
-        .or_else(|| merged["title"].as_str().map(str::to_owned));
+        let card = acp_permission::card(self.ctx.flavor, params);
+        let request_kind = card.request_kind;
+        let prompt = card.prompt;
         let ctx = self.ctx.clone();
         let request_id = ids::runtime_request(&ctx.driver, &ctx.provider_turn_id, tool_call_id);
         let node_id = ids::approval_node(&request_id);
@@ -750,6 +830,9 @@ impl AcpTurn {
         });
         if let Some(prompt) = prompt {
             item["prompt"] = json!(prompt);
+        }
+        if let Some(shown) = acp_permission::approval_options(self.ctx.flavor, &options) {
+            item["options"] = shown;
         }
         events.push(self.event("node.updated", Some(&node_id), node.clone()));
         events.push(self.event("runtime-request.updated", Some(&node_id), request.clone()));
@@ -986,209 +1069,85 @@ fn non_empty(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn tool_status(status: Option<&str>) -> &'static str {
-    match status {
-        Some("completed") => "completed",
-        Some("failed") => "failed",
-        Some("pending") => "pending",
-        Some("requiresAction") => "waiting",
-        _ => "running",
+/// `acpUnnamedTextEndsInsideCode`: unnamed streaming text inside an open fence or code span keeps
+/// streaming across a tool call.
+fn ends_inside_code(text: &str) -> bool {
+    /// The fence a line opens or closes: its character, length and what follows.
+    fn fence(line: &str) -> Option<(char, usize, &str)> {
+        let body = line.trim_start_matches(' ');
+        let marker = body.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let rest = body.trim_start_matches(marker);
+        let length = body.len() - rest.len();
+        (line.len() - body.len() <= 3 && length >= 3).then_some((marker, length, rest))
     }
-}
-
-fn tool_path(data: &Value) -> Option<String> {
-    for location in data["locations"].as_array().into_iter().flatten() {
-        if let Some(path) = location["path"].as_str().filter(|p| !p.trim().is_empty()) {
-            return Some(path.trim().to_owned());
+    let mut open: Option<(char, usize)> = None;
+    let mut ticks = 0;
+    for line in text.lines() {
+        if let Some((marker, length)) = open {
+            if fence(line).is_some_and(|(closer, closing, rest)| {
+                closer == marker && closing >= length && rest.trim_matches([' ', '\t']).is_empty()
+            }) {
+                open = None;
+                ticks = 0;
+            }
+            continue;
         }
-    }
-    for key in ["path", "filePath", "file_path", "url"] {
-        if let Some(path) = data["rawInput"][key]
-            .as_str()
-            .filter(|p| !p.trim().is_empty())
+        if let Some((marker, length, info)) = fence(line)
+            && (marker == '~' || !info.contains('`'))
         {
-            return Some(path.trim().to_owned());
+            open = Some((marker, length));
+            ticks = 0;
+            continue;
         }
-    }
-    for entry in data["content"].as_array().into_iter().flatten() {
-        if entry["type"] == "diff"
-            && let Some(path) = entry["path"].as_str()
-        {
-            return Some(path.to_owned());
+        if line.trim().is_empty() {
+            ticks = 0;
+            continue;
         }
-    }
-    None
-}
-
-fn tool_command(data: &Value) -> Option<String> {
-    data["rawInput"]["command"]
-        .as_str()
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .map(str::to_owned)
-}
-
-/// `deriveToolActivityPresentation(...).summary`, the title ACP tool state carries.
-fn tool_title(data: &Value) -> Option<String> {
-    let title = data["title"]
-        .as_str()
-        .map(str::trim)
-        .filter(|t| !t.is_empty());
-    Some(match data["kind"].as_str() {
-        Some("execute") => "Ran command".to_owned(),
-        Some("read") => match tool_path(data) {
-            Some(path) => format!("Read {path}"),
-            None => "Read file".to_owned(),
-        },
-        Some("edit" | "delete" | "move") => "Changed files".to_owned(),
-        Some("search") => "Searched files".to_owned(),
-        _ => return title.map(str::to_owned),
-    })
-}
-
-/// `textFromUnknown`.
-fn text_from(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => Some(text.clone()),
-        Value::Array(items) => {
-            let parts: Vec<String> = items
-                .iter()
-                .filter_map(text_from)
-                .filter(|t| !t.is_empty())
-                .collect();
-            (!parts.is_empty()).then(|| parts.join("\n"))
-        }
-        Value::Object(record) => {
-            for key in [
-                "output_for_prompt",
-                "stdout",
-                "stderr",
-                "output",
-                "combinedOutput",
-                "combined_output",
-                "content",
-                "text",
-                "message",
-            ] {
-                if let Some(text) = record
-                    .get(key)
-                    .and_then(text_from)
-                    .filter(|t| !t.is_empty())
-                {
-                    return Some(text);
+        let mut characters = line.chars().peekable();
+        while let Some(character) = characters.next() {
+            if ticks == 0 && character == '\\' {
+                characters.next();
+            } else if character == '`' {
+                let mut run = 1;
+                while characters.next_if_eq(&'`').is_some() {
+                    run += 1;
+                }
+                if ticks == 0 {
+                    ticks = run;
+                } else if ticks == run {
+                    ticks = 0;
                 }
             }
-            record
-                .get("Result")
-                .or_else(|| record.get("result"))
-                .filter(|v| v.is_object())
-                .and_then(text_from)
-        }
-        _ => None,
-    }
-}
-
-/// `acpToolCallDiffPatch` for `{type: "diff", path, oldText?, newText}` content.
-fn diff_patch(content: &Value) -> Option<String> {
-    let patches: Vec<String> = content
-        .as_array()?
-        .iter()
-        .filter(|entry| entry["type"] == "diff")
-        .filter_map(|diff| {
-            let path = diff["path"].as_str()?;
-            let new_text = diff["newText"].as_str()?;
-            let old_text = diff["oldText"].as_str();
-            let old_path = if old_text.is_some() {
-                path
-            } else {
-                "/dev/null"
-            };
-            let unified = similar::TextDiff::from_lines(old_text.unwrap_or(""), new_text)
-                .unified_diff()
-                .context_radius(3)
-                .header(old_path, path)
-                .to_string();
-            (!unified.is_empty()).then_some(unified)
-        })
-        .collect();
-    (!patches.is_empty()).then(|| patches.join("\n"))
-}
-
-fn standard_tool_item(item: &mut Value, data: &Value, status: &str) {
-    let raw_input = data.get("rawInput").cloned();
-    let raw_output = data
-        .get("rawOutput")
-        .or_else(|| data.get("content"))
-        .cloned();
-    let path = tool_path(data);
-    let exit_code = (matches!(status, "completed" | "failed"))
-        .then(|| {
-            raw_output.as_ref().and_then(|output| {
-                ["exitCode", "exit_code", "code"]
-                    .iter()
-                    .find_map(|key| output.get(*key).and_then(Value::as_i64))
-            })
-        })
-        .flatten();
-    match data["kind"].as_str() {
-        Some("read") => {
-            if let Some(path) = &path {
-                item["title"] = json!(format!("Read {path}"));
-            }
-            item["type"] = json!("dynamic_tool");
-            item["toolName"] = json!("Read");
-            item["input"] = raw_input.unwrap_or_else(|| json!({}));
-            if let Some(output) = raw_output {
-                item["output"] = output;
-            }
-        }
-        Some("execute") => {
-            item["type"] = json!("command_execution");
-            item["input"] = json!(tool_command(data).unwrap_or_default());
-            if let Some(output) = raw_output.as_ref().and_then(text_from) {
-                item["output"] = json!(output);
-            }
-            if let Some(exit_code) = exit_code {
-                item["exitCode"] = json!(exit_code);
-            }
-        }
-        Some("edit" | "delete" | "move") => {
-            item["type"] = json!("file_change");
-            item["fileName"] = json!(
-                path.or_else(|| data["title"].as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "File change".into())
-            );
-            if let Some(diff) =
-                diff_patch(&data["content"]).or_else(|| raw_output.as_ref().and_then(text_from))
-            {
-                item["diffStr"] = json!(diff);
-            }
-        }
-        _ => {
-            item["type"] = json!("dynamic_tool");
-            item["toolName"] = data
-                .get("title")
-                .or_else(|| data.get("kind"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            item["input"] = raw_input.unwrap_or_else(|| json!({}));
-            if let Some(output) = data.get("rawOutput") {
-                item["output"] = output.clone();
-            }
         }
     }
+    open.is_some() || ticks > 0
 }
 
-/// Unnamed streaming text that ends inside an open code fence keeps streaming across a tool.
-fn ends_inside_code(text: &str) -> bool {
-    text.lines()
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            trimmed.starts_with("```") || trimmed.starts_with("~~~")
-        })
-        .count()
-        % 2
-        == 1
+/// `looksLikeInterimNarration`: progress notes such as "Let me check" or "I'm running".
+fn looks_like_interim_narration(text: &str) -> bool {
+    static START: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:now )?(?:let me|i(?:['’]ll| will| am|['’]m) (?:now |going to )?(?:check|read|look|",
+            r"inspect|run|search|edit|update|fix|test|verify|start|open|create|write|build|investigate|",
+            r"fetch|pull|push|commit|wait|watch|review|compare|trace|find|grep|scan|query|continue|",
+            r"proceed|try|clean|kill|stop)|i(?:['’]m| am) (?:now |still |currently )?(?:checking|",
+            r"reading|looking|inspecting|running|searching|editing|updating|fixing|testing|verifying|",
+            r"starting|opening|creating|writing|building|investigating|fetching|pulling|pushing|",
+            r"committing|waiting|watching|reviewing|comparing|tracing|finding|grepping|scanning|",
+            r"querying|continuing|proceeding|trying|cleaning|killing|stopping))(?-u:\b)"
+        ))
+        .expect("regex")
+    });
+    static ANSWER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:now )?let me\s+(?:just |briefly )?(?:take a (?:moment|second) to )?(?:know|",
+            r"be (?:clear|honest|direct|upfront|explicit)|summari[sz]e|explain|clarify|recap|answer|",
+            r"restate|reiterate)(?-u:\b)"
+        ))
+        .expect("regex")
+    });
+    let text = text.trim();
+    START.is_match(text) && !ANSWER.is_match(text)
 }
 
 /// `withPlanStepDurations`: running and pending steps carry when their timing started;
@@ -1358,9 +1317,9 @@ mod tests {
 
     #[test]
     fn diff_matches_jsdiff_headers() {
-        let patch = diff_patch(&json!([{"type": "diff", "path": "/w/a.ts",
-            "oldText": "a\nb\nc\n", "newText": "a\nb\nc\n\nd\n"}]))
-        .unwrap();
+        let content = json!([{"type": "diff", "path": "/w/a.ts",
+            "oldText": "a\nb\nc\n", "newText": "a\nb\nc\n\nd\n"}]);
+        let patch = acp_tools::diff_patch(Some(&content)).unwrap();
         assert_eq!(
             patch,
             "--- /w/a.ts\n+++ /w/a.ts\n@@ -1,3 +1,5 @@\n a\n b\n c\n+\n+d\n"

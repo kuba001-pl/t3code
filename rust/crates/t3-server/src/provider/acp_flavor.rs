@@ -714,7 +714,19 @@ impl Configurer<'_> {
                 data: Value::Null,
             });
         };
-        self.set_option("mode", json!(target), true).await
+        if state
+            .mode_state()
+            .is_none_or(|(current, _)| current != *target)
+        {
+            return self.set_option("mode", json!(target), true).await;
+        }
+        self.client
+            .request_extension(
+                "session/set_config_option",
+                json!({"sessionId": self.session_id, "configId": "mode", "value": target}),
+            )
+            .await
+            .map(drop)
     }
 
     /// `applyFxModelSelection`: "Default" runs what `fx status` names for the session's folder;
@@ -953,6 +965,37 @@ pub(crate) fn model_not_offered(flavor: &Flavor, state: &ConfigState, model: &st
             .flatten()
             .any(|entry| entry["modelId"] == model)
     })
+}
+
+/// `fxToolCallWasCancelled`: the failure is Stop's own, not one the tool had.
+pub(crate) fn fx_cancelled(update: &Value) -> bool {
+    let texts: Vec<Option<&str>> = update["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| item["content"]["text"].as_str())
+        .collect();
+    if let Some(Some(first)) = texts.first() {
+        let error = serde_json::from_str::<Value>(first).unwrap_or_default();
+        if matches!(*first, "Cancelled" | "Cancelled.")
+            || error["error"]["details"]["error"] == "Cancelled"
+            || error["error"]["code"] == "Cancelled"
+        {
+            return true;
+        }
+    }
+    let result = &update["command_result"];
+    // fx also marks real failures indeterminate; their error JSON can be clipped.
+    result.get("exit_code").is_some_and(Value::is_null)
+        && result.get("signal").is_some_and(Value::is_null)
+        && result["timed_out"] == false
+        && result["termination_indeterminate"] == true
+        && texts.iter().flatten().all(|text| {
+            !text
+                .trim_start()
+                .strip_prefix('{')
+                .is_some_and(|rest| rest.trim_start().starts_with("\"error\""))
+        })
 }
 
 #[cfg(test)]

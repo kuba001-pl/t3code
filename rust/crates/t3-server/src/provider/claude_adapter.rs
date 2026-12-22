@@ -2406,6 +2406,7 @@ mod tests {
             "req-1",
             &json!({"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "toolu_1",
                 "input": {"command": "printf hi > a"}, "decision_reason": "writes a file"}),
+            false,
         );
         assert_eq!(events[0].payload["parentNodeId"], node_id("toolu_1"));
         assert_eq!(pending.turn_item["prompt"], "printf hi > a");

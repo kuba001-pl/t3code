@@ -10,9 +10,11 @@
 pub mod acp;
 pub mod acp_adapter;
 pub mod acp_flavor;
+pub(crate) mod acp_permission;
 pub(crate) mod acp_registry;
 pub(crate) mod acp_registry_install;
 pub(crate) mod acp_registry_manage;
+pub(crate) mod acp_tools;
 pub mod attachments;
 pub(crate) mod auth;
 pub(crate) mod auth_flow;
@@ -1028,6 +1030,8 @@ impl Providers {
             native_turn_id,
             native_thread_id: session.native_id(),
             runtime_mode: start.runtime_mode.clone(),
+            cwd: start.cwd.clone(),
+            flavor: session.flavor.kind,
         };
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
@@ -2757,7 +2761,8 @@ async fn run_turn(
             }
             () = flush => {
                 flush_at = None;
-                emit(turn.flush_text());
+                let events = turn.flush_text();
+                emit(turn.without_stored_nodes(events));
             }
         }
         if flush_at.is_none() && turn.has_dirty_text() {
@@ -2826,10 +2831,16 @@ async fn run_turn(
     } else if matches!(outcome, Err(acp::AcpError::Rpc { .. })) && !turn.interrupted {
         events.extend(turn.fail_unstarted_tools());
     }
-    events.extend(turn.close_all_text());
-    if status == "interrupted" {
-        events.extend(turn.interrupt_open_tools());
+    match status {
+        "completed" => events.extend(turn.complete_open_tools()),
+        "interrupted" | "cancelled" => events.extend(turn.interrupt_open_tools()),
+        _ => {}
     }
+    events.extend(turn.close_all_text());
+    if status == "completed" {
+        events.extend(turn.mark_final_replies());
+    }
+    let mut events = turn.without_stored_nodes(events);
     // The adapter's terminal provider-turn update.
     let completed_at = now_iso();
     let mut provider_turn = start.provider_turn.clone();
@@ -2945,7 +2956,8 @@ async fn handle_inbound(
     match message {
         Inbound::Notification { method, params } => {
             if method == "session/update" && params["sessionId"].as_str() == Some(native_id) {
-                emit(turn.on_update(&params["update"]));
+                let events = turn.on_update(&params["update"]);
+                emit(turn.without_stored_nodes(events));
             }
         }
         Inbound::Request { id, method, params } => match method.as_str() {

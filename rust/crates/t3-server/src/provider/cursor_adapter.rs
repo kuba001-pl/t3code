@@ -1048,6 +1048,7 @@ impl CursorTurn {
                     let presentation = mcp_presentation(
                         args["providerIdentifier"].as_str(),
                         args["toolName"].as_str(),
+                        &Value::Null,
                     );
                     if let Value::Object(presentation) = presentation {
                         item.extend(presentation);
@@ -1512,18 +1513,29 @@ fn streamed_tail(output: &str) -> String {
     String::from_utf16_lossy(&units[start..])
 }
 
-/// `mcpToolPresentation({ serverName, toolName })`.
-fn mcp_presentation(server: Option<&str>, tool: Option<&str>) -> Value {
+/// `mcpToolPresentation({ serverName, toolName, source })`.
+pub(crate) fn mcp_presentation(server: Option<&str>, tool: Option<&str>, source: &Value) -> Value {
+    let mut meta = json!({});
+    if let Some(server) = server {
+        meta["server_display_name"] = json!(server);
+    }
+    if source.is_object() {
+        if source["name"].is_string() {
+            meta["server_display_name"] = source["name"].clone();
+        }
+        meta["icon_url"] = source["logoUrl"].clone();
+    }
     match (server, tool) {
-        (Some(server), Some(tool)) => super::claude_adapter::mcp_tool_presentation(
-            Some(&format!("mcp__{server}__{tool}")),
-            &json!({}),
-        ),
-        (None, tool) => super::claude_adapter::mcp_tool_presentation(tool, &json!({})),
-        (Some(server), None) => super::claude_adapter::mcp_tool_presentation(
-            None,
-            &json!({"server_display_name": server}),
-        ),
+        (Some(server), Some(tool)) => {
+            if source["name"].is_null() {
+                meta["server_display_name"] = Value::Null;
+            }
+            super::claude_adapter::mcp_tool_presentation(
+                Some(&format!("mcp__{server}__{tool}")),
+                &meta,
+            )
+        }
+        (_, tool) => super::claude_adapter::mcp_tool_presentation(tool, &meta),
     }
 }
 

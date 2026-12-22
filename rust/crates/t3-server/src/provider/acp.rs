@@ -77,6 +77,8 @@ pub struct AcpClient {
     stdin: Mutex<Option<ChildStdin>>,
     jsonrpc_member: bool,
     next_id: AtomicI64,
+    /// Numbers for [`Self::request_extension`], which T3's agents see counted from 1.
+    next_extension_id: AtomicI64,
     pending: Pending,
     child: Arc<Mutex<GroupChild>>,
     /// How the process ended, once its output closed (`processExitStatus`).
@@ -204,6 +206,7 @@ impl AcpClient {
                 jsonrpc_member: spec.jsonrpc_member,
                 // effect's RPC client numbers ACP requests from 2^30, as T3's agents see them.
                 next_id: AtomicI64::new(if spec.jsonrpc_member { 1 << 30 } else { 1 }),
+                next_extension_id: AtomicI64::new(1),
                 pending,
                 child,
                 exit,
@@ -254,6 +257,21 @@ impl AcpClient {
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, AcpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.request_with_id(id, method, params).await
+    }
+
+    /// The runtime's own `request`, for methods outside the ACP schema.
+    pub async fn request_extension(&self, method: &str, params: Value) -> Result<Value, AcpError> {
+        let id = self.next_extension_id.fetch_add(1, Ordering::Relaxed);
+        self.request_with_id(id, method, params).await
+    }
+
+    async fn request_with_id(
+        &self,
+        id: i64,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, AcpError> {
         let (tx, rx) = oneshot::channel();
         self.pending
             .lock()
