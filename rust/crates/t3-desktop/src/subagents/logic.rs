@@ -389,7 +389,7 @@ fn stop_target(agent: Option<&Value>, shell: Option<&ThreadShell>, active: bool)
         }
     }
     let shell = shell.filter(|_| active)?;
-    let source = serde_json::to_value(&shell.creation_source).unwrap_or_default();
+    let source = serde_json::to_value(shell.creation_source).unwrap_or_default();
     let owned = shell.lineage.relationship_to_parent.as_deref() == Some("subagent")
         && !shell.is_side_chat()
         && source != "provider";

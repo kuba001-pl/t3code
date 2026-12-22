@@ -2326,7 +2326,7 @@ impl Palette {
                     .min_w_0()
                     .gap_2()
                     // The empty icon column keeps its gap.
-                    .when(!has_icon, |row| row.pl_2())
+                    .when(!has_icon, Styled::pl_2)
                     .when(has_icon, |row| {
                         row.child(
                             div()

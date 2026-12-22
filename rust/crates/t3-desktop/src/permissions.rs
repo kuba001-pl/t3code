@@ -229,7 +229,7 @@ impl PermissionsMenu {
             .unwrap_or(0);
         match event.keystroke.key.as_str() {
             "left" | "up" => {
-                self.preview = modes.get((at + modes.len() - 1) % modes.len()).copied()
+                self.preview = modes.get((at + modes.len() - 1) % modes.len()).copied();
             }
             "right" | "down" => self.preview = modes.get((at + 1) % modes.len()).copied(),
             "enter" | "space" => {

@@ -553,7 +553,7 @@ fn projects(
         .shell
         .projects
         .iter()
-        .map(|project| (project.id.to_string(), project.title.clone()))
+        .map(|project| (project.id.clone(), project.title.clone()))
         .collect();
     let any = !scopes.is_empty() || bindings.values().any(|binding| is_for(binding, tracker));
     if projects.is_empty() || !any {

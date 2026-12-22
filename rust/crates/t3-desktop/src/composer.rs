@@ -974,7 +974,7 @@ impl Composer {
 
     fn close_permissions(&self, cx: &mut Context<Self>) {
         for menu in [&self.permissions, &self.picker_permissions] {
-            menu.update(cx, |menu, cx| menu.close(cx));
+            menu.update(cx, PermissionsMenu::close);
         }
     }
 
@@ -2156,7 +2156,7 @@ fn chosen_effort(selection: &ModelSelection) -> Option<String> {
 
 /// `ModelSwitchRow`: what a message changed of the thread's model and effort, "5.2 low → 6 high".
 pub fn model_switch(change: &serde_json::Value, providers: &[ServerProvider]) -> Option<String> {
-    let side = |name: &str| -> Option<(ModelSelection, String, Option<(String, String)>)> {
+    let side = |name: &str| {
         let selection: ModelSelection = serde_json::from_value(change[name].clone()).ok()?;
         let provider = providers
             .iter()

@@ -1380,12 +1380,15 @@ fn origin_divider(
     Some(system_divider(pill.child(detail), theme))
 }
 
+/// A divider's tooltip and what a click on it opens.
+type DividerLink = (&'static str, Box<dyn Fn(&mut App)>);
+
 /// The label of a [`system_divider`], a button where it opens something.
 fn divider_pill(
     id: ElementId,
     glyph: Option<&str>,
     label: SharedString,
-    open: Option<(&'static str, Box<dyn Fn(&mut App)>)>,
+    open: Option<DividerLink>,
     theme: &Theme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let (hover, ink) = (theme.accent, theme.foreground);

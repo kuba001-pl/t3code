@@ -1308,7 +1308,7 @@ impl Sidebar {
             .cursor_pointer()
             .hover(Styled::underline)
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation()
+                cx.stop_propagation();
             })
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
@@ -1525,8 +1525,7 @@ enum Section {
 
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.session
-            .update(cx, |session, cx| session.fetch_issue_states(cx));
+        self.session.update(cx, Session::fetch_issue_states);
         let theme = theme(cx).clone();
         let query = self.search.read(cx).value().trim().to_lowercase();
         self.refresh_shelves(query.clone(), cx);

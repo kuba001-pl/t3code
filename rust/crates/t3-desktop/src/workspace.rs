@@ -897,7 +897,7 @@ impl Workspace {
                 });
                 self.ask(PendingConfirmArgs { dialog, on_confirm }, window, cx);
             }
-            Request::PullRequest(reference) => self
+            Request::OpenPr(reference) => self
                 .right_panel
                 .update(cx, |panel, cx| panel.open_pull_request(reference, cx)),
             Request::Issue(issue) if self.session.read(cx).supports("issues") => self

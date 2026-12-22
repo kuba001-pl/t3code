@@ -239,9 +239,9 @@ impl ThreadDetails {
     pub(super) fn scripts(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let project = self.project(cx)?;
         let folder = self.session.read(cx).workspace_folder()?;
-        if !self.file_scripts.contains_key(&folder) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.file_scripts.entry(folder) {
             // Marked read, so a render before the answer asks once.
-            self.file_scripts.insert(folder, Vec::new());
+            e.insert(Vec::new());
             self.load_file_scripts(cx);
         }
         let scripts = self.session.read(cx).project_scripts(&project);
@@ -535,7 +535,10 @@ mod tests {
         assert_eq!(next_id("!!", &[]), "script");
         let long = next_id("a very long script name indeed", &[]);
         assert!(long.len() <= MAX_ID);
-        let second = next_id("a very long script name indeed", &[long.clone()]);
+        let second = next_id(
+            "a very long script name indeed",
+            std::slice::from_ref(&long),
+        );
         assert!(second.len() <= MAX_ID && second.ends_with("-2") && second != long);
     }
 }

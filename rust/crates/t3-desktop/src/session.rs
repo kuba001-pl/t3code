@@ -1523,6 +1523,7 @@ impl Session {
             return;
         }
         if let Some(draft) = crate::composer::SavedDrafts::discard(&thread_id, cx) {
+            let draft = Box::new(draft);
             self.show_undo(UndoAction::Discarded { thread_id, draft }, cx);
         }
     }
@@ -1560,7 +1561,7 @@ impl Session {
                     continue;
                 }
                 UndoAction::Discarded { thread_id, draft } => {
-                    if !crate::composer::SavedDrafts::restore(&thread_id, draft, cx) {
+                    if !crate::composer::SavedDrafts::restore(&thread_id, *draft, cx) {
                         crate::toast::show(
                             crate::toast::Toast::new(
                                 crate::toast::Kind::Error,
@@ -2897,7 +2898,7 @@ pub enum UndoAction {
     },
     Discarded {
         thread_id: ThreadId,
-        draft: crate::composer::SavedDraft,
+        draft: Box<crate::composer::SavedDraft>,
     },
 }
 

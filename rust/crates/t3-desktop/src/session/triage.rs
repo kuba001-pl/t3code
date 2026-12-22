@@ -42,7 +42,7 @@ impl Session {
             fail("This machine cannot start threads without a project.", cx);
             return;
         }
-        let asked_from = (self.selection.clone(), self.page.clone());
+        let asked_from = (self.selection.clone(), self.page);
         // The palette is already closed, and a slow network can hold up the source lookup.
         let pending = cx.spawn(async move |_, cx| {
             cx.background_executor()
@@ -97,8 +97,8 @@ impl Session {
                         };
                         toast::dismiss(PENDING, cx);
                         // Gone elsewhere while waiting: the draft stays closed.
-                        let Some(project) = project
-                            .filter(|_| asked_from == (this.selection.clone(), this.page.clone()))
+                        let Some(project) =
+                            project.filter(|_| asked_from == (this.selection.clone(), this.page))
                         else {
                             return;
                         };

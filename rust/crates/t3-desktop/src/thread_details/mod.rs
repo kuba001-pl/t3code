@@ -63,7 +63,7 @@ pub enum Request {
     Script(Option<Value>),
     RunScript(Value),
     Merge(pull_requests::Merge),
-    PullRequest(PrRef),
+    OpenPr(PrRef),
     Issue(Value),
     /// Text for the composer (Fix and Resolve).
     Compose(String),
@@ -300,7 +300,7 @@ impl ThreadDetails {
 
     fn close_menu(&mut self, cx: &mut Context<Self>) {
         let toolbar = self.toolbar.clone();
-        toolbar.update(cx, |toolbar, cx| toolbar.close_popups(cx));
+        toolbar.update(cx, BranchToolbar::close_popups);
         if self.menu.take().is_some() {
             cx.notify();
         }

@@ -777,7 +777,7 @@ impl BranchToolbar {
     }
 
     fn close_permissions(&self, cx: &mut Context<Self>) {
-        self.permissions.update(cx, |menu, cx| menu.close(cx));
+        self.permissions.update(cx, PermissionsMenu::close);
     }
 
     /// Types into the picker's search (debug automation).

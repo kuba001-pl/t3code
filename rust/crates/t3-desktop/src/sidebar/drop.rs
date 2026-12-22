@@ -601,7 +601,7 @@ mod tests {
         };
         assert!(!unpin);
         assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].0, "d".into());
+        assert_eq!(keys[0].0, ThreadId::from("d"));
         assert!(keys[0].1.as_str() < "f", "{keys:?}");
     }
 
@@ -616,7 +616,7 @@ mod tests {
         assert!(drop(7, 3).is_none(), "ungrouped rows list below groups");
         let (target, plan) = drop(5, 6).unwrap();
         assert_eq!(target.group, None);
-        assert!(matches!(plan, Some(Plan::MoveActive { keys, .. }) if keys[0].0 == "b".into()));
+        assert!(matches!(plan, Some(Plan::MoveActive { keys, .. }) if keys[0].0 == "b"));
     }
 
     #[test]

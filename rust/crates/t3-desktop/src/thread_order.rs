@@ -161,7 +161,7 @@ fn spread(count: usize) -> Vec<String> {
     (1..=count)
         .map(|at| {
             let mut value = (space * at * 2 + count + 1) / (2 * (count + 1));
-            if value % 26 == 0 {
+            if value.is_multiple_of(26) {
                 value += 1;
             }
             let mut digits = Vec::with_capacity(width);

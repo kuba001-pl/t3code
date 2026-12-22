@@ -1034,7 +1034,7 @@ impl Sidebar {
                     window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                         if phase.capture()
                             && event.button == MouseButton::Left
-                            && released.update(cx, |this, cx| this.released(cx))
+                            && released.update(cx, Sidebar::released)
                         {
                             cx.stop_propagation();
                         }

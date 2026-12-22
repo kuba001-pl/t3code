@@ -202,7 +202,7 @@ impl Subagents {
             _ => ("idle", Timing::default(), None),
         };
         let shell = self.shell(Some(thread), cx);
-        let instance = shell.map(|shell| shell.provider_instance_id.to_string());
+        let instance = shell.map(|shell| shell.provider_instance_id.clone());
         let driver = instance.and_then(|instance| self.provider(&instance, "", cx).0);
         let glyph = div()
             .relative()

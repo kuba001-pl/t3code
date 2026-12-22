@@ -1112,13 +1112,13 @@ impl LinkDialog {
             .shell
             .threads
             .get(&thread)
-            .map(|thread| thread.project_id.to_string());
+            .map(|thread| thread.project_id.clone());
         let project = project.unwrap_or_default();
         let identity = read
             .shell
             .projects
             .iter()
-            .find(|candidate| candidate.id.to_string() == project)
+            .find(|candidate| candidate.id.clone() == project)
             .and_then(|project| project.extra.get("repositoryIdentity"))
             .cloned()
             .unwrap_or_default();

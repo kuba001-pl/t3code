@@ -253,7 +253,7 @@ impl CommitDialog {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let target = target.clone();
                                     this.session.update(cx, |session, cx| {
-                                        session.open_in_editor(target, cx)
+                                        session.open_in_editor(target, cx);
                                     });
                                 }))
                         })
@@ -575,7 +575,7 @@ impl Render for CommitDialog {
             ..Default::default()
         }
         .render(body, footer, &theme, move |_, cx| {
-            let _ = close.update(cx, |this, cx| this.cancel(cx));
+            let _ = close.update(cx, CommitDialog::cancel);
         })
     }
 }

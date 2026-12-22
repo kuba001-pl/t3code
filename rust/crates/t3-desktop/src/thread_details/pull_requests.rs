@@ -517,7 +517,7 @@ impl ThreadDetails {
                 if event.modifiers().secondary(cx) || event.modifiers().shift {
                     cx.open_url(&url);
                 } else {
-                    cx.emit(Request::PullRequest(reference.clone()));
+                    cx.emit(Request::OpenPr(reference.clone()));
                 }
             },
         );
@@ -771,7 +771,7 @@ impl ThreadDetails {
                         .flex_none()
                         .text_color(theme.primary)
                         .cursor_pointer()
-                        .hover(|style| style.underline())
+                        .hover(Styled::underline)
                         .child("Details")
                         .on_click(move |_, _, cx| cx.open_url(&url))
                 }))
@@ -1018,7 +1018,7 @@ impl ThreadDetails {
             cx,
         );
         let (draft, thread) = self.session.update(cx, |session, cx| {
-            session.start_draft(project.into(), cx);
+            session.start_draft(project, cx);
             (session.selection.clone(), session.surface_thread_id())
         });
         let input = json!({
