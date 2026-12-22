@@ -1,0 +1,785 @@
+//! The servers this app is paired with. Each [`Machine`] is what one server last said about
+//! itself; its [`Link`] is the live connection behind it. [`t3_client::Client`] alone decides when
+//! to retry, and [`Session`] alone starts and drops links, so no view owns a connection.
+
+use std::collections::HashSet;
+use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui_kit::{Context, SharedString, Task};
+use serde_json::Value;
+use t3_client::store::{NeedsResync, ShellState};
+use t3_client::t3_protocol::common::{ProjectId, ThreadId};
+use t3_client::t3_protocol::config::{ServerConfigEvent, ServerConfigStreamEvent, ServerProvider};
+use t3_client::t3_protocol::http::EnvironmentCapabilities;
+use t3_client::t3_protocol::shell::{ProjectShell, ServerKey, ShellStreamItem};
+use t3_client::{CallError, Client, ConnectOptions, ConnectionStatus, StreamEvent};
+use tokio::sync::watch;
+use url::Url;
+
+use super::{Pairing, Selection, SelectionChanged, Session, ThreadModel, parse_favorites};
+use crate::bridge::{self, Batch, Pump};
+use crate::environments::{self, SavedEnvironment};
+
+/// The web app waits this long before it calls a dropped socket "reconnecting".
+const RECONNECT_WARNING_GRACE: Duration = Duration::from_secs(2);
+
+#[derive(Clone)]
+pub struct Machine {
+    /// Names the server in this process; its rows in the shell carry it.
+    pub key: ServerKey,
+    pub saved: SavedEnvironment,
+    pub status: ConnectionStatus,
+    /// Set once the server has answered, and kept while it is away.
+    client: Option<Client>,
+    /// Closes with the connection, which ends commands still waiting to be sent again.
+    open: Option<watch::Receiver<()>>,
+    /// The origin and token in use, for HTTP and WebSocket media (device frames).
+    media: Option<(Url, String)>,
+    pub providers: Vec<ServerProvider>,
+    pub capabilities: Option<EnvironmentCapabilities>,
+    /// The server's resolved keybindings (defaults merged with the user's overrides).
+    pub keybindings: Option<Vec<Value>>,
+    /// `settings.favorites` as `(provider instance, model slug)`, in the order they were added.
+    pub favorites: Vec<(String, String)>,
+    /// `settings.snoozePresets`, when the server sent them (else the defaults apply).
+    pub snooze_presets: Option<Value>,
+    /// The server's whole settings document (`settings` on the config stream).
+    pub server_settings: Value,
+    /// The last config snapshot as JSON (version, paths, auth, observability...).
+    pub server_config: Value,
+    /// `config.newProjectsRoot` (where "New project" creates folders) and
+    /// `settings.addProjectBaseDirectory` (where "Local folder" starts browsing).
+    pub new_projects_root: Option<String>,
+    pub add_project_base_directory: Option<String>,
+    /// The socket has been reconnecting longer than the grace period.
+    pub reconnect_warning: bool,
+}
+
+/// `EnvironmentMachineKind`, with `ENVIRONMENT_MACHINE_KIND_LABELS`.
+pub const MACHINE_KINDS: [(&str, &str); 7] = [
+    ("server", "Server"),
+    ("cloud", "Cloud VM"),
+    ("linux", "Linux/WSL"),
+    ("desktop", "Desktop"),
+    ("laptop", "Laptop"),
+    ("mac-mini", "Mini PC"),
+    ("mac-studio", "Workstation"),
+];
+
+pub fn kind_icon(kind: &str) -> &'static str {
+    match kind {
+        "cloud" => "cloud",
+        "linux" => "machine-linux",
+        "desktop" => "monitor",
+        "laptop" => "laptop",
+        "mac-mini" => "machine-mac-mini",
+        "mac-studio" => "machine-mac-studio",
+        _ => "server",
+    }
+}
+
+impl Machine {
+    fn new(key: ServerKey, saved: SavedEnvironment) -> Self {
+        Self {
+            key,
+            saved,
+            status: ConnectionStatus::Closed,
+            client: None,
+            open: None,
+            media: None,
+            providers: Vec::new(),
+            capabilities: None,
+            keybindings: None,
+            favorites: Vec::new(),
+            snooze_presets: None,
+            server_settings: Value::Null,
+            server_config: Value::Null,
+            new_projects_root: None,
+            add_project_base_directory: None,
+            reconnect_warning: false,
+        }
+    }
+
+    /// Stands in while no server is paired.
+    pub(super) fn none() -> Self {
+        Self::new(0, SavedEnvironment::default())
+    }
+
+    pub fn client(&self) -> Option<&Client> {
+        self.client.as_ref()
+    }
+
+    /// What sending a command takes, once the server has answered.
+    pub(super) fn commands(&self) -> Option<(Client, watch::Receiver<()>)> {
+        self.client.clone().zip(self.open.clone())
+    }
+
+    pub fn media(&self) -> Option<&(Url, String)> {
+        self.media.as_ref()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        matches!(self.status, ConnectionStatus::Connected { .. })
+    }
+
+    /// Why the machine can't be reached, as far as is known.
+    pub fn failure(&self) -> Option<SharedString> {
+        match &self.status {
+            ConnectionStatus::Blocked(error)
+            | ConnectionStatus::Reconnecting {
+                failure: Some(error),
+                ..
+            } => Some(error.detail.clone().into()),
+            _ => None,
+        }
+    }
+
+    pub fn environment_id(&self) -> Option<&str> {
+        self.saved.id.as_deref()
+    }
+
+    pub fn environment_label(&self) -> &str {
+        &self.saved.label
+    }
+
+    /// `resolveEnvironmentMachineKind`: the picked icon, else the detected kind of machine.
+    pub fn kind(&self) -> &str {
+        let detected = &self.server_config["environment"]["platform"]["machine"];
+        self.server_settings["environmentIcon"]
+            .as_str()
+            .or_else(|| detected.as_str())
+            .unwrap_or("server")
+    }
+
+    /// `EnvironmentMachineIcon`.
+    pub fn icon(&self) -> &'static str {
+        kind_icon(self.kind())
+    }
+
+    /// The address in use, else the first saved one.
+    pub fn server_url(&self) -> Option<SharedString> {
+        let used = self.media.as_ref().map(|(base, _)| base.to_string());
+        used.or_else(|| Some(self.saved.routes.first()?.url.clone()))
+            .map(Into::into)
+    }
+
+    /// Whether the server runs on this computer, so it can read the paths this app sees.
+    pub fn is_local(&self) -> bool {
+        self.server_url()
+            .and_then(|url| Url::parse(&url).ok())
+            .is_some_and(|url| environments::is_loopback(&url))
+    }
+
+    /// `config.scratchWorkspaceRoot`: absent while threads without a project are off.
+    pub fn scratch_root(&self) -> Option<&str> {
+        self.server_config["scratchWorkspaceRoot"].as_str()
+    }
+
+    /// `isScratchProject`: the "No project" project lives at the scratch workspace root.
+    pub fn is_scratch_project(&self, project: &ProjectShell) -> bool {
+        self.scratch_root().is_some_and(|root| {
+            project.workspace_root.trim_end_matches('/') == root.trim_end_matches('/')
+        })
+    }
+
+    /// A capability the server advertises.
+    pub fn supports(&self, capability: &str) -> bool {
+        self.capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.extra.get(capability))
+            == Some(&Value::Bool(true))
+    }
+
+    /// The server's Thread groups setting (Settings → Labs).
+    pub fn thread_groups(&self) -> bool {
+        self.server_settings["threadGroupsEnabled"] == Value::Bool(true)
+    }
+
+    /// Providers a turn can use: enabled, installed and with models.
+    pub fn usable_providers(&self) -> impl Iterator<Item = &ServerProvider> {
+        self.providers.iter().filter(|provider| {
+            provider.enabled && provider.installed && !provider.models.is_empty()
+        })
+    }
+
+    /// Applies one config event; whether anything a view reads changed.
+    fn apply(&mut self, event: ServerConfigEvent) -> bool {
+        match event {
+            ServerConfigEvent::Snapshot { config }
+            | ServerConfigEvent::CompactSnapshot { config } => {
+                self.server_config = serde_json::to_value(&config).unwrap_or_default();
+                if let Some(settings) = config.settings {
+                    self.apply_settings(settings);
+                }
+                self.capabilities = Some(config.environment.capabilities);
+                self.keybindings = Some(config.keybindings);
+                self.new_projects_root = config
+                    .extra
+                    .get("newProjectsRoot")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                self.providers = config.providers;
+            }
+            ServerConfigEvent::KeybindingsUpdated { payload } => {
+                if let Some(issues) = payload.get("issues") {
+                    self.server_config["issues"] = issues.clone();
+                }
+                let Some(resolved) = payload["keybindings"].as_array() else {
+                    return false;
+                };
+                self.keybindings = Some(resolved.clone());
+            }
+            ServerConfigEvent::SettingsUpdated { payload } => {
+                self.apply_settings(payload["settings"].clone());
+            }
+            ServerConfigEvent::ProviderStatuses { payload } => self.providers = payload.providers,
+            _ => return false,
+        }
+        true
+    }
+
+    fn apply_settings(&mut self, settings: Value) {
+        if !settings.is_object() {
+            return;
+        }
+        self.favorites = parse_favorites(&settings);
+        self.snooze_presets = settings.get("snoozePresets").cloned();
+        self.add_project_base_directory = settings
+            .get("addProjectBaseDirectory")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.server_settings = settings;
+    }
+}
+
+/// A machine's live connection. Dropping it unsubscribes, and closes the socket once nothing else
+/// holds the client.
+pub(super) struct Link {
+    pub client: Client,
+    _open: watch::Sender<()>,
+    shell: Option<(Pump, Task<()>)>,
+    grace: Option<Task<()>>,
+    _config: Option<(Pump, Task<()>)>,
+    _status: Task<()>,
+}
+
+/// The session reads as the machine its open thread or draft is on.
+impl Deref for Session {
+    type Target = Machine;
+
+    fn deref(&self) -> &Machine {
+        self.machine(self.current)
+    }
+}
+
+impl DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut Machine {
+        self.machine_mut(self.current)
+    }
+}
+
+impl Session {
+    pub fn machine(&self, key: ServerKey) -> &Machine {
+        self.machines
+            .iter()
+            .find(|machine| machine.key == key)
+            .unwrap_or(&self.no_machine)
+    }
+
+    pub fn machine_mut(&mut self, key: ServerKey) -> &mut Machine {
+        match self.machines.iter_mut().find(|machine| machine.key == key) {
+            Some(machine) => Rc::make_mut(machine),
+            None => Rc::make_mut(&mut self.no_machine),
+        }
+    }
+
+    pub fn machine_by_id(&self, environment_id: &str) -> Option<&Machine> {
+        self.machines
+            .iter()
+            .find(|machine| machine.environment_id() == Some(environment_id))
+            .map(Rc::as_ref)
+    }
+
+    /// The machine a thread runs on; the current one for a thread the shell doesn't list.
+    pub fn machine_of_thread(&self, id: &str) -> &Machine {
+        match self.shell.threads.get(id) {
+            Some(thread) => self.machine(thread.server),
+            None => self,
+        }
+    }
+
+    pub fn machine_of_project(&self, id: &str) -> &Machine {
+        match self.shell.projects.iter().find(|project| project.id == id) {
+            Some(project) => self.machine(project.server),
+            None => self,
+        }
+    }
+
+    /// The projects on the current machine.
+    pub fn machine_projects(&self) -> impl Iterator<Item = &ProjectShell> {
+        let projects = self.shell.projects.iter();
+        projects.filter(|project| project.server == self.current)
+    }
+
+    /// The machine whose keybindings apply everywhere: this computer's, else the first saved.
+    pub fn primary(&self) -> &Machine {
+        let mut on = self.machines.iter().filter(|machine| machine.saved.enabled);
+        on.clone()
+            .find(|machine| machine.saved.is_loopback())
+            .or_else(|| on.next())
+            .map_or(&*self.no_machine, Rc::as_ref)
+    }
+
+    pub fn has_several_machines(&self) -> bool {
+        self.machines.len() > 1
+    }
+
+    pub(super) fn load_machines(&mut self, cx: &mut Context<Self>) {
+        for saved in environments::load() {
+            self.add_machine(saved, cx);
+        }
+        self.current = self.primary().key;
+    }
+
+    fn add_machine(&mut self, saved: SavedEnvironment, cx: &mut Context<Self>) -> ServerKey {
+        self.last_key += 1;
+        let key = self.last_key;
+        let enabled = saved.enabled;
+        self.machines.push(Rc::new(Machine::new(key, saved)));
+        if enabled {
+            self.link(key, cx);
+        }
+        key
+    }
+
+    /// Opens a machine's connection. Everything it streams waits for the socket, so nothing here
+    /// depends on the server being up.
+    fn link(&mut self, key: ServerKey, cx: &mut Context<Self>) {
+        let saved = &self.machine(key).saved;
+        let options = ConnectOptions {
+            environment_id: saved.id.clone(),
+            routes: saved.client_routes(),
+            ..ConnectOptions::default()
+        };
+        let client = bridge::start(options);
+        let (open, closed) = watch::channel(());
+        let machine = self.machine_mut(key);
+        machine.status = ConnectionStatus::Connecting;
+        machine.open = Some(closed);
+        let mut status = client.status();
+        let watch = cx.spawn(async move |this, cx| {
+            loop {
+                let current = status.borrow_and_update().clone();
+                let alive = this.update(cx, |this, cx| this.status_changed(key, current, cx));
+                if alive.is_err() || status.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        let config = client.subscribe_server_config().ok().map(|config| {
+            let (pump, mut batches) = bridge::pump(config);
+            let task = cx.spawn(async move |this, cx| {
+                while let Some(batch) = batches.recv().await {
+                    let applied = this.update(cx, |this, cx| this.apply_config(key, batch, cx));
+                    if applied.is_err() {
+                        break;
+                    }
+                }
+            });
+            (pump, task)
+        });
+        let link = Link {
+            client,
+            _open: open,
+            shell: None,
+            grace: None,
+            _config: config,
+            _status: watch,
+        };
+        self.links.insert(key, link);
+        self.subscribe_shell(key, cx);
+        self.config_version += 1;
+        cx.notify();
+    }
+
+    /// Closes a machine's connection and drops its rows.
+    fn unlink(&mut self, key: ServerKey, cx: &mut Context<Self>) {
+        self.links.remove(&key);
+        self.shell.remove_server(key);
+        self.shell_version += 1;
+        self.config_version += 1;
+        let machine = self.machine_mut(key);
+        *machine = Machine::new(key, machine.saved.clone());
+        self.leave_missing(key, cx);
+        cx.notify();
+    }
+
+    /// Moves off an open thread or draft whose machine went away.
+    fn leave_missing(&mut self, key: ServerKey, cx: &mut Context<Self>) {
+        if self.current != key {
+            return;
+        }
+        self.thread.update(cx, ThreadModel::close);
+        self.responding.clear();
+        self.interrupting = None;
+        self.open_visit = None;
+        self.last_visit = None;
+        self.side_chat = None;
+        self.selection = Selection::None;
+        self.current = self.primary().key;
+        cx.emit(SelectionChanged);
+        self.open_first_draft(cx);
+    }
+
+    fn status_changed(&mut self, key: ServerKey, status: ConnectionStatus, cx: &mut Context<Self>) {
+        if self.machine(key).status == status && self.machine(key).client.is_some() {
+            return;
+        }
+        let reconnecting = matches!(status, ConnectionStatus::Reconnecting { .. });
+        let client = self.links.get(&key).map(|link| link.client.clone());
+        let machine = self.machine_mut(key);
+        machine.status = status;
+        let mut first = false;
+        if let ConnectionStatus::Connected { route, .. } = &machine.status {
+            first = machine.client.is_none();
+            machine.client = client;
+            machine.media = machine
+                .saved
+                .token_for(route)
+                .map(|token| (route.clone(), token.to_owned()));
+        }
+        if !reconnecting {
+            machine.reconnect_warning = false;
+        }
+        if let Some(link) = self.links.get_mut(&key) {
+            if !reconnecting {
+                link.grace = None;
+            } else if link.grace.is_none() {
+                link.grace = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(RECONNECT_WARNING_GRACE)
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.machine_mut(key).reconnect_warning = true;
+                        cx.notify();
+                    });
+                }));
+            }
+        }
+        if first {
+            self.pairing = Pairing::default();
+            if key == self.current
+                && let Selection::Thread(id) = self.selection.clone()
+            {
+                self.open_thread(id, cx);
+            }
+        }
+        self.open_first_draft(cx);
+        cx.notify();
+    }
+
+    fn apply_config(
+        &mut self,
+        key: ServerKey,
+        batch: Batch<ServerConfigStreamEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        let mut keys_changed = false;
+        for event in batch {
+            match event {
+                Ok(StreamEvent::Item(event)) => {
+                    let described = match &event.event {
+                        ServerConfigEvent::Snapshot { config }
+                        | ServerConfigEvent::CompactSnapshot { config } => {
+                            let environment = &config.environment;
+                            Some((
+                                environment.environment_id.clone(),
+                                environment.label.clone(),
+                            ))
+                        }
+                        _ => None,
+                    };
+                    keys_changed |= described.is_some()
+                        || matches!(event.event, ServerConfigEvent::KeybindingsUpdated { .. });
+                    changed |= self.machine_mut(key).apply(event.event);
+                    if let Some((id, label)) = described {
+                        self.learn(key, id, label, cx);
+                    }
+                }
+                Ok(StreamEvent::Resubscribed) => {}
+                Err(error) => self.notice = Some(error.to_string().into()),
+            }
+        }
+        if keys_changed
+            && key == self.primary().key
+            && let Some(keybindings) = &self.machine(key).keybindings
+        {
+            crate::keybindings::apply(keybindings, cx);
+        }
+        if changed {
+            self.config_version += 1;
+            cx.notify();
+        }
+    }
+
+    /// Follows the server's own name, and the id of a server paired before ids were saved.
+    fn learn(&mut self, key: ServerKey, id: String, label: String, cx: &mut Context<Self>) {
+        let machine = self.machine_mut(key);
+        if machine.saved.id.as_ref() == Some(&id) && machine.saved.label == label {
+            return;
+        }
+        machine.saved.id = Some(id);
+        machine.saved.label = label;
+        self.routes_changed(key);
+        self.save_machines(cx);
+    }
+
+    fn routes_changed(&self, key: ServerKey) {
+        let saved = &self.machine(key).saved;
+        if let Some(link) = self.links.get(&key) {
+            link.client
+                .set_routes(saved.client_routes(), saved.id.clone());
+        }
+    }
+
+    pub(super) fn save_machines(&mut self, cx: &mut Context<Self>) {
+        let saved: Vec<_> = self.machines.iter().map(|machine| &machine.saved).collect();
+        if let Err(error) = environments::save(&saved) {
+            crate::toast::show(
+                crate::toast::Toast::new(
+                    crate::toast::Kind::Error,
+                    "Could not save the environments",
+                )
+                .description(error.to_string()),
+                cx,
+            );
+        }
+    }
+
+    /// (Re)subscribes to a machine's shell: a fresh snapshot replaces its held rows.
+    fn subscribe_shell(&mut self, key: ServerKey, cx: &mut Context<Self>) {
+        let Some(link) = self.links.get_mut(&key) else {
+            return;
+        };
+        link.shell = None;
+        let Ok(shell) = link.client.subscribe_shell() else {
+            return;
+        };
+        self.shell.resubscribed(key);
+        let (pump, mut batches) = bridge::pump(shell);
+        let task = cx.spawn(async move |this, cx| {
+            while let Some(batch) = batches.recv().await {
+                let applied = this.update(cx, |this, cx| this.apply_shell(key, batch, cx));
+                if applied.is_err() {
+                    break;
+                }
+            }
+        });
+        link.shell = Some((pump, task));
+    }
+
+    fn apply_shell(
+        &mut self,
+        key: ServerKey,
+        batch: Batch<ShellStreamItem>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        let mut resync = false;
+        for event in batch {
+            match event {
+                Ok(StreamEvent::Item(item)) => match self.shell.apply(key, item) {
+                    Ok(applied) => changed |= applied,
+                    Err(NeedsResync) => {
+                        resync = true;
+                        break;
+                    }
+                },
+                Ok(StreamEvent::Resubscribed) => self.shell.resubscribed(key),
+                // An item we can't read leaves the rows behind the server: start over from a
+                // snapshot, like the TS client.
+                Err(CallError::Decode(_)) => {
+                    resync = true;
+                    break;
+                }
+                Err(error) => self.notice = Some(error.to_string().into()),
+            }
+        }
+        if resync {
+            self.subscribe_shell(key, cx);
+        }
+        if changed {
+            self.shell_version += 1;
+            self.load_favicons(cx);
+            self.open_first_draft(cx);
+            self.finish_side_chat(cx);
+            self.visit_open_thread(cx);
+            cx.notify();
+        }
+    }
+
+    /// Whether a machine may still send its first list of threads.
+    pub fn is_loading(&self) -> bool {
+        self.machines.iter().any(|machine| {
+            machine.saved.enabled
+                && !self.shell.is_synchronized(machine.key)
+                && matches!(
+                    machine.status,
+                    ConnectionStatus::Connecting | ConnectionStatus::Connected { .. }
+                )
+        })
+    }
+
+    /// Like the web app's root route: with nothing open, a new thread in the latest project. It
+    /// waits for the machines still making their first attempt, so the pick does not depend on
+    /// which of them answers first.
+    fn open_first_draft(&mut self, cx: &mut Context<Self>) {
+        if self.selection != Selection::None || self.host.is_some() || self.is_loading() {
+            return;
+        }
+        let listed = self.shell.threads.values();
+        let latest = listed
+            .filter(|thread| thread.is_listed() && thread.archived_at.is_none())
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+            .map(|thread| thread.project_id.clone())
+            .or_else(|| Some(self.shell.projects.first()?.id.clone()));
+        if let Some(project) = latest {
+            self.start_draft(project, cx);
+        }
+    }
+
+    /// Reads from the machine of what is open. Called whenever the selection changes.
+    pub(super) fn follow_selection(&mut self) {
+        let key = match &self.selection {
+            Selection::Thread(id) => self.server_of_thread(id),
+            Selection::Draft { project, .. } => self.server_of_project(project),
+            Selection::None => None,
+        };
+        if let Some(key) = key
+            && key != self.current
+        {
+            self.current = key;
+            self.config_version += 1;
+        }
+    }
+
+    fn server_of_thread(&self, id: &ThreadId) -> Option<ServerKey> {
+        self.shell.threads.get(id).map(|thread| thread.server)
+    }
+
+    fn server_of_project(&self, id: &ProjectId) -> Option<ServerKey> {
+        let mut projects = self.shell.projects.iter();
+        projects
+            .find(|project| project.id == *id)
+            .map(|project| project.server)
+    }
+
+    /// Tries a machine again now, switching it on if it is off.
+    pub fn retry(&mut self, key: ServerKey, cx: &mut Context<Self>) {
+        if !self.machine(key).saved.enabled {
+            self.set_machine_enabled(key, true, cx);
+        } else if let Some(link) = self.links.get(&key) {
+            link.client.retry();
+        }
+    }
+
+    /// The window came to the front: machines waiting out a long backoff are tried at once.
+    pub fn retry_waiting(&self) {
+        for (key, link) in &self.links {
+            if matches!(
+                self.machine(*key).status,
+                ConnectionStatus::Reconnecting {
+                    retry_at: Some(_),
+                    ..
+                }
+            ) {
+                link.client.retry();
+            }
+        }
+    }
+
+    pub fn set_machine_enabled(&mut self, key: ServerKey, enabled: bool, cx: &mut Context<Self>) {
+        if self.machine(key).saved.enabled == enabled {
+            return;
+        }
+        self.machine_mut(key).saved.enabled = enabled;
+        self.save_machines(cx);
+        if enabled {
+            self.link(key, cx);
+        } else {
+            self.unlink(key, cx);
+        }
+    }
+
+    /// Changes what is saved about a machine besides its connection.
+    pub fn edit_machine(
+        &mut self,
+        key: ServerKey,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut SavedEnvironment),
+    ) {
+        edit(&mut self.machine_mut(key).saved);
+        self.routes_changed(key);
+        self.config_version += 1;
+        self.save_machines(cx);
+        cx.notify();
+    }
+
+    /// Forgets a machine: its credentials, its rows and the drafts for its projects.
+    pub fn remove_machine(&mut self, key: ServerKey, cx: &mut Context<Self>) {
+        let threads = self.shell.threads.values();
+        let threads: HashSet<ThreadId> = threads
+            .filter(|thread| thread.server == key)
+            .map(|thread| thread.id.clone())
+            .collect();
+        let projects = self.shell.projects.iter();
+        let projects: HashSet<ProjectId> = projects
+            .filter(|project| project.server == key)
+            .map(|project| project.id.clone())
+            .collect();
+        self.unlink(key, cx);
+        // After the composer has put away what it was showing.
+        cx.defer(move |cx| crate::composer::SavedDrafts::forget(&threads, &projects, cx));
+        self.machines.retain(|machine| machine.key != key);
+        self.current = match &self.selection {
+            Selection::None => self.primary().key,
+            _ => self.current,
+        };
+        self.save_machines(cx);
+        cx.notify();
+    }
+
+    /// Saves a pairing: a new machine, or a new or renewed address of a known one.
+    pub fn save_pairing(&mut self, paired: environments::Paired, cx: &mut Context<Self>) {
+        let known = self
+            .machines
+            .iter()
+            .find(|machine| machine.saved.matches(&paired))
+            .map(|machine| machine.key);
+        match known {
+            Some(key) => {
+                self.edit_machine(key, cx, |saved| saved.upsert(paired));
+                self.set_machine_enabled(key, true, cx);
+                // The renewed token may be for the address that refused the old one.
+                self.retry(key, cx);
+            }
+            None => {
+                let key = self.add_machine(paired.into(), cx);
+                if self.machines.len() == 1 {
+                    self.current = key;
+                }
+                self.save_machines(cx);
+            }
+        }
+        self.pairing = Pairing::default();
+        cx.notify();
+    }
+
+    /// The shell a view of only this session's machine shows.
+    pub(super) fn shell_of(&self, key: ServerKey) -> ShellState {
+        self.shell.of_server(key)
+    }
+}

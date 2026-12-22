@@ -13,14 +13,14 @@ use gpui_kit::{
     Task, Window, deferred, div, img, px,
 };
 use serde_json::{Value, json};
-use t3_client::t3_protocol::common::{RuntimeMode, ThreadId};
+use t3_client::t3_protocol::common::{ProjectId, RuntimeMode, ThreadId};
 
 use super::Composer;
 use super::draft_store::{Draft, DraftStore, Stored, StoredFile, without_missing};
 use crate::attachment_view::AttachFile;
 use crate::attachments::{self, Attachment, Kind, Source, Upload};
 use crate::bridge::{self, Pump};
-use crate::session::{Connection, DraftHome, Outgoing, Selection, Session};
+use crate::session::{DraftHome, Outgoing, Selection, Session};
 use crate::theme::{RADIUS, Theme};
 use crate::toast::{self, Toast};
 use crate::ui::{icon, theme, tip};
@@ -195,6 +195,21 @@ impl SavedDrafts {
         saved.discarded.insert(thread.to_owned());
         draft.stored = DraftStore::take(thread, cx);
         Some(draft)
+    }
+
+    /// Drops the drafts of a removed machine's threads and projects.
+    pub fn forget(threads: &HashSet<ThreadId>, projects: &HashSet<ProjectId>, cx: &mut App) {
+        let gone = |id: &str, draft: &SavedDraft| {
+            let home = draft.home.as_ref();
+            threads.contains(id) || home.is_some_and(|home| projects.contains(&home.project))
+        };
+        let removed: Vec<String> = saved_drafts(cx)
+            .extract_if(|id, draft| gone(id, draft))
+            .map(|(id, _)| id)
+            .collect();
+        for id in removed {
+            DraftStore::take(&id, cx);
+        }
     }
 
     /// Takes a discard back, unless the thread has a new draft by now.
@@ -847,7 +862,7 @@ impl Composer {
 
     /// Uploads that failed while the connection was down start again when it is back.
     pub(super) fn follow_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let offline = self.session.read(cx).connection != Connection::Connected;
+        let offline = !self.session.read(cx).is_connected();
         if std::mem::replace(&mut self.attachments.offline, offline) && !offline {
             self.retry_failed(window, cx);
         }

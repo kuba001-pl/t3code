@@ -34,7 +34,7 @@ pub fn projects(
         return project_page(view, &project, theme, window, cx);
     }
     let session = view.session.read(cx);
-    let environment = session.environment_label.clone().unwrap_or_default();
+    let environment = session.environment_label().to_owned();
     let projects = session.shell.projects.clone();
     let choose = div()
         .flex()
@@ -208,7 +208,7 @@ fn project_page(
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let session = view.session.read(cx);
-    let environment = session.environment_label.clone().unwrap_or_default();
+    let environment = session.environment_label().to_owned();
     let thread_count = session
         .shell
         .threads

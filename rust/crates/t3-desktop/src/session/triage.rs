@@ -125,10 +125,7 @@ impl Session {
     pub fn triage_machine(&self) -> (SharedString, Option<SharedString>) {
         let version = self.server_config["environment"]["serverVersion"].as_str();
         (
-            self.environment_label
-                .clone()
-                .unwrap_or_else(|| "This machine".into())
-                .into(),
+            self.environment_label().to_owned().into(),
             version.map(|version| format!("v{version}").into()),
         )
     }

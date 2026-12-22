@@ -189,7 +189,7 @@ pub fn record(item: &TurnItem, session: &Session, cx: &App) -> Option<Value> {
     else {
         return None;
     };
-    let environment = session.environment_id.as_ref()?;
+    let environment = session.environment_id()?;
     let selector = opening(&rendered_text(text))?;
     let label = crate::mentions::context_label(
         cut(selector["text"].as_str().unwrap_or_default(), LABEL),

@@ -1474,11 +1474,7 @@ impl RightPanel {
                     .threads
                     .get(&id)
                     .map_or("", |thread| &thread.title);
-                return Some(CopyTarget::thread(
-                    session.environment_id.as_deref(),
-                    &id,
-                    title,
-                ));
+                return Some(CopyTarget::thread(session.environment_id(), &id, title));
             }
             _ => {}
         }

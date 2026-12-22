@@ -563,12 +563,7 @@ pub fn save_eas_hosts(
 /// `testSsh` from a row's menu: `device.testHost`, then a toast with the outcome.
 fn test_saved_host(view: &mut SettingsView, host: Value, cx: &mut Context<SettingsView>) {
     let label = host["label"].as_str().unwrap_or_default().to_owned();
-    let environment = view
-        .session
-        .read(cx)
-        .environment_label
-        .clone()
-        .unwrap_or_default();
+    let environment = view.session.read(cx).environment_label().to_owned();
     call(view, "device.testHost", host, cx, move |_, result, cx| {
         let toast = match result {
             Ok(_) => crate::toast::Toast::new(

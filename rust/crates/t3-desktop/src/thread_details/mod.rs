@@ -540,9 +540,8 @@ impl ThreadDetails {
     /// `RunContextSelector` in the panel: the machine, with the workspace at the end.
     fn run_context(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
-        let label = session.environment_label.clone().unwrap_or_default();
-        let machine =
-            crate::settings::machine_icon(&session.server_settings, &session.server_config);
+        let label = session.environment_label().to_owned();
+        let machine = session.icon();
         let path = session.workspace_folder().unwrap_or_default();
         let toolbar = self.toolbar.read(cx);
         let draft = matches!(session.selection, Selection::Draft { .. });

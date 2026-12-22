@@ -181,7 +181,7 @@ fn load_licenses(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         return;
     }
     view.data.insert("licenses".into(), super::Load::Loading);
-    let Some(base) = view.session.read(cx).server_url.clone() else {
+    let Some(base) = view.session.read(cx).server_url() else {
         view.data.insert(
             "licenses".into(),
             super::Load::Failed("The license manifest could not load.".into()),

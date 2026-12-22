@@ -16,7 +16,7 @@ use crate::composer::{Composer, ConfirmRemoveImage};
 use crate::device_float::{DeviceFloat, InsetsChanged};
 use crate::palette::{Palette, PaletteEvent};
 use crate::right_panel::RightPanel;
-use crate::session::{Connection, RequestThreadExit, Selection, Session, ThreadExit};
+use crate::session::{RequestThreadExit, Selection, Session, ThreadExit};
 use crate::sidebar::Sidebar;
 use crate::terminal::drawer::{ConfirmClose, TerminalDrawer, ToggleTerminal};
 use crate::thread_details::commit::CommitDialog;
@@ -1658,15 +1658,12 @@ impl Workspace {
     /// thread); otherwise onboarding is recorded as done, like `persistCompletion`.
     fn check_first_run(&mut self, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        if matches!(session.connection, Connection::Pairing { .. }) {
+        if session.needs_pairing() {
             self.first_run_decided = false;
             self.welcome_open = false;
             return;
         }
-        if self.first_run_decided
-            || session.client().is_none()
-            || !session.shell.synchronized
-            || session.providers.is_empty()
+        if self.first_run_decided || session.is_loading() || session.primary().providers.is_empty()
         {
             return;
         }
@@ -1759,7 +1756,7 @@ impl Workspace {
                                 .when(busy, |button| button.opacity(0.64))
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.session.update(cx, Session::retry);
+                                        this.session.update(cx, Session::reload_pairing);
                                     },
                                 )),
                             ),
@@ -1812,14 +1809,18 @@ impl Workspace {
                     .child(
                         button("forget", "Pair again", ButtonKind::Outline, &theme).on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.session.update(cx, Session::sign_out);
+                                this.session.update(cx, |session, cx| {
+                                    session.remove_machine(session.current, cx);
+                                });
                             }),
                         ),
                     )
                     .child(
                         button("retry", "Retry", ButtonKind::Primary, &theme).on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.session.update(cx, Session::retry);
+                                this.session.update(cx, |session, cx| {
+                                    session.retry(session.current, cx);
+                                });
                             }),
                         ),
                     ),
@@ -1842,7 +1843,6 @@ impl Render for Workspace {
         let panel_width = self
             .right_panel
             .update(cx, |panel, cx| panel.width(window, cx));
-        let connection = self.session.read(cx).connection.clone();
         let page = self.session.read(cx).page;
         match page {
             crate::session::Page::Issues => {
@@ -2046,15 +2046,20 @@ impl Render for Workspace {
                     session.undo_thread_action(cx);
                 });
             }));
-        match connection {
-            Connection::Pairing { error, busy } => root.child(self.pairing_screen(error, busy, cx)),
-            Connection::Failed(message) if self.session.read(cx).client().is_none() => {
-                root.child(self.failed_screen(message, cx))
+        let session = self.session.read(cx);
+        // Until the only server has answered there is nothing to show but how that is going.
+        let waiting = !session.has_several_machines() && session.client().is_none();
+        match session.failure() {
+            error if session.needs_pairing() => {
+                let error = session.pairing.error.clone().or(error);
+                let busy = session.pairing.busy;
+                root.child(self.pairing_screen(error, busy, cx))
             }
-            _ if self.welcome_open && self.session.read(cx).client().is_some() => {
+            Some(message) if waiting => root.child(self.failed_screen(message, cx)),
+            _ if self.welcome_open && session.client().is_some() => {
                 root.child(self.welcome.clone())
             }
-            Connection::Connecting if self.session.read(cx).client().is_none() => root.child(
+            None if waiting => root.child(
                 div()
                     .flex()
                     .size_full()

@@ -95,11 +95,37 @@ fn shell_snapshot_synchronizes() {
     for value in stream_items("session-list", methods::SUBSCRIBE_SHELL) {
         let item: ShellStreamItem = serde_json::from_value(value).unwrap();
         snapshots += usize::from(matches!(item, ShellStreamItem::Snapshot { .. }));
-        shell.apply(item).expect("in sync");
+        shell.apply(0, item).expect("in sync");
     }
     assert!(snapshots >= 1);
-    assert!(shell.synchronized);
-    assert!(shell.cursor > 0);
+    assert!(shell.is_synchronized(0));
+    assert!(shell.cursor(0) > 0);
+}
+
+/// A second server's snapshot, loss and removal leave the first one's rows alone.
+#[test]
+fn servers_share_one_shell_without_touching_each_other() {
+    let snapshot = |id: &str| -> ShellStreamItem {
+        serde_json::from_value(json!({"kind":"snapshot","snapshot":{"schemaVersion":2,
+            "snapshotSequence":5,"threads":[],"archivedThreads":[],"projects":[{"id":id,
+            "title":id,"workspaceRoot":"/tmp/demo","defaultModelSelection":null,"scripts":[],
+            "createdAt":"2026-12-12T10:00:00.000Z","updatedAt":"2026-12-12T10:00:00.000Z"}]}}))
+        .unwrap()
+    };
+    let ids = |shell: &ShellState| -> Vec<(String, u32)> {
+        let projects = shell.projects.iter();
+        projects.map(|p| (p.id.clone(), p.server)).collect()
+    };
+    let mut shell = ShellState::default();
+    shell.apply(1, snapshot("a")).unwrap();
+    shell.apply(2, snapshot("b")).unwrap();
+    shell.resubscribed(1);
+    assert_eq!(shell.cursor(2), 5);
+    shell.apply(1, snapshot("a2")).unwrap();
+    assert_eq!(ids(&shell), [("a2".into(), 1), ("b".into(), 2)]);
+    assert_eq!(ids(&shell.of_server(2)), [("b".into(), 2)]);
+    shell.remove_server(1);
+    assert_eq!(ids(&shell), [("b".into(), 2)]);
 }
 
 #[test]
@@ -108,9 +134,9 @@ fn shell_deltas_track_a_running_thread() {
     let mut indicators: HashMap<String, Vec<ThreadIndicator>> = HashMap::new();
     for value in stream_items("turn-question", methods::SUBSCRIBE_SHELL) {
         let item: ShellStreamItem = serde_json::from_value(value).unwrap();
-        let stale = item.sequence().is_some_and(|s| s <= shell.cursor)
+        let stale = item.sequence().is_some_and(|s| s <= shell.cursor(0))
             && !matches!(item, ShellStreamItem::Snapshot { .. });
-        let changed = shell.apply(item).expect("in sync");
+        let changed = shell.apply(0, item).expect("in sync");
         assert!(
             !(stale && changed),
             "a delta at or below the cursor is dropped"
@@ -150,7 +176,7 @@ fn shell_deltas_track_a_running_thread() {
         .map(|value| serde_json::from_value(value).unwrap())
         .filter(|item: &ShellStreamItem| matches!(item, ShellStreamItem::ThreadUpdated { .. }))
         .collect();
-    assert!(!shell.apply(replay.last().unwrap().clone()).unwrap());
+    assert!(!shell.apply(0, replay.last().unwrap().clone()).unwrap());
 }
 
 #[test]
@@ -485,7 +511,7 @@ fn a_patch_for_an_unknown_thread_asks_for_a_snapshot() {
     let mut shell = ShellState::default();
     for value in stream_items("turn-question", methods::SUBSCRIBE_SHELL) {
         shell
-            .apply(serde_json::from_value(value).unwrap())
+            .apply(0, serde_json::from_value(value).unwrap())
             .expect("in sync");
     }
     let known = shell.threads.keys().next().cloned().expect("a thread");
@@ -499,11 +525,11 @@ fn a_patch_for_an_unknown_thread_asks_for_a_snapshot() {
         }))
         .unwrap()
     };
-    let cursor = shell.cursor;
-    assert_eq!(shell.apply(patch(cursor + 1, &known)), Ok(true));
+    let cursor = shell.cursor(0);
+    assert_eq!(shell.apply(0, patch(cursor + 1, &known)), Ok(true));
     assert_eq!(shell.threads[&known].title, "Renamed");
     assert_eq!(
-        shell.apply(patch(cursor + 2, "thread-nobody-has")),
+        shell.apply(0, patch(cursor + 2, "thread-nobody-has")),
         Err(NeedsResync)
     );
 }

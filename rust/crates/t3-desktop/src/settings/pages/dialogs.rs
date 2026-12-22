@@ -237,12 +237,7 @@ fn usage_source(
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     let kind = if http { "http" } else { "cliproxy" };
-    let environment = view
-        .session
-        .read(cx)
-        .environment_label
-        .clone()
-        .unwrap_or_default();
+    let environment = view.session.read(cx).environment_label().to_owned();
     let url = text(view, "dialog-url").trim().to_owned();
     let key = text(view, "dialog-key").trim().to_owned();
     let can_save = if http {

@@ -51,7 +51,10 @@ pub fn run(
     let (title, environment) = {
         let session = session.read(cx);
         let thread = session.shell.threads.get(&thread_id)?;
-        (thread.title.clone(), session.environment_id.clone())
+        (
+            thread.title.clone(),
+            session.machine(thread.server).saved.id.clone(),
+        )
     };
     let command = |kind: &'static str, fields: Value, failure: &'static str| {
         let thread_id = thread_id.clone();

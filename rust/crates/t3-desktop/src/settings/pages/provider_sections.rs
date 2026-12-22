@@ -337,9 +337,8 @@ fn text_generators(
             let environment = view
                 .session
                 .read(cx)
-                .environment_label
-                .clone()
-                .unwrap_or_default();
+                .environment_label()
+                .to_owned();
             let edit_id = id.clone();
             let models_id = id.clone();
             let content = div()

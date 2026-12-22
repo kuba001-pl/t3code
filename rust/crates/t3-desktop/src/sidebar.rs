@@ -796,9 +796,10 @@ impl Sidebar {
         theme: &Theme,
     ) -> gpui_kit::Div {
         // Answers are keyed by the project's repository; "No project" has none to match.
+        let machine = session.machine(thread.server);
         let scratch = session
             .project_root(&thread.project_id)
-            .zip(session.scratch_root())
+            .zip(machine.scratch_root())
             .is_some_and(|(root, scratch)| {
                 root.trim_end_matches('/') == scratch.trim_end_matches('/')
             });
@@ -816,18 +817,18 @@ impl Sidebar {
             .h(px(16.))
             .text_xs()
             .text_color(theme.secondary_label)
-            .child(icon("monitor", px(14.), theme.icon_muted))
+            .child(icon(machine.icon(), px(14.), theme.icon_muted))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child(session.environment_label.clone().unwrap_or_default()),
+                    .child(machine.environment_label().to_owned()),
             )
             .children(badges)
             .child(div().opacity(0.6).child(provider_icon(
                 &thread.provider_instance_id,
-                session,
+                machine,
                 px(14.),
                 theme,
             )))

@@ -1,11 +1,12 @@
 //! Client for a T3 Code server's WebSocket RPC (`/ws`, Effect RPC over JSON).
 //!
-//! [`Client::connect`] opens one socket and multiplexes unary calls and streams over it with
+//! A [`Client`] keeps one socket and multiplexes unary calls and streams over it with
 //! numeric request ids. The client acks every stream chunk, joins split frames, pings an idle
 //! socket, and on socket loss reconnects with backoff and resubscribes every open stream (each
 //! stream then reports [`StreamEvent::Resubscribed`] and starts over with a fresh snapshot).
 //! In-flight unary calls fail with [`CallError::Disconnected`], as in the TS client.
 
+mod attempt;
 mod connection;
 pub mod http;
 pub mod store;
@@ -22,7 +23,6 @@ use serde_json::Value;
 use t3_protocol::commands::{Command, DispatchResult, ThreadLaunch, ThreadLaunchResult};
 use t3_protocol::config::{ProbeResult, ServerConfigStreamEvent, SubscribeServerConfigInput};
 use t3_protocol::errors::RpcError;
-use t3_protocol::http::HttpError;
 use t3_protocol::methods;
 use t3_protocol::rpc::CauseReason;
 use t3_protocol::shell::{ShellStreamItem, SubscribeShellInput};
@@ -30,6 +30,7 @@ use t3_protocol::thread::{SubscribeThreadInput, ThreadStreamItem};
 use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
 
+pub use attempt::{ConnectError, FailureCause, FailureReason, describe, protocol_error};
 pub use t3_protocol;
 
 /// Which way a raw frame went, for [`ConnectOptions::frame_tap`].
@@ -42,12 +43,30 @@ pub enum Direction {
 /// Observes every whole text frame (split parts already joined).
 pub type FrameTap = Arc<dyn Fn(Direction, &str) + Send + Sync>;
 
-#[derive(Clone)]
-pub struct ConnectOptions {
+/// One address of a server, with the token paired at it.
+#[derive(Clone, PartialEq)]
+pub struct Route {
     /// The server's HTTP origin, e.g. `http://127.0.0.1:3773`. `/ws` is appended.
     pub base_url: Url,
     /// Bearer access token from [`http::pair`].
     pub token: Option<String>,
+}
+
+impl std::fmt::Debug for Route {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Route")
+            .field("base_url", &self.base_url.as_str())
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct ConnectOptions {
+    /// Every saved address of the server, in the order to try them.
+    pub routes: Vec<Route>,
+    /// Checked at each address before its token is sent there. `None` skips the check.
+    pub environment_id: Option<String>,
     /// Send a ping after this long without inbound frames.
     pub ping_idle: Duration,
     /// Drop the socket when nothing arrives this long after the first unanswered ping.
@@ -58,11 +77,20 @@ pub struct ConnectOptions {
 }
 
 impl ConnectOptions {
-    /// The TS client's keepalive: ping after 5 s idle, give up 15 s after an unanswered ping.
     pub fn new(base_url: Url, token: Option<String>) -> Self {
         Self {
-            base_url,
-            token,
+            routes: vec![Route { base_url, token }],
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for ConnectOptions {
+    /// The TS client's keepalive: ping after 5 s idle, give up 15 s after an unanswered ping.
+    fn default() -> Self {
+        Self {
+            routes: Vec::new(),
+            environment_id: None,
             ping_idle: Duration::from_secs(5),
             ping_timeout: Duration::from_secs(15),
             reconnect: true,
@@ -74,39 +102,12 @@ impl ConnectOptions {
 impl std::fmt::Debug for ConnectOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnectOptions")
-            .field("base_url", &self.base_url.as_str())
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("routes", &self.routes)
+            .field("environment_id", &self.environment_id)
             .field("ping_idle", &self.ping_idle)
             .field("ping_timeout", &self.ping_timeout)
             .field("reconnect", &self.reconnect)
             .finish_non_exhaustive()
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ConnectError {
-    #[error("invalid server URL: {0}")]
-    Url(String),
-    /// The upgrade was refused: 401 for bad credentials, 426 for a protocol mismatch.
-    #[error("WebSocket upgrade refused with HTTP {status}: {body:?}")]
-    Rejected {
-        status: u16,
-        body: Option<Box<HttpError>>,
-    },
-    #[error("WebSocket connection failed: {0}")]
-    Transport(String),
-}
-
-impl ConnectError {
-    /// Retrying can't help: bad credentials, missing permission, or a protocol mismatch. Every
-    /// other refusal (e.g. a relay's 502 while the server restarts) is transient, as in the TS
-    /// driver.
-    fn is_final(&self) -> bool {
-        match self {
-            Self::Url(_) => true,
-            Self::Rejected { status, .. } => matches!(status, 401 | 403 | 426),
-            Self::Transport(_) => false,
-        }
     }
 }
 
@@ -123,9 +124,6 @@ pub enum CallError {
     /// The socket dropped while the call was in flight.
     #[error("disconnected")]
     Disconnected,
-    /// Reconnecting was refused for good (401, 403 or 426); the client stopped.
-    #[error("server refused the connection with HTTP {0}")]
-    Refused(u16),
     /// The client shut down.
     #[error("client closed")]
     Closed,
@@ -179,6 +177,12 @@ enum Op {
     /// The consumer took a chunk: let the server send the next one. Stale generations (chunks from
     /// a socket that has since been replaced) are dropped.
     Ack { id: u64, generation: u64 },
+    /// Try again now instead of waiting out the backoff or a refusal.
+    Retry,
+    Routes {
+        routes: Vec<Route>,
+        environment_id: Option<String>,
+    },
 }
 
 enum StreamMsg {
@@ -187,17 +191,30 @@ enum StreamMsg {
     End(Result<(), CallError>),
 }
 
-/// The socket's state, for showing a reconnect in the UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The connection's state, for showing it in the UI.
+#[derive(Debug, Clone, PartialEq)]
 pub enum ConnectionStatus {
-    Connected,
-    /// The socket dropped; the client is retrying with backoff.
-    Reconnecting,
-    /// The client gave up (credentials refused, or reconnect off) or shut down.
+    /// The first attempt, or one the user asked for.
+    Connecting,
+    Connected {
+        route: Url,
+        /// Routes tried before this one that refused this device's sign-in.
+        refused: Vec<Url>,
+    },
+    /// The socket dropped or an attempt failed; the client keeps retrying with backoff.
+    Reconnecting {
+        attempt: u32,
+        /// When the next attempt starts; `None` while one runs.
+        retry_at: Option<std::time::SystemTime>,
+        failure: Option<ConnectError>,
+    },
+    /// Retrying can't help; the client waits for [`Client::retry`] or [`Client::set_routes`].
+    Blocked(ConnectError),
+    /// The client shut down, or lost its socket with reconnect off.
     Closed,
 }
 
-/// A connected client. Cheap to clone; the connection closes when every clone is dropped.
+/// One server's client. Cheap to clone; the connection closes when every clone is dropped.
 #[derive(Clone)]
 pub struct Client {
     ops: mpsc::UnboundedSender<Op>,
@@ -205,13 +222,44 @@ pub struct Client {
 }
 
 impl Client {
-    /// Opens the socket. Fails if the first upgrade fails; later drops reconnect in the background.
+    /// Opens the socket. Fails if the first attempt fails; later drops reconnect in the background.
     pub async fn connect(options: ConnectOptions) -> Result<Self, ConnectError> {
-        let socket = connection::open_with_timeout(&options).await?;
+        let opened = attempt::connect(&options).await?;
+        let status = ConnectionStatus::Connected {
+            route: opened.route.clone(),
+            refused: opened.refused.clone(),
+        };
+        Ok(Self::run(options, Some(opened), status))
+    }
+
+    /// A client that connects in the background and keeps trying. Streams opened meanwhile start
+    /// once it is connected. Needs a tokio runtime.
+    pub fn start(options: ConnectOptions) -> Self {
+        Self::run(options, None, ConnectionStatus::Connecting)
+    }
+
+    fn run(
+        options: ConnectOptions,
+        opened: Option<attempt::Opened>,
+        status: ConnectionStatus,
+    ) -> Self {
         let (ops, rx) = mpsc::unbounded_channel();
-        let (status_tx, status) = watch::channel(ConnectionStatus::Connected);
-        tokio::spawn(connection::run(options, socket, rx, status_tx));
-        Ok(Self { ops, status })
+        let (status_tx, status) = watch::channel(status);
+        tokio::spawn(connection::run(options, opened, rx, status_tx));
+        Self { ops, status }
+    }
+
+    /// Tries again now, if the client is not connected.
+    pub fn retry(&self) {
+        let _ = self.ops.send(Op::Retry);
+    }
+
+    /// Replaces the saved addresses. An open socket stays; a waiting client tries them at once.
+    pub fn set_routes(&self, routes: Vec<Route>, environment_id: Option<String>) {
+        let _ = self.ops.send(Op::Routes {
+            routes,
+            environment_id,
+        });
     }
 
     /// Follows the socket's state. The first value is the current one.

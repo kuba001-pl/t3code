@@ -351,9 +351,9 @@ impl FilesPanel {
         let environment = self
             .session
             .read(cx)
-            .environment_id
-            .clone()
-            .unwrap_or_default();
+            .environment_id()
+            .unwrap_or_default()
+            .to_owned();
         let root = format!("{environment}:{cwd}");
         if self.root.as_deref() == Some(root.as_str()) {
             return;

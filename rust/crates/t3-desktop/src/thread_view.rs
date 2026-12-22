@@ -917,9 +917,7 @@ impl Render for ThreadView {
             .bg(theme.background)
             .text_color(theme.foreground);
         match (&session.selection, &model.detail) {
-            (Selection::None, _)
-                if session.shell.projects.is_empty() && session.shell.synchronized =>
-            {
+            (Selection::None, _) if session.shell.projects.is_empty() && !session.is_loading() => {
                 root.child(no_projects_hero(
                     &self.session,
                     session.scratch_root().is_some(),

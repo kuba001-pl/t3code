@@ -151,12 +151,7 @@ pub fn render(
 ) -> AnyElement {
     let step = get(view, "dialog-step").as_u64().unwrap_or(0) as usize;
     let driver = driver(view);
-    let environment = view
-        .session
-        .read(cx)
-        .environment_label
-        .clone()
-        .unwrap_or_default();
+    let environment = view.session.read(cx).environment_label().to_owned();
     let id = instance_id(view, cx);
     let existing = existing_ids(view, cx);
     let id_error = instance_id_error(&id, &existing);

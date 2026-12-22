@@ -136,9 +136,12 @@ fn card(session: &Session, thread: &ThreadShell, theme: &Theme) -> AnyElement {
         let mark = project_icon(Some(project), &project.title, px(12.), theme);
         lines.push(line(mark, project.title.clone(), ink));
     }
-    if let Some(label) = session.environment_label.clone() {
-        lines.push(line(glyph("monitor"), label, ink));
-    }
+    let machine = session.machine(thread.server);
+    lines.push(line(
+        glyph(machine.icon()),
+        machine.environment_label().to_owned(),
+        ink,
+    ));
     if let Some(branch) = thread.branch.clone() {
         lines.push(line(glyph("git-branch"), branch, muted));
     }
@@ -148,7 +151,7 @@ fn card(session: &Session, thread: &ThreadShell, theme: &Theme) -> AnyElement {
         let name = name.unwrap_or(path).to_owned();
         lines.push(line(glyph("folder-git-2"), name, muted));
     }
-    let mark = provider_icon(&thread.provider_instance_id, session, px(12.), theme);
+    let mark = provider_icon(&thread.provider_instance_id, machine, px(12.), theme);
     lines.push(line(div().opacity(0.6).child(mark), model, ink));
     if !handed_off.is_empty() {
         let text = format!("Handed off from {}", handed_off.join(", "));

@@ -445,7 +445,7 @@ pub fn render(
     let session = view.session.read(cx);
     let settings = session.server_settings.clone();
     let providers = session.providers.clone();
-    let environment = session.environment_label.clone().unwrap_or_default();
+    let environment = session.environment_label().to_owned();
     let rows = instance_rows(&settings, &providers);
     let selected = view
         .selected_provider

@@ -433,7 +433,7 @@ fn run(
             let session = session.read(cx);
             eprintln!(
                 "[automation] connection={:?} projects={} threads={} selection={:?}",
-                session.connection,
+                session.status,
                 session.shell.projects.len(),
                 session.shell.threads.len(),
                 session.selection

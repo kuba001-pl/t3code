@@ -105,8 +105,7 @@ pub(super) const SCOPES: [(&str, &str, &str); 17] = [
 fn base_url(view: &SettingsView, cx: &gpui_kit::App) -> String {
     view.session
         .read(cx)
-        .server_url
-        .clone()
+        .server_url()
         .map(|url| {
             let url = url.to_string();
             if url.ends_with('/') {
@@ -124,12 +123,7 @@ pub fn environments(
     _window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
-    let label = view
-        .session
-        .read(cx)
-        .environment_label
-        .clone()
-        .unwrap_or_default();
+    let label = view.session.read(cx).environment_label().to_owned();
     let list = view.unfolded.contains("environments-list");
     let toggle = |id: &'static str, text: &'static str, active: bool| {
         div()
@@ -305,7 +299,7 @@ pub fn access(
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let session = view.session.read(cx);
-    let label = session.environment_label.clone().unwrap_or_default();
+    let label = session.environment_label().to_owned();
     let version = session.server_config["environment"]["serverVersion"]
         .as_str()
         .unwrap_or_default()
@@ -315,7 +309,7 @@ pub fn access(
     let mcp_url = format!("{base}mcp");
     let mcp_url = url::Url::parse(&mcp_url)
         .ok()
-        .filter(|url| url.scheme() == "https" || url.host_str().is_some_and(is_local_loopback))
+        .filter(|url| url.scheme() == "https" || crate::environments::is_loopback(url))
         .map(|_| mcp_url);
     let permissions = session_permissions(view);
     let copy = |id: &'static str, label: &'static str, text: String| {
@@ -680,20 +674,6 @@ pub(super) fn pairing_link_created(view: &mut SettingsView, created: &Value) {
     view.unfolded.insert(format!("pairing-share-{id}"));
 }
 
-/// `isLocalLoopbackHost`: `localhost`, `::1` or 127.0.0.0/8, ignoring brackets and trailing dots.
-pub(crate) fn is_local_loopback(host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    let host = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.');
-    host == "localhost"
-        || host == "::1"
-        || host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.octets()[0] == 127)
-}
-
 /// `resolveCurrentOriginPairingUrl` against the server this client talks to: no link when that
 /// is a loopback address, which another device would resolve to itself.
 fn pairing_url(server_url: &str, credential: &str) -> Option<String> {
@@ -825,7 +805,7 @@ fn pairing_link_row(
         .get(CREDENTIALS)
         .and_then(|credentials| credentials[&id].as_str())
         .map(str::to_owned);
-    let server_url = view.session.read(cx).server_url.clone();
+    let server_url = view.session.read(cx).server_url();
     let share_url = credential
         .as_deref()
         .zip(server_url.as_deref())
@@ -1241,13 +1221,7 @@ fn map_canvas(
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
-    let (session_settings, session_config) = {
-        let session = view.session.read(cx);
-        (
-            session.server_settings.clone(),
-            session.server_config.clone(),
-        )
-    };
+    let machine_icon = view.session.read(cx).icon();
     let shown = map_view(view).unwrap_or(MapView {
         scale: 1.,
         x: 0.,
@@ -1363,11 +1337,7 @@ fn map_canvas(
                 .size(n(28.))
                 .rounded(n(6.))
                 .bg(theme.foreground.opacity(0.031))
-                .child(icon(
-                    crate::settings::machine_icon(&session_settings, &session_config),
-                    n(16.),
-                    theme.foreground,
-                ))
+                .child(icon(machine_icon, n(16.), theme.foreground))
                 .child(
                     div()
                         .absolute()

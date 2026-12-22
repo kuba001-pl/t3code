@@ -3353,9 +3353,9 @@ impl IssuesView {
         let environment = self
             .session
             .read(cx)
-            .environment_id
-            .clone()
-            .unwrap_or_default();
+            .environment_id()
+            .unwrap_or_default()
+            .to_owned();
         self.hidden
             .iter()
             .filter(|(env, _)| *env == environment)
@@ -3376,9 +3376,9 @@ impl IssuesView {
         let environment = self
             .session
             .read(cx)
-            .environment_id
-            .clone()
-            .unwrap_or_default();
+            .environment_id()
+            .unwrap_or_default()
+            .to_owned();
         let pair = (environment, id);
         if let Some(index) = self.hidden.iter().position(|held| *held == pair) {
             self.hidden.remove(index);
@@ -4169,9 +4169,9 @@ impl IssuesView {
                         let environment = this
                             .session
                             .read(cx)
-                            .environment_id
-                            .clone()
-                            .unwrap_or_default();
+                            .environment_id()
+                            .unwrap_or_default()
+                            .to_owned();
                         this.hidden = if this.hidden.is_empty() {
                             every
                                 .iter()

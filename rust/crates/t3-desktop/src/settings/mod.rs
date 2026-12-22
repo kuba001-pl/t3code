@@ -612,13 +612,7 @@ impl SettingsView {
                     settings.insert(key.clone(), value.clone());
                 }
             }
-            (
-                previous,
-                session
-                    .environment_label
-                    .clone()
-                    .unwrap_or_else(|| "this environment".into()),
-            )
+            (previous, session.environment_label().to_owned())
         });
         let (previous, label) = label;
         self.session.update(cx, |session, cx| {
@@ -1204,10 +1198,7 @@ impl SettingsView {
     /// or "on [environment]" once one is picked or the page edits one environment.
     fn scope_sentence(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
-        let environment = session
-            .environment_label
-            .clone()
-            .unwrap_or_else(|| "This environment".into());
+        let environment = session.environment_label().to_owned();
         let on = self.scope_machine || self.page.single_environment();
         let projects: Vec<(String, String)> = session
             .shell
@@ -1230,7 +1221,7 @@ impl SettingsView {
                 .text_color(muted)
                 .child(text)
         };
-        let machine = machine_icon(&session.server_settings, &session.server_config);
+        let machine = session.icon();
         let menu = |this: &Self,
                     id: &'static str,
                     leading: Option<&'static str>,
@@ -1353,24 +1344,6 @@ impl SettingsView {
                 cx,
             ))
             .into_any_element()
-    }
-}
-
-/// `EnvironmentMachineIcon` for `resolveEnvironmentMachineKind`: the user's
-/// `settings.environmentIcon`, else the detected `environment.platform.machine`, else a server.
-pub fn machine_icon(settings: &Value, config: &Value) -> &'static str {
-    let kind = settings["environmentIcon"]
-        .as_str()
-        .or_else(|| config["environment"]["platform"]["machine"].as_str())
-        .unwrap_or("server");
-    match kind {
-        "cloud" => "cloud",
-        "linux" => "machine-linux",
-        "desktop" => "monitor",
-        "laptop" => "laptop",
-        "mac-mini" => "machine-mac-mini",
-        "mac-studio" => "machine-mac-studio",
-        _ => "server",
     }
 }
 

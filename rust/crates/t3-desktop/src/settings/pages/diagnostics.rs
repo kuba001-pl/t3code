@@ -2937,7 +2937,7 @@ fn telemetry_export(
         let (label, address) = {
             let session = view.session.read(cx);
             (
-                session.environment_label.clone().unwrap_or_default(),
+                session.environment_label().to_owned(),
                 session
                     .media()
                     .map(|(url, _)| {

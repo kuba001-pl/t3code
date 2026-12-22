@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::{Context, Entity, Subscription, Task, Window};
 use serde_json::{Value, json};
 
-use crate::session::{Connection, Session};
+use crate::session::Session;
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(75);
 const REPORT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -54,8 +54,7 @@ impl Activity {
         let subscriptions = vec![
             cx.observe(&session, |this: &mut Self, session, cx| {
                 let session = session.read(cx);
-                let connected =
-                    session.client().is_some() && session.connection == Connection::Connected;
+                let connected = session.is_connected();
                 if connected != this.connected {
                     this.connected = connected;
                     if connected {
@@ -146,10 +145,10 @@ impl Activity {
         let Some(client) = session.client().cloned() else {
             return;
         };
-        if session.connection != Connection::Connected {
+        if !session.is_connected() {
             return;
         }
-        let Some(environment_id) = session.environment_id.clone() else {
+        let Some(environment_id) = session.environment_id().map(str::to_owned) else {
             return;
         };
         if is_retry && !self.visible {

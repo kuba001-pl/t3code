@@ -192,16 +192,16 @@ pub fn indicator_style(
 /// The provider mark the web app draws for a thread's agent (`ProviderInstanceIcon.tsx`).
 pub fn provider_icon(
     instance_id: &str,
-    session: &crate::session::Session,
+    machine: &crate::session::Machine,
     size: Pixels,
     theme: &Theme,
 ) -> gpui_kit::AnyElement {
-    let driver = session
+    let driver = machine
         .providers
         .iter()
         .find(|provider| provider.instance_id == instance_id)
         .map(|provider| provider.driver.as_str())
-        .or_else(|| session.server_settings["providerInstances"][instance_id]["driver"].as_str())
+        .or_else(|| machine.server_settings["providerInstances"][instance_id]["driver"].as_str())
         .unwrap_or(instance_id);
     driver_icon(driver, size, theme)
 }

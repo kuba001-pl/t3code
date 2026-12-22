@@ -187,9 +187,9 @@ impl SideChatPane {
 impl Render for SideChatPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
-        let shell = &self.session.read(cx).shell;
-        let listed = shell.threads.contains_key(&self.thread);
-        let synchronized = shell.synchronized;
+        let session = self.session.read(cx);
+        let listed = session.shell.threads.contains_key(&self.thread);
+        let synchronized = !session.is_loading();
         let missing = if self.subagents.is_some() {
             "This thread is no longer available."
         } else {

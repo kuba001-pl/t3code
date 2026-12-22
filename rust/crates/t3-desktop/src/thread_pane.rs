@@ -54,8 +54,8 @@ impl ThreadPane {
 
 impl Render for ThreadPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let shell = &self.session.read(cx).shell;
-        let missing = !shell.threads.contains_key(&self.thread);
+        let session = self.session.read(cx);
+        let missing = !session.shell.threads.contains_key(&self.thread);
         let pane = div().flex().flex_col().size_full().min_h_0();
         if missing {
             return pane.child(
@@ -64,7 +64,7 @@ impl Render for ThreadPane {
                     .text_xs()
                     .line_height(px(16.))
                     .text_color(theme(cx).muted_foreground)
-                    .child(if shell.synchronized {
+                    .child(if !session.is_loading() {
                         "This thread is no longer there."
                     } else {
                         "Loading the thread…"

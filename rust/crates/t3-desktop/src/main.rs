@@ -25,6 +25,7 @@ mod device_video;
 mod dialog;
 mod diff;
 mod editors;
+mod environments;
 mod file_icons;
 mod file_link;
 mod files;

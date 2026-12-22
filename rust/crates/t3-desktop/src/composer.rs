@@ -20,6 +20,7 @@ use gpui_kit::{
     KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
     Subscription, Window, deferred, div, px, relative,
 };
+use t3_client::ConnectionStatus;
 use t3_client::store::{
     DraftAnswer, build_answers, is_option_selected, set_custom_answer, toggle_option,
 };
@@ -32,7 +33,7 @@ use t3_client::t3_protocol::thread::{ResponseCapability, TurnItemBody, UserInput
 
 use crate::mentions::{self, Mentions};
 use crate::permissions::{Closed, PermissionsMenu};
-use crate::session::{Connection, DraftRestored, Outgoing, Selection, SelectionChanged, Session};
+use crate::session::{DraftRestored, Outgoing, Selection, SelectionChanged, Session};
 use crate::settings::widgets::ghost_button;
 use crate::subagents::bar::{BarStatus, bar, is_provider_subagent};
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, Theme, mix};
@@ -604,7 +605,7 @@ impl Composer {
     /// message context records (`referencedThreadContexts` + `buildMessageContext`).
     fn message_context(&self, text: &str, cx: &App) -> Option<serde_json::Value> {
         let session = self.session.read(cx);
-        let environment = session.environment_id.clone()?;
+        let environment = session.environment_id()?.to_owned();
         let mut seen = HashSet::new();
         let mut records: Vec<serde_json::Value> =
             crate::chips::composer_chips(&format!("{text} "), |_, _| None, |_| None)
@@ -1560,15 +1561,14 @@ impl Composer {
     /// reconnecting" after a grace period, "is offline" once the client gave up.
     fn connection_banner(&self, theme: &Theme, cx: &Context<Self>) -> Option<gpui_kit::Div> {
         let session = self.session.read(cx);
-        let label = session
-            .environment_label
-            .clone()
-            .unwrap_or_else(|| "The server".into());
-        let (title, action) = match &session.connection {
-            Connection::Reconnecting if session.reconnect_warning => {
+        let label = session.environment_label().to_owned();
+        let (title, action) = match &session.status {
+            ConnectionStatus::Connecting | ConnectionStatus::Reconnecting { .. }
+                if session.reconnect_warning =>
+            {
                 (format!("{label} is reconnecting"), "Retry now")
             }
-            Connection::Failed(_) => (format!("{label} is offline"), "Reconnect"),
+            ConnectionStatus::Blocked(_) => (format!("{label} is offline"), "Reconnect"),
             _ => return None,
         };
         // `ConnectionDiagnosisHeadline` for a direct server that stopped answering.
@@ -1584,7 +1584,8 @@ impl Composer {
                 description,
                 notice_button("reconnect", action, theme).on_click(cx.listener(
                     |this, _, _, cx| {
-                        this.session.update(cx, Session::retry);
+                        this.session
+                            .update(cx, |session, cx| session.retry(session.current, cx));
                     },
                 )),
                 theme,

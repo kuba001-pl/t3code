@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use futures_util::FutureExt as _;
 use serde::de::DeserializeOwned;
-use t3_client::{CallError, StreamEvent, Subscription};
+use t3_client::{CallError, Client, ConnectOptions, StreamEvent, Subscription};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
@@ -34,6 +34,12 @@ where
     F::Output: Send + 'static,
 {
     runtime().spawn(future).map(Result::ok)
+}
+
+/// [`Client::start`] on the network runtime.
+pub fn start(options: ConnectOptions) -> Client {
+    let _runtime = runtime().enter();
+    Client::start(options)
 }
 
 /// Runs `future` on the network runtime until the returned handle is dropped.
