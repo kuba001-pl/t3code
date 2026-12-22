@@ -143,6 +143,74 @@ impl Records {
             .collect()
     }
 
+    /// Why the run must leave its native session for a fresh one, though a resume would succeed:
+    /// history may have reached it twice, or Codex refuses every turn over the history it kept.
+    pub fn abandons_native_session(
+        &self,
+        connection: &Connection,
+        run: &Value,
+        provider_thread: &Value,
+    ) -> rusqlite::Result<Option<&'static str>> {
+        let native = &provider_thread["nativeThreadRef"]["nativeId"];
+        if !native.is_string() {
+            return Ok(None);
+        }
+        let delivered_to = |handoff: &&Value| {
+            handoff["toProviderThreadId"] == provider_thread["id"]
+                && handoff["delivery"]["nativeThreadId"] == *native
+        };
+        if (self.handoffs.iter().filter(delivered_to))
+            .any(|handoff| handoff["delivery"]["status"] == "pending")
+        {
+            return Ok(Some("uncertain_history_delivery"));
+        }
+        if provider_thread["driver"] != "codex" {
+            return Ok(None);
+        }
+        let accepted = self.accepted_attempt_ids();
+        let previous = self.runs.iter().rev().find(|source| {
+            source["providerThreadId"] == provider_thread["id"]
+                && source["ordinal"].as_i64() < run["ordinal"].as_i64()
+                && str_field(source, "activeAttemptId").is_some_and(|id| accepted.contains(id))
+        });
+        let Some(previous) = previous.filter(|previous| {
+            matches!(
+                str_field(previous, "status"),
+                Some("failed" | "interrupted" | "cancelled")
+            )
+        }) else {
+            return Ok(None);
+        };
+        let Some(attempt) = self
+            .attempts
+            .iter()
+            .find(|attempt| attempt["id"] == previous["activeAttemptId"])
+        else {
+            return Ok(None);
+        };
+        let replaced = match attempt.get("nativeThreadId") {
+            Some(used) => used != native,
+            None => self.handoffs.iter().filter(delivered_to).any(|handoff| {
+                handoff["strategy"] == "full_thread_summary"
+                    && handoff["coveredRunOrdinals"]["to"].as_i64() >= previous["ordinal"].as_i64()
+            }),
+        };
+        if replaced {
+            return Ok(None);
+        }
+        let errors = payloads(
+            connection,
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE run_id = ?1 AND type = 'error'",
+            [str_field(previous, "id").unwrap_or_default()],
+        )?;
+        let refused = errors.iter().any(|item| {
+            item["nodeId"] == previous["rootNodeId"]
+                && item["failure"]["code"] == "invalid_encrypted_content"
+        });
+        Ok(refused.then_some("rejected_native_history"))
+    }
+
     /// `contextBoundaryOrdinal`: the latest started fresh-context run.
     pub fn context_boundary(&self) -> i64 {
         self.runs

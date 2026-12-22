@@ -1033,9 +1033,13 @@ impl Providers {
         self.mcp.touch(&start.thread_id);
         // The baseline lands before the prompt, so the turn's own edits are what it diffs.
         crate::orchestration::checkpoints::capture_run_baseline(&self.engine, run_id).await;
-        self.end_abandoned_turns(&start).await?;
+        let abandoned = self.end_abandoned_turns(&start).await?;
         let recovery = start.clone();
-        match self.start_with(&driver, start, run_id).await {
+        let started = match abandoned {
+            Some(reason) => Err(ProviderError::ResumeLost(reason.to_owned())),
+            None => self.start_with(&driver, start, run_id).await,
+        };
+        match started {
             Err(ProviderError::ResumeLost(reason)) => {
                 eprintln!(
                     "provider: recovering {driver} context in a fresh native session: {reason}"
@@ -1047,20 +1051,34 @@ impl Providers {
     }
 
     /// A failed start or an ignored Stop leaves its provider turn running: it is stopped before
-    /// the thread's native conversation is used again.
-    async fn end_abandoned_turns(&self, start: &RunStartContext) -> Result<(), ProviderError> {
-        let (thread_id, run) = (start.thread_id.clone(), start.run.clone());
-        let turns = self
+    /// the thread's native conversation is used again. Returns why that conversation has to be
+    /// left for a fresh one, if it has to.
+    async fn end_abandoned_turns(
+        &self,
+        start: &RunStartContext,
+    ) -> Result<Option<&'static str>, ProviderError> {
+        let source = start.clone();
+        let (turns, abandoned) = self
             .engine
             .read(move |connection| {
-                let records =
-                    crate::orchestration::handoff_turn::Records::load(connection, &thread_id)?;
-                Ok(start_note::abandoned_turns(&records, &run))
+                let RunStartContext {
+                    run,
+                    provider_thread,
+                    ..
+                } = &source;
+                let records = crate::orchestration::handoff_turn::Records::load(
+                    connection,
+                    &source.thread_id,
+                )?;
+                Ok((
+                    start_note::abandoned_turns(&records, run),
+                    records.abandons_native_session(connection, run, provider_thread)?,
+                ))
             })
             .await
             .map_err(|error| failed(error.to_string()))?;
         let Some((last, _)) = turns.last() else {
-            return Ok(());
+            return Ok(abandoned);
         };
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         self.interrupt(
@@ -1087,7 +1105,7 @@ impl Providers {
             .write(events, Vec::new())
             .await
             .map_err(|error| failed(error.to_string()))?;
-        Ok(())
+        Ok(abandoned)
     }
 
     /// `loadProviderThread` after a failed resume: a fresh native session takes over the thread.

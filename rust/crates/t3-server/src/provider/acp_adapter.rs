@@ -5,8 +5,8 @@
 //! (`ProviderEventIngestor.withPlanStepDurations`). Tool calls are in [`super::acp_tools`],
 //! permission rules in [`super::acp_permission`].
 
-use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -19,6 +19,7 @@ use super::acp_flavor::FlavorKind;
 use super::acp_permission::{self, Disposition};
 use super::acp_subagents::{self, Subagents};
 use super::acp_tools::{self, Pace, ToolState};
+use super::acp_updates::{COMPACTION_PREFIX, PlanContent, SessionWork};
 use super::failure::Failure;
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
@@ -48,8 +49,22 @@ pub struct TurnContext {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextKind {
-    Assistant,
+    /// A prompt someone else gave the agent.
+    User,
     Reasoning,
+    Assistant,
+}
+
+impl TextKind {
+    const ALL: [Self; 3] = [Self::User, Self::Reasoning, Self::Assistant];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Reasoning => "reasoning",
+            Self::Assistant => "assistant",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -72,11 +87,13 @@ struct Tool {
     stopped: bool,
 }
 
-struct PlanState {
-    id: String,
-    started_at: String,
-    native_item_id: String,
-    latest: Option<Value>,
+pub(super) struct PlanState {
+    pub id: String,
+    pub started_at: String,
+    pub native_item_id: String,
+    /// The turn that made the plan: later turns of the session go on with it.
+    pub origin: TurnContext,
+    pub latest: Option<Value>,
 }
 
 /// A request the user must answer, kept until the answer arrives or the turn stops.
@@ -114,9 +131,17 @@ pub struct AcpTurn {
     closing: Vec<Segment>,
     /// The nodes as last written: an unchanged node is not written again (`isNodeStored`).
     nodes: HashMap<String, Value>,
-    plans: HashMap<String, PlanState>,
-    /// `nextElicitationOrdinal`: one counter per session, shared by its turns.
-    elicitations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The turn's rows so far, which number its notices.
+    items: HashSet<String>,
+    pub(super) plans: HashMap<String, PlanState>,
+    pub(super) work: Arc<Mutex<SessionWork>>,
+    /// The prompt this turn sent, until the agent echoes it (`outgoingPrompt`).
+    pub outgoing: Option<Value>,
+    pub(super) echoed: Option<String>,
+    /// The tokens the session held as last reported.
+    pub context_used: Option<Value>,
+    /// The agent compacted the session itself.
+    pub compacted: bool,
     pub interrupted: bool,
     pub(super) subagents: Subagents,
 }
@@ -135,21 +160,22 @@ impl AcpTurn {
             tool_order: Vec::new(),
             closing: Vec::new(),
             nodes: HashMap::new(),
+            items: HashSet::new(),
             plans: HashMap::new(),
-            elicitations: std::sync::Arc::default(),
+            work: Arc::default(),
+            outgoing: None,
+            echoed: None,
+            context_used: None,
+            compacted: false,
             interrupted: false,
             subagents: Subagents::default(),
         }
     }
 
-    /// Shares the session's elicitation counter: an ACP session's form ids keep counting
-    /// across its turns.
+    /// Shares what outlives one turn of the session.
     #[must_use]
-    pub fn with_elicitations(
-        mut self,
-        counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    ) -> Self {
-        self.elicitations = counter;
+    pub fn with_session(mut self, work: Arc<Mutex<SessionWork>>) -> Self {
+        self.work = work;
         self
     }
 
@@ -157,7 +183,7 @@ impl AcpTurn {
         ids::native_key(&self.ctx.instance_id, native_item_id)
     }
 
-    fn event(&self, kind: &'static str, node_id: Option<&str>, payload: Value) -> Event {
+    pub(super) fn event(&self, kind: &'static str, node_id: Option<&str>, payload: Value) -> Event {
         Event::new(&self.ctx.thread_id, kind, &now_iso(), payload)
             .run(Some(&self.ctx.run_id))
             .node(node_id)
@@ -176,6 +202,7 @@ impl AcpTurn {
     /// Routes one `session/update` notification.
     pub fn on_update(&mut self, update: &Value) -> Vec<Event> {
         let kind = update["sessionUpdate"].as_str().unwrap_or_default();
+        self.remember_terminals(update);
         match kind {
             "agent_message_chunk" | "agent_thought_chunk" => {
                 let kind = if kind == "agent_message_chunk" {
@@ -193,8 +220,8 @@ impl AcpTurn {
                 }
             }
             "tool_call" | "tool_call_update" => self.on_tool(update),
-            "plan" => self.on_plan(update),
-            _ => Vec::new(),
+            "plan" => self.on_plan("legacy", Some(PlanContent::Steps(&update["entries"]))),
+            _ => self.on_other_update(kind, update),
         }
     }
 
@@ -204,7 +231,7 @@ impl AcpTurn {
             return Vec::new();
         }
         let mut events = Vec::new();
-        for other in [TextKind::Reasoning, TextKind::Assistant] {
+        for other in TextKind::ALL {
             if other != kind {
                 events.extend(self.close_text(other));
             }
@@ -224,50 +251,77 @@ impl AcpTurn {
                     segment.source_message_id = message_id.map(str::to_owned);
                 }
             }
-            None => {
-                let closed = message_id
-                    .and_then(|id| self.closed_named.get(&(kind, id.to_owned())))
-                    .cloned();
-                let segment = match closed {
-                    Some(closed) => Segment {
-                        emitted: false,
-                        dirty: false,
-                        ..closed
-                    },
-                    None => {
-                        let index = self.next_segment.entry(kind).or_insert(0);
-                        let label = match kind {
-                            TextKind::Assistant => "assistant",
-                            TextKind::Reasoning => "reasoning",
-                        };
-                        let native_item_id = match message_id {
-                            Some(id) => format!("{}:{label}:message:{id}", self.ctx.native_turn_id),
-                            None => format!("{}:{label}:{index}", self.ctx.native_turn_id),
-                        };
-                        *index += 1;
-                        Segment {
-                            native_item_id,
-                            started_at: now_iso(),
-                            source_message_id: message_id.map(str::to_owned),
-                            text: String::new(),
-                            emitted: false,
-                            dirty: false,
-                        }
-                    }
-                };
-                self.current.insert(kind, segment);
-            }
+            None => self.open_text(kind, message_id),
         }
         let Some(segment) = self.current.get_mut(&kind) else {
             return events;
         };
         segment.text.push_str(text);
-        // A segment's first text goes out at once; later text waits for the next flush.
-        if segment.emitted {
-            segment.dirty = true;
-        } else {
-            events.extend(self.write_text(kind, false, false));
+        events.extend(self.publish_text(kind));
+        events
+    }
+
+    /// `openTextSegment`.
+    fn open_text(&mut self, kind: TextKind, message_id: Option<&str>) {
+        let closed = message_id.and_then(|id| self.closed_named.get(&(kind, id.to_owned())));
+        let segment = match closed {
+            Some(closed) => Segment {
+                emitted: false,
+                dirty: false,
+                ..closed.clone()
+            },
+            None => {
+                let index = self.next_segment.entry(kind).or_insert(0);
+                let (turn, label) = (&self.ctx.native_turn_id, kind.label());
+                let native_item_id = match message_id {
+                    Some(id) => format!("{turn}:{label}:message:{id}"),
+                    None => format!("{turn}:{label}:{index}"),
+                };
+                *index += 1;
+                Segment {
+                    native_item_id,
+                    started_at: now_iso(),
+                    source_message_id: message_id.map(str::to_owned),
+                    text: String::new(),
+                    emitted: false,
+                    dirty: false,
+                }
+            }
+        };
+        self.current.insert(kind, segment);
+    }
+
+    /// A segment's first text goes out at once; later text waits for the next flush.
+    fn publish_text(&mut self, kind: TextKind) -> Vec<Event> {
+        match self.current.get_mut(&kind) {
+            Some(segment) if segment.emitted => {
+                segment.dirty = true;
+                Vec::new()
+            }
+            _ => self.write_text(kind, false, false),
         }
+    }
+
+    /// `replaceText`: the whole text of a named message.
+    pub(super) fn replace_text(&mut self, kind: TextKind, text: String, id: &str) -> Vec<Event> {
+        let mut events = Vec::new();
+        for other in TextKind::ALL {
+            if other != kind {
+                events.extend(self.close_text(other));
+            }
+        }
+        if self
+            .current
+            .get(&kind)
+            .is_none_or(|segment| segment.source_message_id.as_deref() != Some(id))
+        {
+            events.extend(self.close_text(kind));
+            self.open_text(kind, Some(id));
+        }
+        if let Some(segment) = self.current.get_mut(&kind) {
+            segment.text = text;
+        }
+        events.extend(self.publish_text(kind));
         events
     }
 
@@ -382,11 +436,11 @@ impl AcpTurn {
         )
     }
 
-    /// `emitNotice` at the turn's start: a `system_notice` item.
-    pub fn notice(&self, severity: &str, title: &str, description: &str) -> Event {
+    /// `emitNotice`: a `system_notice` row, which leaves an open message streaming.
+    pub fn notice(&self, severity: &str, title: &str, description: Option<&str>) -> Event {
         let ctx = &self.ctx;
         let now = now_iso();
-        let native_item_id = format!("{}:notice:0", ctx.native_turn_id);
+        let native_item_id = format!("{}:notice:{}", ctx.native_turn_id, self.items.len());
         self.event(
             "turn-item.updated",
             Some(&ctx.root_node_id),
@@ -404,7 +458,10 @@ impl AcpTurn {
                 "status": "completed",
                 "level": if matches!(severity, "warning" | "error") { severity } else { "info" },
                 "title": title,
-                "message": format!("{title}\n\n{description}"),
+                "message": description.map_or_else(
+                    || title.to_owned(),
+                    |description| format!("{title}\n\n{description}"),
+                ),
                 "startedAt": now,
                 "completedAt": now,
                 "updatedAt": now,
@@ -447,9 +504,10 @@ impl AcpTurn {
     }
 
     pub fn close_all_text(&mut self) -> Vec<Event> {
-        let mut events = self.close_text(TextKind::Reasoning);
-        events.extend(self.close_text(TextKind::Assistant));
-        events
+        TextKind::ALL
+            .into_iter()
+            .flat_map(|kind| self.close_text(kind))
+            .collect()
     }
 
     /// `markClosingAssistantSegments`: a reply the agent went on past without a tool call is
@@ -481,10 +539,13 @@ impl AcpTurn {
     /// Leaves out the nodes stored as they are.
     pub fn without_stored_nodes(&mut self, mut events: Vec<Event>) -> Vec<Event> {
         events.retain(|event| {
+            let id = event.payload["id"].as_str().unwrap_or_default().to_owned();
             if event.kind != "node.updated" {
+                if event.kind == "turn-item.updated" {
+                    self.items.insert(id);
+                }
                 return true;
             }
-            let id = event.payload["id"].as_str().unwrap_or_default().to_owned();
             self.nodes.insert(id, event.payload.clone()).as_ref() != Some(&event.payload)
         });
         events
@@ -495,7 +556,7 @@ impl AcpTurn {
         let Some(segment) = self.current.get_mut(&kind) else {
             return Vec::new();
         };
-        let emits_node = completed || !segment.emitted;
+        let emits_node = kind != TextKind::User && (completed || !segment.emitted);
         segment.emitted = true;
         segment.dirty = false;
         let text = segment.text.clone();
@@ -555,6 +616,39 @@ impl AcpTurn {
             item
         };
         match kind {
+            TextKind::User => {
+                let message_id = ids::provider_message(&ctx.driver, &key);
+                let root = Some(ctx.root_node_id.as_str());
+                events.push(self.event(
+                    "message.updated",
+                    root,
+                    json!({
+                        "createdBy": "user",
+                        "creationSource": "provider",
+                        "id": message_id,
+                        "threadId": ctx.thread_id,
+                        "runId": ctx.run_id,
+                        "nodeId": ctx.root_node_id,
+                        "role": "user",
+                        "text": text,
+                        "attachments": [],
+                        "streaming": !completed,
+                        "createdAt": started_at,
+                        "updatedAt": now,
+                    }),
+                ));
+                let mut item = base(json!({
+                    "createdBy": "user",
+                    "creationSource": "provider",
+                    "type": "user_message",
+                    "messageId": message_id,
+                    "inputIntent": "turn_start",
+                    "text": text,
+                    "attachments": [],
+                }));
+                item["nodeId"] = json!(ctx.root_node_id);
+                events.push(self.event("turn-item.updated", root, item));
+            }
             TextKind::Assistant => {
                 let message_id = ids::provider_message(&ctx.driver, &key);
                 events.push(self.event(
@@ -606,16 +700,26 @@ impl AcpTurn {
                 events.extend(self.close_text(kind));
             }
         }
+        events.extend(self.close_text(TextKind::User));
         self.closing.clear();
         events
     }
 
-    /// `emitTool` of an agent's update.
     fn on_tool(&mut self, update: &Value) -> Vec<Event> {
         let fallback = (update["sessionUpdate"] == "tool_call").then_some("pending");
-        let Some(next) = acp_tools::parse(update, fallback) else {
-            return Vec::new();
-        };
+        match acp_tools::parse(update, fallback) {
+            Some(next) => self.emit_tool(next, update),
+            None => Vec::new(),
+        }
+    }
+
+    /// The call `id` names, as merged so far.
+    pub(super) fn tool(&self, id: &str) -> Option<&ToolState> {
+        self.tools.get(id)?.state.as_ref()
+    }
+
+    /// `emitTool` of an agent's update.
+    pub(super) fn emit_tool(&mut self, next: ToolState, update: &Value) -> Vec<Event> {
         let id = next.id.clone();
         if !self.tools.contains_key(&id) {
             self.tool_order.push(id.clone());
@@ -713,122 +817,20 @@ impl AcpTurn {
             "completedAt": completed_at,
             "updatedAt": now,
         });
+        let compaction = tool_call_id.starts_with(COMPACTION_PREFIX);
         match acp_tools::mcp_call(&state) {
+            _ if compaction => {
+                acp_tools::compaction_item(&mut item, &state, status, self.context_used.as_ref());
+                item["driver"] = json!(ctx.driver);
+            }
             Some(call) => acp_tools::mcp_item(&mut item, &state, call, status),
             None => acp_tools::standard_item(&mut item, &state, status, &self.ctx.cwd),
         }
         events.push(self.event("turn-item.updated", Some(&node_id), item));
-        events
-    }
-
-    fn on_plan(&mut self, update: &Value) -> Vec<Event> {
-        let mut events = self.close_all_text();
-        let native_plan_id = "legacy";
-        let now = now_iso();
-        if !self.plans.contains_key(native_plan_id) {
-            let native_item_id = format!(
-                "{}:plan:{}",
-                self.ctx.native_turn_id,
-                ids::enc(native_plan_id)
-            );
-            self.plans.insert(
-                native_plan_id.to_owned(),
-                PlanState {
-                    id: ids::plan(&self.ctx.thread_id, &self.ctx.driver, &self.ctx.run_id),
-                    started_at: now.clone(),
-                    native_item_id,
-                    latest: None,
-                },
-            );
+        if compaction && status == "completed" {
+            self.context_used = None;
+            self.compacted = true;
         }
-        let entries = update["entries"].as_array().cloned().unwrap_or_default();
-        let steps: Vec<Value> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry["status"] != "cancelled")
-            .map(|(index, entry)| {
-                let text = entry["content"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                    .map_or_else(|| format!("Step {}", index + 1), str::to_owned);
-                let status = match entry["status"].as_str() {
-                    Some("in_progress") => "running",
-                    Some("completed") => "completed",
-                    _ => "pending",
-                };
-                json!({"id": format!("acp-step-{}", index + 1), "text": text, "status": status})
-            })
-            .collect();
-        let completed = !entries.is_empty() && steps.iter().all(|s| s["status"] == "completed");
-        let ctx = self.ctx.clone();
-        let Some(state) = self.plans.get_mut(native_plan_id) else {
-            return events;
-        };
-        let key = ids::native_key(&ctx.instance_id, &state.native_item_id);
-        let node_id = ids::provider_node(&ctx.driver, &key);
-        let native_ref =
-            json!({"driver": ctx.driver, "nativeId": state.native_item_id, "strength": "weak"});
-        let plan = json!({
-            "id": state.id,
-            "threadId": ctx.thread_id,
-            "runId": ctx.run_id,
-            "nodeId": node_id,
-            "status": if completed { "completed" } else { "active" },
-            "kind": "todo_list",
-            "steps": steps,
-        });
-        let stamped = with_plan_step_durations(&plan, state.latest.as_ref(), &now);
-        state.latest = Some(stamped.clone());
-        let completed_at = if completed { json!(now) } else { Value::Null };
-        let status = if completed { "completed" } else { "running" };
-        let started_at = state.started_at.clone();
-        let plan_id = state.id.clone();
-        events.push(self.event(
-            "node.updated",
-            Some(&node_id),
-            json!({
-                "id": node_id,
-                "threadId": ctx.thread_id,
-                "runId": ctx.run_id,
-                "parentNodeId": ctx.root_node_id,
-                "rootNodeId": ctx.root_node_id,
-                "kind": "todo_list",
-                "status": status,
-                "countsForRun": false,
-                "providerThreadId": ctx.provider_thread_id,
-                "providerTurnId": ctx.provider_turn_id,
-                "nativeItemRef": native_ref,
-                "runtimeRequestId": null,
-                "checkpointScopeId": null,
-                "startedAt": started_at,
-                "completedAt": completed_at,
-            }),
-        ));
-        events.push(self.event("plan.updated", Some(&node_id), stamped));
-        events.push(self.event(
-            "turn-item.updated",
-            Some(&node_id),
-            json!({
-                "id": ids::provider_turn_item(&ctx.driver, &key),
-                "threadId": ctx.thread_id,
-                "runId": ctx.run_id,
-                "nodeId": node_id,
-                "providerThreadId": ctx.provider_thread_id,
-                "providerTurnId": ctx.provider_turn_id,
-                "nativeItemRef": native_ref,
-                "parentItemId": null,
-                "ordinal": 0,
-                "status": status,
-                "title": null,
-                "startedAt": started_at,
-                "completedAt": completed_at,
-                "updatedAt": now,
-                "type": "todo_list",
-                "planId": plan_id,
-                "steps": plan["steps"],
-            }),
-        ));
         events
     }
 
