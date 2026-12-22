@@ -650,6 +650,22 @@ pub fn manual_release_events(
     release_session_events(connection, Some(session_ids), true)
 }
 
+fn released_work_events(
+    connection: &Connection,
+    thread_id: String,
+    session_id: &str,
+    now: &str,
+) -> rusqlite::Result<Vec<Event>> {
+    use super::lost_runtime::{released, released_events};
+    let failed =
+        |refusal: super::engine::Refusal| rusqlite::Error::ToSqlConversionFailure(refusal.0.into());
+    let mut events = Vec::new();
+    for thread in released(connection, &[thread_id], session_id, false).map_err(failed)? {
+        events.extend(released_events(connection, &thread, now).map_err(failed)?.0);
+    }
+    Ok(events)
+}
+
 fn release_session_events(
     connection: &Connection,
     only: Option<&[String]>,
@@ -717,6 +733,9 @@ fn release_session_events(
             &now,
             include_questions,
         )?);
+        if only.is_some() {
+            events.extend(released_work_events(connection, thread, &session_id, &now)?);
+        }
     }
     Ok(events)
 }

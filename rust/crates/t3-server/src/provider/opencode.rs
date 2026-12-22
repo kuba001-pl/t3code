@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::mcp::McpLease;
 use super::opencode_adapter::{self as adapter, Ctx, DRIVER, OcTurn};
+use super::opencode_goals::Goal;
 use super::opencode_graph::{self as graph, Begin, Graph, Interrupted, Quiet};
 use super::opencode_server::{self as server, Conn, HttpError, location, with_nulls};
 use super::{
@@ -21,6 +22,7 @@ use super::{
     lock, read_payload, run_settled, session_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
+use crate::orchestration::goal_command::{self, GoalCommand};
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
 use crate::time::now_iso;
@@ -89,10 +91,11 @@ pub(super) struct ThreadState {
     /// A forked session's own provider thread id, which its items and snapshots carry until the
     /// thread is loaded again; the run keeps the id it was created with.
     own_thread_id: Option<String>,
+    pub(super) goal: Goal,
 }
 
 pub struct OcSession {
-    me: Weak<OcSession>,
+    pub(super) me: Weak<OcSession>,
     pub(super) providers: Weak<Providers>,
     pub(super) instance_id: String,
     pub(super) provider_session_id: String,
@@ -406,7 +409,7 @@ pub(super) fn host_cwd() -> std::path::PathBuf {
     std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
 }
 
-fn session_path(session_id: &str, rest: &str) -> String {
+pub(super) fn session_path(session_id: &str, rest: &str) -> String {
     format!(
         "/api/session/{}{rest}",
         url::form_urlencoded::byte_serialize(session_id.as_bytes()).collect::<String>()
@@ -423,7 +426,11 @@ impl OcSession {
         lock(&self.payload)["status"] == "waiting"
     }
 
-    fn thread(&self, session_id: &str) -> Option<Arc<Mutex<ThreadState>>> {
+    pub(super) fn thread_ids(&self) -> Vec<String> {
+        lock(&self.threads).keys().cloned().collect()
+    }
+
+    pub(super) fn thread(&self, session_id: &str) -> Option<Arc<Mutex<ThreadState>>> {
         lock(&self.threads).get(session_id).cloned()
     }
 
@@ -747,6 +754,7 @@ impl OcSession {
             unsettled_started: false,
             loaded_key: None,
             own_thread_id: None,
+            goal: Goal::default(),
         }));
         lock(&self.threads).insert(session_id, state.clone());
         state
@@ -985,9 +993,22 @@ async fn reconnect(
         server::release(instance_id, &previous).await;
         // A restarted server forgot T3's MCP servers; the next turn adds them again.
         for state in lock(&session.threads).values() {
-            lock(state).mcp = None;
+            let mut state = lock(state);
+            state.mcp = None;
+            state.goal.forget();
         }
         session.graph.lock().await.forget_leads();
+        let native_goals = session.supports_goals();
+        lock(&session.payload)["capabilities"]["turns"]["supportsNativeGoals"] =
+            json!(native_goals);
+        if native_goals {
+            session.read_goals().await;
+        }
+        for session_id in session.thread_ids() {
+            let mut graph = session.graph.lock().await;
+            Box::pin(graph.recover_shells(session, &session_id)).await;
+            graph.flush(providers).await;
+        }
         let recovered = if next.external {
             tokio::time::timeout(RECONCILE_TIMEOUT, reconcile(session, providers))
                 .await
@@ -1030,6 +1051,11 @@ async fn reconcile(session: &Arc<OcSession>, providers: &Arc<Providers>) -> Resu
         }
         let mut graph = session.graph.lock().await;
         Box::pin(graph.recover(session, turn, history, &active)).await;
+        graph.flush(providers).await;
+    }
+    {
+        let mut graph = session.graph.lock().await;
+        Box::pin(graph.recover_images(session)).await;
         graph.flush(providers).await;
     }
     let owned: Vec<String> = {
@@ -1243,7 +1269,7 @@ impl Sessions {
             instance_id: instance_id.clone(),
             provider_session_id: provider_session_id.to_owned(),
             conn: Mutex::new(conn),
-            graph: tokio::sync::Mutex::new(Graph::default()),
+            graph: tokio::sync::Mutex::new(Graph::new(&instance_id)),
             payload: Mutex::new(canonical_session(json!({
                 "id": provider_session_id,
                 "driver": DRIVER,
@@ -1607,6 +1633,31 @@ pub(super) async fn rollback_thread(
     Ok(snapshot)
 }
 
+impl OcSession {
+    /// What a session had going before this server loaded it: its goal and its shells.
+    async fn load_background(&self, start: &RunStartContext, state: &Arc<Mutex<ThreadState>>) {
+        let session_id = lock(state).session_id.clone();
+        if self.supports_goals() {
+            let read = tokio::time::timeout(INVENTORY_TIMEOUT, self.read_goal(&session_id));
+            if !matches!(read.await, Ok(Ok(_))) {
+                eprintln!("opencode: could not read a thread's goal");
+            }
+        }
+        let mut thread = start.provider_thread.clone();
+        thread["providerSessionId"] = json!(self.provider_session_id);
+        thread["status"] = json!("idle");
+        if let Some(goal) = &lock(state).goal.shown {
+            thread["goal"] = goal.clone();
+        }
+        let mut graph = self.graph.lock().await;
+        graph.adopt(state, thread);
+        Box::pin(graph.recover_shells(self, &session_id)).await;
+        if let Some(providers) = self.providers.upgrade() {
+            graph.flush(&providers).await;
+        }
+    }
+}
+
 /// `ensureThread` / `resumeThread`: the thread's OpenCode session, created or reloaded.
 async fn load_thread(
     session: &Arc<OcSession>,
@@ -1635,6 +1686,7 @@ async fn load_thread(
         let state = session.register(&native, &start.thread_id, &directory);
         if !loaded {
             session.stop_leftover_requests(&state).await;
+            session.load_background(start, &state).await;
         }
         session
             .write_rules(&state, &start.runtime_mode, &start.interaction_mode)
@@ -1997,6 +2049,9 @@ pub(crate) async fn start_turn(
             .await
             .map_err(|error| start.load_failure(error))?,
     };
+    if let Some(goal) = lock(&state).goal.shown.clone() {
+        start.provider_thread["goal"] = goal;
+    }
     let session_id = lock(&state).session_id.clone();
     let own_thread_id = lock(&state).own_thread_id.clone();
     if let Some(active) = &lock(&state).active {
@@ -2183,9 +2238,11 @@ pub(crate) async fn start_turn(
     // The adapter's own record carries no context usage; only the run start's write does.
     started.provider_thread["contextUsage"] = Value::Null;
     if !malformed && !still_stopping && !start.provider_continuation {
-        Box::pin(setup)
-            .await
-            .map_err(|error| failed(error.message()))?;
+        if let Err(error) = Box::pin(setup).await {
+            // `forgetProviderThreadLoaded`: the next run loads the thread again.
+            lock(&state).loaded_key = None;
+            return Err(failed(error.message()));
+        }
     } else {
         drop(setup);
     }
@@ -2867,6 +2924,18 @@ impl OcSession {
         let (session_id, turn_id) = (submission.session_id.as_str(), submission.turn_id);
         let text = submission.text.trim();
         let bare = submission.attachments.is_empty();
+        let goal = goal_command::parse(&submission.text, submission.attachments.len())
+            .filter(|_| self.supports_goals());
+        if goal == Some(GoalCommand::Show) {
+            if self.graph.lock().await.sending(session_id, turn_id) {
+                self.read_goal(session_id).await.map_err(|_| HttpError {
+                    status: 0,
+                    body: Value::Null,
+                })?;
+                self.finish_control(&providers, submission).await;
+            }
+            return Ok(());
+        }
         if bare && text == "/compact" {
             if !self.graph.lock().await.sending(session_id, turn_id) {
                 return Ok(());
@@ -2882,8 +2951,9 @@ impl OcSession {
                 .list_ids("/api/command", &submission.directory, "name")
                 .await;
             if commands.contains(name) {
+                let ends = matches!(goal, Some(GoalCommand::Pause | GoalCommand::Clear));
                 return self
-                    .submit_command(&providers, submission, name, arguments)
+                    .submit_command(&providers, submission, name, arguments, ends)
                     .await;
             }
         }
@@ -2908,6 +2978,16 @@ impl OcSession {
         Ok(())
     }
 
+    /// `finishControl`: a goal command that starts no execution ends its own turn.
+    async fn finish_control(&self, providers: &Arc<Providers>, submission: &Submission) {
+        let session_id = submission.session_id.as_str();
+        let mut graph = self.graph.lock().await;
+        if graph.active_turn(session_id) == Some(submission.turn_id) {
+            Box::pin(graph.finish(self, session_id, "completed", None, "reusable")).await;
+            graph.flush(providers).await;
+        }
+    }
+
     /// A `/command`: its request takes no prompt id, so the history before it marks its place, and
     /// it answers only once the whole execution ended.
     async fn submit_command(
@@ -2916,6 +2996,7 @@ impl OcSession {
         submission: &Submission,
         name: &str,
         arguments: &str,
+        ends_goal: bool,
     ) -> Result<(), HttpError> {
         let (session_id, turn_id) = (submission.session_id.as_str(), submission.turn_id);
         let messages = session_path(session_id, "/message");
@@ -2940,6 +3021,20 @@ impl OcSession {
         let conn = self.conn();
         let path = session_path(session_id, "/command");
         let body = with_nulls(json!({"name": name, "text": arguments}), &["delivery"]);
+        if ends_goal {
+            match conn.post(&path, &body).await {
+                // Codex takes pausing or clearing a missing goal as done, so this does too.
+                Err(error)
+                    if error.tag() != Some("CommandExecutionError")
+                        || error.body["message"] != "No goal is set." =>
+                {
+                    return Err(error);
+                }
+                _ => {}
+            }
+            self.finish_control(providers, submission).await;
+            return Ok(());
+        }
         let mut reply = tokio::spawn(async move { conn.post(&path, &body).await });
         tokio::select! {
             answer = &mut reply => {

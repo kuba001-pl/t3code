@@ -23,8 +23,8 @@ use super::codex_session::asking_thread;
 use super::codex_start::config_read;
 use super::codex_subagents::{Parent, Tag};
 use super::{
-    Engine, Providers, Started, Writer, checkpoint_effects, finalize, lock, read_settings,
-    run_settled, str_field, superseded, superseded_events,
+    Engine, Providers, Started, Writer, checkpoint_effects, finalize_with_reason, lock,
+    read_settings, run_settled, str_field, superseded, superseded_events,
 };
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
@@ -38,6 +38,8 @@ struct End {
     status: &'static str,
     at: String,
     error: Value,
+    /// The app-server is gone, so nothing ended the turn's work.
+    lost: bool,
 }
 
 impl End {
@@ -46,6 +48,14 @@ impl End {
             status,
             at: now_iso(),
             error: Value::Null,
+            lost: false,
+        }
+    }
+
+    fn lost() -> Self {
+        Self {
+            lost: true,
+            ..Self::now("failed")
         }
     }
 }
@@ -342,7 +352,7 @@ impl Run {
                 None
             }
             Some(Inbound::Response { .. } | Inbound::CaughtUp(_)) => None,
-            Some(Inbound::Exited) | None => Some(End::now("failed")),
+            Some(Inbound::Exited) | None => Some(End::lost()),
         }
     }
 
@@ -510,6 +520,7 @@ impl Run {
             status,
             at: codex_adapter::codex_timestamp(native["completedAt"].as_i64()),
             error: native["error"].clone(),
+            lost: false,
         };
         if status == "failed"
             && !self.compacts
@@ -710,11 +721,10 @@ impl Run {
                 .drain()
                 .map(|(_, pending)| pending)
                 .collect();
+            // Codex drops what a stopped turn still asks, so no answer goes to it.
             for request in pending {
                 let result = codex_adapter::cancelled_result(&request);
                 leave_answer(&self.providers.mcp.approvals, &request, &result);
-                let client = self.session.client();
-                let _ = client.respond(request.transport_id.clone(), result).await;
                 state.writer.emit(self.turn.cancel_events(&request));
             }
         }
@@ -838,7 +848,7 @@ impl Run {
         for request in pending {
             events.extend(self.turn.cancel_events(&request));
         }
-        if !state.finished {
+        if !state.finished && !end.lost {
             events.extend(self.finish_turn(&mut state, &end));
         }
         let Loop {
@@ -852,18 +862,31 @@ impl Run {
         } else if settled_by_stop || run_settled(&engine, &self.started.run_id).await {
             // The command that stopped the run already settled it and captured its checkpoint.
             writer.finish(events, Vec::new()).await;
+        } else if end.lost {
+            writer.emit(events);
+            writer.flush().await;
+            let message = super::codex::exit_message(&session.client()).await;
+            let settled = super::lost_terminal(&engine, &self.started, &message).await;
+            writer
+                .finish(settled, checkpoint_effects(&self.started))
+                .await;
         } else {
             writer.emit(std::mem::take(&mut events));
-            // An app-server that is gone has no error to tell; its session records why.
-            let row = if end.status == "failed" && !session.client().exited() {
+            let row = if end.status == "failed" {
                 Some(self.failure(&end).await)
             } else if end.status == "completed" {
                 self.stop_reason()
             } else {
                 None
             };
-            let mut settled = finalize(&engine, &self.started, end.status, events).await;
-            if let Some(row) = row {
+            let failed = end.status == "failed";
+            if failed {
+                events.extend(row.clone());
+            }
+            let reason = self.turn.outcome.hook_stop.take();
+            let mut settled =
+                finalize_with_reason(&engine, &self.started, end.status, events, reason).await;
+            if let Some(row) = row.filter(|_| !failed) {
                 let attempt = settled
                     .iter()
                     .position(|event| event.kind == "run-attempt.updated");

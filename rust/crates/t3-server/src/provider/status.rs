@@ -398,6 +398,11 @@ impl Status {
         }
     }
 
+    pub(super) fn claude_overage_model(&self, instance_id: &str) -> Option<String> {
+        let snapshot = cached_snapshot(&self.config.caches_dir(), instance_id)?;
+        super::claude_usage::overage_model(&snapshot["usageLimits"]).map(str::to_owned)
+    }
+
     /// Republishes the provider list (an update state changed).
     pub fn publish(&self) {
         self.shared.round.send_modify(|round| *round += 1);
@@ -1107,7 +1112,7 @@ fn usage_update(previous: &Value, windows: Vec<Value>) -> Option<Value> {
 }
 
 /// `sortWindows`.
-fn sorted_windows(mut windows: Vec<Value>) -> Vec<Value> {
+pub(super) fn sorted_windows(mut windows: Vec<Value>) -> Vec<Value> {
     let rank = |window: &Value| match window["kind"].as_str() {
         Some("session") => 0,
         Some("weekly") => 1,
@@ -1912,17 +1917,7 @@ async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
         auth["type"] = json!(subscription);
         auth["label"] = json!(format!("Claude {} Subscription", title_case(subscription)));
     }
-    let usage_limits = match usage.as_ref() {
-        Some(usage) if usage["rate_limits_available"] == true => {
-            json!({"checkedAt": now_iso(), "windows": []})
-        }
-        Some(_) => {
-            json!({"checkedAt": now_iso(), "windows": [], "unavailable": {"reason": "unsupported"}})
-        }
-        None => {
-            json!({"checkedAt": now_iso(), "windows": [], "unavailable": {"reason": "probeFailed"}})
-        }
-    };
+    let usage_limits = super::claude_usage::limits(usage.as_ref());
     fields.insert("status".into(), json!("ready"));
     fields.insert("auth".into(), auth);
     if let Some(message) = claude_upgrade_message(version.as_deref()) {

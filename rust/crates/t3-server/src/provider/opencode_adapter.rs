@@ -434,7 +434,7 @@ pub(super) fn tool_output(output: Option<&str>, files: &[Value]) -> Option<Value
     let images = files
         .iter()
         .filter_map(|file| {
-            let data = IMAGE.captures(file["url"].as_str()?)?;
+            let data = IMAGE.captures(file["url"].as_str().or_else(|| file["uri"].as_str())?)?;
             let mime = file["mime"].as_str()?.to_lowercase();
             (data[1].to_lowercase() == mime)
                 .then(|| json!({"type": "image", "mimeType": mime, "data": &data[2]}))
@@ -648,6 +648,29 @@ impl ShellTool {
     }
 }
 
+/// A call that started a background image (`experimental_image_generate`).
+pub(super) struct ImageLaunch {
+    pub(super) job_id: String,
+    pub(super) tool_id: String,
+    pub(super) tool: ShellTool,
+    pub(super) path: String,
+    pub(super) model: String,
+    pub(super) output: String,
+    pub(super) metadata: Value,
+    pub(super) files: Vec<Value>,
+}
+
+/// The files among what a tool returned.
+fn files_of(content: &Value) -> Vec<Value> {
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "file")
+        .cloned()
+        .collect()
+}
+
 struct Retry {
     retry: Value,
     failure: Value,
@@ -681,6 +704,8 @@ pub struct OcTurn {
     next_ordinal: i64,
     texts: Vec<(String, Text)>,
     tools: Vec<(String, Tool)>,
+    /// Images that began since the session last took them over.
+    pub(super) image_launches: Vec<ImageLaunch>,
     usage: [i64; 5],
     steps: i64,
     started_steps: i64,
@@ -741,6 +766,7 @@ impl OcTurn {
             next_ordinal: ordinal * 100 + 1,
             texts: Vec::new(),
             tools: Vec::new(),
+            image_launches: Vec::new(),
             usage: [0; 5],
             steps: 0,
             started_steps: 0,
@@ -1054,6 +1080,7 @@ impl OcTurn {
         id: &str,
         status: &str,
         output: Option<&str>,
+        files: &[Value],
         metadata: &Value,
         native_task: Option<&str>,
     ) -> Vec<Event> {
@@ -1101,7 +1128,7 @@ impl OcTurn {
         } else {
             &Value::Null
         };
-        let item = tool_item(base, &name, &input, output, &[], completed_metadata);
+        let item = tool_item(base, &name, &input, output, files, completed_metadata);
         events.push(self.event(
             "turn-item.updated",
             &ids::provider_node(DRIVER, &native_id),
@@ -1120,6 +1147,33 @@ impl OcTurn {
         output: &str,
         exit: Option<i64>,
     ) -> Vec<Event> {
+        let mut metadata = json!({"shellID": shell_id});
+        if let Some(exit) = exit {
+            metadata["exit"] = json!(exit);
+        }
+        self.emit_detached(
+            tool_id,
+            tool,
+            status,
+            Some(output),
+            &[],
+            &metadata,
+            Some(shell_id),
+        )
+    }
+
+    /// The item of a call whose work outlives it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_detached(
+        &mut self,
+        tool_id: &str,
+        tool: &ShellTool,
+        status: &str,
+        output: Option<&str>,
+        files: &[Value],
+        metadata: &Value,
+        native_task: Option<&str>,
+    ) -> Vec<Event> {
         self.tools.push((
             tool_id.to_owned(),
             Tool {
@@ -1128,13 +1182,43 @@ impl OcTurn {
                 started_at: tool.started_at.clone(),
             },
         ));
-        let mut metadata = json!({"shellID": shell_id});
-        if let Some(exit) = exit {
-            metadata["exit"] = json!(exit);
-        }
-        let events = self.emit_tool(tool_id, status, Some(output), &metadata, Some(shell_id));
+        let events = self.emit_tool(tool_id, status, output, files, metadata, native_task);
         self.tools.retain(|(id, _)| id != tool_id);
         self.stored(events)
+    }
+
+    /// Ends a call: its item, or the start of a background image.
+    fn complete_tool(&mut self, id: &str, content: &Value, metadata: &Value) -> Vec<Event> {
+        let output = text_of(content);
+        let files = files_of(content);
+        let job = self
+            .tool_index(id)
+            .filter(|index| self.tools[*index].1.name == "experimental_image_generate")
+            .and_then(|index| {
+                let text = |key: &str| metadata[key].as_str().map(str::to_owned);
+                Some((index, text("jobID")?, text("path")?, text("model")?))
+            });
+        let Some((index, job_id, path, model)) = job else {
+            let events = self.emit_tool(id, "completed", Some(&output), &files, metadata, None);
+            self.tools.retain(|(tool, _)| tool != id);
+            return events;
+        };
+        let tool = self.tools.remove(index).1;
+        self.image_launches.push(ImageLaunch {
+            job_id,
+            tool_id: id.to_owned(),
+            tool: ShellTool {
+                name: tool.name,
+                input: tool.input,
+                started_at: tool.started_at,
+            },
+            path,
+            model,
+            output,
+            metadata: metadata.clone(),
+            files,
+        });
+        Vec::new()
     }
 
     /// The call of a tool still open, for the shell it leaves running.
@@ -1385,28 +1469,18 @@ impl OcTurn {
                         started_at: now_iso(),
                     },
                 ));
-                events.extend(self.emit_tool(&id, "running", None, &Value::Null, None));
+                events.extend(self.emit_tool(&id, "running", None, &[], &Value::Null, None));
             }
             "session.tool.called" => {
                 let id = data["id"].as_str().unwrap_or_default().to_owned();
                 if let Some(index) = self.tool_index(&id) {
                     self.tools[index].1.input = data["input"].clone();
                 }
-                events.extend(self.emit_tool(&id, "running", None, &Value::Null, None));
+                events.extend(self.emit_tool(&id, "running", None, &[], &Value::Null, None));
             }
             "session.tool.success" => {
                 let id = data["id"].as_str().unwrap_or_default().to_owned();
-                let output = text_of(&data["content"]);
-                events.extend(self.emit_tool(
-                    &id,
-                    "completed",
-                    Some(&output),
-                    &data["metadata"],
-                    None,
-                ));
-                if let Some(index) = self.tool_index(&id) {
-                    self.tools.remove(index);
-                }
+                events.extend(self.complete_tool(&id, &data["content"], &data["metadata"]));
             }
             "session.tool.failed" => {
                 let id = data["id"].as_str().unwrap_or_default().to_owned();
@@ -1420,6 +1494,7 @@ impl OcTurn {
                     &id,
                     status,
                     message.as_deref(),
+                    &[],
                     &data["metadata"],
                     None,
                 ));
@@ -1591,15 +1666,14 @@ impl OcTurn {
         {
             self.tools[index].1.input = state["input"].clone();
         }
-        let (status, output) = match state["status"].as_str() {
-            Some("completed") => ("completed", Some(text_of(&state["content"]))),
-            Some("error") => (
-                "failed",
-                state["error"]["message"].as_str().map(str::to_owned),
-            ),
-            _ => return self.emit_tool(&id, "running", None, &Value::Null, None),
+        let message = match state["status"].as_str() {
+            Some("completed") => {
+                return self.complete_tool(&id, &state["content"], &state["metadata"]);
+            }
+            Some("error") => state["error"]["message"].as_str(),
+            _ => return self.emit_tool(&id, "running", None, &[], &Value::Null, None),
         };
-        let events = self.emit_tool(&id, status, output.as_deref(), &state["metadata"], None);
+        let events = self.emit_tool(&id, "failed", message, &[], &state["metadata"], None);
         self.tools.retain(|(tool, _)| *tool != id);
         events
     }
@@ -1660,7 +1734,7 @@ impl OcTurn {
         };
         let ids: Vec<String> = self.tools.iter().map(|(id, _)| id.clone()).collect();
         for id in ids {
-            events.extend(self.emit_tool(&id, tool_status, None, &Value::Null, None));
+            events.extend(self.emit_tool(&id, tool_status, None, &[], &Value::Null, None));
         }
         self.tools.clear();
         self.stored(events)

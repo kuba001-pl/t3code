@@ -36,16 +36,15 @@ pub const CLIENT_NAME: &str = "T3 Code";
 /// The T3 Code version the TS server reports in `clientInfo`.
 pub const CLIENT_VERSION: &str = "0.1.15";
 
-/// `CodexProviderCapabilitiesV2`, reduced to what this port implements: subagent threads cannot
-/// be forked yet.
+/// `CodexProviderCapabilitiesV2`.
 pub fn capabilities() -> Value {
     json!({
         "sessions": {"supportsMultipleProviderThreadsPerSession": true, "supportsModelSwitchInSession": true,
             "supportsProviderSwitchingViaHandoff": true, "supportsRuntimeModeSwitchInSession": true,
             "pendingRequestsSurviveRestart": false},
-        "threads": {"canCreateEmptyThread": true, "canReadThreadSnapshot": false, "canRollbackThread": true,
+        "threads": {"canCreateEmptyThread": true, "canReadThreadSnapshot": true, "canRollbackThread": true,
             "canForkThread": true, "canForkFromTurn": true, "canForkWhileSourceRunning": true,
-            "canForkFromSubagentThread": false, "exposesNativeThreadId": true},
+            "canForkFromSubagentThread": true, "exposesNativeThreadId": true},
         "turns": {"exposesNativeTurnId": true, "emitsTurnStarted": true, "emitsTurnCompleted": true,
             "supportsInterrupt": true, "supportsNativeResume": true, "supportsActiveSteering": true,
             "activeSteeringDuringCompaction": true, "supportsSteeringByInterruptRestart": true,
@@ -53,7 +52,7 @@ pub fn capabilities() -> Value {
         "streaming": {"streamsAssistantText": true, "streamsReasoning": true, "streamsToolOutput": true,
             "streamsPlanText": true, "emitsMessageCompleted": true},
         "tools": {"exposesToolItemIds": true, "emitsToolStarted": true, "emitsToolCompleted": true,
-            "emitsToolOutput": true, "supportsMcpTools": true, "supportsDynamicToolCallbacks": false},
+            "emitsToolOutput": true, "supportsMcpTools": true, "supportsDynamicToolCallbacks": true},
         "approvals": {"supportsCommandApproval": true, "supportsFileReadApproval": true,
             "supportsFileChangeApproval": true, "supportsApplyPatchApproval": true,
             "approvalsHaveNativeRequestIds": true, "approvalCallbacksAreLiveOnly": true,
@@ -62,14 +61,14 @@ pub fn capabilities() -> Value {
             "supportsStructuredQuestions": true, "planDeltasHaveItemIds": true},
         "subagents": {"supportsSubagents": true, "exposesSubagentThreadIds": true,
             "emitsSubagentLifecycle": true, "canWaitForSubagents": true, "canCloseSubagents": true,
-            "canForkSubagentThread": false},
+            "canForkSubagentThread": true},
         "context": {"acceptsSystemContext": true, "acceptsDeveloperContext": true,
             "acceptsSyntheticUserContext": true, "canGenerateSummaries": true,
             "canConsumeHandoffSummaries": true, "supportsDeltaHandoff": true,
             "supportsFullThreadHandoff": true, "maxRecommendedHandoffChars": null},
         "checkpointing": {"appCanCheckpointFilesystem": true, "supportsNestedCheckpointScopes": true,
             "providerCanRollbackConversation": true, "providerRollbackReturnsSnapshot": true,
-            "providerCanReadConversationSnapshot": false},
+            "providerCanReadConversationSnapshot": true},
         "identity": {"nativeThreadIds": "strong", "nativeTurnIds": "strong", "nativeItemIds": "strong",
             "nativeRequestIds": "strong"},
         "runtimePolicy": {"enforcement": "native"},
@@ -342,6 +341,8 @@ pub(super) struct Loaded {
     /// The user's MCP servers a load configured.
     pub(super) servers: HashSet<String>,
     pub(super) compaction: bool,
+    /// What the loading run asked for (`providerThreadLoadKey`); empty until a run loads it.
+    pub(super) key: String,
 }
 
 pub(super) struct SettledTurn {
@@ -1157,6 +1158,9 @@ pub(crate) async fn open_session(
     let weak_providers = Arc::downgrade(providers);
     let instance = instance_id.to_owned();
     tokio::spawn(async move {
+        let mut released = Vec::new();
+        let mut running = Vec::new();
+        let mut released_at = String::new();
         loop {
             let message = tokio::select! {
                 biased;
@@ -1235,7 +1239,17 @@ pub(crate) async fn open_session(
                 }
             }
             if matches!(message, Inbound::Exited) {
-                for (_, route) in lock(&session.routes).drain() {
+                released_at = now_iso();
+                if let Some(providers) = weak_providers.upgrade() {
+                    let bound = lock(&session.bound).clone();
+                    let id = &session.provider_session_id;
+                    released = super::released_work(providers.engine(), bound, id, true).await;
+                }
+                running = lock(&session.routes)
+                    .drain()
+                    .map(|(_, route)| route)
+                    .collect();
+                for route in &running {
                     let _ = route.send(Inbound::Exited);
                 }
                 // Credentials end with the process that held them.
@@ -1296,10 +1310,11 @@ pub(crate) async fn open_session(
             if providers.closing.load(Ordering::SeqCst) {
                 return;
             }
-            let message = format!(
-                "The provider event stream closed unexpectedly: the {}",
-                session.client.exit_reason().await
-            );
+            // Its runs settle first.
+            for route in running {
+                let _ = tokio::time::timeout(Duration::from_secs(10), route.closed()).await;
+            }
+            let message = exit_message(&session.client).await;
             let now = now_iso();
             let payload = {
                 let mut payload = lock(&session.payload);
@@ -1317,11 +1332,25 @@ pub(crate) async fn open_session(
                         .instance(Some(&instance))
                 })
                 .collect();
-            let _ = write_by_thread(providers.engine(), events).await;
+            // A session that took its place already told its threads.
+            let sessions = providers.codex.by_instance.lock().await;
+            if !sessions.contains_key(&instance) {
+                let _ = write_by_thread(providers.engine(), events).await;
+            }
+            drop(sessions);
+            super::end_released(providers.engine(), released, released_at).await;
         }
     });
     sessions.insert(instance_id.to_owned(), session.clone());
     Ok(session)
+}
+
+/// Why the app-server's connection closed, as its runs and session show it.
+pub(super) async fn exit_message(client: &AcpClient) -> String {
+    format!(
+        "The provider event stream closed unexpectedly: the {}",
+        client.exit_reason().await
+    )
 }
 
 /// The base `thread/start`/`thread/resume` config (`codexThreadRuntimeParams`).

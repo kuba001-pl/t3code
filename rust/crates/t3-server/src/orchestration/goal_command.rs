@@ -38,11 +38,12 @@ pub fn native(
     attachments: usize,
 ) -> Option<GoalCommand> {
     let command = parse(text, attachments)?;
-    matches!(
-        instance_driver(settings, instance).as_str(),
-        "codex" | "claudeAgent"
-    )
-    .then_some(command)
+    let runs_goals = match instance_driver(settings, instance).as_str() {
+        "codex" | "claudeAgent" => true,
+        "opencode" => crate::provider::opencode1_server::runs_goals(instance),
+        _ => false,
+    };
+    runs_goals.then_some(command)
 }
 
 /// `ensureGoalCommandSupported`: an unsupported control would become a new objective.

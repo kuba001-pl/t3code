@@ -168,6 +168,18 @@ impl Conn {
             .await
     }
 
+    /// A file as OpenCode reads it from a location.
+    pub(super) async fn read_file(&self, directory: &str, file: &str) -> Option<Vec<u8>> {
+        let file: String = url::form_urlencoded::byte_serialize(file.as_bytes()).collect();
+        let path = format!("/api/fs/read/{}", file.replace('+', "%20"));
+        let mut request = self.http.get(self.endpoint(&path, &location(directory)));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let response = request.send().await.ok()?.error_for_status().ok()?;
+        Some(response.bytes().await.ok()?.to_vec())
+    }
+
     /// `GET /api/event`: each server-sent event's JSON, until the stream ends.
     pub async fn subscribe(&self) -> Result<mpsc::UnboundedReceiver<Value>, HttpError> {
         let mut request = self

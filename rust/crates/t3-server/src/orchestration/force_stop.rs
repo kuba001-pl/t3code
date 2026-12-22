@@ -421,7 +421,7 @@ fn settle_interrupted_run(
 
 /// `endNativeSubagentTrees`: native subagents that died with their process, with the turns their
 /// child threads show and the subagents those started.
-fn end_native_subagents(
+pub(super) fn end_native_subagents(
     connection: &Connection,
     events: &mut Vec<Event>,
     dying: Vec<String>,

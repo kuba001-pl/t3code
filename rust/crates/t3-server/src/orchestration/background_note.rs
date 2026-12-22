@@ -210,32 +210,16 @@ pub fn lost_work(
     if tasks.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let mut lost = LostWork::load(connection, thread_id)?;
-    lost.work.push((
-        provider_thread_id.to_owned(),
-        tasks.iter().map(cancelled_roster_task_work).collect(),
-    ));
-    let Some(run_id) = latest_started_run(&lost.runs, provider_thread_id)
-        .and_then(|run| str_field(run, "id"))
-        .map(str::to_owned)
-    else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    let mut events = lost.note_events(thread_id, &crate::time::now_iso());
-    for event in &mut events {
-        event.cleanup = false;
-    }
-    let effect = Effect {
-        id: format!("effect:restart-continuation:{run_id}"),
-        command_id: format!("command:provider-exit-continuation:{run_id}"),
-        thread_id: thread_id.to_owned(),
-        request: json!({
-            "type": "provider-runtime.continue",
-            "sourceRunId": run_id,
-            "cause": "provider_exit",
-        }),
-    };
-    Ok((events, vec![effect]))
+    let work = tasks
+        .iter()
+        .map(|task| {
+            (
+                provider_thread_id.to_owned(),
+                cancelled_roster_task_work(task),
+            )
+        })
+        .collect();
+    Ok(LostWork::load(connection, thread_id)?.wake(thread_id, work))
 }
 
 /// The background work a reconcile cut on one thread, by the provider thread that awaited it
@@ -315,6 +299,46 @@ impl LostWork {
             Some((_, entries)) => entries.push(work),
             None => self.work.push((provider_thread_id, vec![work])),
         }
+    }
+
+    pub fn runs(&self) -> &[Value] {
+        &self.runs
+    }
+
+    /// Notes `work`, each with the provider thread that awaited it, and wakes the runs that
+    /// started it.
+    pub fn wake(
+        &mut self,
+        thread_id: &str,
+        work: Vec<(String, Value)>,
+    ) -> (Vec<Event>, Vec<Effect>) {
+        for (provider_thread_id, work) in work {
+            match self
+                .work
+                .iter_mut()
+                .find(|(id, _)| *id == provider_thread_id)
+            {
+                Some((_, all)) => all.push(work),
+                None => self.work.push((provider_thread_id, vec![work])),
+            }
+        }
+        let mut events = self.note_events(thread_id, &crate::time::now_iso());
+        let mut effects = Vec::new();
+        for event in &mut events {
+            event.cleanup = false;
+            let run_id = str_field(&event.payload, "runId").unwrap_or_default();
+            effects.push(Effect {
+                id: format!("effect:restart-continuation:{run_id}"),
+                command_id: format!("command:provider-exit-continuation:{run_id}"),
+                thread_id: thread_id.to_owned(),
+                request: json!({
+                    "type": "provider-runtime.continue",
+                    "sourceRunId": run_id,
+                    "cause": "provider_exit",
+                }),
+            });
+        }
+        (events, effects)
     }
 
     /// `recordCancelledBackgroundItem`.

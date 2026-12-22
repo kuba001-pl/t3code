@@ -46,6 +46,13 @@ pub fn is_known_v2(instance_id: &str) -> bool {
     lock(found_v2()).contains_key(instance_id)
 }
 
+/// Whether the instance's server runs `/goal` itself.
+pub fn runs_goals(instance_id: &str) -> bool {
+    lock(found_v2())
+        .get(instance_id)
+        .is_some_and(|found| adapter::has_native_goals(&found.version))
+}
+
 /// `getCapabilities`: what the instance's adapter declares before a session negotiates its own.
 pub fn capabilities(instance_id: &str) -> Value {
     match lock(found_v2()).get(instance_id) {

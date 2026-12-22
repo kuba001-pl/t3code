@@ -29,6 +29,7 @@ pub mod handoff_turn;
 pub mod ids;
 pub mod link_request;
 pub mod live;
+pub mod lost_runtime;
 pub mod mcp_tools;
 pub mod mutations;
 pub mod notification;

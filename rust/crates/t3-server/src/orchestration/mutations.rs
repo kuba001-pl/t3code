@@ -551,21 +551,24 @@ pub fn unsettled_capture(connection: &Connection, thread_id: &str) -> Result<boo
         .map_err(sql)
 }
 
+/// `refuseMovedThread`.
+pub fn refuse_moved(thread: &Value) -> Result<(), Refusal> {
+    let label = str_field(&thread["handoff"], "label").unwrap_or_default();
+    match str_field(&thread["handoff"], "state") {
+        Some("departed") => refuse(format!("This thread moved to {label}. Continue it there.")),
+        Some("departing") => refuse(format!("This thread is moving to {label}.")),
+        _ => Ok(()),
+    }
+}
+
 /// `thread.workspace.move`'s checks; the answer is whether the thread's folder changes.
 fn check_workspace_move(
     connection: &Connection,
     cmd: &Cmd<'_>,
     thread: &Value,
 ) -> Result<bool, Refusal> {
+    refuse_moved(thread)?;
     let handoff = &thread["handoff"];
-    let label = str_field(handoff, "label").unwrap_or_default();
-    match str_field(handoff, "state") {
-        Some("departed") => {
-            return refuse(format!("This thread moved to {label}. Continue it there."));
-        }
-        Some("departing") => return refuse(format!("This thread is moving to {label}.")),
-        _ => {}
-    }
     let worktree = or_null(thread, "worktreePath");
     if thread["projectId"] != or_null(cmd.value, "expectedProjectId")
         || worktree != or_null(cmd.value, "expectedWorktreePath")
@@ -1231,13 +1234,20 @@ pub fn decide_thread_mutation_with(
     }
     let detaching = match cmd.kind {
         "thread.archive" | "thread.settle" => true,
-        // Agent sessions cannot switch runtime mode in place.
-        "thread.runtime-mode.set" => true,
         // A repaired project folder keeps the thread's path, but its sessions run in the old one.
         "thread.workspace.move" => true,
         _ => workspace_changed || tool_overrides_changed,
     };
-    let sessions = if detaching {
+    let sessions = if cmd.kind == "thread.runtime-mode.set" {
+        // A session that takes a new mode with its next turn stays open.
+        live_sessions(connection, tid)?
+            .into_iter()
+            .filter(|session| {
+                session["capabilities"]["sessions"]["supportsRuntimeModeSwitchInSession"]
+                    != json!(true)
+            })
+            .collect()
+    } else if detaching {
         live_sessions(connection, tid)?
     } else {
         selection_sessions

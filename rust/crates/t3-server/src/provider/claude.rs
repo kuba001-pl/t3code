@@ -1972,6 +1972,7 @@ pub(crate) async fn start_turn(
     } else {
         turn.subagents.wake.start_user_turn();
     }
+    turn.outcome.overage_model = providers.status.claude_overage_model(&instance_id);
     turn.outcome.compact_command =
         start.attachments.is_empty() && start.raw_text.trim().to_lowercase() == "/compact";
     turn.outcome.signed_out = {
@@ -2165,6 +2166,15 @@ impl ClaudeSession {
             && let Some(mode) = frame["permissionMode"].as_str()
         {
             *lock(&self.mode) = Some(mode.to_owned());
+        }
+        if frame["type"] == "rate_limit_event" {
+            let instance = &self.payload["providerInstanceId"];
+            let instance = instance.as_str().unwrap_or_default();
+            let overage = providers.status.claude_overage_model(instance);
+            let info = &frame["rate_limit_info"];
+            if let Some(window) = super::claude_usage::reported(info, overage.as_deref()) {
+                providers.status.apply_usage(instance, vec![window]);
+            }
         }
         if frame["type"] == "result" {
             if let Some((input, output)) = self.record_result(providers, &frame) {

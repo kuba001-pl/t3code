@@ -237,6 +237,10 @@ impl Starting {
             Err(error) => error,
         };
         eprintln!("provider: codex turn not started: {}", error.detail());
+        // `forgetProviderThreadLoaded`: the next run loads the thread again.
+        if let Some(load) = lock(&self.session.loaded).get_mut(&native) {
+            load.key.clear();
+        }
         let message = error.text(&self.client()).await;
         let events = self.session.end_restart_load(&native, true).await;
         self.keep_goal(events).await;
@@ -474,7 +478,9 @@ impl Starting {
         let mut turn = CodexTurn::new(self.context(&native_turn));
         let mut opened = turn.started_event();
         opened.payload["nativeTurnRef"] = Value::Null;
-        let mut closed = opened.clone();
+        let mut closed = turn.started_event();
+        closed.payload["nativeTurnRef"] = Value::Null;
+        closed.payload["startedAt"] = opened.payload["startedAt"].clone();
         closed.payload["status"] = json!("completed");
         closed.payload["completedAt"] = closed.payload["startedAt"].clone();
         let mut events = vec![opened];
@@ -629,6 +635,9 @@ impl Starting {
             .resume_thread(&self.native, params, codex_config, compaction)
             .await
             .map_err(|error| Refused::Request("thread/resume", error))?;
+        if let Some(load) = lock(&session.loaded).get_mut(&self.native) {
+            load.key = load_key(&self.start);
+        }
         Ok(())
     }
 
@@ -761,6 +770,7 @@ pub(crate) async fn start_turn(
         .await?;
     }
     let (route_tx, route) = mpsc::unbounded_channel();
+    let load_key = load_key(&start);
     // A fork's first run forks the source's Codex thread (`loadProviderThread`).
     let mut forked = None;
     if recorded.is_none()
@@ -769,7 +779,7 @@ pub(crate) async fn start_turn(
         let attempt = if fork.eligible {
             Some(
                 fork_native_thread(
-                    &client,
+                    &session,
                     &start,
                     &fork,
                     &model,
@@ -810,7 +820,13 @@ pub(crate) async fn start_turn(
             .as_ref()
             .map(|(_, native)| native.clone())
             .unwrap_or_default(),
-        Some(native) if lock(&session.loaded).contains_key(&native) => native,
+        Some(native)
+            if lock(&session.loaded)
+                .get(&native)
+                .is_some_and(|load| load.key == load_key) =>
+        {
+            native
+        }
         Some(native) => {
             let codex_config = config_read(&client, &json!(start.cwd)).await;
             let mut params = json!({
@@ -909,6 +925,9 @@ pub(crate) async fn start_turn(
             native
         }
     };
+    if let Some(load) = lock(&session.loaded).get_mut(&native_thread_id) {
+        load.key.clone_from(&load_key);
+    }
     lock(&session.routes).insert(native_thread_id.clone(), route_tx);
     *lock(&session.thread_turns)
         .entry(start.thread_id.clone())
@@ -1010,7 +1029,7 @@ pub(crate) async fn start_turn(
 
 /// `CodexAdapterV2.forkThread`: the forked Codex thread's id.
 async fn fork_native_thread(
-    client: &AcpClient,
+    session: &CodexSession,
     start: &RunStartContext,
     fork: &super::native_fork::NativeFork,
     model: &str,
@@ -1030,6 +1049,7 @@ async fn fork_native_thread(
         source_provider_turns: &fork.source_provider_turns,
         provider_turn_id: fork.provider_turn_id.as_deref(),
     })?;
+    let client = &session.client();
     let codex_config = config_read(client, &json!(start.cwd)).await;
     let mut params = json!({"threadId": source_native, "excludeTurns": true});
     if let Some(last_turn) = last_turn {
@@ -1051,9 +1071,31 @@ async fn fork_native_thread(
         fork.provider_turn_id.as_deref(),
     )
     .await?;
-    str_field(&thread, "id")
-        .map(str::to_owned)
-        .ok_or_else(|| failed("Codex thread/fork returned no thread id."))
+    let native = str_field(&thread, "id")
+        .ok_or_else(|| failed("Codex thread/fork returned no thread id."))?;
+    session.record_load(native, &codex_config, compaction);
+    Ok(native.to_owned())
+}
+
+/// `providerThreadLoadKey`: a loaded thread loads again when any of these changed. Effort goes with
+/// each turn instead.
+fn load_key(start: &RunStartContext) -> String {
+    let mut selection = start.run["modelSelection"].clone();
+    if let Some(options) = selection.get_mut("options").and_then(Value::as_array_mut) {
+        options.retain(|option| option["id"] != "reasoningEffort");
+        if options.is_empty()
+            && let Some(selection) = selection.as_object_mut()
+        {
+            selection.remove("options");
+        }
+    }
+    json!([
+        selection,
+        start.runtime_mode,
+        start.interaction_mode,
+        start.cwd
+    ])
+    .to_string()
 }
 
 const THREAD_IN_USE: &str = "This conversation is open in another Codex client, such as the Codex app, the Codex CLI, or an IDE extension. Codex lets one client write to a conversation at a time. Quit that client, then send your message again.";

@@ -46,6 +46,7 @@ mod claude_subagents;
 mod claude_tasks;
 mod claude_tools;
 mod claude_transcripts;
+mod claude_usage;
 mod claude_wake;
 mod claude_workflows;
 pub mod codex;
@@ -86,6 +87,7 @@ pub mod opencode1;
 pub mod opencode1_server;
 mod opencode1_state;
 pub mod opencode_adapter;
+mod opencode_goals;
 pub mod opencode_graph;
 mod opencode_runs;
 pub mod opencode_server;
@@ -129,6 +131,7 @@ use self::acp_adapter::{AcpTurn, PendingRequest, TurnContext};
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::commands::{self, canonical_provider_thread, checkpoint_capture_effect};
 use crate::orchestration::engine::{Engine, Published};
+use crate::orchestration::lost_runtime::{self, Released};
 use crate::orchestration::sink::{Effect, Event, read_payload};
 use crate::orchestration::start_note;
 use crate::orchestration::{ids, or_null, parse_payload, str_field};
@@ -2641,6 +2644,9 @@ impl Providers {
     /// unloaded from it. Nothing is recorded for the detached thread. Archiving or deleting the
     /// thread also revokes its MCP credential (`revokeMcpCredential`).
     pub async fn detach(&self, thread_id: &str, provider_session_id: &str, revoke_mcp: bool) {
+        let released_at = now_iso();
+        let threads = vec![thread_id.to_owned()];
+        let released = released_work(&self.engine, threads, provider_session_id, false).await;
         if !self
             .codex
             .detach(provider_session_id, thread_id, revoke_mcp)
@@ -2665,6 +2671,7 @@ impl Providers {
                 }
             }
         }
+        end_released(&self.engine, released, released_at).await;
         if revoke_mcp {
             self.mcp.clear(thread_id, None);
         }
@@ -3206,6 +3213,36 @@ pub(crate) async fn failed_start_terminal_with(
     started: &Started,
     message: &str,
 ) -> Vec<Event> {
+    failure_terminal(engine, started, "provider_error", message, Vec::new()).await
+}
+
+/// The failed terminal of a run whose provider process is gone, with the work it left open.
+pub(crate) async fn lost_terminal(engine: &Engine, started: &Started, message: &str) -> Vec<Event> {
+    let run = started.run.clone();
+    let open = engine
+        .read(move |connection| Ok(lost_runtime::run_events(connection, &run, &now_iso())))
+        .await;
+    let open = match open {
+        Ok(Ok(events)) => events,
+        Ok(Err(refusal)) => {
+            eprintln!("provider: lost work not read: {}", refusal.0);
+            Vec::new()
+        }
+        Err(error) => {
+            eprintln!("provider: lost work not read: {error}");
+            Vec::new()
+        }
+    };
+    failure_terminal(engine, started, "unknown", message, open).await
+}
+
+async fn failure_terminal(
+    engine: &Engine,
+    started: &Started,
+    class: &str,
+    message: &str,
+    open: Vec<Event>,
+) -> Vec<Event> {
     let attempt_id = str_field(&started.attempt, "id").unwrap_or_default();
     let failed_turn_id = ids::provider_turn(&started.driver, &format!("failed:{attempt_id}"));
     let now = now_iso();
@@ -3232,13 +3269,58 @@ pub(crate) async fn failed_start_terminal_with(
             "completedAt": now,
             "updatedAt": now,
             "type": "error",
-            "failure": {"class": "provider_error", "code": null, "message": message,
+            "failure": {"class": class, "code": null, "message": message,
                 "retryable": null},
         }),
     ));
-    let mut events = finalize(engine, started, "failed", Vec::new()).await;
-    events.insert(1, item);
+    let after_attempt = open.len() + 1;
+    let mut events = finalize(engine, started, "failed", open).await;
+    events.insert(after_attempt, item);
     events
+}
+
+/// The background work of a session's threads, read as the session goes away.
+pub(crate) async fn released_work(
+    engine: &Engine,
+    thread_ids: Vec<String>,
+    provider_session_id: &str,
+    exited: bool,
+) -> Vec<Released> {
+    let session = provider_session_id.to_owned();
+    let released = engine
+        .read(move |connection| {
+            Ok(lost_runtime::released(
+                connection,
+                &thread_ids,
+                &session,
+                exited,
+            ))
+        })
+        .await;
+    match released {
+        Ok(Ok(released)) => released,
+        Ok(Err(refusal)) => {
+            eprintln!("provider: released work not read: {}", refusal.0);
+            Vec::new()
+        }
+        Err(error) => {
+            eprintln!("provider: released work not read: {error}");
+            Vec::new()
+        }
+    }
+}
+
+/// Ends what each released thread still shows as running.
+pub(crate) async fn end_released(engine: &Engine, released: Vec<Released>, released_at: String) {
+    for thread in released {
+        let at = released_at.clone();
+        let write = engine.write_decided(move |connection| {
+            lost_runtime::released_events(connection, &thread, &at)
+        });
+        if let Err(error) = write.await {
+            eprintln!("provider: released work not ended: {error:?}");
+        }
+    }
 }
 
 /// Resolves once the run records its settled checkpoint. Subscribes before it is awaited, so a
@@ -4054,6 +4136,18 @@ pub(crate) async fn finalize(
     status: &str,
     terminal: Vec<Event>,
 ) -> Vec<Event> {
+    finalize_with_reason(engine, started, status, terminal, None).await
+}
+
+/// `finalize`, for a provider that says why it stopped the turn. A person's Stop has its own
+/// reason, which wins.
+pub(crate) async fn finalize_with_reason(
+    engine: &Engine,
+    started: &Started,
+    status: &str,
+    terminal: Vec<Event>,
+    provider_reason: Option<String>,
+) -> Vec<Event> {
     let mut events = terminal;
     let run_status = status;
     let settled_at = now_iso();
@@ -4082,7 +4176,8 @@ pub(crate) async fn finalize(
             })
             .await
             .ok()
-            .flatten();
+            .flatten()
+            .or(provider_reason);
         events.push(started.tag(Event::new(
             &started.thread_id,
             "turn-item.updated",

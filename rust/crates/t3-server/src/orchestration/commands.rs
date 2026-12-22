@@ -1474,6 +1474,8 @@ pub fn decide_message_dispatch(
         }
     }
     let thread = thread(connection, thread_id)?;
+    super::pr_watch::refuse_native_subagent(&thread)?;
+    super::mutations::refuse_moved(&thread)?;
     if let Some(run) = active_or_capturing_run(connection, thread_id)? {
         return match super::steer::route(connection, command, &run, settings)? {
             super::steer::Route::Queue {
