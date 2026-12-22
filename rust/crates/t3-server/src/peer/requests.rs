@@ -20,7 +20,10 @@ use crate::workspace::wire;
 
 /// Locks by key. A key is active from the first wait on it until its last holder is done.
 #[derive(Default)]
-struct KeyedLock(Mutex<HashMap<String, (usize, Arc<tokio::sync::Mutex<()>>)>>);
+struct KeyedLock(Mutex<HashMap<String, Waited>>);
+
+/// How many hold or wait for a key, and its lock.
+type Waited = (usize, Arc<tokio::sync::Mutex<()>>);
 
 struct Held {
     lock: &'static KeyedLock,

@@ -2,6 +2,7 @@
 //! in (`AgentSessionScanner.ts`). Everything here blocks: call it off the async threads.
 
 use std::cell::Cell;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -1016,9 +1017,9 @@ impl<'a> Scanner<'a> {
     fn projects_of(&self, folders: Vec<String>) -> HashMap<String, Option<Project>> {
         let mut stats: HashMap<String, Option<Metadata>> = HashMap::new();
         for folder in folders {
-            if !stats.contains_key(&folder) {
-                let found = self.project_directory(&folder);
-                stats.insert(folder, found);
+            if let Entry::Vacant(slot) = stats.entry(folder) {
+                let found = self.project_directory(slot.key());
+                slot.insert(found);
             }
         }
         let known: Vec<String> = stats

@@ -1620,7 +1620,7 @@ async fn run_reserved(
         None => str_field(&active, "prompt").unwrap_or_default().to_owned(),
     };
     let dispatched = dispatch_run(state, &active, &prompt, &command_id, &message_id).await;
-    if let Some(hook) = hook.as_deref_mut() {
+    if let Some(hook) = hook {
         hook.dispatched = dispatched.is_ok();
     }
     let completed_at = now_ms();

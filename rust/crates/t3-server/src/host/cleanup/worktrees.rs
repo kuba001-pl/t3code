@@ -659,7 +659,7 @@ impl<'a> Sweep<'a> {
             let pull_request = status_pr::commit_pull_request(&settings, worktree, head)
                 .await
                 .map_err(|error| match error {
-                    CommitLookupError::Git(error) => Fault::from(error),
+                    CommitLookupError::Git(error) => Fault::from(*error),
                     CommitLookupError::Provider(message) => Fault(first_line(&message).to_owned()),
                 })?;
             let branch = pull_request

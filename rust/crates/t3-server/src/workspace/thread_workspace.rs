@@ -175,12 +175,11 @@ async fn move_locked(
     {
         return Err(Failure::new("This thread cannot change workspace."));
     }
-    match move_blocker(state, thread_id, false)
+    let blocker = move_blocker(state, thread_id, false)
         .await
-        .map_err(|()| Failure::new("Could not read the thread's activity."))?
-    {
-        Some(blocker) => return Err(Failure::new(blocker.message())),
-        None => {}
+        .map_err(|()| Failure::new("Could not read the thread's activity."))?;
+    if let Some(blocker) = blocker {
+        return Err(Failure::new(blocker.message()));
     }
     let kind = text(target, "type");
     let project_id = match kind {

@@ -290,11 +290,11 @@ fn migrate_provider_display_names(settings: &mut Map<String, Value>) {
 pub struct SettingsError {
     pub operation: &'static str,
     pub provider_instance_id: Option<String>,
-    pub cause: Option<String>,
+    pub cause: Option<Box<str>>,
     /// The policy's refusal: the locked setting, or the provider's label, and who manages it.
     pub managed_setting: Option<String>,
     pub provider_label: Option<String>,
-    pub managed_by: Option<String>,
+    pub managed_by: Option<Box<str>>,
 }
 
 impl SettingsError {
@@ -323,7 +323,7 @@ impl SettingsError {
             },
         };
         Self {
-            managed_by: Some(organization.to_owned()),
+            managed_by: Some(organization.into()),
             ..refused
         }
     }
@@ -342,9 +342,9 @@ impl SettingsError {
             error["cause"] = json!({"name": "Error", "message": cause});
         }
         for (key, value) in [
-            ("managedSetting", &self.managed_setting),
-            ("providerLabel", &self.provider_label),
-            ("managedBy", &self.managed_by),
+            ("managedSetting", self.managed_setting.as_deref()),
+            ("providerLabel", self.provider_label.as_deref()),
+            ("managedBy", self.managed_by.as_deref()),
         ] {
             if let Some(value) = value {
                 error[key] = json!(value);
@@ -568,7 +568,7 @@ impl SettingsStore {
             return Ok(settings);
         }
         let rows = read_legacy_project_rows(database).map_err(|error| SettingsError {
-            cause: Some(error.to_string()),
+            cause: Some(error.to_string().into()),
             ..SettingsError::new("read-project-settings")
         })?;
         if fold_legacy_project_settings(&mut settings, &stored, &rows) {
@@ -658,7 +658,7 @@ impl SettingsStore {
             serde_json::to_string_pretty(&stripped).expect("settings encode")
         );
         write_atomically(&self.path, &text).map_err(|error| SettingsError {
-            cause: Some(error.to_string()),
+            cause: Some(error.to_string().into()),
             ..SettingsError::new("write-file")
         })
     }
@@ -670,13 +670,13 @@ impl SettingsStore {
                 Ok(Value::Object(map)) => Ok(map),
                 Ok(_) => Ok(Map::new()),
                 Err(error) => Err(SettingsError {
-                    cause: Some(error.to_string()),
+                    cause: Some(error.to_string().into()),
                     ..SettingsError::new("read-file")
                 }),
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
             Err(error) => Err(SettingsError {
-                cause: Some(error.to_string()),
+                cause: Some(error.to_string().into()),
                 ..SettingsError::new("read-file")
             }),
         }
@@ -763,7 +763,7 @@ impl SettingsStore {
                 continue;
             };
             return Err(SettingsError {
-                cause: Some(problem),
+                cause: Some(problem.into()),
                 ..SettingsError::new("write-secret-provider")
             });
         }
@@ -888,7 +888,7 @@ impl SettingsStore {
             if let Err(error) = outcome {
                 self.rollback(applied);
                 return Err(SettingsError {
-                    cause: Some(error.to_string()),
+                    cause: Some(error.to_string().into()),
                     ..SettingsError::new(if result.is_some() {
                         "write-secret"
                     } else {

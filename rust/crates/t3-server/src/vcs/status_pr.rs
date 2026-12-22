@@ -737,7 +737,7 @@ pub async fn commit_pull_request(
     }
     let remote = super::worktree::resolve_primary_remote_name(cwd)
         .await
-        .map_err(CommitLookupError::Git)?;
+        .map_err(|error| CommitLookupError::Git(Box::new(error)))?;
     // Git cannot ask a remote for the refs at a commit, so the listing is read line by line.
     let (lines, mut received) = tokio::sync::mpsc::unbounded_channel::<String>();
     let find = async {
@@ -774,7 +774,7 @@ pub async fn commit_pull_request(
         .await
     };
     let (listed, number) = tokio::join!(list, find);
-    listed.map_err(CommitLookupError::Git)?;
+    listed.map_err(|error| CommitLookupError::Git(Box::new(error)))?;
     let Some(number) = number else {
         return Ok(None);
     };
@@ -787,7 +787,7 @@ pub async fn commit_pull_request(
 
 #[derive(Debug)]
 pub enum CommitLookupError {
-    Git(driver::GitCommandError),
+    Git(Box<driver::GitCommandError>),
     Provider(String),
 }
 

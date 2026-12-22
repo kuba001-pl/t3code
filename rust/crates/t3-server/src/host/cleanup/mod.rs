@@ -5,6 +5,9 @@
 //! Task folders (one folder with a checkout of each of a project's repositories) are always kept:
 //! this server can neither remove nor recreate them.
 
+// As in `vcs`: `GitCommandError` mirrors Node's fields and only travels on failures.
+#![allow(clippy::result_large_err)]
+
 mod files;
 mod inspect;
 mod leftovers;

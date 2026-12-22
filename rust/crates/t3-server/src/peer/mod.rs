@@ -76,7 +76,7 @@ pub struct LinkError {
     pub reason: &'static str,
     pub message: String,
     pub answered_as: Option<String>,
-    pub cause: Option<Value>,
+    pub cause: Option<Box<Value>>,
 }
 
 impl LinkError {
@@ -92,7 +92,9 @@ impl LinkError {
     fn storage(cause: impl std::fmt::Display) -> Self {
         eprintln!("peer: link storage failed: {cause}");
         Self {
-            cause: Some(crate::workspace::wire::error_defect(cause.to_string())),
+            cause: Some(Box::new(crate::workspace::wire::error_defect(
+                cause.to_string(),
+            ))),
             ..Self::new(
                 "storage",
                 "Linked environments could not be read or saved here. The server log has details.",
@@ -108,7 +110,7 @@ impl LinkError {
             error["answeredAs"] = json!(label);
         }
         if let Some(cause) = &self.cause {
-            error["cause"] = cause.clone();
+            error["cause"] = Value::clone(cause);
         }
         error
     }
@@ -414,11 +416,11 @@ async fn sign_in_step(
     refusal_key: &str,
 ) -> Result<Result<Value, String>, LinkError> {
     let stopped = |cause: &str| LinkError {
-        cause: Some(crate::workspace::wire::tagged_defect(
+        cause: Some(Box::new(crate::workspace::wire::tagged_defect(
             "HttpClientError",
             cause,
             None,
-        )),
+        ))),
         ..LinkError::new(
             "unreachable",
             format!("{origin} stopped answering while linking."),
