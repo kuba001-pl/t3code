@@ -1041,6 +1041,28 @@ fn own_icon(config: &Value) -> Option<String> {
     icon_url(agent_id).filter(|_| config["source"] != "local")
 }
 
+fn untested(found: &registry::Inspection, config: &Value) -> Value {
+    json!({"installed": found.installed, "version": found.version, "status": found.status,
+        "auth": {"status": "unknown", "canLogout": false},
+        "setup": {"canInstall": false, "canAuthenticate": false},
+        "models": Configuration::default().provider_models(config, &Learned::none(), &[]),
+        "slashCommands": [], "skills": [], "message": found.message})
+}
+
+/// `checkAcpRegistryProviderReadiness`: an installed agent can run before its test session ends.
+pub(super) async fn readiness(instance: &Value, server: &ServerConfig) -> Value {
+    let found = registry::inspect(&server.base_dir, &server.caches_dir(), instance).await;
+    let mut fields = untested(&found, &instance["config"]);
+    if found.ready {
+        fields["message"] =
+            json!("Checking ACP authentication, models, and commands in the background...");
+    }
+    if let Some(url) = found.documentation_url {
+        fields["setup"]["documentationUrl"] = json!(url);
+    }
+    fields
+}
+
 pub(super) async fn probe(instance_id: &str, instance: &Value, server: &ServerConfig) -> Value {
     let caches = server.caches_dir();
     let config = &instance["config"];
@@ -1060,11 +1082,7 @@ pub(super) async fn probe(instance_id: &str, instance: &Value, server: &ServerCo
             fields
         })
     } else {
-        json!({"installed": found.installed, "version": found.version, "status": found.status,
-            "auth": {"status": "unknown", "canLogout": false},
-            "setup": {"canInstall": false, "canAuthenticate": false},
-            "models": Configuration::default().provider_models(config, &Learned::none(), &[]),
-            "slashCommands": [], "skills": [], "message": found.message})
+        untested(&found, config)
     };
     if let Some(url) = found.documentation_url {
         snapshot["setup"]["documentationUrl"] = json!(url);

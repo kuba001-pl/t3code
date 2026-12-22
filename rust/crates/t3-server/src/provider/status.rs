@@ -788,6 +788,15 @@ impl Status {
         let state = self.shared.instance(&instance_id);
         let generation = {
             let _probing = state.probing.lock().await;
+            if placeholder["driver"] == "acpRegistry"
+                && placeholder["enabled"] == true
+                && cached_snapshot(&caches, &instance_id).is_none()
+            {
+                let mut first = placeholder.clone();
+                let fields = super::status_acp::readiness(&instance, &self.config).await;
+                add_checked(&mut first, fields);
+                self.shared.write(&instance_id, &first);
+            }
             // The snapshot this probe updates: the last one written, else the pending one.
             let previous = cached_snapshot(&caches, &instance_id)
                 .filter(|cached| {
@@ -907,6 +916,15 @@ fn keep_known_latest_version(previous: &Value, probed: &mut Value) {
     }
 }
 
+/// Puts what a check found over the snapshot it started from.
+fn add_checked(snapshot: &mut Value, fields: Value) {
+    if let (Value::Object(snapshot), Value::Object(fields)) = (snapshot, fields) {
+        snapshot.shift_remove("message");
+        snapshot.extend(fields);
+        snapshot.insert("checkedAt".into(), json!(now_iso()));
+    }
+}
+
 async fn probe_instance(placeholder: Value, instance: &Value, server: &ServerConfig) -> Value {
     let config = &instance["config"];
     let driver = str_field(&placeholder, "driver")
@@ -958,13 +976,7 @@ async fn probe_instance(placeholder: Value, instance: &Value, server: &ServerCon
             "message": format!("Timed out after {}s while checking provider status.", limit.as_secs()),
         }),
     };
-    if let (Value::Object(snapshot), Value::Object(fields)) = (&mut snapshot, fields) {
-        snapshot.remove("message");
-        snapshot.extend(fields);
-        snapshot.insert("checkedAt".into(), json!(now_iso()));
-        snapshot.insert("instanceId".into(), json!(instance_id));
-        snapshot.insert("driver".into(), json!(driver));
-    }
+    add_checked(&mut snapshot, fields);
     if driver == "codex" {
         model_manifest::apply_to_codex(&mut snapshot);
     }
