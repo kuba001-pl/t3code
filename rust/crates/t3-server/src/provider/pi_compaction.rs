@@ -542,14 +542,19 @@ impl Scheduler {
             }
             None => Err(Failure::Dropped),
         };
+        if self.keep(id, attempt_id, attempt, result) {
+            session.clear_compaction().await;
+        }
+    }
+
+    /// Records how the copy went; true when it was made for work that is no longer current.
+    fn keep(&self, id: &str, attempt_id: &str, attempt: u64, result: Result<(), Failure>) -> bool {
         let mut board = lock(&self.board);
-        let current = board.entries.get_mut(id).filter(|entry| mine(entry));
+        let current = board.entries.get_mut(id);
+        let current = current.filter(|entry| entry.attempt == attempt);
         match (result, current) {
             (Ok(()), Some(entry)) => entry.ready = true,
-            (Ok(()), None) => {
-                drop(board);
-                session.clear_compaction().await;
-            }
+            (Ok(()), None) => return true,
             (Err(failure), current) => {
                 if current.is_some() {
                     board.entries.remove(id);
@@ -560,6 +565,7 @@ impl Scheduler {
                 }
             }
         }
+        false
     }
 
     async fn source(

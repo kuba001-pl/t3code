@@ -29,7 +29,6 @@ const SETTLE_PROBE_MAX_ATTEMPTS: u32 = 3;
 const SETTLE_PROBE_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// Pi refuses every prompt while it compacts.
 const COMPACTING_REJECTION: &str = "Cannot submit a prompt while compaction is in progress";
-/// Reported by T3's extension for the background compaction scheduler, never shown.
 
 pub(super) type Reply<T> = oneshot::Sender<Result<T, String>>;
 
