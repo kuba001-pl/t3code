@@ -12,6 +12,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::acp::AcpError;
+use super::acp_elicitation::Form;
 use super::acp_flavor;
 use super::acp_flavor::FlavorKind;
 use super::acp_permission::{self, Disposition};
@@ -88,13 +89,8 @@ pub struct PendingRequest {
 
 #[derive(Clone)]
 pub enum PendingKind {
-    Approval {
-        options: Vec<Value>,
-    },
-    Question {
-        fields: Vec<(String, Vec<String>)>,
-        required: Vec<String>,
-    },
+    Approval { options: Vec<Value> },
+    Question { form: Form },
 }
 
 pub struct AcpTurn {
@@ -742,7 +738,6 @@ impl AcpTurn {
             "steps": steps,
         });
         let stamped = with_plan_step_durations(&plan, state.latest.as_ref(), &now);
-        let stamped_steps = stamped["steps"].clone();
         state.latest = Some(stamped.clone());
         let completed_at = if completed { json!(now) } else { Value::Null };
         let status = if completed { "completed" } else { "running" };
@@ -790,7 +785,7 @@ impl AcpTurn {
                 "updatedAt": now,
                 "type": "todo_list",
                 "planId": plan_id,
-                "steps": stamped_steps,
+                "steps": plan["steps"],
             }),
         ));
         events
@@ -903,43 +898,8 @@ impl AcpTurn {
         transport_id: Value,
         params: &Value,
     ) -> Option<(PendingRequest, Vec<Event>)> {
-        let schema = &params["requestedSchema"];
-        let message = params["message"].as_str().unwrap_or_default();
-        let required: Vec<String> = schema["required"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|id| id.as_str().map(str::to_owned))
-            .collect();
-        let mut questions = Vec::new();
-        let mut fields = Vec::new();
-        for (id, property) in schema["properties"].as_object()? {
-            let header = non_empty(&property["title"])
-                .unwrap_or_else(|| format!("Question {}", questions.len() + 1));
-            let question =
-                non_empty(&property["description"]).unwrap_or_else(|| message.to_owned());
-            let values: Vec<String> = property["enum"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-            let mut entry = json!({"id": id, "header": header, "question": question});
-            entry["options"] = Value::Array(
-                values
-                    .iter()
-                    .map(|v| json!({"label": v.trim(), "description": v.trim(), "value": v}))
-                    .collect(),
-            );
-            if !values.is_empty() {
-                entry["allowCustomAnswer"] = json!(false);
-            }
-            if !required.contains(id) {
-                entry["required"] = json!(false);
-            }
-            questions.push(entry);
-            fields.push((id.clone(), values));
-        }
+        let form = Form::parse(params)?;
+        let questions = form.questions.clone();
         let mut events = self.close_all_text();
         let ctx = self.ctx.clone();
         let ordinal = self
@@ -997,7 +957,7 @@ impl AcpTurn {
                 request,
                 node,
                 turn_item: item,
-                kind: PendingKind::Question { fields, required },
+                kind: PendingKind::Question { form },
             },
             events,
         ))
@@ -1074,23 +1034,10 @@ pub fn answer_result(
                 None => json!({"outcome": {"outcome": "cancelled"}}),
             }
         }
-        PendingKind::Question { fields, required } => {
-            let Some(answers) = answers else {
-                return json!({"action": "cancel"});
-            };
-            let mut content = Map::new();
-            for (id, values) in fields {
-                let answer = answers.get(id).and_then(Value::as_str);
-                match answer {
-                    Some(answer) if values.is_empty() || values.iter().any(|v| v == answer) => {
-                        content.insert(id.clone(), json!(answer));
-                    }
-                    _ if required.contains(id) => return json!({"action": "decline"}),
-                    _ => {}
-                }
-            }
-            json!({"action": "accept", "content": content})
-        }
+        PendingKind::Question { form } => answers.map_or_else(
+            || json!({"action": "cancel"}),
+            |answers| form.respond(answers),
+        ),
     }
 }
 
@@ -1107,14 +1054,6 @@ fn select_option(options: &[Value], kind: &str) -> Option<String> {
         .iter()
         .find(|option| option["kind"] == kind)
         .and_then(|option| option["optionId"].as_str().map(str::to_owned))
-}
-
-fn non_empty(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned)
 }
 
 /// `acpUnnamedTextEndsInsideCode`: unnamed streaming text inside an open fence or code span keeps

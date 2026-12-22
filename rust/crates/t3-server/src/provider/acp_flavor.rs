@@ -328,10 +328,19 @@ impl McpContext {
     }
 }
 
+#[derive(Clone, Debug)]
+struct NativeBuild {
+    mode: Option<String>,
+    /// The mode options' ids and values.
+    options: Vec<(Value, Value)>,
+}
+
 /// A session's live configuration: `configOptions`, `models` and `modes` as the agent last
 /// reported them.
 #[derive(Clone, Debug, Default)]
 pub struct ConfigState {
+    /// What the agent ran in before T3 switched it to its plan mode.
+    native_build: Option<NativeBuild>,
     pub config_options: Vec<Value>,
     pub models: Option<Value>,
     pub modes: Option<Value>,
@@ -346,7 +355,23 @@ impl ConfigState {
                 .unwrap_or_default(),
             models: result.get("models").filter(|m| !m.is_null()).cloned(),
             modes: result.get("modes").filter(|m| !m.is_null()).cloned(),
+            native_build: None,
         }
+    }
+
+    /// An answer's configuration: a new session's replaces everything, another answer changes what
+    /// it names.
+    pub fn on_answer(&mut self, answer: &Value, opens: bool) {
+        let named = Self::from_setup(answer);
+        if opens {
+            *self = named;
+            return;
+        }
+        if answer["configOptions"].is_array() {
+            self.config_options = named.config_options;
+        }
+        self.models = named.models.or(self.models.take());
+        self.modes = named.modes.or(self.modes.take());
     }
 
     /// Applies a `config_option_update` / `current_mode_update` session update.
@@ -383,6 +408,20 @@ impl ConfigState {
                     .as_str()
                     .is_some_and(|id| !id.trim().is_empty())
         })
+    }
+
+    fn plan_sensitive_options(&self) -> Vec<Value> {
+        self.config_options
+            .iter()
+            .filter(|option| {
+                option["type"] == "select"
+                    && matches!(
+                        option["category"].as_str(),
+                        Some("mode" | "collaboration_mode")
+                    )
+            })
+            .cloned()
+            .collect()
     }
 
     fn mode_option(&self) -> Option<&Value> {
@@ -449,6 +488,22 @@ pub struct Selection<'a> {
     pub options: &'a [Value],
     pub runtime_mode: &'a str,
     pub plan_mode: bool,
+    /// A delegated thread may not pick a mode that could widen what its parent allows.
+    pub may_pick_mode: bool,
+    /// The model "Kiro default" stands for (`kiroDefaultModelId`).
+    pub kiro_default: &'a str,
+}
+
+/// The option T3 offers an agent's session modes under (`ACP_SESSION_MODE_OPTION_ID`).
+const SESSION_MODE_OPTION: &str = "_t3/session-mode";
+
+/// Why a session could not be configured.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigureError {
+    #[error("the agent did not accept the model")]
+    ModelRejected,
+    #[error(transparent)]
+    Acp(#[from] AcpError),
 }
 
 impl Selection<'_> {
@@ -496,14 +551,10 @@ impl Configurer<'_> {
                 json!({"sessionId": self.session_id, "configId": id, "value": other.to_string()})
             }
         };
-        let response = self
-            .client
+        self.client
             .request("session/set_config_option", params)
-            .await?;
-        if let Some(options) = response["configOptions"].as_array() {
-            super::lock(self.state).config_options = options.clone();
-        }
-        Ok(())
+            .await
+            .map(drop)
     }
 
     async fn set_model(&self, model: &str) -> Result<(), AcpError> {
@@ -576,40 +627,26 @@ impl Configurer<'_> {
         Ok(false)
     }
 
-    /// A model change on a live session.
-    pub async fn switch_model(&self, flavor: &Flavor, model: &str) -> Result<(), AcpError> {
-        match flavor.kind {
-            FlavorKind::Fx => self.apply_fx_model(flavor, model).await,
-            FlavorKind::Kiro => {
-                self.apply_kiro(&Selection {
-                    model,
-                    options: &[],
-                    runtime_mode: "",
-                    plan_mode: false,
-                })
-                .await
-            }
-            FlavorKind::Generic => {
-                if !self.apply_catalog_model(model).await? {
-                    // Nothing advertised: the agent validates the id itself.
-                    self.set_model(model).await?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// `configureSession` for a flavor.
+    /// `configureSession` for a flavor: everything the thread picked, on a new session and again
+    /// whenever a turn picks something else.
     pub async fn configure(
         &self,
         flavor: &Flavor,
         selection: &Selection<'_>,
-    ) -> Result<(), AcpError> {
+    ) -> Result<(), ConfigureError> {
         let model = selection.model.trim();
-        let mut owned: &[&str] = &[];
-        match flavor.kind {
+        let applied = match flavor.kind {
+            FlavorKind::Fx => self.apply_fx_model(flavor, model).await,
+            FlavorKind::Kiro => self.apply_kiro(selection).await,
+            FlavorKind::Generic if matches!(model, "" | "default" | "auto") => Ok(()),
+            FlavorKind::Generic => self.apply_catalog_model(model).await.map(drop),
+        };
+        applied.map_err(|error| match error {
+            AcpError::Rpc { code: -32602, .. } => ConfigureError::ModelRejected,
+            error => ConfigureError::Acp(error),
+        })?;
+        let owned: &[&str] = match flavor.kind {
             FlavorKind::Fx => {
-                self.apply_fx_model(flavor, model).await?;
                 if selection.string_option("effort").is_none() {
                     let state = self.snapshot();
                     if state.option("effort").is_some_and(|o| {
@@ -618,28 +655,35 @@ impl Configurer<'_> {
                         self.set_option("effort", json!("medium"), false).await?;
                     }
                 }
-                owned = &["mode"];
+                &["mode"]
             }
-            FlavorKind::Kiro => {
-                self.apply_kiro(selection).await?;
-                owned = &["reasoningEffort", "mode"];
-            }
-            FlavorKind::Generic => {
-                if !model.is_empty() && model != "default" && model != "auto" {
-                    self.apply_catalog_model(model).await?;
-                }
-            }
-        }
+            FlavorKind::Kiro => &["reasoningEffort", "mode"],
+            FlavorKind::Generic => &[],
+        };
         // The thread's other options the session offers (`configSelections`).
         let state = self.snapshot();
+        let native_mode_option = state.option(SESSION_MODE_OPTION).is_some();
+        let mut picked_mode = None;
         for option in selection.options {
-            let Some(id) = option["id"].as_str() else {
+            let Some(id) = option["id"].as_str().filter(|id| !owned.contains(id)) else {
                 continue;
             };
-            if owned.contains(&id) || id == "mode" {
+            let live = state.option(id);
+            let picks_mode = id == SESSION_MODE_OPTION
+                || live.is_some_and(|live| {
+                    matches!(
+                        live["category"].as_str(),
+                        Some("mode" | "collaboration_mode")
+                    )
+                });
+            if picks_mode && !selection.may_pick_mode {
                 continue;
             }
-            let Some(live) = state.option(id) else {
+            if id == SESSION_MODE_OPTION && !native_mode_option {
+                picked_mode = option["value"].as_str();
+                continue;
+            }
+            let Some(live) = live else {
                 continue;
             };
             if live["type"] == "select"
@@ -650,7 +694,7 @@ impl Configurer<'_> {
             }
             match self.set_option(id, option["value"].clone(), false).await {
                 Err(AcpError::Rpc { code: -32602, .. }) | Ok(()) => {}
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
         // `sessionConfigForPolicy`.
@@ -670,22 +714,91 @@ impl Configurer<'_> {
             }
         }
         // `sessionModeForPolicy` (fx locks the session mode to the runtime mode).
-        if flavor.kind == FlavorKind::Fx {
+        let locked = flavor.kind == FlavorKind::Fx;
+        if locked {
             let mode = match selection.runtime_mode {
                 "auto" => "auto",
                 "full-access" => "full-access",
                 _ => "ask",
             };
             self.set_fx_mode(mode).await?;
-        }
-        // Plan mode: the agent's own plan mode when it offers one.
-        if selection.plan_mode
+        } else if let Some(mode) = picked_mode
             && let Some((current, available)) = self.snapshot().mode_state()
+            && current != mode
+            && available.iter().any(|id| id == mode)
+        {
+            self.set_mode(mode).await?;
+        }
+        if selection.plan_mode {
+            self.enter_plan_mode().await?;
+        } else {
+            self.leave_plan_mode(locked).await?;
+        }
+        Ok(())
+    }
+
+    /// The agent's own plan mode, when it offers one; what it leaves is put back afterwards.
+    async fn enter_plan_mode(&self) -> Result<(), AcpError> {
+        let state = self.snapshot();
+        let mode = state.mode_state();
+        let options = state.plan_sensitive_options();
+        super::lock(self.state)
+            .native_build
+            .get_or_insert_with(|| NativeBuild {
+                mode: mode.as_ref().map(|(current, _)| current.clone()),
+                options: options
+                    .iter()
+                    .map(|option| (option["id"].clone(), option["currentValue"].clone()))
+                    .collect(),
+            });
+        if let Some((current, available)) = mode
             && let Some(plan) = available.iter().find(|id| is_plan_mode_id(id))
             && *plan != current
         {
             self.set_mode(plan).await?;
         }
+        for option in options {
+            if let Some(plan) = select_values(&option).iter().find(|id| is_plan_mode_id(id))
+                && option["currentValue"] != *plan
+            {
+                let id = option["id"].as_str().unwrap_or_default();
+                self.set_option(id, json!(plan), false).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn leave_plan_mode(&self, locked: bool) -> Result<(), AcpError> {
+        let state = self.snapshot();
+        let Some(build) = state.native_build.clone() else {
+            return Ok(());
+        };
+        if !locked
+            && let Some(mode) = &build.mode
+            && let Some((current, available)) = state.mode_state()
+            && current != *mode
+            && available.contains(mode)
+        {
+            self.set_mode(mode).await?;
+        }
+        for (id, value) in &build.options {
+            let Some(option) = state
+                .config_options
+                .iter()
+                .find(|option| option["type"] == "select" && option["id"] == *id)
+            else {
+                continue;
+            };
+            if (locked && option["category"] == "mode") || option["currentValue"] == *value {
+                continue;
+            }
+            if let (Some(id), Some(text)) = (id.as_str(), value.as_str())
+                && select_values(option).iter().any(|offered| offered == text)
+            {
+                self.set_option(id, value.clone(), false).await?;
+            }
+        }
+        super::lock(self.state).native_build = None;
         Ok(())
     }
 
@@ -849,29 +962,79 @@ impl Configurer<'_> {
             .map(str::to_owned);
         let selected = selection.model.trim();
         let is_default = selected.is_empty() || selected == "default";
-        if is_default
-            && model_option.as_ref().is_none_or(|o| o["type"] != "select")
-            && !agent_switched
-        {
+        let advertised = model_option
+            .as_ref()
+            .is_some_and(|option| option["type"] == "select");
+        let applied = if is_default && !advertised && !agent_switched {
+            None
+        } else {
+            let requested = if is_default {
+                selection.kiro_default
+            } else {
+                selected
+            };
+            if current.as_deref() != Some(requested) {
+                let id = model_option
+                    .as_ref()
+                    .and_then(|o| o["id"].as_str())
+                    .unwrap_or("model")
+                    .to_owned();
+                self.set_option(&id, json!(requested), false).await?;
+            }
+            Some(requested)
+        };
+        self.apply_kiro_effort(selection, applied).await
+    }
+
+    /// `applyKiroEffort`: Kiro ignores the effort until it advertises the model just written, and
+    /// a level the model does not offer is not sent.
+    async fn apply_kiro_effort(
+        &self,
+        selection: &Selection<'_>,
+        applied_model: Option<&str>,
+    ) -> Result<(), AcpError> {
+        let Some(requested) = selection.string_option("reasoningEffort") else {
+            return Ok(());
+        };
+        let deadline = tokio::time::Instant::now() + KIRO_MODEL_ADVERT_BOUND;
+        let state = loop {
+            let state = self.snapshot();
+            let advertised = applied_model.is_none_or(|model| {
+                state.config_options.iter().any(|option| {
+                    (option["id"] == "model" || option["category"] == "model")
+                        && option["currentValue"] == model
+                })
+            });
+            if advertised {
+                break state;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        if !state.option("effortLevel").is_some_and(|option| {
+            option["type"] == "select" && select_values(option).iter().any(|v| v == requested)
+        }) {
             return Ok(());
         }
-        let requested = if is_default { "auto" } else { selected };
-        if current.as_deref() != Some(requested) {
-            let id = model_option
-                .as_ref()
-                .and_then(|o| o["id"].as_str())
-                .unwrap_or("model")
-                .to_owned();
-            self.set_option(&id, json!(requested), false).await?;
+        match self
+            .set_option("effortLevel", json!(requested), false)
+            .await
+        {
+            // Kiro keeps its own level rather than failing the turn.
+            Err(AcpError::Rpc { .. }) | Ok(()) => Ok(()),
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 }
 
+/// Kiro 2.27.0 advertised the written model 40-90 ms after the write's result.
+const KIRO_MODEL_ADVERT_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `isAcpPlanModeId`.
 fn is_plan_mode_id(id: &str) -> bool {
-    let id = id.trim().to_ascii_lowercase();
-    id == "plan" || id.ends_with("#plan") || id.ends_with("/plan")
+    matches!(id.rsplit('#').next().unwrap_or(id), "plan" | "architect")
 }
 
 /// The instruction state a prompt describes (`resolvePromptParts`).

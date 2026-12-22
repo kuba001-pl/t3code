@@ -247,19 +247,20 @@ impl Providers {
                 str_field(provider_thread, "id").unwrap_or_default()
             )));
         }
-        let result = session
-            .client
-            .request("session/new", json!({"cwd": target.cwd, "mcpServers": []}))
-            .await?;
+        let fresh = session
+            .flavor
+            .session_params(json!({"cwd": target.cwd}), session.mcp_servers.clone());
+        let result = match session.client.request("session/new", fresh.clone()).await {
+            Ok(result) => result,
+            Err(_) => session.client.request("session/new", fresh).await?,
+        };
         let native_id = str_field(&result, "sessionId")
             .ok_or_else(|| failed("session/new returned no sessionId"))?
             .to_owned();
         *lock(&session.native_id) = native_id.clone();
-        // The fresh session starts on its default model; the next turn selects the run's.
-        *session.model.lock().await = result["models"]["currentModelId"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        // The fresh session starts on the agent's defaults; the next turn sets it up.
+        *lock(&session.delivered) = (None, None);
+        *session.configured.lock().await = None;
         let mut snapshot = provider_thread.clone();
         snapshot["nativeThreadRef"] =
             json!({"driver": driver, "nativeId": native_id, "strength": "strong"});

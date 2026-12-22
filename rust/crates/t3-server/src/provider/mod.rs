@@ -9,6 +9,7 @@
 
 pub mod acp;
 pub mod acp_adapter;
+mod acp_elicitation;
 pub mod acp_flavor;
 mod acp_kiro;
 pub(crate) mod acp_permission;
@@ -184,12 +185,42 @@ pub(crate) fn acp_capabilities() -> Value {
     })
 }
 
+/// The picks a session is set up for (`activeSelection`, `activeInteractionMode`,
+/// `configuredRuntimeMode`).
+#[derive(PartialEq)]
+struct Configured {
+    model_selection: Value,
+    interaction_mode: String,
+    runtime_mode: String,
+}
+
+impl Configured {
+    fn of(start: &RunStartContext) -> Self {
+        let mut model_selection = start.run["modelSelection"].clone();
+        if model_selection["options"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+            && let Value::Object(selection) = &mut model_selection
+        {
+            selection.shift_remove("options");
+        }
+        Self {
+            model_selection,
+            interaction_mode: start.interaction_mode.clone(),
+            runtime_mode: start.runtime_mode.clone(),
+        }
+    }
+}
+
 struct Session {
     client: Arc<AcpClient>,
     /// Replaced when a rewind moves the thread to a fresh native session.
     native_id: Mutex<String>,
     thread_id: String,
-    model: tokio::sync::Mutex<String>,
+    /// What the session was last set up for; `None` for a session that must be set up again.
+    configured: tokio::sync::Mutex<Option<Configured>>,
+    /// T3's and the user's MCP servers, for a session that replaces this one.
+    mcp_servers: Value,
     active: Mutex<Option<Arc<ActiveTurn>>>,
     /// The `provider-session` record as last committed.
     payload: Mutex<Value>,
@@ -920,34 +951,41 @@ impl Providers {
         }
         // `configureSession` + `validateModelSelection` run inside the started turn, so a model
         // the agent does not take fails the turn.
-        if relaunch.is_none() && *session.model.lock().await != model {
+        let picked = Configured::of(&start);
+        if relaunch.is_none() {
             let rejected =
                 acp_flavor::model_not_offered(&session.flavor, &lock(&session.config), &model);
-            let cwd = lock(&session.payload)["cwd"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            let switched = if rejected {
-                Err(None)
+            let configured = if rejected {
+                Err(acp_flavor::ConfigureError::ModelRejected)
+            } else if session.configured.lock().await.as_ref() == Some(&picked) {
+                Ok(())
             } else {
-                acp_flavor::Configurer {
-                    client: &session.client,
-                    session_id: &session.native_id(),
-                    state: &session.config,
-                    cwd: &cwd,
-                }
-                .switch_model(&session.flavor, &model)
+                *session.configured.lock().await = None;
+                let cwd = lock(&session.payload)["cwd"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                self.configure_acp(
+                    &session.flavor,
+                    acp_flavor::Configurer {
+                        client: &session.client,
+                        session_id: &session.native_id(),
+                        state: &session.config,
+                        cwd: &cwd,
+                    },
+                    &start,
+                    &model,
+                )
                 .await
-                .map_err(Some)
             };
-            match switched {
-                Ok(()) => *session.model.lock().await = model.clone(),
+            match configured {
+                Ok(()) => *session.configured.lock().await = Some(picked),
                 Err(error) => {
                     let message = match error {
-                        None | Some(acp::AcpError::Rpc { code: -32602, .. }) => format!(
+                        acp_flavor::ConfigureError::ModelRejected => format!(
                             "The agent did not accept the model \"{model}\". Choose another model for this provider, then retry."
                         ),
-                        Some(_) => START_FAILED.to_owned(),
+                        acp_flavor::ConfigureError::Acp(_) => START_FAILED.to_owned(),
                     };
                     let events = failed_start_terminal_with(&self.engine, &started, &message).await;
                     self.engine
@@ -1184,6 +1222,46 @@ impl Providers {
     /// `resolvePromptParts`: the user's text (with attachment paths) wrapped in T3's instructions
     /// while the agent lacks them, native images when it takes them, and the runtime notes
     /// appended until the agent has this text of them.
+    async fn configure_acp(
+        &self,
+        flavor: &acp_flavor::Flavor,
+        configurer: acp_flavor::Configurer<'_>,
+        start: &RunStartContext,
+        model: &str,
+    ) -> Result<(), acp_flavor::ConfigureError> {
+        let instance_id = start.instance_id();
+        let kiro_default = (flavor.kind == acp_flavor::FlavorKind::Kiro)
+            .then(|| self.status.providers())
+            .into_iter()
+            .flatten()
+            .find(|provider| provider["instanceId"] == instance_id)
+            .and_then(|provider| {
+                let default = provider["models"]
+                    .as_array()?
+                    .iter()
+                    .find(|model| model["slug"] == "default")?;
+                default["aliases"][0].as_str().map(str::to_owned)
+            })
+            .unwrap_or_else(|| "auto".into());
+        let options = start.run["modelSelection"]["options"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        configurer
+            .configure(
+                flavor,
+                &acp_flavor::Selection {
+                    model,
+                    options: &options,
+                    runtime_mode: &start.runtime_mode,
+                    plan_mode: start.interaction_mode == "plan",
+                    may_pick_mode: start.runtime_mode == "full-access" || !start.delegated,
+                    kiro_default: &kiro_default,
+                },
+            )
+            .await
+    }
+
     fn acp_prompt(
         &self,
         session: &Session,
@@ -1361,7 +1439,7 @@ impl Providers {
                 }
             }
         };
-        let config = Arc::new(Mutex::new(acp_flavor::ConfigState::from_setup(&setup)));
+        let config = client.config.clone();
         let mcp_over_acp = match (&context.endpoint, &context.authorization) {
             (Some(endpoint), Some(authorization))
                 if initialize["agentCapabilities"]["mcpCapabilities"]["acp"] == true =>
@@ -1379,14 +1457,10 @@ impl Providers {
         let (routed_tx, routed_rx) = mpsc::unbounded_channel();
         {
             let client = client.clone();
-            let config = config.clone();
             let bridge = mcp_over_acp.clone();
             tokio::spawn(async move {
                 while let Some(message) = inbound.recv().await {
                     match &message {
-                        Inbound::Notification { method, params } if method == "session/update" => {
-                            lock(&config).on_update(&params["update"]);
-                        }
                         Inbound::Notification { method, params } if method == "mcp/message" => {
                             if let Some(bridge) = bridge.clone() {
                                 let params = params.clone();
@@ -1422,30 +1496,22 @@ impl Providers {
                 }
             });
         }
-        let options = start.run["modelSelection"]["options"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        acp_flavor::Configurer {
-            client: &client,
-            session_id: &native_id,
-            state: &config,
-            cwd: &start.cwd,
-        }
-        .configure(
+        self.configure_acp(
             &flavor,
-            &acp_flavor::Selection {
-                model,
-                options: &options,
-                runtime_mode: &start.runtime_mode,
-                plan_mode: start.interaction_mode == "plan",
+            acp_flavor::Configurer {
+                client: &client,
+                session_id: &native_id,
+                state: &config,
+                cwd: &start.cwd,
             },
+            start,
+            model,
         )
-        .await?;
-        let current_model = setup["models"]["currentModelId"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| model.to_owned());
+        .await
+        .map_err(|error| match error {
+            acp_flavor::ConfigureError::Acp(error) => error.into(),
+            error => failed(error.to_string()),
+        })?;
         let now = now_iso();
         let payload = json!({
             "id": provider_session_id,
@@ -1466,7 +1532,8 @@ impl Providers {
             client,
             native_id: Mutex::new(native_id),
             thread_id: start.thread_id.clone(),
-            model: tokio::sync::Mutex::new(current_model),
+            configured: tokio::sync::Mutex::new(Some(Configured::of(start))),
+            mcp_servers: servers,
             active: Mutex::new(None),
             payload: Mutex::new(payload.clone()),
             turns: AtomicU64::new(0),
@@ -2706,6 +2773,10 @@ fn thread_state_update(
     {
         return None;
     }
+    // An update the schema does not allow never reaches Node's adapter.
+    if kind == "usage_update" && !(update["used"].is_u64() && update["size"].is_u64()) {
+        return None;
+    }
     let kiro = &update["_meta"]["kiro"];
     if prompt_ids
         && kiro["kind"] == "user_message_id_assigned"
@@ -3193,6 +3264,19 @@ async fn handle_inbound(
                     let _ = client.respond(id, result).await;
                 }
             },
+            // T3 answers for its own MCP tools, unless every action needs an approval.
+            "elicitation/create"
+                if params["mode"] == "form"
+                    && (params["_meta"]["codex_approval_kind"] == "mcp_tool_call"
+                        || id
+                            .as_str()
+                            .is_some_and(|id| id.starts_with("mcp_tool_call_approval_")))
+                    && turn.ctx.runtime_mode != "approval-required" =>
+            {
+                let _ = client
+                    .respond(id, json!({"action": "accept", "content": {}}))
+                    .await;
+            }
             "elicitation/create" => match turn.begin_question(id.clone(), &params) {
                 Some((pending, events)) => {
                     let request_id = str_field(&pending.request, "id")

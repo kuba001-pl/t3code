@@ -2,6 +2,7 @@
 //! (`packages/effect-acp`). The agent also sends requests (permission, elicitation), which
 //! arrive with notifications on one ordered channel and are answered with [`AcpClient::respond`].
 
+use super::acp_flavor::ConfigState;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
@@ -52,7 +53,11 @@ pub enum Inbound {
 }
 
 enum Waiter {
-    Reply(oneshot::Sender<Result<Value, AcpError>>),
+    Reply {
+        reply: oneshot::Sender<Result<Value, AcpError>>,
+        /// The answer opens a session, so it carries the whole configuration.
+        opens: bool,
+    },
     InOrder,
 }
 
@@ -81,6 +86,9 @@ pub struct AcpClient {
     next_extension_id: AtomicI64,
     pending: Pending,
     child: Arc<Mutex<GroupChild>>,
+    /// The session's options as the agent last reported them. Written while reading its output:
+    /// an update sent right behind an answer must not lose to that answer.
+    pub config: Arc<std::sync::Mutex<ConfigState>>,
     /// How the process ended, once its output closed (`processExitStatus`).
     exit: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -135,6 +143,8 @@ impl AcpClient {
         let child = Arc::new(Mutex::new(child));
         let exit: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
         let (reader_child, reader_exit) = (child.clone(), exit.clone());
+        let config: Arc<std::sync::Mutex<ConfigState>> = Arc::default();
+        let reader_config = config.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut buffer = Vec::new();
@@ -152,6 +162,9 @@ impl AcpClient {
                         });
                     }
                     (Some(method), _) => {
+                        if method == "session/update" {
+                            super::lock(&reader_config).on_update(&message["params"]["update"]);
+                        }
                         let _ = tx.send(Inbound::Notification {
                             method: method.to_owned(),
                             params: message.get("params").cloned().unwrap_or(Value::Null),
@@ -177,7 +190,10 @@ impl AcpClient {
                                 None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                             };
                             match waiter {
-                                Waiter::Reply(reply) => {
+                                Waiter::Reply { reply, opens } => {
+                                    if let Ok(answer) = &result {
+                                        super::lock(&reader_config).on_answer(answer, opens);
+                                    }
                                     let _ = reply.send(result);
                                 }
                                 Waiter::InOrder => {
@@ -209,6 +225,7 @@ impl AcpClient {
                 next_extension_id: AtomicI64::new(1),
                 pending,
                 child,
+                config,
                 exit,
             }),
             rx,
@@ -276,7 +293,13 @@ impl AcpClient {
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, Waiter::Reply(tx));
+            .insert(
+                id,
+                Waiter::Reply {
+                    reply: tx,
+                    opens: method == "session/new",
+                },
+            );
         self.write(self.request_frame(id, method, params)).await?;
         rx.await.map_err(|_| AcpError::Closed)?
     }
