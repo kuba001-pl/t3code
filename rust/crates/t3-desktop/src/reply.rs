@@ -207,7 +207,7 @@ pub fn record(item: &TurnItem, session: &Session, cx: &App) -> Option<Value> {
     let mut record = json!({
         "version": 1,
         "kind": "response",
-        "contextId": format!("response_{message_id}"),
+        "contextId": context_id(&format!("response_{message_id}")),
         "label": label,
         "citation": citation,
         "itemId": item.base.id,
@@ -218,6 +218,37 @@ pub fn record(item: &TurnItem, session: &Session, cx: &App) -> Option<Value> {
         record["subagents"] = subagents.into();
     }
     Some(record)
+}
+
+/// `toComposerContextId`: ids other clients would not read as one become a slug and a digest.
+fn context_id(producer: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if (1..=128).contains(&producer.len()) && producer.chars().all(plain) {
+        return producer.to_owned();
+    }
+    let mut slug = String::new();
+    let mut replaced = false;
+    for c in producer.chars() {
+        if plain(c) {
+            slug.push(c);
+        } else if !replaced {
+            slug.push('-');
+        }
+        replaced = !plain(c);
+    }
+    let slug: String = slug.trim_matches('-').chars().take(48).collect();
+    let units: Vec<u16> = producer.encode_utf16().collect();
+    let digest = |seed: u32, units: &mut dyn Iterator<Item = &u16>| {
+        units.fold(seed, |hash, unit| {
+            (hash ^ u32::from(*unit)).wrapping_mul(0x0100_0193)
+        })
+    };
+    format!(
+        "{}-{:08x}{:08x}",
+        if slug.is_empty() { "ctx" } else { &slug },
+        digest(0x811c_9dc5, &mut units.iter()),
+        digest(0x9dc5_811c, &mut units.iter().rev()),
+    )
 }
 
 /// `captureAssistantMessageOpening`: the start of a response, with offsets in the text with its
@@ -294,6 +325,8 @@ pub fn card(
         .rounded(RADIUS)
         .px(px(10.))
         .py(px(6.))
+        .text_sm()
+        .line_height(px(20.))
         .bg(gpui_kit::black().opacity(rest))
         .text_color(theme.muted_foreground)
         .cursor_pointer()
@@ -315,6 +348,17 @@ pub fn card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The web's id for the same response, so either client reads the other's replies.
+    #[test]
+    fn names_a_response_as_the_web_does() {
+        let message = "message:provider:acpRegistry:native-item:provider-instance%3AdevReplay%3A11388174-7f1f-40d2-81bd-7b925fb1d7bf%3Aturn%3A1%3Aassistant%3A0";
+        assert_eq!(
+            context_id(&format!("response_{message}")),
+            "response_message-provider-acpRegistry-native-ite-d44be36999f2bb32"
+        );
+        assert_eq!(context_id("response_m1"), "response_m1");
+    }
 
     #[test]
     fn quotes_the_rendered_opening() {

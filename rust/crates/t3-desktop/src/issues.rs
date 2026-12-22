@@ -19,8 +19,8 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext, ClickEvent, Context, ElementId, Entity, FocusHandle, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
+    AnyElement, App, AppContext, ClickEvent, Context, ElementId, Entity, FocusHandle, FontWeight,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, deferred, div,
     px,
 };
@@ -30,10 +30,11 @@ use crate::assets::MONO_FONT;
 use crate::bridge;
 use crate::menu;
 use crate::saved_views::{self, SavedViewsHost as _};
-use crate::session::Session;
+use crate::session::{Page, Selection, Session};
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
 use crate::theme::{RADIUS, RADIUS_2XL, TOPBAR_HEIGHT, Theme};
 use crate::ui::{host_mark, icon, popup, theme, tip};
+use t3_client::t3_protocol::common::ThreadId;
 
 const PAGE_SIZE: u64 = 50;
 const STATE_OPTIONS: [menu::Choice; 3] = [
@@ -876,7 +877,7 @@ impl IssuesView {
     }
 
     /// The open picker's rows: each candidate's key and the candidate.
-    fn candidate_rows(&self, cx: &gpui_kit::App) -> Vec<(String, Value)> {
+    fn candidate_rows(&self, cx: &App) -> Vec<(String, Value)> {
         let (Some(picker), Some(Ok(answer))) = (self.candidates_open, &self.issue_candidates)
         else {
             return Vec::new();
@@ -1212,6 +1213,71 @@ impl IssuesView {
         .detach();
         self.picker = Some(input);
         cx.notify();
+    }
+
+    /// The tracker's host; an issue opened from an old link learns it from the detail.
+    fn issue_host(&self) -> Option<&str> {
+        Some(self.selected.as_ref()?.host.as_str())
+            .filter(|host| !host.is_empty())
+            .or_else(|| self.detail.as_ref()?["host"].as_str())
+    }
+
+    /// The open thread this panel sits beside, and whether the issue is linked to it.
+    fn beside_thread(&self, cx: &App) -> Option<(ThreadId, bool)> {
+        let session = self.session.read(cx);
+        let Selection::Thread(id) = &session.selection else {
+            return None;
+        };
+        if !self.alone || session.page != Page::Chat {
+            return None;
+        }
+        let thread = session.shell.threads.get(id)?;
+        let reference = self.selected.as_ref()?;
+        let host = self.issue_host()?;
+        let same = |link: &Value, name: &str, value: &str| {
+            link[name]
+                .as_str()
+                .is_some_and(|text| text.trim().eq_ignore_ascii_case(value.trim()))
+        };
+        let linked = (thread.extra.get("issues").and_then(Value::as_array))
+            .into_iter()
+            .flatten()
+            .any(|link| {
+                same(link, "tracker", &reference.tracker)
+                    && same(link, "host", host)
+                    && same(link, "scope", &reference.scope)
+                    && link["key"].as_str().map(str::trim) == Some(reference.key.trim())
+            });
+        Some((id.clone(), linked))
+    }
+
+    fn unlink_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        let Some(reference) = &self.selected else {
+            return;
+        };
+        let fields = json!({
+            "tracker": reference.tracker,
+            "host": self.issue_host(),
+            "scope": reference.scope,
+            "key": reference.key,
+        });
+        let view = cx.entity();
+        self.session.update(cx, |session, cx| {
+            session.thread_command(
+                "thread.issue.unlink",
+                &thread_id,
+                fields,
+                cx,
+                move |_, error, cx| {
+                    cx.defer(move |cx| {
+                        view.update(cx, |this, cx| match error {
+                            None => this.load_detail(false, cx),
+                            Some(error) => failed("Could not unlink the issue", error, cx),
+                        });
+                    });
+                },
+            );
+        });
     }
 
     /// `thread.issue.link` (`source: "manual"`), then the linked-thread count re-reads.
@@ -2466,12 +2532,21 @@ impl IssuesView {
                                 .child(self.linked_threads.to_string()),
                         )
                     })
-                    .child(
-                        icon_button("issue-link-thread", "link-2", "Link to thread", theme)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_picker(window, cx)),
-                            ),
-                    )
+                    .child({
+                        let thread = self.beside_thread(cx);
+                        let (glyph, label) = match &thread {
+                            None => ("link-2", "Link to thread"),
+                            Some((_, false)) => ("link-2", "Link to this thread"),
+                            Some((_, true)) => ("link-2-off", "Unlink from this thread"),
+                        };
+                        icon_button("issue-link-thread", glyph, label, theme).on_click(cx.listener(
+                            move |this, _, window, cx| match thread.clone() {
+                                None => this.open_picker(window, cx),
+                                Some((id, false)) => this.link_thread(id, cx),
+                                Some((id, true)) => this.unlink_thread(id, cx),
+                            },
+                        ))
+                    })
                     .child(
                         icon_button("issue-refresh", "refresh-cw", "Refresh", theme)
                             .on_click(cx.listener(|this, _, _, cx| this.load_detail(true, cx))),
@@ -3274,7 +3349,7 @@ impl menu::HasSubmenus for IssuesView {
 
 impl IssuesView {
     /// The ids of this environment's hidden projects (`excludeProjectIds`).
-    fn hidden_here(&self, cx: &gpui_kit::App) -> Vec<String> {
+    fn hidden_here(&self, cx: &App) -> Vec<String> {
         let environment = self
             .session
             .read(cx)
@@ -3288,7 +3363,7 @@ impl IssuesView {
             .collect()
     }
 
-    fn every_project_hidden(&self, cx: &gpui_kit::App) -> bool {
+    fn every_project_hidden(&self, cx: &App) -> bool {
         let hidden = self.hidden_here(cx);
         let projects = &self.session.read(cx).shell.projects;
         !projects.is_empty()

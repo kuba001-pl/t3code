@@ -289,6 +289,9 @@ impl Workspace {
             window,
             |this, _, _: &crate::session::SelectionChanged, window, cx| {
                 this.close_sidebar_sheet(window, cx);
+                // `useFocusComposerOnThreadOpen`.
+                this.composer
+                    .update(cx, |composer, cx| composer.focus(window, cx));
             },
         )
         .detach();

@@ -1517,7 +1517,9 @@ impl RightPanel {
                                 }
                             }))
                     })
-                    .when(!available, |row| row.tooltip(tip(self.reason(action, action.reason, cx))))
+                    .when(!available, |row| {
+                        row.tooltip(tip(self.reason(action, action.reason, cx)))
+                    })
                     .child(icon(
                         action.icon,
                         px(16.),
@@ -1592,7 +1594,8 @@ impl RightPanel {
                     .text_sm()
                     .text_color(theme.foreground)
                     .when(!available, |row| {
-                        row.opacity(0.5).tooltip(tip(self.reason(action, action.hint, cx)))
+                        row.opacity(0.5)
+                            .tooltip(tip(self.reason(action, action.hint, cx)))
                     })
                     .when(available, |row| {
                         row.cursor_pointer()

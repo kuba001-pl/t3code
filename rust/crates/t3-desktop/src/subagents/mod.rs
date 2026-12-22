@@ -1,7 +1,7 @@
 //! The right panel's Subagents surface (`ThreadSubagentsPanel.tsx`): every subagent the thread
 //! started, over all its turns.
 //!
-//! Not ported: opening a task on a linked environment, and the rows' long hover card.
+//! Not ported: opening a task on a linked environment.
 
 pub mod bar;
 pub mod logic;
@@ -24,7 +24,11 @@ use crate::context_menu::{self, Item, KeyOutcome, MenuState};
 use crate::session::{Session, request};
 use crate::settings::widgets::ghost_button;
 use crate::theme::Theme;
-use crate::ui::{driver_icon, icon, middle_truncate, theme, tip};
+use crate::ui::{
+    driver_icon, icon, middle_truncate, theme, thread_card, thread_card_line, tip, tip_box,
+};
+
+const CARD_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Where a click asks to open a thread (`SideThreadOpenIntent`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +85,9 @@ pub struct Subagents {
     focus: FocusHandle,
     scroll: ScrollHandle,
     tick: Option<Task<()>>,
+    /// The row whose card is up, and the rest that brings it up.
+    card: Option<String>,
+    resting: Option<Task<()>>,
 }
 
 impl EventEmitter<OpenSubagent> for Subagents {}
@@ -103,6 +110,8 @@ impl Subagents {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             tick: None,
+            card: None,
+            resting: None,
         };
         this.refresh(cx);
         this
@@ -379,6 +388,32 @@ impl Subagents {
         cx.notify();
     }
 
+    /// `resolveSubagentMetadata`: where a child works, as far as its parent does not.
+    fn place(&self, child: Option<&ThreadShell>, cx: &App) -> Vec<(&'static str, String)> {
+        let (Some(child), Some(parent)) = (child, self.shell(Some(&self.thread), cx)) else {
+            return Vec::new();
+        };
+        let projects = &self.session.read(cx).shell.projects;
+        let project = |thread: &ThreadShell| projects.iter().find(|p| p.id == thread.project_id);
+        let folder = |thread: &ThreadShell| {
+            let own = thread.worktree_path.clone();
+            own.or_else(|| Some(project(thread)?.workspace_root.clone()))
+        };
+        let mut place = Vec::new();
+        if let Some(own) = project(child).filter(|_| child.project_id != parent.project_id) {
+            place.push(("folder", own.title.clone()));
+        }
+        if let Some(at) = folder(child).filter(|at| folder(parent).is_some_and(|p| p != *at)) {
+            let name = at.trim_end_matches('/').rsplit('/').next();
+            let name = name.unwrap_or(&at).to_owned();
+            place.push(match child.branch.clone() {
+                Some(branch) => ("git-branch", branch),
+                None => ("folder", name),
+            });
+        }
+        place
+    }
+
     /// The driver of a provider instance, and a model's short name there.
     fn provider(&self, instance: &str, model: &str, cx: &App) -> (Option<String>, String) {
         let providers = &self.session.read(cx).providers;
@@ -394,6 +429,22 @@ impl Subagents {
             },
         );
         (provider.map(|p| p.driver.clone()), label)
+    }
+
+    fn rest(&mut self, key: &str, hovered: bool, cx: &mut Context<Self>) {
+        self.resting = None;
+        if hovered {
+            let key = key.to_owned();
+            self.resting = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(CARD_DELAY).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.card = Some(key);
+                    cx.notify();
+                });
+            }));
+        } else if self.card.take_if(|card| card == key).is_some() {
+            cx.notify();
+        }
     }
 
     fn avatar(driver: Option<&str>, status: &str, theme: &Theme) -> gpui_kit::Div {
@@ -541,13 +592,34 @@ impl Subagents {
                         .children(parts.actions),
                 )
             })
-            .tooltip(tip(parts.tooltip));
+            .on_hover({
+                let key = parts.key.clone();
+                cx.listener(move |this, hovered: &bool, _, cx| this.rest(&key, *hovered, cx))
+            })
+            .when(
+                self.card.as_ref() == Some(&parts.key) && self.menu.is_none(),
+                |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .top(gpui_kit::relative(0.5))
+                            .left(px(4. + level * 20.))
+                            .child(gpui_kit::deferred(
+                                gpui_kit::anchored()
+                                    .anchor(gpui_kit::Anchor::RightCenter)
+                                    .snap_to_window_with_margin(px(4.))
+                                    .child(parts.card.render(parts.title, theme)),
+                            )),
+                    )
+                },
+            );
         let Some(thread) = parts.thread else {
             return row;
         };
         let (middle, right) = (thread.clone(), thread.clone());
         row.cursor_pointer()
-            .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                (this.card, this.resting) = (None, None);
                 let intent = if event.modifiers().secondary(cx) {
                     Intent::Alternate
                 } else {
@@ -657,7 +729,7 @@ impl Subagents {
         let mut meta = Vec::new();
         let named = !model.is_empty() && remote.is_none();
         if named {
-            meta.push(div().flex_none().child(model).into_any_element());
+            meta.push(div().flex_none().child(model.clone()).into_any_element());
         }
         let branched = branch.is_some();
         if let Some(branch) = branch {
@@ -731,7 +803,18 @@ impl Subagents {
             depth,
             rail: false,
             avatar: Self::avatar(driver.as_deref(), row.status, theme),
-            tooltip: format!("{title} \u{b7} {label}"),
+            card: if agent.is_some() {
+                Card::Agent {
+                    driver: driver.clone(),
+                    model,
+                    status: row.status,
+                    elapsed: row.timing.label(crate::time::now_ms()),
+                    place: self.place(shell.as_ref(), cx),
+                    preview: logic::raw_preview(agent),
+                }
+            } else {
+                Card::Status(label)
+            },
             title,
             badges,
             trailing: trailing(row, attention, theme),
@@ -882,6 +965,11 @@ impl Subagents {
             };
             let elapsed = member.timing.label(crate::time::now_ms());
             let label = logic::status_label(member.status);
+            let instance = row
+                .agent
+                .as_ref()
+                .map(|agent| text(agent, "providerInstanceId"));
+            let instance = instance.unwrap_or_default();
             let parts = Parts {
                 key: format!("{}-{}-{index}", row.key, member.title),
                 depth: depth + 1,
@@ -895,7 +983,7 @@ impl Subagents {
                 trailing: vec![
                     div()
                         .text_color(ink)
-                        .child(elapsed.unwrap_or_else(|| label.to_owned()))
+                        .child(elapsed.clone().unwrap_or_else(|| label.to_owned()))
                         .into_any_element(),
                 ],
                 meta: member
@@ -913,7 +1001,16 @@ impl Subagents {
                     .into_iter()
                     .collect(),
                 updated: None,
-                tooltip: format!("{} \u{b7} {label}", member.title),
+                card: Card::Agent {
+                    driver: driver.map(str::to_owned),
+                    model: self
+                        .provider(instance, member.model.as_deref().unwrap_or_default(), cx)
+                        .1,
+                    status: member.status,
+                    elapsed: elapsed.clone(),
+                    place: Vec::new(),
+                    preview: member.detail.clone(),
+                },
                 end: None,
                 expandable: false,
                 actions: Vec::new(),
@@ -1024,11 +1121,105 @@ struct Parts {
     trailing: Vec<AnyElement>,
     meta: Vec<AnyElement>,
     updated: Option<String>,
-    tooltip: String,
+    card: Card,
     end: Option<AnyElement>,
     expandable: bool,
     actions: Vec<AnyElement>,
     thread: Option<ThreadId>,
+}
+
+/// What the pointer resting on a row shows beside it (`SubagentTooltipContent`).
+enum Card {
+    Status(&'static str),
+    Agent {
+        driver: Option<String>,
+        model: String,
+        status: &'static str,
+        elapsed: Option<String>,
+        /// The project, branch or folder it works in, where that is not its parent's.
+        place: Vec<(&'static str, String)>,
+        preview: Option<String>,
+    },
+}
+
+impl Card {
+    fn render(self, title: String, theme: &Theme) -> gpui_kit::Div {
+        let muted = theme.muted_foreground;
+        let (driver, model, status, elapsed, place, preview) = match self {
+            Self::Status(label) => {
+                let label = div()
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(muted)
+                    .child(label);
+                return tip_box(title, theme)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(label);
+            }
+            Self::Agent {
+                driver,
+                model,
+                status,
+                elapsed,
+                place,
+                preview,
+            } => (driver, model, status, elapsed, place, preview),
+        };
+        let mark = match &driver {
+            Some(driver) => div()
+                .opacity(0.6)
+                .child(driver_icon(driver, px(12.), theme)),
+            None => div().child(icon("bot", px(12.), muted)),
+        };
+        let model = if model.is_empty() {
+            "Not reported".to_owned()
+        } else {
+            model
+        };
+        let (glyph, ink) = match status {
+            "completed" => ("check", dot_ink(status, theme)),
+            "failed" => ("circle-x", theme.destructive),
+            _ if is_active(status) => ("circle-dashed", info()),
+            _ => ("circle-dashed", muted),
+        };
+        let mut word = status.to_owned();
+        word[..1].make_ascii_uppercase();
+        let mut lines = vec![
+            thread_card_line(mark, model)
+                .text_color(theme.foreground.opacity(0.75))
+                .into_any_element(),
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ink)
+                        .child(icon(glyph, px(12.), ink))
+                        .child(word),
+                )
+                .children(elapsed)
+                .into_any_element(),
+        ];
+        let rest = place
+            .into_iter()
+            .chain(preview.map(|preview| ("terminal", preview)));
+        lines.extend(rest.map(|(glyph, value)| {
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(icon(glyph, px(12.), muted))
+                .child(middle_truncate(value))
+                .into_any_element()
+        }));
+        thread_card(title, lines, theme)
+    }
 }
 
 /// `SubagentRowTrailing`: the status while it says something, then the time.

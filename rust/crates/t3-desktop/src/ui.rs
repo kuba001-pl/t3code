@@ -318,6 +318,53 @@ pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
         .child(text.into())
 }
 
+/// `ThreadHoverCard`: a thread's title over a few lines about it.
+pub fn thread_card(
+    title: String,
+    lines: Vec<gpui_kit::AnyElement>,
+    theme: &Theme,
+) -> gpui_kit::Div {
+    popup(theme)
+        .max_w(px(320.))
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .text_xs()
+        .line_height(px(16.))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .line_height(px(15.))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .child(title),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .pl(px(2.))
+                .text_color(theme.muted_foreground)
+                .children(lines),
+        )
+}
+
+pub fn thread_card_line(
+    mark: impl gpui_kit::IntoElement,
+    text: impl gpui_kit::IntoElement,
+) -> gpui_kit::Div {
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .child(mark)
+        .child(div().min_w_0().truncate().child(text))
+}
+
 const TIP_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// `.tooltip(tip("…"))`.

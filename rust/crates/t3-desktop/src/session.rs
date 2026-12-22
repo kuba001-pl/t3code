@@ -906,12 +906,7 @@ impl Session {
 
     /// A draft with something in it stays in the sidebar and a new one opens; an empty one of the
     /// same project and group is used again (`useNewThreadHandler`).
-    fn begin_draft(
-        &mut self,
-        project: ProjectId,
-        group: Option<Group>,
-        cx: &mut Context<Self>,
-    ) {
+    fn begin_draft(&mut self, project: ProjectId, group: Option<Group>, cx: &mut Context<Self>) {
         let open = self.open_draft_home().filter(|(id, home)| {
             home.project == project
                 && home.group.as_ref().map(|group| &group.id) == group.as_ref().map(|g| &g.id)
@@ -1181,7 +1176,10 @@ impl Session {
                 );
                 true
             }
-            Selection::Draft { project: project_id, .. } => {
+            Selection::Draft {
+                project: project_id,
+                ..
+            } => {
                 let Some(model) = model else {
                     self.notice = Some("Pick a model first.".into());
                     cx.notify();

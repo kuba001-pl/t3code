@@ -18,6 +18,7 @@ pub struct Member {
     pub title: String,
     pub status: &'static str,
     pub detail: Option<String>,
+    pub model: Option<String>,
     pub thread: Option<ThreadId>,
     pub timing: Timing,
     phase: Option<i64>,
@@ -428,6 +429,7 @@ fn workflow(agent: &Value) -> Option<Workflow> {
                 title: text(member, "label").to_owned(),
                 status,
                 detail: detail.and_then(card_detail),
+                model: member["model"].as_str().map(str::to_owned),
                 thread: child_thread(member),
                 timing: Timing {
                     live: is_active(status),
@@ -804,33 +806,46 @@ fn strip_links(line: &str) -> String {
     out
 }
 
-/// `formatCompactPreview` of the row: the result once settled, the progress until then, else the
-/// thread's last answer.
-pub fn preview(agent: Option<&Value>, shell: Option<&ThreadShell>) -> Option<String> {
+/// The result once settled, the progress until then.
+fn said(agent: &Value) -> Option<String> {
     let filled = |value: &Value| {
         value
             .as_str()
             .filter(|text| !text.trim().is_empty())
             .map(str::to_owned)
     };
-    let own = agent.and_then(|agent| {
-        let (result, progress) = (filled(&agent["result"]), filled(&agent["progress"]));
-        if is_terminal(text(agent, "status")) {
-            result.or(progress)
-        } else {
-            progress.or(result)
-        }
-    });
-    let said = own.or_else(|| {
-        let message = shell?.extra.get("latestVisibleMessage")?;
-        (message["role"] == "assistant").then(|| filled(&message["text"]))?
-    })?;
-    let detail = card_detail(&said)?;
+    let (result, progress) = (filled(&agent["result"]), filled(&agent["progress"]));
+    if is_terminal(text(agent, "status")) {
+        result.or(progress)
+    } else {
+        progress.or(result)
+    }
+}
+
+fn shortened(detail: String) -> String {
     if detail.chars().count() <= 280 {
-        return Some(detail);
+        return detail;
     }
     let cut: String = detail.chars().take(279).collect();
-    Some(format!("{}\u{2026}", cut.trim_end()))
+    format!("{}\u{2026}", cut.trim_end())
+}
+
+/// `subagentDetailPreview`: on one line, its Markdown as written.
+pub fn raw_preview(agent: Option<&Value>) -> Option<String> {
+    let said = said(agent?)?;
+    Some(shortened(
+        said.split_whitespace().collect::<Vec<_>>().join(" "),
+    ))
+}
+
+/// `formatCompactPreview` of the row: what the agent said, else its thread's last answer.
+pub fn preview(agent: Option<&Value>, shell: Option<&ThreadShell>) -> Option<String> {
+    let said = agent.and_then(said).or_else(|| {
+        let message = shell?.extra.get("latestVisibleMessage")?;
+        let text = message["text"].as_str()?;
+        (message["role"] == "assistant" && !text.trim().is_empty()).then(|| text.to_owned())
+    })?;
+    Some(shortened(card_detail(&said)?))
 }
 
 #[cfg(test)]

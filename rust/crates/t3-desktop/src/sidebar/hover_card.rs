@@ -3,10 +3,9 @@
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, Hsla, IntoElement, ParentElement, Styled, Task, anchored,
-    deferred, div, px, relative,
+    AnyElement, Context, Hsla, IntoElement, ParentElement, Styled, Task, anchored, deferred, div,
+    px, relative,
 };
 use serde_json::Value;
 use t3_client::t3_protocol::common::ThreadId;
@@ -16,7 +15,7 @@ use super::Sidebar;
 use crate::project_icon::project_icon;
 use crate::session::Session;
 use crate::theme::Theme;
-use crate::ui::{icon, popup, provider_icon, theme};
+use crate::ui::{icon, provider_icon, theme, thread_card, thread_card_line};
 
 const OPEN_DELAY: Duration = Duration::from_millis(600);
 const REOPEN_WINDOW: Duration = Duration::from_millis(400);
@@ -78,19 +77,8 @@ impl Sidebar {
 }
 
 fn line(mark: impl IntoElement, text: impl Into<gpui_kit::SharedString>, ink: Hsla) -> AnyElement {
-    div()
-        .flex()
-        .min_w_0()
-        .items_center()
-        .gap_2()
-        .child(mark)
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_color(ink)
-                .child(text.into()),
-        )
+    thread_card_line(mark, text.into())
+        .text_color(ink)
         .into_any_element()
 }
 
@@ -143,70 +131,31 @@ fn card(session: &Session, thread: &ThreadShell, theme: &Theme) -> AnyElement {
     } else {
         thread.title.clone()
     };
-    popup(theme)
-        .max_w(px(320.))
-        .px_3()
-        .py_3()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .text_xs()
-        .line_height(px(16.))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .line_height(px(15.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.foreground)
-                .child(title),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .pl(px(2.))
-                .text_color(muted)
-                .when_some(project, |lines, project| {
-                    let mark = project_icon(Some(project), &project.title, px(12.), theme);
-                    lines.child(line(mark, project.title.clone(), ink))
-                })
-                .when_some(session.environment_label.clone(), |lines, label| {
-                    lines.child(line(glyph("monitor"), label, ink))
-                })
-                .when_some(thread.branch.clone(), |lines, branch| {
-                    lines.child(line(glyph("git-branch"), branch, muted))
-                })
-                .when_some(thread.worktree_path.as_deref(), |lines, path| {
-                    // `formatWorktreePathForDisplay`: the folder's name.
-                    let name = path.trim_end_matches('/').rsplit('/').next();
-                    lines.child(line(
-                        glyph("folder-git-2"),
-                        name.unwrap_or(path).to_owned(),
-                        muted,
-                    ))
-                })
-                .child(line(
-                    div().opacity(0.6).child(provider_icon(
-                        &thread.provider_instance_id,
-                        session,
-                        px(12.),
-                        theme,
-                    )),
-                    model,
-                    ink,
-                ))
-                .when(!handed_off.is_empty(), |lines| {
-                    lines.child(line(
-                        glyph("arrow-right-left"),
-                        format!("Handed off from {}", handed_off.join(", ")),
-                        ink,
-                    ))
-                })
-                .when_some(error, |lines, (text, tone)| {
-                    lines.child(line(icon("circle-alert", px(12.), tone), text, tone))
-                }),
-        )
-        .into_any_element()
+    let mut lines = Vec::new();
+    if let Some(project) = project {
+        let mark = project_icon(Some(project), &project.title, px(12.), theme);
+        lines.push(line(mark, project.title.clone(), ink));
+    }
+    if let Some(label) = session.environment_label.clone() {
+        lines.push(line(glyph("monitor"), label, ink));
+    }
+    if let Some(branch) = thread.branch.clone() {
+        lines.push(line(glyph("git-branch"), branch, muted));
+    }
+    if let Some(path) = thread.worktree_path.as_deref() {
+        // `formatWorktreePathForDisplay`: the folder's name.
+        let name = path.trim_end_matches('/').rsplit('/').next();
+        let name = name.unwrap_or(path).to_owned();
+        lines.push(line(glyph("folder-git-2"), name, muted));
+    }
+    let mark = provider_icon(&thread.provider_instance_id, session, px(12.), theme);
+    lines.push(line(div().opacity(0.6).child(mark), model, ink));
+    if !handed_off.is_empty() {
+        let text = format!("Handed off from {}", handed_off.join(", "));
+        lines.push(line(glyph("arrow-right-left"), text, ink));
+    }
+    if let Some((text, tone)) = error {
+        lines.push(line(icon("circle-alert", px(12.), tone), text, tone));
+    }
+    thread_card(title, lines, theme).into_any_element()
 }

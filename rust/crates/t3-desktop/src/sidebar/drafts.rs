@@ -131,6 +131,7 @@ impl Sidebar {
                 .group(group)
                 .flex_none()
                 .py(px(2.))
+                .mb(px(1.))
                 .child(surface)
                 .on_mouse_down(
                     MouseButton::Right,
