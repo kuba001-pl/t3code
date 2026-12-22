@@ -2239,7 +2239,7 @@ impl PrDetail {
             return div().into_any_element();
         }
         let surface = if theme.is_dark() {
-            crate::composer::mix(theme.card, theme.background, 0.8)
+            theme.composer
         } else {
             theme.background
         };

@@ -369,7 +369,7 @@ fn card(
         .border_1()
         .border_color(theme.foreground.opacity(0.1))
         // `dropdown-glass`: the popover at ~84% over a blurred backdrop.
-        .bg(crate::composer::mix(theme.popover, theme.background, 0.84))
+        .bg(crate::theme::mix(theme.popover, theme.background, 0.84))
         .shadow_xl()
         .map(crate::ui::css_blur)
         .text_sm()

@@ -1803,10 +1803,10 @@ fn approval_card(
                             .rounded(RADIUS)
                             .border_1()
                             .border_color(theme.input)
-                            .bg(theme.background)
+                            .bg(crate::settings::widgets::outline_bg(theme))
                             .cursor_pointer()
                             .hover(move |style| style.bg(outline_hover))
-                            .child(icon("ellipsis", px(16.), theme.foreground)),
+                            .child(icon("ellipsis", px(16.), theme.muted_foreground)),
                     ),
             )
         })

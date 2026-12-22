@@ -48,7 +48,7 @@ pub fn ink(theme: &Theme) -> Hsla {
 
 /// `--guest-surface`: a sent guest message's bubble.
 pub fn surface(theme: &Theme) -> Hsla {
-    crate::composer::mix(guest(theme).0, theme.message_surface, 0.14)
+    crate::theme::mix(guest(theme).0, theme.message_surface, 0.14)
 }
 
 /// `GuestMessageName`: the guest's name over their message.

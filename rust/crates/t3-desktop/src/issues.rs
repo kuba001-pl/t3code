@@ -2832,12 +2832,8 @@ impl IssuesView {
                     .flex_col()
                     .rounded(RADIUS_2XL)
                     .border_1()
-                    .border_color(if theme.is_dark() {
-                        theme.foreground.opacity(0.05)
-                    } else {
-                        theme.foreground.opacity(0.08)
-                    })
-                    .bg(crate::composer::mix(theme.card, theme.background, 0.8))
+                    .border_color(theme.composer_border)
+                    .bg(theme.composer)
                     .shadow(shadow_xs(theme))
                     .child(
                         div()

@@ -30,7 +30,7 @@ use t3_client::t3_protocol::thread::{ResponseCapability, TurnItemBody, UserInput
 
 use crate::mentions::{self, Mentions};
 use crate::session::{Connection, DraftRestored, Outgoing, Selection, SelectionChanged, Session};
-use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, Theme};
+use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, Theme, mix};
 use crate::ui::{icon, provider_icon, theme, tip};
 
 /// `text-sm leading-relaxed`.
@@ -1446,7 +1446,7 @@ impl Composer {
         // `ConnectionDiagnosisHeadline` for a direct server that stopped answering.
         let description = format!("T3 Code on {label} did not answer");
         let hover = theme.accent;
-        let surface = mix(theme.card, theme.background, 0.8);
+        let surface = theme.composer;
         Some(
             banner(
                 theme.warning.opacity(0.28),
@@ -1969,19 +1969,6 @@ pub fn radio(selected: bool, multi: bool, theme: &Theme) -> gpui_kit::Div {
         }))
 }
 
-/// `color-mix(in srgb, a <amount>, b)`.
-pub fn mix(a: gpui_kit::Hsla, b: gpui_kit::Hsla, amount: f32) -> gpui_kit::Hsla {
-    let (a, b) = (a.to_rgb(), b.to_rgb());
-    let channel = |x: f32, y: f32| x * amount + y * (1. - amount);
-    gpui_kit::Rgba {
-        r: channel(a.r, b.r),
-        g: channel(a.g, b.g),
-        b: channel(a.b, b.b),
-        a: 1.,
-    }
-    .into()
-}
-
 /// `ComposerBanner.Attachment`: inset 1.375rem from the card's sides and tucked 17px under its
 /// top edge.
 fn banner(border: gpui_kit::Hsla, surface: gpui_kit::Hsla) -> gpui_kit::Div {
@@ -2139,7 +2126,7 @@ impl Render for Composer {
             };
             let hover = theme.primary_hover;
             // `disabled:opacity-64` fades the pill as one picture.
-            let surface = mix(theme.card, theme.background, 0.8);
+            let surface = theme.composer;
             let faded = |color: gpui_kit::Hsla| surface.blend(color.opacity(0.64));
             div()
                 .id("submit-answer")
@@ -2297,14 +2284,8 @@ impl Render for Composer {
             .flex_col()
             .rounded(RADIUS_2XL)
             .border_1()
-            .border_color(if theme.is_dark() {
-                theme.foreground.opacity(0.05)
-            } else {
-                theme.foreground.opacity(0.08)
-            })
-            // The web card is `--chat-composer-glass-surface` at 80% over a blurred
-            // backdrop; without backdrop blur, the same tone mixed over the canvas.
-            .bg(mix(theme.card, theme.background, 0.8))
+            .border_color(theme.composer_border)
+            .bg(theme.composer)
             .shadow(crate::settings::widgets::shadow_xs(&theme))
             .child(
                 // `px-4 pt-4 pb-2` around the editor; the textarea's own inset (4px at its
@@ -2422,7 +2403,7 @@ impl Render for Composer {
                     .max_w(CONTENT_MAX_WIDTH)
                     .children(self.connection_banner(&theme, cx))
                     .children(self.held_banner(cx).map(|label| {
-                        banner(theme.border, mix(theme.card, theme.background, 0.8))
+                        banner(theme.border, theme.composer)
                             .child(attachments::held_row(label, &theme, cx))
                     }))
                     .children(notice.map(|notice| {
