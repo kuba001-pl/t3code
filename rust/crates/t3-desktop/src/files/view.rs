@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use gpui_kit::base::input::HighlightStyleResolver;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -69,8 +68,6 @@ struct CodeColors {
     active_bg: Hsla,
     active_number_bg: Hsla,
     active_number: Hsla,
-    /// `variable.parameter` in `@pierre/highlights`' theme.
-    parameter: Hsla,
 }
 
 /// Pierre's line numbers: the caret line's sits on a band that stops 2px short of the text's.
@@ -142,37 +139,6 @@ impl CodeGutter {
     }
 }
 
-/// The colour of a parameter's declaration in the editor.
-pub fn parameter_color(theme: &Theme) -> Hsla {
-    CodeColors::of(theme).parameter
-}
-
-/// The editor's colours over the app's syntax palette.
-fn code_palette(theme: &Theme, cx: &gpui_kit::App) -> impl HighlightStyleResolver + use<> {
-    EditorPalette {
-        inner: crate::diff::DiffPanel::palette(cx),
-        parameter: CodeColors::of(theme).parameter,
-    }
-}
-
-/// The diff's palette plus the editor's parameter colour.
-struct EditorPalette {
-    inner: Arc<dyn HighlightStyleResolver>,
-    parameter: Hsla,
-}
-
-impl HighlightStyleResolver for EditorPalette {
-    fn style(&self, name: &str) -> Option<gpui_kit::HighlightStyle> {
-        if name == "variable.parameter" {
-            return Some(gpui_kit::HighlightStyle {
-                color: Some(self.parameter),
-                ..Default::default()
-            });
-        }
-        self.inner.style(name)
-    }
-}
-
 impl CodeColors {
     fn of(theme: &Theme) -> Self {
         if theme.is_dark() {
@@ -182,7 +148,6 @@ impl CodeColors {
                 active_bg: rgb(0x1a_23_2e).into(),
                 active_number_bg: rgb(0x1a_23_2e).into(),
                 active_number: rgb(0x53_af_ff).into(),
-                parameter: rgb(0xa3_a3_a3).into(),
             }
         } else {
             Self {
@@ -191,14 +156,13 @@ impl CodeColors {
                 active_bg: rgb(0xe6_f0_ff).into(),
                 active_number_bg: rgb(0xe6_f0_ff).into(),
                 active_number: rgb(0x20_64_9e).into(),
-                parameter: rgb(0x4b_4b_4b).into(),
             }
         }
     }
 }
 
 /// A `FileSurfaceAction`: a 28px ghost button (`icon-sm`) or toggle, its glyph 14px.
-fn action(
+pub(crate) fn action(
     id: &'static str,
     glyph: &'static str,
     label: &'static str,
@@ -250,6 +214,58 @@ fn small_button(
         .hover(move |style| style.bg(hover))
         .child(icon(glyph, px(14.), theme.muted_foreground))
         .tooltip(tip(label))
+}
+
+/// `ReadOnlySourcePreview`: a file's lines with their numbers and colours, long ones wrapped.
+pub(crate) fn source_preview(
+    text: Arc<Text>,
+    state: gpui_kit::ListState,
+    theme: &Theme,
+) -> AnyElement {
+    let colors = CodeColors::of(theme);
+    let number_w = CodeGutter::new(theme, text.lines.len()).width;
+    let palette = crate::highlight::palette();
+    let last = text.lines.len().saturating_sub(1);
+    div()
+        .flex_1()
+        .min_h_0()
+        .bg(colors.bg)
+        .font_family(MONO_FONT)
+        .text_size(px(CODE_SIZE))
+        .line_height(px(LINE_HEIGHT))
+        .child(
+            list(state, move |index, _, _| {
+                let line = text.lines.get(index).map(String::as_str).unwrap_or("");
+                let names = text.names.get(index).map_or(&[][..], Vec::as_slice);
+                div()
+                    .flex()
+                    .w_full()
+                    .min_h(px(LINE_HEIGHT))
+                    .when(index == 0, Styled::pt_2)
+                    .when(index == last, Styled::pb_2)
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(number_w))
+                            .pr(px(CH))
+                            .text_right()
+                            .text_color(colors.number)
+                            .child((index + 1).to_string()),
+                    )
+                    .child(div().flex_1().min_w_0().px(px(CH)).child(
+                        crate::diff::view::highlighted(
+                            line,
+                            names,
+                            &[],
+                            colors.bg,
+                            palette.as_ref(),
+                        ),
+                    ))
+                    .into_any_element()
+            })
+            .size_full(),
+        )
+        .into_any_element()
 }
 
 impl FilesPanel {
@@ -1082,7 +1098,7 @@ impl FilesPanel {
         let colors = CodeColors::of(theme);
         let wrap = self.word_wrap(cx);
         let number_w = CodeGutter::new(theme, text.lines.len()).width;
-        let palette = code_palette(theme, cx);
+        let palette = crate::highlight::palette();
         let text = text.clone();
         let last = text.lines.len().saturating_sub(1);
         // The caret line shows while the editor has focus, as Pierre's editor draws it.
@@ -1117,8 +1133,13 @@ impl FilesPanel {
                 list(state.clone(), move |index, _, _| {
                     let line = text.lines.get(index).map(String::as_str).unwrap_or("");
                     let names = text.names.get(index).map_or(&[][..], Vec::as_slice);
-                    let content =
-                        crate::diff::view::highlighted(line, names, &[], colors.bg, &palette);
+                    let content = crate::diff::view::highlighted(
+                        line,
+                        names,
+                        &[],
+                        colors.bg,
+                        palette.as_ref(),
+                    );
                     let is_active = index + 1 == active;
                     let panel = panel.clone();
                     let scroll_panel = panel.clone();
@@ -1537,7 +1558,7 @@ fn render_markdown(cx: &mut gpui_kit::App) -> bool {
 }
 
 /// `ChunkedMarkdown`: the chat's markdown in a `max-w-4xl px-6` column, 6px gutters each side.
-fn rendered_markdown(text: &Text, theme: &Theme) -> AnyElement {
+pub(crate) fn rendered_markdown(text: &Text, theme: &Theme) -> AnyElement {
     div()
         .id("files-markdown")
         .flex_1()
@@ -1722,7 +1743,7 @@ fn row_element(
         .into_any_element()
 }
 
-fn group_digits(value: u32) -> String {
+pub(crate) fn group_digits(value: impl ToString) -> String {
     let digits = value.to_string();
     let mut out = String::new();
     for (index, c) in digits.chars().enumerate() {

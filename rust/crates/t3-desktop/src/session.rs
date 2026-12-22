@@ -19,8 +19,8 @@ use t3_client::t3_protocol::commands::{
     WorkspaceStrategy,
 };
 use t3_client::t3_protocol::common::{
-    ApprovalDecision, CreationSource, InteractionMode, ModelSelection, ProjectId, RunId,
-    RuntimeMode, ThreadId, new_id,
+    ApprovalDecision, ChatAttachment, CreationSource, InteractionMode, ModelSelection, ProjectId,
+    RunId, RuntimeMode, ThreadId, new_id,
 };
 use t3_client::t3_protocol::config::{ServerConfigEvent, ServerProvider};
 use t3_client::t3_protocol::http::parse_pairing_url;
@@ -34,6 +34,7 @@ use t3_client::{
 use tokio::sync::watch;
 use url::Url;
 
+use crate::attachments::Attachment;
 use crate::bridge::{self, Batch, Pump};
 use crate::credentials::{self, SavedServer};
 use crate::timeline::{self, Row, Timeline};
@@ -74,11 +75,37 @@ pub enum Selection {
 /// Emitted when the open thread changes, so the composer can reset.
 pub struct SelectionChanged;
 
-/// A send failed after the composer cleared its text: put `text` back if the user is still on
+/// A message from the composer. `text` is what the user typed, which can be nothing when there
+/// are attachments.
+#[derive(Clone)]
+pub struct Outgoing {
+    pub text: String,
+    pub context: Option<Value>,
+    pub attachments: Vec<Attachment>,
+}
+
+impl Outgoing {
+    fn body(&self) -> String {
+        if self.text.is_empty() {
+            crate::attachments::BOOTSTRAP_PROMPT.into()
+        } else {
+            self.text.clone()
+        }
+    }
+
+    fn wire(&self) -> Vec<ChatAttachment> {
+        self.attachments
+            .iter()
+            .filter_map(Attachment::wire)
+            .collect()
+    }
+}
+
+/// A send failed after the composer cleared its text: put `message` back into the draft of
 /// `selection`.
 pub struct DraftRestored {
     pub selection: Selection,
-    pub text: String,
+    pub message: Outgoing,
 }
 
 /// The app's session, for renderers that have only `App` (message chips).
@@ -217,6 +244,7 @@ impl EventEmitter<RequestDeleteThread> for Session {}
 impl EventEmitter<SelectionChanged> for Session {}
 impl EventEmitter<OpenAddProject> for Session {}
 impl EventEmitter<DraftRestored> for Session {}
+impl EventEmitter<crate::attachment_view::OpenAttachments> for Session {}
 
 impl Session {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -274,6 +302,15 @@ impl Session {
 
     pub fn client(&self) -> Option<&Client> {
         self.client.as_ref()
+    }
+
+    /// Whether the server runs on this computer, so it can read the paths this app sees.
+    pub fn is_local(&self) -> bool {
+        self.server_url
+            .as_ref()
+            .and_then(|url| Url::parse(url).ok())
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .is_some_and(|host| crate::settings::pages::connections::is_local_loopback(&host))
     }
 
     pub fn media(&self) -> Option<&(Url, String)> {
@@ -799,9 +836,8 @@ impl Session {
     /// `false` when nothing was sent and the caller should keep the text.
     pub fn send(
         &mut self,
-        text: String,
+        message: Outgoing,
         model: Option<ModelSelection>,
-        context: Option<Value>,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.can_send() {
@@ -821,7 +857,8 @@ impl Session {
             Selection::Thread(thread_id) => {
                 // `useComposerSend`: the model the composer shows, the title seed and the
                 // context records the prompt still references ride on every send.
-                let mut dispatch = MessageDispatch::new(thread_id, text.clone());
+                let mut dispatch = MessageDispatch::new(thread_id, message.body());
+                dispatch.attachments = message.wire();
                 dispatch.model_selection = model.or_else(|| {
                     self.thread
                         .read(cx)
@@ -829,12 +866,15 @@ impl Session {
                         .as_ref()
                         .map(|detail| detail.thread.model_selection.clone())
                 });
-                dispatch.title_seed = Some(crate::chips::title_seed(&text));
-                if let Some(context) = context {
+                dispatch.title_seed = Some(crate::chips::title_seed(
+                    &message.text,
+                    &message.attachments,
+                ));
+                if let Some(context) = message.context.clone() {
                     dispatch.extra.insert("context".into(), context);
                 }
                 self.dispatch(Command::MessageDispatch(dispatch), cx, move |_, cx| {
-                    cx.emit(DraftRestored { selection, text });
+                    cx.emit(DraftRestored { selection, message });
                 });
                 true
             }
@@ -847,7 +887,7 @@ impl Session {
                 if self.thread.read(cx).busy {
                     return false;
                 }
-                self.launch(project_id, text, model, context, cx);
+                self.launch(project_id, message, model, cx);
                 true
             }
             Selection::None => false,
@@ -857,18 +897,17 @@ impl Session {
     fn launch(
         &mut self,
         project_id: ProjectId,
-        text: String,
+        message: Outgoing,
         model: ModelSelection,
-        context: Option<Value>,
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.client.clone() else {
             return;
         };
         let thread_id = self.draft_thread_id.clone();
-        let title = crate::chips::title_seed(&text);
+        let title = crate::chips::title_seed(&message.text, &message.attachments);
         let mut message_extra = Extra::new();
-        if let Some(context) = context {
+        if let Some(context) = message.context.clone() {
             message_extra.insert("context".into(), context);
         }
         let draft = Selection::Draft(project_id.clone());
@@ -885,8 +924,8 @@ impl Session {
             workspace_strategy: self.draft_workspace.clone(),
             initial_message: Some(InitialMessage {
                 message_id: Some(new_id()),
-                text: text.clone(),
-                attachments: Vec::new(),
+                text: message.body(),
+                attachments: message.wire(),
                 extra: message_extra,
             }),
             extra: Extra::new(),
@@ -933,7 +972,7 @@ impl Session {
                         this.notice = Some(error.to_string().into());
                         cx.emit(DraftRestored {
                             selection: draft,
-                            text,
+                            message,
                         });
                     }
                     None => {}
@@ -1026,6 +1065,7 @@ impl Session {
         &mut self,
         request_id: String,
         answers: Map<String, Value>,
+        attachments: Map<String, Value>,
         cx: &mut Context<Self>,
     ) {
         let Some(thread_id) = self.open_thread_id(cx) else {
@@ -1034,7 +1074,12 @@ impl Session {
         if !self.responding.insert(request_id.clone()) {
             return;
         }
-        let respond = RuntimeRequestRespond::answers(thread_id, request_id.clone(), answers);
+        let mut respond = RuntimeRequestRespond::answers(thread_id, request_id.clone(), answers);
+        if !attachments.is_empty() {
+            respond
+                .extra
+                .insert("attachmentsByQuestionId".into(), attachments.into());
+        }
         self.dispatch(
             Command::RuntimeRequestRespond(respond),
             cx,

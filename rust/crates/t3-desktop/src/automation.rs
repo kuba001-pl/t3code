@@ -151,6 +151,20 @@ fn run(
                 composer.menu_key(rest, true, false, window, cx)
             });
         }
+        // `attach <path>`: as if picked or dropped; `attach-open <n>` and `attach-remove <n>` click
+        // the draft's nth attachment.
+        "attach" => composer.update(cx, |composer, cx| {
+            composer.attach_paths(vec![rest.into()], window, cx);
+        }),
+        "attach-menu" => {
+            composer.update(cx, |composer, cx| composer.toggle_attach_menu(window, cx))
+        }
+        "attach-open" | "attach-remove" => {
+            let index: usize = rest.parse().map_err(|_| "attach-open <n>")?;
+            composer.update(cx, |composer, cx| {
+                composer.click_attachment(index, command == "attach-remove", window, cx)
+            })?;
+        }
         "focus" => composer.update(cx, |composer, cx| composer.focus(window, cx)),
         "send" => composer.update(cx, |composer, cx| composer.submit(window, cx)),
         "interrupt" => composer.update(cx, super::composer::Composer::interrupt),

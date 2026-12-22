@@ -327,12 +327,11 @@ impl WorkflowsView {
                     .default_value(shown)
             });
             let path = name.clone();
-            let parameter = crate::files::parameter_color(theme(cx));
             editor.update(cx, |editor, cx| {
                 editor.set_highlighter_factory(
                     std::rc::Rc::new(move |_| {
                         crate::highlight::syntax_for_path(&path).map(|syntax| {
-                            Box::new(crate::highlight::FileHighlighter::new(syntax, parameter)) as _
+                            Box::new(crate::highlight::FileHighlighter::new(&path, syntax)) as _
                         })
                     }),
                     cx,

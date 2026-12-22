@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 use serde_json::{Map, Value};
 
+use crate::attachment_view::{FilePreview, Item, Origin};
 use crate::device_panel::{Device, DevicePanel, DevicePanelEvent};
 use crate::diff::DiffPanel;
 use crate::files::{FilesEvent, FilesPanel, Target};
@@ -45,6 +46,8 @@ pub enum Surface {
     File(SharedString),
     /// A pull request (`pull-request:<project>:[<host>:]<repository>:<number>`).
     PullRequest(SharedString),
+    /// A sent file (`attachment:<id>`).
+    Attachment(SharedString),
 }
 
 impl Surface {
@@ -55,7 +58,7 @@ impl Surface {
             Surface::Device => "device",
             Surface::Terminal(id) => id,
             Surface::Files => "files",
-            Surface::File(id) | Surface::PullRequest(id) => id,
+            Surface::File(id) | Surface::PullRequest(id) | Surface::Attachment(id) => id,
         }
     }
 
@@ -242,6 +245,8 @@ pub struct RightPanel {
     pub modal_open: bool,
     /// Pull request tabs' panels, by thread and surface id, made when first shown.
     pull_requests: HashMap<(String, SharedString), Entity<PrDetail>>,
+    /// Sent files' previews, by thread and surface id.
+    attachments: HashMap<(String, SharedString), Entity<FilePreview>>,
 }
 
 /// `encodeURIComponent`.
@@ -377,12 +382,29 @@ impl RightPanel {
             terminal_available: false,
             modal_open: false,
             pull_requests: HashMap::new(),
+            attachments: HashMap::new(),
         }
     }
 
     /// `openPullRequest`: the pull request's tab, added or brought forward, and the panel open.
     pub fn open_pull_request(&mut self, reference: &PrRef, cx: &mut Context<Self>) {
         self.open(Surface::pull_request(reference), cx);
+    }
+
+    /// `openAttachment`: a sent file's tab.
+    pub fn open_attachment(&mut self, item: Item, cx: &mut Context<Self>) {
+        let (Some(thread), Origin::Sent(sent)) = (self.thread_key(cx), &item.origin) else {
+            return;
+        };
+        let id: SharedString = format!("attachment:{}", sent.id).into();
+        self.attachments
+            .entry((thread, id.clone()))
+            .or_insert_with(|| cx.new(|cx| FilePreview::new(item, cx)));
+        self.open(Surface::Attachment(id), cx);
+    }
+
+    fn attachment(&self, id: &SharedString, cx: &App) -> Option<&Entity<FilePreview>> {
+        self.attachments.get(&(self.thread_key(cx)?, id.clone()))
     }
 
     /// The pull request tab's panel for this thread, made on first show.
@@ -768,6 +790,9 @@ impl RightPanel {
         if let (Surface::PullRequest(id), Some(key)) = (surface, self.thread_key(cx)) {
             self.pull_requests.remove(&(key, id.clone()));
         }
+        if let (Surface::Attachment(id), Some(key)) = (surface, self.thread_key(cx)) {
+            self.attachments.remove(&(key, id.clone()));
+        }
         self.update_state(cx, |state| state.remove(surface));
     }
 
@@ -905,6 +930,15 @@ impl RightPanel {
                 let (glyph, light, dark) = crate::file_icons::file_icon(path);
                 tint = Some(gpui_kit::rgb(if theme.is_dark() { dark } else { light }).into());
                 (glyph, crate::files::model::name_of(path).to_owned().into())
+            }
+            Surface::Attachment(id) => {
+                let name = self
+                    .attachment(id, cx)
+                    .map(|preview| preview.read(cx).item.name.clone())
+                    .unwrap_or_default();
+                let (glyph, light, dark) = crate::file_icons::file_icon(&name);
+                tint = Some(gpui_kit::rgb(if theme.is_dark() { dark } else { light }).into());
+                (glyph, name.into())
             }
             Surface::Device => (
                 self.device.read(cx).platform_icon(cx),
@@ -1369,6 +1403,10 @@ impl Render for RightPanel {
             Some(surface @ Surface::PullRequest(_)) => self
                 .pull_request_panel(surface, window, cx)
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Some(Surface::Attachment(id)) => self.attachment(id, cx).map_or_else(
+                || div().into_any_element(),
+                |preview| preview.clone().into_any_element(),
+            ),
             Some(Surface::Diff) => self.diff.clone().into_any_element(),
             Some(Surface::Device) => self.device.clone().into_any_element(),
             Some(Surface::Files | Surface::File(_)) => self.files.clone().into_any_element(),

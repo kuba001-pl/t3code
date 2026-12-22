@@ -2,14 +2,12 @@
 //! The web's are a live composer, a Pierre diff and a Ghostty surface; these draw the same
 //! fixed content with this client's fonts, palette and terminal painter.
 
-use std::sync::LazyLock;
-
+use gpui_kit::base::input::HighlightStyleResolver as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Bounds, FontWeight, Hsla, IntoElement, ParentElement, Pixels, Styled, canvas, div,
     px, rgb,
 };
-use serde_json::Value;
 
 use crate::assets::{MONO_FONT, UI_FONT};
 use crate::terminal::emulator::{Emulator, GridSize};
@@ -84,22 +82,6 @@ pub fn prompt(theme: &Theme, family: &str, size: f32) -> AnyElement {
                 .children(parts),
         )
         .into_any_element()
-}
-
-/// The code palette (`assets/themes`: pierre-dark, t3-light) by syntax scope.
-static SYNTAX: LazyLock<[Value; 2]> = LazyLock::new(|| {
-    [
-        serde_json::from_str(include_str!("../../../assets/themes/t3-light.json"))
-            .unwrap_or_default(),
-        serde_json::from_str(include_str!("../../../assets/themes/t3-dark.json"))
-            .unwrap_or_default(),
-    ]
-});
-
-fn syntax(dark: bool, scope: &str) -> Option<Hsla> {
-    let value = SYNTAX[usize::from(dark)]["style"]["syntax"][scope]["color"].as_str()?;
-    let rgb = u32::from_str_radix(value.trim_start_matches('#').get(..6)?, 16).ok()?;
-    Some(hex(rgb))
 }
 
 /// `DIFF_PREVIEW_PATCH`'s lines as `(scope, text)` tokens; `param` is the code foreground's
@@ -195,6 +177,7 @@ pub fn code(theme: &Theme, family: &str, size: f32) -> AnyElement {
     );
     let line_number = pick(0x8a_8a_8b, 0x9c_9c_9c);
     let line_height = px((size * 1.54).round());
+    let palette = crate::highlight::Palette::builtin(dark);
     let row = |change: Change, tokens: &[(&str, &str)]| {
         let (number, bg, word_bg, ink, bar) = match change {
             Change::Context(n) => (n, None, None, line_number, None),
@@ -218,7 +201,10 @@ pub fn code(theme: &Theme, family: &str, size: f32) -> AnyElement {
             let color = match *scope {
                 "" => theme.foreground,
                 "param" => theme.muted_foreground,
-                scope => syntax(dark, scope).unwrap_or(theme.foreground),
+                scope => palette
+                    .style(scope)
+                    .and_then(|style| style.color)
+                    .unwrap_or(theme.foreground),
             };
             let token = div().text_color(color).child(text.replace(' ', "\u{a0}"));
             if in_mark {

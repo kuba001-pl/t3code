@@ -5,7 +5,7 @@ mod agents;
 pub mod appearance;
 mod chat;
 pub mod color_picker;
-mod connections;
+pub mod connections;
 mod desktop_only;
 mod device_host_editor;
 mod devices;

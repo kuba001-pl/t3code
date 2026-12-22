@@ -450,7 +450,13 @@ impl ThemeEditor {
             return;
         }
         let shown = Theme::from_roles(&next.1, next.0);
-        shown.apply_to_components(cx);
+        let syntax = self
+            .editing
+            .as_ref()
+            .or(self.source.as_ref())
+            .and_then(|theme| theme["syntax"].get(palette::mode_key(next.0)))
+            .cloned();
+        shown.apply_to_components(syntax.as_ref(), cx);
         cx.set_global(shown);
         cx.refresh_windows();
         self.shown = Some(next);

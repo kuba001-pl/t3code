@@ -14,11 +14,11 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement, Styled, StyledText, WeakEntity, Window, div, list,
     px, rgb,
 };
-use syntect::parsing::SyntaxReference;
 
 use super::patch::{Change, FileDiff, Kind, Line, Row};
 use super::{DiffPanel, Entry, Reveal};
 use crate::assets::{MONO_FONT, UI_FONT};
+use crate::highlight::{Palette, Syntax};
 use crate::theme::Theme;
 use crate::ui::{icon, tip};
 
@@ -46,7 +46,7 @@ pub struct FileHighlight {
 }
 
 impl FileHighlight {
-    pub fn compute(syntax: &'static SyntaxReference, diff: &FileDiff) -> Self {
+    pub fn compute(syntax: Syntax, diff: &FileDiff) -> Self {
         let side = |new_side: bool| {
             let (text, ranges) = diff.side_text(new_side);
             let names = crate::highlight::parse(syntax, &text);
@@ -230,7 +230,7 @@ struct Snapshot {
     wrap: bool,
     lazy: bool,
     expandable: bool,
-    palette: Arc<dyn HighlightStyleResolver>,
+    palette: Arc<Palette>,
     hovered: Option<usize>,
     scroll_x: HashMap<String, f32>,
     panel: WeakEntity<DiffPanel>,
@@ -296,11 +296,7 @@ pub(crate) fn highlighted(
 pub type LineNames = Vec<(Range<usize>, &'static str)>;
 
 /// Highlights a whole file version and cuts the names per line (revealed context).
-pub fn line_names(
-    syntax: &'static SyntaxReference,
-    lines: &[String],
-    parameters: bool,
-) -> Vec<LineNames> {
+pub fn line_names(syntax: Syntax, lines: &[String]) -> Vec<LineNames> {
     let mut text = String::new();
     let mut ranges = Vec::with_capacity(lines.len());
     for line in lines {
@@ -309,7 +305,7 @@ pub fn line_names(
         ranges.push(start..text.len());
         text.push('\n');
     }
-    let names = crate::highlight::parse_names(syntax, &text, parameters);
+    let names = crate::highlight::parse(syntax, &text);
     let mut cursor = 0;
     ranges
         .into_iter()
@@ -1219,7 +1215,7 @@ pub fn code_view(
         wrap: panel.word_wrap(cx),
         lazy: panel.is_lazy(),
         expandable: panel.expandable(),
-        palette: DiffPanel::palette(cx),
+        palette: crate::highlight::palette(),
         hovered: panel.hovered_file,
         scroll_x: panel.scroll_x.clone(),
         panel: cx.entity().downgrade(),

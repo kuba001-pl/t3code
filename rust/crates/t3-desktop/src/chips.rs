@@ -10,6 +10,7 @@ use gpui_kit::component::text::{
     InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
     markdown_ast,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px, rgb,
@@ -39,6 +40,11 @@ pub enum Chip {
     Terminal {
         context_id: String,
     },
+    /// An attached image (`image_<id>`) or file (`file_<id>`).
+    Attachment {
+        image: bool,
+        id: String,
+    },
 }
 
 const SEPARATOR: char = '\u{1f}';
@@ -53,6 +59,8 @@ impl Chip {
             }
             Chip::Skill { name } => format!("skill{SEPARATOR}{name}"),
             Chip::Terminal { context_id } => format!("terminal{SEPARATOR}{context_id}"),
+            Chip::Attachment { image: true, id } => format!("image{SEPARATOR}{id}"),
+            Chip::Attachment { image: false, id } => format!("attachment{SEPARATOR}{id}"),
         }
     }
 
@@ -69,6 +77,14 @@ impl Chip {
             },
             "skill" => Chip::Skill { name: value },
             "terminal" => Chip::Terminal { context_id: value },
+            "image" => Chip::Attachment {
+                image: true,
+                id: value,
+            },
+            "attachment" => Chip::Attachment {
+                image: false,
+                id: value,
+            },
             _ => return None,
         })
     }
@@ -90,23 +106,56 @@ fn accent(kind: &str, dark: bool) -> Hsla {
     rgb(hex).into()
 }
 
+/// The icon of an attachment's chip (`FileChip`, `ImageChipButton`).
+pub fn attachment_glyph(image: bool, name: &str) -> &'static str {
+    if image {
+        "image"
+    } else if crate::attachments::mime_for_name(name).starts_with("video/") {
+        "film"
+    } else {
+        "paperclip"
+    }
+}
+
+/// `middleTruncateAttachmentName`: 36 characters, the last 14 kept.
+fn short_name(name: &str) -> String {
+    let characters: Vec<char> = name.chars().collect();
+    if characters.len() <= 36 {
+        return name.to_owned();
+    }
+    let head: String = characters[..21].iter().collect();
+    let tail: String = characters[characters.len() - 14..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// An attachment's chip, with its upload progress after the name.
+pub fn attachment_chip(
+    glyph: &'static str,
+    name: &str,
+    suffix: Option<String>,
+    ink: Hsla,
+) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.8))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(ink)
+        .child(icon(glyph, px(14.), ink))
+        .child(short_name(name))
+        .children(suffix.map(|suffix| div().ml(px(1.8)).text_size(px(10.)).child(suffix)))
+}
+
 /// One chip: 14px icon, 2.8px gap, medium label in the accent (models keep the text colour).
 pub fn render(chip: &Chip, label: &str, session: &Session, theme: &Theme) -> AnyElement {
     let dark = theme.is_dark();
     let size = px(14.);
     let (glyph, ink): (AnyElement, Hsla) = match chip {
-        Chip::File { path } => {
-            let (name, light, dark_color) = crate::file_icons::file_icon(path);
-            (
-                icon(
-                    name,
-                    size,
-                    rgb(if dark { dark_color } else { light }).into(),
-                )
-                .into_any_element(),
-                accent("mention", dark),
-            )
-        }
+        Chip::File { path } => (
+            crate::file_icons::entry_icon(path, size, theme),
+            accent("mention", dark),
+        ),
         Chip::Thread { thread_id } => {
             let project = session.shell.threads.get(thread_id).and_then(|thread| {
                 session
@@ -135,6 +184,10 @@ pub fn render(chip: &Chip, label: &str, session: &Session, theme: &Theme) -> Any
             icon("terminal", size, accent("terminal", dark)).into_any_element(),
             accent("terminal", dark),
         ),
+        Chip::Attachment { image, .. } => {
+            let glyph = attachment_glyph(*image, label);
+            return attachment_chip(glyph, label, None, theme.foreground).into_any_element();
+        }
     };
     div()
         .flex()
@@ -375,9 +428,28 @@ pub fn composer_chips(
     resolved
 }
 
-/// `deriveThreadTitleSeed` for a prompt: context references as their labels, file links as
-/// their names, model mentions as slugs, whitespace collapsed, cut to 50 characters plus `...`.
-pub fn title_seed(text: &str) -> String {
+/// `stripInlineContextReferences`.
+pub fn without_references(text: &str) -> String {
+    CONTEXT_LINK.replace_all(text, "").into_owned()
+}
+
+/// `text` without the references to one context record.
+pub fn without_reference(text: &str, context_id: &str) -> String {
+    CONTEXT_LINK
+        .replace_all(text, |link: &regex::Captures<'_>| {
+            if link[3].ends_with(&format!("/{context_id}")) {
+                String::new()
+            } else {
+                link[0].to_owned()
+            }
+        })
+        .into_owned()
+}
+
+/// `deriveThreadTitleSeed`: context references as their labels, file links as their names, model
+/// mentions as slugs, whitespace collapsed, cut to 50 characters plus `...`. A message with no
+/// words is named after its images or its first file.
+pub fn title_seed(text: &str, attachments: &[crate::attachments::Attachment]) -> String {
     let prose = CONTEXT_LINK.replace_all(text, |link: &regex::Captures<'_>| {
         if &link[1] == "!" || link[3].starts_with("t3-context://v1/image/") {
             String::new()
@@ -410,9 +482,16 @@ pub fn title_seed(text: &str) -> String {
         let slug = trim_slug(&mention[2]);
         format!("{slug}{}", &mention[2][slug.len()..])
     });
-    let normalized = slugs.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut normalized = slugs.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty() {
-        return "New thread".into();
+        match attachments.iter().filter(|file| file.image).count() {
+            0 => match attachments.first() {
+                Some(file) => normalized = format!("File: {}", file.name),
+                None => return "New thread".into(),
+            },
+            1 => return "Attached image".into(),
+            _ => return "Attached images".into(),
+        }
     }
     let chars: Vec<char> = normalized.chars().collect();
     if chars.len() <= 50 {
@@ -435,6 +514,14 @@ fn context_chip(path: &str) -> Option<Chip> {
         }),
         "terminal" => Some(Chip::Terminal {
             context_id: id.strip_prefix("terminal_")?.to_owned(),
+        }),
+        "image" => Some(Chip::Attachment {
+            image: true,
+            id: id.strip_prefix("image_")?.to_owned(),
+        }),
+        "file" => Some(Chip::Attachment {
+            image: false,
+            id: id.strip_prefix("file_")?.to_owned(),
         }),
         _ => None,
     }
@@ -579,10 +666,21 @@ impl MarkdownPlugin for ChipLinks {
             Chip::File { path } => path.clone(),
             _ => link.label.to_string(),
         };
+        let reference = match &link.chip {
+            Chip::Attachment { image, id } => {
+                Some(format!("{}_{id}", if *image { "image" } else { "file" }))
+            }
+            _ => None,
+        };
         div()
             .id(SharedString::from(format!("chip-{}", link.chip.id())))
             .child(render(&link.chip, &link.label, session, &theme))
             .tooltip(crate::ui::tip(tip))
+            .when_some(reference, |chip, reference| {
+                chip.cursor_pointer().on_click(move |_, _, cx| {
+                    crate::sent_attachments::open_reference(&reference, cx);
+                })
+            })
             .into_any_element()
     }
 
@@ -639,21 +737,23 @@ mod tests {
     fn title_seeds_match_the_web() {
         assert_eq!(
             title_seed(
-                "Compare [Run the heavy benchmark turn](t3-context://v1/thread/thread_c38c) with [colors.ts](src/colors.ts) using model:devReplay/showcase and $review @src/lib/math.ts now"
+                "Compare [Run the heavy benchmark turn](t3-context://v1/thread/thread_c38c) with [colors.ts](src/colors.ts) using model:devReplay/showcase and $review @src/lib/math.ts now",
+                &[]
             ),
             "Compare Run the heavy benchmark turn with colors.t..."
         );
         assert_eq!(
             title_seed(
-                "Look at [colors.ts](src/colors.ts) like [Give me a quick tour of this project](t3-context://v1/thread/thread_94ae)"
+                "Look at [colors.ts](src/colors.ts) like [Give me a quick tour of this project](t3-context://v1/thread/thread_94ae)",
+                &[]
             ),
             "Look at colors.ts like Give me a quick tour of thi..."
         );
         assert_eq!(
-            title_seed("use model:devReplay/showcase now"),
+            title_seed("use model:devReplay/showcase now", &[]),
             "use showcase now"
         );
-        assert_eq!(title_seed("  "), "New thread");
+        assert_eq!(title_seed("  ", &[]), "New thread");
     }
 
     #[test]

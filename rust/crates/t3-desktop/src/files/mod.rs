@@ -7,9 +7,9 @@
 //! a file reads when it is shown.
 
 pub mod model;
-mod view;
+pub(crate) mod view;
 
-pub use view::{CODE_SIZE, CodeGutter, LINE_HEIGHT, parameter_color};
+pub use view::{CODE_SIZE, CodeGutter, LINE_HEIGHT};
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -1418,7 +1418,7 @@ impl FilesPanel {
 }
 
 impl Text {
-    fn new(path: &str, value: &Value) -> Self {
+    pub(crate) fn new(path: &str, value: &Value) -> Self {
         let contents = value["contents"].as_str().unwrap_or_default().to_owned();
         let mut lines: Vec<String> = contents.split('\n').map(str::to_owned).collect();
         for line in &mut lines {
@@ -1428,7 +1428,7 @@ impl Text {
         }
         // Pierre's editor shows the empty line after a final newline.
         let names = crate::highlight::syntax_for_path(path)
-            .map(|syntax| crate::diff::view::line_names(syntax, &lines, true))
+            .map(|syntax| crate::diff::view::line_names(syntax, &lines))
             .unwrap_or_default();
         Self {
             lines,

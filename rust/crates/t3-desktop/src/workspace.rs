@@ -9,7 +9,10 @@ use gpui_kit::{
 };
 
 use crate::assets::UI_FONT;
-use crate::composer::Composer;
+use crate::attachment_view::{
+    self, Closed, FilePreview, Lightbox, OpenAttachments, Origin, PreviewEvent,
+};
+use crate::composer::{Composer, ConfirmRemoveImage};
 use crate::device_float::{DeviceFloat, InsetsChanged};
 use crate::palette::{Palette, PaletteEvent};
 use crate::right_panel::RightPanel;
@@ -79,6 +82,9 @@ pub struct Workspace {
     pub workflows: Option<Entity<crate::workflows::WorkflowsView>>,
     pub theme_editor: Option<Entity<crate::theme_editor::ThemeEditor>>,
     pub guest_share: Option<Entity<crate::guest_share::GuestShareDialog>>,
+    pub lightbox: Option<Entity<Lightbox>>,
+    /// A draft file's preview dialog.
+    pub attachment_preview: Option<Entity<FilePreview>>,
     pub theme_add: Option<Entity<crate::theme_add::ThemeAdd>>,
     pub device_setup: Option<Entity<crate::device_setup::DeviceSetup>>,
     /// The sidebar was open when Workflows collapsed it.
@@ -327,6 +333,40 @@ impl Workspace {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &OpenAttachments, window, cx| {
+                this.open_attachments(event, window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &composer,
+            window,
+            |this, _, event: &ConfirmRemoveImage, window, cx| {
+                let id = event.id.clone();
+                this.ask(
+                    PendingConfirmArgs {
+                        dialog: crate::dialog::Confirm {
+                            title: format!("Remove {} from the message?", event.name).into(),
+                            description: Some(
+                                "It is referenced in your text; removing it also removes every reference."
+                                    .into(),
+                            ),
+                        },
+                        on_confirm: Box::new(move |this, window, cx| {
+                            this.composer.update(cx, |composer, cx| {
+                                composer.drop_attachment(&id, window, cx);
+                            });
+                        }),
+                    },
+                    window,
+                    cx,
+                );
+            },
+        )
+        .detach();
         let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
         let toasts = crate::toast::stack(cx);
         // `readInitialThreadSidebarWidth`: a stored width, at least 13rem.
@@ -371,6 +411,8 @@ impl Workspace {
             custom_snooze_return: None,
             _custom_snooze_events: None,
             guest_share: None,
+            lightbox: None,
+            attachment_preview: None,
             theme_add: None,
             device_setup: None,
             theme_editor: None,
@@ -542,6 +584,58 @@ impl Workspace {
             window,
             cx,
         );
+    }
+
+    /// Images open in the lightbox, a draft's file in a dialog and a sent one in the right panel.
+    fn open_attachments(
+        &mut self,
+        event: &OpenAttachments,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = event.items.get(event.index) else {
+            return;
+        };
+        let restore = window.focused(cx);
+        if item.image {
+            let lightbox = cx.new(|cx| Lightbox::new(event, window, cx));
+            cx.subscribe_in(&lightbox, window, move |this, _, _: &Closed, window, cx| {
+                this.lightbox = None;
+                if let Some(handle) = &restore {
+                    window.focus(handle, cx);
+                }
+                cx.notify();
+            })
+            .detach();
+            self.lightbox = Some(lightbox);
+        } else if matches!(item.origin, Origin::Sent(_)) {
+            let item = item.clone();
+            self.right_panel
+                .update(cx, |panel, cx| panel.open_attachment(item, cx));
+        } else {
+            let item = item.clone();
+            let preview = cx.new(|cx| FilePreview::new(item, cx));
+            window.focus(&gpui_kit::Focusable::focus_handle(preview.read(cx), cx), cx);
+            cx.subscribe_in(
+                &preview,
+                window,
+                move |this, _, event: &PreviewEvent, window, cx| {
+                    this.attachment_preview = None;
+                    if let Some(handle) = &restore {
+                        window.focus(handle, cx);
+                    }
+                    if let PreviewEvent::Remove(id) = event {
+                        this.composer.update(cx, |composer, cx| {
+                            composer.drop_attachment(id, window, cx);
+                        });
+                    }
+                    cx.notify();
+                },
+            )
+            .detach();
+            self.attachment_preview = Some(preview);
+        }
+        cx.notify();
     }
 
     /// Opens "Share with guest" for a thread.
@@ -1620,6 +1714,12 @@ impl Render for Workspace {
         .children(self.palette.clone())
         .children(self.custom_snooze.clone())
         .children(self.guest_share.clone())
+        .children(self.lightbox.clone())
+        .children(
+            self.attachment_preview
+                .as_ref()
+                .map(|preview| attachment_view::dialog(preview, window, &theme)),
+        )
         .children(self.theme_add.clone())
         .children(self.device_setup.clone())
         .children(self.confirm_dialog(cx))

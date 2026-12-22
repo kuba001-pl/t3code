@@ -265,8 +265,9 @@ impl Theme {
         }
     }
 
-    /// Points gpui-component's controls (text inputs, markdown, scrollbars) at these tokens.
-    pub fn apply_to_components(&self, cx: &mut gpui_kit::App) {
+    /// Points gpui-component's controls (text inputs, markdown, scrollbars) at these tokens, and
+    /// code at a custom theme's `syntax` for this appearance.
+    pub fn apply_to_components(&self, syntax: Option<&serde_json::Value>, cx: &mut gpui_kit::App) {
         use gpui_kit::component::{Theme as ComponentTheme, ThemeMode};
         let mode = if self.is_dark() {
             ThemeMode::Dark
@@ -314,31 +315,9 @@ impl Theme {
             theme.table_head_foreground = tokens.foreground.opacity(0.9);
             theme.table_hover = gpui_kit::transparent_black();
             theme.table_row_border = tokens.foreground.opacity(0.048);
-            theme.highlight_theme = syntax_theme(tokens.is_dark());
         });
-        crate::highlight::install(cx);
+        crate::highlight::install(self.is_dark(), syntax, cx);
     }
-}
-
-/// The code block palette: the web's `pierre-dark`, and `t3-light` (pierre-light darkened to
-/// read on every light code surface). Generated from the web's themes; see `assets/themes`.
-fn syntax_theme(dark: bool) -> std::sync::Arc<gpui_kit::component::highlighter::HighlightTheme> {
-    use std::sync::{Arc, LazyLock};
-
-    use gpui_kit::component::highlighter::HighlightTheme;
-    static DARK: LazyLock<Arc<HighlightTheme>> = LazyLock::new(|| {
-        Arc::new(
-            serde_json::from_str(include_str!("../assets/themes/t3-dark.json"))
-                .expect("t3-dark.json"),
-        )
-    });
-    static LIGHT: LazyLock<Arc<HighlightTheme>> = LazyLock::new(|| {
-        Arc::new(
-            serde_json::from_str(include_str!("../assets/themes/t3-light.json"))
-                .expect("t3-light.json"),
-        )
-    });
-    if dark { DARK.clone() } else { LIGHT.clone() }
 }
 
 /// The web's built-in `MAINTAINER_THEMES` (`apps/web/src/themes`), their `ThemeColors` roles
