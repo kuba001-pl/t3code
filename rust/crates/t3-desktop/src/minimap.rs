@@ -9,8 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement,
     IntoElement, ListState, MouseButton, MouseMoveEvent, ParentElement, Pixels, Render,
-    ScrollWheelEvent, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px,
-    size,
+    ScrollEvent, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px, size,
 };
 use t3_client::t3_protocol::common::RunStatus;
 use t3_client::t3_protocol::thread::TurnItemBody;
@@ -446,7 +445,7 @@ impl Render for Minimap {
             )
         });
         let wheel = list.clone();
-        root.on_scroll_wheel(move |event: &ScrollWheelEvent, window, cx| {
+        root.on_scroll(move |event: &ScrollEvent, window, cx| {
             wheel.scroll_by(-event.delta.pixel_delta(window.line_height()).y);
             window.refresh();
             cx.stop_propagation();

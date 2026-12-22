@@ -7,8 +7,8 @@ use gpui_kit::{Context, Entity, EventEmitter, SharedString, Task};
 use serde_json::{Value, json};
 use t3_client::Client;
 use t3_client::store::ThreadDetail;
-use t3_client::t3_protocol::common::{ChatAttachment, ThreadId, TurnItemId};
-use t3_client::t3_protocol::thread::{RunStatus, TurnItem, TurnItemBody};
+use t3_client::t3_protocol::common::{ChatAttachment, RunStatus, ThreadId, TurnItemId};
+use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 use url::Url;
 
 use super::{DraftRestored, Outgoing, Selection, Session};

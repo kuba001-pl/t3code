@@ -46,7 +46,7 @@ pub fn save(server: &SavedServer) -> std::io::Result<()> {
 
 /// Writes `bytes` to `path` all at once: a 0600 temp file beside it, renamed over it, so a crash
 /// never leaves a half-written or world-readable credential. A missing directory is made 0700.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::other("no config directory"))?;

@@ -7569,6 +7569,7 @@ dependencies = [
  "futures-util",
  "gpui-kit",
  "image",
+ "markdown",
  "mime_guess",
  "regex",
  "reqwest",

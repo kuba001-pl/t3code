@@ -8,14 +8,15 @@ use std::sync::{Arc, OnceLock};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClipboardEntry, Context, FontWeight, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, PathPromptOptions, StatefulInteractiveElement, Styled,
-    StyledImage, Task, Window, deferred, div, img, px,
+    AnyElement, App, AppContext, ClipboardEntry, Context, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, PathPromptOptions, StatefulInteractiveElement, Styled, StyledImage,
+    Task, Window, deferred, div, img, px,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::{RuntimeMode, ThreadId};
 
 use super::Composer;
+use super::draft_store::{Draft, DraftStore, Stored, StoredFile, without_missing};
 use crate::attachment_view::AttachFile;
 use crate::attachments::{self, Attachment, Kind, Source, Upload};
 use crate::bridge::{self, Pump};
@@ -36,6 +37,10 @@ pub struct SavedDraft {
     reply: Option<Value>,
     /// Files of it wait in its composer.
     attached: bool,
+    /// Those of the last run, until a composer shows the draft.
+    unread: Vec<StoredFile>,
+    /// What the disk held of a discarded draft, for undo.
+    stored: Option<Stored>,
 }
 
 /// The thread or draft the composer is writing to: its key, and the thread a draft becomes.
@@ -123,8 +128,30 @@ pub struct SavedDrafts {
 
 impl gpui_kit::Global for SavedDrafts {}
 
+fn saved(cx: &mut App) -> &mut SavedDrafts {
+    if cx.try_global::<SavedDrafts>().is_none() {
+        let drafts = DraftStore::open(cx).into_iter().map(|(key, stored)| {
+            let draft = SavedDraft {
+                attached: !stored.files.is_empty(),
+                text: stored.text,
+                terminal_contexts: stored.contexts,
+                reply: stored.reply,
+                unread: stored.files,
+                stored: None,
+            };
+            (key, draft)
+        });
+        let saved = SavedDrafts {
+            drafts: drafts.collect(),
+            ..SavedDrafts::default()
+        };
+        cx.set_global(saved);
+    }
+    cx.global_mut::<SavedDrafts>()
+}
+
 fn saved_drafts(cx: &mut App) -> &mut HashMap<String, SavedDraft> {
-    &mut cx.default_global::<SavedDrafts>().drafts
+    &mut saved(cx).drafts
 }
 
 impl SavedDrafts {
@@ -141,19 +168,24 @@ impl SavedDrafts {
     }
 
     pub fn discard(thread: &str, cx: &mut App) -> Option<SavedDraft> {
-        let saved = cx.default_global::<Self>();
-        let draft = saved.drafts.remove(thread)?;
+        let saved = saved(cx);
+        let mut draft = saved.drafts.remove(thread)?;
         saved.discarded.insert(thread.to_owned());
+        draft.stored = DraftStore::take(thread, cx);
         Some(draft)
     }
 
     /// Takes a discard back, unless the thread has a new draft by now.
-    pub fn restore(thread: &str, draft: SavedDraft, cx: &mut App) -> bool {
-        let saved = cx.default_global::<Self>();
+    pub fn restore(thread: &str, mut draft: SavedDraft, cx: &mut App) -> bool {
+        let stored = draft.stored.take();
+        let saved = saved(cx);
         if saved.drafts.contains_key(thread) || !saved.discarded.remove(thread) {
             return false;
         }
         saved.drafts.insert(thread.to_owned(), draft);
+        if let Some(stored) = stored {
+            DraftStore::put(thread, stored, cx);
+        }
         true
     }
 }
@@ -174,6 +206,7 @@ impl Composer {
     /// Each thread and draft has its own prompt and attachments: puts the old ones away and
     /// brings the new ones back.
     pub(super) fn switch_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        saved(cx);
         let next = surface(self.session.read(cx));
         let previous = std::mem::replace(&mut self.attachments.surface, next.clone());
         if previous == next {
@@ -186,30 +219,105 @@ impl Composer {
             if let Some(list) = self.attachments.lists.remove(&previous.key) {
                 self.attachments.lists.insert(next.key.clone(), list);
             }
+            DraftStore::take(&previous.key, cx);
             return;
         }
         self.attachments.held = false;
         self.attachments.menu = false;
         self.save_draft(previous, cx);
         if let Some(next) = &next
-            && cx
-                .default_global::<SavedDrafts>()
-                .discarded
-                .remove(&next.key)
+            && saved(cx).discarded.remove(&next.key)
         {
             for file in self.attachments.lists.remove(&next.key).unwrap_or_default() {
                 self.discard(&file, cx);
             }
         }
         let saved = next
+            .as_ref()
             .and_then(|next| saved_drafts(cx).remove(&next.key))
             .unwrap_or_default();
         self.terminal_contexts = saved.terminal_contexts;
         self.reply = saved.reply;
-        self.set_text(&saved.text, window, cx);
+        let mut gone = Vec::new();
+        let (mut images, mut files) = (Vec::new(), Vec::new());
+        for file in saved.unread {
+            let context = file.context_id();
+            match file.attachment() {
+                Some(file) if file.image => images.push(file),
+                Some(file) => files.push(file),
+                None => gone.push(context),
+            }
+        }
+        if let Some(next) = next {
+            let ids: Vec<String> = files.iter().map(|file| file.id.clone()).collect();
+            let list = self.attachments.lists.entry(next.key.clone()).or_default();
+            list.extend(files);
+            self.set_text(&without_missing(saved.text, &gone), window, cx);
+            for id in ids {
+                self.start_upload(&id, window, cx);
+            }
+            if !images.is_empty() {
+                self.prepare(next.key, images, false, window, cx);
+            }
+        } else {
+            self.set_text("", window, cx);
+        }
+    }
+
+    /// The draft of `key` as the composer holds it, for the disk.
+    fn note(&self, key: &str, cx: &mut App) {
+        let text = match self.question_request {
+            Some(_) => self.stashed_prompt.clone().unwrap_or_default().into(),
+            None => self.input.read(cx).value(),
+        };
+        let draft = Draft {
+            text: &text,
+            contexts: &self.terminal_contexts,
+            reply: self.reply.as_ref(),
+            files: self.attachments.lists.get(key).map_or(&[], Vec::as_slice),
+        };
+        DraftStore::note(key, &draft, cx);
+    }
+
+    pub(super) fn note_draft(&self, cx: &mut App) {
+        if let Some(surface) = &self.attachments.surface {
+            self.note(&surface.key, cx);
+        }
+    }
+
+    /// [`Self::note`] for a draft that is put away.
+    fn note_saved(&self, key: &str, cx: &mut App) {
+        let Some(saved) = saved_drafts(cx).get(key) else {
+            return;
+        };
+        let (text, contexts, reply) = (
+            saved.text.clone(),
+            saved.terminal_contexts.clone(),
+            saved.reply.clone(),
+        );
+        if !saved.unread.is_empty() {
+            let stored = Stored {
+                text,
+                contexts,
+                reply,
+                files: saved.unread.clone(),
+            };
+            DraftStore::put(key, stored, cx);
+            return;
+        }
+        let draft = Draft {
+            text: &text,
+            contexts: &contexts,
+            reply: reply.as_ref(),
+            files: self.attachments.lists.get(key).map_or(&[], Vec::as_slice),
+        };
+        DraftStore::note(key, &draft, cx);
     }
 
     fn save_draft(&mut self, surface: Option<Surface>, cx: &mut App) {
+        if let Some(surface) = &surface {
+            self.note(&surface.key, cx);
+        }
         let text = if self.question_request.take().is_some() {
             self.drafts.clear();
             self.question_index = 0;
@@ -230,6 +338,7 @@ impl Composer {
                         terminal_contexts,
                         reply,
                         attached,
+                        ..SavedDraft::default()
                     },
                 );
             }
@@ -583,6 +692,7 @@ impl Composer {
                 saved.push(' ');
             }
             saved.push_str(&text);
+            self.note_saved(key, cx);
             return;
         }
         self.insert_reference(&text, window, cx);
@@ -859,11 +969,12 @@ impl Composer {
             }
         };
         if self.draft_key().as_ref() != Some(&key) {
-            let saved = saved_drafts(cx).entry(key).or_default();
+            let saved = saved_drafts(cx).entry(key.clone()).or_default();
             saved.attached |= !attachments.is_empty();
             saved.text = merge(&saved.text);
             saved.terminal_contexts.extend(contexts);
             saved.reply = saved.reply.take().or_else(|| message.reply.clone());
+            self.note_saved(&key, cx);
         } else {
             self.terminal_contexts.extend(contexts);
             self.reply = self.reply.take().or_else(|| message.reply.clone());

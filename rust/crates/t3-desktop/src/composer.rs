@@ -3,6 +3,7 @@
 //! the attachments, and the pending question's options above it.
 
 mod attachments;
+mod draft_store;
 pub use attachments::{ConfirmRemoveImage, SavedDraft, SavedDrafts};
 
 use std::collections::{HashMap, HashSet};
@@ -122,6 +123,8 @@ impl Composer {
                     }
                 }),
                 cx.observe(&permissions, |_, _, cx| cx.notify()),
+                // Whatever changed the draft, the copy on disk follows.
+                cx.observe_self(|this, cx| this.note_draft(cx)),
                 cx.observe(&picker_permissions, |_, _, cx| cx.notify()),
                 cx.subscribe_in(&permissions, window, |this, _, _: &Closed, window, cx| {
                     this.focus(window, cx);
@@ -364,7 +367,7 @@ impl Composer {
                 Selection::Thread(id) => Some(id.clone()),
                 _ => None,
             };
-            let mut threads: Vec<(f32, i64, &t3_client::t3_protocol::shell::ThreadShell)> = session
+            let mut threads: Vec<(f32, i64, &ThreadShell)> = session
                 .shell
                 .threads
                 .values()
@@ -602,7 +605,7 @@ impl Composer {
     fn message_context(&self, text: &str, cx: &App) -> Option<serde_json::Value> {
         let session = self.session.read(cx);
         let environment = session.environment_id.clone()?;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut records: Vec<serde_json::Value> =
             crate::chips::composer_chips(&format!("{text} "), |_, _| None, |_| None)
                 .into_iter()

@@ -222,7 +222,7 @@ fn row(
                             title.child(
                                 widgets::badge(
                                     "Credential rejected",
-                                    theme.destructive_foreground,
+                                    theme.error_foreground,
                                     theme.destructive.opacity(if theme.is_dark() {
                                         0.16
                                     } else {

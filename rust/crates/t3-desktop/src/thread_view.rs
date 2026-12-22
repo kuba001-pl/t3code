@@ -435,7 +435,7 @@ impl ThreadView {
                         }
                         button.child("or run").child(
                             div()
-                                .font_family(crate::assets::MONO_FONT)
+                                .font_family(MONO_FONT)
                                 .text_xs()
                                 .child(crate::session::triage::CLI_COMMAND),
                         )
