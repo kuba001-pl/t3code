@@ -225,6 +225,8 @@ pub(super) struct Graph {
     strays: HashMap<String, String>,
     pub(super) busy: HashSet<String>,
     command_starts: HashMap<String, oneshot::Sender<()>>,
+    /// Sessions clearing a staged revert, which runs like a turn of its own.
+    clearing: HashMap<String, oneshot::Sender<()>>,
     next: u64,
     /// Session records go out ahead of the events of the same step, as Node persists them.
     first: Vec<(u64, Event)>,
@@ -2298,6 +2300,17 @@ impl Graph {
             }
             _ => {}
         }
+        if let Some(id) = session_id.filter(|id| self.clearing.contains_key(*id)) {
+            if is_execution_end(kind) {
+                if let Some(cleared) = self.clearing.remove(id) {
+                    let _ = cleared.send(());
+                }
+                return;
+            }
+            if kind == "session.execution.started" {
+                return;
+            }
+        }
         if let Some(id) = session_id {
             if kind == "session.execution.started" {
                 if let Some(node) = self.node(id) {
@@ -3418,6 +3431,49 @@ impl Graph {
             .collect()
     }
 
+    /// Resolves once the session's staged revert was cleared.
+    pub(super) fn watch_clear(&mut self, session_id: &str) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        self.clearing.insert(session_id.to_owned(), tx);
+        rx
+    }
+
+    pub(super) fn forget_clear(&mut self, session_id: &str) {
+        self.clearing.remove(session_id);
+    }
+
+    /// Whether a session's history can be cut or copied. Background reports can wake a session
+    /// into history being cut, so a rollback waits for them too.
+    pub(super) fn quiet(&self, session_id: &str, cutting: bool) -> Quiet {
+        let Some(node) = self.node(session_id) else {
+            return Quiet::Unknown;
+        };
+        // A stopped turn whose end was lost with the stream stays active here, so OpenCode's own
+        // list decides whether it still runs.
+        let stopped = node
+            .active
+            .filter(|turn| self.turns.get(turn).is_some_and(|turn| turn.oc.interrupted));
+        let running = node.active.is_some() || self.busy.contains(session_id);
+        if (stopped.is_none() && running) || (cutting && self.has_background(session_id)) {
+            return Quiet::Busy;
+        }
+        match stopped {
+            Some(turn) => Quiet::Stopped(turn),
+            None if lock(&node.state).unsettled => Quiet::Unknown,
+            None => Quiet::Yes,
+        }
+    }
+
+    /// OpenCode reported a stopped run idle: its end may still arrive, and any later start is a
+    /// new run's.
+    pub(super) fn mark_ended(&self, session_id: &str) {
+        if let Some(node) = self.node(session_id) {
+            let mut state = lock(&node.state);
+            state.unsettled = true;
+            state.unsettled_started = true;
+        }
+    }
+
     /// The thread's newest root turn, running or not.
     pub(super) fn newest_turn(&self, session_id: &str) -> Option<u64> {
         self.node(session_id)?.root
@@ -3492,6 +3548,16 @@ pub(super) struct Recover {
 pub(super) struct Stop {
     pub(super) children: Vec<(u64, Vec<String>)>,
     pub(super) follow_ups: Vec<String>,
+}
+
+/// Whether nothing writes to a session's history.
+pub(super) enum Quiet {
+    Yes,
+    Busy,
+    /// Only OpenCode knows.
+    Unknown,
+    /// A stopped turn whose end never arrived.
+    Stopped(u64),
 }
 
 /// What a Stop OpenCode had nothing to interrupt for found.

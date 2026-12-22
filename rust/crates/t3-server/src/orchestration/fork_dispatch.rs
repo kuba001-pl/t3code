@@ -163,6 +163,7 @@ pub fn driver_capabilities(driver: &str) -> Option<Value> {
     match driver {
         "codex" => Some(crate::provider::codex::capabilities()),
         "claudeAgent" => Some(crate::provider::claude::capabilities()),
+        "opencode" => Some(crate::provider::opencode_adapter::capabilities(false)),
         _ => None,
     }
 }

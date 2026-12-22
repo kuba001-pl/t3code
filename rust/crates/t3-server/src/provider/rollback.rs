@@ -174,6 +174,10 @@ impl Providers {
             snapshot["updatedAt"] = json!(now);
             return Ok((closed, snapshot));
         }
+        if driver == "opencode" {
+            let snapshot = Box::pin(super::opencode::rollback_thread(self, &target)).await?;
+            return Ok((Vec::new(), snapshot));
+        }
         if driver == "cursor" {
             return Err(failed(format!(
                 "Rewinding a {driver} conversation is not supported by this server yet"

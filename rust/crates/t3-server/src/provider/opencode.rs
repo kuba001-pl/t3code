@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::mcp::McpLease;
 use super::opencode_adapter::{self as adapter, Ctx, DRIVER, OcTurn};
-use super::opencode_graph::{self as graph, Begin, Graph, Interrupted};
+use super::opencode_graph::{self as graph, Begin, Graph, Interrupted, Quiet};
 use super::opencode_server::{self as server, Conn, HttpError, location, with_nulls};
 use super::{
     ProviderError, Providers, RunStartContext, begin_run, canonical_session, failed, instructions,
@@ -97,6 +97,9 @@ pub struct OcSession {
     threads: Mutex<HashMap<String, Arc<Mutex<ThreadState>>>>,
     /// App threads bound to this session, in bind order.
     bound: Mutex<Vec<String>>,
+    gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Sessions whose failed rollback may still be staged.
+    staged_reverts: Mutex<HashSet<String>>,
     catalogs: Mutex<HashMap<String, Catalog>>,
     agent_rules: Mutex<HashMap<String, HashMap<String, Vec<Value>>>>,
     leases: Mutex<HashMap<String, McpLease>>,
@@ -1125,7 +1128,9 @@ impl Sessions {
     async fn open(
         &self,
         providers: &Arc<Providers>,
-        start: &RunStartContext,
+        instance_id: &str,
+        cwd: &str,
+        model: &str,
         provider_session_id: &str,
     ) -> Result<Arc<OcSession>, ProviderError> {
         let mut sessions = self.by_id.lock().await;
@@ -1137,7 +1142,7 @@ impl Sessions {
         if let Some(stale) = sessions.remove(provider_session_id) {
             stale.close().await;
         }
-        let instance_id = start.instance_id().to_owned();
+        let instance_id = instance_id.to_owned();
         let open_error = |detail: String| {
             eprintln!("opencode: session failed to open: {detail}");
             ProviderError::SessionOpen {
@@ -1179,8 +1184,8 @@ impl Sessions {
                 "driver": DRIVER,
                 "providerInstanceId": instance_id,
                 "status": "ready",
-                "cwd": start.cwd,
-                "model": start.model(),
+                "cwd": cwd,
+                "model": model,
                 "capabilities": adapter::capabilities(native_goals),
                 "createdAt": now,
                 "updatedAt": now,
@@ -1188,6 +1193,8 @@ impl Sessions {
             }))),
             threads: Mutex::new(HashMap::new()),
             bound: Mutex::new(Vec::new()),
+            gates: Mutex::new(HashMap::new()),
+            staged_reverts: Mutex::new(HashSet::new()),
             catalogs: Mutex::new(HashMap::new()),
             agent_rules: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
@@ -1198,7 +1205,7 @@ impl Sessions {
         });
         *lock(&session.router) = Some(tokio::spawn(follow(Arc::downgrade(&session), events)));
         tokio::spawn(poll_shells(Arc::downgrade(&session)));
-        session.read_models(&start.cwd).await;
+        session.read_models(cwd).await;
         sessions.insert(provider_session_id.to_owned(), session.clone());
         Ok(session)
     }
@@ -1323,6 +1330,179 @@ impl Sessions {
     }
 }
 
+/// `providerThreadLoadKey`.
+fn load_key(start: &RunStartContext, session_id: &str) -> String {
+    json!({
+        "providerThread": session_id,
+        "modelSelection": start.run["modelSelection"],
+        "runtimePolicy": [start.runtime_mode, start.interaction_mode, start.cwd],
+    })
+    .to_string()
+}
+
+/// `forkThread`: the source's OpenCode session copied up to the forked turn.
+async fn fork_thread(
+    session: &Arc<OcSession>,
+    start: &RunStartContext,
+    fork: &super::native_fork::NativeFork,
+) -> Result<(Arc<Mutex<ThreadState>>, Value), String> {
+    let source = &fork.source_provider_thread;
+    let provider_thread_id = source["id"].as_str().unwrap_or_default();
+    let source_id = source["nativeThreadRef"]["nativeId"]
+        .as_str()
+        .ok_or_else(|| format!("Provider thread {provider_thread_id} has no OpenCode session."))?;
+    let _gate = session.exclusive(source_id).await;
+    session.ensure_quiet(source_id, "fork").await?;
+    let before = match &fork.provider_turn_id {
+        None => None,
+        Some(turn_id) => {
+            let selected = fork
+                .source_provider_turns
+                .iter()
+                .find(|turn| turn["id"] == turn_id.as_str())
+                .ok_or_else(|| format!("OpenCode fork boundary turn {turn_id} was not found"))?;
+            session
+                .boundary_after(
+                    source_id,
+                    &fork.source_provider_turns,
+                    provider_thread_id,
+                    selected["ordinal"].as_i64().unwrap_or_default(),
+                    true,
+                )
+                .await?
+        }
+    };
+    let body = json!({"before": before});
+    let forked = session
+        .conn()
+        .post(&session_path(source_id, "/fork"), &body)
+        .await
+        .map_err(|error| error.message())?;
+    let forked = forked.get("data").cloned().unwrap_or(forked);
+    let state = session.register(&forked, &start.thread_id, &start.cwd);
+    session
+        .write_rules(&state, &start.runtime_mode, &start.interaction_mode)
+        .await
+        .map_err(|error| error.message())?;
+    // A fork inherits the source's directory.
+    let forked_id = forked["id"].as_str().unwrap_or_default();
+    if forked["location"]["directory"]
+        .as_str()
+        .is_some_and(|directory| directory != start.cwd)
+    {
+        session
+            .conn()
+            .post(
+                &session_path(forked_id, "/move"),
+                &json!({"directory": start.cwd}),
+            )
+            .await
+            .map_err(|error| error.message())?;
+    }
+    lock(&state).loaded_key = Some(load_key(start, forked_id));
+    Ok((state, forked["model"].clone()))
+}
+
+/// `rollbackThread`: the provider thread the rewind leaves. Without `rewind` the session only
+/// opens, for the thread's next turn.
+pub(super) async fn rollback_thread(
+    providers: &Arc<Providers>,
+    target: &super::RollbackTarget<'_>,
+) -> Result<Value, ProviderError> {
+    let provider_thread = target.provider_thread;
+    let instance_id = provider_thread["providerInstanceId"]
+        .as_str()
+        .unwrap_or_default();
+    let provider_session_id = provider_thread["providerSessionId"].as_str().map_or_else(
+        || super::session_id_for(DRIVER, instance_id, target.thread_id),
+        str::to_owned,
+    );
+    let session = providers
+        .opencode
+        .open(
+            providers,
+            instance_id,
+            target.cwd,
+            target.model,
+            &provider_session_id,
+        )
+        .await?;
+    if session.bind(target.thread_id) {
+        session
+            .record_attached(providers.engine(), target.thread_id)
+            .await?;
+    }
+    if !target.rewind {
+        return Ok(provider_thread.clone());
+    }
+    let provider_thread_id = provider_thread["id"].as_str().unwrap_or_default();
+    let session_id = provider_thread["nativeThreadRef"]["nativeId"]
+        .as_str()
+        .ok_or_else(|| {
+            failed(format!(
+                "Provider thread {provider_thread_id} has no OpenCode session."
+            ))
+        })?;
+    let _gate = session.exclusive(session_id).await;
+    session
+        .ensure_quiet(session_id, "roll back")
+        .await
+        .map_err(failed)?;
+    if session.thread(session_id).is_none() {
+        let native = session
+            .conn()
+            .get(&session_path(session_id, ""), &[])
+            .await
+            .map_err(|error| failed(error.message()))?;
+        let native = native.get("data").cloned().unwrap_or(native);
+        let directory = native["location"]["directory"]
+            .as_str()
+            .unwrap_or(target.cwd)
+            .to_owned();
+        let state = session.register(&native, target.thread_id, &directory);
+        session.stop_leftover_requests(&state).await;
+        session
+            .ensure_quiet(session_id, "roll back")
+            .await
+            .map_err(failed)?;
+    }
+    let boundary = session
+        .boundary_after(
+            session_id,
+            target.provider_thread_turns,
+            provider_thread_id,
+            target
+                .target_turn
+                .and_then(|turn| turn["ordinal"].as_i64())
+                .unwrap_or_default(),
+            false,
+        )
+        .await
+        .map_err(failed)?;
+    if let Some(boundary) = &boundary {
+        session
+            .roll_back_to(session_id, boundary)
+            .await
+            .map_err(failed)?;
+    }
+    // After a cut, a failed read must not fail the rollback; without one it is the only check.
+    let head = match session.conversation_head(session_id).await {
+        Ok(head) => head,
+        Err(error) if boundary.is_some() => {
+            eprintln!("opencode: could not read the new conversation head: {error}");
+            None
+        }
+        Err(error) => return Err(failed(error)),
+    };
+    let mut snapshot = provider_thread.clone();
+    snapshot["providerSessionId"] = json!(provider_session_id);
+    snapshot["nativeConversationHeadRef"] =
+        head.map_or(Value::Null, |head| adapter::native_ref(&head, "weak"));
+    snapshot["status"] = json!("idle");
+    snapshot["updatedAt"] = json!(now_iso());
+    Ok(snapshot)
+}
+
 /// `ensureThread` / `resumeThread`: the thread's OpenCode session, created or reloaded.
 async fn load_thread(
     session: &Arc<OcSession>,
@@ -1332,17 +1512,9 @@ async fn load_thread(
     let recorded = start.provider_thread["nativeThreadRef"]["nativeId"]
         .as_str()
         .map(str::to_owned);
-    let key = |native_id: &str| {
-        json!({
-            "providerThread": native_id,
-            "modelSelection": start.run["modelSelection"],
-            "runtimePolicy": [start.runtime_mode, start.interaction_mode, directory],
-        })
-        .to_string()
-    };
     if let Some(id) = recorded.as_deref()
         && let Some(state) = session.thread(id)
-        && lock(&state).loaded_key == Some(key(id))
+        && lock(&state).loaded_key == Some(load_key(start, id))
     {
         return Ok((state, Value::Null));
     }
@@ -1377,7 +1549,7 @@ async fn load_thread(
                 .await
                 .map_err(|error| error.load_message())?;
         }
-        lock(&state).loaded_key = Some(key(&session_id));
+        lock(&state).loaded_key = Some(load_key(start, &session_id));
         return Ok((state, native["model"].clone()));
     }
     session.read_models_once(&directory).await;
@@ -1416,7 +1588,7 @@ async fn load_thread(
         "permissions": permissions,
     });
     let state = session.register(&native, &start.thread_id, &directory);
-    lock(&state).loaded_key = Some(key(created["id"].as_str().unwrap_or_default()));
+    lock(&state).loaded_key = Some(load_key(start, created["id"].as_str().unwrap_or_default()));
     Ok((state, created["model"].clone()))
 }
 
@@ -1560,7 +1732,7 @@ async fn cancel_stranded_steers(session: &OcSession, state: &Arc<Mutex<ThreadSta
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn start_turn(
     providers: &Arc<Providers>,
-    start: RunStartContext,
+    mut start: RunStartContext,
     run_id: &str,
 ) -> Result<(), ProviderError> {
     let instance_id = start.instance_id().to_owned();
@@ -1568,16 +1740,15 @@ pub(crate) async fn start_turn(
     let engine = providers.engine().clone();
     let session = providers
         .opencode
-        .open(providers, &start, &provider_session_id)
+        .open(
+            providers,
+            &instance_id,
+            &start.cwd,
+            start.model(),
+            &provider_session_id,
+        )
         .await?;
-    let attached = {
-        let mut bound = lock(&session.bound);
-        let attached = !bound.contains(&start.thread_id);
-        if attached {
-            bound.push(start.thread_id.clone());
-        }
-        attached
-    };
+    let attached = session.bind(&start.thread_id);
     if let Some((credential, _)) = start.prepare_mcp(providers, true) {
         let mut leases = lock(&session.leases);
         if !leases.contains_key(&start.thread_id) {
@@ -1585,27 +1756,48 @@ pub(crate) async fn start_turn(
         }
     }
     if attached {
-        let payload = lock(&session.payload).clone();
-        engine
-            .write(
-                vec![
-                    Event::new(
-                        &start.thread_id,
-                        "provider-session.attached",
-                        &now_iso(),
-                        payload,
-                    )
-                    .driver(Some(DRIVER))
-                    .instance(Some(&instance_id)),
-                ],
-                Vec::new(),
-            )
-            .await
-            .map_err(|error| failed(error.to_string()))?;
+        session.record_attached(&engine, &start.thread_id).await?;
     }
-    let (state, reported_model) = load_thread(&session, &start)
-        .await
-        .map_err(ProviderError::ThreadLoad)?;
+    // A fork's first run forks the source's OpenCode session (`loadProviderThread`).
+    let mut forked = None;
+    if start.provider_thread["nativeThreadRef"]["nativeId"].is_null()
+        && let Some(fork) = start.native_fork.clone()
+    {
+        if fork.eligible {
+            match Box::pin(fork_thread(&session, &start, &fork)).await {
+                Ok(loaded) => forked = Some((fork, loaded)),
+                Err(error) => {
+                    // `ProviderAdapterForkThreadError` wraps the cause, so the notice names the
+                    // thread.
+                    let failure = format!(
+                        "Failed to fork {DRIVER} provider thread {}.",
+                        fork.source_provider_thread["id"]
+                            .as_str()
+                            .unwrap_or_default()
+                    );
+                    if start.will_retry {
+                        return Err(failed(format!("{failure} {error}")));
+                    }
+                    eprintln!(
+                        "provider: Starting a native fork in a fresh native session: {error}"
+                    );
+                    providers
+                        .native_fork_fallback(&mut start, &fork, Some(failure))
+                        .await?;
+                }
+            }
+        } else {
+            providers
+                .native_fork_fallback(&mut start, &fork, None)
+                .await?;
+        }
+    }
+    let (state, reported_model) = match &forked {
+        Some((_, loaded)) => loaded.clone(),
+        None => load_thread(&session, &start)
+            .await
+            .map_err(ProviderError::ThreadLoad)?,
+    };
     let session_id = lock(&state).session_id.clone();
     if let Some(active) = &lock(&state).active {
         return Err(failed(format!(
@@ -1640,6 +1832,10 @@ pub(crate) async fn start_turn(
             handoffs.shape_running_thread(&start, thread, false);
         },
     );
+    let mut begun = begun;
+    if let Some((fork, _)) = &forked {
+        begun.insert(1, fork.consumed_event(&start, &started.provider_thread));
+    }
     events.extend(begun);
     engine
         .write(events, Vec::new())
@@ -1701,6 +1897,7 @@ pub(crate) async fn start_turn(
     );
 
     session.wait_for_stream().await?;
+    let gate = session.exclusive(&session_id).await;
     let awaiting_start = !start.provider_continuation && lock(&state).unsettled;
     let still_stopping = awaiting_start && session.still_stopping(&state).await?;
 
@@ -1770,6 +1967,9 @@ pub(crate) async fn start_turn(
             }
         }
         cancel_stranded_steers(&session, &state).await;
+        if lock(&session.staged_reverts).contains(&session_id) {
+            session.clear_revert(&session_id).await;
+        }
         prepare_turn(providers, &session, &state, &start).await
     };
     let malformed = session
@@ -1830,6 +2030,7 @@ pub(crate) async fn start_turn(
     }
     graph.flush(providers).await;
     drop(graph);
+    drop(gate);
     watch_for_stop(&session, &engine, run_id, turn_id);
     if start.provider_continuation {
         tokio::spawn(async move { session.stop_strays(&session_id).await });
@@ -1893,6 +2094,224 @@ fn command_of(text: &str) -> Option<(&str, &str)> {
 }
 
 impl OcSession {
+    /// Binds an app thread to this session; whether it was not bound yet.
+    fn bind(&self, thread_id: &str) -> bool {
+        let mut bound = lock(&self.bound);
+        let new = !bound.iter().any(|known| known == thread_id);
+        if new {
+            bound.push(thread_id.to_owned());
+        }
+        new
+    }
+
+    async fn record_attached(
+        &self,
+        engine: &Arc<super::Engine>,
+        thread_id: &str,
+    ) -> Result<(), ProviderError> {
+        let payload = lock(&self.payload).clone();
+        let event = Event::new(thread_id, "provider-session.attached", &now_iso(), payload)
+            .driver(Some(DRIVER))
+            .instance(Some(&self.instance_id));
+        engine
+            .write(vec![event], Vec::new())
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        Ok(())
+    }
+
+    /// `exclusive`: a turn's setup, a rollback and a fork of one session take turns.
+    async fn exclusive(&self, session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = lock(&self.gates)
+            .entry(session_id.to_owned())
+            .or_default()
+            .clone();
+        gate.lock_owned().await
+    }
+
+    /// `ensureQuiet`: history is only cut or copied while nothing writes to it.
+    async fn ensure_quiet(&self, session_id: &str, verb: &str) -> Result<(), String> {
+        let still_working =
+            || format!("Cannot {verb} OpenCode session {session_id} while it is still working");
+        let quiet = self
+            .graph
+            .lock()
+            .await
+            .quiet(session_id, verb == "roll back");
+        let ask = match quiet {
+            Quiet::Busy => return Err(still_working()),
+            Quiet::Yes => return Ok(()),
+            Quiet::Unknown => None,
+            Quiet::Stopped(turn_id) => Some(turn_id),
+        };
+        let active = tokio::time::timeout(INVENTORY_TIMEOUT, self.active_sessions())
+            .await
+            .map_err(|_| "OpenCode did not answer in time.".to_owned())?
+            .map_err(|error| error.message())?;
+        if active.contains(session_id) {
+            return Err(still_working());
+        }
+        let Some(turn_id) = ask else {
+            return Ok(());
+        };
+        let Some(providers) = self.providers.upgrade() else {
+            return Ok(());
+        };
+        let mut graph = self.graph.lock().await;
+        // A run that started during the check may postdate OpenCode's answer.
+        if graph.newest_turn(session_id) != Some(turn_id) {
+            return Err(still_working());
+        }
+        if graph.active_turn(session_id) == Some(turn_id) {
+            graph.busy.remove(session_id);
+            graph.mark_ended(session_id);
+            Box::pin(graph.finish(self, session_id, "interrupted", None, "reusable")).await;
+            graph.flush(&providers).await;
+        }
+        Ok(())
+    }
+
+    /// `isPrompt`.
+    async fn is_prompt(&self, session_id: &str, message_id: &str) -> Result<bool, String> {
+        let id: String = url::form_urlencoded::byte_serialize(message_id.as_bytes()).collect();
+        let path = session_path(session_id, &format!("/message/{id}"));
+        let read = tokio::time::timeout(REQUEST_REPLY_TIMEOUT, self.conn().get(&path, &[]))
+            .await
+            .map_err(|_| "OpenCode did not answer in time.".to_owned())?;
+        match read {
+            Ok(message) => {
+                let message = message.get("data").cloned().unwrap_or(message);
+                Ok(matches!(
+                    message["type"].as_str(),
+                    Some("user" | "synthetic")
+                ))
+            }
+            Err(error) if error.tag() == Some("MessageNotFoundError") => Ok(false),
+            Err(error) => Err(error.message()),
+        }
+    }
+
+    /// `boundaryAfter`: the message the first turn after `kept` begins at, `None` at the end.
+    async fn boundary_after(
+        &self,
+        session_id: &str,
+        turns: &[Value],
+        provider_thread_id: &str,
+        kept: i64,
+        fork: bool,
+    ) -> Result<Option<String>, String> {
+        let mut later: Vec<&Value> = turns
+            .iter()
+            .filter(|turn| {
+                turn["providerThreadId"] == provider_thread_id
+                    && turn["ordinal"].as_i64().unwrap_or_default() > kept
+                    && turn["promptDropped"] != true
+                    && !turn["nativeTurnRef"]["nativeId"]
+                        .as_str()
+                        .is_some_and(|id| id.contains(":wake:"))
+            })
+            .collect();
+        later.sort_by_key(|turn| turn["ordinal"].as_i64().unwrap_or_default());
+        for turn in later {
+            let native = turn["nativeTurnRef"]["nativeId"].as_str();
+            if let Some(cursor) = native.and_then(|id| id.strip_prefix(COMMAND_CURSOR)) {
+                let from = if cursor.is_empty() {
+                    ("order", "asc")
+                } else {
+                    ("cursor", cursor)
+                };
+                let path = session_path(session_id, "/message");
+                let conn = self.conn();
+                let page = tokio::time::timeout(
+                    REQUEST_REPLY_TIMEOUT,
+                    conn.get(&path, &[from, ("limit", "1")]),
+                )
+                .await
+                .map_err(|_| "OpenCode did not answer in time.".to_owned())?
+                .map_err(|error| error.message())?;
+                return Ok(page["data"][0]["id"].as_str().map(str::to_owned));
+            }
+            let prompt = native.filter(|id| id.starts_with("msg_"));
+            if let Some(prompt) = prompt
+                && self.is_prompt(session_id, prompt).await?
+            {
+                return Ok(Some(prompt.to_owned()));
+            }
+            if fork || prompt.is_none() {
+                return Err(
+                    "T3 Code could not locate the exact turn boundary in this OpenCode conversation."
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(None)
+    }
+
+    /// `clearRevert`: OpenCode 2.0.18 runs even an unstaged clear, so its end is waited for.
+    async fn clear_revert(&self, session_id: &str) -> bool {
+        let settled = self.graph.lock().await.watch_clear(session_id);
+        let conn = self.conn();
+        let path = session_path(session_id, "/revert");
+        let cleared = tokio::time::timeout(REQUEST_REPLY_TIMEOUT, async {
+            conn.call(reqwest::Method::DELETE, &path, &[], None)
+                .await
+                .is_ok()
+                && settled.await.is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        self.graph.lock().await.forget_clear(session_id);
+        if cleared {
+            lock(&self.staged_reverts).remove(session_id);
+        }
+        cleared
+    }
+
+    /// `rollBackTo`: only the conversation moves; files are T3's checkpoints'.
+    async fn roll_back_to(&self, session_id: &str, boundary: &str) -> Result<(), String> {
+        let conn = self.conn();
+        let step = |path: String, body: Option<Value>| {
+            let conn = conn.clone();
+            async move {
+                tokio::time::timeout(
+                    REQUEST_REPLY_TIMEOUT,
+                    conn.call(reqwest::Method::POST, &path, &[], body.as_ref()),
+                )
+                .await
+                .map_err(|_| "OpenCode did not answer in time.".to_owned())?
+                .map_err(|error| error.message())
+            }
+        };
+        let stage = step(
+            session_path(session_id, "/revert/stage"),
+            Some(json!({"messageID": boundary, "files": false})),
+        );
+        let result = match stage.await {
+            Ok(_) => step(session_path(session_id, "/revert/commit"), None).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            // A revert left staged would be committed by the next prompt.
+            if !self.clear_revert(session_id).await {
+                lock(&self.staged_reverts).insert(session_id.to_owned());
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The newest prompt left after a rollback.
+    async fn conversation_head(&self, session_id: &str) -> Result<Option<String>, String> {
+        let path = session_path(session_id, "/message");
+        let query = [("type", "user"), ("order", "desc"), ("limit", "1")];
+        let conn = self.conn();
+        let page = tokio::time::timeout(REQUEST_REPLY_TIMEOUT, conn.get(&path, &query))
+            .await
+            .map_err(|_| "OpenCode did not answer in time.".to_owned())?
+            .map_err(|error| error.message())?;
+        Ok(page["data"][0]["id"].as_str().map(str::to_owned))
+    }
+
     /// `setStartupPhase`, on every bound thread.
     async fn set_startup_phase(&self, phase: Option<&str>) {
         let payload = {
