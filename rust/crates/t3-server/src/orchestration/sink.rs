@@ -1380,6 +1380,18 @@ fn or_null(value: &Value, key: &str) -> Value {
     value.get(key).cloned().unwrap_or(Value::Null)
 }
 
+/// Whether a later run owns the provider thread `payload` is a row of.
+pub fn taken_over(connection: &Connection, payload: &Value) -> bool {
+    connection
+        .query_row(
+            "SELECT 1 FROM orchestration_v2_projection_provider_threads
+             WHERE provider_thread_id = ?1 AND last_run_ordinal > ?2",
+            params![str_field(payload, "id"), int(payload, "lastRunOrdinal")],
+            |_| Ok(()),
+        )
+        .is_ok()
+}
+
 /// One projection row's payload.
 pub fn read_payload(
     connection: &Connection,

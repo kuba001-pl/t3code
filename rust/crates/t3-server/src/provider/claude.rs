@@ -2624,7 +2624,7 @@ fn read_between_turns(
                         }
                     };
                     if !events.is_empty()
-                        && let Err(error) = providers.engine().write(events, Vec::new()).await
+                        && let Err(error) = providers.engine().write_owned(events).await
                     {
                         eprintln!("claude background wait: {error}");
                     }
@@ -2651,7 +2651,7 @@ fn read_between_turns(
                         events
                     })
                 };
-                if let Err(error) = providers.engine().write(events, Vec::new()).await {
+                if let Err(error) = providers.engine().write_owned(events).await {
                     eprintln!("claude subagent effort: {error}");
                 }
                 continue;
@@ -2720,7 +2720,7 @@ fn read_between_turns(
                 events
             };
             if !events.is_empty()
-                && let Err(error) = providers.engine().write(events, Vec::new()).await
+                && let Err(error) = providers.engine().write_owned(events).await
             {
                 eprintln!("claude idle subagent frame: {error}");
             }
