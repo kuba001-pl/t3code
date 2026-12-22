@@ -167,7 +167,12 @@ impl Composer {
             _subscriptions: subscriptions,
         };
         composer.switch_draft(window, cx);
+        cx.on_release(Self::keep_draft).detach();
         composer
+    }
+
+    pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.input.read(cx).focus_handle(cx).is_focused(window)
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {

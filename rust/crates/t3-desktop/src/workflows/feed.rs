@@ -1227,7 +1227,9 @@ impl WorkflowsView {
                 None => {
                     let id = thread.thread_id.clone();
                     let label = if under { "Watch live" } else { "Transcript" };
+                    let open = self.shows_agent(&id);
                     ghost_button("workflow-transcript", None, None, 28., theme)
+                        .when(open, |button| button.bg(theme.accent))
                         .w_auto()
                         .px_2()
                         .gap(px(6.))
@@ -1237,10 +1239,8 @@ impl WorkflowsView {
                         .text_color(muted)
                         .child(label)
                         .child(icon("arrow-up-right", px(14.), muted).mx(px(-2.)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.session.update(cx, |session, cx| {
-                                session.select_thread(id.clone(), cx);
-                            });
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_agent(id.clone(), window, cx);
                         }))
                         .into_any_element()
                 }

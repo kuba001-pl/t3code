@@ -387,10 +387,10 @@ impl Workspace {
         )
         .detach();
         cx.subscribe_in(
-            &composer,
+            &session,
             window,
             |this, _, event: &ConfirmRemoveImage, window, cx| {
-                let id = event.id.clone();
+                let (composer, id) = (event.composer.clone(), event.id.clone());
                 this.ask(
                     PendingConfirmArgs {
                         dialog: crate::dialog::Confirm {
@@ -400,8 +400,8 @@ impl Workspace {
                                     .into(),
                             ),
                         },
-                        on_confirm: Box::new(move |this, window, cx| {
-                            this.composer.update(cx, |composer, cx| {
+                        on_confirm: Box::new(move |_, window, cx| {
+                            composer.update(cx, |composer, cx| {
                                 composer.drop_attachment(&id, window, cx);
                             });
                         }),
@@ -1231,6 +1231,54 @@ impl Workspace {
     }
 
     /// Answers the pending confirmation: Confirm runs its action, Cancel just dismisses.
+    fn issues_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::issues::IssuesView> {
+        let session = &self.session;
+        self.issues
+            .get_or_insert_with(|| {
+                cx.new(|cx| crate::issues::IssuesView::new(session.clone(), window, cx))
+            })
+            .clone()
+    }
+
+    fn pull_requests_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::pull_requests::PullRequestsView> {
+        let session = &self.session;
+        self.pull_requests
+            .get_or_insert_with(|| {
+                cx.new(|cx| {
+                    crate::pull_requests::PullRequestsView::new(session.clone(), window, cx)
+                })
+            })
+            .clone()
+    }
+
+    /// A workflow run's issue or pull request on its own page, open in the panel.
+    fn open_linked_page(
+        &mut self,
+        subject: &crate::workflows::Subject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let page = if let Some(reference) = subject.pull_request() {
+            self.pull_requests_page(window, cx)
+                .update(cx, |view, cx| view.show(reference, None, window, cx));
+            crate::session::Page::PullRequests
+        } else {
+            self.issues_page(window, cx)
+                .update(cx, |view, cx| view.select(subject.issue_entry(), cx));
+            crate::session::Page::Issues
+        };
+        self.session
+            .update(cx, |session, cx| session.open_page(page, cx));
+    }
+
     fn make_workflows(
         &self,
         window: &mut Window,
@@ -1244,6 +1292,7 @@ impl Workspace {
             window,
             |this, _, event: &WorkflowsEvent, window, cx| match event {
                 WorkflowsEvent::OpenSettings(path) => this.open_settings(path, window, cx),
+                WorkflowsEvent::OpenPage(subject) => this.open_linked_page(subject, window, cx),
                 WorkflowsEvent::Confirm {
                     title,
                     description,
@@ -1527,14 +1576,14 @@ impl Render for Workspace {
             .update(cx, |panel, cx| panel.width(window, cx));
         let connection = self.session.read(cx).connection.clone();
         let page = self.session.read(cx).page;
-        if page == crate::session::Page::Issues && self.issues.is_none() {
-            let session = self.session.clone();
-            self.issues = Some(cx.new(|cx| crate::issues::IssuesView::new(session, window, cx)));
-        }
-        if page == crate::session::Page::PullRequests && self.pull_requests.is_none() {
-            let session = self.session.clone();
-            self.pull_requests =
-                Some(cx.new(|cx| crate::pull_requests::PullRequestsView::new(session, window, cx)));
+        match page {
+            crate::session::Page::Issues => {
+                self.issues_page(window, cx);
+            }
+            crate::session::Page::PullRequests => {
+                self.pull_requests_page(window, cx);
+            }
+            _ => {}
         }
         if page == crate::session::Page::Workflows && self.workflows.is_none() {
             self.workflows = Some(self.make_workflows(window, cx));

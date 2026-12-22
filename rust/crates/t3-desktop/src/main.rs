@@ -61,6 +61,7 @@ mod thread_list;
 mod thread_menu;
 mod thread_move;
 mod thread_order;
+mod thread_pane;
 mod thread_view;
 mod time;
 mod timeline;

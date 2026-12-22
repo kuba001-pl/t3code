@@ -7,6 +7,8 @@ mod feed;
 mod model;
 mod runs;
 
+pub use model::Subject;
+
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -46,6 +48,8 @@ pub enum WorkflowsEvent {
         action: Pending,
     },
     OpenSettings(&'static str),
+    /// Shows a linked issue or pull request on its own page.
+    OpenPage(Subject),
 }
 
 /// What a confirmed question does.

@@ -135,6 +135,8 @@ enum Menu {
 
 pub struct IssuesView {
     session: Entity<Session>,
+    /// Only the picked issue, without the list (`IssueDetailPanel` beside a workflow run).
+    alone: bool,
     search: Entity<InputState>,
     /// The search the list was read with (`useDebouncedValue(q, 300)`).
     query: String,
@@ -214,6 +216,25 @@ pub struct IssuesView {
 
 impl IssuesView {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::unread(session, window, cx);
+        this.load(cx);
+        this
+    }
+
+    /// One issue on its own: `entry` holds what is known of it, as a list row does.
+    pub fn single(
+        session: Entity<Session>,
+        entry: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::unread(session, window, cx);
+        this.alone = true;
+        this.select(entry, cx);
+        this
+    }
+
+    fn unread(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search issues"));
         let comment = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -283,8 +304,9 @@ impl IssuesView {
                 },
             ),
         ];
-        let mut this = Self {
+        Self {
             session,
+            alone: false,
             search,
             query: String::new(),
             debounce: None,
@@ -346,9 +368,7 @@ impl IssuesView {
             list_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
-        };
-        this.load(cx);
-        this
+        }
     }
 
     fn debounce_query(&mut self, cx: &mut Context<Self>) {
@@ -440,7 +460,7 @@ impl IssuesView {
         }
     }
 
-    fn select(&mut self, entry: Value, cx: &mut Context<Self>) {
+    pub fn select(&mut self, entry: Value, cx: &mut Context<Self>) {
         let Some(reference) = IssueRef::of(&entry) else {
             return;
         };
@@ -2218,23 +2238,32 @@ impl IssuesView {
             .border_color(theme.border)
             .bg(theme.background)
             .child(tabs)
+            .child(self.panel_body(&detail, theme, now, window, cx))
+            .into_any_element()
+    }
+
+    fn panel_body(
+        &self,
+        detail: &Value,
+        theme: &Theme,
+        now: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
             .child(
                 div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .id("issue-detail-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.detail_scroll)
-                            .pb(px(128.))
-                            .child(self.detail_body(&detail, theme, now, cx)),
-                    )
-                    .child(self.comment_box(&detail, theme, window, cx)),
+                    .id("issue-detail-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.detail_scroll)
+                    .pb(px(128.))
+                    .child(self.detail_body(detail, theme, now, cx)),
             )
-            .into_any_element()
+            .child(self.comment_box(detail, theme, window, cx))
     }
 
     fn section(
@@ -4406,6 +4435,27 @@ impl Render for IssuesView {
             Some(Edit::Body) => self.body_draft.read(cx).focus_handle(cx).is_focused(window),
             None => false,
         };
+        let link_picker = self.picker.clone().map(|input| {
+            link_picker(
+                &self.session,
+                &input,
+                &theme,
+                window,
+                cx,
+                IssuesView::link_thread,
+                |this, _| this.picker = None,
+            )
+        });
+        if self.alone {
+            let detail = self.detail.clone().unwrap_or(Value::Null);
+            return div()
+                .relative()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(self.panel_body(&detail, &theme, now, window, cx))
+                .children(link_picker);
+        }
         let list = div()
             .flex()
             .flex_col()
@@ -4444,17 +4494,7 @@ impl Render for IssuesView {
             .when(panel, |page| {
                 page.child(self.panel(width, &theme, now, window, cx))
             })
-            .children(self.picker.clone().map(|input| {
-                link_picker(
-                    &self.session,
-                    &input,
-                    &theme,
-                    window,
-                    cx,
-                    IssuesView::link_thread,
-                    |this, _| this.picker = None,
-                )
-            }))
+            .children(link_picker)
             .children(saved_dialog)
     }
 }

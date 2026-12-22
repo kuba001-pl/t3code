@@ -37,6 +37,8 @@ pub struct ThreadView {
     session: Entity<Session>,
     model: Entity<ThreadModel>,
     composer: Entity<Composer>,
+    /// Shown beside something else, without the header.
+    pub embedded: bool,
     pub sidebar_open: bool,
     /// The terminal drawer's state, for the header toggle (set by the workspace).
     pub terminal_open: bool,
@@ -121,6 +123,7 @@ impl ThreadView {
             session,
             model,
             composer,
+            embedded: false,
             sidebar_open: true,
             insets: crate::device_float::ChatInsets::default(),
             composer_height: std::rc::Rc::new(std::cell::Cell::new(0.)),
@@ -808,8 +811,10 @@ impl Render for ThreadView {
                 } else {
                     self.timeline(model)
                 };
-                root.child(self.header(title, Some(&detail.thread.project_id), cx))
-                    .child(self.drop_target(self.canvas(body, cx), &theme))
+                root.when(!self.embedded, |root| {
+                    root.child(self.header(title, Some(&detail.thread.project_id), cx))
+                })
+                .child(self.drop_target(self.canvas(body, cx), &theme))
             }
             (Selection::Thread(id), None) => {
                 let shell = session.shell.threads.get(id);
@@ -818,25 +823,27 @@ impl Render for ThreadView {
                     |thread| SharedString::from(thread.title.clone()),
                 );
                 let project = shell.map(|thread| thread.project_id.clone());
-                root.child(self.header(title, project.as_deref(), cx))
-                    .child(
-                        self.canvas(
-                            div()
-                                .flex_1()
-                                .children(model.error.clone().map(|error| {
-                                    div()
-                                        .size_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child(error)
-                                }))
-                                .into_any_element(),
-                            cx,
-                        ),
-                    )
+                root.when(!self.embedded, |root| {
+                    root.child(self.header(title, project.as_deref(), cx))
+                })
+                .child(
+                    self.canvas(
+                        div()
+                            .flex_1()
+                            .children(model.error.clone().map(|error| {
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(error)
+                            }))
+                            .into_any_element(),
+                        cx,
+                    ),
+                )
             }
         }
     }

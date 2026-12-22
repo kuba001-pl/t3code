@@ -55,7 +55,6 @@ pub(super) struct Attachments {
     uploads: HashMap<String, Running>,
     /// Files whose reference was deleted from the text; undo brings the reference and them back.
     parked: Vec<Attachment>,
-    saved: HashMap<String, SavedDraft>,
     surface: Option<Surface>,
     /// Enter was pressed before everything was uploaded: the message goes once it is.
     pub held: bool,
@@ -65,11 +64,12 @@ pub(super) struct Attachments {
 
 /// Removing an image the text refers to asks first (`removeComposerImage`).
 pub struct ConfirmRemoveImage {
+    pub composer: gpui_kit::Entity<Composer>,
     pub id: String,
     pub name: String,
 }
 
-impl gpui_kit::EventEmitter<ConfirmRemoveImage> for Composer {}
+impl gpui_kit::EventEmitter<ConfirmRemoveImage> for Session {}
 
 /// A file on its way into a draft.
 struct Incoming {
@@ -110,6 +110,16 @@ impl Incoming {
     }
 }
 
+/// The text put away for each thread and draft, shared by the composers of one window.
+#[derive(Default)]
+struct SavedDrafts(HashMap<String, SavedDraft>);
+
+impl gpui_kit::Global for SavedDrafts {}
+
+fn saved_drafts(cx: &mut App) -> &mut HashMap<String, SavedDraft> {
+    &mut cx.default_global::<SavedDrafts>().0
+}
+
 fn surface(session: &Session) -> Option<Surface> {
     let key = match &session.selection {
         Selection::Thread(id) => id.clone(),
@@ -142,6 +152,15 @@ impl Composer {
         }
         self.attachments.held = false;
         self.attachments.menu = false;
+        self.save_draft(previous, cx);
+        let saved = next
+            .and_then(|next| saved_drafts(cx).remove(&next.key))
+            .unwrap_or_default();
+        self.terminal_contexts = saved.terminal_contexts;
+        self.set_text(&saved.text, window, cx);
+    }
+
+    fn save_draft(&mut self, surface: Option<Surface>, cx: &mut App) {
         let text = if self.question_request.take().is_some() {
             self.drafts.clear();
             self.question_index = 0;
@@ -150,22 +169,23 @@ impl Composer {
             self.input.read(cx).value().to_string()
         };
         let terminal_contexts = std::mem::take(&mut self.terminal_contexts);
-        if let Some(previous) = previous
+        if let Some(surface) = surface
             && !text.is_empty()
         {
-            self.attachments.saved.insert(
-                previous.key,
+            saved_drafts(cx).insert(
+                surface.key,
                 SavedDraft {
                     text,
                     terminal_contexts,
                 },
             );
         }
-        let saved = next
-            .and_then(|next| self.attachments.saved.remove(&next.key))
-            .unwrap_or_default();
-        self.terminal_contexts = saved.terminal_contexts;
-        self.set_text(&saved.text, window, cx);
+    }
+
+    /// A composer that closes leaves its text for the next one on the same thread.
+    pub(super) fn keep_draft(&mut self, cx: &mut App) {
+        let surface = self.attachments.surface.take();
+        self.save_draft(surface, cx);
     }
 
     fn draft_key(&self) -> Option<String> {
@@ -500,12 +520,7 @@ impl Composer {
         }
         let text = format!("{} ", references.join(" "));
         if self.attachment_key(cx).as_deref() != Some(key) {
-            let saved = &mut self
-                .attachments
-                .saved
-                .entry(key.to_owned())
-                .or_default()
-                .text;
+            let saved = &mut saved_drafts(cx).entry(key.to_owned()).or_default().text;
             if saved
                 .chars()
                 .next_back()
@@ -630,10 +645,13 @@ impl Composer {
         };
         let text = self.input.read(cx).value().to_string();
         if attachment.image && text.contains(&attachment.context_id()) {
-            cx.emit(ConfirmRemoveImage {
+            let request = ConfirmRemoveImage {
+                composer: cx.entity(),
                 id: attachment.id,
                 name: attachment.name,
-            });
+            };
+            let session = cx.global::<crate::session::SessionHandle>().0.clone();
+            session.update(cx, |_, cx| cx.emit(request));
             return;
         }
         self.drop_attachment(id, window, cx);
@@ -787,7 +805,7 @@ impl Composer {
             }
         };
         if self.draft_key().as_ref() != Some(&key) {
-            let saved = self.attachments.saved.entry(key).or_default();
+            let saved = saved_drafts(cx).entry(key).or_default();
             saved.text = merge(&saved.text);
             saved.terminal_contexts.extend(contexts);
         } else if self.question_request.is_some() {
@@ -1113,7 +1131,8 @@ impl Composer {
             index: shown.iter().position(|held| held.id == id).unwrap_or(0),
             items: shown.into_iter().map(Into::into).collect(),
         };
-        self.session.update(cx, |_, cx| cx.emit(event));
+        let session = cx.global::<crate::session::SessionHandle>().0.clone();
+        session.update(cx, |_, cx| cx.emit(event));
     }
 
     #[cfg(automation)]

@@ -14,13 +14,17 @@ use gpui_kit::{
     deferred, div, px, uniform_list,
 };
 use serde_json::{Value, json};
+use t3_client::t3_protocol::common::ThreadId;
 
 use super::model::{self, Ask, Choice, Detail, InboxRow, Node, Snapshot, Subject, Tone};
 use super::{WorkflowsEvent, WorkflowsView};
+use crate::issues::IssuesView;
+use crate::pr_detail::PrDetail;
 use crate::settings::widgets::{
     fade, field, field_bg, focus_ring, ghost_button, kbd, outline_button, select_trigger, shadow_xs,
 };
 use crate::theme::{RADIUS, Theme};
+use crate::thread_pane::ThreadPane;
 use crate::time;
 use crate::ui::icon;
 
@@ -34,6 +38,17 @@ enum Picker {
     Workflow,
     Kind,
     Order,
+}
+
+/// `WorkflowPaneTab`: an agent's thread or one of the run's references, in the app's own view.
+#[derive(Clone)]
+struct Linked {
+    /// A thread by its id, a reference by [`Subject::id`].
+    id: String,
+    /// Null for a thread opened from its step.
+    reference: Option<Subject>,
+    view: Option<gpui_kit::AnyView>,
+    thread: Option<Entity<ThreadPane>>,
 }
 
 pub(super) struct Runs {
@@ -51,7 +66,7 @@ pub(super) struct Runs {
     /// The picked question's run shows in place of the question.
     pub(super) run_open: bool,
     /// The linked item shown over the detail.
-    linked: Option<(Subject, Option<Entity<crate::pr_detail::PrDetail>>)>,
+    linked: Option<Linked>,
     answered: Vec<(InboxRow, String)>,
     pending: HashMap<String, String>,
     errors: HashMap<String, String>,
@@ -102,6 +117,8 @@ enum Area {
     List,
     Layer,
     Field,
+    /// The composer of an agent's thread: its keys alone.
+    Widget,
     Page,
 }
 
@@ -573,6 +590,13 @@ impl Runs {
             .any(|handle| handle.is_focused(window))
         {
             Area::Field
+        } else if self
+            .linked
+            .as_ref()
+            .and_then(|linked| linked.thread.as_ref())
+            .is_some_and(|pane| pane.read(cx).is_typing(window, cx))
+        {
+            Area::Widget
         } else if self.layer_focus.contains_focused(window, cx) {
             Area::Layer
         } else if self.list_focus.contains_focused(window, cx) {
@@ -681,42 +705,78 @@ impl WorkflowsView {
         }
         if let Some(thread) = reference.thread_id() {
             let thread = thread.to_owned();
-            self.session
-                .update(cx, |session, cx| session.select_thread(thread, cx));
+            self.show_thread(thread, Some(reference), window, cx);
             return;
         }
-        let panel = reference
-            .is_pull_request()
-            .then(|| {
-                let project = reference.address["projectId"].as_str()?.to_owned();
-                crate::pr_detail::PrRef::from_url(&project, reference.url.as_deref()?)
-            })
-            .flatten()
-            .map(|pull_request| {
-                let session = self.session.clone();
-                cx.new(|cx| {
-                    let mut panel = crate::pr_detail::PrDetail::new(
-                        session,
-                        pull_request,
-                        None,
-                        None,
-                        window,
-                        cx,
-                    );
+        let session = self.session.clone();
+        let view = if reference.is_issue() {
+            let entry = reference.issue_entry();
+            let issue = cx.new(|cx| IssuesView::single(session, entry, window, cx));
+            Some(issue.into())
+        } else {
+            reference.pull_request().map(|pull_request| {
+                let panel = cx.new(|cx| {
+                    let mut panel = PrDetail::new(session, pull_request, None, None, window, cx);
                     panel.embedded = true;
                     panel
-                })
-            });
-        self.runs.linked = Some((reference, panel));
+                });
+                panel.into()
+            })
+        };
+        self.runs.linked = Some(Linked {
+            id: reference.id(),
+            reference: Some(reference),
+            view,
+            thread: None,
+        });
+        window.focus(&self.runs.layer_focus.clone(), cx);
+        cx.notify();
+    }
+
+    /// An agent's thread beside its run; asking for the shown one closes it.
+    pub(super) fn open_agent(
+        &mut self,
+        thread: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shows_agent(&thread) {
+            self.close_linked(window, cx);
+        } else {
+            self.show_thread(thread, None, window, cx);
+        }
+    }
+
+    fn show_thread(
+        &mut self,
+        thread: ThreadId,
+        reference: Option<Subject>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.session.clone();
+        let pane = cx.new(|cx| ThreadPane::new(session, thread.clone(), window, cx));
+        self.runs.linked = Some(Linked {
+            id: thread,
+            reference,
+            view: Some(pane.clone().into()),
+            thread: Some(pane),
+        });
         window.focus(&self.runs.layer_focus.clone(), cx);
         cx.notify();
     }
 
     pub(super) fn is_linked(&self, reference: &Subject) -> bool {
+        self.runs.linked.as_ref().is_some_and(|open| {
+            open.id == reference.id() || reference.thread_id() == Some(open.id.as_str())
+        })
+    }
+
+    pub(super) fn shows_agent(&self, thread: &ThreadId) -> bool {
         self.runs
             .linked
             .as_ref()
-            .is_some_and(|(open, _)| open.id() == reference.id())
+            .is_some_and(|open| open.id == *thread)
     }
 
     fn close_linked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -874,6 +934,9 @@ impl WorkflowsView {
             return;
         }
         let list = self.runs.list_focus.clone();
+        if area == Area::Widget {
+            return;
+        }
         if area == Area::Field {
             let filtering = self
                 .runs
@@ -1623,7 +1686,7 @@ impl WorkflowsView {
             .runs
             .linked
             .clone()
-            .map(|(reference, panel)| self.linked_viewer(&reference, panel, row, theme, cx));
+            .map(|linked| self.linked_viewer(linked, row, theme, cx));
         let node = shown.node(&row.run_id);
         let run_shown = row.ask.is_none() || self.runs.run_open;
         let feed = run_shown.then(|| match node {
@@ -1853,8 +1916,7 @@ impl WorkflowsView {
     /// `LinkedViewer`: a linked item over what it belongs to, with the way back above it.
     fn linked_viewer(
         &self,
-        reference: &Subject,
-        panel: Option<Entity<crate::pr_detail::PrDetail>>,
+        linked: Linked,
         row: &InboxRow,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -1864,10 +1926,15 @@ impl WorkflowsView {
         } else {
             "Back to question"
         };
-        let url = reference.url.clone();
-        let body = match panel {
-            Some(panel) => panel.into_any_element(),
-            None => super::feed::reference_card(reference, theme),
+        let page = linked.reference.clone().filter(Subject::has_page);
+        let url = linked
+            .reference
+            .as_ref()
+            .and_then(|reference| reference.url.clone());
+        let body = match (linked.view, &linked.reference) {
+            (Some(view), _) => view.into_any_element(),
+            (None, Some(reference)) => super::feed::reference_card(reference, theme),
+            (None, None) => div().into_any_element(),
         };
         div()
             .id("workflow-linked")
@@ -1899,6 +1966,13 @@ impl WorkflowsView {
                         .on_click(cx.listener(|this, _, window, cx| this.close_linked(window, cx))),
                     )
                     .child(div().flex_1())
+                    .children(page.map(|reference| {
+                        ghost_button("workflow-linked-page", Some("maximize-2"), None, 24., theme)
+                            .tooltip(crate::ui::tip("Open on its own page"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(WorkflowsEvent::OpenPage(reference.clone()));
+                            }))
+                    }))
                     .children(url.map(|url| {
                         ghost_button(
                             "workflow-linked-web",
@@ -2174,6 +2248,7 @@ impl WorkflowsView {
                 ]);
             }
             Area::Field => hints.push((&["Esc"], "back to the list")),
+            Area::Widget => {}
             Area::Page => hints.push((&["J", "K"], "move")),
             Area::List => {
                 hints.push((&["J", "K"], "move"));

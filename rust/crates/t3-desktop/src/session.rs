@@ -34,6 +34,8 @@ use t3_client::{
 use tokio::sync::watch;
 use url::Url;
 
+mod hosted;
+
 use crate::attachments::Attachment;
 use crate::bridge::{self, Batch, Pump};
 use crate::credentials::{self, SavedServer};
@@ -124,6 +126,8 @@ impl gpui_kit::Global for SessionHandle {}
 pub struct Session {
     pub connection: Connection,
     pub server_url: Option<SharedString>,
+    /// The main session, when this one shows a thread beside it ([`Session::hosted`]).
+    host: Option<Entity<Session>>,
     client: Option<Client>,
     /// The server origin and bearer token, for HTTP and WebSocket media (device frames).
     media: Option<(Url, String)>,
@@ -289,13 +293,21 @@ impl EventEmitter<crate::attachment_view::AttachFile> for Session {}
 
 impl Session {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let thread = cx.new(|_| ThreadModel::new());
-        let mut session = Self {
+        let mut session = Self::disconnected(cx);
+        if let Some(saved) = credentials::load() {
+            session.connect(saved, cx);
+        }
+        session
+    }
+
+    fn disconnected(cx: &mut Context<Self>) -> Self {
+        Self {
             connection: Connection::Pairing {
                 error: None,
                 busy: false,
             },
             server_url: None,
+            host: None,
             client: None,
             favicon_loading: HashSet::new(),
             media: None,
@@ -321,7 +333,7 @@ impl Session {
             selection: Selection::None,
             draft_thread_id: new_id(),
             page: Page::Chat,
-            thread,
+            thread: cx.new(|_| ThreadModel::new()),
             draft_runtime_mode: RuntimeMode::FullAccess,
             draft_workspace: WorkspaceStrategy::Root { branch: None },
             notice: None,
@@ -335,11 +347,7 @@ impl Session {
             config_stream: None,
             shell_stream: None,
             connection_tasks: Vec::new(),
-        };
-        if let Some(saved) = credentials::load() {
-            session.connect(saved, cx);
         }
-        session
     }
 
     pub fn client(&self) -> Option<&Client> {
@@ -754,6 +762,10 @@ impl Session {
     }
 
     pub fn select_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        if let Some(host) = &self.host {
+            host.update(cx, |host, cx| host.select_thread(id, cx));
+            return;
+        }
         self.open_page(Page::Chat, cx);
         if self.selection == Selection::Thread(id.clone()) {
             return;
@@ -804,6 +816,10 @@ impl Session {
     }
 
     pub fn start_draft(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
+        if let Some(host) = &self.host {
+            host.update(cx, |host, cx| host.start_draft(project_id, cx));
+            return;
+        }
         self.page = Page::Chat;
         if self.selection != Selection::Draft(project_id.clone()) {
             self.draft_thread_id = new_id();

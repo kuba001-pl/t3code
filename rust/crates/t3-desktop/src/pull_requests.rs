@@ -461,17 +461,30 @@ impl PullRequestsView {
 
     /// Opens the row's pull request in the panel (`PullRequestDetailPanel`).
     fn open(&mut self, entry: Value, window: &mut Window, cx: &mut Context<Self>) {
-        let key = entry_key(&entry);
+        if let Some(reference) = crate::pr_detail::PrRef::of(&entry) {
+            self.show(reference, Some(entry), window, cx);
+        }
+    }
+
+    /// `entry` is the list row, which stands in until the panel has read the pull request.
+    pub fn show(
+        &mut self,
+        reference: crate::pr_detail::PrRef,
+        entry: Option<Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = reference.key();
         self.selected = Some(key.clone());
         self.panel_open = true;
         let current = self
             .detail
             .as_ref()
             .is_some_and(|detail| detail.read(cx).reference.key() == key);
-        if !current && let Some(reference) = crate::pr_detail::PrRef::of(&entry) {
+        if !current {
             let session = self.session.clone();
             let detail = cx.new(|cx| {
-                crate::pr_detail::PrDetail::new(session, reference, Some(entry), None, window, cx)
+                crate::pr_detail::PrDetail::new(session, reference, entry, None, window, cx)
             });
             cx.subscribe(&detail, |this, detail, event, cx| match event {
                 crate::pr_detail::PrDetailEvent::Close => {
