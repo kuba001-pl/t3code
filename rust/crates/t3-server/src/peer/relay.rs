@@ -204,7 +204,10 @@ async fn read_json(opened: Result<Opened, Value>, key: &str) -> Reply {
     };
     // A peer that sends headers and then stalls must not leave the read waiting.
     match tokio::time::timeout(timeout, response.json::<Value>()).await {
-        Ok(Ok(body)) if body.get(key).is_some() => success(body),
+        Ok(Ok(mut body)) if body.get(key).is_some() => {
+            crate::guest::compact::decode_id_table(&mut body, None);
+            success(body)
+        }
         Ok(Ok(_)) => fail(unreachable(
             &label,
             Some(tagged_defect(
@@ -250,12 +253,13 @@ fn stream_item(event: &str) -> Option<Value> {
         .filter_map(|line| line.strip_prefix("data:"))
         .map(|data| data.strip_prefix(' ').unwrap_or(data))
         .collect();
-    let item: Value = serde_json::from_str(&data.join("\n")).ok()?;
-    matches!(
-        item["kind"].as_str(),
-        Some("snapshot" | "event" | "synchronized")
-    )
-    .then_some(item)
+    let mut item: Value = serde_json::from_str(&data.join("\n")).ok()?;
+    match item["kind"].as_str() {
+        Some("snapshot") => crate::guest::compact::decode_id_table(&mut item, Some("projection")),
+        Some("event" | "synchronized") => {}
+        _ => return None,
+    }
+    Some(item)
 }
 
 /// `peerLinks.subscribeThread`: a snapshot of the thread, then its live items, until the client

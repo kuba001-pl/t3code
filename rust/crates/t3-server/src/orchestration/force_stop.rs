@@ -729,6 +729,7 @@ pub async fn force_stop(
                             &id,
                             Some(&target_run_id),
                             Some(FORCE_STOP_REASON),
+                            false,
                         ) else {
                             return Ok(Plan::default());
                         };

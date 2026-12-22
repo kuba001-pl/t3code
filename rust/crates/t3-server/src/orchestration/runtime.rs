@@ -391,10 +391,20 @@ impl Orchestrator {
         .to_owned();
         let lock = self.engine.thread_lock(&thread_id);
         let _guard = lock.lock().await;
-        let cascade = if kind == "thread.delete" {
+        let cascade = if matches!(
+            kind.as_str(),
+            "thread.delete" | "thread.archive" | "thread.unarchive"
+        ) {
             let id = thread_id.clone();
+            let deletes = kind == "thread.delete";
             self.engine
-                .read(move |connection| mutations::live_side_chats(connection, &id))
+                .read(move |connection| {
+                    if deletes {
+                        mutations::live_deletion_cascade(connection, &id)
+                    } else {
+                        mutations::live_side_chats(connection, &id)
+                    }
+                })
                 .await?
         } else {
             Vec::new()
@@ -556,6 +566,9 @@ impl Orchestrator {
                     kind if super::pr_watch::COMMANDS.contains(&kind) => {
                         super::pr_watch::decide(connection, &cmd, &now)
                     }
+                    "thread.archive" | "thread.unarchive" => mutations::decide_archive(
+                        connection, &cmd, &cascade, &settings, &now, &busy,
+                    ),
                     kind if MUTATIONS.contains(&kind) => mutations::decide_thread_mutation_with(
                         connection, &cmd, &settings, &now, &busy,
                     ),
@@ -1149,15 +1162,12 @@ impl Orchestrator {
                             &thread_id,
                             Some(&run_id),
                             reason.as_deref(),
+                            hold_queue == Some(true),
                         )?;
                         // Only the Stop button (`holdQueue`) holds the queue and, after the
                         // interrupt, stops delegated tasks.
                         let stop_tasks = take_delegated_stop(&mut plan);
                         if hold_queue == Some(true) {
-                            let now = now_iso();
-                            plan.events.extend(mutations::hold_stopped_thread(
-                                connection, &thread_id, &now,
-                            )?);
                             plan.effects.extend(stop_tasks);
                         }
                         Ok(plan)
@@ -1177,14 +1187,11 @@ impl Orchestrator {
                             &thread_id,
                             None,
                             reason.as_deref(),
+                            true,
                         )?;
                         // `dispatchThreadStop` interrupts with `holdQueue` and stops delegated
                         // tasks only when the thread owns some.
                         let stop_tasks = take_delegated_stop(&mut plan);
-                        let now = now_iso();
-                        plan.events.extend(mutations::hold_stopped_thread(
-                            connection, &thread_id, &now,
-                        )?);
                         if mutations::owns_delegated_tasks(connection, &thread_id)? {
                             plan.effects.extend(stop_tasks);
                         }

@@ -676,7 +676,7 @@ fn new_message_id(connection: &Connection, thread_id: &str) -> Result<String, Re
     ))
 }
 
-fn task_ids_of(delivery: &Value) -> Vec<String> {
+pub(super) fn task_ids_of(delivery: &Value) -> Vec<String> {
     delivery["taskIds"]
         .as_array()
         .into_iter()
@@ -1175,8 +1175,10 @@ pub fn release_sessions(
     }
     let sessions = payloads(
         connection,
-        "SELECT payload_json FROM orchestration_v2_projection_provider_sessions WHERE thread_id = ?1
-         ORDER BY provider_session_id",
+        "SELECT s.payload_json FROM orchestration_v2_projection_provider_sessions s
+         JOIN orchestration_v2_projection_provider_session_bindings b
+           ON b.provider_session_id = s.provider_session_id
+         WHERE b.thread_id = ?1 ORDER BY s.provider_session_id",
         child_id,
     )?;
     let now = crate::time::now_iso();
@@ -1311,7 +1313,7 @@ fn app_owned_task(
         })
 }
 
-fn task_event(parent_id: &str, task: &Value, now: &str) -> Event {
+pub(super) fn task_event(parent_id: &str, task: &Value, now: &str) -> Event {
     Event::new(parent_id, "subagent.updated", now, task.clone())
         .run(str_field(task, "runId"))
         .node(str_field(task, "id"))

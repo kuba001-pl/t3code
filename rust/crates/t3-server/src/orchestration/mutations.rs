@@ -1097,6 +1097,11 @@ pub fn decide_thread_mutation_with(
     if cmd.kind == "thread.archive" && archived {
         return refuse(format!("Thread {tid} is already archived."));
     }
+    if cmd.kind == "thread.archive" && has_running_tasks(connection, tid)? {
+        return refuse(format!(
+            "Thread {tid} has running delegated tasks. Wait for them or cancel them before archiving."
+        ));
+    }
     if cmd.kind == "thread.unarchive" && !archived {
         return refuse(format!("Thread {tid} is not archived."));
     }
@@ -1147,7 +1152,19 @@ pub fn decide_thread_mutation_with(
                 "preparing" | "starting" | "running" | "waiting"
             )
         });
-        let queued = all_runs.iter().any(|run| run_status(run) == "queued");
+        let mut automatic = Vec::new();
+        let mut queued = false;
+        for run in all_runs.iter().filter(|run| run_status(run) == "queued") {
+            let message = super::delivery::message_by_id(
+                connection,
+                str_field(run, "userMessageId").unwrap_or_default(),
+            )?;
+            if message.is_some_and(|message| sent_automatically(&message)) {
+                automatic.push(run);
+            } else {
+                queued = true;
+            }
+        }
         let pending = pending_requests(connection, tid)?;
         let blocking = pending.iter().any(|request| {
             str_field(request, "kind") != Some("user_input")
@@ -1167,6 +1184,16 @@ pub fn decide_thread_mutation_with(
         }
         for request in &pending {
             events.extend(cancel_message_request(connection, tid, request, now)?);
+        }
+        for run in automatic {
+            cancel_queued(
+                connection,
+                tid,
+                run,
+                CancelledWake::Cohort,
+                now,
+                &mut events,
+            )?;
         }
     }
     let workspace_changed = match cmd.kind {
@@ -1653,6 +1680,7 @@ pub fn decide_thread_mutation_with(
     }
     if cmd.kind == "thread.archive" {
         events.extend(archive_cancellations(connection, tid, now)?);
+        super::cohort::dispose_all(connection, tid, now, &mut events)?;
     }
     if matches!(cmd.kind, "thread.archive" | "thread.settle") {
         events.extend(super::link_request::close_pending(connection, tid, now)?);
@@ -1676,6 +1704,60 @@ pub fn decide_thread_mutation_with(
         effects.push(cmd.effect("terminal.cleanup", json!({"type": "terminal.cleanup"})));
     }
     Ok(Plan { events, effects })
+}
+
+/// `hasRunningDelegatedTasks`.
+fn has_running_tasks(connection: &Connection, thread_id: &str) -> Result<bool, Refusal> {
+    Ok(super::delegation::subagents(connection, thread_id)?
+        .iter()
+        .any(|task| {
+            task["origin"] == "app_owned"
+                && !is_null(task, "childThreadId")
+                && matches!(
+                    str_field(task, "status"),
+                    Some("pending" | "running" | "waiting")
+                )
+        }))
+}
+
+/// `thread.archive` and `thread.unarchive`, with the side chats that follow the thread. One still
+/// waiting on delegated tasks stays active, and one archived earlier stays archived.
+pub fn decide_archive(
+    connection: &Connection,
+    cmd: &Cmd<'_>,
+    cascade: &[String],
+    settings: &Map<String, Value>,
+    now: &str,
+    busy: &[String],
+) -> Result<Plan, Refusal> {
+    let archived_at = |id: &str| -> Result<Option<i64>, Refusal> {
+        Ok(date_ms(&load_thread(connection, id)?, "archivedAt"))
+    };
+    let parent_archived_at = archived_at(cmd.thread_id)?;
+    let mut plan = decide_thread_mutation_with(connection, cmd, settings, now, busy)?;
+    for thread_id in cascade {
+        let at = archived_at(thread_id)?;
+        let follows = if cmd.kind == "thread.archive" {
+            at.is_none() && !has_running_tasks(connection, thread_id)?
+        } else {
+            at.zip(parent_archived_at)
+                .is_some_and(|(at, parent)| at >= parent)
+        };
+        if !follows {
+            continue;
+        }
+        let command_id = format!("{}:side-chat:{thread_id}", cmd.id);
+        let side_chat = Cmd {
+            value: cmd.value,
+            id: &command_id,
+            kind: cmd.kind,
+            thread_id,
+        };
+        let more = decide_thread_mutation_with(connection, &side_chat, settings, now, busy)?;
+        plan.events.extend(more.events);
+        plan.effects.extend(more.effects);
+    }
+    Ok(plan)
 }
 
 /// `thread.auto-settle`: the sweep's settle, refused when the thread changed since its snapshot.
@@ -1743,6 +1825,46 @@ pub fn live_side_chats(connection: &Connection, thread_id: &str) -> rusqlite::Re
     statement
         .query_map([thread_id], |row| row.get(0))?
         .collect()
+}
+
+/// `liveDeletionCascadeIds`: deleting a thread also takes its side chats and the subagents working
+/// for it, nested ones too. Parents come before their children.
+pub fn live_deletion_cascade(
+    connection: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let nested: Vec<(String, String)> = connection
+        .prepare(
+            "SELECT t.thread_id, json_extract(t.payload_json, '$.lineage.parentThreadId')
+             FROM orchestration_v2_projection_threads t
+             WHERE json_extract(t.payload_json, '$.lineage.rootThreadId') = (
+                 SELECT json_extract(member.payload_json, '$.lineage.rootThreadId')
+                 FROM orchestration_v2_projection_threads member WHERE member.thread_id = ?1)
+               AND t.deleted_at IS NULL
+               AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NOT NULL
+               AND (json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                 OR json_extract(t.payload_json, '$.lineage.sideChat') = 1)
+             ORDER BY t.thread_id",
+        )?
+        .query_map([thread_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut queue = vec![thread_id.to_owned()];
+    for side_chat in live_side_chats(connection, thread_id)? {
+        if !queue.contains(&side_chat) {
+            queue.push(side_chat);
+        }
+    }
+    let mut index = 0;
+    while index < queue.len() {
+        for (child, parent) in &nested {
+            if *parent == queue[index] && !queue.contains(child) {
+                queue.push(child.clone());
+            }
+        }
+        index += 1;
+    }
+    queue.remove(0);
+    Ok(queue)
 }
 
 /// `planThreadDeletion` for one thread.
@@ -1844,6 +1966,7 @@ fn plan_deletion(
         payload["resolvedAt"] = json!(now);
         events.push(Event::new(tid, "runtime-request.updated", now, payload).node(node.as_deref()));
     }
+    super::cohort::dispose_all(connection, tid, now, &mut events)?;
     let sessions: Vec<Value> = rows(
         connection,
         "SELECT s.payload_json FROM orchestration_v2_projection_provider_sessions s
@@ -2800,6 +2923,15 @@ pub fn decide_rollback_fail(
 // ---------------------------------------------------------------------------------------------
 // Queued runs
 
+/// A queued message settling cancels instead of waiting for: the user did not write it.
+fn sent_automatically(message: &Value) -> bool {
+    message["role"] == "user"
+        && (message["createdBy"] != "user"
+            || ["scheduledTaskId", "notification", "delegatedCompletion"]
+                .iter()
+                .any(|key| message.get(key).is_some_and(|value| !value.is_null())))
+}
+
 /// `queueLane`: 0 delegated completion, 1 notification, 2 user message.
 fn queue_lane(message: Option<&Value>) -> usize {
     let present = |key| {
@@ -2870,14 +3002,16 @@ pub fn queued_in_delivery_order(
     }
 }
 
-/// `holdStoppedThread` for Stop: queued runs wait for the user and pull request watches end.
+/// `holdStoppedThread` for Stop: queued runs wait for the user, pull request watches end, and no
+/// delegated result wakes the thread.
 /// (Usage-limit recovery and buffered provider notifications have no source on this server.)
 pub fn hold_stopped_thread(
     connection: &Connection,
     thread_id: &str,
+    completion_run_id: Option<&str>,
     now: &str,
-) -> Result<Vec<Event>, Refusal> {
-    let mut events = Vec::new();
+    events: &mut Vec<Event>,
+) -> Result<(), Refusal> {
     for run in runs(connection, thread_id)? {
         if run_status(&run) != "queued" || run.get("queueHeld") == Some(&json!(true)) {
             continue;
@@ -2904,10 +3038,11 @@ pub fn hold_stopped_thread(
             thread,
         ));
     }
+    super::cohort::dispose_stopped(connection, thread_id, completion_run_id, now, events)?;
     events.extend(super::link_request::close_pending(
         connection, thread_id, now,
     )?);
-    Ok(events)
+    Ok(())
 }
 
 /// Stop ends delegated tasks only when the thread owns some (`stopDelegatedTasks`).
@@ -3007,33 +3142,65 @@ pub fn decide_queued_cancel(
     now: &str,
 ) -> Result<Plan, Refusal> {
     let run = queued_run(connection, cmd)?;
-    let mut events = queued_cancel_events(connection, cmd.thread_id, &run, now)?;
-    // A cancelled guest send shows the guest it was dismissed, not sent with no reply coming.
-    let message = read_payload(
+    let mut events = Vec::new();
+    let wake = CancelledWake::Carried;
+    cancel_queued(connection, cmd.thread_id, &run, wake, now, &mut events)?;
+    Ok(Plan {
+        events,
+        effects: Vec::new(),
+    })
+}
+
+/// What cancelling a queued wake drops: the results it carried, or everything its run is owed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelledWake {
+    Carried,
+    Cohort,
+}
+
+/// `dispatchQueuedRunCancel` for a run known to be queued.
+fn cancel_queued(
+    connection: &Connection,
+    thread_id: &str,
+    run: &Value,
+    drops: CancelledWake,
+    now: &str,
+    events: &mut Vec<Event>,
+) -> Result<(), Refusal> {
+    let message = super::delivery::message_by_id(
         connection,
-        "orchestration_v2_projection_messages",
-        "message_id",
-        str_field(&run, "userMessageId").unwrap_or_default(),
-    )
-    .map_err(sql)?;
+        str_field(run, "userMessageId").unwrap_or_default(),
+    )?;
+    if let Some((parent_run_id, task_ids)) = super::cohort::wake_owner(message.as_ref()) {
+        let disposal = super::cohort::Disposal {
+            disposition: "disposed",
+            cancel_queued_wake: false,
+            wake_task_ids: (drops == CancelledWake::Carried).then_some(task_ids.as_slice()),
+        };
+        super::cohort::dispose(
+            connection,
+            thread_id,
+            &parent_run_id,
+            &disposal,
+            now,
+            events,
+        )?;
+    }
+    events.extend(queued_cancel_events(connection, thread_id, run, now)?);
+    // A cancelled guest send shows the guest it was dismissed, not sent with no reply coming.
     if let Some(guest) = message
         .as_ref()
         .and_then(|message| message.get("context"))
         .and_then(|context| context.get("guest"))
     {
-        let thread = load_thread(connection, cmd.thread_id)?;
+        let thread = load_thread(connection, thread_id)?;
         if let Some(updated) = super::guest_share::after_cancelled_send(&thread, guest, now) {
             events.push(super::guest_share::cancelled_send_event(
-                cmd.thread_id,
-                now,
-                updated,
+                thread_id, now, updated,
             ));
         }
     }
-    Ok(Plan {
-        events,
-        effects: Vec::new(),
-    })
+    Ok(())
 }
 
 /// `emitQueuedRunCancellation`: the queued run, its attempt and its root node end cancelled.

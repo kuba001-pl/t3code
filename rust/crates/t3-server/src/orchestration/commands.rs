@@ -2672,13 +2672,15 @@ pub(super) fn next_turn_item_ordinal(
         .map_err(sql)
 }
 
-/// `run.interrupt` (and `thread.stop` on the thread's active run).
+/// `run.interrupt` (and `thread.stop` on the thread's active run). `hold_queue`: Stop, which also
+/// holds the queue and drops every result still owed to the thread.
 pub fn decide_interrupt(
     connection: &Connection,
     command_id: &str,
     thread_id: &str,
     run_id: Option<&str>,
     reason: Option<&str>,
+    hold_queue: bool,
 ) -> Result<Plan, Refusal> {
     let run = match run_id {
         Some(run_id) => require(
@@ -2758,6 +2760,17 @@ pub fn decide_interrupt(
             .run(Some(&run_id))
             .node(Some(&node_id))
             .instance(instance.as_deref())
+    };
+    let stop_remaining = |events: &mut Vec<Event>| -> Result<(), Refusal> {
+        if !hold_queue {
+            return super::cohort::dispose_interrupted(connection, thread_id, &run, &now, events);
+        }
+        let message = super::delivery::message_by_id(
+            connection,
+            str_field(&run, "userMessageId").unwrap_or_default(),
+        )?;
+        let owner = super::cohort::wake_owner(message.as_ref()).map_or(run_id.clone(), |o| o.0);
+        super::mutations::hold_stopped_thread(connection, thread_id, Some(&owner), &now, events)
     };
     let stop_tasks = Effect {
         id: format!("effect:{command_id}:delegated-tasks.stop"),
@@ -2851,7 +2864,13 @@ pub fn decide_interrupt(
             settle(root),
         )));
         let dismissed = super::secret_request::dismiss_pending(connection, thread_id, &run, &now)?;
-        events.push(tag(Event::new(thread_id, "run.updated", &now, settle(run))));
+        events.push(tag(Event::new(
+            thread_id,
+            "run.updated",
+            &now,
+            settle(run.clone()),
+        )));
+        stop_remaining(&mut events)?;
         events.extend(dismissed);
         let mut effects = vec![stop_tasks];
         if let Some(scope_id) = scope_id {
@@ -2869,6 +2888,7 @@ pub fn decide_interrupt(
         &now,
         request_item,
     ))];
+    stop_remaining(&mut events)?;
     events.extend(super::secret_request::dismiss_pending(
         connection, thread_id, &run, &now,
     )?);
@@ -3132,13 +3152,11 @@ pub fn decide_thread_stop(
             thread_id,
             str_field(target, "id"),
             reason,
+            true,
         )
     {
         plan.effects
             .retain(|effect| effect.request["type"] != json!("delegated-tasks.stop"));
-        plan.events.extend(super::mutations::hold_stopped_thread(
-            connection, thread_id, &now,
-        )?);
         plan.effects.extend(stop_tasks);
         return Ok(plan);
     }
@@ -3155,9 +3173,7 @@ pub fn decide_thread_stop(
         let ended = str_field(run, "id") != target_id;
         mark_stopped_run(connection, thread_id, run, reason, ended, &now, &mut events)?;
     }
-    events.extend(super::mutations::hold_stopped_thread(
-        connection, thread_id, &now,
-    )?);
+    super::mutations::hold_stopped_thread(connection, thread_id, None, &now, &mut events)?;
     Ok(Plan {
         events,
         effects: stop_tasks.into_iter().collect(),

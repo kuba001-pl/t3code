@@ -8,7 +8,7 @@ use super::str_field;
 const LABEL_MAX_LENGTH: usize = 80;
 
 /// `reportLabel`: the first line, cut to 80 UTF-16 units with an ellipsis.
-fn report_label(label: Option<&str>) -> Option<String> {
+pub(super) fn report_label(label: Option<&str>) -> Option<String> {
     let first = label?.trim().split('\n').next()?.trim();
     if first.is_empty() {
         return None;
