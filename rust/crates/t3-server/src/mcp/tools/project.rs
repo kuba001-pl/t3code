@@ -14,7 +14,7 @@ const DEFAULT_PAGE: usize = 20;
 
 /// `resolveProjectSettings` for the keys MCP reads. `fallbackModelSelection` only matters once a
 /// provider reports an exhausted usage window, which this server does not track.
-pub(super) struct ProjectSettings {
+pub(crate) struct ProjectSettings {
     pub default_model_selection: Value,
     /// The project, not the environment, picked the default model.
     pub model_from_project: bool,
@@ -33,7 +33,7 @@ fn custom_model_slugs(config: &Value) -> Vec<&str> {
         .collect()
 }
 
-pub(super) fn resolve_project_settings(
+pub(crate) fn resolve_project_settings(
     settings: &Map<String, Value>,
     project_id: &str,
     project: &Value,

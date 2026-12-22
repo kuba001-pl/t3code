@@ -9,7 +9,7 @@ use crate::forge::repository::{CloneOptions, clone_repository};
 use crate::mcp::{Caller, ToolResult};
 
 pub async fn clone(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    writes::environment_writer(state, caller).await?;
+    writes::environment_adder(state, caller).await?;
     // Agents' MCP calls have their own long budget, and an aborted call drops (kills) git.
     let options = CloneOptions {
         no_deadline: true,

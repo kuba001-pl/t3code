@@ -15,7 +15,6 @@ pub mod view;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use gpui_kit::base::input::HighlightStyleResolver;
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
@@ -1320,7 +1319,7 @@ impl DiffPanel {
                 if let Some(syntax) = crate::highlight::syntax_for_path(&path) {
                     let job = cx.background_executor().spawn({
                         let contents = contents.clone();
-                        async move { view::line_names(syntax, &contents.new, false) }
+                        async move { view::line_names(syntax, &contents.new) }
                     });
                     let key = key.clone();
                     this.tasks.push(cx.spawn(async move |this, cx| {
@@ -1579,12 +1578,6 @@ impl DiffPanel {
                 });
             }));
         }
-    }
-
-    pub fn palette(cx: &App) -> Arc<dyn HighlightStyleResolver> {
-        gpui_kit::component::ActiveTheme::theme(cx)
-            .highlight_theme
-            .clone()
     }
 
     /// The debug automation hook's `diff-do` verbs, through the same handlers as the UI.

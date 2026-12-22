@@ -3,27 +3,37 @@
 //! Working, Snoozed and Settled shelves (`thread_list.rs`). Hovering a card swaps its time for
 //! the Snooze and Settle controls.
 
+mod groups;
+mod hover_card;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, deferred, div, px, svg,
+    AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, deferred, div, px, svg,
 };
 use serde_json::Value;
 use t3_client::store::ThreadIndicator;
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
+use crate::composer::SavedDrafts;
+use crate::context_menu::{KeyOutcome, MenuState};
 use crate::project_icon::{ICON_SIZE, project_icon, project_icon_with};
 use crate::session::{Selection, Session};
 use crate::theme::{TOPBAR_HEIGHT, Theme};
 use crate::thread_list::Shelves;
+use crate::thread_menu::Entry;
 use crate::ui::{icon, indicator_style, popup, provider_icon, theme, tip};
 use crate::{ToggleSidebar, snooze, time};
 
 /// `rounded-md`.
-const ROW_RADIUS: gpui_kit::Pixels = px(6.);
+const ROW_RADIUS: Pixels = px(6.);
 
 pub struct Sidebar {
     session: Entity<Session>,
@@ -31,25 +41,51 @@ pub struct Sidebar {
     settled_open: bool,
     working_open: bool,
     snoozed_open: bool,
-    /// The listed threads by shelf, sorted; rebuilt when the shell or the search changes, or a
-    /// snooze wakes.
+    /// The listed threads by shelf, sorted; rebuilt when the shell, the settings or the search
+    /// change, or a snooze wakes.
     shelves: Shelves,
-    shelves_for: Option<(u64, String)>,
+    shelves_for: Option<(u64, u64, String)>,
     /// Rebuilds the shelves at the next snooze wake.
     wake_timer: Option<(i64, Task<()>)>,
     /// The thread whose snooze menu is open.
     snooze_menu: Option<ThreadId>,
+    /// The open row or group menu, and what each id does.
+    row_menu: Option<RowMenu>,
+    /// The row whose title is being edited, with the title it had.
+    renaming: Option<Rename>,
+    menu_focus: gpui_kit::FocusHandle,
+    /// Each group heading's menu button from its last paint, which its menu opens under.
+    group_buttons: Rc<RefCell<HashMap<SharedString, Bounds<Pixels>>>>,
     /// The card under the pointer: its status slot shows the row controls. Held as state, not a
     /// hover style, because the swap changes layout.
     hovered: Option<ThreadId>,
+    hover_card: hover_card::HoverCard,
     /// The session state cards show (shell, providers, selection); other changes don't redraw.
     seen: (u64, u64, Selection, crate::session::Page),
     /// Linked issues' live states for the row badges (`useSidebarLinkedIssueState`), by
     /// `tracker host scope key`; `None` while the read is in flight or failed.
-    issue_states: std::collections::HashMap<String, Option<Value>>,
+    issue_states: HashMap<String, Option<Value>>,
     /// The header's toggle, focused when the mobile sheet opens (the sheet's first tab stop).
     pub toggle_focus: gpui_kit::FocusHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+type Pick = Box<dyn FnOnce(&mut Sidebar, &mut Window, &mut Context<Sidebar>)>;
+
+struct RowMenu {
+    /// The group heading it belongs to, which stays lit.
+    group: Option<SharedString>,
+    menu: MenuState,
+    entries: Vec<(SharedString, Pick)>,
+    /// What had the focus before the menu.
+    restore: Option<gpui_kit::FocusHandle>,
+}
+
+struct Rename {
+    thread_id: ThreadId,
+    original: String,
+    input: Entity<InputState>,
+    _events: Subscription,
 }
 
 fn session_key(session: &Session) -> (u64, u64, Selection, crate::session::Page) {
@@ -77,6 +113,7 @@ impl Sidebar {
                     cx.notify();
                 }
             }),
+            cx.observe_global::<SavedDrafts>(|_, cx| cx.notify()),
         ];
         let seen = session_key(session.read(cx));
         Self {
@@ -91,9 +128,14 @@ impl Sidebar {
             shelves_for: None,
             wake_timer: None,
             snooze_menu: None,
+            row_menu: None,
+            renaming: None,
+            menu_focus: cx.focus_handle(),
+            group_buttons: Rc::default(),
             hovered: None,
+            hover_card: hover_card::HoverCard::default(),
             seen,
-            issue_states: std::collections::HashMap::new(),
+            issue_states: HashMap::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -252,6 +294,230 @@ impl Sidebar {
             )
     }
 
+    fn open_row_menu(
+        &mut self,
+        thread_id: ThreadId,
+        position: gpui_kit::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.session.clone();
+        let Some(thread) = session.read(cx).shell.threads.get(&thread_id).cloned() else {
+            return;
+        };
+        let (items, entries) = session.update(cx, |session, cx| {
+            crate::thread_menu::sidebar_items(session, &thread, cx)
+        });
+        let entries = entries
+            .into_iter()
+            .map(|(id, entry)| {
+                let thread_id = thread_id.clone();
+                let pick: Pick = Box::new(move |this, window, cx| match entry {
+                    Entry::Rename => this.start_rename(thread_id, window, cx),
+                    Entry::Act(act) => {
+                        crate::thread_menu::run(&this.session, thread_id, act, cx);
+                    }
+                });
+                (id, pick)
+            })
+            .collect();
+        self.show_menu(None, MenuState::new(items, position), entries, window, cx);
+    }
+
+    fn show_menu(
+        &mut self,
+        group: Option<SharedString>,
+        menu: MenuState,
+        entries: Vec<(SharedString, Pick)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.snooze_menu = None;
+        self.row_menu = Some(RowMenu {
+            group,
+            menu,
+            entries,
+            restore: window.focused(cx),
+        });
+        window.focus(&self.menu_focus, cx);
+        cx.notify();
+    }
+
+    fn close_row_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<RowMenu> {
+        let menu = self.row_menu.take()?;
+        if self.menu_focus.is_focused(window)
+            && let Some(restore) = &menu.restore
+        {
+            window.focus(restore, cx);
+        }
+        cx.notify();
+        Some(menu)
+    }
+
+    fn pick_row_menu(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.close_row_menu(window, cx) else {
+            return;
+        };
+        if let Some((_, pick)) = menu.entries.into_iter().find(|(entry, _)| entry == id) {
+            pick(self, window, cx);
+        }
+    }
+
+    fn row_menu(&self, theme: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+        let open = self.row_menu.as_ref()?;
+        let (pick, hover, dismiss) = (cx.entity(), cx.entity(), cx.entity());
+        Some(crate::context_menu::render(
+            &open.menu,
+            theme,
+            move |id, window, cx| pick.update(cx, |this, cx| this.pick_row_menu(id, window, cx)),
+            move |target, _, cx| {
+                hover.update(cx, |this, cx| {
+                    if let Some(open) = this.row_menu.as_mut()
+                        && open.menu.hover(target)
+                    {
+                        cx.notify();
+                    }
+                });
+            },
+            move |window, cx| {
+                dismiss.update(cx, |this, cx| {
+                    this.close_row_menu(window, cx);
+                });
+            },
+        ))
+    }
+
+    fn row_menu_key(
+        &mut self,
+        event: &gpui_kit::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.row_menu.as_mut() else {
+            return;
+        };
+        cx.stop_propagation();
+        match open.menu.key(&event.keystroke.key) {
+            KeyOutcome::Pick(id) => self.pick_row_menu(&id, window, cx),
+            KeyOutcome::Dismiss => {
+                self.close_row_menu(window, cx);
+            }
+            KeyOutcome::Moved => cx.notify(),
+            KeyOutcome::Ignored => {}
+        }
+    }
+
+    /// `startThreadRename`: the title becomes a field; Enter or leaving it saves, Escape doesn't.
+    fn start_rename(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(original) = self
+            .session
+            .read(cx)
+            .shell
+            .threads
+            .get(&thread_id)
+            .map(|thread| thread.title.clone())
+        else {
+            return;
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(original.clone()));
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        let events = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.commit_rename(cx);
+            }
+        });
+        self.renaming = Some(Rename {
+            thread_id,
+            original,
+            input,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        use crate::toast::{Kind, Toast, show};
+        let Some(rename) = self.renaming.take() else {
+            return;
+        };
+        cx.notify();
+        let title = rename.input.read(cx).value().trim().to_owned();
+        if title.is_empty() {
+            show(
+                Toast::new(Kind::Warning, "Thread title cannot be empty"),
+                cx,
+            );
+            return;
+        }
+        if title == rename.original {
+            return;
+        }
+        self.session.update(cx, |session, cx| {
+            session.thread_command(
+                "thread.metadata.update",
+                &rename.thread_id,
+                serde_json::json!({ "title": title }),
+                cx,
+                |_, error, cx| {
+                    if let Some(error) = error {
+                        show(
+                            Toast::new(Kind::Error, "Failed to rename thread").description(error),
+                            cx,
+                        );
+                    }
+                },
+            );
+        });
+    }
+
+    /// `ThreadRenameInput`: `rounded-sm bg-card px-1 text-sm font-medium ring-1 ring-inset`.
+    fn rename_input(
+        &self,
+        thread: &ThreadShell,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> Option<gpui_kit::Div> {
+        let rename = self
+            .renaming
+            .as_ref()
+            .filter(|rename| rename.thread_id == thread.id)?;
+        Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(20.))
+                .rounded(px(4.))
+                .bg(theme.card)
+                .border_1()
+                .border_color(theme.foreground)
+                .px(px(3.))
+                .flex()
+                .items_center()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.renaming = None;
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    Input::new(&rename.input)
+                        .appearance(false)
+                        .px_0()
+                        .h(px(18.)),
+                ),
+        )
+    }
+
     fn card(
         &self,
         session: &Session,
@@ -261,52 +527,10 @@ impl Sidebar {
         theme: &Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        // Only the chat route marks its thread (the PR and issues pages select none).
-        let active = session.selection == Selection::Thread(thread.id.clone())
-            && session.page == crate::session::Page::Chat;
-        let indicator = ThreadIndicator::of(thread);
-        let status = indicator_style(indicator, theme);
-        // `shouldRecedeThreadListRow`: busy rows, and read rows with nothing new (an approval
-        // the user has seen included), step back.
-        let recede = !active
-            && match indicator {
-                ThreadIndicator::Idle | ThreadIndicator::Working | ThreadIndicator::Preparing => {
-                    true
-                }
-                ThreadIndicator::Approval => !t3_client::store::unseen_completion(thread),
-                _ => false,
-            };
-        let project = session
-            .shell
-            .projects
-            .iter()
-            .find(|project| project.id == thread.project_id);
-        let project_title = project.map_or("", |project| project.title.as_str());
-        // Answers are keyed by the project's repository; "No project" has none to match.
-        let observed_prs = (!project.is_some_and(|project| {
-            session.scratch_root().is_some_and(|root| {
-                project.workspace_root.trim_end_matches('/') == root.trim_end_matches('/')
-            })
-        }))
-        .then_some(&session.observed_prs);
-        let title = if thread.title.trim().is_empty() {
-            "New thread".to_owned()
-        } else {
-            thread.title.clone()
-        };
-        let label = match (section, status) {
-            (Section::Snoozed, _) => {
-                let until = snooze::snoozed_until(thread).unwrap_or_default();
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_color(theme.info_foreground)
-                    .child(icon("alarm-clock", px(12.), theme.info_foreground))
-                    .child(snooze::wake_label(until, time::now_ms()))
-                    .into_any_element()
-            }
-            (_, Some((label, icon_name, color))) => div()
+        let look = self.look(session, thread, theme, cx);
+        let status = indicator_style(ThreadIndicator::of(thread), theme);
+        let label = match status {
+            Some((label, icon_name, color)) => div()
                 .flex()
                 .items_center()
                 .gap_1()
@@ -315,17 +539,10 @@ impl Sidebar {
                 .child(icon(icon_name, px(14.), color))
                 .child(label)
                 .into_any_element(),
-            (_, None) => div()
+            None => div()
                 .text_color(theme.secondary_label)
                 .child(time::relative(
-                    if section == Section::Settled {
-                        thread
-                            .settled_at
-                            .as_deref()
-                            .unwrap_or_else(|| t3_client::store::activity_timestamp(thread))
-                    } else {
-                        t3_client::store::activity_timestamp(thread)
-                    },
+                    t3_client::store::activity_timestamp(thread),
                     now,
                 ))
                 .into_any_element(),
@@ -333,7 +550,7 @@ impl Sidebar {
         let menu_open = self.snooze_menu.as_ref() == Some(&thread.id);
         let show_controls = menu_open || self.hovered.as_ref() == Some(&thread.id);
         let controls =
-            show_controls.then(|| self.row_controls(thread, section, menu_open, theme, cx));
+            show_controls.then(|| self.row_controls(thread, section, menu_open, false, theme, cx));
         let trailing = div()
             .relative()
             .flex()
@@ -346,49 +563,29 @@ impl Sidebar {
                 slot.child(div().flex().items_center().child(label))
             })
             .children(controls);
-        let id = thread.id.clone();
-        let hover_id = thread.id.clone();
-        let hover = theme.sidebar_row_hover;
-        // A receded title comes forward under the pointer (`group-hover:text-foreground`).
-        let title_color = if recede && self.hovered.as_ref() != Some(&thread.id) {
-            theme.sidebar_foreground.opacity(0.75)
-        } else {
-            theme.sidebar_foreground
-        };
-        div()
-            .id(SharedString::from(format!("thread-{}", thread.id)))
+        self.row_shell(thread, cx)
             .py(px(2.))
             .mb(px(1.))
             .child(
-                div()
+                self.surface(look.active, look.draft, menu_open, theme)
                     .flex()
                     .flex_col()
                     .h(px(78.))
                     .px(px(10.))
                     .py(px(8.))
-                    .rounded(ROW_RADIUS)
-                    .cursor_pointer()
-                    .when_else(
-                        active,
-                        |row| {
-                            row.bg(theme.sidebar_row_active)
-                                .when(!theme.is_dark(), |row| {
-                                    row.border_1()
-                                        .border_color(theme.sidebar_border.opacity(0.7))
-                                })
-                        },
-                        |row| {
-                            row.when(menu_open, |row| row.bg(hover))
-                                .hover(move |style| style.bg(hover))
-                        },
-                    )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.))
                             .h(px(20.))
-                            .child(project_icon(project, project_title, ICON_SIZE, theme))
+                            .children(look.draft.then(|| draft_mark(theme)))
+                            .child(project_icon(
+                                look.project,
+                                look.project_title,
+                                ICON_SIZE,
+                                theme,
+                            ))
                             .when(section == Section::Pinned, |line| {
                                 line.child(icon(
                                     "pin",
@@ -403,78 +600,201 @@ impl Sidebar {
                                     .truncate()
                                     .text_xs()
                                     .text_color(theme.secondary_label)
-                                    .child(project_title.to_owned()),
+                                    .child(look.project_title.to_owned()),
                             )
                             .child(trailing),
                     )
-                    .child(
-                        div()
+                    .child(match self.rename_input(thread, theme, cx) {
+                        Some(input) => input.mt_1().flex_none().w_full(),
+                        None => div()
                             .mt_1()
                             .h(px(20.))
                             .truncate()
                             .text_sm()
                             .line_height(px(20.))
-                            .font_weight(if recede {
-                                FontWeight::NORMAL
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(title_color)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .mt(px(2.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .h(px(16.))
-                            .text_xs()
-                            .text_color(theme.secondary_label)
-                            .child(icon("monitor", px(14.), theme.icon_muted))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(session.environment_label.clone().unwrap_or_default()),
-                            )
-                            .children(self.link_badges(thread, observed_prs, theme))
-                            .child(div().opacity(0.6).child(provider_icon(
-                                &thread.provider_instance_id,
-                                session,
-                                px(14.),
-                                theme,
-                            ))),
-                    ),
+                            .font_weight(look.weight)
+                            .text_color(look.color)
+                            .child(look.title),
+                    })
+                    .child(self.meta_line(session, thread, theme)),
             )
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                let next = hovered.then(|| hover_id.clone());
-                if *hovered || this.hovered.as_ref() == Some(&hover_id) {
-                    this.hovered = next;
-                    cx.notify();
-                }
-            }))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.session
-                    .update(cx, |session, cx| session.select_thread(id.clone(), cx));
-            }))
             .into_any_element()
     }
 
-    /// A Settled shelf row (the web's one-line folder variant): the dimmed project mark, the
-    /// title and the settle time, which hover swaps for Un-settle.
-    fn settled_row(
+    /// A row's hover, menu, rename and open handling around its surface.
+    fn row_shell(
+        &self,
+        thread: &ThreadShell,
+        cx: &Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let (id, hover_id, menu_id) = (thread.id.clone(), thread.id.clone(), thread.id.clone());
+        div()
+            .id(SharedString::from(format!("thread-{}", thread.id)))
+            .relative()
+            .children(self.row_card(thread, cx))
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.hide_card();
+                    cx.notify();
+                }),
+            )
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered || this.hovered.as_ref() == Some(&hover_id) {
+                    this.hovered = hovered.then(|| hover_id.clone());
+                    if *hovered {
+                        this.rest_on_row(&hover_id, cx);
+                    } else {
+                        this.hide_card();
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                gpui_kit::MouseButton::Right,
+                cx.listener(move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    this.hide_card();
+                    // Keeps an ancestor from taking the focus the menu asks for.
+                    window.prevent_default();
+                    this.open_row_menu(menu_id.clone(), event.position, window, cx);
+                }),
+            )
+            .on_click(
+                cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
+                    if event.click_count() == 2 {
+                        this.start_rename(id.clone(), window, cx);
+                        return;
+                    }
+                    this.session
+                        .update(cx, |session, cx| session.select_thread(id.clone(), cx));
+                }),
+            )
+    }
+
+    /// `rowSurfaceClassName`.
+    fn surface(&self, active: bool, draft: bool, menu_open: bool, theme: &Theme) -> gpui_kit::Div {
+        let (rest, hover) = if draft {
+            (theme.warning.opacity(0.04), theme.warning.opacity(0.08))
+        } else {
+            (gpui_kit::transparent_black(), theme.sidebar_row_hover)
+        };
+        div().rounded(ROW_RADIUS).cursor_pointer().when_else(
+            active,
+            |row| {
+                row.bg(theme.sidebar_row_active)
+                    // An inset ring, which takes no room as a border would.
+                    .when(!theme.is_dark(), |row| {
+                        row.relative().child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(ROW_RADIUS)
+                                .border_1()
+                                .border_color(theme.sidebar_border.opacity(0.7)),
+                        )
+                    })
+            },
+            |row| {
+                row.bg(if menu_open { hover } else { rest })
+                    .hover(move |style| style.bg(hover))
+            },
+        )
+    }
+
+    fn look<'a>(
+        &self,
+        session: &'a Session,
+        thread: &ThreadShell,
+        theme: &Theme,
+        cx: &App,
+    ) -> Look<'a> {
+        let active = is_open(session, thread);
+        // `shouldRecedeThreadListRow`: busy rows, and read rows with nothing new (an approval
+        // the user has seen included), step back.
+        let recede = !active
+            && match ThreadIndicator::of(thread) {
+                ThreadIndicator::Idle | ThreadIndicator::Working | ThreadIndicator::Preparing => {
+                    true
+                }
+                ThreadIndicator::Approval => !t3_client::store::unseen_completion(thread),
+                _ => false,
+            };
+        let project = session
+            .shell
+            .projects
+            .iter()
+            .find(|project| project.id == thread.project_id);
+        Look {
+            active,
+            draft: !active && SavedDrafts::has(&thread.id, cx),
+            title: if thread.title.trim().is_empty() {
+                "New thread".to_owned()
+            } else {
+                thread.title.clone()
+            },
+            weight: if recede {
+                FontWeight::NORMAL
+            } else {
+                FontWeight::MEDIUM
+            },
+            // A receded title comes forward under the pointer (`group-hover:text-foreground`).
+            color: if recede && self.hovered.as_ref() != Some(&thread.id) {
+                theme.sidebar_foreground.opacity(0.75)
+            } else {
+                theme.sidebar_foreground
+            },
+            project,
+            project_title: project.map_or("", |project| project.title.as_str()),
+        }
+    }
+
+    /// The row's last line: the machine, the linked pull request and issue, the provider.
+    fn meta_line(&self, session: &Session, thread: &ThreadShell, theme: &Theme) -> gpui_kit::Div {
+        // Answers are keyed by the project's repository; "No project" has none to match.
+        let scratch = session
+            .project_root(&thread.project_id)
+            .zip(session.scratch_root())
+            .is_some_and(|(root, scratch)| {
+                root.trim_end_matches('/') == scratch.trim_end_matches('/')
+            });
+        let observed_prs = (!scratch).then_some(&session.observed_prs);
+        div()
+            .mt(px(2.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(16.))
+            .text_xs()
+            .text_color(theme.secondary_label)
+            .child(icon("monitor", px(14.), theme.icon_muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(session.environment_label.clone().unwrap_or_default()),
+            )
+            .children(self.link_badges(thread, observed_prs, theme))
+            .child(div().opacity(0.6).child(provider_icon(
+                &thread.provider_instance_id,
+                session,
+                px(14.),
+                theme,
+            )))
+    }
+
+    /// A Snoozed or Settled row (the web's `slim` variant): the dimmed project mark, the title
+    /// and the wake or settle time, which hover swaps for Wake or Un-settle.
+    fn slim_row(
         &self,
         session: &Session,
         thread: &ThreadShell,
+        section: Section,
         now: i64,
         theme: &Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        // Only the chat route marks its thread (the PR and issues pages select none).
-        let active = session.selection == Selection::Thread(thread.id.clone())
-            && session.page == crate::session::Page::Chat;
+        let active = is_open(session, thread);
         let hovered = self.hovered.as_ref() == Some(&thread.id);
         let lit = active || hovered;
         let project = session
@@ -493,7 +813,9 @@ impl Sidebar {
             .as_deref()
             .unwrap_or_else(|| t3_client::store::activity_timestamp(thread));
         let trailing = if hovered {
-            self.row_controls(thread, Section::Settled, false, theme, cx)
+            self.row_controls(thread, section, false, false, theme, cx)
+        } else if section == Section::Snoozed {
+            snooze_label(snooze::snoozed_until(thread).unwrap_or_default(), theme)
         } else {
             div()
                 .flex()
@@ -503,32 +825,27 @@ impl Sidebar {
                 .child(time::relative(settled_at, now))
                 .into_any_element()
         };
-        let id = thread.id.clone();
-        let hover_id = thread.id.clone();
-        let hover = theme.sidebar_row_hover;
-        div()
-            .id(SharedString::from(format!("thread-{}", thread.id)))
+        let draft = !active && SavedDrafts::has(&thread.id, cx);
+        self.row_shell(thread, cx)
             .mb(px(1.))
             .child(
-                div()
+                self.surface(active, draft, false, theme)
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .h(px(36.))
                     .px(px(10.))
-                    .rounded(ROW_RADIUS)
-                    .cursor_pointer()
-                    .when(active, |row| row.bg(theme.sidebar_row_active))
-                    .when(!active, |row| row.hover(move |style| style.bg(hover)))
                     .child(project_icon_with(
                         project,
                         project_title,
                         ICON_SIZE,
                         theme,
-                        !lit,
+                        !hovered && (section == Section::Settled || !active),
                     ))
-                    .child(
-                        div()
+                    .children(draft.then(|| draft_mark(theme)))
+                    .child(match self.rename_input(thread, theme, cx) {
+                        Some(input) => input.mx(px(-4.)),
+                        None => div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -540,37 +857,29 @@ impl Sidebar {
                                 theme.secondary_label
                             })
                             .child(title),
-                    )
+                    })
                     .child(
                         div()
                             .flex()
                             .flex_none()
                             .h(px(24.))
                             .min_w(px(32.))
+                            .items_center()
                             .justify_end()
                             .child(trailing),
                     ),
             )
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered || this.hovered.as_ref() == Some(&hover_id) {
-                    this.hovered = hovered.then(|| hover_id.clone());
-                    cx.notify();
-                }
-            }))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.session
-                    .update(cx, |session, cx| session.select_thread(id.clone(), cx));
-            }))
             .into_any_element()
     }
 
     /// The status slot's hover controls (`SidebarThreadRow.tsx`): Snooze and Settle on listed
-    /// rows, Wake on snoozed rows, Un-settle on settled rows.
+    /// rows, Wake on snoozed rows, Un-settle on settled rows. `compact` rows show icons alone.
     fn row_controls(
         &self,
         thread: &ThreadShell,
         section: Section,
         menu_open: bool,
+        compact: bool,
         theme: &Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -638,9 +947,12 @@ impl Sidebar {
                     );
                 }
                 buttons.push(
-                    control("settle", "check", 14.)
-                        .mr(px(-4.))
-                        .child("Settle")
+                    control("settle", "check", if compact { 12. } else { 14. })
+                        .when_else(
+                            compact,
+                            |button| button.px_2().mr(px(-8.)),
+                            |button| button.mr(px(-4.)).child("Settle"),
+                        )
                         .tooltip(tip("Settle thread"))
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
@@ -651,9 +963,22 @@ impl Sidebar {
                 buttons
             }
         };
+        let card = !compact && !matches!(section, Section::Snoozed | Section::Settled);
+        let discard = (card && SavedDrafts::has(&thread.id, cx)).then(|| {
+            let (session, thread_id) = (self.session.clone(), thread.id.clone());
+            control("discard-draft", "x", 14.)
+                .tooltip(tip("Discard draft"))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    session.update(cx, |session, cx| {
+                        session.discard_draft(thread_id.clone(), cx);
+                    });
+                })
+        });
         div()
             .flex()
             .items_stretch()
+            .children(discard)
             .children(buttons)
             .into_any_element()
     }
@@ -687,7 +1012,7 @@ impl Sidebar {
                 this.snooze_menu = None;
                 let thread_id = custom_thread.clone();
                 this.session.update(cx, |_, cx| {
-                    cx.emit(crate::session::RequestCustomSnooze(thread_id));
+                    cx.emit(crate::session::RequestCustomSnooze(vec![thread_id]));
                 });
             }));
         let separator = has_presets.then(|| div().mx_2().my_1().h(px(1.)).bg(theme.border));
@@ -787,7 +1112,7 @@ impl Sidebar {
     fn link_badges(
         &self,
         thread: &ThreadShell,
-        observed_prs: Option<&std::collections::HashMap<String, crate::session::PrObservation>>,
+        observed_prs: Option<&HashMap<String, crate::session::PrObservation>>,
         theme: &Theme,
     ) -> Vec<AnyElement> {
         let observed_for = |link: &Value| {
@@ -992,36 +1317,31 @@ impl Sidebar {
                 Some(spec) => format!("{} to undo", crate::keybindings::label(&spec)),
                 None => "Undo".to_owned(),
             };
-            let foreground = theme.foreground;
             let session = self.session.clone();
             div()
                 .flex()
                 .flex_1()
                 .min_w_0()
-                .justify_end()
-                .gap_1()
+                // A summary that does not fit beside the button wraps into the clipped line.
+                .flex_row_reverse()
+                .flex_wrap()
+                .gap_x_1()
                 .h(px(24.))
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_size(px(10.))
                 .line_height(px(24.))
                 .text_color(theme.sidebar_muted_foreground)
-                .child(notice.summary())
                 .child(
-                    div()
-                        .id("undo-thread-action")
-                        .flex_none()
-                        .cursor_pointer()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(foreground)
-                        .hover(Styled::underline)
-                        .child(label)
-                        .on_click(move |_, _, cx| {
+                    crate::ui::inline_button("undo-thread-action", label, theme).on_click(
+                        move |_, _, cx| {
                             session.update(cx, |session, cx| {
                                 session.undo_thread_action(cx);
                             });
-                        }),
+                        },
+                    ),
                 )
+                .child(notice.summary())
         });
         if session.page != crate::session::Page::Chat {
             // `isSidebarUtilityPage`: one Back button in place of the utility icons.
@@ -1101,11 +1421,12 @@ impl Sidebar {
     /// The shelves for this frame, rebuilt when the shell, the search or a snooze wake changes.
     fn refresh_shelves(&mut self, query: String, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        let key = (session.shell_version, query);
+        let key = (session.shell_version, session.config_version, query);
         if self.shelves_for.as_ref() == Some(&key) {
             return;
         }
-        self.shelves = Shelves::of(&session.shell, &key.1, time::now_ms());
+        let grouped = session.thread_groups();
+        self.shelves = Shelves::of(&session.shell, &key.2, time::now_ms(), grouped);
         self.shelves_for = Some(key);
         let Some(wake) = self.shelves.next_wake_ms else {
             self.wake_timer = None;
@@ -1129,6 +1450,45 @@ impl Sidebar {
     }
 }
 
+/// How a row shows its thread's title and project.
+struct Look<'a> {
+    active: bool,
+    draft: bool,
+    title: String,
+    weight: FontWeight,
+    color: gpui_kit::Hsla,
+    project: Option<&'a t3_client::t3_protocol::shell::ProjectShell>,
+    project_title: &'a str,
+}
+
+/// When a snoozed thread wakes.
+/// `draftIndicator`: the thread has text its composer has not sent.
+fn draft_mark(theme: &Theme) -> impl IntoElement {
+    div()
+        .id("draft-mark")
+        .flex_none()
+        .tooltip(tip("Unsent draft"))
+        .child(icon("square-pen", px(12.), theme.warning_foreground))
+}
+
+fn snooze_label(until: &str, theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_xs()
+        .text_color(theme.info_foreground)
+        .child(icon("alarm-clock", px(12.), theme.info_foreground))
+        .child(snooze::wake_label(until, time::now_ms()))
+        .into_any_element()
+}
+
+/// Only the chat route marks its thread (the PR and issues pages select none).
+fn is_open(session: &Session, thread: &ThreadShell) -> bool {
+    session.page == crate::session::Page::Chat
+        && matches!(&session.selection, Selection::Thread(id) if *id == thread.id)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     Pinned,
@@ -1144,13 +1504,9 @@ impl Render for Sidebar {
         let theme = theme(cx).clone();
         let query = self.search.read(cx).value().trim().to_lowercase();
         self.refresh_shelves(query.clone(), cx);
+        let toggled = crate::thread_groups::toggled(cx);
         let session = self.session.read(cx);
-        let issues = session
-            .capabilities
-            .as_ref()
-            .and_then(|capabilities| capabilities.extra.get("issues"))
-            .and_then(Value::as_bool)
-            == Some(true);
+        let issues = session.supports("issues");
         let now = time::now();
         let searching = !query.is_empty();
         let threads = |ids: &[ThreadId]| -> Vec<&ThreadShell> {
@@ -1230,75 +1586,62 @@ impl Render for Sidebar {
                     }),
             );
         }
-        for thread in &pinned {
-            list = list.child(self.card(session, thread, Section::Pinned, now, &theme, cx));
-        }
-        for thread in &active {
-            list = list.child(self.card(session, thread, Section::Active, now, &theme, cx));
-        }
-        list = list.child(div().flex_1().min_h(px(8.)));
-        if !working.is_empty() {
-            list = list.child(
-                self.shelf_header(
-                    "working-shelf",
-                    "Working",
-                    working.len(),
-                    self.working_open,
-                    &theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.working_open = !this.working_open;
-                    cx.notify();
-                })),
-            );
-            if self.working_open {
-                for thread in &working {
-                    list =
-                        list.child(self.card(session, thread, Section::Working, now, &theme, cx));
-                }
+        let rows = groups::Rows {
+            session,
+            toggled: &toggled,
+            now,
+            theme: &theme,
+        };
+        list = list
+            .children(self.section(&pinned, Section::Pinned, &rows, cx))
+            .children(self.section(&active, Section::Active, &rows, cx))
+            .child(div().flex_1().min_h(px(8.)));
+        for (section, id, label, threads, open) in [
+            (
+                Section::Working,
+                "working-shelf",
+                "Working",
+                &working,
+                self.working_open,
+            ),
+            (
+                Section::Snoozed,
+                "snoozed-shelf",
+                "Snoozed",
+                &snoozed,
+                self.snoozed_open,
+            ),
+            (
+                Section::Settled,
+                "settled-shelf",
+                "Settled",
+                &settled,
+                self.settled_open,
+            ),
+        ] {
+            // The Settled header shows even when empty (`settled-header` is always listed).
+            if threads.is_empty() && (section != Section::Settled || listed == 0) {
+                continue;
             }
-        }
-        if !snoozed.is_empty() {
             list = list.child(
-                self.shelf_header(
-                    "snoozed-shelf",
-                    "Snoozed",
-                    snoozed.len(),
-                    self.snoozed_open,
-                    &theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.snoozed_open = !this.snoozed_open;
-                    cx.notify();
-                })),
+                self.shelf_header(id, label, threads.len(), open, &theme)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let open = match section {
+                            Section::Working => &mut this.working_open,
+                            Section::Snoozed => &mut this.snoozed_open,
+                            _ => &mut this.settled_open,
+                        };
+                        *open = !*open;
+                        cx.notify();
+                    })),
             );
-            if self.snoozed_open {
-                for thread in &snoozed {
-                    list =
-                        list.child(self.card(session, thread, Section::Snoozed, now, &theme, cx));
-                }
-            }
-        }
-        // The Settled shelf header shows even when empty (`settled-header` is always listed).
-        if listed > 0 {
-            list = list.child(
-                self.shelf_header(
-                    "settled-shelf",
-                    "Settled",
-                    settled.len(),
-                    self.settled_open,
-                    &theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.settled_open = !this.settled_open;
-                    cx.notify();
-                })),
-            );
-            if self.settled_open {
-                for thread in &settled {
-                    list = list.child(self.settled_row(session, thread, now, &theme, cx));
-                }
-            }
+            list = if open {
+                list.children(self.section(threads, section, &rows, cx))
+            } else {
+                // A closed shelf still shows the open thread's row.
+                let open = threads.iter().find(|thread| is_open(session, thread));
+                list.children(open.map(|thread| self.row(thread, section, &rows, cx)))
+            };
         }
         div()
             .flex()
@@ -1318,6 +1661,13 @@ impl Render for Sidebar {
             .child(div().h(px(8.)).flex_none())
             .child(list)
             .child(self.footer(issues, &theme, cx))
+            .child(
+                div()
+                    .absolute()
+                    .track_focus(&self.menu_focus)
+                    .on_key_down(cx.listener(Self::row_menu_key))
+                    .children(self.row_menu(&theme, cx)),
+            )
     }
 }
 

@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::SharedState;
-use crate::auth::{self, MCP_CLIENT_SUBJECT, SessionMethod};
+use crate::auth::{self, MCP_CLIENT_SUBJECT, NewSession, SessionMethod};
 use crate::secrets::SecretStore;
 
 const SIGNING_SECRET_NAME: &str = "mcp-oauth-signing-key";
@@ -163,10 +163,10 @@ struct Urls {
     resource: String,
 }
 
-/// `requestUrls`: the origin the request reached, honouring `X-Forwarded-Proto: https`.
-fn request_urls(headers: &HeaderMap) -> Urls {
+/// The origin the request reached, honouring `X-Forwarded-Proto: https`.
+pub fn request_origin(headers: &HeaderMap) -> String {
     let https = auth::header(headers, "x-forwarded-proto") == Some("https");
-    let origin = auth::header(headers, "host")
+    auth::header(headers, "host")
         .and_then(|host| {
             url::Url::parse(&format!(
                 "{}://{host}/",
@@ -177,7 +177,11 @@ fn request_urls(headers: &HeaderMap) -> Urls {
         .map_or_else(
             || "http://localhost".to_owned(),
             |url| url.origin().ascii_serialization(),
-        );
+        )
+}
+
+fn request_urls(headers: &HeaderMap) -> Urls {
+    let origin = request_origin(headers);
     Urls {
         resource: format!("{origin}/mcp"),
         issuer: origin,
@@ -266,7 +270,7 @@ fn empty(status: StatusCode) -> Response {
 }
 
 /// `HttpApiSchemaError`: a payload that fails its schema gets an empty 400.
-fn schema_error() -> Response {
+pub(crate) fn schema_error() -> Response {
     empty(StatusCode::BAD_REQUEST)
 }
 
@@ -580,6 +584,11 @@ fn validate(
         .ok_or(AuthorizationError::Page(
             "This sign-in link names an unknown app. Start the sign-in again from it.",
         ))?;
+    if client.peer_link
+        && let Some(denial) = crate::host::managed_policy::links_disabled()
+    {
+        return Err(AuthorizationError::Page(denial));
+    }
     let Some(redirect_uri) = field("redirect_uri").filter(|presented| {
         client
             .redirect_uris
@@ -677,6 +686,9 @@ fn register(state: &SharedState, body: &[u8]) -> Response {
     }
     let peer_link =
         metadata.get("software_id").and_then(Value::as_str) == Some(MCP_PEER_LINK_SOFTWARE_ID);
+    if peer_link && let Some(denial) = crate::host::managed_policy::links_disabled() {
+        return registration_error("invalid_client_metadata", denial);
+    }
     let client_id = state
         .mcp_oauth
         .sign_client_id(name, &redirect_uris, peer_link);
@@ -845,14 +857,15 @@ async fn approving_session(
     if !(session.has_scope("access:write") && session.has_scope("orchestration:read")) {
         return None;
     }
-    // No DPoP-bound sessions here, so the holder is always the session itself.
-    let token = state
-        .mcp_oauth
-        .csrf_token(&session.session_id, authorization);
+    let holder = match &session.proof_key {
+        Some(key) => format!("dpop:{key}"),
+        None => session.session_id.clone(),
+    };
+    let token = state.mcp_oauth.csrf_token(&holder, authorization);
     Some((token, session.scopes))
 }
 
-fn read_json_payload(headers: &HeaderMap, body: &[u8]) -> Result<Value, Response> {
+pub(crate) fn read_json_payload(headers: &HeaderMap, body: &[u8]) -> Result<Value, Response> {
     if let Some(refused) = content_type_refused(headers, Payload::Json) {
         return Err(refused);
     }
@@ -884,6 +897,11 @@ async fn approval(state: &SharedState, headers: &HeaderMap, body: &[u8]) -> Resp
         "redirectHost": redirect_host,
         "environmentHost": environment_host,
     });
+    // A managed policy's ceiling: the page loads without the server's config.
+    if let Some((organization, ceiling)) = crate::host::managed_policy::runtime_mode_ceiling() {
+        details["runtimeModeCeiling"] =
+            json!({"organization": organization, "maxRuntimeMode": ceiling});
+    }
     if let Some((csrf, scopes)) = session {
         details["csrfToken"] = json!(csrf);
         details["oneClickAccess"] = json!(
@@ -956,6 +974,7 @@ fn consume_mcp_approval_code(
     connection: &rusqlite::Connection,
     code: &str,
     access: &str,
+    peer_link: bool,
 ) -> Result<String, &'static str> {
     const UNKNOWN: &str = "That pairing code is unknown, expired, or already used.";
     const SCOPE: &str = "That pairing code cannot grant this access. It has not been used, so choose an access level it grants, or create a code with the standard scopes.";
@@ -973,7 +992,8 @@ fn consume_mcp_approval_code(
         parse_mcp_approval_code(code).map_or_else(|| code.to_owned(), |(_, code)| code)
     };
     let required = Value::from(mcp_client_scopes(access)).to_string();
-    let allowed = format!("{MCP_APPROVAL_SUBJECT_PREFIX}{access}");
+    let kind = if peer_link { "peer-link:" } else { "" };
+    let allowed = format!("{MCP_APPROVAL_SUBJECT_PREFIX}{kind}{access}");
     let now = crate::time::now_iso();
     let consumed: Option<(String, String)> = connection
         .query_row(
@@ -1107,6 +1127,11 @@ async fn approve(
     decided: Decided,
     access: String,
 ) -> Result<String, String> {
+    if authorization.client.peer_link
+        && let Some(denial) = crate::host::managed_policy::links_disabled()
+    {
+        return Err(denial.to_owned());
+    }
     // Read before the approver is checked: a "revoke all others" ends this sign-in whether it
     // lands before the check or after the code is handed out.
     let approved_at = auth::OTHER_SESSION_REVOCATIONS.load(Ordering::SeqCst);
@@ -1116,10 +1141,12 @@ async fn approve(
                 return Err("Linking needs a plain pairing code, not an app approval code.".into());
             }
             let requested = access.clone();
+            let peer_link = authorization.client.peer_link;
             let inner = state.clone();
             let consumed = state
                 .write(move |connection| {
-                    let consumed = consume_mcp_approval_code(connection, &code, &requested);
+                    let consumed =
+                        consume_mcp_approval_code(connection, &code, &requested, peer_link);
                     if consumed.is_ok() {
                         inner.auth.notify_access_changed();
                     }
@@ -1281,6 +1308,7 @@ async fn exchange_code(
             && pending.resource == urls.resource
             && same_resource(&urls, field("resource"))
             && pkce_verifies(verifier, &pending.code_challenge)
+            && !(pending.peer_link && crate::host::managed_policy::links_disabled().is_some())
     }) else {
         return token_error("invalid_grant", INVALID_GRANT);
     };
@@ -1304,14 +1332,18 @@ async fn exchange_code(
             }
             inner
                 .auth
-                .issue_session_claims(
+                .issue(
                     connection,
-                    MCP_CLIENT_SUBJECT,
-                    &issued_scopes,
-                    SessionMethod::Bearer,
-                    &client,
-                    (pending.access != "read-only").then_some(pending.access.as_str()),
-                    pending.peer_link,
+                    &NewSession {
+                        subject: MCP_CLIENT_SUBJECT,
+                        scopes: &issued_scopes,
+                        method: SessionMethod::Bearer,
+                        client: &client,
+                        runtime_mode_ceiling: (pending.access != "read-only")
+                            .then_some(pending.access.as_str()),
+                        peer_link: pending.peer_link,
+                        proof_key: None,
+                    },
                 )
                 .map(Some)
         })

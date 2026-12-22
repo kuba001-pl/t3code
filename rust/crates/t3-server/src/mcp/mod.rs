@@ -1,8 +1,8 @@
 //! `/mcp`: T3's MCP server (`apps/server/src/mcp/McpHttpServer.ts`): MCP over streamable HTTP
 //! with JSON responses (`initialize`, `ping`, `tools/list`, `tools/call`). Two credentials reach
 //! it: a launched agent's thread credential ([`sessions`], bound to one thread and its
-//! capabilities), and an outside MCP client's session (OAuth or `t3 mcp-token`), which acts on
-//! no thread. Peer links are refused.
+//! capabilities), and an outside MCP client's session (OAuth, `t3 mcp-token` or another
+//! environment's peer link), which acts on no thread.
 //!
 //! Every tool the TS server registers is listed from [`catalog`], byte for byte, to the same
 //! callers ([`catalog::EnabledWhen`]); [`tools`] runs them.
@@ -30,9 +30,7 @@ pub mod token;
 pub mod tools;
 
 use crate::SharedState;
-use crate::auth::{
-    CredentialFailure, MCP_CLIENT_SUBJECT, Session, SessionMethod, header as read_header,
-};
+use crate::auth::{MCP_CLIENT_SUBJECT, SessionMethod, header as read_header};
 use registry::ThreadCredential;
 
 pub const MCP_PATH: &str = "/mcp";
@@ -47,6 +45,11 @@ const TOOL_ERROR_META: &str = "website.effect/toolError";
 /// `MCP_TOOL_EXPOSURE_HEADER` / `MCP_DIRECT_TOOLS_HEADER`.
 const TOOL_EXPOSURE_HEADER: &str = "t3-tool-exposure";
 const DIRECT_TOOLS_HEADER: &str = "t3-direct-tools";
+/// `McpInvocationContext.ts`: what a linked environment's requests and their answers carry.
+pub const MODE_LIMIT_HEADER: &str = "t3-mode-limit";
+pub const SENDER_THREAD_HEADER: &str = "t3-sender-thread";
+pub const LINK_LABEL_HEADER: &str = "t3-link-label";
+pub const LINK_EXPIRES_AT_HEADER: &str = "t3-link-expires-at";
 /// `CODEX_DIRECT_ONLY_T3_TOOLS`.
 const CODEX_DIRECT_ONLY: [&str; 2] = ["t3_thread_wait", "delegate_task"];
 /// `FORGE_LOOKUP_WAIT` and the per-thread cache's time to live.
@@ -85,6 +88,12 @@ pub struct ClientCaller {
     pub linked: bool,
     /// Where this client's thread links open (`hostedAppUrlConfig`); none for a peer link.
     pub hosted_app_url: Option<String>,
+    /// When a peer link's session ends unless it is used again (`T3-Link-Expires-At`).
+    pub link_expires_at: Option<i64>,
+    /// Narrower modes asked for on this request (`T3-Mode-Limit`): runtime, then interaction.
+    pub narrowed_to: Option<(String, String)>,
+    /// A linked environment's thread this request is made for (`T3-Sender-Thread`).
+    pub sender_thread: Option<Value>,
 }
 
 /// What `/mcp` reads per request (`McpInvocationScope` flags).
@@ -98,6 +107,8 @@ pub struct Flags {
     pub forge: Option<bool>,
     /// False while a managed policy turns links off here.
     pub linked_environments: bool,
+    /// Whether the calling thread was started through a link below full access.
+    pub fenced: bool,
 }
 
 impl Default for Flags {
@@ -108,6 +119,7 @@ impl Default for Flags {
             thread_groups: false,
             forge: None,
             linked_environments: true,
+            fenced: false,
         }
     }
 }
@@ -152,25 +164,14 @@ impl Caller {
         }
     }
 
-    fn client(session: Session, runtime_mode_ceiling: Option<String>, peer_link: bool) -> Self {
-        let access = if session.has_scope("orchestration:operate") {
-            runtime_mode_ceiling.unwrap_or_else(|| "approval-required".into())
-        } else {
-            "read-only".into()
-        };
+    fn client(client: ClientCaller) -> Self {
         Self {
             thread_id: None,
             capabilities: ["orchestration", "worktree", "pull-requests"]
                 .map(str::to_owned)
                 .to_vec(),
             thread: None,
-            client: Some(ClientCaller {
-                session_id: session.session_id,
-                label: "MCP client".into(),
-                access,
-                linked: peer_link,
-                hosted_app_url: (!peer_link).then(hosted_app_origin),
-            }),
+            client: Some(client),
             flags: Flags::default(),
             exposure: None,
             direct_tools: false,
@@ -184,6 +185,12 @@ impl Caller {
         self.thread_id
             .as_deref()
             .filter(|_| self.has_capability(capability))
+    }
+
+    fn link_expires_at(&self) -> Option<i64> {
+        self.client
+            .as_ref()
+            .and_then(|client| client.link_expires_at)
     }
 
     pub fn has_capability(&self, capability: &str) -> bool {
@@ -293,7 +300,13 @@ impl McpState {
 }
 
 pub fn routes() -> Router<SharedState> {
-    Router::new().route(MCP_PATH, post(handle).get(no_stream).delete(end_session))
+    Router::new().route(
+        MCP_PATH,
+        post(handle)
+            .get(no_stream)
+            .delete(end_session)
+            .fallback(no_stream),
+    )
 }
 
 /// No standalone server-initiated stream is offered: requests to the client ride on the stream
@@ -302,14 +315,18 @@ async fn no_stream(State(state): State<SharedState>, headers: HeaderMap) -> Resp
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if let Err(response) = authenticate(&state, &headers).await {
-        return response;
-    }
-    (
-        StatusCode::METHOD_NOT_ALLOWED,
-        [(header::ALLOW, "POST, DELETE")],
+    let caller = match admit(&state, &headers).await {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    with_link_expiry(
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "POST, DELETE")],
+        )
+            .into_response(),
+        caller.link_expires_at(),
     )
-        .into_response()
 }
 
 /// `allowSessionTermination`: DELETE ends a known session and leaves its requests unanswered.
@@ -317,10 +334,15 @@ async fn end_session(State(state): State<SharedState>, headers: HeaderMap) -> Re
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if let Err(response) = authenticate(&state, &headers).await {
-        return response;
-    }
-    let Some(id) = read_header(&headers, "mcp-session-id").map(str::trim) else {
+    let caller = match admit(&state, &headers).await {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    with_link_expiry(terminate(&state, &headers), caller.link_expires_at())
+}
+
+fn terminate(state: &SharedState, headers: &HeaderMap) -> Response {
+    let Some(id) = read_header(headers, "mcp-session-id").map(str::trim) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     if locked(&state.mcp.sessions).remove(id).is_none() {
@@ -334,17 +356,25 @@ const UNKNOWN_SESSION: &str = "Unknown or expired MCP-Session-Id; send initializ
 const SESSION_REQUIRED: &str =
     "MCP-Session-Id header is required; send initialize to start a session";
 
-fn unauthorized(presented: bool) -> Response {
-    let challenge = if presented {
-        "Bearer error=\"invalid_token\""
-    } else {
-        "Bearer"
-    };
+/// The challenge tells a client where to sign in. Launched agents (`offer_oauth` off) cannot open
+/// a browser for that, and it would mint them a credential that outlives their session.
+fn unauthorized(headers: &HeaderMap, presented: bool, offer_oauth: bool) -> Response {
+    let mut challenge = Vec::new();
+    if offer_oauth {
+        challenge.push(format!(
+            "resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
+            crate::mcp_oauth::request_origin(headers)
+        ));
+    }
+    if presented {
+        challenge.push("error=\"invalid_token\"".to_owned());
+    }
+    let challenge = format!("Bearer {}", challenge.join(", "));
     (
         StatusCode::UNAUTHORIZED,
         [
             (header::CACHE_CONTROL, "no-store"),
-            (header::WWW_AUTHENTICATE, challenge),
+            (header::WWW_AUTHENTICATE, challenge.trim_end()),
         ],
         axum::Json(json!({
             "error": "invalid_mcp_credential",
@@ -354,19 +384,21 @@ fn unauthorized(presented: bool) -> Response {
         .into_response()
 }
 
-/// A thread credential, or an MCP-client bearer session (`authenticateMcpClient`); app sessions
-/// never reach `/mcp`, and `/mcp` is the only route MCP sessions reach. Peer links are refused.
-async fn authenticate(state: &SharedState, headers: &HeaderMap) -> Result<Caller, Response> {
-    let token = read_header(headers, "authorization")
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    read_header(headers, "authorization")
         .and_then(|value| {
             let (scheme, token) = value.trim().split_once(' ')?;
             scheme
                 .eq_ignore_ascii_case("bearer")
                 .then(|| token.trim().to_owned())
         })
-        .filter(|token| !token.is_empty());
-    let Some(token) = token else {
-        return Err(unauthorized(false));
+        .filter(|token| !token.is_empty())
+}
+
+/// A thread credential, or an outside client's session; app sessions never reach `/mcp`.
+async fn authenticate(state: &SharedState, headers: &HeaderMap) -> Result<Caller, Response> {
+    let Some(token) = bearer_token(headers) else {
+        return Err(unauthorized(headers, false, true));
     };
     if let Some(credential) = state.auth.thread_credentials.resolve(&token) {
         return Ok(Caller::thread(credential));
@@ -380,49 +412,190 @@ async fn authenticate(state: &SharedState, headers: &HeaderMap) -> Result<Caller
         {
             return Ok(Caller::thread(credential));
         }
-        return Err(unauthorized(true));
+        return Err(unauthorized(headers, true, false));
     }
-    if state.auth.is_peer_link_token(&token) {
-        return Err(unauthorized(true));
+    match authenticate_client(state, headers).await {
+        Ok(client) => Ok(Caller::client(client)),
+        // A signed token names an outside client's session; anything else came from an agent.
+        Err(_) => Err(unauthorized(headers, true, token.contains('.'))),
     }
-    let claims = state.auth.token_claims(&token);
+}
+
+/// Why a request is no MCP client's: its credential, or this server could not check it.
+#[derive(Debug)]
+pub enum ClientRefusal {
+    Credential,
+    Unavailable,
+}
+
+/// `authenticateMcpClient`: an outside client's own session, an approved agent's or another
+/// environment's peer link. A link's use moves its end out ([`Auth::renew_peer_link`]).
+///
+/// [`Auth::renew_peer_link`]: crate::auth::Auth::renew_peer_link
+pub async fn authenticate_client(
+    state: &SharedState,
+    headers: &HeaderMap,
+) -> Result<ClientCaller, ClientRefusal> {
+    let Some(token) = bearer_token(headers) else {
+        return Err(ClientRefusal::Credential);
+    };
+    let claims = state.auth.token_claims(&token).unwrap_or(Value::Null);
     let inner = state.clone();
     let session = state
         .read(move |connection| Ok(inner.auth.verify_session_token(connection, &token)))
         .await
-        .unwrap_or(Err(CredentialFailure::Invalid));
-    match session {
-        Ok(session)
-            if session.subject == MCP_CLIENT_SUBJECT
-                && session.method == SessionMethod::Bearer.as_str() =>
-        {
-            let ceiling = claims
-                .as_ref()
-                .and_then(|claims| claims.get("rtc"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let label = state
-                .read({
-                    let id = session.session_id.clone();
-                    move |connection| {
-                        connection.query_row(
-                            "SELECT client_label FROM auth_sessions WHERE session_id = ?1",
-                            [id],
-                            |row| row.get::<_, Option<String>>(0),
-                        )
-                    }
-                })
-                .await
-                .ok()
-                .flatten();
-            let mut caller = Caller::client(session, ceiling, false);
-            if let (Some(client), Some(label)) = (caller.client.as_mut(), label) {
-                client.label = label;
-            }
-            Ok(caller)
-        }
-        _ => Err(unauthorized(true)),
+        .map_err(|_| ClientRefusal::Unavailable)?
+        .map_err(|_| ClientRefusal::Credential)?;
+    if session.subject != MCP_CLIENT_SUBJECT || session.method != SessionMethod::Bearer.as_str() {
+        return Err(ClientRefusal::Credential);
     }
+    let linked = claims["plk"] == 1;
+    let link_expires_at = if linked {
+        let (id, expires_at) = (session.session_id.clone(), session.expires_at_ms);
+        let renewed = state
+            .write(move |connection| {
+                crate::auth::Auth::renew_peer_link(connection, &id, expires_at)
+            })
+            .await
+            .map_err(|_| ClientRefusal::Unavailable)?;
+        // A revoke can land between the verification and the update.
+        Some(renewed.ok_or(ClientRefusal::Credential)?)
+    } else {
+        None
+    };
+    let label = state
+        .read({
+            let id = session.session_id.clone();
+            move |connection| {
+                connection.query_row(
+                    "SELECT client_label FROM auth_sessions WHERE session_id = ?1",
+                    [id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+    let access = if session.has_scope("orchestration:operate") {
+        claims["rtc"].as_str().unwrap_or("approval-required")
+    } else {
+        "read-only"
+    };
+    Ok(ClientCaller {
+        access: access.to_owned(),
+        session_id: session.session_id,
+        label: label.unwrap_or_else(|| "MCP client".into()),
+        linked,
+        hosted_app_url: (!linked).then(hosted_app_origin),
+        link_expires_at,
+        narrowed_to: None,
+        sender_thread: None,
+    })
+}
+
+fn no_store_json(status: StatusCode, error: &str, message: &str) -> Response {
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(json!({"error": error, "message": message})),
+    )
+        .into_response()
+}
+
+/// `authenticateRequest`: the caller with what this request's headers ask or say about it.
+async fn admit(state: &SharedState, headers: &HeaderMap) -> Result<Caller, Response> {
+    let mut caller = authenticate(state, headers).await?;
+    let Some(client) = caller.client.as_mut() else {
+        return Ok(caller);
+    };
+    if client.linked {
+        if let Some(sender) = read_header(headers, SENDER_THREAD_HEADER).and_then(sender_thread) {
+            client.sender_thread = Some(sender);
+        }
+        if let Some(label) = read_header(headers, LINK_LABEL_HEADER).and_then(link_label) {
+            client.label = label;
+        }
+    }
+    if let Some(limit) = read_header(headers, MODE_LIMIT_HEADER) {
+        let Some(limit) = mode_limit(limit) else {
+            return Err(no_store_json(
+                StatusCode::BAD_REQUEST,
+                "invalid_mode_limit",
+                "T3-Mode-Limit must be <runtimeMode>/<interactionMode>, e.g. auto/default.",
+            ));
+        };
+        client.narrowed_to = Some(limit);
+    }
+    if client.linked
+        && let Some(disabled) = crate::host::managed_policy::links_disabled()
+    {
+        return Err(no_store_json(
+            StatusCode::FORBIDDEN,
+            "linked_environments_off",
+            disabled,
+        ));
+    }
+    Ok(caller)
+}
+
+/// Says on `response` when the calling link's session now ends.
+pub fn with_link_expiry(mut response: Response, expires_at: Option<i64>) -> Response {
+    if let Some(value) =
+        expires_at.and_then(|at| HeaderValue::from_str(&crate::time::format_iso(at)).ok())
+    {
+        response.headers_mut().insert(LINK_EXPIRES_AT_HEADER, value);
+    }
+    response
+}
+
+fn mode_limit(header: &str) -> Option<(String, String)> {
+    let (runtime, interaction) = header.trim().split_once('/')?;
+    let known = matches!(
+        runtime,
+        "approval-required" | "auto-accept-edits" | "auto" | "full-access"
+    ) && matches!(interaction, "default" | "plan");
+    known.then(|| (runtime.to_owned(), interaction.to_owned()))
+}
+
+/// `<environmentId>/<threadId>/<title>`, each URI-encoded; a malformed one only loses the name.
+fn sender_thread(header: &str) -> Option<Value> {
+    let parts: Vec<&str> = header.trim().split('/').collect();
+    let [environment_id, thread_id, title] = parts.as_slice() else {
+        return None;
+    };
+    let environment_id = strict_decode_uri_component(environment_id)?;
+    let thread_id = strict_decode_uri_component(thread_id)?;
+    let title = strict_decode_uri_component(title)?;
+    let (environment_id, thread_id) = (environment_id.trim(), thread_id.trim());
+    (!environment_id.is_empty() && !thread_id.is_empty())
+        .then(|| json!({"environmentId": environment_id, "threadId": thread_id, "title": title}))
+}
+
+/// A linked environment's current name, within the length a client name has at registration.
+fn link_label(header: &str) -> Option<String> {
+    let label: String = strict_decode_uri_component(header)?
+        .trim()
+        .chars()
+        .take(100)
+        .collect();
+    (!label.is_empty()).then_some(label)
+}
+
+/// `decodeURIComponent`, `None` where it throws.
+fn strict_decode_uri_component(text: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            out.push(u8::try_from(high * 16 + low).ok()?);
+        } else {
+            out.push(byte);
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// The per-request flags (`makeMcpAuthMiddleware`): settings, the forge lookup, headers.
@@ -436,13 +609,21 @@ async fn with_request_flags(state: &SharedState, headers: &HeaderMap, caller: &m
         .to_owned();
     caller.flags.workflows = settings.get("workflowsEnabled") == Some(&json!(true));
     caller.flags.thread_groups = settings.get("threadGroupsEnabled") == Some(&json!(true));
+    caller.flags.linked_environments = crate::host::managed_policy::links_disabled().is_none();
     caller.exposure = read_header(headers, TOOL_EXPOSURE_HEADER)
         .map(str::trim)
         .filter(|mode| matches!(*mode, "deferred" | "deferred-proxy"))
         .map(str::to_owned);
     caller.direct_tools = read_header(headers, DIRECT_TOOLS_HEADER).map(str::trim) == Some("1");
-    caller.origin = read_header(headers, "host").map(|host| format!("http://{host}"));
+    caller.origin = Some(crate::mcp_oauth::request_origin(headers));
     if let Some(thread) = &caller.thread {
+        let id = thread.thread_id.clone();
+        caller.flags.fenced = state
+            .read(move |connection| {
+                crate::orchestration::setup_script::started_by_fenced_link(connection, &id)
+            })
+            .await
+            .unwrap_or(false);
         caller.flags.forge = forge_of_thread(state, &thread.thread_id).await;
     }
 }
@@ -655,10 +836,21 @@ async fn handle(State(state): State<SharedState>, headers: HeaderMap, body: Stri
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let mut caller = match authenticate(&state, &headers).await {
+    let caller = match admit(&state, &headers).await {
         Ok(caller) => caller,
         Err(response) => return response,
     };
+    let expires_at = caller.link_expires_at();
+    with_link_expiry(respond(state, headers, body, caller).await, expires_at)
+}
+
+/// Answers an admitted caller's message.
+async fn respond(
+    state: SharedState,
+    headers: HeaderMap,
+    body: String,
+    mut caller: Caller,
+) -> Response {
     let Ok(message) = serde_json::from_str::<Value>(&body) else {
         return rpc_error(&Value::Null, -32700, "Parse error");
     };
@@ -1261,8 +1453,12 @@ async fn run_tool(
             *value = json!(maximum);
         }
     }
-    if let Some(refusal) = linked_environment_refusal(state, caller, name, &mut fields) {
-        return Ok(tool_result(name, Err(refusal)));
+    if let Some(target) = linked_environment(state, name, &mut fields) {
+        let result = tools::forwarded::call(state, caller, name, &target, fields).await;
+        if !caller.input.has_request() {
+            note_failure(caller, name, &result);
+        }
+        return Ok(tool_result(name, result));
     }
     let args = Value::Object(fields);
     for toolkit in TOOLKITS.iter().filter(|toolkit| (toolkit.enabled)(caller)) {
@@ -1339,35 +1535,19 @@ const OWN_ENVIRONMENT_ARGUMENT: [&str; 3] = [
     "t3_thread_handoff",
 ];
 
-/// `McpToolAccess.routed`: a call naming this environment runs here without the target; one
-/// naming another goes to that linked environment, and this server links none.
-fn linked_environment_refusal(
+/// `McpToolAccess.routed`: the linked environment a call names. One naming this environment runs
+/// here, without the target.
+fn linked_environment(
     state: &SharedState,
-    caller: &Caller,
     name: &str,
     fields: &mut serde_json::Map<String, Value>,
-) -> Option<Value> {
+) -> Option<String> {
     if OWN_ENVIRONMENT_ARGUMENT.contains(&name) {
         return None;
     }
     let target = fields.get("environmentId")?.as_str()?.to_owned();
     fields.remove("environmentId");
-    if target == state.environment_id {
-        return None;
-    }
-    if !caller.flags.linked_environments {
-        return Some(json!({
-            "_tag": "OrchestratorMcpFailure",
-            "code": "capability_denied",
-            "message": "Linked environments is turned off on this machine by its organization's policy, so no tool can act on another machine. Leave out environmentId to work here.",
-        }));
-    }
-    Some(tools::failure(
-        "invalid_request",
-        &format!(
-            "This environment is not linked to {target}. t3_environment_links lists the linked ones."
-        ),
-    ))
+    (target != state.environment_id).then_some(target)
 }
 
 /// The checks the TS input schemas add beyond JSON Schema (`Schema.makeFilter`), for the tools
@@ -1493,19 +1673,16 @@ mod tests {
     }
 
     fn client_caller() -> Caller {
-        Caller::client(
-            Session {
-                session_id: "s".into(),
-                subject: MCP_CLIENT_SUBJECT.into(),
-                scopes: vec!["orchestration:read".into(), "orchestration:operate".into()],
-                method: SessionMethod::Bearer.as_str().into(),
-                expires_at_ms: i64::MAX,
-                settings_client: Default::default(),
-                rpc_client_id: 0,
-            },
-            None,
-            false,
-        )
+        Caller::client(ClientCaller {
+            session_id: "s".into(),
+            label: "MCP client".into(),
+            access: "approval-required".into(),
+            linked: false,
+            hosted_app_url: None,
+            link_expires_at: None,
+            narrowed_to: None,
+            sender_thread: None,
+        })
     }
 
     fn names(caller: &Caller) -> Vec<&'static str> {

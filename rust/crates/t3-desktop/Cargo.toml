@@ -12,25 +12,32 @@ automation = []
 
 [dependencies]
 futures-util.workspace = true
-# Code block highlighting: syntect names TextMate scopes like the web's Shiki.
-gpui-kit = { workspace = true, features = ["syntect"] }
+gpui-kit.workspace = true
 # The terminal drawer's VT emulator (grid, scrollback, modes, selection).
 alacritty_terminal = "0.26"
-# Device frames arrive as JPEG; the same `image` GPUI's RenderImage is built from.
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# Device frames and attached images; the same `image` GPUI's RenderImage is built from.
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+# The type an attached file is sent with (a browser reads it from the system's MIME database).
+mime_guess = "2"
+# Theme extensions from Open VSX: the package's ZIP entries, checksum and TextMate token files.
+flate2 = "1"
+roxmltree = "0.21"
+sha2 = "0.10"
+# Theme names are cut between characters as they are drawn.
+unicode-segmentation = "1"
 # Inline code that names a file (`file_link.rs`).
 regex = "1"
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 serde.workspace = true
-serde_json.workspace = true
-# One shared syntax set for code blocks and diffs (`highlight.rs`). `regex-onig` also switches
-# gpui-kit's syntect to Oniguruma (Shiki's engine): ~7 MB per grammar instead of ~98 MB.
-syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "regex-onig"] }
-two-face = { version = "=0.4.5", default-features = false, features = ["syntect-onig"] }
+# Results of workflow steps list their fields in the order the workflow wrote them.
+serde_json = { workspace = true, features = ["preserve_order"] }
 t3-client = { path = "../t3-client" }
 # Frame rings and the SIMD scaler the device panel reads local frames with.
 t3-devices = { path = "../t3-devices" }
-tokio.workspace = true
+# The web's code lexers.
+t3-highlights = { path = "../t3-highlights" }
+t3-device3d = { path = "../t3-device3d" }
+tokio = { workspace = true, features = ["fs", "io-util"] }
 tokio-tungstenite.workspace = true
 url.workspace = true
 uuid.workspace = true

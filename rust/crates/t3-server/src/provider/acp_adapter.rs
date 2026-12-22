@@ -374,6 +374,36 @@ impl AcpTurn {
         )
     }
 
+    /// `emitNotice` at the turn's start: a `system_notice` item.
+    pub fn notice(&self, severity: &str, title: &str, description: &str) -> Event {
+        let ctx = &self.ctx;
+        let now = now_iso();
+        let native_item_id = format!("{}:notice:0", ctx.native_turn_id);
+        self.event(
+            "turn-item.updated",
+            Some(&ctx.root_node_id),
+            json!({
+                "id": ids::provider_turn_item(&ctx.driver, &self.key(&native_item_id)),
+                "threadId": ctx.thread_id,
+                "runId": ctx.run_id,
+                "nodeId": ctx.root_node_id,
+                "providerThreadId": ctx.provider_thread_id,
+                "providerTurnId": ctx.provider_turn_id,
+                "nativeItemRef": self.native_ref(&native_item_id, "weak"),
+                "parentItemId": null,
+                "ordinal": 0,
+                "type": "system_notice",
+                "status": "completed",
+                "level": if matches!(severity, "warning" | "error") { severity } else { "info" },
+                "title": title,
+                "message": format!("{title}\n\n{description}"),
+                "startedAt": now,
+                "completedAt": now,
+                "updatedAt": now,
+            }),
+        )
+    }
+
     /// `makeProviderFailureTurnItem`: the failed turn's error row.
     pub fn failure_item(&self, failure: Value) -> Event {
         let ctx = &self.ctx;

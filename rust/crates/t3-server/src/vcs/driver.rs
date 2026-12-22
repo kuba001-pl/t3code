@@ -235,6 +235,8 @@ pub struct Opts {
     pub stop_at_output_limit: bool,
     /// Receives each output line as it arrives (`progress` line callbacks).
     pub lines: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Like `lines`, for stdout alone.
+    pub stdout_lines: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 impl Opts {
@@ -269,6 +271,7 @@ pub async fn exec(
         host_language: true,
         stop_at_limit: opts.stop_at_output_limit,
         lines: opts.lines.clone(),
+        stdout_lines: opts.stdout_lines.clone(),
         classify: None,
     };
     let result = process::run(run)

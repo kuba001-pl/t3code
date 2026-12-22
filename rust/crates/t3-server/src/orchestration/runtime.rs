@@ -136,8 +136,42 @@ impl Orchestrator {
             .get()
     }
 
-    fn settings(&self) -> Map<String, Value> {
+    pub(super) fn settings(&self) -> Map<String, Value> {
         read_settings(&self.engine.config.settings_path())
+    }
+
+    /// A No project thread works in a folder of its own, made before the thread exists.
+    async fn use_scratch_folder(
+        &self,
+        launch: &mut ThreadLaunch,
+        thread_id: &str,
+    ) -> Result<(), CommitError> {
+        let (db, project, thread) = (
+            self.engine.db.clone(),
+            launch.project_id.clone(),
+            thread_id.to_owned(),
+        );
+        let text = launch
+            .initial_message
+            .as_ref()
+            .map_or_else(|| launch.title.clone(), |message| message.text.clone());
+        let folder = tokio::task::spawn_blocking(move || {
+            crate::workspace::projects::folder_for_thread(&db, project.as_str(), &thread, &text)
+        })
+        .await
+        .map_err(|error| CommitError::Storage(error.to_string()))?
+        .map_err(|_| {
+            CommitError::Storage(
+                "Failed to create the folder for threads without a project.".into(),
+            )
+        })?;
+        if let Some(worktree_path) = folder {
+            launch.workspace_strategy = WorkspaceStrategy::ExistingWorktree {
+                worktree_path,
+                branch: None,
+            };
+        }
+        Ok(())
     }
 
     /// `orchestration.launchThread`: commit the thread with its first run, answer with the
@@ -165,22 +199,24 @@ impl Orchestrator {
                 )
             });
         let settings = self.settings();
+        let mut launch = launch;
         let had_receipt = {
             let command_id = launch.command_id.clone();
             self.engine
-                .read(move |connection| {
-                    connection
-                        .query_row(
-                            "SELECT 1 FROM orchestration_command_receipts WHERE command_id = ?1",
-                            [command_id],
-                            |_| Ok(()),
-                        )
-                        .optional()
-                        .map(|row| row.is_some())
-                })
+                .read(move |connection| super::provider_gate::has_receipt(connection, &command_id))
                 .await
                 .map_err(CommitError::from)?
         };
+        if !had_receipt {
+            self.refuse_provider(
+                Some(launch.project_id.as_str()),
+                &launch.model_selection.instance_id,
+                launch.initial_message.is_some(),
+            )?;
+        }
+        if !had_receipt && matches!(launch.workspace_strategy, WorkspaceStrategy::Root { .. }) {
+            self.use_scratch_folder(&mut launch, &thread_id).await?;
+        }
         let decided_thread = thread_id.clone();
         let launch_input = launch.clone();
         let created = self
@@ -317,12 +353,14 @@ impl Orchestrator {
     /// `orchestration.dispatchCommand`: the turn-flow commands decode into their typed form, the
     /// thread commands are decided from the JSON payload.
     pub async fn dispatch_json(&self, payload: Value) -> Result<i64, CommitError> {
+        self.refuse_blocked_provider(&payload).await?;
         self.dispatch_json_from(payload, false).await
     }
 
     /// [`Self::dispatch_json`] for the server's own reactors and services, which may also send
     /// the server-only commands (`OrchestrationV2ServerCommand`) clients cannot.
     pub async fn dispatch_server_json(&self, payload: Value) -> Result<i64, CommitError> {
+        self.refuse_blocked_provider(&payload).await?;
         self.dispatch_json_from(payload, true).await
     }
 
@@ -354,10 +392,20 @@ impl Orchestrator {
         .to_owned();
         let lock = self.engine.thread_lock(&thread_id);
         let _guard = lock.lock().await;
-        let cascade = if kind == "thread.delete" {
+        let cascade = if matches!(
+            kind.as_str(),
+            "thread.delete" | "thread.archive" | "thread.unarchive"
+        ) {
             let id = thread_id.clone();
+            let deletes = kind == "thread.delete";
             self.engine
-                .read(move |connection| mutations::live_side_chats(connection, &id))
+                .read(move |connection| {
+                    if deletes {
+                        mutations::live_deletion_cascade(connection, &id)
+                    } else {
+                        mutations::live_side_chats(connection, &id)
+                    }
+                })
                 .await?
         } else {
             Vec::new()
@@ -370,12 +418,15 @@ impl Orchestrator {
         let continuation = (kind == "thread.metadata.update")
             .then(|| metadata_update_continuation(&payload))
             .flatten();
-        let watch_wake = kind == "thread.pull-request-watch.sync" && payload.get("wake").is_some();
+        let wakes = matches!(
+            kind.as_str(),
+            "thread.pull-request-watch.sync" | "link_request.record"
+        ) && payload.get("wake").is_some();
         let live = if matches!(
             kind.as_str(),
             "queued-message.promote-to-steer" | "thread.stop"
         ) || continuation.is_some()
-            || watch_wake
+            || wakes
         {
             self.providers.live_session_ids().await
         } else {
@@ -421,6 +472,9 @@ impl Orchestrator {
                     "queue.resume" | "queued-run.start" => {
                         mutations::decide_queue_resume(connection, &cmd, &now)
                     }
+                    "thread.project.adopt-folder" => {
+                        mutations::decide_adopt_folder(connection, &cmd, &now)
+                    }
                     "thread.stop" => commands::decide_thread_stop(
                         connection,
                         cmd.id,
@@ -454,6 +508,18 @@ impl Orchestrator {
                     | "delegated_task.completion-delivery.dispose" => {
                         super::delivery::decide_resolution(connection, cmd.value, &now)
                     }
+                    "delegated_task.remote.request" => {
+                        super::remote_task::decide_request(connection, cmd.value)
+                    }
+                    "delegated_task.remote.start" => {
+                        super::remote_task::decide_start(connection, cmd.value)
+                    }
+                    "delegated_task.remote.complete" => {
+                        super::remote_task::decide_complete(connection, cmd.value)
+                    }
+                    "delegated_task.remote.stop" => {
+                        super::remote_task::decide_stop(connection, cmd.value)
+                    }
                     "delegated_task.wake-policy" => {
                         super::delivery::decide_wake_policy(connection, cmd.value, &now)
                     }
@@ -463,6 +529,9 @@ impl Orchestrator {
                     "handoff_request.record" => {
                         super::handoff_request::decide_record(connection, cmd.value, &now)
                     }
+                    "link_request.record" => super::link_request::decide_record(
+                        connection, cmd.value, &now, &live, &settings,
+                    ),
                     "secret_request.record" => {
                         super::secret_request::decide_record(connection, cmd.value, &now)
                     }
@@ -491,30 +560,7 @@ impl Orchestrator {
                             let queued = commands::decide_message_dispatch(
                                 connection, message, &live, &settings,
                             )?;
-                            // The message's thread changes apply on top of the update's.
-                            let updated = plan
-                                .events
-                                .iter()
-                                .rev()
-                                .find(|event| event.kind == "thread.metadata-updated")
-                                .map(|event| event.payload.clone());
-                            for mut event in queued.events {
-                                if let Some(updated) = &updated
-                                    && event.kind.starts_with("thread.")
-                                    && event.payload["id"] == before["id"]
-                                    && let Some(fields) = event.payload.as_object()
-                                {
-                                    let mut merged = updated.clone();
-                                    for (key, value) in fields {
-                                        if before.get(key) != Some(value) {
-                                            merged[key] = value.clone();
-                                        }
-                                    }
-                                    event.payload = merged;
-                                }
-                                plan.events.push(event);
-                            }
-                            plan.effects.extend(queued.effects);
+                            plan.append_over(queued, &before);
                         }
                         Ok(plan)
                     }
@@ -527,6 +573,9 @@ impl Orchestrator {
                     kind if super::pr_watch::COMMANDS.contains(&kind) => {
                         super::pr_watch::decide(connection, &cmd, &now)
                     }
+                    "thread.archive" | "thread.unarchive" => mutations::decide_archive(
+                        connection, &cmd, &cascade, &settings, &now, &busy,
+                    ),
                     kind if MUTATIONS.contains(&kind) => mutations::decide_thread_mutation_with(
                         connection, &cmd, &settings, &now, &busy,
                     ),
@@ -550,11 +599,19 @@ impl Orchestrator {
             })
             .await?;
         drop(cascade_guards);
-        if kind == "queue.resume" || kind == "queued-run.start" {
+        if kind == "queue.resume"
+            || kind == "queued-run.start"
+            || (kind == "thread.runtime-mode.set"
+                && crate::host::managed_policy::runtime_mode_ceiling().is_some())
+        {
             drop(_guard);
             self.start_queued_run(&thread_id, selected_run.as_deref())
                 .await;
-        } else if kind == "delegated_task.wake-policy" || offers_after_acknowledgement {
+        } else if matches!(
+            kind.as_str(),
+            "delegated_task.wake-policy" | "delegated_task.remote.complete"
+        ) || offers_after_acknowledgement
+        {
             drop(_guard);
             self.offer_wakes(&thread_id).await;
         }
@@ -625,7 +682,7 @@ impl Orchestrator {
             .read(move |connection| Ok(super::delivery::wake_dispatch(connection, &id, &run)))
             .await;
         if let Ok(Ok(Some(command))) = dispatch
-            && let Err(error) = Box::pin(self.dispatch_json(command)).await
+            && let Err(error) = Box::pin(self.dispatch_json_from(command, false)).await
         {
             eprintln!("delegated completion wake on {thread_id} failed: {error}");
         }
@@ -913,6 +970,29 @@ impl Orchestrator {
         let id = thread_id.to_owned();
         let selected = selected.map(str::to_owned);
         let settings = self.settings();
+        // Waits without a hold: lowering the thread's mode starts the queue again.
+        if let Some((_, ceiling)) = crate::host::managed_policy::runtime_mode_ceiling() {
+            let probe = id.clone();
+            let mode = self
+                .engine
+                .read(move |connection| {
+                    super::sink::read_payload(
+                        connection,
+                        "orchestration_v2_projection_threads",
+                        "thread_id",
+                        &probe,
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+                .and_then(|thread| thread["runtimeMode"].as_str().map(str::to_owned));
+            if mode
+                .is_some_and(|mode| crate::mcp::tools::access::runtime_mode_above(&mode, ceiling))
+            {
+                return;
+            }
+        }
         let decided = self
             .engine
             .read(move |connection| {
@@ -1096,15 +1176,12 @@ impl Orchestrator {
                             Some(&run_id),
                             reason.as_deref(),
                             Some(&live),
+                            hold_queue == Some(true),
                         )?;
                         // Only the Stop button (`holdQueue`) holds the queue and, after the
                         // interrupt, stops delegated tasks.
                         let stop_tasks = take_delegated_stop(&mut plan);
                         if hold_queue == Some(true) {
-                            let now = now_iso();
-                            plan.events.extend(mutations::hold_stopped_thread(
-                                connection, &thread_id, &now,
-                            )?);
                             plan.effects.extend(stop_tasks);
                         }
                         Ok(plan)
@@ -1131,14 +1208,11 @@ impl Orchestrator {
                             None,
                             reason.as_deref(),
                             Some(&live),
+                            true,
                         )?;
                         // `dispatchThreadStop` interrupts with `holdQueue` and stops delegated
                         // tasks only when the thread owns some.
                         let stop_tasks = take_delegated_stop(&mut plan);
-                        let now = now_iso();
-                        plan.events.extend(mutations::hold_stopped_thread(
-                            connection, &thread_id, &now,
-                        )?);
                         if mutations::owns_delegated_tasks(connection, &thread_id)? {
                             plan.effects.extend(stop_tasks);
                         }
@@ -1174,14 +1248,8 @@ impl Orchestrator {
             .to_owned();
         // `ProjectOperationError` for `normalize-workspace`, around the root's own failure.
         let root_failure = |error: crate::workspace::paths::RootError| {
-            (
-                "Failed to mutate project.".to_owned(),
-                Some(json!({
-                    "name": "ProjectOperationError",
-                    "message": format!("Project operation 'normalize-workspace' failed for {project_id}."),
-                    "cause": error.defect(),
-                })),
-            )
+            let failure = ProjectFailure::Root(error.defect());
+            (failure.message(), failure.cause(&project_id))
         };
         let mut mutation = mutation;
         if kind == "project.create" {
@@ -1266,6 +1334,7 @@ const MUTATIONS: &[&str] = &[
     "thread.tool-overrides.set",
     "thread.mark-unread",
     "thread.metadata.update",
+    "thread.workspace.move",
     "thread.pull-request.link",
     "thread.pull-request.unlink",
     "thread.issue.link",
@@ -1345,12 +1414,19 @@ const CLIENT_COMMANDS: &[&str] = &[
 const SERVER_COMMANDS: &[&str] = &[
     "feedback_request.record",
     "handoff_request.record",
+    "link_request.record",
+    "delegated_task.remote.request",
+    "delegated_task.remote.start",
+    "delegated_task.remote.complete",
+    "delegated_task.remote.stop",
     "secret_request.record",
     "thread.pull-request-watch.sync",
     "thread.pull-request-watch.checks-reopen",
     "thread.guest-share.open",
     "thread.guest-share.redeem",
     "thread.guest-message.submit",
+    "thread.workspace.move",
+    "thread.project.adopt-folder",
 ];
 
 fn take_delegated_stop(plan: &mut Plan) -> Option<Effect> {
@@ -1448,6 +1524,15 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
             return Err(CommitError::Invalid(format!("{kind}: {key} is missing")));
         }
     }
+    if kind == "thread.pull-request.link"
+        && !str_field(payload, "source").is_some_and(|source| {
+            ["manual", "created", "agent", "stack", "stack-dismissed"].contains(&source)
+        })
+    {
+        return Err(CommitError::Invalid(
+            "thread.pull-request.link: source is not a link source".into(),
+        ));
+    }
     if kind == "thread.visit"
         && str_field(payload, "searchQuery").is_some_and(|q| q.encode_utf16().count() > 200)
     {
@@ -1475,6 +1560,8 @@ pub enum ProjectFailure {
     },
     /// `ProjectNotEmptyError`, naming the project.
     NotEmpty(String),
+    /// `ProjectOperationError` for `normalize-workspace`, with the root's own failure.
+    Root(Value),
     /// `ProjectOperationError`.
     Failed,
 }
@@ -1505,6 +1592,13 @@ impl ProjectFailure {
                 "ProjectNotEmptyError",
                 format!("Project {project_id} is not empty."),
             ),
+            Self::Root(cause) => {
+                return Some(json!({
+                    "name": "ProjectOperationError",
+                    "message": format!("Project operation 'normalize-workspace' failed for {project_id}."),
+                    "cause": cause,
+                }));
+            }
             Self::Failed => return None,
         };
         Some(json!({"name": name, "message": message}))
@@ -1818,7 +1912,7 @@ fn commit_project(
                 |row| row.get(0),
             )?;
             if threads > 0 {
-                // `ProjectNotEmptyError`; `force` deletes the threads before this command.
+                // `ProjectNotEmptyError`: `delete_project_threads` runs before this command.
                 return Ok(Err(ProjectFailure::NotEmpty(project_id.to_owned())));
             }
             (

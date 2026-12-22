@@ -304,7 +304,7 @@ pub async fn read_issue(state: &SharedState, caller: &Caller, args: &Value) -> T
 }
 
 pub async fn create_issue(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    access::writing_caller(state, caller).await?;
+    access::capability_writer(state, caller).await?;
     let scope = require_project_scope(
         state,
         caller,
@@ -336,7 +336,7 @@ pub async fn create_issue(state: &SharedState, caller: &Caller, args: &Value) ->
 }
 
 pub async fn comment_on_issue(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    access::writing_caller(state, caller).await?;
+    access::capability_writer(state, caller).await?;
     let target = resolve_target(state, caller, args, text(args, "projectId")).await?;
     service::comment(
         state,
@@ -350,7 +350,7 @@ pub async fn comment_on_issue(state: &SharedState, caller: &Caller, args: &Value
 }
 
 pub async fn set_issue_state(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    access::writing_caller(state, caller).await?;
+    access::capability_writer(state, caller).await?;
     let target = resolve_target(state, caller, args, text(args, "projectId")).await?;
     service::set_state(
         state,

@@ -3,7 +3,7 @@
 //! `offerDelegatedCompletionDelivery`, `finalizeDelegatedCompletionDelivery`), plus the commands
 //! on a task's delivery (acknowledge, dispose, wake policy).
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value, json};
 
 use super::commands::reorder;
@@ -524,8 +524,29 @@ fn result_of_run(
             None => base,
         }
     };
+    let executed: Option<String> = str_field(run, "activeAttemptId")
+        .and_then(|attempt| {
+            connection
+                .query_row(
+                    "SELECT json_extract(payload_json, '$.model')
+                     FROM orchestration_v2_projection_provider_turns
+                     WHERE thread_id = ?1 AND json_extract(payload_json, '$.runAttemptId') = ?2
+                     ORDER BY json_extract(payload_json, '$.ordinal') DESC LIMIT 1",
+                    [thread_id, attempt],
+                    |row| row.get(0),
+                )
+                .optional()
+                .transpose()
+        })
+        .transpose()
+        .map_err(sql)?
+        .flatten();
     Ok(RunResult {
-        text,
+        text: with_executed_model_note(
+            text,
+            str_field(&run["modelSelection"], "model").unwrap_or_default(),
+            executed.as_deref(),
+        ),
         message_id: if failure.is_none() {
             message
                 .and_then(|m| str_field(m, "id"))
@@ -539,6 +560,29 @@ fn result_of_run(
             .and_then(|item| str_field(item, "id"))
             .map(str::to_owned),
     })
+}
+
+/// `withExecutedModelNote`: a result, led by a note when the provider reported running another
+/// model than requested. Some agents report the model with its thinking level appended.
+pub(crate) fn with_executed_model_note(
+    result: String,
+    requested: &str,
+    executed: Option<&str>,
+) -> String {
+    let as_requested = |executed: &str| {
+        executed.strip_prefix(requested).is_some_and(|rest| {
+            matches!(
+                rest,
+                "" | "-minimal" | "-low" | "-medium" | "-high" | "-xhigh" | "-max"
+            )
+        })
+    };
+    match executed.filter(|executed| !as_requested(executed)) {
+        Some(executed) => format!(
+            "Requested model {requested}; the provider reported running {executed}.\n\n{result}"
+        ),
+        None => result,
+    }
 }
 
 /// `subagentResultForRun`: a run that completed without saying anything finds its report in
@@ -632,7 +676,7 @@ fn new_message_id(connection: &Connection, thread_id: &str) -> Result<String, Re
     ))
 }
 
-fn task_ids_of(delivery: &Value) -> Vec<String> {
+pub(super) fn task_ids_of(delivery: &Value) -> Vec<String> {
     delivery["taskIds"]
         .as_array()
         .into_iter()
@@ -786,7 +830,7 @@ pub fn plan_delivery(
 }
 
 /// `delegatedCompletionPlanEvents`.
-fn plan_events(
+pub(super) fn plan_events(
     thread_id: &str,
     plan: &DeliveryPlan,
     thread_instance: Option<&str>,
@@ -1131,8 +1175,10 @@ pub fn release_sessions(
     }
     let sessions = payloads(
         connection,
-        "SELECT payload_json FROM orchestration_v2_projection_provider_sessions WHERE thread_id = ?1
-         ORDER BY provider_session_id",
+        "SELECT s.payload_json FROM orchestration_v2_projection_provider_sessions s
+         JOIN orchestration_v2_projection_provider_session_bindings b
+           ON b.provider_session_id = s.provider_session_id
+         WHERE b.thread_id = ?1 ORDER BY s.provider_session_id",
         child_id,
     )?;
     let now = crate::time::now_iso();
@@ -1267,7 +1313,7 @@ fn app_owned_task(
         })
 }
 
-fn task_event(parent_id: &str, task: &Value, now: &str) -> Event {
+pub(super) fn task_event(parent_id: &str, task: &Value, now: &str) -> Event {
     Event::new(parent_id, "subagent.updated", now, task.clone())
         .run(str_field(task, "runId"))
         .node(str_field(task, "id"))

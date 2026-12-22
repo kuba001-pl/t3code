@@ -34,6 +34,21 @@ pub struct McpProviderSessionConfig {
     pub endpoint: String,
     pub authorization_header: String,
     pub capabilities: Vec<String>,
+    /// The user's servers and skill switches (`tools`); empty means none.
+    pub tools: McpTools,
+}
+
+/// `McpProviderSessionTools`: the user's tools for one thread, resolved when the session is
+/// prepared. Adapters add the servers next to `t3-code` and hide the skills where they can.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpTools {
+    /// Enabled servers as `{name, transport}`, secrets materialized and `${NAME}` expanded,
+    /// sorted by name.
+    pub servers: Vec<serde_json::Value>,
+    /// Skill names hidden from the agent, sorted.
+    pub disabled_skills: Vec<String>,
+    /// Servers of the agent's own config the session skips, sorted.
+    pub disabled_agent_mcp_servers: Vec<String>,
 }
 
 impl McpProviderSessionConfig {
@@ -128,6 +143,7 @@ fn config(
         endpoint: endpoint.to_owned(),
         authorization_header: format!("Bearer {token}"),
         capabilities: scope.capabilities,
+        tools: McpTools::default(),
     }
 }
 

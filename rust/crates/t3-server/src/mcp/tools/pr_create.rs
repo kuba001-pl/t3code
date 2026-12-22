@@ -497,7 +497,7 @@ async fn draft_opened(
 }
 
 pub async fn pull_request_create(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    super::access::writing_caller(state, caller).await?;
+    super::access::capability_writer(state, caller).await?;
     let thread = require_thread(state, caller, None, "PullRequestForgeError").await?;
     let project_id = thread["projectId"].as_str().unwrap_or_default().to_owned();
     let Some(row) =

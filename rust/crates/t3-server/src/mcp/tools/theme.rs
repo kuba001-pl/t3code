@@ -3,6 +3,7 @@
 //! `defaultTheme` / `defaultAppearance` settings that make connected clients switch.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
@@ -284,6 +285,63 @@ pub fn css_loads_remote_files(css: &str) -> bool {
 
 fn themes_dir(state: &SharedState) -> PathBuf {
     state.config.state_dir.join("themes")
+}
+
+/// A save emits several events, some before its content is written.
+const SETTLE: Duration = Duration::from_millis(100);
+/// How soon a themes directory that went away is looked for again.
+const REWATCH: Duration = Duration::from_secs(1);
+
+/// `EnvironmentThemeService.streamChanges`: the published themes, then each change to them.
+pub struct Changes {
+    dir: PathBuf,
+    sent: Option<Vec<Value>>,
+    watch: Option<crate::workflows::FolderWatch>,
+}
+
+impl Changes {
+    pub fn new(state: &SharedState) -> Self {
+        let dir = themes_dir(state);
+        let _ = std::fs::create_dir_all(&dir);
+        Self {
+            dir,
+            sent: None,
+            watch: None,
+        }
+    }
+
+    pub async fn next(&mut self) -> Vec<Value> {
+        loop {
+            // Watched before the read, so no change falls between them.
+            if self.watch.is_none() {
+                self.watch = crate::workflows::watch_folder(&self.dir);
+            }
+            let dir = self.dir.clone();
+            let read = tokio::task::spawn_blocking(move || (published_themes(&dir), dir.exists()));
+            let (themes, exists) = read.await.unwrap_or_default();
+            if !exists {
+                self.watch = None;
+            }
+            if self.sent.as_ref() != Some(&themes) {
+                self.sent = Some(themes.clone());
+                return themes;
+            }
+            match &mut self.watch {
+                None => tokio::time::sleep(REWATCH).await,
+                Some((_, events)) => {
+                    let mut gone = events.recv().await == Some(true);
+                    tokio::time::sleep(SETTLE).await;
+                    while let Ok(event) = events.try_recv() {
+                        gone |= event;
+                    }
+                    // A directory put in its place is seen only by watching again.
+                    if gone {
+                        self.watch = None;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn base36(mut value: u128) -> String {

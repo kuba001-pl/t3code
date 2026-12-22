@@ -216,17 +216,35 @@ const layerThreadIssues = partial(ThreadIssueService.ThreadIssueService as never
   link: (input: Json) => hostOrError("threads.linkIssue", input),
 }) as Layer.Layer<ThreadIssueService.ThreadIssueService>;
 
-// This server keeps no links to other environments yet, so none is ever linked: a step that names
-// one is refused as T3 refuses an environment it has no link to.
+/** Why links are off here, when a managed policy switches them off. */
+let linksDisabled: string | undefined;
+const decodeFailure = decoder(OrchestratorMcpFailure);
+const peerFailure = (message: string) =>
+  new OrchestratorMcpFailure({ code: "orchestration_error", message });
+
+// The server holds the links and their credentials, so it makes the calls.
 const layerPeers = Layer.merge(
-  partial(PeerLinks.PeerLinks as never, {}) as Layer.Layer<PeerLinks.PeerLinks>,
+  partial(PeerLinks.PeerLinks as never, {
+    get disabled() {
+      return linksDisabled;
+    },
+  }) as Layer.Layer<PeerLinks.PeerLinks>,
   partial(PeerMcpClient.PeerMcpClient as never, {
-    call: ({ environmentId }: { readonly environmentId: string }) =>
-      Effect.fail(
-        new OrchestratorMcpFailure({
-          code: "capability_denied",
-          message: `This environment is not linked to ${environmentId}. t3_environment_links lists the linked ones.`,
-        }),
+    call: ({ success, ...input }: Json) =>
+      host("peers.call", input).pipe(
+        Effect.catch((error) =>
+          decodeFailure(error).pipe(
+            Effect.catch(() => Effect.succeed(peerFailure(asError(error).message))),
+            Effect.flatMap((failure) => Effect.fail(failure)),
+          ),
+        ),
+        Effect.flatMap((value) =>
+          decoder(success)(value).pipe(
+            Effect.mapError(() =>
+              peerFailure("The linked environment answered in an unexpected shape."),
+            ),
+          ),
+        ),
       ),
   }) as Layer.Layer<PeerMcpClient.PeerMcpClient>,
 );
@@ -235,6 +253,7 @@ interface Init {
   readonly dbPath: string;
   readonly workflowsDir: string;
   readonly environmentId: string;
+  readonly linksDisabled: string | null;
   readonly settings: unknown;
 }
 
@@ -502,6 +521,7 @@ lines.on("close", () => finish());
 
 const program = Effect.gen(function* () {
   const init = yield* Effect.promise(() => initialized);
+  linksDisabled = init.linksDisabled ?? undefined;
   current = yield* decodeSettings(init.settings);
   const closed = Effect.callback<void>((resume) => {
     finish = () => resume(Effect.void);

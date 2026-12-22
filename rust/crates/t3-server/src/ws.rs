@@ -1,19 +1,20 @@
 //! `GET /ws`: Effect RPC over one WebSocket (`apps/server/src/ws.ts`, `effect/rpc/RpcServer.ts`).
 //!
 //! One JSON message per text frame. Requests run as tasks keyed by request id; `Interrupt`
-//! aborts one. Acks are accepted and ignored (no ack window is advertised, so clients Ack every
-//! chunk and nothing ever waits on them). The server answers `Ping` and also sends an
+//! aborts one. A stream sends ahead of the client's Acks by at most its [`Window`]
+//! (`terminal/OutputProtocol.ts`). The server answers `Ping` and also sends an
 //! unsolicited `Pong` after 20 s without an outbound frame so idle proxies keep the socket.
 //! A socket closes when its session is revoked or expires, and when its client stops reading.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::ws::{
     Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection,
 };
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
@@ -22,21 +23,38 @@ use t3_protocol::rpc::{CauseReason, ClientMessage, Exit, RequestId, ServerMessag
 use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 
-use crate::auth::{CredentialFailure, MCP_CLIENT_SUBJECT, Session};
+use crate::auth::{CredentialFailure, Session};
 use crate::rpc::{self, Reply};
 use crate::settings_redaction::SettingsClient;
 use crate::{SharedState, time};
 
 const HEARTBEAT: Duration = Duration::from_secs(20);
-/// How often an open socket re-checks that its session was not revoked.
-const SESSION_RECHECK: Duration = Duration::from_secs(15);
 /// Frames queued for a client that is not reading; past this the socket is closed.
 const OUTBOX_FRAMES: usize = 1024;
 const MAX_IN_FLIGHT: usize = 512;
+/// `MAX_PENDING_CHUNKS` and `MAX_PENDING_BYTES`.
+const MAX_PENDING_CHUNKS: usize = 8;
+const MAX_PENDING_BYTES: usize = 64 * 1024;
+/// `EVENT_OVERHEAD`: charged per event, so tiny ones cannot bypass the byte budget.
+const EVENT_OVERHEAD: usize = 128;
+/// `MAX_SOCKET_ACK_WINDOW`: chunks one Ack releases for a client that asked (`?ackWindow=`).
+pub const MAX_ACK_WINDOW: usize = 4;
+/// `SOCKET_BYTE_WINDOWED_STREAMS`.
+const BYTE_WINDOWED: [&str; 2] = ["terminal.attach", "terminal.observe"];
+/// `COUNT_WINDOWED_STREAMS`.
+const COUNT_WINDOWED: [&str; 3] = [
+    "subscribeServerConfig",
+    "orchestration.subscribeShell",
+    "orchestration.subscribeThread",
+];
+/// Live chunks held for a client that is not acknowledging; past this its stream ends and it
+/// resubscribes.
+const MAX_HELD_CHUNKS: usize = 4096;
 
 pub async fn upgrade(
     State(state): State<SharedState>,
     Query(query): Query<HashMap<String, String>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
@@ -51,28 +69,19 @@ pub async fn upgrade(
         )
             .into_response();
     }
-    let ticket = query
-        .get("wsTicket")
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty());
     let inner = state.clone();
+    let upload_route = crate::host::assets::serve::upload_route(&headers, peer);
     let session = state
-        .read(move |connection| {
-            Ok(match ticket {
-                Some(ticket) => inner.auth.verify_websocket_ticket(connection, &ticket),
-                None => inner.auth.authenticate(connection, &headers),
-            })
+        .read({
+            let query = query.clone();
+            move |connection| {
+                Ok(inner
+                    .auth
+                    .authenticate_upgrade(connection, &headers, &query, "rpc"))
+            }
         })
         .await
-        .unwrap_or(Err(CredentialFailure::Invalid))
-        .and_then(|session| {
-            // MCP sessions never get the app socket.
-            if session.subject == MCP_CLIENT_SUBJECT {
-                Err(CredentialFailure::Invalid)
-            } else {
-                Ok(session)
-            }
-        });
+        .unwrap_or(Err(CredentialFailure::Unavailable));
     let mut session = match session {
         Ok(session) => session,
         Err(failure) => return crate::http::auth_failure(failure),
@@ -83,6 +92,8 @@ pub async fn upgrade(
     session.settings_client = SettingsClient::from_capabilities(
         query.get("clientCapabilities").map_or("", String::as_str),
     );
+    session.upload_route = upload_route;
+    let ack_window = query.get("ackWindow").map_or(1, |value| ack_window(value));
     let upgrade = match upgrade {
         Ok(upgrade) => upgrade,
         Err(rejection) => return rejection.into_response(),
@@ -96,10 +107,105 @@ pub async fn upgrade(
             )
         })
         .await;
-    upgrade.on_upgrade(move |socket| connection(socket, state, Arc::new(session)))
+    upgrade.on_upgrade(move |socket| connection(socket, state, Arc::new(session), ack_window))
 }
 
-type Tasks = Arc<Mutex<HashMap<RequestId, AbortHandle>>>;
+/// `parseSocketAckWindow`.
+fn ack_window(value: &str) -> usize {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return 1;
+    }
+    value
+        .parse()
+        .unwrap_or(MAX_ACK_WINDOW)
+        .clamp(1, MAX_ACK_WINDOW)
+}
+
+/// A stream's chunks the client has not acknowledged yet.
+struct Window {
+    sizes: Mutex<VecDeque<usize>>,
+    acknowledged: Notify,
+    bytes: bool,
+    max_chunks: usize,
+    /// Chunks one Ack releases. Byte-windowed streams stay one for one, so large chunks cannot
+    /// over-credit their cap.
+    credit: usize,
+}
+
+impl Window {
+    fn new(tag: &str, ack_window: usize) -> Self {
+        let bytes = BYTE_WINDOWED.contains(&tag);
+        // Without a window the next chunk waits for the last one's Ack.
+        let windowed = bytes || ack_window > 1 || COUNT_WINDOWED.contains(&tag);
+        Self {
+            sizes: Mutex::default(),
+            acknowledged: Notify::new(),
+            bytes,
+            max_chunks: if windowed { MAX_PENDING_CHUNKS } else { 1 },
+            credit: if bytes { 1 } else { ack_window },
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        let sizes = lock(&self.sizes);
+        sizes.len() >= self.max_chunks || sizes.iter().sum::<usize>() >= MAX_PENDING_BYTES
+    }
+
+    fn acknowledge(&self) {
+        let mut sizes = lock(&self.sizes);
+        for _ in 0..self.credit {
+            sizes.pop_front();
+        }
+        drop(sizes);
+        self.acknowledged.notify_one();
+    }
+
+    /// Waits until another chunk may be sent.
+    async fn ready(&self) {
+        while self.is_full() {
+            self.acknowledged.notified().await;
+        }
+    }
+
+    fn sent(&self, values: &[Value]) {
+        let size = if self.bytes { chunk_size(values) } else { 0 };
+        lock(&self.sizes).push_back(size);
+    }
+}
+
+/// `chunkSize`: every variable-size field a terminal event carries.
+fn chunk_size(values: &[Value]) -> usize {
+    let length = |value: &Value| value.as_str().map_or(0, str::len);
+    values.iter().fold(EVENT_OVERHEAD, |total, event| {
+        let mut size = EVENT_OVERHEAD + length(&event["threadId"]) + length(&event["terminalId"]);
+        size += match event["type"].as_str() {
+            Some("output") => length(&event["data"]),
+            Some("error") => length(&event["message"]),
+            Some("activity") => length(&event["label"]),
+            Some("cleared") => length(&event["pendingControlSequence"]),
+            _ => [
+                "threadId",
+                "terminalId",
+                "history",
+                "cwd",
+                "worktreePath",
+                "label",
+                "sessionGeneration",
+            ]
+            .iter()
+            .map(|key| length(&event["snapshot"][key]))
+            .sum(),
+        };
+        total + size
+    })
+}
+
+struct InFlight {
+    abort: AbortHandle,
+    window: Arc<Window>,
+}
+
+type Tasks = Arc<Mutex<HashMap<RequestId, InFlight>>>;
 
 /// The socket's bounded send queue. A full queue means the client stopped reading: the socket is
 /// closed rather than buffering without limit.
@@ -115,13 +221,18 @@ fn send(outbox: &Outbox, message: &ServerMessage) {
     }
 }
 
-fn lock(tasks: &Tasks) -> std::sync::MutexGuard<'_, HashMap<RequestId, AbortHandle>> {
-    tasks
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-async fn connection(socket: WebSocket, state: SharedState, session: Arc<Session>) {
+async fn connection(
+    socket: WebSocket,
+    state: SharedState,
+    session: Arc<Session>,
+    ack_window: usize,
+) {
     let _connected = state
         .host
         .connections
@@ -144,28 +255,18 @@ async fn connection(socket: WebSocket, state: SharedState, session: Arc<Session>
                 break;
             }
         }
-        let _ = sink.close().await;
+        end(&mut sink).await;
     });
 
     let tasks: Tasks = Arc::default();
     let mut next_fiber_id: u64 = 1;
-    let mut recheck = tokio::time::interval(SESSION_RECHECK);
-    recheck.tick().await;
+    let ended = crate::http::session_ended(state.clone(), Session::clone(&session));
+    tokio::pin!(ended);
     loop {
         let message = tokio::select! {
             message = stream.next() => message,
             () = tx.overflow.notified() => break,
-            _ = recheck.tick() => {
-                let (inner, current) = (state.clone(), session.clone());
-                let live = state
-                    .read(move |connection| Ok(inner.auth.session_is_live(connection, &current)))
-                    .await
-                    .unwrap_or(false);
-                if live {
-                    continue;
-                }
-                break;
-            }
+            () = &mut ended => break,
         };
         let Some(Ok(message)) = message else {
             break;
@@ -228,18 +329,29 @@ async fn connection(socket: WebSocket, state: SharedState, session: Arc<Session>
                         );
                         continue;
                     }
+                    let window = Arc::new(Window::new(&request.tag, ack_window));
                     let handle = tokio::spawn(run_request(
                         state.clone(),
                         session.clone(),
-                        tx.clone(),
+                        Stream {
+                            id: id.clone(),
+                            outbox: tx.clone(),
+                            window: window.clone(),
+                        },
                         tasks.clone(),
                         request,
                     ));
-                    guard.insert(id, handle.abort_handle());
+                    guard.insert(
+                        id,
+                        InFlight {
+                            abort: handle.abort_handle(),
+                            window,
+                        },
+                    );
                 }
                 ClientMessage::Interrupt { request_id } => {
-                    let fiber_id = lock(&tasks).remove(&request_id).map(|handle| {
-                        handle.abort();
+                    let fiber_id = lock(&tasks).remove(&request_id).map(|task| {
+                        task.abort.abort();
                         next_fiber_id += 1;
                         next_fiber_id
                     });
@@ -254,117 +366,125 @@ async fn connection(socket: WebSocket, state: SharedState, session: Arc<Session>
                     );
                 }
                 ClientMessage::Ping => send(&tx, &ServerMessage::Pong),
-                ClientMessage::Ack { .. } | ClientMessage::Eof => {}
+                ClientMessage::Ack { request_id } => {
+                    if let Some(task) = lock(&tasks).get(&request_id) {
+                        task.window.acknowledge();
+                    }
+                }
+                ClientMessage::Eof => {}
             }
         }
     }
-    for (_, handle) in lock(&tasks).drain() {
-        handle.abort();
+    for (_, task) in lock(&tasks).drain() {
+        task.abort.abort();
     }
     crate::host::background::get().remove_rpc_client(&session.session_id, session.rpc_client_id);
     drop(tx);
     let _ = writer.await;
 }
 
+/// One request's way back to its client.
+struct Stream {
+    id: RequestId,
+    outbox: Outbox,
+    window: Arc<Window>,
+}
+
+impl Stream {
+    /// Sends a chunk once the client has acknowledged enough of the earlier ones.
+    async fn chunk(&self, values: Vec<Value>) {
+        if values.is_empty() {
+            return;
+        }
+        self.window.ready().await;
+        self.window.sent(&values);
+        send(
+            &self.outbox,
+            &ServerMessage::Chunk {
+                request_id: self.id.clone(),
+                values,
+            },
+        );
+    }
+
+    fn exit(&self, tasks: &Tasks, exit: Exit) {
+        lock(tasks).remove(&self.id);
+        send(
+            &self.outbox,
+            &ServerMessage::Exit {
+                request_id: self.id.clone(),
+                exit,
+            },
+        );
+    }
+
+    /// Sends a live source's chunks until it ends or outruns its client. What arrives while the
+    /// window is full goes out as one chunk, as an Effect stream batches its buffer.
+    async fn follow(&self, mut live: crate::orchestration::live::Chunks) {
+        while let Some(mut values) = live.recv().await {
+            while self.window.is_full() {
+                if live.len() > MAX_HELD_CHUNKS {
+                    return;
+                }
+                tokio::select! {
+                    () = self.window.ready() => {}
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                while let Ok(more) = live.try_recv() {
+                    values.extend(more);
+                }
+                if values.len() > MAX_HELD_CHUNKS {
+                    return;
+                }
+            }
+            self.chunk(values).await;
+        }
+    }
+}
+
 async fn run_request(
     state: SharedState,
     session: Arc<Session>,
-    tx: Outbox,
+    stream: Stream,
     tasks: Tasks,
     request: t3_protocol::rpc::Request,
 ) {
-    let id = request.id.clone();
     match rpc::dispatch(&state, &session, &request.tag, request.payload).await {
-        Reply::Exit(exit) => {
-            lock(&tasks).remove(&id);
-            send(
-                &tx,
-                &ServerMessage::Exit {
-                    request_id: id,
-                    exit,
-                },
-            );
-        }
+        Reply::Exit(exit) => stream.exit(&tasks, exit),
         Reply::Stream(values) => {
-            if !values.is_empty() {
-                send(
-                    &tx,
-                    &ServerMessage::Chunk {
-                        request_id: id,
-                        values,
-                    },
-                );
-            }
+            stream.chunk(values).await;
             // These streams stay open until the client interrupts them or the socket closes.
             std::future::pending::<()>().await;
         }
-        Reply::Live(values, mut live) => {
-            if !values.is_empty() {
-                send(
-                    &tx,
-                    &ServerMessage::Chunk {
-                        request_id: id.clone(),
-                        values,
-                    },
-                );
-            }
-            while let Some(values) = live.recv().await {
-                send(
-                    &tx,
-                    &ServerMessage::Chunk {
-                        request_id: id.clone(),
-                        values,
-                    },
-                );
-            }
+        Reply::Live(values, live) => {
+            stream.chunk(values).await;
+            stream.follow(live).await;
             // The live source fell behind or stopped: fail the stream so the client resubscribes.
-            lock(&tasks).remove(&id);
-            send(
-                &tx,
-                &ServerMessage::Exit {
-                    request_id: id,
-                    exit: rpc::die("The live stream ended; resubscribe."),
-                },
-            );
+            stream.exit(&tasks, rpc::die("The live stream ended; resubscribe."));
         }
         Reply::Feed(mut chunks) => {
             while let Some(values) = chunks.recv().await {
-                send(
-                    &tx,
-                    &ServerMessage::Chunk {
-                        request_id: id.clone(),
-                        values,
-                    },
-                );
+                stream.chunk(values).await;
             }
-            lock(&tasks).remove(&id);
-            send(
-                &tx,
-                &ServerMessage::Exit {
-                    request_id: id,
-                    exit: Exit::Success { value: Value::Null },
-                },
-            );
+            stream.exit(&tasks, Exit::Success { value: Value::Null });
         }
         Reply::FeedThenExit(mut chunks, exit) => {
             while let Some(values) = chunks.recv().await {
-                send(
-                    &tx,
-                    &ServerMessage::Chunk {
-                        request_id: id.clone(),
-                        values,
-                    },
-                );
+                stream.chunk(values).await;
             }
             let exit = exit.await.unwrap_or(Exit::Success { value: Value::Null });
-            lock(&tasks).remove(&id);
-            send(
-                &tx,
-                &ServerMessage::Exit {
-                    request_id: id,
-                    exit,
-                },
-            );
+            stream.exit(&tasks, exit);
         }
     }
+}
+
+/// Closes a socket with code 1000, as Node does. When the client closed first, the send is refused
+/// and closing the sink is what still flushes the reply to its close frame.
+pub(crate) async fn end(sink: &mut futures_util::stream::SplitSink<WebSocket, Message>) {
+    let frame = axum::extract::ws::CloseFrame {
+        code: axum::extract::ws::close_code::NORMAL,
+        reason: axum::extract::ws::Utf8Bytes::from_static(""),
+    };
+    let _ = sink.send(Message::Close(Some(frame))).await;
+    let _ = sink.close().await;
 }

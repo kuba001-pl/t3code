@@ -21,6 +21,7 @@ pub mod status;
 pub mod status_pr;
 pub mod worktree;
 pub mod worktree_create;
+pub mod worktree_removal;
 pub mod writer;
 
 use serde_json::{Value, json};
@@ -225,10 +226,17 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
 /// `projectSettingsFor(...).worktreeSubmodules`: the project at `cwd` overrides the environment;
 /// unset in both, the worktree's `t3.json` decides.
 pub(crate) async fn worktree_submodules(state: &SharedState, cwd: &str) -> Option<String> {
+    project_submodules(&state.orchestrator.engine, cwd).await
+}
+
+pub(crate) async fn project_submodules(
+    engine: &crate::orchestration::engine::Engine,
+    cwd: &str,
+) -> Option<String> {
     use rusqlite::OptionalExtension;
-    let settings = crate::server_config::read_settings(&state.config.settings_path());
+    let settings = crate::server_config::read_settings(&engine.config.settings_path());
     let root = cwd.to_owned();
-    let project: Option<String> = state
+    let project: Option<String> = engine
         .read(move |connection| {
             connection
                 .query_row(

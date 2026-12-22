@@ -37,12 +37,23 @@ pub fn load_fonts(cx: &mut App) {
     }
 }
 
+/// Lucide's stroke of 2 drawn at 1.75 (`index.css`: `svg.lucide[stroke-width="2"]`).
+fn lighter(path: &str, svg: &[u8]) -> Option<Vec<u8>> {
+    const STROKE: &str = "stroke-width=\"2\"";
+    let svg = std::str::from_utf8(svg).ok()?;
+    (path.starts_with("icons/") && svg.contains(STROKE))
+        .then(|| svg.replace(STROKE, "stroke-width=\"1.75\"").into_bytes())
+}
+
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if let Some((_, bytes)) = EMBEDDED.iter().find(|(name, _)| *name == path) {
-            return Ok(Some(Cow::Borrowed(bytes)));
+            return Ok(Some(match lighter(path, bytes) {
+                Some(svg) => Cow::Owned(svg),
+                None => Cow::Borrowed(*bytes),
+            }));
         }
         gpui_kit::assets::Assets.load(path)
     }

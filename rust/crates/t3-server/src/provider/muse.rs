@@ -403,7 +403,7 @@ async fn open_session(
         let error = failed(format!("Muse SDK start failed: {error}"));
         super::open_failure(DRIVER, provider_session_id, error)
     })?;
-    let prepared = start.prepare_mcp(providers, false);
+    let prepared = start.prepare_mcp(providers, false).await;
     if prepared.is_some() && !host.granted.iter().any(|cap| cap == "sessionMcp") {
         host.close().await;
         return Err(failed(

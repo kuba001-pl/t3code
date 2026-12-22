@@ -243,17 +243,8 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
     div()
         .rounded(RADIUS)
         .border_1()
-        .when_else(
-            theme.is_dark(),
-            |card| {
-                card.border_color(gpui_kit::transparent_black())
-                    .bg(theme.foreground.opacity(0.0352))
-            },
-            |card| {
-                card.border_color(theme.border.opacity(0.7))
-                    .bg(secondary(&theme))
-            },
-        )
+        .border_color(theme.code_block_border)
+        .bg(theme.code_block)
         .overflow_hidden()
         .child(
             div()

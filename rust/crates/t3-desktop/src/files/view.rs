@@ -3,14 +3,14 @@
 //! code view (Pierre's editor: line numbers, the caret line, the syntax palette) and the image
 //! preview (`PreviewImageContent`).
 
+use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::base::input::HighlightStyleResolver;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, DispatchPhase, FontWeight, Hsla, InteractiveElement, IntoElement,
+    AnyElement, App, Context, DispatchPhase, FontWeight, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
     StyledImage, StyledText, TextRun, WeakEntity, Window, deferred, div, img, list, px, rgb,
@@ -29,8 +29,8 @@ const ROW_PAD: f32 = 6.4;
 const LEVEL: f32 = 18.7;
 const ICON_GAP: f32 = 4.4;
 /// Pierre's editor: 13px code on 20px lines, `1ch` of the code font.
-const LINE_HEIGHT: f32 = 20.;
-const CODE_SIZE: f32 = 13.;
+pub const LINE_HEIGHT: f32 = 20.;
+pub const CODE_SIZE: f32 = 13.;
 const CH: f32 = 7.8;
 
 /// `EDITORS` labels (`packages/contracts/src/editor.ts`); the file manager is "Files" on Linux.
@@ -69,25 +69,74 @@ struct CodeColors {
     active_bg: Hsla,
     active_number_bg: Hsla,
     active_number: Hsla,
-    /// `variable.parameter` in `@pierre/highlights`' theme.
-    parameter: Hsla,
 }
 
-/// The diff's palette plus the editor's parameter colour.
-struct EditorPalette {
-    inner: Arc<dyn HighlightStyleResolver>,
-    parameter: Hsla,
+/// Pierre's line numbers: the caret line's sits on a band that stops 2px short of the text's.
+#[derive(Clone, Copy)]
+pub struct CodeGutter {
+    pub width: f32,
+    number: Hsla,
+    active: Hsla,
+    band: Hsla,
 }
 
-impl HighlightStyleResolver for EditorPalette {
-    fn style(&self, name: &str) -> Option<gpui_kit::HighlightStyle> {
-        if name == "variable.parameter" {
-            return Some(gpui_kit::HighlightStyle {
-                color: Some(self.parameter),
-                ..Default::default()
-            });
+impl CodeGutter {
+    pub fn new(theme: &Theme, lines: usize) -> Self {
+        let digits = lines.max(1).to_string().len() as f32;
+        let colors = CodeColors::of(theme);
+        Self {
+            width: 25.4 + CH * digits,
+            number: colors.number,
+            active: colors.active_number,
+            band: colors.active_number_bg,
         }
-        self.inner.style(name)
+    }
+
+    /// Where the code starts, from the gutter's left edge.
+    pub fn text_start(self) -> f32 {
+        self.width + CH
+    }
+
+    /// Paints the number of `line` (0-based) in the gutter's `bounds`, its row starting at `y`.
+    pub fn paint_number(
+        self,
+        line: usize,
+        active: bool,
+        bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+        y: gpui_kit::Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if active {
+            window.paint_quad(gpui_kit::fill(
+                gpui_kit::Bounds::new(
+                    gpui_kit::point(bounds.left(), y),
+                    gpui_kit::size(bounds.size.width - px(2.), px(LINE_HEIGHT)),
+                ),
+                self.band,
+            ));
+        }
+        let text = SharedString::from((line + 1).to_string());
+        let run = TextRun {
+            len: text.len(),
+            font: gpui_kit::font(MONO_FONT),
+            color: if active { self.active } else { self.number },
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(text, px(CODE_SIZE), &[run], None);
+        let x = bounds.right() - px(CH) - shaped.width;
+        let _ = shaped.paint(
+            gpui_kit::point(x, y),
+            px(LINE_HEIGHT),
+            gpui_kit::TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
     }
 }
 
@@ -100,7 +149,6 @@ impl CodeColors {
                 active_bg: rgb(0x1a_23_2e).into(),
                 active_number_bg: rgb(0x1a_23_2e).into(),
                 active_number: rgb(0x53_af_ff).into(),
-                parameter: rgb(0xa3_a3_a3).into(),
             }
         } else {
             Self {
@@ -109,14 +157,13 @@ impl CodeColors {
                 active_bg: rgb(0xe6_f0_ff).into(),
                 active_number_bg: rgb(0xe6_f0_ff).into(),
                 active_number: rgb(0x20_64_9e).into(),
-                parameter: rgb(0x4b_4b_4b).into(),
             }
         }
     }
 }
 
 /// A `FileSurfaceAction`: a 28px ghost button (`icon-sm`) or toggle, its glyph 14px.
-fn action(
+pub(crate) fn action(
     id: &'static str,
     glyph: &'static str,
     label: &'static str,
@@ -168,6 +215,141 @@ fn small_button(
         .hover(move |style| style.bg(hover))
         .child(icon(glyph, px(14.), theme.muted_foreground))
         .tooltip(tip(label))
+}
+
+/// `wordWrap`, the client setting previews start from.
+pub(crate) fn word_wrap(cx: &mut App) -> bool {
+    crate::settings::store::client_value("wordWrap", cx)
+        .as_bool()
+        .unwrap_or(true)
+}
+
+/// The word wrap toggle of a preview's subheader.
+pub(crate) fn wrap_action(
+    id: &'static str,
+    wrap: bool,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    action(
+        id,
+        "wrap-text",
+        if wrap {
+            "Disable word wrap"
+        } else {
+            "Enable word wrap"
+        },
+        Some(wrap),
+        theme,
+    )
+}
+
+/// A file's lines with their numbers and colours: long ones wrapped, or with `scroll_x` shifted
+/// sideways. `active` is the caret line, 0 for none.
+pub(crate) fn source_preview(
+    text: Arc<Text>,
+    state: gpui_kit::ListState,
+    scroll_x: Option<f32>,
+    active: usize,
+    on_line: impl Fn(usize, &mut App) + 'static,
+    on_scroll_x: impl Fn(f32, &mut App) + 'static,
+    theme: &Theme,
+) -> AnyElement {
+    let colors = CodeColors::of(theme);
+    let number_w = CodeGutter::new(theme, text.lines.len()).width;
+    let palette = crate::highlight::palette();
+    let last = text.lines.len().saturating_sub(1);
+    let widest = scroll_x.map_or(0, |_| {
+        let widths = text.lines.iter().map(|line| line.chars().count());
+        widths.max().unwrap_or(0)
+    }) as f32
+        * CH;
+    let (on_line, on_scroll_x) = (Rc::new(on_line), Rc::new(on_scroll_x));
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .overflow_hidden()
+        .font_family(MONO_FONT)
+        .text_size(px(CODE_SIZE))
+        .line_height(px(LINE_HEIGHT))
+        .child(
+            list(state, move |index, _, _| {
+                let line = text.lines.get(index).map(String::as_str).unwrap_or("");
+                let names = text.names.get(index).map_or(&[][..], Vec::as_slice);
+                let content =
+                    crate::diff::view::highlighted(line, names, &[], colors.bg, palette.as_ref());
+                let is_active = index + 1 == active;
+                let (on_line, on_scroll_x) = (on_line.clone(), on_scroll_x.clone());
+                div()
+                    .id(("code-line", index))
+                    .flex()
+                    .w_full()
+                    .bg(colors.bg)
+                    .when(index == 0, Styled::pt_2)
+                    .when(index == last, Styled::pb_2)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| on_line(index + 1, cx))
+                    .when_some(scroll_x, |row, scroll_x| {
+                        row.on_scroll(move |event: &ScrollEvent, window, cx| {
+                            let delta = event.delta.pixel_delta(window.line_height());
+                            let dx = if event.modifiers.shift && delta.x == px(0.) {
+                                delta.y
+                            } else {
+                                delta.x
+                            };
+                            if dx == px(0.) {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            let next = (scroll_x - f32::from(dx)).clamp(0., widest);
+                            if (next - scroll_x).abs() > 0.1 {
+                                on_scroll_x(next, cx);
+                            }
+                        })
+                    })
+                    .child(
+                        // The gutter's caret-line band stops 2px short of the text's.
+                        div()
+                            .flex()
+                            .w_full()
+                            .min_h(px(LINE_HEIGHT))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(number_w - 2.))
+                                    .mr(px(2.))
+                                    .pr(px(CH - 2.))
+                                    .text_right()
+                                    .when(is_active, |n| n.bg(colors.active_number_bg))
+                                    .text_color(if is_active {
+                                        colors.active_number
+                                    } else {
+                                        colors.number
+                                    })
+                                    .child((index + 1).to_string()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .pl(px(CH))
+                                    .when(is_active, |cell| cell.bg(colors.active_bg))
+                                    .when(scroll_x.is_some(), |cell| {
+                                        cell.overflow_hidden().whitespace_nowrap()
+                                    })
+                                    .child(
+                                        div()
+                                            .when_some(scroll_x, |text, scroll_x| {
+                                                text.ml(px(-scroll_x)).whitespace_nowrap()
+                                            })
+                                            .child(content),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .size_full(),
+        )
+        .into_any_element()
 }
 
 impl FilesPanel {
@@ -574,23 +756,12 @@ impl FilesPanel {
             )
             .child(self.open_in(&path, is_folder, theme, cx))
             .when(raw, |row| {
-                row.child(
-                    action(
-                        "files-wrap",
-                        "wrap-text",
-                        if wrap {
-                            "Disable word wrap"
-                        } else {
-                            "Enable word wrap"
-                        },
-                        Some(wrap),
-                        theme,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                row.child(wrap_action("files-wrap", wrap, theme).on_click(cx.listener(
+                    move |this, _, _, cx| {
                         this.wrap_override = Some(!wrap);
                         cx.notify();
-                    })),
-                )
+                    },
+                )))
             })
             .when(markdown && text.is_some(), |row| {
                 let rendered = render_markdown(cx);
@@ -997,130 +1168,43 @@ impl FilesPanel {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let colors = CodeColors::of(theme);
         let wrap = self.word_wrap(cx);
-        let digits = text.lines.len().max(1).to_string().len() as f32;
-        let number_w = 25.4 + CH * digits;
-        let palette = EditorPalette {
-            inner: crate::diff::DiffPanel::palette(cx),
-            parameter: colors.parameter,
-        };
-        let text = text.clone();
-        let last = text.lines.len().saturating_sub(1);
         // The caret line shows while the editor has focus, as Pierre's editor draws it.
         let active = if self.code_focus.is_focused(window) {
             self.active_line
         } else {
             0
         };
-        let panel = cx.entity().downgrade();
-        let scroll_x = self.scroll_x;
-        let widest = text
-            .lines
-            .iter()
-            .map(|l| l.chars().count())
-            .max()
-            .unwrap_or(0) as f32
-            * CH;
-        let state = self.code.clone();
+        let line_panel = cx.entity().downgrade();
+        let scroll_panel = line_panel.clone();
         div()
             .id("files-code")
             .group("files-code")
             .track_focus(&self.code_focus)
             .relative()
+            .flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .overflow_hidden()
-            .font_family(MONO_FONT)
-            .text_size(px(CODE_SIZE))
-            .line_height(px(LINE_HEIGHT))
-            .child(
-                list(state.clone(), move |index, _, _| {
-                    let line = text.lines.get(index).map(String::as_str).unwrap_or("");
-                    let names = text.names.get(index).map_or(&[][..], Vec::as_slice);
-                    let content =
-                        crate::diff::view::highlighted(line, names, &[], colors.bg, &palette);
-                    let is_active = index + 1 == active;
-                    let panel = panel.clone();
-                    let scroll_panel = panel.clone();
-                    div()
-                        .id(("code-line", index))
-                        .flex()
-                        .w_full()
-                        .bg(colors.bg)
-                        .when(index == 0, Styled::pt_2)
-                        .when(index == last, Styled::pb_2)
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            let _ = panel.update(cx, |this, cx| {
-                                this.active_line = index + 1;
-                                cx.notify();
-                            });
-                        })
-                        .when(!wrap, |row| {
-                            row.on_scroll(move |event: &ScrollEvent, window, cx| {
-                                let delta = event.delta.pixel_delta(window.line_height());
-                                let dx = if event.modifiers.shift && delta.x == px(0.) {
-                                    delta.y
-                                } else {
-                                    delta.x
-                                };
-                                if dx == px(0.) {
-                                    return;
-                                }
-                                cx.stop_propagation();
-                                let _ = scroll_panel.update(cx, |this, cx| {
-                                    let next = (this.scroll_x - f32::from(dx)).clamp(0., widest);
-                                    if (next - this.scroll_x).abs() > 0.1 {
-                                        this.scroll_x = next;
-                                        cx.notify();
-                                    }
-                                });
-                            })
-                        })
-                        .child(
-                            // The gutter's caret-line band stops 2px short of the text's.
-                            div()
-                                .flex()
-                                .w_full()
-                                .min_h(px(LINE_HEIGHT))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w(px(number_w - 2.))
-                                        .mr(px(2.))
-                                        .pr(px(CH - 2.))
-                                        .text_right()
-                                        .when(is_active, |n| n.bg(colors.active_number_bg))
-                                        .text_color(if is_active {
-                                            colors.active_number
-                                        } else {
-                                            colors.number
-                                        })
-                                        .child((index + 1).to_string()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .pl(px(CH))
-                                        .when(is_active, |cell| cell.bg(colors.active_bg))
-                                        .when(!wrap, |cell| {
-                                            cell.overflow_hidden().whitespace_nowrap()
-                                        })
-                                        .child(
-                                            div()
-                                                .when(!wrap, |t| {
-                                                    t.ml(px(-scroll_x)).whitespace_nowrap()
-                                                })
-                                                .child(content),
-                                        ),
-                                ),
-                        )
-                        .into_any_element()
-                })
-                .size_full(),
-            )
+            .child(source_preview(
+                text.clone(),
+                self.code.clone(),
+                (!wrap).then_some(self.scroll_x),
+                active,
+                move |line, cx| {
+                    let _ = line_panel.update(cx, |this, cx| {
+                        this.active_line = line;
+                        cx.notify();
+                    });
+                },
+                move |scroll_x, cx| {
+                    let _ = scroll_panel.update(cx, |this, cx| {
+                        this.scroll_x = scroll_x;
+                        cx.notify();
+                    });
+                },
+                theme,
+            ))
             .into_any_element()
     }
 
@@ -1300,7 +1384,7 @@ impl FilesPanel {
             .is_some_and(|path| name_of(path).to_ascii_lowercase().ends_with(".md"));
         match state {
             Some(Body::Text(text)) if markdown && render_markdown(cx) => {
-                rendered_markdown(&text, &theme)
+                rendered_markdown(&text, 6., &theme)
             }
             Some(Body::Text(text)) => self.code(&text, &theme, window, cx),
             Some(Body::Image(picture)) => self.image(&picture, &theme, cx),
@@ -1452,20 +1536,21 @@ struct RowState {
 }
 
 /// `t3code.renderMarkdown`: markdown files open rendered instead of as source.
-fn render_markdown(cx: &mut gpui_kit::App) -> bool {
+fn render_markdown(cx: &mut App) -> bool {
     crate::settings::store::client_value("renderMarkdown", cx)
         .as_bool()
         .unwrap_or(false)
 }
 
 /// `ChunkedMarkdown`: the chat's markdown in a `max-w-4xl px-6` column, 6px gutters each side.
-fn rendered_markdown(text: &Text, theme: &Theme) -> AnyElement {
+/// `gutter` is the room `scrollbar-gutter: stable both-edges` keeps on each side.
+pub(crate) fn rendered_markdown(text: &Text, gutter: f32, theme: &Theme) -> AnyElement {
     div()
         .id("files-markdown")
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .px(px(6.))
+        .px(px(gutter))
         .py_5()
         .child(
             div()
@@ -1644,7 +1729,7 @@ fn row_element(
         .into_any_element()
 }
 
-fn group_digits(value: u32) -> String {
+pub(crate) fn group_digits(value: impl ToString) -> String {
     let digits = value.to_string();
     let mut out = String::new();
     for (index, c) in digits.chars().enumerate() {

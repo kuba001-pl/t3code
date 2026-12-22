@@ -134,6 +134,7 @@ pub struct PrDetail {
     /// The list row, standing in until the detail answers (`listEntry`).
     seed: Option<Value>,
     detail: Option<Value>,
+    runs_about: Entity<crate::workflows::RunsAbout>,
     activity: Option<Value>,
     detail_error: Option<String>,
     activity_error: Option<String>,
@@ -232,16 +233,8 @@ impl PrDetail {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let comment = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(3, 9)
-                .placeholder("Leave a comment")
-        });
-        let review = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(3, 9)
-                .placeholder("Leave a review summary")
-        });
+        let comment = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 9));
+        let review = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 9));
         let subscriptions = vec![
             cx.subscribe(&comment, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -258,6 +251,7 @@ impl PrDetail {
             .as_bool()
             .unwrap_or(false);
         let mut this = Self {
+            runs_about: cx.new(|_| crate::workflows::RunsAbout::new(session.clone())),
             session,
             reference,
             thread_id,
@@ -376,6 +370,11 @@ impl PrDetail {
                         Ok(detail) => {
                             this.session
                                 .update(cx, |session, cx| session.observe_pr(&detail, cx));
+                            let about = json!({
+                                "subject": detail["url"],
+                                "pullRequest": this.reference.input(),
+                            });
+                            this.runs_about.update(cx, |runs, cx| runs.show(about, cx));
                             this.detail = Some(detail);
                             this.detail_error = None;
                         }

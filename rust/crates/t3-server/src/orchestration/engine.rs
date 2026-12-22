@@ -32,6 +32,36 @@ pub struct Plan {
     pub effects: Vec<Effect>,
 }
 
+impl Plan {
+    /// Adds a message decided in the same commit. It was decided from `before`, the stored
+    /// thread, so its thread changes apply on top of this plan's.
+    pub fn append_over(&mut self, message: Plan, before: &Value) {
+        let updated = self
+            .events
+            .iter()
+            .rev()
+            .find(|event| event.kind.starts_with("thread.") && event.payload["id"] == before["id"])
+            .map(|event| event.payload.clone());
+        for mut event in message.events {
+            if let Some(updated) = &updated
+                && event.kind.starts_with("thread.")
+                && event.payload["id"] == before["id"]
+                && let Some(fields) = event.payload.as_object()
+            {
+                let mut merged = updated.clone();
+                for (key, value) in fields {
+                    if before.get(key) != Some(value) {
+                        merged[key] = value.clone();
+                    }
+                }
+                event.payload = merged;
+            }
+            self.events.push(event);
+        }
+        self.effects.extend(message.effects);
+    }
+}
+
 /// A command the decider refused; recorded as a rejected receipt so a retry fails the same way.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
@@ -205,6 +235,38 @@ impl Engine {
         Ok(())
     }
 
+    /// Writes `events` when `allowed` holds in the same transaction, and says whether it did.
+    pub async fn write_if(
+        &self,
+        allowed: impl FnOnce(&Connection) -> rusqlite::Result<bool> + Send + 'static,
+        events: Vec<Event>,
+    ) -> Result<bool, CommitError> {
+        let _lane = self.lane.lock().await;
+        let db = self.db.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            db.write(|connection| {
+                if !allowed(connection)? {
+                    return Ok(None);
+                }
+                sink::commit(connection, None, events, &[])
+                    .map(Some)
+                    .map_err(|error| match error {
+                        SinkError::Sqlite(error) => error,
+                        SinkError::Conflict(message) => {
+                            rusqlite::Error::ToSqlConversionFailure(message.into())
+                        }
+                    })
+            })
+        })
+        .await
+        .expect("database task panicked")?;
+        let written = outcome.is_some();
+        if let Some(Outcome::Committed(stored)) = outcome {
+            self.publish(stored);
+        }
+        Ok(written)
+    }
+
     /// Publishes a commit to each event's own thread, in commit order: consecutive events of one
     /// thread share a batch, so every thread's subscribers see their events in sequence and the
     /// batches' sequences keep rising for streams that follow every thread.
@@ -249,7 +311,7 @@ fn commit_command(
         Ok(None) => {}
         Err(error) => return conflict(error),
     }
-    match decide(connection) {
+    match decide(connection).and_then(|plan| refuse_above_ceiling(connection, plan)) {
         Ok(plan) => {
             let has_effects = !plan.effects.is_empty();
             match sink::commit(connection, Some(meta), plan.events, &plan.effects) {
@@ -276,6 +338,51 @@ fn commit_command(
             Ok(Err(refusal))
         }
     }
+}
+
+/// `refuseAboveRuntimeModeCeiling`: what a planned command would do above the administrator's
+/// `limits.maxRuntimeMode`, judged by its events, so every command that creates a thread, switches
+/// its mode, or starts a turn is covered. Lowering a mode, and commands that start no work, stay
+/// open on a thread above the ceiling: they are how its user gets back under.
+fn refuse_above_ceiling(connection: &Connection, plan: Plan) -> Result<Plan, Refusal> {
+    let Some((organization, ceiling)) = crate::host::managed_policy::runtime_mode_ceiling() else {
+        return Ok(plan);
+    };
+    let above = |mode: &str| crate::mcp::tools::access::runtime_mode_above(mode, ceiling);
+    let limit = crate::host::managed_policy::ceiling_message(organization, ceiling);
+    let mut planned: HashMap<String, String> = HashMap::new();
+    for event in &plan.events {
+        match event.kind {
+            "thread.created" | "thread.runtime-mode-updated" => {
+                let mode = event.payload["runtimeMode"].as_str().unwrap_or_default();
+                planned.insert(event.thread_id.clone(), mode.to_owned());
+                if above(mode) {
+                    return Err(Refusal(limit));
+                }
+            }
+            "run.created" | "run-attempt.created" => {
+                let mode = match planned.get(&event.thread_id) {
+                    Some(mode) => Some(mode.clone()),
+                    None => sink::read_payload(
+                        connection,
+                        "orchestration_v2_projection_threads",
+                        "thread_id",
+                        &event.thread_id,
+                    )
+                    .ok()
+                    .flatten()
+                    .and_then(|thread| thread["runtimeMode"].as_str().map(str::to_owned)),
+                };
+                if mode.as_deref().is_some_and(above) {
+                    return Err(Refusal(format!(
+                        "{limit} Switch this thread's mode to continue."
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(plan)
 }
 
 /// A projection row's payload, or a refusal naming what is missing.

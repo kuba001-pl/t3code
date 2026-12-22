@@ -7,7 +7,9 @@
 //! a file reads when it is shown.
 
 pub mod model;
-mod view;
+pub(crate) mod view;
+
+pub use view::{CODE_SIZE, CodeGutter, LINE_HEIGHT};
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -928,11 +930,7 @@ impl FilesPanel {
     }
 
     pub fn word_wrap(&self, cx: &mut App) -> bool {
-        self.wrap_override.unwrap_or_else(|| {
-            crate::settings::store::client_value("wordWrap", cx)
-                .as_bool()
-                .unwrap_or(true)
-        })
+        self.wrap_override.unwrap_or_else(|| view::word_wrap(cx))
     }
 
     /// Copy contents: the check shows for a moment (`useCopyToClipboard`'s 2s).
@@ -1222,7 +1220,7 @@ impl FilesPanel {
                     .iter()
                     .find(|action| Some(&action["editor:".len()..]) == editor.as_str())?;
                 Some(Item::new(
-                    action,
+                    *action,
                     view::editor_label(&action["editor:".len()..]),
                 ))
             })
@@ -1265,7 +1263,7 @@ impl FilesPanel {
             return false;
         };
         match menu.key(key) {
-            KeyOutcome::Pick(id) => self.run_row_menu(id, window, cx),
+            KeyOutcome::Pick(id) => self.run_row_menu(&id, window, cx),
             KeyOutcome::Dismiss => self.row_menu = None,
             KeyOutcome::Moved | KeyOutcome::Ignored => {}
         }
@@ -1402,10 +1400,10 @@ impl FilesPanel {
                         .iter()
                         .flat_map(|item| std::iter::once(item).chain(&item.children))
                         .find(|item| item.id == id)
-                        .map(|item| item.id)
+                        .map(|item| item.id.clone())
                 });
                 if let Some(id) = picked {
-                    self.run_row_menu(id, window, cx);
+                    self.run_row_menu(&id, window, cx);
                 }
             }
             _ => return Err(format!("unknown files verb {verb}")),
@@ -1416,7 +1414,7 @@ impl FilesPanel {
 }
 
 impl Text {
-    fn new(path: &str, value: &Value) -> Self {
+    pub(crate) fn new(path: &str, value: &Value) -> Self {
         let contents = value["contents"].as_str().unwrap_or_default().to_owned();
         let mut lines: Vec<String> = contents.split('\n').map(str::to_owned).collect();
         for line in &mut lines {
@@ -1426,7 +1424,7 @@ impl Text {
         }
         // Pierre's editor shows the empty line after a final newline.
         let names = crate::highlight::syntax_for_path(path)
-            .map(|syntax| crate::diff::view::line_names(syntax, &lines, true))
+            .map(|syntax| crate::diff::view::line_names(syntax, &lines))
             .unwrap_or_default();
         Self {
             lines,

@@ -139,6 +139,17 @@ const COLORS: &[(&str, u32, u32)] = &[
     ("zip", 0xd4_76_28, 0xff_a3_59),
 ];
 
+/// `PierreEntryIcon` for a file.
+pub fn entry_icon(
+    path: &str,
+    size: gpui_kit::Pixels,
+    theme: &crate::theme::Theme,
+) -> gpui_kit::AnyElement {
+    let (name, light, dark) = file_icon(path);
+    let color = gpui_kit::rgb(if theme.is_dark() { dark } else { light });
+    gpui_kit::IntoElement::into_any_element(crate::ui::icon(name, size, color.into()))
+}
+
 /// The icon asset and `(light, dark)` colour for a workspace file path.
 pub fn file_icon(path: &str) -> (&'static str, u32, u32) {
     let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();

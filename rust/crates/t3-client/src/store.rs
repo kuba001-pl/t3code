@@ -170,6 +170,8 @@ pub enum ThreadIndicator {
     Approval,
     /// A question is waiting on the user.
     Input,
+    /// A guest's message is waiting to be sent or dismissed.
+    Request,
     Preparing,
     Working,
     Failed,
@@ -187,6 +189,9 @@ impl ThreadIndicator {
                 _ => return Self::Approval,
             }
         }
+        if guest_waiting(thread) {
+            return Self::Request;
+        }
         match thread.status {
             ThreadStatus::Preparing => Self::Preparing,
             ThreadStatus::Queued
@@ -201,8 +206,17 @@ impl ThreadIndicator {
 
     /// The user has to act.
     pub fn needs_attention(self) -> bool {
-        matches!(self, Self::Approval | Self::Input)
+        matches!(self, Self::Approval | Self::Input | Self::Request)
     }
+}
+
+/// Whether a guest's message waits for the owner (`pendingGuestMessageCount`).
+pub fn guest_waiting(thread: &ThreadShell) -> bool {
+    thread
+        .extra
+        .get("pendingGuestMessageCount")
+        .and_then(Value::as_u64)
+        .is_some_and(|count| count > 0)
 }
 
 /// `hasUnseenCompletion`: the latest run finished (not interrupted or cancelled) after the user

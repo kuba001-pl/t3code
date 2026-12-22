@@ -37,6 +37,9 @@ pub fn effective(thread: &ThreadShell, now_ms: i64) -> bool {
             _ => return false,
         }
     }
+    if t3_client::store::guest_waiting(thread) {
+        return false;
+    }
     if matches!(thread.status, ThreadStatus::Failed) {
         let failed = field(thread, "latestRunCompletedAt")
             .and_then(time::parse_iso_ms)
@@ -58,10 +61,12 @@ pub fn can_snooze(thread: &ThreadShell) -> bool {
     {
         return false;
     }
-    !matches!(
-        thread.status,
-        ThreadStatus::Preparing | ThreadStatus::Queued | ThreadStatus::Starting
-    )
+    // A waiting guest message would wake it at once.
+    !t3_client::store::guest_waiting(thread)
+        && !matches!(
+            thread.status,
+            ThreadStatus::Preparing | ThreadStatus::Queued | ThreadStatus::Starting
+        )
 }
 
 /// `snoozeWakeLabel`: "∞", "now", "45m", "3h", "2d".
@@ -239,7 +244,8 @@ pub fn presets(settings: Option<&Value>, now_ms: i64) -> Vec<Preset> {
             }
         };
         let until = time::iso_from_ms(wake_ms);
-        let clock = time::clock(&until);
+        // The menu formats in the app's own locale, which keeps a 24-hour clock's leading zero.
+        let clock = format!("{:0>5}", time::clock(&until));
         let wake_local = local(wake_ms.div_euclid(1000));
         let when = if names_day || wake_local.div_euclid(DAY) == today {
             clock

@@ -151,6 +151,20 @@ fn run(
                 composer.menu_key(rest, true, false, window, cx)
             });
         }
+        // `attach <path>`: as if picked or dropped; `attach-open <n>` and `attach-remove <n>` click
+        // the draft's nth attachment.
+        "attach" => composer.update(cx, |composer, cx| {
+            composer.attach_paths(vec![rest.into()], window, cx);
+        }),
+        "attach-menu" => {
+            composer.update(cx, |composer, cx| composer.toggle_attach_menu(window, cx));
+        }
+        "attach-open" | "attach-remove" => {
+            let index: usize = rest.parse().map_err(|_| "attach-open <n>")?;
+            composer.update(cx, |composer, cx| {
+                composer.click_attachment(index, command == "attach-remove", window, cx)
+            })?;
+        }
         "focus" => composer.update(cx, |composer, cx| composer.focus(window, cx)),
         "send" => composer.update(cx, |composer, cx| composer.submit(window, cx)),
         "interrupt" => composer.update(cx, super::composer::Composer::interrupt),
@@ -501,6 +515,54 @@ fn run(
                 issues.update(cx, |issues, cx| issues.automation(verb, arg, window, cx));
             }
         }
+        // `theme-editor [name <text> | color <role> <css> | advanced [off] | pick <role> | css |
+        // save | close]`: opens the editor, then drives it.
+        "theme-editor" => {
+            if let Some(editor) = workspace.theme_editor.clone() {
+                editor.update(cx, |editor, cx| editor.automate(rest, window, cx));
+            } else {
+                let session = crate::theme_editor::Session::default();
+                workspace.open_theme_editor(session, window, cx);
+            }
+        }
+        // `theme-add [<verb>]`: opens Add a theme, then drives it (`ThemeAdd::automate`).
+        "theme-add" => {
+            if let Some(dialog) = workspace.theme_add.clone() {
+                dialog.update(cx, |dialog, cx| dialog.automate(rest, window, cx));
+            } else {
+                workspace.open_theme_add(window, cx);
+            }
+        }
+        // `device-setup [<verb>]`: opens Set up devices, then drives it (`DeviceSetup::automate`).
+        "device-setup" => {
+            if let Some(dialog) = workspace.device_setup.clone() {
+                dialog.update(cx, |dialog, cx| dialog.automate(rest, cx));
+            } else {
+                workspace.open_device_setup(window, cx);
+            }
+        }
+        // `guest-share [create]`: opens Share with guest for the open thread, then drives it.
+        "guest-share" => {
+            if let Some(dialog) = workspace.guest_share.clone() {
+                dialog.update(cx, |dialog, cx| dialog.create(window, cx));
+            } else if let Some(id) = workspace.session.read(cx).surface_thread_id() {
+                workspace.open_guest_share(id, window, cx);
+            }
+        }
+        // `workflows [definitions | file <name>]`.
+        "workflows" => {
+            workspace.session.update(cx, |session, cx| {
+                session.open_page(crate::session::Page::Workflows, cx);
+            });
+            let place = match rest.split_once(' ') {
+                Some(("file", name)) => crate::workflows::Place::File(name.to_owned()),
+                _ if rest == "definitions" => crate::workflows::Place::Definitions,
+                _ => crate::workflows::Place::Runs,
+            };
+            if let Some(view) = workspace.workflows.clone() {
+                view.update(cx, |view, cx| view.go(place, window, cx));
+            }
+        }
         // `prs [select <n> | menu <sort|filters|views|host> | search <text> | more]`.
         "prs" => {
             workspace.session.update(cx, |session, cx| {
@@ -544,7 +606,7 @@ fn run(
         }
         "settings-close" => workspace.close_settings(window, cx),
         // `custom-snooze <thread-id>`: the "Custom…" snooze dialog.
-        "custom-snooze" => workspace.open_custom_snooze(rest.to_owned(), window, cx),
+        "custom-snooze" => workspace.open_custom_snooze(vec![rest.to_owned()], window, cx),
         // `drag <x0> <y0> <x1> <y1>`: press, move in 10 steps, release (map panning).
         "drag" => {
             let points: Vec<f32> = rest

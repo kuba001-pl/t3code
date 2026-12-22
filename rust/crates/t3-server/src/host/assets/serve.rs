@@ -2,7 +2,7 @@
 //! in `apps/server/src/http.ts`). The signature is the credential: no session is read.
 
 use std::io::{Read, Seek, SeekFrom};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 
 use axum::body::Body;
@@ -16,7 +16,7 @@ use super::resolve::{Resolved, resolve, tool_image_for, verified_claims};
 use super::upload::{self, MAX_FILE_BYTES, UPLOAD_ROUTE_PREFIX};
 use super::{ASSET_ROUTE_PREFIX, signer, store};
 use crate::SharedState;
-use crate::auth::header;
+use crate::auth::{UploadRoute, header};
 
 const SVG_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 // Opaque origin blocks cookies, storage and API access while allowing scripts.
@@ -637,37 +637,49 @@ pub async fn asset(
     .unwrap_or_else(|_| text(500, "Internal Server Error"))
 }
 
-/// `isDirectRouteRequest`: this machine or Tailscale, with no tunnel in between.
-fn is_direct_route(headers: &HeaderMap, peer: SocketAddr) -> bool {
-    if headers.contains_key("cf-ray") {
-        return false;
+fn unmapped(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
     }
-    let peer_ip = match peer.ip() {
-        std::net::IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
-        ip => ip,
-    };
+}
+
+fn is_tailscale(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 100 && (64..=127).contains(&b)
+        }
+        IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+/// `isDirectRouteRequest` (this machine or Tailscale, with no tunnel in between) and
+/// `isTailscalePeerRequest`.
+pub fn upload_route(headers: &HeaderMap, peer: SocketAddr) -> UploadRoute {
+    let peer_ip = unmapped(peer.ip());
+    if headers.contains_key("cf-ray") {
+        return UploadRoute::Capped;
+    }
+    if is_tailscale(peer_ip)
+        && !headers.contains_key("x-forwarded-for")
+        && !headers.contains_key("forwarded")
+    {
+        return UploadRoute::Tailscale;
+    }
     // A loopback peer is a local reverse proxy (Tailscale Serve); trust only the entry it appended.
     let address = if peer_ip.is_loopback() {
         header(headers, "x-forwarded-for")
             .and_then(|value| value.rsplit(',').next())
-            .map(str::trim)
-            .map(|value| value.strip_prefix("::ffff:").unwrap_or(value))
-            .and_then(|value| value.parse::<std::net::IpAddr>().ok())
-            .unwrap_or(peer_ip)
+            .and_then(|value| value.trim().parse::<IpAddr>().ok())
+            .map_or(peer_ip, unmapped)
     } else {
         peer_ip
     };
-    match address {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            a == 127 || (a == 100 && (64..=127).contains(&b))
-        }
-        std::net::IpAddr::V6(v6) => {
-            let s = v6.segments();
-            v6.is_loopback() || (s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0)
-        }
+    if address.is_loopback() || is_tailscale(address) {
+        UploadRoute::Direct
+    } else {
+        UploadRoute::Capped
     }
 }
 
@@ -699,7 +711,7 @@ pub async fn upload(
             return text(400, "Content-Length must match the upload size.");
         }
     }
-    if claims.size_bytes > MAX_FILE_BYTES && !is_direct_route(&headers, peer) {
+    if claims.size_bytes > MAX_FILE_BYTES && upload_route(&headers, peer) == UploadRoute::Capped {
         return text(413, "This connection accepts files up to 50 MB.");
     }
     match upload::store_upload(&state, &claims, body).await {

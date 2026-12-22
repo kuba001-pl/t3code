@@ -18,8 +18,8 @@ use crate::orchestration::str_field;
 const PREFIX: &str = "/api/guest";
 const JSON_MAX_BODY_BYTES: usize = 64 * 1024;
 const MULTIPART_MAX_BYTES: usize = super::uploads::GUEST_MESSAGE_MAX_ATTACHMENT_BYTES + 64 * 1024;
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
-const ACCESS_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+pub(crate) const ACCESS_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
@@ -78,7 +78,7 @@ fn empty(status: u16) -> Response {
 }
 
 /// `URLSearchParams(query).get(name)`.
-fn param(query: Option<&str>, name: &str) -> Option<String> {
+pub(crate) fn param(query: Option<&str>, name: &str) -> Option<String> {
     url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
         .find(|(key, _)| key == name)
         .map(|(_, value)| value.into_owned())
@@ -349,11 +349,11 @@ async fn messages(State(state): State<SharedState>, request: Request) -> Respons
     }
 }
 
-fn sse_frame(value: &Value) -> Bytes {
+pub(crate) fn sse_frame(value: &Value) -> Bytes {
     Bytes::from(format!("data: {value}\n\n"))
 }
 
-fn event_stream(rx: tokio::sync::mpsc::Receiver<Bytes>) -> Response {
+pub(crate) fn event_stream(rx: tokio::sync::mpsc::Receiver<Bytes>) -> Response {
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv()
             .await
@@ -386,8 +386,88 @@ fn file_text_free(projection: &mut Value) {
     }
 }
 
+/// `boundedSnapshotResponseFields`: the opening snapshot, bounded to the newest turns, with the
+/// compactions the page opted into.
+fn opening_snapshot(
+    projection: &Value,
+    sequence: i64,
+    query: Option<&str>,
+    share_id: &str,
+) -> Value {
+    bounded_snapshot(projection, sequence, query, |rows| {
+        super::remember_sent(share_id, rows.iter().map(|row| &row["item"]));
+    })
+}
+
+/// The snapshot item of a stream whose reader takes a bounded one. `sent` sees its visible rows
+/// before `dedupeBodies` blanks matching assistant reply text on the wire.
+pub(crate) fn bounded_snapshot(
+    projection: &Value,
+    sequence: i64,
+    query: Option<&str>,
+    sent: impl FnOnce(&[Value]),
+) -> Value {
+    let flag = |name: &str| param(query, name).as_deref() == Some("1");
+    let bounded = super::paging::bounded_projection(projection, sequence);
+    sent(
+        bounded.projection["visibleTurnItems"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice),
+    );
+    let mut projection = bounded.projection;
+    if flag("dedupeBodies") {
+        super::compact::dedupe_bodies(&mut projection);
+    }
+    let omitted = flag("compactTurnItems") && super::compact::omit_local_visible(&mut projection);
+    let mut snapshot = json!({
+        "kind": "snapshot",
+        "snapshotSequence": sequence,
+        "projection": projection,
+        "historyCursor": bounded.history_cursor,
+        "hasMoreHistory": bounded.has_more_history,
+        "latestLocalTurnOrdinal": bounded.latest_local_turn_ordinal,
+    });
+    if omitted {
+        snapshot["turnItemsOmitLocalVisible"] = json!(true);
+    }
+    if flag("compactIds") {
+        snapshot["idTable"] = json!(true);
+        snapshot = super::compact::encode_id_table(snapshot, Some("projection"));
+    }
+    snapshot
+}
+
+/// Sends one live thread item as guest frames: the item, then the share's view when it changed.
+async fn send_live(
+    tx: &tokio::sync::mpsc::Sender<Bytes>,
+    item: Value,
+    share: &str,
+    view_of: &impl Fn(&Value) -> Option<Value>,
+) -> bool {
+    let event = item["event"].clone();
+    let mut shown = item;
+    if event["type"] == json!("turn-item.updated") {
+        super::remember_sent(share, [&event["payload"]]);
+        super::without_file_text(&mut shown["event"]["payload"]);
+    }
+    if tx
+        .send(sse_frame(&json!({"type": "thread", "item": shown})))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    match super::thread_of(&event).and_then(view_of) {
+        Some(view) => tx
+            .send(sse_frame(&json!({"type": "view", "view": view})))
+            .await
+            .is_ok(),
+        None => true,
+    }
+}
+
 async fn stream(State(state): State<SharedState>, request: Request) -> Response {
-    let (_, session) = query_and_session(&request);
+    let (query, session) = query_and_session(&request);
     let authorized = match super::authorize(&state, &session, false).await {
         Ok(authorized) => authorized,
         Err(error) => return error_response(error),
@@ -408,7 +488,13 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
     let read_id = thread_id.clone();
     let snapshot = state
         .read(move |connection| {
-            Ok(crate::orchestration::thread::read_thread_snapshot(connection, &read_id).ok())
+            let mut snapshot =
+                crate::orchestration::thread::read_thread_snapshot(connection, &read_id).ok();
+            if let Some(snapshot) = &mut snapshot {
+                let presented = crate::orchestration::shell::presented_run(connection, &read_id)?;
+                super::paging::snapshot_window(&mut snapshot.projection, presented.as_deref());
+            }
+            Ok(snapshot)
         })
         .await
         .ok()
@@ -437,31 +523,15 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
     };
     let mut projection = snapshot.projection;
     file_text_free(&mut projection);
-    let latest_local = projection["turnItems"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item["ordinal"].as_i64())
-        .max();
     super::open_stream(&share_id);
-    super::remember_sent(
-        &share_id,
-        projection["visibleTurnItems"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|row| row.get("item")),
-    );
     let opening = [
         json!({"type": "view", "view": initial_view}),
-        json!({"type": "thread", "item": {
-            "kind": "snapshot",
-            "snapshotSequence": snapshot.snapshot_sequence,
-            "projection": projection,
-            "historyCursor": null,
-            "hasMoreHistory": false,
-            "latestLocalTurnOrdinal": latest_local,
-        }}),
+        json!({"type": "thread", "item": opening_snapshot(
+            &projection,
+            snapshot.snapshot_sequence,
+            query.as_deref(),
+            &share_id,
+        )}),
     ];
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
     let mut live =
@@ -493,27 +563,44 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
                 ACCESS_RECHECK_INTERVAL,
             );
             let ended = json!({"type": "ended"});
+            let mut coalescer = super::coalesce::Coalescer::default();
+            let mut window: Option<tokio::time::Instant> = None;
             loop {
                 tokio::select! {
                     batch = live.recv() => {
                         let Some(batch) = batch else { return };
                         for item in batch {
-                            let event = &item["event"];
-                            if super::ends_share(event, &share) {
+                            // What waits goes out before `ended`.
+                            if super::ends_share(&item["event"], &share) {
+                                for held in coalescer.take() {
+                                    if !send_live(&tx, held, &share, &view_of).await {
+                                        return;
+                                    }
+                                }
                                 let _ = tx.send(sse_frame(&ended)).await;
                                 return;
                             }
-                            let mut shown = item.clone();
-                            if event["type"] == json!("turn-item.updated") {
-                                super::remember_sent(&share, [&event["payload"]]);
-                                super::without_file_text(&mut shown["event"]["payload"]);
+                            match coalescer.offer(item) {
+                                super::coalesce::Offer::Held(starts) => {
+                                    if starts {
+                                        window = Some(tokio::time::Instant::now() + super::coalesce::WINDOW);
+                                    }
+                                }
+                                super::coalesce::Offer::Flush(items) => {
+                                    window = None;
+                                    for held in items {
+                                        if !send_live(&tx, held, &share, &view_of).await {
+                                            return;
+                                        }
+                                    }
+                                }
                             }
-                            if tx.send(sse_frame(&json!({"type": "thread", "item": shown}))).await.is_err() {
-                                return;
-                            }
-                            if let Some(view) = super::thread_of(event).and_then(&view_of)
-                                && tx.send(sse_frame(&json!({"type": "view", "view": view}))).await.is_err()
-                            {
+                        }
+                    }
+                    () = async { tokio::time::sleep_until(window.unwrap_or_else(tokio::time::Instant::now)).await }, if window.is_some() => {
+                        window = None;
+                        for held in coalescer.take() {
+                            if !send_live(&tx, held, &share, &view_of).await {
                                 return;
                             }
                         }
@@ -557,49 +644,89 @@ async fn item(State(state): State<SharedState>, request: Request) -> Response {
 
 async fn history(State(state): State<SharedState>, request: Request) -> Response {
     let (query, session) = query_and_session(&request);
-    if param(query.as_deref(), "cursor").is_none_or(|c| c.is_empty()) {
+    let Some(cursor) = param(query.as_deref(), "cursor").filter(|c| !c.is_empty()) else {
         return bad_request();
-    }
-    match super::history(&state, &session).await {
+    };
+    let compact_ids = param(query.as_deref(), "compactIds").as_deref() == Some("1");
+    match super::history(&state, &session, &cursor, compact_ids).await {
         Ok(body) => json_response(200, &body),
         Err(error) => error_response(error),
     }
 }
 
-/// This server has no command output hub (`CommandOutputHub`): the item checks run, and a
-/// command's output is not streamed.
+/// `commandOutput`: the hub's frames for the command row, until the command settles, the share
+/// ends or expires, or the session stops passing its checks.
 async fn command_output(State(state): State<SharedState>, request: Request) -> Response {
     let (query, session) = query_and_session(&request);
     let Some(item_id) = param(query.as_deref(), "item").filter(|i| !i.is_empty()) else {
         return bad_request();
     };
-    match super::item(&state, &session, &item_id).await {
-        Ok(body) if body["item"]["type"] == json!("command_execution") => {
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
-            drop(tx);
-            event_stream(rx)
-        }
-        Ok(_) => error_response(Access::Unavailable),
-        Err(error) => error_response(error),
-    }
-}
-
-/// `htmlRenderFileName`.
-fn html_render_file_name(title: &str) -> String {
-    let replaced: String = title
-        .chars()
-        .map(|c| {
-            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
-                ' '
-            } else {
-                c
+    let published = state.orchestrator.engine.subscribe();
+    let (item, share, thread) = match super::command_item(&state, &session, &item_id).await {
+        Ok(found) => found,
+        Err(error) => return error_response(error),
+    };
+    let share_id = str_field(&share, "id").unwrap_or_default().to_owned();
+    let expires_at = str_field(&share, "expiresAt")
+        .and_then(crate::time::parse_iso)
+        .unwrap_or_default();
+    let mut share_events = crate::orchestration::live::thread(
+        published,
+        str_field(&thread, "id").unwrap_or_default().to_owned(),
+        0,
+    );
+    let providers = &state.orchestrator.providers;
+    let (mut frames, _exit) = providers.command_output.subscribe(
+        providers.engine().clone(),
+        str_field(&item, "threadId").unwrap_or_default().to_owned(),
+        str_field(&item, "id").unwrap_or_default().to_owned(),
+    );
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+    tokio::spawn(async move {
+        let expiry = tokio::time::sleep(Duration::from_millis(
+            u64::try_from(expires_at - crate::time::now_ms()).unwrap_or(0),
+        ));
+        tokio::pin!(expiry);
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+            HEARTBEAT_INTERVAL,
+        );
+        let mut recheck = tokio::time::interval_at(
+            tokio::time::Instant::now() + ACCESS_RECHECK_INTERVAL,
+            ACCESS_RECHECK_INTERVAL,
+        );
+        loop {
+            tokio::select! {
+                batch = frames.recv() => {
+                    let Some(batch) = batch else { return };
+                    for frame in batch {
+                        if tx.send(sse_frame(&frame)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                batch = share_events.recv() => {
+                    let Some(batch) = batch else { return };
+                    if batch.iter().any(|item| super::ends_share(&item["event"], &share_id)) {
+                        return;
+                    }
+                }
+                () = &mut expiry => return,
+                _ = heartbeat.tick() => {
+                    if tx.send(Bytes::from_static(b": ping\n\n")).await.is_err() {
+                        return;
+                    }
+                }
+                _ = recheck.tick() => {
+                    if super::authorize(&state, &session, false).await.is_err() {
+                        return;
+                    }
+                }
+                () = tx.closed() => return,
             }
-        })
-        .collect();
-    let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
-    let name: String = collapsed.chars().take(120).collect();
-    let name = name.trim();
-    format!("{}.html", if name.is_empty() { "Page" } else { name })
+        }
+    });
+    event_stream(rx)
 }
 
 /// `downloadContentDisposition`.
@@ -653,21 +780,18 @@ async fn render(State(state): State<SharedState>, request: Request) -> Response 
         return bad_request();
     };
     match super::render(&state, &session, &item_id).await {
-        Ok((path, title)) => file_response(
+        Ok(path) => file_response(
             &path,
             &[
                 ("content-type", "text/html; charset=utf-8".into()),
                 ("cache-control", "no-store".into()),
                 ("x-content-type-options", "nosniff".into()),
+                // The asset route's sandbox: the page gets an opaque origin, so its scripts
+                // cannot act as the guest.
                 (
-                    "content-disposition",
-                    download_disposition(&html_render_file_name(&title)).replacen(
-                        "attachment",
-                        "inline",
-                        1,
-                    ),
+                    "content-security-policy",
+                    "sandbox allow-scripts allow-forms allow-popups allow-downloads".into(),
                 ),
-                ("content-security-policy", FILE_CSP.into()),
             ],
         ),
         Err(error) => error_response(error),

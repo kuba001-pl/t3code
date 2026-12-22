@@ -8,6 +8,8 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -21,26 +23,53 @@ use serde_json::{Value, json};
 use t3_client::{CallError, StreamEvent};
 
 use crate::bridge::{self, Pump};
-use crate::device_frame;
+use crate::device_phone;
 use crate::device_stream::{self, DeviceStream, Phase, Status};
-use crate::session::{Selection, Session};
+use crate::session::Session;
 use crate::theme::{RADIUS, RADIUS_XL, Theme};
-use crate::ui::{ButtonKind, button, icon, theme};
+use crate::ui::{ButtonKind, button, icon, theme, tip};
+
+#[path = "device_tools.rs"]
+mod tools;
+
+/// What the panel asks of its host.
+pub enum DevicePanelEvent {
+    /// Float the device over a thread's chat; `closes` also closes the panel (`floatActive`).
+    Float {
+        thread: String,
+        device: Device,
+        closes: bool,
+    },
+    /// Show the Device tab of a thread (`openDevice(..., automatic)`).
+    Reveal(String),
+    /// The shown device was closed or powered off: its tab goes (`closeSurface`).
+    Closed(String),
+    /// The surface is open but devices are off: "Set up devices" takes its place.
+    NeedsSetup,
+}
+
+impl gpui_kit::EventEmitter<DevicePanelEvent> for DevicePanel {}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlatformAvailability {
     pub platform: String,
     pub available: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Host {
     pub id: String,
+    #[serde(default)]
+    pub kind: String,
     pub label: String,
     #[serde(default)]
     pub platforms: Vec<PlatformAvailability>,
+    #[serde(default)]
+    pub agent_device_installed: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -67,7 +96,7 @@ pub struct DeviceSession {
     pub device_id: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceState {
     pub host_status: String,
@@ -83,6 +112,10 @@ pub struct DeviceState {
     pub booting_devices: Vec<Device>,
     #[serde(default)]
     pub host_statuses: HashMap<String, Value>,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default)]
+    pub agent_access_enabled: bool,
 }
 
 /// The rail's open menu.
@@ -124,16 +157,41 @@ pub struct DevicePanel {
     workspace_error: Option<SharedString>,
     stopping: HashSet<String>,
     capturing: bool,
-    /// The shown device's `DeviceDetail.settings`, by device id (`useDeviceControls`).
+    /// The shown device's `DeviceDetail`, by device id (`useDeviceControls`).
     detail: Option<(String, Value)>,
     /// A device action is running; the controls wait for it to settle.
     acting: bool,
     menu: Option<RailMenu>,
+    /// The menu a press outside just closed.
+    menu_closed: Option<(RailMenu, Instant)>,
     pointer_down: bool,
     focus: FocusHandle,
     view_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The stream's status and input state when the panel last re-rendered for them.
+    stream_seen: Option<(Status, bool)>,
+    /// "Set up devices" is open and reads the state.
+    setup: bool,
+    /// A device floats over some thread's chat.
+    pub floating: bool,
     /// The device shown in the 3D view; the others show flat (`DeviceStreamView`'s presentation).
     phone_view: Option<String>,
+    /// The 3D viewer while the 3D view shows.
+    phone: Option<device_phone::PhoneView>,
+    phone_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The screen area's window origin, for overlays placed from painted bounds.
+    host_origin: Rc<Cell<gpui_kit::Point<Pixels>>>,
+    /// The panel's width, for the tools panel's `@[700px]` layout.
+    workspace_width: Rc<Cell<f32>>,
+    /// The last screenshot failure (`screenshotError`); device-control failures are
+    /// `workspace_error`.
+    screenshot_error: Option<SharedString>,
+    /// The Device tools panel (`toolsOpen`).
+    tools_open: bool,
+    tools: tools::ToolsState,
+    /// "Overlay element frames" (`axOverlay`) and the frames last read.
+    ax_overlay: bool,
+    ax_elements: Rc<Vec<tools::AxElement>>,
+    ax_task: Option<Task<()>>,
     _pump: Option<Pump>,
     state_task: Option<Task<()>>,
     tasks: Vec<Task<()>>,
@@ -218,11 +276,7 @@ pub(crate) fn error_message(error: &CallError) -> SharedString {
 impl DevicePanel {
     pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
         // A thread switch changes the shown device: the stream (and input) follow it.
-        cx.observe(&session, |this, _, cx| {
-            this.sync_stream(cx);
-            cx.notify();
-        })
-        .detach();
+        cx.observe(&session, |this, _, cx| this.sync(cx)).detach();
         Self {
             session,
             visible: false,
@@ -241,21 +295,33 @@ impl DevicePanel {
             detail: None,
             acting: false,
             menu: None,
+            menu_closed: None,
             pointer_down: false,
             focus: cx.focus_handle(),
             view_bounds: Rc::new(Cell::new(Bounds::default())),
+            stream_seen: None,
+            setup: false,
+            floating: false,
             phone_view: None,
+            phone: None,
+            phone_bounds: Rc::new(Cell::new(Bounds::default())),
+            host_origin: Rc::new(Cell::new(gpui_kit::Point::default())),
+            workspace_width: Rc::new(Cell::new(0.)),
+            screenshot_error: None,
+            tools_open: false,
+            tools: tools::ToolsState::default(),
+            ax_overlay: false,
+            ax_elements: Rc::new(Vec::new()),
+            ax_task: None,
             _pump: None,
             state_task: None,
             tasks: Vec::new(),
         }
     }
 
+    /// The thread the panel belongs to; a draft's thread id before its first send.
     fn thread_id(&self, cx: &App) -> Option<String> {
-        match &self.session.read(cx).selection {
-            Selection::Thread(id) => Some(id.clone()),
-            _ => None,
-        }
+        self.session.read(cx).surface_thread_id()
     }
 
     /// Shows the Device surface (the right panel's active tab) or hides it. Hidden, it holds
@@ -271,18 +337,89 @@ impl DevicePanel {
         self.active_device(cx).map(|device| device.name.into())
     }
 
+    /// The tab's icon: the shown device's platform.
+    pub fn platform_icon(&self, cx: &App) -> &'static str {
+        match self.active_device(cx).as_ref().map(|d| d.platform.as_str()) {
+            Some("android") => "android",
+            Some("ios") => "apple",
+            _ => "smartphone",
+        }
+    }
+
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let wanted = self.visible && self.surface;
-        if !wanted {
+        let shown = self.visible && self.surface;
+        if !shown {
+            self.drop_stream(cx);
+            self.sync_phone(cx);
+            self.ax_task = None;
+        }
+        if !shown && !self.watches(cx) {
             self._pump = None;
             self.state_task = None;
-            self.drop_stream(cx);
             cx.notify();
             return;
         }
         if self._pump.is_none() {
             self.subscribe(cx);
         }
+        self.sync_stream(cx);
+        cx.notify();
+    }
+
+    /// Hidden, device state is still read while a device floats or an agent can open one
+    /// (`shouldWatchEnvironmentDevices`).
+    fn watches(&self, cx: &App) -> bool {
+        let session = self.session.read(cx);
+        let on = |key: &str| session.server_settings[key] == Value::Bool(true);
+        session.client().is_some()
+            && (self.setup
+                || self.floating
+                || on("enableDeviceSupport") && on("enableAgentDeviceAccess"))
+    }
+
+    pub fn set_setup(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.setup = open;
+        self.sync(cx);
+    }
+
+    pub fn state(&self) -> Option<&DeviceState> {
+        self.state.as_ref()
+    }
+
+    pub fn needs_setup(&self, cx: &App) -> bool {
+        crate::device_setup::needed(self.state(), &self.session.read(cx).server_settings)
+    }
+
+    pub fn set_floating(&mut self, floating: bool, cx: &mut Context<Self>) {
+        self.floating = floating;
+        self.sync(cx);
+    }
+
+    /// The thread's session for the device is live, or no state has been read yet.
+    pub fn session_live(&self, thread: &str, device: &str) -> bool {
+        self.state.as_ref().is_none_or(|state| {
+            state
+                .sessions
+                .iter()
+                .any(|s| s.thread_id == thread && s.device_id == device)
+        })
+    }
+
+    pub fn host_label(&self, device: &Device) -> String {
+        self.state
+            .as_ref()
+            .and_then(|s| s.hosts.iter().find(|h| h.id == device.host_id))
+            .map_or("Device host".to_owned(), |h| h.label.clone())
+    }
+
+    /// The shown thread and the device its panel shows.
+    pub fn shown_device(&self, cx: &App) -> Option<(String, Device)> {
+        Some((self.thread_id(cx)?, self.active_device(cx)?))
+    }
+
+    /// Picks the device the shown thread's panel shows.
+    pub fn choose(&mut self, device: String, cx: &mut Context<Self>) {
+        self.set_active(Some(device), cx);
         self.sync_stream(cx);
         cx.notify();
     }
@@ -309,6 +446,9 @@ impl DevicePanel {
                             Ok(StreamEvent::Item(state)) => {
                                 this.show_agent_opened(&state, cx);
                                 this.state = Some(state);
+                                if this.visible && this.surface && this.needs_setup(cx) {
+                                    cx.emit(DevicePanelEvent::NeedsSetup);
+                                }
                                 this.load_error = None;
                             }
                             Ok(StreamEvent::Resubscribed) => {}
@@ -336,12 +476,18 @@ impl DevicePanel {
             .collect();
         let previous = self.seen_sessions.replace(now.clone());
         let Some(previous) = previous else { return };
-        let current = self.thread_id(cx);
-        for (thread, device) in agent_opened(&previous, &now, &self.user_opens) {
-            if current.as_ref() == Some(&thread) {
-                self.surface = true;
+        let floats = auto_floats(cx);
+        for (thread, id) in agent_opened(&previous, &now, &self.user_opens) {
+            self.active.insert(thread.clone(), id.clone());
+            let device = state.devices.iter().find(|d| d.id == id).cloned();
+            match device.filter(|_| floats) {
+                Some(device) => cx.emit(DevicePanelEvent::Float {
+                    thread,
+                    device,
+                    closes: false,
+                }),
+                None => cx.emit(DevicePanelEvent::Reveal(thread)),
             }
-            self.active.insert(thread, device);
         }
     }
 
@@ -360,9 +506,6 @@ impl DevicePanel {
         };
     }
 
-    /// Runs the stream of the device shown now and nothing else: a different device (a thread
-    /// switch, another device opened) replaces the stream, so frames and input never reach the
-    /// device that was shown before. Errors and settings of the old device go with it.
     /// Ends the stream and frees its last frame's texture: the GPU atlas keeps an image until
     /// it is dropped explicitly, and the stream swaps frames with `drop_image` only while it runs.
     fn drop_stream(&mut self, cx: &mut Context<Self>) {
@@ -373,6 +516,9 @@ impl DevicePanel {
         }
     }
 
+    /// Runs the stream of the device shown now and nothing else: a different device (a thread
+    /// switch, another device opened) replaces the stream, so frames and input never reach the
+    /// device that was shown before. Errors and settings of the old device go with it.
     fn sync_stream(&mut self, cx: &mut Context<Self>) {
         let wanted = self
             .visible
@@ -390,7 +536,10 @@ impl DevicePanel {
         }
         self.detail = None;
         self.menu = None;
+        self.screenshot_error = None;
+        self.stream_seen = None;
         self.drop_stream(cx);
+        self.sync_phone(cx);
         let Some(id) = wanted else {
             eprintln!("device: stream stopped");
             return;
@@ -400,7 +549,25 @@ impl DevicePanel {
         };
         eprintln!("device: stream -> {id}");
         let stream = cx.new(|cx| DeviceStream::new(base, token, id.clone(), cx));
-        cx.observe(&stream, |_, _, cx| cx.notify()).detach();
+        cx.observe(&stream, |this, stream, cx| {
+            let stream = stream.read(cx);
+            let screen = stream.screen;
+            let shown = (stream.status.clone(), stream.input_connected);
+            // In 3D a new frame only re-composes the phone; the panel re-renders for the rest.
+            let changed = this.stream_seen.replace(shown.clone()) != Some(shown);
+            if let Some(device) = this.active_device(cx)
+                && let Some(phone) = this.phone.as_mut()
+            {
+                phone.set_screen(&device.platform, &device.name, screen);
+                this.render_phone(cx);
+                this.compose_phone(cx);
+            }
+            if changed || this.phone.is_none() {
+                this.sync_phone(cx);
+                cx.notify();
+            }
+        })
+        .detach();
         self.stream = Some((id.clone(), stream));
         self.load_detail(&id, cx);
     }
@@ -417,7 +584,7 @@ impl DevicePanel {
             if let Some(Ok(detail)) = call.await {
                 let _ = this.update(cx, |this, cx| {
                     if this.stream.as_ref().is_some_and(|(shown, _)| *shown == id) {
-                        this.detail = Some((id, settings_of(&detail)));
+                        this.detail = Some((id, detail));
                         cx.notify();
                     }
                 });
@@ -451,9 +618,10 @@ impl DevicePanel {
             let result = call.await;
             let _ = this.update(cx, |this, cx| {
                 this.acting = false;
+                this.action_settled(matches!(result, Some(Ok(_))));
                 if this.detail.as_ref().is_some_and(|(shown, _)| *shown == id) {
                     match result {
-                        Some(Ok(detail)) => this.detail = Some((id, settings_of(&detail))),
+                        Some(Ok(detail)) => this.detail = Some((id, detail)),
                         Some(Err(error)) => this.workspace_error = Some(error_message(&error)),
                         None => {}
                     }
@@ -484,15 +652,16 @@ impl DevicePanel {
         }));
     }
 
-    /// Opens (booting if needed) a device for this thread and shows it.
     /// The rail's 3D view / Flat view for the shown device.
     pub fn set_phone_view(&mut self, phone: bool, cx: &mut Context<Self>) {
         self.phone_view = phone
             .then(|| self.active_device(cx).map(|d| d.id))
             .flatten();
+        self.sync_phone(cx);
         cx.notify();
     }
 
+    /// Opens (booting if needed) a device for this thread and shows it.
     pub fn open_device(&mut self, device_id: &str, cx: &mut Context<Self>) {
         let Some(thread) = self.thread_id(cx) else {
             self.error = Some("Devices are only available from a thread.".into());
@@ -592,10 +761,13 @@ impl DevicePanel {
             cx.notify();
             return;
         };
-        self.set_active(None, cx);
-        self.sync_stream(cx);
-        cx.notify();
         if !power_off {
+            self.set_active(None, cx);
+            self.sync_stream(cx);
+            if let Some(thread) = self.thread_id(cx) {
+                cx.emit(DevicePanelEvent::Closed(thread));
+            }
+            cx.notify();
             return;
         }
         let (Some(thread), Some(client)) =
@@ -606,12 +778,19 @@ impl DevicePanel {
         let input = json!({"threadId": thread, "hostId": device.host_id, "deviceId": device.id, "shutdown": true});
         let call = bridge::spawn(async move { client.call::<Value>("device.close", input).await });
         self.tasks.push(cx.spawn(async move |this, cx| {
-            if let Some(Err(error)) = call.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.error = Some(error_message(&error));
-                    cx.notify();
-                });
-            }
+            let result = call.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Some(Ok(_)) => {
+                        this.active.remove(&thread);
+                        this.sync_stream(cx);
+                        cx.emit(DevicePanelEvent::Closed(thread));
+                    }
+                    Some(Err(error)) => this.error = Some(error_message(&error)),
+                    None => {}
+                }
+                cx.notify();
+            });
         }));
     }
 
@@ -662,7 +841,7 @@ impl DevicePanel {
             return;
         };
         self.capturing = true;
-        self.workspace_error = None;
+        self.screenshot_error = None;
         cx.notify();
         let url = base.join(&format!(
             "{}/serve-{}/api/screenshot?device={}",
@@ -711,7 +890,7 @@ impl DevicePanel {
                     Some(Err(error)) => {
                         eprintln!("device: screenshot of {captured} failed: {error}");
                         if this.active_device(cx).is_some_and(|d| d.id == captured) {
-                            this.workspace_error =
+                            this.screenshot_error =
                                 Some("Screenshot capture failed. Try again.".into());
                         }
                         None
@@ -739,34 +918,81 @@ impl DevicePanel {
     }
 
     /// Maps a window position into the shown frame, as normalized 0..1 coordinates.
+    /// Under a failed stream's message (`session.reconnect()`).
+    fn reconnect_button(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        crate::settings::widgets::outline_button(
+            "device-reconnect",
+            None,
+            "Reconnect",
+            false,
+            theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.drop_stream(cx);
+            this.sync_stream(cx);
+            cx.notify();
+        }))
+    }
+
     fn normalized(&self, position: gpui_kit::Point<Pixels>, cx: &App) -> Option<(f32, f32)> {
         self.stream()?.read(cx).image.as_ref()?;
-        let fitted = self.view_bounds.get();
-        if fitted.size.width <= px(0.) || fitted.size.height <= px(0.) {
-            return None;
+        screen_point(self.view_bounds.get(), position)
+    }
+
+    /// Follows a press over the whole window until its release (`setPointerCapture`).
+    fn capture(&self, active: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let entity = cx.entity().downgrade();
+        canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                if !active {
+                    return;
+                }
+                let moved = entity.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase.capture() {
+                        let _ = moved.update(cx, |this, cx| {
+                            if event.pressed_button == Some(MouseButton::Left) {
+                                this.pointer_moved(event.position, cx);
+                            } else {
+                                // A release this window never saw.
+                                this.pointer_released(event.position, cx);
+                            }
+                        });
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase.capture() && event.button == MouseButton::Left {
+                        let _ =
+                            entity.update(cx, |this, cx| this.pointer_released(event.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    fn pointer_moved(&mut self, position: gpui_kit::Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.pointer_down {
+            self.phone_move(position, cx);
+        } else if let Some((x, y)) = self.normalized(position, cx) {
+            self.touch(Phase::Move, x, y, cx);
         }
-        let x = f32::from(position.x - fitted.origin.x) / f32::from(fitted.size.width);
-        let y = f32::from(position.y - fitted.origin.y) / f32::from(fitted.size.height);
-        ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
+    }
+
+    fn pointer_released(&mut self, position: gpui_kit::Point<Pixels>, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.pointer_down) {
+            self.phone_up(position, cx);
+        } else if let Some((x, y)) = self.normalized(position, cx) {
+            self.touch(Phase::End, x, y, cx);
+        }
+        cx.notify();
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let keystroke = &event.keystroke;
-        if keystroke.modifiers.control || keystroke.modifiers.platform || keystroke.modifiers.alt {
-            return;
-        }
-        let Some(stream) = self.stream() else { return };
-        let stream = stream.read(cx);
-        if let Some(usage) = device_stream::hid_usage_for_key(&keystroke.key) {
-            send_key(stream, usage, false);
-            return;
-        }
-        let typed = keystroke.key_char.as_deref().unwrap_or(&keystroke.key);
-        let mut chars = typed.chars();
-        if let (Some(c), None) = (chars.next(), chars.next())
-            && let Some((usage, shift)) = device_stream::hid_usage_for_char(c)
-        {
-            send_key(stream, usage, shift);
+        if let Some(stream) = self.stream() {
+            send_keystroke(&stream.clone(), event, cx);
         }
     }
 }
@@ -826,7 +1052,7 @@ fn screen_rect(
 /// With `T3_DEVICE_TRACE` set, logs each newly painted frame: the delay from the device
 /// publishing it to this paint, and whether it paints texel for pixel.
 fn trace_paint(
-    image: &std::sync::Arc<gpui_kit::RenderImage>,
+    image: &Arc<gpui_kit::RenderImage>,
     published_ns: u64,
     place: Bounds<Pixels>,
     scale: f32,
@@ -877,6 +1103,86 @@ fn native_rect(
     ))
 }
 
+/// Where in a drawn screen a window position falls, clamped to its edges (`normalizedPoint`).
+pub fn screen_point(
+    screen: Bounds<Pixels>,
+    position: gpui_kit::Point<Pixels>,
+) -> Option<(f32, f32)> {
+    let (w, h) = (f32::from(screen.size.width), f32::from(screen.size.height));
+    (w > 0. && h > 0.).then(|| {
+        (
+            (f32::from(position.x - screen.origin.x) / w).clamp(0., 1.),
+            (f32::from(position.y - screen.origin.y) / h).clamp(0., 1.),
+        )
+    })
+}
+
+/// "Auto-show floating preview" (`browserAutoShowFloatingPreview`), on unless turned off.
+pub fn auto_floats(cx: &mut App) -> bool {
+    crate::settings::store::client_value("browserAutoShowFloatingPreview", cx) != Value::Bool(false)
+}
+
+pub fn input_notice(detail: Option<&SharedString>) -> String {
+    match detail {
+        Some(detail) => format!("Input disconnected ({detail}), reconnecting…"),
+        None => "Input disconnected, reconnecting…".into(),
+    }
+}
+
+/// A line over the bottom of the device screen.
+pub fn notice_pill(text: String, theme: &Theme) -> gpui_kit::Div {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .flex()
+        .justify_center()
+        .p(px(8.))
+        .child(
+            div()
+                .rounded(px(6.))
+                .bg(theme.background.opacity(0.85))
+                .px(px(8.))
+                .py_1()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(text),
+        )
+}
+
+/// A key typed on the device screen: pasted text, a named key or a character.
+pub fn send_keystroke(stream: &Entity<DeviceStream>, event: &KeyDownEvent, cx: &mut App) {
+    let keystroke = &event.keystroke;
+    if (keystroke.modifiers.control || keystroke.modifiers.platform) && keystroke.key == "v" {
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        let stream = stream.read(cx);
+        for (usage, shift) in text
+            .iter()
+            .flat_map(|text| text.chars())
+            .filter_map(device_stream::hid_usage_for_char)
+        {
+            send_key(stream, usage, shift);
+        }
+        return;
+    }
+    let stream = stream.read(cx);
+    if keystroke.modifiers.control || keystroke.modifiers.platform || keystroke.modifiers.alt {
+        return;
+    }
+    if let Some(usage) = device_stream::hid_usage_for_key(&keystroke.key) {
+        send_key(stream, usage, false);
+        return;
+    }
+    let typed = keystroke.key_char.as_deref().unwrap_or(&keystroke.key);
+    let mut chars = typed.chars();
+    if let (Some(c), None) = (chars.next(), chars.next())
+        && let Some((usage, shift)) = device_stream::hid_usage_for_char(c)
+    {
+        send_key(stream, usage, shift);
+    }
+}
+
 fn send_key(stream: &DeviceStream, usage: u16, shift: bool) {
     if shift {
         stream.key(0xe1, true);
@@ -905,10 +1211,6 @@ fn download_stem(name: &str) -> String {
         .collect()
 }
 
-fn settings_of(detail: &Value) -> Value {
-    detail.get("settings").cloned().unwrap_or_default()
-}
-
 fn group_title(platform: &str, physical: bool) -> &'static str {
     match (platform, physical) {
         ("ios", true) => "iOS Devices",
@@ -935,7 +1237,7 @@ fn icon_button(
         .justify_center()
         .size(px(28.))
         .rounded(RADIUS)
-        .when(disabled, |b| b.opacity(0.5))
+        .when(disabled, |b| b.opacity(0.64))
         .when(!disabled, |b| {
             b.cursor_pointer().hover(move |style| style.bg(hover))
         })
@@ -943,12 +1245,13 @@ fn icon_button(
 }
 
 /// `DeviceLoadingView.tsx`, with a still glyph where the web spins (nothing repaints on idle).
-fn loading_view(
+pub fn loading_view(
     name: &str,
     description: &str,
     stage_two: bool,
     message: &str,
     error: bool,
+    action: Option<AnyElement>,
     theme: &Theme,
 ) -> gpui_kit::Div {
     let bar = |on: bool| {
@@ -1012,11 +1315,7 @@ fn loading_view(
                         .items_center()
                         .gap_2()
                         .text_xs()
-                        .text_color(if error {
-                            theme.error_foreground
-                        } else {
-                            theme.muted_foreground
-                        })
+                        .text_color(theme.muted_foreground)
                         .when(!error, |d| {
                             d.child(icon("circle-dashed", px(12.), theme.muted_foreground))
                         })
@@ -1031,7 +1330,8 @@ fn loading_view(
                             .child(bar(true))
                             .child(bar(stage_two)),
                     )
-                }),
+                })
+                .children(action),
         )
 }
 
@@ -1319,10 +1619,9 @@ impl DevicePanel {
             .into_any_element()
     }
 
-    /// `DeviceControlsRail.tsx` for this server's local host: Home, Android's Back, Recents and
-    /// Rotate menu, appearance, text size, Save screenshot and the More menu. Not here: the
-    /// Device tools panel, Float device over chat, the 3D/flat views and iOS rotation (x86sim
-    /// cannot rotate).
+    /// `DeviceControlsRail.tsx` for this server's local host (`runsHostCommands`): Home, Android's
+    /// Back, Recents and Rotate menu or iOS's Rotate, appearance, text size, Device tools, Save
+    /// screenshot, the More menu, and the 3D / Flat / Magic Keyboard / Restore 3D view toggles.
     fn rail(&self, device: &Device, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let stream = self.stream().map(|s| s.read(cx));
         let input = stream.is_some_and(|s| s.input_connected);
@@ -1331,7 +1630,7 @@ impl DevicePanel {
             .detail
             .as_ref()
             .filter(|(id, _)| *id == device.id)
-            .map(|(_, settings)| settings.clone());
+            .map(|(_, detail)| detail.get("settings").cloned().unwrap_or_default());
         let controls_disabled = self.acting || settings.is_none();
         let setting = |key: &str| {
             settings
@@ -1342,10 +1641,18 @@ impl DevicePanel {
         };
         let appearance = setting("appearance");
         let text_size = setting("textSize");
-        let color = theme.foreground;
-        let rail_button = |id: &'static str, name: &str, enabled: bool| {
-            icon_button(id, name, color, !enabled, theme)
+        let color = theme.muted_foreground;
+        let rail_button = |id: &'static str, name: &str, label: &str, enabled: bool| {
+            icon_button(id, name, color, !enabled, theme).tooltip(tip(label.to_owned()))
         };
+        // `variant="secondary"` while pressed.
+        let rail_toggle =
+            |id: &'static str, name: &str, label: &str, enabled: bool, pressed: bool| {
+                let ink = if pressed { theme.foreground } else { color };
+                icon_button(id, name, ink, !enabled, theme)
+                    .when(pressed, |b| b.bg(theme.accent))
+                    .tooltip(tip(label.to_owned()))
+            };
         let divider = || {
             div()
                 .my_1()
@@ -1355,10 +1662,10 @@ impl DevicePanel {
                 .bg(theme.border.opacity(0.7))
         };
         let item = |id: SharedString, glyph: Option<&str>, label: &str, destructive: bool| {
-            let color = if destructive {
-                theme.error_foreground
+            let (color, ink) = if destructive {
+                (theme.error_foreground, theme.error_foreground)
             } else {
-                theme.foreground
+                (theme.foreground, theme.muted_foreground)
             };
             let hover = theme.accent;
             div()
@@ -1366,65 +1673,90 @@ impl DevicePanel {
                 .flex()
                 .items_center()
                 .gap_2()
-                .h(px(32.))
+                .h(px(28.))
                 .px(px(8.))
-                .rounded(RADIUS)
+                .rounded(px(6.))
                 .text_sm()
+                .line_height(px(20.))
                 .text_color(color)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .children(glyph.map(|glyph| icon(glyph, px(16.), color)))
-                .child(div().flex_1().child(label.to_owned()))
+                .children(glyph.map(|glyph| {
+                    icon(glyph, px(16.), ink.opacity(0.8))
+                        .ml(px(-2.))
+                        .mr(px(-2.))
+                }))
+                .child(div().flex_1().whitespace_nowrap().child(label.to_owned()))
         };
-        // `MenuPopup side="left"`: beside its trigger, painted over the screen.
-        let popup = |align_end: bool| {
-            div()
-                .absolute()
-                .right(px(36.))
-                .when(align_end, Styled::bottom_0)
-                .when(!align_end, Styled::top_0)
+        let popup = || {
+            crate::ui::popup(theme)
                 .flex()
                 .flex_col()
+                .min_w(px(160.))
                 .p_1()
-                .rounded(RADIUS)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.popover)
-                .shadow_md()
+                .occlude()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.menu_closed = this.menu.take().map(|menu| (menu, Instant::now()));
+                    cx.notify();
+                }))
+        };
+        // `MenuPopup side="left"`: 4px beside its trigger, centred on it or ending with it.
+        let beside = |menu: gpui_kit::Div, rows: Option<u8>| {
+            div()
+                .absolute()
+                .right(px(32.))
+                .map(|place| match rows {
+                    Some(rows) => place.top(px(9. - 14. * f32::from(rows))),
+                    None => place.bottom_0(),
+                })
+                .child(menu)
         };
         let open = self.menu;
-        let menu_trigger = |id: &'static str, glyph: &str, menu: RailMenu, enabled: bool| {
-            rail_button(id, glyph, enabled)
-                .when(open == Some(menu), |b| b.bg(theme.accent))
-                .when(enabled, |b| {
-                    b.on_click(cx.listener(move |this, _, _, cx| {
-                        this.menu = if this.menu == Some(menu) {
-                            None
-                        } else {
-                            Some(menu)
-                        };
-                        cx.notify();
-                    }))
-                })
-        };
+        let menu_trigger =
+            |id: &'static str, glyph: &str, label: &str, menu: RailMenu, enabled: bool| {
+                icon_button(id, glyph, color, !enabled, theme)
+                    .when(open == Some(menu), |b| b.bg(theme.accent))
+                    .when(open != Some(menu), |b| b.tooltip(tip(label.to_owned())))
+                    .when(enabled, |b| {
+                        b.on_click(cx.listener(move |this, _, _, cx| {
+                            // The press that closed the menu was on its own trigger.
+                            let closed = this.menu_closed.take().is_some_and(|(open, at)| {
+                                open == menu && at.elapsed() < Duration::from_millis(400)
+                            });
+                            this.menu = if closed || this.menu == Some(menu) {
+                                None
+                            } else {
+                                Some(menu)
+                            };
+                            cx.notify();
+                        }))
+                    })
+            };
         let mut pill = div()
             .flex()
             .flex_col()
+            .flex_none()
             .items_center()
             .gap_1()
             .p(px(8.))
             .rounded_full()
             .border_1()
             .border_color(theme.border.opacity(0.5))
-            .bg(theme.background.opacity(0.8))
+            // Opaque: GPUI paints the shadow under the box, which CSS clips away.
+            .bg(theme.background)
+            .shadow_sm()
+            .map(crate::ui::css_blur)
             .child(
-                rail_button("rail-home", "house", input)
+                rail_button("rail-home", "house", "Home", input)
                     .on_click(cx.listener(|this, _, _, cx| this.press("home", cx))),
             );
+        let keyboard_attached = self
+            .phone
+            .as_ref()
+            .is_some_and(|p| p.device_id == device.id && p.keyboard);
         if device.platform == "android" {
             let rotate = (open == Some(RailMenu::Rotate)).then(|| {
-                popup(false)
-                    .min_w(px(128.))
+                popup()
                     .child(
                         item("rotate-portrait".into(), None, "Portrait", false).on_click(
                             cx.listener(|this, _, _, cx| {
@@ -1448,11 +1780,11 @@ impl DevicePanel {
             });
             pill = pill
                 .child(
-                    rail_button("rail-back", "chevron-left", input)
+                    rail_button("rail-back", "chevron-left", "Back", input)
                         .on_click(cx.listener(|this, _, _, cx| this.press("back", cx))),
                 )
                 .child(
-                    rail_button("rail-recents", "square", input)
+                    rail_button("rail-recents", "square", "Recents", input)
                         .on_click(cx.listener(|this, _, _, cx| this.press("app_switcher", cx))),
                 )
                 .child(
@@ -1461,15 +1793,25 @@ impl DevicePanel {
                         .child(menu_trigger(
                             "rail-rotate",
                             "rotate-ccw",
+                            "Rotate device",
                             RailMenu::Rotate,
                             !controls_disabled,
                         ))
-                        .children(rotate),
+                        .children(rotate.map(|menu| beside(menu, Some(2)))),
                 );
+        } else {
+            // `handle.rotate()`: the next of serve-sim's four orientations.
+            let enabled = input && !keyboard_attached;
+            pill = pill.child(
+                rail_button("rail-rotate", "rotate-ccw", "Rotate device", enabled)
+                    .when(enabled, |b| {
+                        b.on_click(cx.listener(|this, _, _, cx| this.rotate_ios(cx)))
+                    }),
+            );
         }
         let next_dark = appearance.as_deref() != Some("dark");
         let sizes = (open == Some(RailMenu::TextSize)).then(|| {
-            let mut menu = popup(false).min_w(px(160.));
+            let mut menu = popup();
             for (value, label) in TEXT_SIZES {
                 let checked = text_size.as_deref() == Some(value);
                 menu = menu.child(
@@ -1486,18 +1828,27 @@ impl DevicePanel {
             menu
         });
         let more = (open == Some(RailMenu::More)).then(|| {
-            popup(true)
-                .min_w(px(200.))
+            popup()
+                .child(
+                    item(
+                        "menu-float".into(),
+                        Some("picture-in-picture-2"),
+                        "Float device over chat",
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.float_active(cx))),
+                )
                 .child(
                     item("menu-close".into(), Some("x"), "Close device panel", false)
                         .on_click(cx.listener(|this, _, _, cx| this.close_device(false, cx))),
                 )
-                .child(div().my_1().h(px(1.)).bg(theme.border))
+                .child(div().my_1().mx_2().h(px(1.)).bg(theme.border))
                 .child(
                     item("menu-power".into(), Some("power"), "Power off device", true)
                         .on_click(cx.listener(|this, _, _, cx| this.close_device(true, cx))),
                 )
         });
+        let appearance_enabled = !controls_disabled && appearance.is_some();
         pill = pill
             .child(divider())
             .child(
@@ -1508,9 +1859,14 @@ impl DevicePanel {
                     } else {
                         "moon"
                     },
-                    !controls_disabled && appearance.is_some(),
+                    if next_dark {
+                        "Switch device to dark mode"
+                    } else {
+                        "Switch device to light mode"
+                    },
+                    appearance_enabled,
                 )
-                .when(!controls_disabled && appearance.is_some(), |b| {
+                .when(appearance_enabled, |b| {
                     b.on_click(cx.listener(move |this, _, _, cx| {
                         let value = if next_dark { "dark" } else { "light" };
                         this.act(json!({"type": "setAppearance", "value": value}), cx);
@@ -1523,60 +1879,112 @@ impl DevicePanel {
                     .child(menu_trigger(
                         "rail-text-size",
                         "type",
+                        "Device text size",
                         RailMenu::TextSize,
                         !controls_disabled && text_size.is_some(),
                     ))
-                    .children(sizes),
+                    .children(sizes.map(|menu| beside(menu, Some(4)))),
             )
             .child(
-                rail_button("rail-screenshot", "camera", streaming && !self.capturing)
-                    .on_click(cx.listener(|this, _, _, cx| this.screenshot(cx))),
+                rail_toggle(
+                    "rail-tools",
+                    "sliders-horizontal",
+                    "Device tools",
+                    true,
+                    self.tools_open,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.tools_open = !this.tools_open;
+                    this.menu = None;
+                    cx.notify();
+                })),
+            )
+            .child(
+                rail_button(
+                    "rail-screenshot",
+                    "camera",
+                    if self.capturing {
+                        "Capturing screenshot"
+                    } else {
+                        "Save screenshot"
+                    },
+                    streaming && !self.capturing,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.screenshot(cx))),
             )
             .child(
                 div()
                     .relative()
-                    .child(menu_trigger("rail-more", "ellipsis", RailMenu::More, true))
-                    .children(more),
-            );
-        // The 3D / Flat toggle and, in 3D, "Restore 3D view" (`resetView`: back to portrait).
-        let phone = self.phone_view.as_deref() == Some(device.id.as_str());
-        let pressed = theme.accent;
-        let device_id = device.id.clone();
-        pill =
-            pill.child(divider())
-                .child(
-                    rail_button("rail-3d", "box", streaming)
-                        .when(phone, |b| b.bg(pressed))
-                        .when(streaming, |b| {
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.phone_view = Some(device_id.clone());
-                                cx.notify();
-                            }))
-                        }),
-                )
-                .child(
-                    rail_button("rail-flat", "smartphone", streaming)
-                        .when(!phone, |b| b.bg(pressed))
-                        .when(streaming, |b| {
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.phone_view = None;
-                                cx.notify();
-                            }))
-                        }),
-                )
-                .when(phone, |pill| {
-                    let landscape = stream.and_then(|s| s.screen).is_some_and(|(w, h)| w > h);
-                    pill.child(rail_button("rail-restore-3d", "maximize", true).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            if landscape {
-                                this.act(
-                                    json!({"type": "setOrientation", "value": "portrait"}),
-                                    cx,
-                                );
-                            }
-                        }),
+                    .child(menu_trigger(
+                        "rail-more",
+                        "ellipsis",
+                        "More device actions",
+                        RailMenu::More,
+                        true,
                     ))
-                });
+                    .children(more.map(|menu| beside(menu, None))),
+            );
+        let phone = self.phone_shown(device, cx);
+        let reason = self.phone_unavailable(device);
+        let three_d = streaming && reason.is_none();
+        let keyboard = phone
+            && t3_device3d::resolve_model(&device.platform, &device.name)
+                == Some(t3_device3d::ModelId::IpadPro13M5);
+        let device_id = device.id.clone();
+        pill = pill
+            .child(divider())
+            .child(
+                rail_toggle(
+                    "rail-3d",
+                    "box",
+                    reason.as_deref().unwrap_or("3D view"),
+                    three_d,
+                    phone,
+                )
+                .when(three_d, |b| {
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.phone_view = Some(device_id.clone());
+                        this.menu = None;
+                        this.sync_phone(cx);
+                        cx.notify();
+                    }))
+                }),
+            )
+            .child(
+                rail_toggle("rail-flat", "smartphone", "Flat view", streaming, !phone).when(
+                    streaming,
+                    |b| {
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            this.phone_view = None;
+                            this.menu = None;
+                            this.sync_phone(cx);
+                            cx.notify();
+                        }))
+                    },
+                ),
+            )
+            .when(keyboard, |pill| {
+                pill.child(
+                    rail_toggle(
+                        "rail-keyboard",
+                        "keyboard",
+                        if keyboard_attached {
+                            "Detach Magic Keyboard"
+                        } else {
+                            "Attach Magic Keyboard"
+                        },
+                        true,
+                        keyboard_attached,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_keyboard(cx))),
+                )
+            })
+            .when(phone, |pill| {
+                pill.child(
+                    rail_button("rail-restore-3d", "maximize", "Restore 3D view", true)
+                        .on_click(cx.listener(|this, _, _, cx| this.reset_view(cx))),
+                )
+            });
         div()
             .absolute()
             .top_0()
@@ -1587,9 +1995,406 @@ impl DevicePanel {
             .flex_col()
             .items_center()
             .justify_center()
+            .gap_2()
+            .py(px(12.))
             .pr(px(8.))
             .child(pill)
             .into_any_element()
+    }
+
+    /// The 3D view shows for this device (`showPhone`).
+    fn phone_shown(&self, device: &Device, cx: &App) -> bool {
+        self.phone_view.as_deref() == Some(device.id.as_str())
+            && self.visible
+            && self.phone_unavailable(device).is_none()
+            && self
+                .stream()
+                .is_some_and(|s| s.read(cx).status == Status::Streaming)
+    }
+
+    fn phone_unavailable(&self, device: &Device) -> Option<String> {
+        device_phone::unavailable(
+            t3_device3d::resolve_model(&device.platform, &device.name),
+            self.ax_overlay,
+        )
+    }
+
+    /// Keeps the 3D viewer in step with the shown device: made when 3D shows, dropped otherwise.
+    fn sync_phone(&mut self, cx: &mut Context<Self>) {
+        let shown = self
+            .active_device(cx)
+            .filter(|device| self.phone_shown(device, cx));
+        let Some(device) = shown else {
+            if let Some(phone) = self.phone.take()
+                && let Some(image) = phone.image
+            {
+                cx.drop_image(image, None);
+            }
+            return;
+        };
+        if self
+            .phone
+            .as_ref()
+            .is_some_and(|p| p.device_id == device.id)
+        {
+            return;
+        }
+        if let Some(image) = self.phone.take().and_then(|p| p.image) {
+            cx.drop_image(image, None);
+        }
+        let mut phone =
+            device_phone::PhoneView::new(device.id.clone(), &device.platform, &device.name);
+        let screen = self.stream().and_then(|s| s.read(cx).screen);
+        phone.set_screen(&device.platform, &device.name, screen);
+        let model = phone
+            .model
+            .filter(|m| *m != t3_device3d::ModelId::IphoneDuo);
+        let needs_load = model.is_some() && !phone.viewer.has_imported_model();
+        self.phone = Some(phone);
+        if needs_load {
+            let id = device.id.clone();
+            let load = cx.background_spawn(async move { device_phone::load(model) });
+            self.tasks.push(cx.spawn(async move |this, cx| {
+                let loaded = load.await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(phone) = this.phone.as_mut().filter(|p| p.device_id == id) {
+                        phone.viewer.set_model(loaded);
+                        this.render_phone(cx);
+                    }
+                });
+            }));
+        }
+        self.render_phone(cx);
+    }
+
+    /// Renders the phone off the UI thread when something changed; while a spring or gesture
+    /// runs, each finished render asks for the next, and the last one is sharp.
+    fn render_phone(&mut self, cx: &mut Context<Self>) {
+        let theme = theme(cx).clone();
+        let frame = self.stream().and_then(|s| s.read(cx).image.clone());
+        let Some(phone) = self.phone.as_mut() else {
+            return;
+        };
+        if !phone.wants_render() {
+            return;
+        }
+        let Some(job) = phone.job(theme.background, theme.foreground) else {
+            return;
+        };
+        phone.rendering = true;
+        let id = phone.device_id.clone();
+        let frame_id = frame.as_ref().map(|f| f.id);
+        let work = cx.background_spawn(async move {
+            let rendered = Arc::new(t3_device3d::render::render(&job));
+            let bgra = compose_with(&rendered, frame.as_deref());
+            (rendered, bgra)
+        });
+        self.tasks.retain(|task| !task.is_ready());
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let (rendered, bgra) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(phone) = this.phone.as_mut().filter(|p| p.device_id == id) else {
+                    return;
+                };
+                phone.rendering = false;
+                let image = bgra_image(bgra, rendered.width, rendered.height);
+                phone.rendered = Some(rendered);
+                phone.frame_id = frame_id;
+                if let Some(old) = std::mem::replace(&mut phone.image, image) {
+                    cx.drop_image(old, None);
+                }
+                cx.notify();
+                this.render_phone(cx);
+                this.compose_phone(cx);
+            });
+        }));
+    }
+
+    /// A new device frame on the rendered phone: only the screen pixels are drawn again.
+    fn compose_phone(&mut self, cx: &mut Context<Self>) {
+        let frame = self.stream().and_then(|s| s.read(cx).image.clone());
+        let Some(phone) = self.phone.as_mut() else {
+            return;
+        };
+        let (Some(rendered), Some(frame)) = (phone.rendered.clone(), frame) else {
+            return;
+        };
+        if phone.frame_id == Some(frame.id) || phone.rendering {
+            return;
+        }
+        if phone.composing {
+            phone.compose_again = true;
+            return;
+        }
+        phone.composing = true;
+        phone.frame_id = Some(frame.id);
+        let id = phone.device_id.clone();
+        let work = cx.background_spawn(async move {
+            let bgra = compose_with(&rendered, Some(&frame));
+            (bgra, rendered.width, rendered.height)
+        });
+        self.tasks.retain(|task| !task.is_ready());
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let (bgra, w, h) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(phone) = this.phone.as_mut().filter(|p| p.device_id == id) else {
+                    return;
+                };
+                phone.composing = false;
+                // A render that started meanwhile composes the newer frame itself.
+                if !phone.rendering
+                    && let Some(old) = std::mem::replace(&mut phone.image, bgra_image(bgra, w, h))
+                {
+                    cx.drop_image(old, None);
+                }
+                cx.notify();
+                if std::mem::take(&mut phone.compose_again) {
+                    this.compose_phone(cx);
+                }
+            });
+        }));
+    }
+
+    /// `resetView`: back to the rest pose, and an iPad with its keyboard turns landscape.
+    fn reset_view(&mut self, cx: &mut Context<Self>) {
+        let Some(device) = self.active_device(cx) else {
+            return;
+        };
+        let keyboard = self.phone.as_ref().is_some_and(|p| p.keyboard);
+        if device.platform == "ios" {
+            let landscape = self
+                .stream()
+                .and_then(|s| s.read(cx).screen)
+                .is_some_and(|(w, h)| w > h);
+            let wanted = if keyboard {
+                "landscape_right"
+            } else {
+                "portrait"
+            };
+            if landscape != keyboard
+                && let Some(stream) = self.stream()
+            {
+                stream.read(cx).orient(wanted);
+            }
+        }
+        if let Some(phone) = self.phone.as_mut() {
+            phone.viewer.reset_pose(t3_device3d::viewer::now());
+        }
+        self.render_phone(cx);
+    }
+
+    fn toggle_keyboard(&mut self, cx: &mut Context<Self>) {
+        let Some(phone) = self.phone.as_mut() else {
+            return;
+        };
+        phone.gesture = None;
+        phone.keyboard = !phone.keyboard;
+        if phone.keyboard
+            && let Some((_, stream)) = &self.stream
+            && stream.read(cx).screen.is_none_or(|(w, h)| w <= h)
+        {
+            stream.read(cx).orient("landscape_right");
+        }
+        let keyboard = phone.keyboard;
+        let model = device_phone::cached(None);
+        let id = phone.device_id.clone();
+        if !keyboard || model.is_some() {
+            phone.viewer.set_accessory(model.filter(|_| keyboard));
+            self.render_phone(cx);
+        } else {
+            let load = cx.background_spawn(async move { device_phone::load(None) });
+            self.tasks.push(cx.spawn(async move |this, cx| {
+                let loaded = load.await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(phone) = this
+                        .phone
+                        .as_mut()
+                        .filter(|p| p.device_id == id && p.keyboard)
+                    {
+                        phone.viewer.set_accessory(loaded);
+                        this.render_phone(cx);
+                    }
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    /// iOS `rotate`: serve-sim's next orientation after the current one.
+    fn rotate_ios(&mut self, cx: &mut Context<Self>) {
+        let Some(stream) = self.stream() else { return };
+        let stream = stream.read(cx);
+        let current = if stream.screen.is_some_and(|(w, h)| w > h) {
+            1
+        } else {
+            0
+        };
+        stream.orient(IOS_ORIENTATIONS[(current + 1) % IOS_ORIENTATIONS.len()]);
+    }
+
+    /// `floatActive`: the device moves to the mini player over the chat and the panel closes.
+    fn float_active(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some(device) = self.active_device(cx) else {
+            return;
+        };
+        if let Some(thread) = self.thread_id(cx) {
+            cx.emit(DevicePanelEvent::Float {
+                thread,
+                device,
+                closes: true,
+            });
+        }
+        cx.notify();
+    }
+
+    /// A view point (0..1 of the phone's canvas) for a window position.
+    fn phone_point(&self, position: gpui_kit::Point<Pixels>) -> Option<(f32, f32)> {
+        let b = self.phone_bounds.get();
+        if b.size.width <= px(0.) || b.size.height <= px(0.) {
+            return None;
+        }
+        Some((
+            f32::from(position.x - b.origin.x) / f32::from(b.size.width),
+            f32::from(position.y - b.origin.y) / f32::from(b.size.height),
+        ))
+    }
+
+    /// `interaction.begin`: on the screen it is a touch, elsewhere (or with Alt) it turns.
+    fn phone_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(point) = self.phone_point(event.position) else {
+            return;
+        };
+        let force_orbit = event.modifiers.alt;
+        let Some(phone) = self.phone.as_mut() else {
+            return;
+        };
+        if phone.gesture.is_some() {
+            return;
+        }
+        let now = t3_device3d::viewer::now();
+        let screen = (!force_orbit)
+            .then(|| phone.viewer.screen_point(point.0, point.1, false))
+            .flatten();
+        match screen {
+            Some(screen) => {
+                phone.gesture = Some(device_phone::Gesture::Touch(screen));
+                phone.viewer.set_interaction(true, false, now);
+                self.touch(Phase::Begin, screen.0, screen.1, cx);
+            }
+            None => {
+                phone.gesture = Some(device_phone::Gesture::Orbit(point));
+                phone.viewer.set_interaction(true, true, now);
+            }
+        }
+        self.render_phone(cx);
+    }
+
+    fn phone_move(&mut self, position: gpui_kit::Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(point) = self.phone_point(position) else {
+            return;
+        };
+        let Some(phone) = self.phone.as_mut() else {
+            return;
+        };
+        match phone.gesture {
+            Some(device_phone::Gesture::Touch(_)) => {
+                if let Some(screen) = phone.viewer.screen_point(point.0, point.1, true) {
+                    phone.gesture = Some(device_phone::Gesture::Touch(screen));
+                    self.touch(Phase::Move, screen.0, screen.1, cx);
+                }
+            }
+            Some(device_phone::Gesture::Orbit(last)) => {
+                phone.viewer.orbit(
+                    point.0 - last.0,
+                    point.1 - last.1,
+                    t3_device3d::viewer::now(),
+                );
+                phone.gesture = Some(device_phone::Gesture::Orbit(point));
+                self.render_phone(cx);
+            }
+            None => {}
+        }
+    }
+
+    fn phone_up(&mut self, position: gpui_kit::Point<Pixels>, cx: &mut Context<Self>) {
+        self.phone_move(position, cx);
+        let Some(phone) = self.phone.as_mut() else {
+            return;
+        };
+        let now = t3_device3d::viewer::now();
+        match phone.gesture.take() {
+            Some(device_phone::Gesture::Touch(screen)) => {
+                phone.viewer.set_interaction(false, false, now);
+                self.touch(Phase::End, screen.0, screen.1, cx);
+            }
+            Some(device_phone::Gesture::Orbit(_)) => {
+                phone.viewer.set_interaction(false, true, now);
+            }
+            None => return,
+        }
+        self.render_phone(cx);
+    }
+
+    /// `bindPhoneTrackpad`: a two-finger scroll turns the phone; it lets go 1.2s after the last.
+    fn phone_scroll(
+        &mut self,
+        event: &gpui_kit::ScrollEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let b = self.phone_bounds.get();
+        let Some(phone) = self.phone.as_mut() else {
+            return;
+        };
+        cx.stop_propagation();
+        // Ctrl is a pinch, which the phone viewer does not zoom.
+        if event.modifiers.control || phone.gesture.is_some() {
+            return;
+        }
+        let delta = event.delta.pixel_delta(window.line_height());
+        let Some((dx, dy)) = device_phone::wheel_orbit(
+            f32::from(delta.x),
+            f32::from(delta.y),
+            f32::from(b.size.width),
+            f32::from(b.size.height),
+        ) else {
+            return;
+        };
+        let now = t3_device3d::viewer::now();
+        phone.viewer.orbit(dx, dy, now);
+        phone.wheel = true;
+        let ended = event.touch_phase == gpui_kit::TouchPhase::Ended;
+        let id = phone.device_id.clone();
+        phone.wheel_timer = (!ended).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1200))
+                    .await;
+                let _ = this.update(cx, |this, cx| this.end_wheel(&id, cx));
+            })
+        });
+        if ended {
+            let id = phone.device_id.clone();
+            self.end_wheel(&id, cx);
+        }
+        self.render_phone(cx);
+    }
+
+    fn end_wheel(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(phone) = self.phone.as_mut().filter(|p| p.device_id == id) else {
+            return;
+        };
+        if !std::mem::take(&mut phone.wheel) {
+            return;
+        }
+        phone.wheel_timer = None;
+        if phone.gesture.is_none() {
+            phone
+                .viewer
+                .set_interaction(false, true, t3_device3d::viewer::now());
+        }
+        self.render_phone(cx);
     }
 
     fn device_view(&self, device: &Device, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1610,6 +2415,7 @@ impl DevicePanel {
                 true,
                 "Connecting video…",
                 false,
+                None,
                 theme,
             )
             .into_any_element();
@@ -1622,55 +2428,30 @@ impl DevicePanel {
         let screen_size = stream.screen;
         let target = stream.target.clone();
         let published_ns = stream.published_ns;
-        let phone = self.phone_view.as_deref() == Some(device.id.as_str());
-        let shape = screen_size.map(|(w, h)| {
-            device_frame::shape(
-                &device.platform,
-                &device.name,
-                w.min(h) as f32 / w.max(h).max(1) as f32,
-            )
-        });
-        // Flat (`fitDeviceFrame`): the screen fills the height beside the rail's 56px inset. 3D:
-        // the phone fills the whole area under the rail, as `DevicePhoneViewport` does. Absolute,
-        // so the frame's own size never stretches the panel.
-        let screen = div()
+        let phone = self.phone_shown(device, cx);
+        let phone_target = target.clone();
+        let ax = self.ax_elements.clone();
+        // Flat (`fitDeviceFrame`): the screen fills the height beside the rail's 56px inset.
+        // Absolute, so the frame's own size never stretches the panel.
+        let flat = div()
             .absolute()
             .top_0()
             .bottom_0()
             .left_0()
-            .right(px(if phone { 0. } else { 56. }))
+            .right(px(56.))
             // Painted directly: one sprite upload per new frame, nothing else. Frames arrive at
             // the drawn size in device pixels and are placed on whole pixels, so they paint 1:1.
             .child(
                 canvas(
                     move |b, window, _| {
                         let scale = window.scale_factor();
-                        let frame = match (phone, screen_size, shape) {
-                            (true, Some((w, h)), Some(shape)) => {
-                                device_frame::layout(b, w as f32 / h.max(1) as f32, shape)
-                            }
-                            _ => None,
-                        };
-                        let drawn = match &frame {
-                            Some(frame) => {
-                                let s = frame.screen.size;
-                                let px_size = (
-                                    (f32::from(s.width) * scale).round().max(1.) as u32,
-                                    (f32::from(s.height) * scale).round().max(1.) as u32,
-                                );
-                                Some((frame.screen, px_size))
-                            }
-                            None => screen_size.and_then(|s| screen_rect(b, s, scale)),
-                        };
+                        let drawn = screen_size.and_then(|s| screen_rect(b, s, scale));
                         if let Some((_, (w, h))) = drawn {
                             target.set(w, h);
                         }
-                        (drawn, frame)
+                        drawn
                     },
-                    move |_, (drawn, frame), window, _| {
-                        if let Some(frame) = &frame {
-                            device_frame::paint_body(window, frame);
-                        }
+                    move |_, drawn, window, _| {
                         let (Some(image), Some((rect, _))) = (image, drawn) else {
                             return;
                         };
@@ -1683,11 +2464,10 @@ impl DevicePanel {
                             window.scale_factor(),
                         )
                         .unwrap_or(rect);
-                        let radius = frame.as_ref().map_or(px(0.), |f| f.screen_radius);
                         let _ = window.paint_image(
                             place,
                             place,
-                            gpui_kit::Corners::all(radius),
+                            gpui_kit::Corners::all(px(0.)),
                             image.clone(),
                             0,
                             false,
@@ -1702,58 +2482,135 @@ impl DevicePanel {
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
                     this.menu = None;
-                    if let Some((x, y)) = this.normalized(event.position, cx) {
+                    if this.view_bounds.get().contains(&event.position)
+                        && let Some((x, y)) = this.normalized(event.position, cx)
+                    {
                         this.pointer_down = true;
                         this.touch(Phase::Begin, x, y, cx);
                     }
+                    cx.notify();
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if this.pointer_down
-                    && event.pressed_button == Some(MouseButton::Left)
-                    && let Some((x, y)) = this.normalized(event.position, cx)
-                {
-                    this.touch(Phase::Move, x, y, cx);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                    if std::mem::take(&mut this.pointer_down) {
-                        let (x, y) = this.normalized(event.position, cx).unwrap_or((0.5, 0.5));
-                        this.touch(Phase::End, x, y, cx);
-                    }
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                    if std::mem::take(&mut this.pointer_down) {
-                        let (x, y) = this.normalized(event.position, cx).unwrap_or((0.5, 0.5));
-                        this.touch(Phase::End, x, y, cx);
-                    }
-                }),
-            );
-        let pill = |text: String| {
+            .child(self.capture(self.pointer_down, cx));
+        // The accessibility overlay (`axElements`): frames over the flat screen.
+        let overlay = (!phone && !ax.is_empty()).then(|| {
+            let info = theme.info_foreground;
+            let rect = self.view_bounds.get();
+            let mut layer = div().absolute().top_0().left_0().size_full();
+            for element in ax.iter() {
+                let (x, y) = (
+                    rect.origin.x + rect.size.width * element.x,
+                    rect.origin.y + rect.size.height * element.y,
+                );
+                layer = layer.child(
+                    div()
+                        .absolute()
+                        .left(x - self.host_origin.get().x)
+                        .top(y - self.host_origin.get().y)
+                        .w(rect.size.width * element.width)
+                        .h(rect.size.height * element.height)
+                        .border_1()
+                        .border_color(info.opacity(0.8))
+                        .bg(info.opacity(0.1))
+                        .when(!element.label.is_empty(), |frame| {
+                            frame.child(
+                                div()
+                                    .absolute()
+                                    .top(px(-14.))
+                                    .left_0()
+                                    .max_w_full()
+                                    .truncate()
+                                    .rounded(px(2.))
+                                    .bg(info)
+                                    .px_1()
+                                    .text_size(px(10.))
+                                    .line_height(px(14.))
+                                    .text_color(gpui_kit::white())
+                                    .child(element.label.clone()),
+                            )
+                        }),
+                );
+            }
+            layer
+        });
+        // 3D (`DevicePhoneViewport`): the phone fills the whole area under the rail.
+        let phone_layer = phone.then(|| {
+            let picture = self.phone.as_ref().and_then(|p| p.image.clone());
+            let phone_bounds = self.phone_bounds.clone();
+            let entity = cx.entity().downgrade();
+            let target = phone_target;
+            let extent = self
+                .phone
+                .as_ref()
+                .map(|p| p.viewer.screen_extent())
+                .unwrap_or_default();
             div()
+                .id("device-phone")
                 .absolute()
+                .top_0()
+                .bottom_0()
                 .left_0()
                 .right_0()
-                .bottom_0()
-                .flex()
-                .justify_center()
-                .p(px(8.))
                 .child(
-                    div()
-                        .rounded(RADIUS)
-                        .bg(theme.background.opacity(0.85))
-                        .px(px(8.))
-                        .py_1()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(text),
+                    canvas(
+                        move |b, window, cx| {
+                            let scale = window.scale_factor();
+                            // Frames are scaled to the screen's drawn size, as in flat view.
+                            if extent.0 > 0. {
+                                target.set(
+                                    (extent.0 * scale).round() as u32,
+                                    (extent.1 * scale).round() as u32,
+                                );
+                            }
+                            if phone_bounds.replace(b).size != b.size {
+                                let entity = entity.clone();
+                                let size =
+                                    (f32::from(b.size.width), f32::from(b.size.height), scale);
+                                window.defer(cx, move |_, cx| {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        if let Some(phone) = this.phone.as_mut()
+                                            && phone.viewport != size
+                                        {
+                                            phone.viewport = size;
+                                            phone.viewer.resize(size.0, size.1, size.2);
+                                            this.render_phone(cx);
+                                        }
+                                    });
+                                });
+                            }
+                        },
+                        move |b, _, window, _| {
+                            if let Some(image) = picture {
+                                let _ = window.paint_image(
+                                    b,
+                                    b,
+                                    gpui_kit::Corners::all(px(0.)),
+                                    image,
+                                    0,
+                                    false,
+                                );
+                            }
+                        },
+                    )
+                    .size_full(),
                 )
-        };
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.menu = None;
+                        this.phone_down(event, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(self.capture(self.phone.as_ref().is_some_and(|p| p.gesture.is_some()), cx))
+                .on_scroll(
+                    cx.listener(|this, event: &gpui_kit::ScrollEvent, window, cx| {
+                        this.phone_scroll(event, window, cx);
+                    }),
+                )
+        });
+        let origin = self.host_origin.clone();
         let host_area = div()
             .id("device-screen")
             .track_focus(&self.focus)
@@ -1766,12 +2623,16 @@ impl DevicePanel {
             .items_center()
             .justify_center()
             .overflow_hidden()
-            .child(screen)
+            .child(
+                canvas(move |b, _, _| origin.set(b.origin), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .when(!phone, |d| d.child(flat))
+            .children(overlay)
+            .children(phone_layer)
             .when(status == Status::Streaming && !input_connected, |d| {
-                d.child(pill(match &input_detail {
-                    Some(detail) => format!("Input disconnected ({detail}), reconnecting…"),
-                    None => "Input disconnected, reconnecting…".into(),
-                }))
+                d.child(notice_pill(input_notice(input_detail.as_ref()), theme))
             })
             .when(status != Status::Streaming, |d| {
                 let (message, error) = match &status {
@@ -1790,42 +2651,118 @@ impl DevicePanel {
                             true,
                             &message,
                             error,
+                            error.then(|| self.reconnect_button(theme, cx).into_any_element()),
                             theme,
                         )),
                 )
             });
+        let wide = self.workspace_width.get() >= 700.;
+        let width_probe = self.workspace_width.clone();
+        let probe_entity = cx.entity().downgrade();
+        let tools = self
+            .tools_open
+            .then(|| self.tools_panel(device, wide, theme, cx));
         div()
+            .relative()
             .flex()
-            .flex_col()
             .size_full()
             .min_h_0()
             .bg(theme.background)
-            .children(self.workspace_error.clone().map(|error| {
-                div()
-                    .px(px(12.))
-                    .py(px(8.))
-                    .text_xs()
-                    .text_color(theme.error_foreground)
-                    .child(error)
-            }))
+            .child(
+                canvas(
+                    move |b, window, cx| {
+                        let width = f32::from(b.size.width);
+                        // Crossing the `@[700px]` container width lays the tools panel out again.
+                        if (width_probe.replace(width) >= 700.) != (width >= 700.) {
+                            let entity = probe_entity.clone();
+                            window.defer(cx, move |_, cx| {
+                                let _ = entity.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(
                 div()
                     .relative()
                     .flex()
+                    .flex_col()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
-                    .child(host_area)
-                    .child(self.rail(device, theme, cx)),
+                    .children(
+                        self.screenshot_error
+                            .clone()
+                            .or_else(|| {
+                                (!self.tools_open)
+                                    .then(|| self.workspace_error.clone())
+                                    .flatten()
+                            })
+                            .map(|error| {
+                                div()
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .text_xs()
+                                    .text_color(theme.error_foreground)
+                                    .child(error)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .child(host_area)
+                            .child(self.rail(device, theme, cx)),
+                    ),
             )
+            .children(tools)
             .into_any_element()
     }
 }
 
+/// serve-sim's orientations, in the order its rotate cycles them.
+const IOS_ORIENTATIONS: [&str; 4] = [
+    "portrait",
+    "landscape_left",
+    "portrait_upside_down",
+    "landscape_right",
+];
+
+fn compose_with(
+    rendered: &t3_device3d::render::Rendered,
+    frame: Option<&gpui_kit::RenderImage>,
+) -> Vec<u8> {
+    let frame = frame.and_then(|f| {
+        let size = f.size(0);
+        Some((
+            f.as_bytes(0)?,
+            size.width.0.max(0) as u32,
+            size.height.0.max(0) as u32,
+        ))
+    });
+    t3_device3d::render::compose(rendered, frame)
+}
+
+fn bgra_image(bgra: Vec<u8>, width: u32, height: u32) -> Option<Arc<gpui_kit::RenderImage>> {
+    // GPUI images are BGRA, carried in `image`'s RGBA buffer type.
+    let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
+    Some(Arc::new(gpui_kit::RenderImage::new(vec![
+        image::Frame::new(buffer),
+    ])))
+}
+
 impl Render for DevicePanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_tools(window, cx);
         let theme = theme(cx).clone();
         let active = self.active_device(cx);
-        if !self.surface {
+        let blocked = self.state.is_some() && self.needs_setup(cx);
+        if !self.surface || blocked {
             return div().into_any_element();
         }
         let mut root = div()
@@ -1871,6 +2808,7 @@ impl Render for DevicePanel {
                 false,
                 "Devices are only available from a thread.",
                 true,
+                None,
                 &theme,
             )
             .into_any_element()
@@ -1887,6 +2825,9 @@ impl Render for DevicePanel {
                     .iter()
                     .find(|d| d.id == pending.id)
                     .and_then(|d| d.progress.clone())
+                    .filter(|_| {
+                        self.session.read(cx).server_settings["x86simEnabled"] == Value::Bool(true)
+                    })
             });
             loading_view(
                 &pending.name,
@@ -1902,6 +2843,7 @@ impl Render for DevicePanel {
                     "Starting device…"
                 }),
                 false,
+                None,
                 &theme,
             )
             .into_any_element()
@@ -1912,7 +2854,7 @@ impl Render for DevicePanel {
                 Some(error) => (error.to_string(), true),
                 None => ("Finding devices…".to_owned(), false),
             };
-            loading_view("Devices", "", false, &message, error, &theme).into_any_element()
+            loading_view("Devices", "", false, &message, error, None, &theme).into_any_element()
         };
         // Absolute fill: a definite size for the body, whatever the frame or list measures.
         root.child(

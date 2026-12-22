@@ -572,9 +572,23 @@ fn agent_options(start: &RunStartContext, models: &[Value], sdk: &[Value], api_k
     })
 }
 
-/// `cursorMcpServers` for T3's own server.
+/// `cursorMcpServers`: the user's servers, then T3's own.
 fn mcp_servers(config: &crate::mcp::sessions::McpProviderSessionConfig) -> Map<String, Value> {
+    use crate::host::agent_tools::variable_record;
     let mut servers = Map::new();
+    for server in &config.tools.servers {
+        let transport = &server["transport"];
+        servers.insert(
+            server["name"].as_str().unwrap_or_default().to_owned(),
+            if transport["type"] == "stdio" {
+                json!({"type": "stdio", "command": transport["command"],
+                    "args": transport["args"], "env": variable_record(&transport["env"])})
+            } else {
+                json!({"type": "http", "url": transport["url"],
+                    "headers": variable_record(&transport["headers"])})
+            },
+        );
+    }
     servers.insert(
         T3_MCP_SERVER.into(),
         json!({"type": "http", "url": config.endpoint,
@@ -965,7 +979,7 @@ pub(crate) async fn start_turn(
         )));
     }
     let generation = session.turns.fetch_add(1, Ordering::SeqCst) + 1;
-    let prepared_mcp = start.prepare_mcp(providers, true);
+    let prepared_mcp = start.prepare_mcp(providers, true).await;
     if let Some((credential, _)) = &prepared_mcp {
         let mut held = lock(&session.mcp);
         if held.is_none() {

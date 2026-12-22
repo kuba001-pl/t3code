@@ -9,10 +9,13 @@ pub mod editor;
 pub mod entries;
 pub mod files;
 pub mod known;
+pub mod lease;
 pub mod paths;
 pub mod projects;
 pub mod search;
+pub mod thread_workspace;
 pub mod wire;
+pub mod worktree_restore;
 pub mod worktree_setup;
 
 use serde_json::{Map, Value, json};
@@ -44,6 +47,7 @@ fn scope(tag: &str) -> Option<&'static str> {
         "projects.ensureScratch"
         | "projects.createNew"
         | "projects.createFromThread"
+        | "threads.moveWorkspace"
         | "shell.openInEditor"
         | "worktreeSetup.cancel" => "orchestration:operate",
         "subscribeWorktreeSetup" => "orchestration:read",
@@ -293,7 +297,29 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
         }
         "projects.createFromThread" => {
             let thread_id = non_blank(payload, "threadId")?;
-            match projects::create_from_thread(state, thread_id).await {
+            match Box::pin(thread_workspace::promote(state, thread_id)).await {
+                Ok(result) => success(result),
+                Err(error) => fail(error),
+            }
+        }
+        "threads.moveWorkspace" => {
+            let thread_id = non_blank(payload, "threadId")?;
+            let target = &payload["target"];
+            match opt_str(target, "type") {
+                Some("scratch") => {}
+                Some("project") => {
+                    non_blank(target, "projectId")?;
+                }
+                Some("directory" | "project-directory") => {
+                    non_blank(target, "path")?;
+                }
+                _ => {
+                    return Err(wire::die(
+                        "Expected \"project\" | \"scratch\" | \"directory\" | \"project-directory\"\n  at [\"target\"][\"type\"]",
+                    ));
+                }
+            }
+            match thread_workspace::move_workspace(state, thread_id, target).await {
                 Ok(result) => success(result),
                 Err(error) => fail(error),
             }

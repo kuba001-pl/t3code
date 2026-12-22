@@ -19,6 +19,7 @@ use crate::add_project::{self, Entry};
 use crate::project_icon::project_icon;
 use crate::session::{Selection, Session};
 use crate::theme::{AppearanceMode, RADIUS, RADIUS_2XL, Theme};
+use crate::thread_menu::ThreadAct;
 use crate::ui::{icon, provider_icon, theme};
 
 /// `RECENT_THREAD_LIMIT`.
@@ -57,6 +58,7 @@ enum Act {
     Appearance(AppearanceMode),
     /// Opens settings on a page path.
     Settings(&'static str),
+    Workflows,
     /// An action on the open thread (`useCommandPaletteThreadActions`).
     OnThread(ThreadId, ThreadAct),
     /// Local folder: browse from `addProjectBaseDirectory`.
@@ -67,25 +69,6 @@ enum Act {
     ExistingProject,
     /// `startScratchThread`: a new thread in "No project".
     NewScratch,
-}
-
-#[derive(Clone)]
-enum ThreadAct {
-    CopyReference,
-    NewOnBranch,
-    Pin(bool),
-    Settle,
-    Unsettle,
-    Wake,
-    Snooze(String),
-    CustomSnooze,
-    RegenerateTitle,
-    MarkUnread,
-    AutoSettle(bool),
-    Copy(String),
-    Archive,
-    Delete,
-    RestartSession,
 }
 
 #[derive(Clone)]
@@ -150,8 +133,6 @@ struct Group {
 pub enum PaletteEvent {
     /// Close the palette; `focus_composer` when the action opened a thread or draft.
     Close { focus_composer: bool },
-    /// Delete asks first (`confirmThreadDelete` defaults on).
-    ConfirmDelete { thread_id: ThreadId, title: String },
     /// Close, then open settings on this path.
     OpenSettings(&'static str),
 }
@@ -715,6 +696,18 @@ impl Palette {
                 crate::keybindings::shortcut("chat.newWithoutProject", "mod+alt+n", cx);
             items.push(scratch);
         }
+        if let Selection::Thread(id) = &session.selection
+            && crate::guest_share::available(session)
+        {
+            items.push(plain_item(
+                "action:share-thread-with-guest",
+                "user-plus",
+                "Share with guest",
+                &["share", "guest", "invite", "link", "teammate"],
+                None,
+                Act::OnThread(id.clone(), ThreadAct::ShareWithGuest),
+            ));
+        }
         items.extend(self.thread_action_items(session, cx));
         if session.new_projects_root.is_some() {
             items.push(plain_item(
@@ -753,6 +746,23 @@ impl Palette {
             None,
             Act::Open(View::AddProject),
         ));
+        if crate::workflows::is_enabled(session) {
+            items.push(plain_item(
+                "action:workflows",
+                "workflow",
+                "Open workflows",
+                &[
+                    "workflows",
+                    "workflow",
+                    "runs",
+                    "automation",
+                    "definitions",
+                    "schedule",
+                ],
+                None,
+                Act::Workflows,
+            ));
+        }
         items.push(plain_item(
             "action:settings",
             "settings",
@@ -1410,7 +1420,7 @@ impl Palette {
         }
         let focus_composer = match item.act {
             Act::OnThread(thread_id, act) => {
-                let Some(focus) = self.run_thread_action(thread_id, act, cx) else {
+                let Some(focus) = crate::thread_menu::run(&self.session, thread_id, act, cx) else {
                     return;
                 };
                 focus
@@ -1477,117 +1487,14 @@ impl Palette {
                 cx.emit(PaletteEvent::OpenSettings(path));
                 return;
             }
+            Act::Workflows => {
+                self.session.update(cx, |session, cx| {
+                    session.open_page(crate::session::Page::Workflows, cx);
+                });
+                false
+            }
         };
         cx.emit(PaletteEvent::Close { focus_composer });
-    }
-
-    /// Runs an action on the open thread (`useThreadActionMenu`'s `run`). `None` when the
-    /// palette stays open or closes itself (Delete asks first).
-    fn run_thread_action(
-        &mut self,
-        thread_id: ThreadId,
-        act: ThreadAct,
-        cx: &mut Context<Self>,
-    ) -> Option<bool> {
-        let session = self.session.clone();
-        let (title, environment) = {
-            let session = session.read(cx);
-            let thread = session.shell.threads.get(&thread_id)?;
-            (thread.title.clone(), session.environment_id.clone())
-        };
-        let command = |kind: &'static str, fields: Value, failure: &'static str| {
-            let thread_id = thread_id.clone();
-            move |session: &mut Session, cx: &mut Context<Session>| {
-                session.thread_command(kind, &thread_id, fields, cx, move |_, error, cx| {
-                    if let Some(error) = error {
-                        crate::toast::show(
-                            crate::toast::Toast::new(crate::toast::Kind::Error, failure)
-                                .description(error),
-                            cx,
-                        );
-                    }
-                });
-            }
-        };
-        match act {
-            ThreadAct::CopyReference => {
-                let link = format!(
-                    "https://app.t3.codes/threads/{}/{}",
-                    environment.unwrap_or_default(),
-                    thread_id
-                );
-                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(link));
-                crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Success, "Thread copied")
-                        .description(title),
-                    cx,
-                );
-            }
-            ThreadAct::Copy(text) => {
-                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
-            }
-            ThreadAct::NewOnBranch => {
-                session.update(cx, |session, cx| {
-                    session.start_draft_on_branch(&thread_id, cx);
-                });
-                return Some(true);
-            }
-            ThreadAct::Pin(pinned) => {
-                session.update(cx, |session, cx| session.set_pinned(thread_id, pinned, cx));
-            }
-            ThreadAct::Settle => session.update(cx, |session, cx| session.settle(thread_id, cx)),
-            ThreadAct::Unsettle => {
-                session.update(cx, |session, cx| session.unsettle(thread_id, cx));
-            }
-            ThreadAct::Wake => session.update(cx, |session, cx| session.unsnooze(thread_id, cx)),
-            ThreadAct::Snooze(until) => {
-                session.update(cx, |session, cx| session.snooze(thread_id, until, cx));
-            }
-            ThreadAct::RegenerateTitle => session.update(
-                cx,
-                command(
-                    "thread.metadata.update",
-                    serde_json::json!({"regenerateTitle": true}),
-                    "Failed to regenerate title",
-                ),
-            ),
-            ThreadAct::MarkUnread => session.update(
-                cx,
-                command(
-                    "thread.mark-unread",
-                    serde_json::json!({}),
-                    "Failed to mark unread",
-                ),
-            ),
-            ThreadAct::AutoSettle(enabled) => session.update(
-                cx,
-                command(
-                    "thread.auto-settle.set",
-                    serde_json::json!({"enabled": enabled}),
-                    "Failed to update auto-settle",
-                ),
-            ),
-            ThreadAct::Archive => {
-                session.update(cx, |session, cx| session.archive(thread_id, cx));
-            }
-            ThreadAct::Delete => {
-                cx.emit(PaletteEvent::ConfirmDelete { thread_id, title });
-                return None;
-            }
-            // The workspace closes the palette and opens the dialog.
-            ThreadAct::CustomSnooze => {
-                session.update(cx, |_, cx| {
-                    cx.emit(crate::session::RequestCustomSnooze(thread_id));
-                });
-                return None;
-            }
-            ThreadAct::RestartSession => {
-                session.update(cx, |session, cx| {
-                    session.restart_agent_session(thread_id, cx);
-                });
-            }
-        }
-        Some(false)
     }
 
     /// Runs a key on the palette; false when the search field keeps it.
@@ -1778,10 +1685,10 @@ pub(crate) fn recent_use(thread: &ThreadShell) -> i64 {
 }
 
 /// A simplified `scoreSearchTerms`: every query word has to start a word in some term (or,
-/// weaker, appear inside one); a term equal to the whole query ranks first.
+/// weaker, appear inside one); a name equal to the whole query ranks first.
 fn score(item: &Item, query: &str) -> Option<f32> {
     let terms: Vec<String> = item.terms.iter().map(|term| term.to_lowercase()).collect();
-    if terms.iter().any(|term| term == query) {
+    if terms.first().is_some_and(|name| name == query) {
         return Some(3.);
     }
     let mut total = 0.;
@@ -1842,7 +1749,14 @@ fn rank(groups: Vec<Group>, query: &str, limit: impl Fn(&str) -> usize) -> Vec<G
             ))
         })
         .collect();
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // `matchClass`: whole words and prefixes share a class, so such groups keep their order.
+    let class = |score: f32| match score {
+        s if s >= 1.5 => 3,
+        s if s >= 0.7 => 2,
+        s if s >= 0.4 => 1,
+        _ => 0,
+    };
+    ranked.sort_by_key(|(best, _)| std::cmp::Reverse(class(*best)));
     ranked.into_iter().map(|(_, group)| group).collect()
 }
 
@@ -2254,22 +2168,15 @@ impl Render for Palette {
                     spread_radius: px(0.),
                     inset: true,
                 },
-                BoxShadow {
-                    color: gpui_kit::black().opacity(0.9),
-                    offset: point(px(0.), px(24.)),
-                    blur_radius: px(72.),
-                    spread_radius: px(-20.),
-                    inset: false,
-                },
+                crate::ui::css_shadow(gpui_kit::black().opacity(0.9), 24., 72., -20.),
             ]
         } else {
-            vec![BoxShadow {
-                color: gpui_kit::black().opacity(0.65),
-                offset: point(px(0.), px(24.)),
-                blur_radius: px(64.),
-                spread_radius: px(-24.),
-                inset: false,
-            }]
+            vec![crate::ui::css_shadow(
+                gpui_kit::black().opacity(0.65),
+                24.,
+                64.,
+                -24.,
+            )]
         };
 
         let mut rows: Vec<AnyElement> = Vec::new();

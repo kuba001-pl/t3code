@@ -14,6 +14,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use super::engine::{Engine, Published};
 use super::shell::{read_project_shells, read_thread_shell};
+use super::shell_trim::{Chains, Trims, read_subscriber_snapshot};
 
 /// Unchanged shells are resent after this, so a skipped delta cannot strand a resume cursor.
 const UNCHANGED_THREAD_SHELL_RESEND: Duration = Duration::from_secs(5);
@@ -28,11 +29,13 @@ fn without_updated_at(shell: &Value) -> Value {
     shell
 }
 
-/// Shell items for commits after `after`.
+/// Shell items for commits after `after`. `chains` are the rows of the snapshot the client has.
 pub fn shell(
     engine: Arc<Engine>,
     mut published: broadcast::Receiver<Arc<Published>>,
-    after: i64,
+    mut after: i64,
+    trims: Trims,
+    mut chains: Chains,
 ) -> Chunks {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -63,12 +66,33 @@ pub fn shell(
                             {
                                 continue;
                             }
+                            // Trimmed snapshots leave out chains a child waking later needs.
+                            if trims.any() && chains.needs_snapshot(&shell) {
+                                let snapshot = engine
+                                    .read(move |connection| {
+                                        read_subscriber_snapshot(connection, trims)
+                                    })
+                                    .await;
+                                let Ok(snapshot) = snapshot else { break };
+                                chains = Chains::of(&snapshot);
+                                last_sent.clear();
+                                after = snapshot["snapshotSequence"].as_i64().unwrap_or(after);
+                                let item = json!({"kind": "snapshot", "snapshot": snapshot});
+                                if tx.send(vec![item]).is_err() {
+                                    break;
+                                }
+                                if sequence <= after {
+                                    continue;
+                                }
+                            }
+                            chains.hold(&shell);
                             last_sent.insert(thread_id.clone(), (comparable, Instant::now()));
                             json!({"kind": "thread.updated", "sequence": sequence,
                                 "location": "active", "thread": shell})
                         }
                         Ok(_) => {
                             last_sent.remove(thread_id);
+                            chains.remove(thread_id);
                             json!({"kind": "thread.removed", "sequence": sequence,
                                 "location": "active", "threadId": thread_id})
                         }

@@ -139,15 +139,17 @@ impl Providers {
                 &crate::server_config::read_settings(&self.engine.config.settings_path()),
                 target.project_id,
             );
-            self.mcp.prepare(&crate::mcp::sessions::CredentialRequest {
-                thread_id: target.thread_id,
-                provider_instance_id: str_field(provider_thread, "providerInstanceId")
-                    .unwrap_or_default(),
-                browser_tools: access.browser,
-                device_tools: access.device,
-                background_wait: false,
-                subagent: target.subagent,
-            });
+            self.mcp
+                .prepare(&crate::mcp::sessions::CredentialRequest {
+                    thread_id: target.thread_id,
+                    provider_instance_id: str_field(provider_thread, "providerInstanceId")
+                        .unwrap_or_default(),
+                    browser_tools: access.browser,
+                    device_tools: access.device,
+                    background_wait: false,
+                    subagent: target.subagent,
+                })
+                .await;
             let snapshot = super::codex_rewind::rollback_thread(
                 self,
                 super::codex_rewind::Rewind {

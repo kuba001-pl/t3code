@@ -122,7 +122,7 @@ fn outcome_badge(delivery: &Value, theme: &Theme) -> gpui_kit::Div {
         delivery["outcome"].as_str().unwrap_or_default()
     };
     let tint = if theme.is_dark() { 0.16 } else { 0.08 };
-    let success: Hsla = rgb(0x10b981).into();
+    let success: Hsla = rgb(0x00_bc_7d).into();
     let label = outcome_label(delivery);
     match outcome {
         "accepted" => badge_label(label, theme.success_foreground, success.opacity(tint)),

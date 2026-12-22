@@ -60,7 +60,7 @@ static PREFIX_INVALID: LazyLock<Regex> =
 
 /// `sanitizeBranchFragment`.
 pub fn sanitize_fragment(raw: &str) -> String {
-    let folded = crate::workspace::projects::fold_latin(raw);
+    let folded = crate::vcs::writer::fold_latin_diacritics(raw);
     let lowered = js_trim(&folded).to_lowercase();
     let unquoted = QUOTES.replace_all(&lowered, "");
     let normalized = EDGES.replace_all(&unquoted, "");

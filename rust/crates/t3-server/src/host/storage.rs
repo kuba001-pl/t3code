@@ -1,13 +1,10 @@
 //! Storage maintenance RPCs: `server.getDatabaseStorage` / `server.reclaimDatabaseSpace`
-//! (`persistence/DatabaseStorage.ts`) and `server.getStorageCleanupReport` /
-//! `server.runStorageCleanup` (`storageCleanup.ts`).
+//! (`persistence/DatabaseStorage.ts`).
 //!
 //! This server has no restart hook for an offline repair, so reclaiming always answers with the
 //! `doctor` command to run by hand (Node does the same when run outside the desktop app or a
-//! service). A cleanup sweep removes deleted threads' checkpoint refs; its worktree, browser
-//! artifact and log rules are not ported, so its report stays empty.
+//! service).
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -119,92 +116,6 @@ pub fn reclaim_error(config: &ServerConfig) -> Value {
         "_tag": "DatabaseReclaimError",
         "reason": format!("Stop T3 Code on this machine, then run: {}", compact_command(config)),
     })
-}
-
-/// A sweep's report: no cleanup rule is applied by this server yet.
-pub fn empty_report(trigger: &str, started_at: &str) -> Value {
-    json!({
-        "trigger": trigger,
-        "startedAt": started_at,
-        "finishedAt": crate::time::now_iso(),
-        "entries": [],
-        "counts": {"removed": 0, "kept": 0, "failed": 0},
-        "omittedCount": 0,
-        "bytesFreed": 0,
-    })
-}
-
-/// `StorageCleanup.reports`: the latest report, then each new one.
-pub fn subscribe_cleanup_reports(state: &SharedState) -> Reply {
-    let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let mut reports = state.host.cleanup_reports.subscribe();
-    tokio::spawn(async move {
-        loop {
-            let report = reports.borrow_and_update().clone();
-            if tx.send(vec![report]).await.is_err() {
-                return;
-            }
-            tokio::select! {
-                changed = reports.changed() => if changed.is_err() { return },
-                () = tx.closed() => return,
-            }
-        }
-    });
-    Reply::Feed(rx)
-}
-
-/// `StorageCleanup.sweep`: deleted threads' checkpoint refs go; the report stays empty, as no
-/// worktree or file rule is applied by this server yet.
-async fn sweep(state: &SharedState, trigger: &str) -> Value {
-    let _sweeping = state.host.cleanup_sweep.lock().await;
-    let started_at = crate::time::now_iso();
-    crate::orchestration::checkpoints::clean_checkpoint_refs(&state.orchestrator.engine).await;
-    let report = empty_report(trigger, &started_at);
-    state.host.cleanup_reports.send_replace(report.clone());
-    report
-}
-
-/// `StorageCleanup.runNow`.
-pub async fn run_cleanup(state: &SharedState) -> Value {
-    sweep(state, "manual").await
-}
-
-/// `StorageCleanup.start`: a sweep now and hourly, and after each thread deletion.
-pub fn start_cleanup(state: &SharedState) {
-    let requested = Arc::new(tokio::sync::Notify::new());
-    let hourly = requested.clone();
-    tokio::spawn(async move {
-        loop {
-            hourly.notify_one();
-            tokio::time::sleep(Duration::from_secs(60 * 60)).await;
-        }
-    });
-    let mut published = state.orchestrator.engine.subscribe();
-    let deletions = requested.clone();
-    tokio::spawn(async move {
-        loop {
-            match published.recv().await {
-                Ok(batch) => {
-                    if let crate::orchestration::engine::Published::Thread { events, .. } = &*batch
-                        && events
-                            .iter()
-                            .any(|stored| stored.event.kind == "thread.deleted")
-                    {
-                        deletions.notify_one();
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => deletions.notify_one(),
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-            }
-        }
-    });
-    let state = state.clone();
-    tokio::spawn(async move {
-        loop {
-            requested.notified().await;
-            sweep(&state, "automatic").await;
-        }
-    });
 }
 
 #[cfg(test)]

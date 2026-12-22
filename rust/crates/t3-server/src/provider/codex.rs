@@ -175,6 +175,39 @@ fn t3_mcp_config(session: Option<&McpProviderSessionConfig>) -> Map<String, Valu
     let Some(session) = session else {
         return config;
     };
+    // Only T3's servers are overridden, so launch-argument MCP servers survive; the user's go in
+    // the same way, one key each.
+    for server in &session.tools.servers {
+        let transport = &server["transport"];
+        let entry = if transport["type"] == "stdio" {
+            let mut env = crate::host::agent_tools::variable_record(&transport["env"]);
+            env.insert("T3CODE_THREAD_ID".into(), json!(session.thread_id));
+            json!({"command": transport["command"], "args": transport["args"], "env": env})
+        } else {
+            let mut entry = json!({
+                "url": transport["url"],
+                "http_headers": crate::host::agent_tools::variable_record(&transport["headers"]),
+            });
+            if let Some(oauth) = transport.get("oauth").filter(|o| o.is_object()) {
+                let mut client = json!({"client_id": oauth["clientId"]});
+                if let Some(secret) = oauth["clientSecret"]["value"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    client["client_secret"] = json!(secret);
+                }
+                entry["oauth"] = client;
+            }
+            entry
+        };
+        config.insert(
+            format!(
+                "mcp_servers.{}",
+                server["name"].as_str().unwrap_or_default()
+            ),
+            entry,
+        );
+    }
     let server = |headers: Value| {
         json!({
             "url": session.endpoint,
@@ -1177,7 +1210,35 @@ fn thread_config(
             );
         }
     }
+    let defined = |name: &str| {
+        !name.contains('.')
+            && codex_config["mcp_servers"]
+                .get(name)
+                .is_some_and(Value::is_object)
+    };
+    let tools = mcp.map(|session| &session.tools);
+    // A partial entry for a server Codex has no definition of fails the thread, so only the names
+    // its config defines are switched off.
+    let switched_off: Vec<String> = tools
+        .map(|tools| tools.disabled_agent_mcp_servers.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| defined(name) && !mcp_config.contains_key(&format!("mcp_servers.{name}")))
+        .collect();
     config.extend(mcp_config);
+    for name in switched_off {
+        config.insert(format!("mcp_servers.{name}.enabled"), json!(false));
+    }
+    // Thread config is Codex's session-flags layer, which its skill rules read alongside the
+    // user's config.toml; a later name rule wins.
+    if let Some(tools) = tools.filter(|tools| !tools.disabled_skills.is_empty()) {
+        config.insert(
+            "skills".into(),
+            json!({"config": tools.disabled_skills.iter()
+                .map(|name| json!({"name": name, "enabled": false}))
+                .collect::<Vec<_>>()}),
+        );
+    }
     config
 }
 
@@ -1366,7 +1427,7 @@ pub(crate) async fn start_turn(
             .await
             .map_err(|error| failed(error.to_string()))
     };
-    if attached && let Some((credential, _)) = start.prepare_mcp(providers, false) {
+    if attached && let Some((credential, _)) = start.prepare_mcp(providers, false).await {
         let lease = providers.mcp.hold(&credential);
         lock(&session.mcp).insert(start.thread_id.clone(), lease);
     }
@@ -3167,6 +3228,7 @@ mod tests {
             endpoint: "http://127.0.0.1:3773/mcp".into(),
             authorization_header: "Bearer TOKEN".into(),
             capabilities: vec![],
+            tools: Default::default(),
         };
         let config = thread_config(
             "t1",

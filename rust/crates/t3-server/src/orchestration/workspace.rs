@@ -964,6 +964,15 @@ impl Orchestrator {
         setup: Option<&Setup>,
     ) -> Result<Option<setup_script::Started>, Failure> {
         let project_id = inputs.project_id.clone();
+        let thread_id = inputs.thread_id.clone();
+        let fenced = self
+            .engine
+            .read(move |connection| setup_script::started_by_fenced_link(connection, &thread_id))
+            .await
+            .map_err(step("run-setup-script"))?;
+        if fenced {
+            return Ok(None);
+        }
         let scripts = self
             .engine
             .read(move |connection| {
@@ -1421,6 +1430,13 @@ impl Orchestrator {
         let Ok((Some((root, title)), accepted)) = read else {
             return Ok(());
         };
+        // `launch` runs a No project thread in a folder of its own.
+        if crate::workspace::projects::scratch_root(&self.engine.db)
+            .is_some_and(|scratch| crate::workspace::paths::resolve(&[&root]) == scratch)
+        {
+            launch.workspace_strategy = WorkspaceStrategy::Root { branch: None };
+            return Ok(());
+        }
         let repository = driver::repository_root(&root).await;
         if client && repository.is_none() && !chose_repositories {
             // A person's worktree request in a plain folder runs in the folder.

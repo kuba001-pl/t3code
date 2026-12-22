@@ -494,7 +494,6 @@ pub async fn dispatch(
     if let Some(denied) = require(session, &[scope]) {
         return Some(denied);
     }
-    super::pr_linked::start(state);
     if tag == "pullRequests.subscribeLinkedThreadRefreshes" {
         return Some(super::pr_linked::subscribe());
     }
@@ -512,10 +511,20 @@ pub async fn dispatch(
         }
         return Some(success(details::filter_options(state, payload).await));
     }
+    if tag == "pullRequests.runAction"
+        && let Err(defect) = super::pr_actions::check_stack(payload)
+    {
+        return Some(die(defect));
+    }
     let reference = match Ref::from_payload(payload) {
         Ok(reference) => reference,
         Err(reply) => return Some(reply),
     };
+    if tag == "pullRequests.runAction"
+        && let Err(defect) = super::pr_actions::check_action(payload)
+    {
+        return Some(die(defect));
+    }
     if tag == "pullRequests.linkedThreads" {
         let key = super::pr_linked::resolve_sync_key(
             state,

@@ -154,6 +154,11 @@ impl DeviceStream {
         self.send(0x04, json!({"button": name}));
     }
 
+    /// iOS orientation (`portrait`, `landscape_left`, ...); Android rotates through `device.action`.
+    pub fn orient(&self, orientation: &str) {
+        self.send(0x07, json!({"orientation": orientation}));
+    }
+
     pub fn key(&self, usage: u16, down: bool) {
         self.send(
             0x06,

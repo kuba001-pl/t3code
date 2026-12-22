@@ -9,6 +9,7 @@
 pub mod auth;
 pub mod config;
 pub mod device;
+mod dpop;
 pub mod environment;
 pub mod feedback;
 pub mod forge;
@@ -22,6 +23,7 @@ pub mod node_runtime;
 pub mod orchestration;
 pub mod ownership;
 pub mod pair;
+pub mod peer;
 pub mod persistence;
 pub mod provider;
 pub mod review;
@@ -68,7 +70,8 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub auth: Auth,
     pub environment_id: String,
-    pub descriptor: Value,
+    /// The descriptor under the machine's own name; [`AppState::descriptor`] is what clients get.
+    pub machine_descriptor: Value,
     pub devices: device::DeviceService,
     pub orchestrator: Arc<orchestration::runtime::Orchestrator>,
     pub host: host::HostState,
@@ -80,15 +83,19 @@ pub struct AppState {
 pub type SharedState = Arc<AppState>;
 
 impl AppState {
-    pub fn config_inputs(
-        &self,
-        client: settings_redaction::SettingsClient,
-    ) -> server_config::ConfigInputs<'_> {
+    /// `ServerEnvironment.getDescriptor`: `environmentName` renames this environment live, and
+    /// empty means the machine's name.
+    pub fn descriptor(&self) -> Value {
+        environment::named(&self.machine_descriptor, &self.host.settings.get())
+    }
+
+    pub fn config_inputs(&self, session: &auth::Session) -> server_config::ConfigInputs<'_> {
         server_config::ConfigInputs {
             config: &self.config,
-            descriptor: &self.descriptor,
+            descriptor: self.descriptor(),
             auth_descriptor: &self.auth.descriptor,
-            client,
+            client: session.settings_client,
+            upload_route: session.upload_route,
             scratch_root: workspace::projects::scratch_root(&self.db),
         }
     }

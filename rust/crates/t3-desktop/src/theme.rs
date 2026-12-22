@@ -53,6 +53,13 @@ pub struct Theme {
     pub sidebar_icon: Hsla,
     pub sidebar_border: Hsla,
     pub code_background: Hsla,
+    /// A chat code block (`.chat-markdown-codeblock`).
+    pub code_block: Hsla,
+    pub code_block_border: Hsla,
+    /// The composer card and the drawers on it: `--chat-composer-glass-surface` at 80% over a
+    /// blurred backdrop on the web, the same tone mixed over the canvas here.
+    pub composer: Hsla,
+    pub composer_border: Hsla,
     pub shadow: bool,
 }
 
@@ -192,7 +199,7 @@ impl Theme {
             card: hex(0x11_11_11),
             popover: hex(0x11_11_11),
             muted: alpha(0xff_ff_ff, 0.03),
-            muted_foreground: hex(0xa3_a3_a3),
+            muted_foreground: hex(0xa1_a1_a1),
             accent: alpha(0xff_ff_ff, 0.04),
             border: alpha(0xff_ff_ff, 0.08),
             input: alpha(0xff_ff_ff, 0.11),
@@ -200,17 +207,17 @@ impl Theme {
             primary_hover: hex(0x2f_60_d9),
             primary_foreground: hex(0xff_ff_ff),
             message_surface: hex(0x1e_1e_1e),
-            icon_muted: hex(0xa3_a3_a3),
-            destructive: hex(0xf0_58_58),
-            error_foreground: hex(0xf8_71_71),
-            warning: hex(0xf5_9e_0b),
-            warning_foreground: hex(0xfb_bf_24),
-            info_foreground: hex(0x60_a5_fa),
-            success_foreground: hex(0x34_d3_99),
-            question_foreground: hex(0xa5_b4_fc),
+            icon_muted: hex(0xa1_a1_a1),
+            destructive: hex(0xfb_41_4a),
+            error_foreground: hex(0xff_64_67),
+            warning: hex(0xfe_9a_00),
+            warning_foreground: hex(0xff_b9_00),
+            info_foreground: hex(0x50_a2_ff),
+            success_foreground: hex(0x00_d4_92),
+            question_foreground: hex(0xa3_b3_ff),
             sidebar: hex(0x00_00_00),
             sidebar_foreground: hex(0xf1_f3_f7),
-            sidebar_muted_foreground: hex(0xa3_a3_a3),
+            sidebar_muted_foreground: hex(0xa1_a1_a1),
             sidebar_row_hover: alpha(0xf1_f3_f7, 0.08),
             sidebar_row_active: alpha(0xf1_f3_f7, 0.11),
             sidebar_row_selected: alpha(0xff_ff_ff, 0.031),
@@ -220,6 +227,10 @@ impl Theme {
             sidebar_icon: hex(0x8b_8b_8b),
             sidebar_border: alpha(0xff_ff_ff, 0.08),
             code_background: hex(0x0f_0f_0f),
+            code_block: alpha(0xf5_f5_f5, 0.0352),
+            code_block_border: gpui_kit::transparent_black(),
+            composer: hex(0x0e_0e_0e),
+            composer_border: alpha(0xf5_f5_f5, 0.05),
             shadow: false,
         }
     }
@@ -233,7 +244,7 @@ impl Theme {
             card: hex(0xff_ff_ff),
             popover: hex(0xff_ff_ff),
             muted: hex(0xfa_fa_fa),
-            muted_foreground: hex(0x71_71_7a),
+            muted_foreground: hex(0x71_71_7b),
             accent: hex(0xf4_f4_f5),
             border: hex(0xe4_e4_e7),
             input: hex(0xd4_d4_d8),
@@ -241,32 +252,37 @@ impl Theme {
             primary_hover: hex(0x2a_5a_dc),
             primary_foreground: hex(0xff_ff_ff),
             message_surface: hex(0xeb_eb_ed),
-            icon_muted: hex(0x71_71_7a),
-            destructive: hex(0xef_44_44),
-            error_foreground: hex(0xb9_1c_1c),
-            warning: hex(0xf5_9e_0b),
-            warning_foreground: hex(0xb4_53_09),
-            info_foreground: hex(0x1d_4e_d8),
-            success_foreground: hex(0x04_78_57),
-            question_foreground: hex(0x4f_46_e5),
+            icon_muted: hex(0x71_71_7b),
+            destructive: hex(0xfb_2c_36),
+            error_foreground: hex(0xc1_00_07),
+            warning: hex(0xfe_9a_00),
+            warning_foreground: hex(0xbb_4d_00),
+            info_foreground: hex(0x14_47_e6),
+            success_foreground: hex(0x00_7a_55),
+            question_foreground: hex(0x4f_39_f6),
             sidebar: hex(0xfa_fa_fa),
             sidebar_foreground: hex(0x18_18_1b),
-            sidebar_muted_foreground: hex(0x71_71_7a),
+            sidebar_muted_foreground: hex(0x71_71_7b),
             sidebar_row_hover: hex(0xfc_fc_fc),
             sidebar_row_active: hex(0xff_ff_ff),
             sidebar_row_selected: hex(0xff_ff_ff),
             settings_nav: hex(0xfa_fa_fa),
             ring: hex(0x1b_4e_d8),
-            secondary_label: hex(0x71_71_7a),
+            secondary_label: hex(0x71_71_7b),
             sidebar_icon: hex(0x7e_7e_86),
             sidebar_border: hex(0xe4_e4_e7),
             code_background: hex(0xf7_f7_f8),
+            code_block: hex(0xfa_fa_fa),
+            code_block_border: alpha(0xe4_e4_e7, 0.7),
+            composer: hex(0xfe_fe_fe),
+            composer_border: alpha(0x18_18_1b, 0.08),
             shadow: true,
         }
     }
 
-    /// Points gpui-component's controls (text inputs, markdown, scrollbars) at these tokens.
-    pub fn apply_to_components(&self, cx: &mut gpui_kit::App) {
+    /// Points gpui-component's controls (text inputs, markdown, scrollbars) at these tokens, and
+    /// code at a custom theme's `syntax` for this appearance.
+    pub fn apply_to_components(&self, syntax: Option<&serde_json::Value>, cx: &mut gpui_kit::App) {
         use gpui_kit::component::{Theme as ComponentTheme, ThemeMode};
         let mode = if self.is_dark() {
             ThemeMode::Dark
@@ -314,31 +330,9 @@ impl Theme {
             theme.table_head_foreground = tokens.foreground.opacity(0.9);
             theme.table_hover = gpui_kit::transparent_black();
             theme.table_row_border = tokens.foreground.opacity(0.048);
-            theme.highlight_theme = syntax_theme(tokens.is_dark());
         });
-        crate::highlight::install(cx);
+        crate::highlight::install(self.is_dark(), syntax, cx);
     }
-}
-
-/// The code block palette: the web's `pierre-dark`, and `t3-light` (pierre-light darkened to
-/// read on every light code surface). Generated from the web's themes; see `assets/themes`.
-fn syntax_theme(dark: bool) -> std::sync::Arc<gpui_kit::component::highlighter::HighlightTheme> {
-    use std::sync::{Arc, LazyLock};
-
-    use gpui_kit::component::highlighter::HighlightTheme;
-    static DARK: LazyLock<Arc<HighlightTheme>> = LazyLock::new(|| {
-        Arc::new(
-            serde_json::from_str(include_str!("../assets/themes/t3-dark.json"))
-                .expect("t3-dark.json"),
-        )
-    });
-    static LIGHT: LazyLock<Arc<HighlightTheme>> = LazyLock::new(|| {
-        Arc::new(
-            serde_json::from_str(include_str!("../assets/themes/t3-light.json"))
-                .expect("t3-light.json"),
-        )
-    });
-    if dark { DARK.clone() } else { LIGHT.clone() }
 }
 
 /// The web's built-in `MAINTAINER_THEMES` (`apps/web/src/themes`), their `ThemeColors` roles
@@ -348,28 +342,31 @@ pub static THEMES: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock:
 });
 
 impl Theme {
-    /// A built-in theme's half for `appearance`: its roles over the standard tokens the roles
-    /// don't cover (status colors, the sidebar icon).
+    /// A built-in theme's half for `appearance`.
     pub fn named(id: &str, appearance: Appearance) -> Option<Self> {
-        let mode = match appearance {
-            Appearance::Dark => "dark",
-            Appearance::Light => "light",
-        };
         let roles = THEMES["themes"]
             .as_array()?
             .iter()
             .find(|theme| theme["id"] == id)?
             .get("modes")?
-            .get(mode)?
+            .get(crate::theme_palette::mode_key(appearance))?
             .as_object()?;
+        let mut theme = Self::from_roles(roles, appearance);
+        if id == "t3-chat" && theme.is_dark() {
+            theme.composer_border = hex(0x24_1e_28);
+        }
+        Some(theme)
+    }
+
+    /// A palette's roles over the standard tokens the roles don't cover (status colors, the
+    /// sidebar icon).
+    pub fn from_roles(roles: &crate::theme_palette::Colors, appearance: Appearance) -> Self {
         let mut theme = Self::new(appearance);
         let set = |field: &mut Hsla, role: &str| {
-            if let Some(value) = roles
-                .get(role)
-                .and_then(serde_json::Value::as_str)
-                .and_then(|value| u32::from_str_radix(value.trim_start_matches('#'), 16).ok())
-            {
-                *field = hex(value);
+            let color = crate::theme_palette::to_hex(crate::theme_palette::color(roles, role))
+                .and_then(|hex| u32::from_str_radix(&format!("{hex:f<9}")[1..], 16).ok());
+            if let Some(value) = color {
+                *field = gpui_kit::rgba(value).into();
             }
         };
         set(&mut theme.background, "canvas");
@@ -404,6 +401,27 @@ impl Theme {
         set(&mut theme.sidebar_border, "sidebarBorder");
         set(&mut theme.secondary_label, "secondaryLabel");
         set(&mut theme.code_background, "codeBackground");
-        Some(theme)
+        set(&mut theme.composer, "surfaceRaised");
+        set(&mut theme.composer_border, "toolbarBorder");
+        theme.composer = mix(theme.composer, theme.background, 0.8);
+        if theme.is_dark() {
+            theme.composer_border = mix(theme.input, theme.background, 0.3);
+        }
+        theme.code_block = theme.code_background;
+        theme.code_block_border = theme.border;
+        theme
     }
+}
+
+/// `color-mix(in srgb, a amount, b)` of opaque colours.
+pub fn mix(a: Hsla, b: Hsla, amount: f32) -> Hsla {
+    let (a, b) = (a.to_rgb(), b.to_rgb());
+    let channel = |x: f32, y: f32| x * amount + y * (1. - amount);
+    gpui_kit::Rgba {
+        r: channel(a.r, b.r),
+        g: channel(a.g, b.g),
+        b: channel(a.b, b.b),
+        a: 1.,
+    }
+    .into()
 }

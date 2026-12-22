@@ -18,6 +18,8 @@ pub const UPLOAD_ROUTE_PREFIX: &str = "/api/attachments/upload";
 pub const UPLOAD_URL_TTL_MS: i64 = 10 * 60_000;
 /// `PROVIDER_SEND_TURN_MAX_FILE_BYTES`: larger uploads only on a direct route.
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// `PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES`.
+pub const MAX_DIRECT_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 const LARGE_UPLOAD_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 

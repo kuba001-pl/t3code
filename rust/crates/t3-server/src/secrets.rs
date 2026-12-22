@@ -47,6 +47,12 @@ impl SecretStore {
         written
     }
 
+    /// `create`: fails with `AlreadyExists` when the secret is there already.
+    pub fn create(&self, name: &str, value: &[u8]) -> std::io::Result<()> {
+        create_private_dir(&self.dir)?;
+        create_private_file(&self.path(name))?.write_all(value)
+    }
+
     /// `remove`: a missing secret is already removed.
     pub fn remove(&self, name: &str) -> std::io::Result<()> {
         match std::fs::remove_file(self.path(name)) {

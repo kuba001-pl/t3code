@@ -36,26 +36,6 @@ fn git_defect(error: &GitCommandError) -> Value {
     json!({"name": "GitCommandError", "message": error.message()})
 }
 
-/// An `effect/FileSystem` failure as a `Defect`: `PlatformError` around Node's own error.
-fn platform_defect(error: &std::io::Error, method: &str, syscall: &str, path: &str) -> Value {
-    let reason = match crate::workspace::wire::errno_code(error) {
-        Some("ENOENT") => "NotFound",
-        Some("EACCES" | "EPERM") => "PermissionDenied",
-        Some("EEXIST") => "AlreadyExists",
-        Some("EISDIR" | "ENOTDIR") => "BadResource",
-        Some("EBUSY") => "Busy",
-        _ => "Unknown",
-    };
-    json!({
-        "name": "PlatformError",
-        "message": format!("{reason}: FileSystem.{method} ({path})"),
-        "cause": {
-            "name": "Error",
-            "message": crate::workspace::wire::node_io_message(error, syscall, path),
-        },
-    })
-}
-
 fn clone_error(provider: &str, detail: &str, cause: Option<Value>) -> Value {
     repository_error("cloneRepository", provider, detail, cause)
 }
@@ -246,7 +226,7 @@ fn prepare_destination(destination: &str) -> Result<String, Value> {
             clone_error(
                 "unknown",
                 "Destination path already exists and is not a directory.",
-                Some(platform_defect(
+                Some(crate::workspace::wire::platform_defect(
                     &error,
                     "readDirectory",
                     "scandir",
@@ -269,7 +249,7 @@ fn prepare_destination(destination: &str) -> Result<String, Value> {
             clone_error(
                 "unknown",
                 GENERIC_DETAIL,
-                Some(platform_defect(
+                Some(crate::workspace::wire::platform_defect(
                     &error,
                     "makeDirectory",
                     "mkdir",
@@ -583,7 +563,7 @@ pub async fn discard_clone(destination: &str) -> Result<(), Value> {
         Err(error) => {
             return Err(discard_error(
                 "The clone destination could not be inspected.",
-                Some(platform_defect(
+                Some(crate::workspace::wire::platform_defect(
                     &error,
                     "readDirectory",
                     "scandir",
@@ -613,7 +593,8 @@ pub async fn discard_clone(destination: &str) -> Result<(), Value> {
             Err(error) => last = Some(error),
         }
     }
-    let cause = last.map(|error| platform_defect(&error, "remove", "rm", &normalized));
+    let cause = last
+        .map(|error| crate::workspace::wire::platform_defect(&error, "remove", "rm", &normalized));
     Err(discard_error(
         "The partial clone could not be removed.",
         cause,

@@ -1633,7 +1633,7 @@ fn segmented(
         .into_any_element()
 }
 
-/// `ToggleGroup multiple variant="outline" size="sm"`: the joined weekday buttons.
+/// `ToggleGroup multiple variant="outline" size="sm"`: the joined weekday buttons, no lines between them.
 fn weekday_group(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> AnyElement {
     let picked = weekdays(view);
     let dark = theme.is_dark();
@@ -1670,9 +1670,10 @@ fn weekday_group(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
                         .px(px(5.))
                         .border_t_1()
                         .border_b_1()
-                        .border_r_1()
                         .when(index == 0, |toggle| toggle.border_l_1().rounded_l(RADIUS))
-                        .when(index == last, |toggle| toggle.rounded_r(RADIUS))
+                        .when(index == last, |toggle| {
+                            toggle.border_r_1().rounded_r(RADIUS)
+                        })
                         .border_color(theme.input)
                         .bg(if on { pressed_bg } else { rest_bg })
                         .text_sm()
@@ -1713,7 +1714,6 @@ fn prompt_state(
     let state = cx.new(|cx| {
         TextareaState::new(window, cx)
             .auto_grow(3, 12)
-            .placeholder("What should the agent do each time this runs?")
             .default_value(value)
     });
     view.field_subscriptions.push(cx.subscribe_in(
@@ -2772,7 +2772,7 @@ pub fn render(
     let runs_on = select(
         view,
         "sched-environment",
-        Some(icon(machine, px(16.), theme.foreground).into_any_element()),
+        Some(icon(machine, px(16.), theme.muted_foreground).into_any_element()),
         environment.clone().into(),
         vec![("this".into(), environment.into(), None)],
         "this",
@@ -2904,13 +2904,28 @@ pub fn render(
         .text_sm()
         .line_height(px(20.))
         .map(focus_ring(prompt_focused, theme))
-        .child(
-            Textarea::new(&prompt_state)
-                .appearance(false)
-                .small()
-                .px(px(3.))
-                .py(px(3.)),
-        );
+        .relative()
+        .when(prompt_state.read(cx).value().is_empty(), |field| {
+            field.child(crate::ui::textarea_hint(
+                "What should the agent do each time this runs?",
+                11.,
+                5.,
+                theme,
+            ))
+        })
+        .child(crate::ui::resizable(
+            "sched-prompt-resize",
+            (68., 254.),
+            move |height| {
+                Textarea::new(&prompt_state)
+                    .appearance(false)
+                    .small()
+                    .px(px(3.))
+                    .py(px(3.))
+                    .when_some(height, Textarea::h)
+                    .into_any_element()
+            },
+        ));
 
     let model = model_picker(view, &ctx, theme, cx);
     let schedule = schedule_section(view, &ctx, theme, window, cx);

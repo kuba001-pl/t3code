@@ -2,14 +2,14 @@
 
 mod add_provider;
 mod agents;
-mod appearance;
+pub mod appearance;
 mod chat;
-mod color_picker;
-mod connections;
+pub mod color_picker;
+pub mod connections;
 mod desktop_only;
 mod device_host_editor;
 mod devices;
-mod diagnostics;
+pub mod diagnostics;
 mod dialogs;
 mod diffs;
 mod font_previews;
@@ -28,6 +28,7 @@ mod provider_sections;
 mod provider_setup;
 mod providers;
 mod source_control;
+mod theme_collection;
 mod threads;
 mod voice;
 pub mod wizard;

@@ -8,11 +8,13 @@ use t3_protocol::rpc::{CauseReason, Exit};
 use crate::SharedState;
 use crate::auth::{Session, legacy_parent};
 use crate::orchestration::engine::CommitError;
+use crate::orchestration::provider_gate;
 use crate::orchestration::thread::{
     ThreadReadError, read_thread_projection_slice, read_thread_snapshot,
 };
-use crate::orchestration::{live, shell};
+use crate::orchestration::{live, shell, shell_trim};
 use crate::server_config;
+use crate::workspace::wire::non_blank;
 
 pub enum Reply {
     /// Ends the request (unary result, or a stream's failure).
@@ -63,9 +65,15 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "server.getConfig"
         | "server.refreshProviders"
         | "orchestration.getArchivedShellSnapshot"
+        | "orchestration.getThreadFamily"
+        | "orchestration.getOlderSettledThreads"
+        | "orchestration.getThreadTitles"
+        | "orchestration.getThreadLinkMetadata"
+        | "orchestration.getWorktreeThreadIds"
         | "orchestration.getTurnDiff"
         | "orchestration.getFullThreadDiff"
         | "orchestration.getThreadProjection"
+        | "orchestration.getTurnItem"
         | "orchestration.searchThreads" => (READ, Kind::Unary),
         "orchestration.subscribeShell"
         | "orchestration.subscribeThread"
@@ -192,6 +200,9 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
     if let Some(reply) = crate::workflows::dispatch(state, session, tag, &payload).await {
         return reply;
     }
+    if let Some(reply) = crate::peer::rpc::dispatch(state, session, tag, &payload).await {
+        return reply;
+    }
     let Some((scope, _kind)) = method(tag) else {
         eprintln!("rpc: {tag} is not implemented by this server");
         return Reply::Exit(die(format!("Unknown request tag: {tag}")));
@@ -205,7 +216,7 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
     match tag {
         "server.probe" => success(json!({"serverTime": crate::time::now_iso()})),
         "server.getConfig" => success(server_config::build_config(
-            &state.config_inputs(session.settings_client),
+            &state.config_inputs(session),
             false,
         )),
         "server.updateProvider" => {
@@ -228,6 +239,13 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
                 return Reply::Exit(die(
                     "Expected a string matching the RegExp ^[a-z0-9][a-z0-9._-]*$\n  at [\"agentId\"]",
                 ));
+            }
+            if let Some(blocked) = crate::host::managed_policy::disallowed_driver("acpRegistry") {
+                return Reply::Exit(fail(json!({
+                    "_tag": "AcpRegistryOperationError",
+                    "reason": "install_failed",
+                    "message": blocked,
+                })));
             }
             let config = &state.orchestrator.engine.config;
             match crate::provider::acp_registry_install::prepare(
@@ -321,21 +339,39 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             }
         }
         "server.refreshProviders" => {
+            let catalog_only = payload["modelCatalogOnly"] == true;
+            let one = !payload["instanceId"].is_null();
+            // The sources belong to no instance, so a refresh of one leaves them alone.
+            if !one && !catalog_only {
+                crate::host::usage_sources::refresh(state).await;
+            }
             let providers = state.orchestrator.providers.status.refresh().await;
+            let omitted = payload["omitProviders"] == true && !(one && !payload["cwd"].is_null());
+            if catalog_only || payload["limitsOnly"] == true || omitted {
+                return success(json!({"providers": []}));
+            }
             success(json!({"providers": providers}))
         }
         "orchestration.subscribeShell" => {
             // Subscribed before the snapshot read, so no commit falls between them.
             let published = state.orchestrator.engine.subscribe();
-            match state.read(shell::read_shell_snapshot).await {
+            let trims = shell_trim::Trims {
+                idle_subagents: payload["omitIdleSubagents"] == true,
+                older_settled: payload["omitOlderSettled"] == true,
+            };
+            match state
+                .read(move |connection| shell_trim::read_subscriber_snapshot(connection, trims))
+                .await
+            {
                 Ok(snapshot) => {
                     let after = snapshot["snapshotSequence"].as_i64().unwrap_or_default();
+                    let chains = shell_trim::Chains::of(&snapshot);
                     let mut values = vec![json!({"kind": "snapshot", "snapshot": snapshot})];
                     if payload.get("requestCompletionMarker") == Some(&json!(true)) {
                         values.push(json!({"kind": "synchronized"}));
                     }
                     let engine = state.orchestrator.engine.clone();
-                    Reply::Live(values, live::shell(engine, published, after))
+                    Reply::Live(values, live::shell(engine, published, after, trims, chains))
                 }
                 Err(error) => Reply::Exit(fail(snapshot_error(format!(
                     "Failed to load the orchestration shell: {error}"
@@ -351,14 +387,29 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             let deleted = (payload["type"] == "project.delete")
                 .then(|| payload["projectId"].as_str().map(str::to_owned))
                 .flatten();
-            let first_delete = match &deleted {
-                Some(project_id) => {
-                    crate::mcp::tools::project_write::is_live_project(state, project_id).await
+            let threads_gone = match (&deleted, command_id.as_str()) {
+                (Some(project_id), Some(command_id)) => {
+                    crate::mcp::tools::project_write::delete_project_threads(
+                        state,
+                        project_id,
+                        command_id,
+                        payload["force"] == true,
+                    )
+                    .await
+                    .map_err(|failure| (failure.message(), failure.cause(project_id)))
                 }
-                None => false,
+                _ => Ok(false),
             };
-            match state.orchestrator.mutate_project_with_cause(payload).await {
-                Ok(project) => {
+            let outcome = match threads_gone {
+                Ok(first_delete) => state
+                    .orchestrator
+                    .mutate_project_with_cause(payload)
+                    .await
+                    .map(|project| (project, first_delete)),
+                Err(failure) => Err(failure),
+            };
+            match outcome {
+                Ok((project, first_delete)) => {
                     // A deleted project's clone record and unfinished checkout go with it.
                     if let Some(project_id) = deleted {
                         if first_delete {
@@ -391,8 +442,78 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
                 Err(error) => Reply::Exit(fail(snapshot_error(error))),
             }
         }
+        "orchestration.getThreadFamily" => {
+            let Some(thread_id) = payload["threadId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+            else {
+                return Reply::Exit(die("Expected { readonly threadId: ThreadId }"));
+            };
+            shell_rows(
+                state,
+                "Failed to load the thread family",
+                move |connection| shell_trim::read_thread_family(connection, &thread_id),
+            )
+            .await
+        }
+        "orchestration.getOlderSettledThreads" => {
+            let Some(request) = shell_trim::OlderSettled::decode(&payload) else {
+                return Reply::Exit(die(
+                    "Expected { readonly before: { readonly settledAt: string; readonly threadId?: ThreadId }; readonly projectIds?: ReadonlyArray<ProjectId>; readonly limit: number }",
+                ));
+            };
+            shell_rows(
+                state,
+                "Failed to load older settled threads",
+                move |connection| shell_trim::read_older_settled(connection, &request),
+            )
+            .await
+        }
+        "orchestration.getThreadTitles" | "orchestration.getThreadLinkMetadata" => {
+            let Some(ids) = payload["threadIds"]
+                .as_array()
+                .filter(|ids| ids.iter().all(Value::is_string))
+                .map(|ids| json!(ids).to_string())
+            else {
+                return Reply::Exit(die(
+                    "Expected { readonly threadIds: ReadonlyArray<ThreadId> }",
+                ));
+            };
+            let titles = tag == "orchestration.getThreadTitles";
+            let failure = if titles {
+                "Failed to load thread titles"
+            } else {
+                "Failed to load thread link metadata"
+            };
+            shell_rows(state, failure, move |connection| {
+                shell::read_thread_names(connection, &ids, !titles)
+            })
+            .await
+        }
+        "orchestration.getWorktreeThreadIds" => {
+            let Some(path) = payload["worktreePath"]
+                .as_str()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+            else {
+                return Reply::Exit(die("Expected { readonly worktreePath: string }"));
+            };
+            shell_rows(
+                state,
+                "Failed to load the worktree's threads",
+                move |connection| {
+                    crate::workspace::known::worktree_threads(connection, &path)
+                        .map(|ids| json!({"threadIds": ids}))
+                },
+            )
+            .await
+        }
         "orchestration.subscribeThread" => subscribe_thread(state, payload).await,
         "orchestration.getThreadProjection" => get_thread_projection(state, payload).await,
+        "orchestration.getTurnItem" => get_turn_item(state, &payload).await,
         "orchestration.subscribePromptSuggestion" => {
             let Some(thread_id) = payload
                 .get("threadId")
@@ -433,6 +554,18 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         }
         "orchestration.searchThreads" => search_threads(state, payload).await,
         _ => Reply::Exit(die(format!("Unknown request tag: {tag}"))),
+    }
+}
+
+/// A read of shell rows, failing with `OrchestrationV2GetShellSnapshotError`.
+async fn shell_rows(
+    state: &SharedState,
+    failure: &str,
+    read: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<Value> + Send + 'static,
+) -> Reply {
+    match state.read(read).await {
+        Ok(value) => success(value),
+        Err(error) => Reply::Exit(fail(snapshot_error(format!("{failure}: {error}")))),
     }
 }
 
@@ -819,6 +952,30 @@ async fn get_thread_projection(state: &SharedState, payload: Value) -> Reply {
     }
 }
 
+/// `orchestration.getTurnItem`: one item in full, for a row the reader opens.
+async fn get_turn_item(state: &SharedState, payload: &Value) -> Reply {
+    let field = |key: &str| non_blank(payload, key).map(|id| id.trim().to_owned());
+    let (thread_id, item_id) = match (field("threadId"), field("itemId")) {
+        (Ok(thread_id), Ok(item_id)) => (thread_id, item_id),
+        (Err(reply), _) | (_, Err(reply)) => return reply,
+    };
+    let read_id = thread_id.clone();
+    let item = state
+        .read(move |connection| {
+            crate::orchestration::thread::read_turn_item(connection, &read_id, &item_id)
+        })
+        .await;
+    match item {
+        Ok(item) => success(item),
+        Err(error) => Reply::Exit(fail(json!({
+            "_tag": "OrchestrationV2GetThreadProjectionError",
+            "threadId": thread_id,
+            "message": "Failed to load turn item",
+            "cause": {"name": "OrchestratorProjectionError", "message": error.to_string()},
+        }))),
+    }
+}
+
 fn dispatch_error(command: &Value, error: &CommitError) -> Value {
     let command_id = command.get("commandId").cloned().unwrap_or(Value::Null);
     let command_type = command.get("type").cloned().unwrap_or(Value::Null);
@@ -866,6 +1023,14 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
             "name": "OrchestratorProviderSelectionBusyError",
         });
     } else if let CommitError::Refused(refusal) = error
+        && crate::host::managed_policy::is_ceiling_refusal(&refusal.0)
+    {
+        // Node raises the ceiling as its own tagged error, not a dispatch failure.
+        wire["cause"] = json!({
+            "name": "OrchestratorRuntimeModeAboveCeilingError",
+            "message": refusal.0,
+        });
+    } else if let CommitError::Refused(refusal) = error
         && let Some(thread_id) = refusal
             .0
             .strip_prefix("No orchestration projection exists for thread ")
@@ -876,6 +1041,23 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
             "name": "OrchestratorProjectionError",
             "message": format!("Failed to load orchestration projection for thread {thread_id}."),
             "cause": {"name": "ProjectionStoreThreadNotFoundError", "message": refusal.0},
+        });
+    } else if let CommitError::Refused(refusal) = error
+        && let Some(cause) =
+            provider_gate::refusal_cause(&refusal.0, command_id.as_str().unwrap_or_default())
+    {
+        wire["cause"] = cause;
+    } else if let CommitError::Refused(refusal) = error
+        && command_type == "queued-run.edit"
+    {
+        // A refused edit is reported as rejected, so clients drop it instead of retrying.
+        wire["cause"] = json!({
+            "cause": refusal.0,
+            "message": format!(
+                "Orchestration command queued-run.edit ({}) was rejected before commit.",
+                command_id.as_str().unwrap_or_default()
+            ),
+            "name": "OrchestratorCommandRejectedError",
         });
     } else if let CommitError::Refused(refusal) = error {
         wire["cause"] = json!({
@@ -961,7 +1143,13 @@ async fn dispatch_command(state: &SharedState, mut payload: Value) -> Reply {
     }
 }
 
-async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
+async fn launch_thread(state: &SharedState, mut payload: Value) -> Reply {
+    // Only the server stamps where work came from, so a client's launch cannot claim it.
+    if let Some(fields) = payload.as_object_mut() {
+        for field in ["linkOrigin", "delegatedFrom", "workflowRun"] {
+            fields.remove(field);
+        }
+    }
     let mut launch =
         match serde_json::from_value::<t3_protocol::commands::ThreadLaunch>(payload.clone()) {
             Ok(launch) => launch,
@@ -1043,6 +1231,30 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
             "resumed": launched.resumed,
             "sequence": launched.sequence,
         })),
+        Err(CommitError::Refused(refusal))
+            if let Some(cause) = launch_refusal_cause(&refusal.0, &payload["commandId"]) =>
+        {
+            // Checked before the launch began: the refusal itself is what the user reads.
+            let before = cause["name"] == "ThreadManagementProviderInstanceDisabledError";
+            Reply::Exit(fail(json!({
+                "_tag": "OrchestrationV2ThreadLaunchError",
+                "commandId": payload["commandId"],
+                "projectId": payload["projectId"],
+                "message": if before { &refusal.0 } else { "Failed to launch thread" },
+                "cause": if before {
+                    cause
+                } else {
+                    json!({
+                        "name": "ThreadLaunchError",
+                        "message": format!(
+                            "Thread launch {} failed during create-thread.",
+                            payload["commandId"].as_str().unwrap_or_default()
+                        ),
+                        "cause": cause,
+                    })
+                },
+            })))
+        }
         Err(error) => Reply::Exit(fail(json!({
             "_tag": "OrchestrationV2ThreadLaunchError",
             "commandId": payload.get("commandId").cloned().unwrap_or(Value::Null),
@@ -1051,6 +1263,17 @@ async fn launch_thread(state: &SharedState, payload: Value) -> Reply {
             "detail": error.to_string(),
         }))),
     }
+}
+
+/// The tagged error Node raises for a launch it refuses on its runtime mode or provider.
+fn launch_refusal_cause(refusal: &str, command_id: &Value) -> Option<Value> {
+    if crate::host::managed_policy::is_ceiling_refusal(refusal) {
+        return Some(json!({
+            "name": "OrchestratorRuntimeModeAboveCeilingError",
+            "message": refusal,
+        }));
+    }
+    provider_gate::refusal_cause(refusal, command_id.as_str().unwrap_or_default())
 }
 
 /// `ThreadMessageIntake.launchThread`: the first message's pending uploads, claimed for the

@@ -1,6 +1,5 @@
 //! The `McpToolAccess` rules for tools that change the environment rather than a thread
-//! (`writes`, `writesEnvironment`). Peer links never reach `/mcp` here, so `assertNotLinked`
-//! has nothing to refuse.
+//! (`writes`, `writesEnvironment`).
 
 use serde_json::Value;
 
@@ -29,8 +28,40 @@ pub fn assert_full_access(context: &Context, message: &str) -> Result<(), Value>
     }
 }
 
+const CHANGES_ENVIRONMENT: &str = "change projects or environment settings";
+
+/// `writes`: an orchestrating caller changing something that belongs to no thread, which work a
+/// fenced link started may not: none of it carries the link's origin.
+pub async fn threadless_writer(state: &SharedState, caller: &Caller) -> Result<Context, Value> {
+    let context = orchestrating_caller(state, caller).await?;
+    access::assert_not_linked(
+        caller,
+        &context,
+        "change this environment's scheduled tasks",
+    )?;
+    Ok(context)
+}
+
 /// `writesEnvironment`'s check, run before the handler and again where it rechecks.
 pub async fn environment_writer(state: &SharedState, caller: &Caller) -> Result<Context, Value> {
+    let context = orchestrating_caller(state, caller).await?;
+    access::assert_not_linked(caller, &context, CHANGES_ENVIRONMENT)?;
+    assert_full_access(&context, FULL_ACCESS_REQUIRED)?;
+    Ok(context)
+}
+
+/// `environment_writer` for what leaves everything already here as it was, such as adding a
+/// project: a fenced caller is held to its access alone.
+pub async fn environment_adder(state: &SharedState, caller: &Caller) -> Result<Context, Value> {
+    let context = orchestrating_caller(state, caller).await?;
+    let message =
+        access::full_access_message(caller, &context, FULL_ACCESS_REQUIRED, CHANGES_ENVIRONMENT);
+    assert_full_access(&context, &message)?;
+    Ok(context)
+}
+
+/// What a call bound for a linked environment checks here first: the caller, not what it names.
+pub async fn environment_forwarder(state: &SharedState, caller: &Caller) -> Result<Context, Value> {
     let context = orchestrating_caller(state, caller).await?;
     assert_full_access(&context, FULL_ACCESS_REQUIRED)?;
     Ok(context)

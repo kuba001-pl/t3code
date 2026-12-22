@@ -1,0 +1,200 @@
+//! The row under a message that shows while the pointer is on it: when it was sent, and what can
+//! be done with it (`AssistantMessageMeta`, `messageActions`).
+
+use std::time::Duration;
+
+use gpui_kit::{
+    App, ClipboardItem, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+use t3_client::t3_protocol::thread::{ItemStatus, TurnItem, TurnItemBody};
+
+use crate::assets::MONO_FONT;
+use crate::session::Session;
+use crate::theme::{RADIUS, Theme};
+use crate::time;
+use crate::ui::{icon, theme, tip};
+
+/// The group a message row and its footer share.
+pub const GROUP: &str = "message";
+
+const COPIED_FOR: Duration = Duration::from_millis(1200);
+const LINK_MAX_CHARS: usize = 8_000;
+
+fn action(id: ElementId, glyph: &'static str, theme: &Theme) -> Stateful<gpui_kit::Div> {
+    let hover = theme.accent;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(24.))
+        .rounded(RADIUS)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(icon(
+            glyph,
+            px(12.),
+            if glyph == "check" {
+                theme.primary
+            } else {
+                theme.muted_foreground
+            },
+        ))
+}
+
+/// `MessageCopyButton variant="ghost"`.
+#[derive(IntoElement)]
+struct CopyAction {
+    id: ElementId,
+    glyph: &'static str,
+    label: &'static str,
+    text: String,
+}
+
+impl RenderOnce for CopyAction {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let copied = window.use_keyed_state(self.id.clone(), cx, |_, _| false);
+        let done = *copied.read(cx);
+        let glyph = if done { "check" } else { self.glyph };
+        action(self.id, glyph, theme(cx))
+            .tooltip(tip(self.label))
+            .when(!done, |button| {
+                button.on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(self.text.clone()));
+                    copied.update(cx, |copied, cx| {
+                        *copied = true;
+                        cx.notify();
+                    });
+                    let copied = copied.downgrade();
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(COPIED_FOR).await;
+                        let _ = copied.update(cx, |copied, cx| {
+                            *copied = false;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                })
+            })
+    }
+}
+
+fn sent_at(iso: &str, theme: &Theme) -> gpui_kit::Div {
+    div()
+        .flex_none()
+        .text_xs()
+        .line_height(px(16.))
+        .text_color(theme.muted_foreground)
+        .child(time::day_clock(iso))
+}
+
+/// `promptLinkFor`: a link that opens a new thread with this prompt.
+fn prompt_link(prompt: &str) -> Option<String> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() || prompt.encode_utf16().count() > LINK_MAX_CHARS {
+        return None;
+    }
+    url::Url::parse_with_params("https://app.t3.codes/new", [("prompt", prompt)])
+        .ok()
+        .map(String::from)
+}
+
+pub fn user(item: &TurnItem, text: &str, theme: &Theme) -> gpui_kit::Div {
+    let id = |name: &str| ElementId::Name(format!("{name}:{}", item.base.id).into());
+    let text = crate::chips::with_labels(text);
+    let link = prompt_link(&text);
+    div()
+        .flex()
+        .h(px(24.))
+        .items_center()
+        .gap_2()
+        .opacity(0.)
+        .group_hover(GROUP, |style| style.opacity(1.))
+        .child(sent_at(&item.base.updated_at, theme))
+        .child(
+            div()
+                .flex()
+                .gap(px(2.))
+                .when(!text.trim().is_empty(), |actions| {
+                    actions.child(CopyAction {
+                        id: id("copy"),
+                        glyph: "copy",
+                        label: "Copy message",
+                        text,
+                    })
+                })
+                .children(link.map(|text| CopyAction {
+                    id: id("copy-link"),
+                    glyph: "link",
+                    label: "Copy prompt link",
+                    text,
+                })),
+        )
+}
+
+pub fn assistant(
+    item: &TurnItem,
+    session: &Entity<Session>,
+    theme: &Theme,
+    cx: &App,
+) -> gpui_kit::Div {
+    let TurnItemBody::AssistantMessage { text, .. } = &item.body else {
+        return div();
+    };
+    let id = |name: &str| ElementId::Name(format!("{name}:{}", item.base.id).into());
+    let completed = item.base.status == ItemStatus::Completed;
+    // A thread beside something else has no place to open the fork in.
+    let fork = item
+        .base
+        .run_id
+        .clone()
+        .filter(|_| completed && !session.read(cx).is_hosted());
+    div()
+        .flex()
+        .h(px(24.))
+        .items_center()
+        .gap_2()
+        .when(!completed, |row| row.child(status_badge(item, theme)))
+        .when(!text.trim().is_empty(), |row| {
+            row.child(CopyAction {
+                id: id("copy"),
+                glyph: "copy",
+                label: "Copy message",
+                text: text.clone(),
+            })
+        })
+        .children(fork.map(|run| {
+            let session = session.clone();
+            let thread = item.base.thread_id.clone();
+            action(id("fork"), "git-fork", theme)
+                .tooltip(tip("Fork from this response"))
+                .on_click(move |_, _, cx| {
+                    session.update(cx, |session, cx| {
+                        session.fork_from_run(thread.clone(), run.clone(), cx);
+                    });
+                })
+        }))
+        .child(sent_at(&item.base.updated_at, theme))
+}
+
+fn status_badge(item: &TurnItem, theme: &Theme) -> gpui_kit::Div {
+    let status = serde_json::to_value(item.base.status)
+        .ok()
+        .and_then(|status| status.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    div()
+        .flex_none()
+        .rounded_full()
+        .border_1()
+        .border_color(theme.border.opacity(0.7))
+        .px(px(6.))
+        .py(px(2.))
+        .font_family(MONO_FONT)
+        .text_size(px(10.))
+        .line_height(px(14.))
+        .text_color(theme.muted_foreground)
+        .child(SharedString::from(status))
+}

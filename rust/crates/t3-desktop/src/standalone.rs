@@ -34,13 +34,7 @@ pub fn page(theme: &Theme, children: Vec<AnyElement>) -> Div {
                 .bg(theme.background)
                 .shadow(if dark {
                     vec![
-                        BoxShadow {
-                            color: gpui_kit::black().opacity(0.9),
-                            offset: point(px(0.), px(24.)),
-                            blur_radius: px(72.),
-                            spread_radius: px(-24.),
-                            inset: false,
-                        },
+                        crate::ui::css_shadow(gpui_kit::black().opacity(0.9), 24., 72., -24.),
                         BoxShadow {
                             color: gpui_kit::white().opacity(0.04),
                             offset: point(px(0.), px(1.)),
@@ -50,13 +44,12 @@ pub fn page(theme: &Theme, children: Vec<AnyElement>) -> Div {
                         },
                     ]
                 } else {
-                    vec![BoxShadow {
-                        color: gpui_kit::black().opacity(0.65),
-                        offset: point(px(0.), px(24.)),
-                        blur_radius: px(64.),
-                        spread_radius: px(-24.),
-                        inset: false,
-                    }]
+                    vec![crate::ui::css_shadow(
+                        gpui_kit::black().opacity(0.65),
+                        24.,
+                        64.,
+                        -24.,
+                    )]
                 })
                 .children(children),
         )

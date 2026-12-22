@@ -15,6 +15,7 @@
 mod agent_device;
 mod android;
 mod ax;
+mod hub;
 pub mod live;
 pub mod pixels;
 mod process;
@@ -25,11 +26,12 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub use agent_device::AgentDeviceBackend;
 pub use android::AndroidBackend;
 pub use ax::{AxNode, Rect, Snapshot};
+pub use hub::FoldPosture;
 pub use live::{FrameRing, LiveFrame, LiveFrames, PixelFormat, RingWriter, ring_poll_interval};
 pub use x86sim::{PRESETS, Preset, X86SimBackend};
 
@@ -77,7 +79,7 @@ impl Error {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Platform {
     Ios,
@@ -383,6 +385,21 @@ pub trait DeviceBackend: Send + Sync + 'static {
         Err(unsupported(self.name(), "record stop"))
     }
     async fn snapshot(&self, id: &str) -> Result<Snapshot>;
+    /// The accessibility frames the Device panel draws, as expo-device-hub answers them: the
+    /// `serve-emu` snapshot for Android, serve-sim's `ax` tree for Apple.
+    async fn accessibility(&self, id: &str, captured_at: &str) -> Result<serde_json::Value> {
+        let _ = captured_at;
+        let snapshot = self.snapshot(id).await?;
+        Ok(hub::apple_accessibility(
+            &snapshot,
+            self.display_size(id).await?,
+        ))
+    }
+    /// An Android foldable's posture, set first when `posture` is given.
+    async fn fold(&self, id: &str, posture: Option<FoldPosture>) -> Result<serde_json::Value> {
+        let _ = (id, posture);
+        Err(unsupported(self.name(), "folding"))
+    }
     async fn input(&self, id: &str, input: &Input) -> Result<()>;
     async fn screenshot(&self, id: &str) -> Result<Frame>;
     /// A screenshot for an agent: Apple simulators save 1x points unless `density` asks for that

@@ -677,7 +677,7 @@ async fn reviewer_named(state: &SharedState, reference: &Ref, name: &str) -> Res
 }
 
 pub async fn pull_request_update(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    access::writing_caller(state, caller).await?;
+    access::capability_writer(state, caller).await?;
     let has = |key: &str| args.get(key).is_some();
     if ![
         "title",
@@ -754,7 +754,7 @@ pub async fn pull_request_respond(
     caller: &Caller,
     args: &Value,
 ) -> ToolResult {
-    access::writing_caller(state, caller).await?;
+    access::capability_writer(state, caller).await?;
     let body = text(args, "body");
     let thread_id = text(args, "reviewThreadId");
     let resolved = args["resolved"].as_bool();
@@ -874,7 +874,7 @@ async fn review_comments(
 }
 
 pub async fn pull_request_review(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    access::writing_caller(state, caller).await?;
+    access::capability_writer(state, caller).await?;
     let verdict = text(args, "verdict").unwrap_or_default();
     let expected = text(args, "expectedHeadSha");
     if verdict == "approve" && expected.is_none() {
@@ -953,7 +953,7 @@ fn is_head_sha(head: &str, expected: &str) -> bool {
 }
 
 pub async fn pull_request_merge(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    access::writing_caller(state, caller).await?;
+    access::capability_writer(state, caller).await?;
     let located = locate(state, caller, args).await?;
     let reference = &located.reference;
     let expected = text(args, "expectedHeadSha").unwrap_or_default();
@@ -1016,7 +1016,7 @@ pub async fn ci_logs(state: &SharedState, caller: &Caller, args: &Value) -> Tool
 }
 
 pub async fn ci_rerun(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    access::writing_caller(state, caller).await?;
+    access::capability_writer(state, caller).await?;
     let located = locate(state, caller, args).await?;
     let checks =
         crate::forge::pr_checks::rerun_checks(state, &located.reference, text(args, "check"))
