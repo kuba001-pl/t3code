@@ -342,7 +342,10 @@ fn conversation_head(start: &RunStartContext) -> Option<&str> {
 pub struct ClaudeSession {
     client: Arc<StreamJsonClient>,
     thread_id: String,
-    native_id: String,
+    /// The native session the CLI is on, and the ones it was on before (`clearedNativeSessions`):
+    /// /clear moves a live process to a new session id.
+    native_id: Mutex<String>,
+    left_native_ids: Mutex<Vec<String>>,
     /// The live selection: the API model id and the flag settings last applied.
     selection: tokio::sync::Mutex<(String, Value)>,
     payload: Value,
@@ -393,6 +396,28 @@ pub struct ClaudeSession {
 }
 
 impl ClaudeSession {
+    fn native_id(&self) -> String {
+        lock(&self.native_id).clone()
+    }
+
+    /// `adoptNativeSessionId`: `init` named another native session than the one T3 opened.
+    fn adopt_native_id(&self, providers: &Providers, native_id: &str) {
+        let left = std::mem::replace(&mut *lock(&self.native_id), native_id.to_owned());
+        let mut ledgers = lock(&providers.claude.ledgers);
+        if let Some(ledger) = ledgers.remove(&left) {
+            ledgers.insert(native_id.to_owned(), ledger);
+        }
+        lock(&self.left_native_ids).push(left);
+    }
+
+    /// Whether `native_id` is this session under its current or an earlier id.
+    fn is_native(&self, native_id: &str) -> bool {
+        *lock(&self.native_id) == native_id
+            || lock(&self.left_native_ids)
+                .iter()
+                .any(|left| left == native_id)
+    }
+
     /// `applySessionTitle`: renames the native session unless it already has `title`. A failed or
     /// timed-out rename forgets the applied title so the next turn sends it again.
     async fn apply_title(&self, title: &str) {
@@ -722,7 +747,7 @@ impl Sessions {
         else {
             return;
         };
-        if session.native_id != native_id || session.process_gone.load(Ordering::Relaxed) {
+        if !session.is_native(native_id) || session.process_gone.load(Ordering::Relaxed) {
             return;
         }
         session.apply_title(title).await;
@@ -999,7 +1024,8 @@ async fn open_session(
     Ok(Arc::new(ClaudeSession {
         client,
         thread_id: start.thread_id.clone(),
-        native_id,
+        native_id: Mutex::new(native_id),
+        left_native_ids: Mutex::default(),
         selection: tokio::sync::Mutex::new((
             api_model(start),
             flag_settings(&start.run["modelSelection"]),
@@ -1180,7 +1206,7 @@ pub(crate) async fn start_turn(
     // A rewind to the thread start gives the thread a new, empty native session.
     let reset = previous
         .as_ref()
-        .is_some_and(|session| thread_native.is_some_and(|native| native != session.native_id));
+        .is_some_and(|session| thread_native.is_some_and(|native| !session.is_native(native)));
     let head = conversation_head(&start);
     // A pinned head decides where a fresh process resumes.
     let live = previous.clone().filter(|session| {
@@ -1201,7 +1227,7 @@ pub(crate) async fn start_turn(
     } else {
         previous
             .as_ref()
-            .map(|session| session.native_id.clone())
+            .map(|session| session.native_id())
             .or_else(|| thread_native.map(str::to_owned))
     };
     let resume = live.is_none()
@@ -1244,6 +1270,7 @@ pub(crate) async fn start_turn(
         previous.is_none(),
     );
     let forked_thread = forked.is_some();
+    let fresh = start.provider_thread["nativeThreadRef"]["nativeId"].is_null();
     let (started, begun) = begin_run(
         &start,
         run_id,
@@ -1251,11 +1278,6 @@ pub(crate) async fn start_turn(
         &provider_session_id,
         &native_id,
         |thread| {
-            // The attachment budget carries over while the native session lasts.
-            let mut metadata = thread["nativeMetadata"]
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
             // A fork's thread is the one `forkThread` returned (`makeProviderThread`): no title,
             // goal or background tasks yet.
             if forked_thread {
@@ -1263,10 +1285,10 @@ pub(crate) async fn start_turn(
                     fields.remove("goal");
                     fields.remove("pendingBackgroundTasks");
                 }
-            } else {
-                metadata.insert("title".into(), json!(title));
+            } else if fresh {
+                // `ensureThread` titles the session it creates; a recorded one keeps its metadata.
+                thread["nativeMetadata"]["title"] = json!(title);
             }
-            thread["nativeMetadata"] = Value::Object(metadata);
             handoffs.shape_running_thread(&start, thread, true);
         },
     );
@@ -1293,7 +1315,7 @@ pub(crate) async fn start_turn(
             let applied_title = if resume {
                 previous
                     .as_ref()
-                    .filter(|session| session.native_id == native_id)
+                    .filter(|session| session.is_native(&native_id))
                     .and_then(|session| lock(&session.applied_title).clone())
                     .or_else(|| {
                         str_field(&start.provider_thread["nativeMetadata"], "title")
@@ -1520,7 +1542,7 @@ fn auto_fallback_notice(
     if session.requested_mode != "auto"
         || opened == "auto"
         || continuation
-        || !lock(&providers.claude.auto_fallbacks).insert(session.native_id.clone())
+        || !lock(&providers.claude.auto_fallbacks).insert(session.native_id())
     {
         return None;
     }
@@ -1556,10 +1578,17 @@ impl ClaudeSession {
             if let Some((input, output)) = self.record_result(providers, &frame) {
                 frame[GROWTH] = json!([input, output]);
             }
-        } else if frame["type"] == "system"
-            && frame["subtype"] == "init"
-            && !self.received_init.swap(true, Ordering::Relaxed)
-        {
+        } else if frame["type"] == "system" && frame["subtype"] == "init" {
+            if let Some(reported) = str_field(&frame, "session_id")
+                && !reported.is_empty()
+                && !self.process_gone.load(Ordering::Relaxed)
+                && *lock(&self.native_id) != reported
+            {
+                self.adopt_native_id(providers, reported);
+            }
+            if self.received_init.swap(true, Ordering::Relaxed) {
+                return frame;
+            }
             *lock(&self.opened_mode) = Some(
                 frame["permissionMode"]
                     .as_str()
@@ -1604,10 +1633,10 @@ impl ClaudeSession {
         let mut ledgers = lock(&providers.claude.ledgers);
         match ledger.as_ref() {
             Some(ledger) => {
-                ledgers.insert(self.native_id.clone(), ledger.clone());
+                ledgers.insert(self.native_id(), ledger.clone());
             }
             None => {
-                ledgers.remove(&self.native_id);
+                ledgers.remove(&self.native_id());
             }
         }
         growth
@@ -1948,6 +1977,17 @@ async fn run_turn(
                         break (status, Some(message), ledger);
                     }
                     Some("system") if message["subtype"] == "init" => {
+                        let native_id = session.native_id();
+                        if turn.provider_thread["nativeThreadRef"]["nativeId"] != native_id.as_str() {
+                            let mut thread = lock(&active.provider_thread);
+                            for thread in [&mut turn.provider_thread, &mut *thread] {
+                                thread["nativeThreadRef"] =
+                                    claude_adapter::native_ref(&native_id, "strong");
+                                thread["nativeConversationHeadRef"] = Value::Null;
+                            }
+                            drop(thread);
+                            writer.emit(turn.roster_update());
+                        }
                         if let Some(notice) =
                             auto_fallback_notice(&providers, &session, turn.continuation)
                         {
@@ -2152,8 +2192,14 @@ async fn run_turn(
     let turn_id = turn.ctx.provider_turn_id();
     turn.subagents.roster.end_turn(&turn_id, keeps_tasks);
     started.provider_thread["pendingBackgroundTasks"] = turn.subagents.roster.published();
-    started.provider_thread["nativeMetadata"] =
-        lock(&active.provider_thread)["nativeMetadata"].clone();
+    {
+        let current = lock(&active.provider_thread);
+        started.provider_thread["nativeMetadata"] = current["nativeMetadata"].clone();
+        if started.provider_thread["nativeThreadRef"] != current["nativeThreadRef"] {
+            started.provider_thread["nativeThreadRef"] = current["nativeThreadRef"].clone();
+            started.provider_thread["nativeConversationHeadRef"] = Value::Null;
+        }
+    }
     *lock(&session.subagents) = std::mem::take(&mut turn.subagents);
     if session.process_gone.load(Ordering::Relaxed) {
         // With no CLI left, the session shows the next turn's launch (`nextTurnLaunches`).
