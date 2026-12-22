@@ -385,6 +385,11 @@ impl AcpClient {
             .await
     }
 
+    /// `None` once the agent was reaped.
+    pub async fn process_id(&self) -> Option<u32> {
+        self.child.lock().await.inner().id()
+    }
+
     /// Kills the agent and everything it started.
     pub async fn kill(&self) {
         self.child.lock().await.kill().await;
@@ -421,7 +426,7 @@ async fn exit_status(child: &Mutex<GroupChild>) -> String {
     String::new()
 }
 
-fn signal_name(raw: i32) -> Option<&'static str> {
+pub(super) fn signal_name(raw: i32) -> Option<&'static str> {
     use rustix::process::Signal;
     [
         (Signal::HUP, "SIGHUP"),

@@ -86,7 +86,7 @@ pub(super) fn update_required(model: &Value, min_version: &str) -> Value {
 }
 
 /// `codexModelFamily`.
-fn codex_family(slug: &str) -> &str {
+pub(super) fn codex_family(slug: &str) -> &str {
     slug.strip_prefix("openai.")
         .filter(|family| family.starts_with("gpt-"))
         .unwrap_or(slug)

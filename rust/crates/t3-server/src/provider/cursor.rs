@@ -1072,7 +1072,7 @@ pub(crate) async fn start_turn(
         .clone()
         .filter(|told| told.agent == agent.agent_id)
         .unwrap_or_else(|| Told {
-            orchestration: start.provider_turn_ordinal > 1,
+            orchestration: start.provider_turn_ordinal > 1 && !start.recover,
             ..Told::forgotten(&agent.agent_id)
         });
     let interrupted = lock(&session.interrupted)

@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use super::acp::{AcpClient, AcpError, Inbound, Spawn};
+use super::acp::{AcpClient, AcpError, Inbound};
 use super::auth_flow::{FlowCtx, SetupError};
 use super::status::Status;
 
@@ -27,7 +27,7 @@ pub(crate) fn methods() -> Vec<Value> {
 
 pub(crate) struct CodexCliAuth {
     instance_id: String,
-    launch: super::codex::Launch,
+    launch: super::codex_launch::Launch,
     home: Option<String>,
     server_cwd: PathBuf,
     status: Arc<Status>,
@@ -57,7 +57,7 @@ fn login_failure(message: Option<&str>) -> SetupError {
 
 impl CodexCliAuth {
     pub fn new(instance_id: &str, entry: &Value, status: Arc<Status>, server_cwd: PathBuf) -> Self {
-        let launch = super::codex::launch(entry);
+        let launch = super::codex_launch::launch(entry);
         let home = launch
             .env
             .iter()
@@ -85,19 +85,15 @@ impl CodexCliAuth {
     }
 
     async fn on_changed(&self) {
+        self.status.codex_helpers.forget(&self.instance_id);
         self.status.refresh_only(Some(&self.instance_id)).await;
     }
 
     async fn open(&self, operation: &str) -> Result<Client, SetupError> {
-        let spawned = AcpClient::spawn_with(&Spawn {
-            command: &self.launch.binary,
-            args: &self.launch.args,
-            cwd: &self.server_cwd,
-            env: self.launch.env.clone(),
-            env_remove: Vec::new(),
-            jsonrpc_member: false,
-            log_label: "codex app-server",
-        });
+        let spawned = self
+            .launch
+            .spawn(&self.server_cwd, "codex app-server")
+            .await;
         let (client, inbound) = spawned.map_err(|error| match error {
             AcpError::Spawn(_) => SetupError::new(
                 operation,

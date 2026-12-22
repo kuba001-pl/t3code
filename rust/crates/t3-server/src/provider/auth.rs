@@ -223,10 +223,7 @@ pub(crate) fn rebuild(providers: &Arc<Providers>, instance_id: &str) {
 
 /// Builds every instance's sign-in controller, as Node's registry does at startup: an ACP agent's
 /// methods are discovered right away.
-pub(crate) fn warm(providers: &Arc<Providers>) {
-    if tokio::runtime::Handle::try_current().is_err() {
-        return;
-    }
+pub(super) fn warm(providers: &Arc<Providers>) {
     let settings = crate::server_config::read_settings(&providers.engine().config.settings_path());
     let ids: Vec<String> = settings
         .get("providerInstances")

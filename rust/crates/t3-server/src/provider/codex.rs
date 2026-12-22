@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
 
-use super::acp::{AcpClient, Inbound, Spawn};
+use super::acp::{AcpClient, Inbound};
 use super::codex_adapter::{self, CodexContext, CodexTurn, Pending};
 use super::codex_goals::Goals;
 use super::codex_items::{APP_READ, drop_app};
@@ -87,42 +87,6 @@ pub fn initialize_params(session: bool) -> Value {
         "capabilities": capabilities,
         "clientInfo": {"name": CLIENT_NAME, "title": CLIENT_NAME, "version": CLIENT_VERSION},
     })
-}
-
-/// How a Codex instance is launched (`makeCodexAppServerSpawnCommand`, `codexAppServerArgs`).
-pub struct Launch {
-    pub binary: String,
-    pub args: Vec<String>,
-    pub env: Vec<(String, String)>,
-}
-
-pub fn launch(instance: &Value) -> Launch {
-    let config = &instance["config"];
-    let binary = str_field(config, "binaryPath")
-        .filter(|path| !path.trim().is_empty())
-        .unwrap_or("codex")
-        .to_owned();
-    let mut args = vec![
-        "app-server".to_owned(),
-        "-c".to_owned(),
-        "thread_unload_delay_secs=0".to_owned(),
-    ];
-    args.extend(
-        str_field(config, "launchArgs")
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_owned),
-    );
-    // Codex records the originator at spawn; the shared model cache depends on it.
-    let mut env = super::acp_flavor::instance_env(instance);
-    env.push((
-        "CODEX_INTERNAL_ORIGINATOR_OVERRIDE".to_owned(),
-        CLIENT_NAME.to_owned(),
-    ));
-    if let Some(home) = str_field(config, "homePath").filter(|path| !path.trim().is_empty()) {
-        env.push(("CODEX_HOME".to_owned(), expand_home(home)));
-    }
-    Launch { binary, args, env }
 }
 
 pub fn expand_home(path: &str) -> String {
@@ -1071,18 +1035,11 @@ pub(crate) async fn open_session(
         *lock(&session.last_activity) = tokio::time::Instant::now();
         return Ok(session.clone());
     }
-    let launch = launch(&instance_entry(&providers.engine().config, instance_id));
+    let launch =
+        super::codex_launch::launch(&instance_entry(&providers.engine().config, instance_id));
     let zone = super::codex_failure::time_zone(&launch.env);
     let server_cwd = providers.engine().config.cwd.clone();
-    let (client, mut inbound) = AcpClient::spawn_with(&Spawn {
-        command: &launch.binary,
-        args: &launch.args,
-        cwd: &server_cwd,
-        env: launch.env,
-        env_remove: Vec::new(),
-        jsonrpc_member: false,
-        log_label: "codex app-server",
-    })?;
+    let (client, mut inbound) = launch.spawn(&server_cwd, "codex app-server").await?;
     let initialized = tokio::time::timeout(
         Duration::from_secs(120),
         client.request("initialize", initialize_params(true)),

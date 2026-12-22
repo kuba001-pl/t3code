@@ -12,6 +12,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::acp::AcpError;
+use super::acp_devin;
 use super::acp_elicitation::Form;
 use super::acp_flavor;
 use super::acp_flavor::FlavorKind;
@@ -90,8 +91,14 @@ pub struct PendingRequest {
 
 #[derive(Clone)]
 pub enum PendingKind {
-    Approval { options: Vec<Value> },
-    Question { form: Form },
+    /// `execute`: the approval is for running a command.
+    Approval {
+        options: Vec<Value>,
+        execute: bool,
+    },
+    Question {
+        form: Form,
+    },
 }
 
 pub struct AcpTurn {
@@ -614,7 +621,10 @@ impl AcpTurn {
             self.tool_order.push(id.clone());
         }
         let tool = self.tools.entry(id.clone()).or_default();
-        let merged = acp_tools::merge(tool.state.as_ref(), next);
+        let mut merged = acp_tools::merge(tool.state.as_ref(), next);
+        if self.ctx.flavor == FlavorKind::Devin {
+            acp_devin::normalize_tool(&mut merged);
+        }
         let shown = tool.pace.shows(tool.state.as_ref(), &merged);
         // A failure racing Stop needs fx's own cancellation mark before it counts as stopped.
         let open = tool.state.as_ref().is_none_or(|before| !before.ended());
@@ -838,7 +848,10 @@ impl AcpTurn {
             .and_then(|tool| tool.state.as_ref());
         let params = &acp_permission::with_tracked_call(params, tracked);
         let call = &params["toolCall"];
-        let options = params["options"].as_array().cloned().unwrap_or_default();
+        let mut options = params["options"].as_array().cloned().unwrap_or_default();
+        if self.ctx.flavor == FlavorKind::Devin {
+            options.retain(acp_devin::answerable);
+        }
         let kind = if params["subject"]["type"] == "command" {
             Some("execute")
         } else {
@@ -862,6 +875,7 @@ impl AcpTurn {
             return Err(select_option(&options, "allow_once")
                 .or_else(|| select_option(&options, "allow_always")));
         }
+        let execute = kind == Some("execute");
         let mut events = self.close_all_text();
         let card = acp_permission::card(self.ctx.flavor, params);
         let request_kind = card.request_kind;
@@ -917,7 +931,7 @@ impl AcpTurn {
                 request,
                 node,
                 turn_item: item,
-                kind: PendingKind::Approval { options },
+                kind: PendingKind::Approval { options, execute },
             },
             events,
         ))
@@ -1050,7 +1064,7 @@ pub fn answer_result(
     answers: Option<&Map<String, Value>>,
 ) -> Value {
     match &pending.kind {
-        PendingKind::Approval { options } => {
+        PendingKind::Approval { options, .. } => {
             let option = match decision {
                 Some("accept") => select_option(options, "allow_once"),
                 Some("acceptForSession") => select_option(options, "allow_always")
@@ -1282,7 +1296,9 @@ pub fn prompt_failure(kind: FlavorKind, error: &AcpError, exit_reason: &str) -> 
 /// T3's own text, the sign-in hint for ACP's reserved `auth_required` (-32000).
 fn request_failure(kind: FlavorKind, code: i64, message: &str) -> Value {
     match kind {
-        FlavorKind::Kiro | FlavorKind::Generic => provider_failure(message, Some(code.to_string())),
+        FlavorKind::Kiro | FlavorKind::Generic | FlavorKind::Devin => {
+            provider_failure(message, Some(code.to_string()))
+        }
         FlavorKind::Fx if code == -32000 => provider_failure(super::failure::SIGN_IN, None),
         FlavorKind::Fx => provider_failure("", None),
     }
@@ -1296,7 +1312,7 @@ pub fn stop_reason_failure(kind: FlavorKind, result: &Value) -> Option<Value> {
             let code = error["code"].as_i64();
             let message = error["message"].as_str();
             return Some(match kind {
-                FlavorKind::Kiro | FlavorKind::Generic => request_failure(
+                FlavorKind::Kiro | FlavorKind::Generic | FlavorKind::Devin => request_failure(
                     kind,
                     code.unwrap_or(-32603),
                     message.unwrap_or("Provider turn failed."),

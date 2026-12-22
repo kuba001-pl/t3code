@@ -23,13 +23,13 @@ pub const CHILD_TEXT_FLUSH_INTERVAL_MS: u64 = 400;
 /// `AcpAdapterV2SubagentUpdate`.
 #[derive(Clone)]
 pub struct SubagentUpdate {
-    task_id: String,
-    child_session_id: Option<String>,
-    prompt: String,
-    title: Option<String>,
-    model: Option<String>,
-    status: &'static str,
-    result: Option<String>,
+    pub(super) task_id: String,
+    pub(super) child_session_id: Option<String>,
+    pub(super) prompt: String,
+    pub(super) title: Option<String>,
+    pub(super) model: Option<String>,
+    pub(super) status: &'static str,
+    pub(super) result: Option<String>,
 }
 
 #[derive(Default)]
@@ -236,7 +236,8 @@ pub fn update_of(flavor: FlavorKind, tool: &ToolState) -> Option<SubagentUpdate>
     match flavor {
         FlavorKind::Fx => fx_update(tool),
         FlavorKind::Kiro => kiro_update(tool),
-        _ => None,
+        FlavorKind::Devin => super::acp_devin::subagent_update(tool),
+        FlavorKind::Generic => None,
     }
 }
 
@@ -254,7 +255,7 @@ impl AcpTurn {
         if session == root_session {
             return self.on_update(update);
         }
-        if !matches!(self.ctx.flavor, FlavorKind::Fx | FlavorKind::Kiro) {
+        if self.ctx.flavor == FlavorKind::Generic {
             return Vec::new();
         }
         let Some(task_id) = self.subagents.by_session.get(session).cloned() else {

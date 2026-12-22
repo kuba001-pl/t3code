@@ -827,6 +827,11 @@ impl Run {
         }
         let row = self.turn.failure_item(&failure);
         if limited {
+            let (status, id) = (
+                self.providers.status.clone(),
+                self.turn.ctx.instance_id.clone(),
+            );
+            tokio::spawn(async move { status.refresh_usage(&id).await });
             lock(&session.limited).insert(self.turn.ctx.provider_thread_id.clone(), row.clone());
         }
         row

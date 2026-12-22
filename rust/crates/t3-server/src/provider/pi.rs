@@ -893,7 +893,8 @@ async fn open_session(
         &payload,
         true,
     );
-    attached.truncate(1);
+    // A Pi replacing one that could not load the thread serves the session already attached.
+    attached.truncate(usize::from(!start.recover));
     providers
         .engine()
         .write(attached, Vec::new())
@@ -920,15 +921,18 @@ async fn open_session(
             let died = session.client.exited().await;
             providers.pi.forget(&session).await;
             session.close().await;
-            let mut events = Vec::new();
-            if died {
-                events.push(session.status_event("error", Some(PROCESS_EXITED)));
-                events.push(session.status_event("error", Some(super::failure::STREAM_CLOSED)));
-            } else {
-                events.push(session.status_event("stopped", None));
+            let failure = start.load_failure(error);
+            if !matches!(failure, ProviderError::ResumeLost(_)) {
+                let mut events = Vec::new();
+                if died {
+                    events.push(session.status_event("error", Some(PROCESS_EXITED)));
+                    events.push(session.status_event("error", Some(super::failure::STREAM_CLOSED)));
+                } else {
+                    events.push(session.status_event("stopped", None));
+                }
+                let _ = providers.engine().write(events, Vec::new()).await;
             }
-            let _ = providers.engine().write(events, Vec::new()).await;
-            Err(start.load_failure(error))
+            Err(failure)
         }
     }
 }
@@ -1059,9 +1063,11 @@ pub(crate) async fn start_turn(
                 let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
                     .as_str()
                     .map(str::to_owned);
-                register_thread(providers, &session, &start, resume)
-                    .await
-                    .map_err(|error| start.load_failure(error))?;
+                if let Err(error) = register_thread(providers, &session, &start, resume).await {
+                    providers.pi.forget(&session).await;
+                    session.close().await;
+                    return Err(start.load_failure(error));
+                }
             }
             session
         }

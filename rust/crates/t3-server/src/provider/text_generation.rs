@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncWriteExt;
 
-use super::Providers;
+use super::{Providers, codex_launch};
 use crate::orchestration::str_field;
 use crate::orchestration::title_prompt::{self, OUTPUT_SCHEMA};
 use crate::server_config::read_settings;
@@ -397,10 +397,9 @@ async fn run_codex(
     let cwd = PathBuf::from(&request.cwd);
     let list_failed =
         || "Codex could not list its MCP servers to turn them off for this request.".to_owned();
-    let mut list_args: Vec<String> = CODEX_NO_PLUGIN_ARGS
-        .iter()
-        .map(|a| (*a).to_owned())
-        .collect();
+    let launch_args = codex_launch::configured_args(instance);
+    let mut list_args = codex_launch::mcp_list_args(&launch_args);
+    list_args.extend(CODEX_NO_PLUGIN_ARGS.iter().map(|a| (*a).to_owned()));
     list_args.extend(["mcp", "list", "--json"].map(str::to_owned));
     let listed = run_cli(&binary, &list_args, &cwd, &env, "", MCP_LIST_TIMEOUT)
         .await
@@ -464,7 +463,9 @@ async fn run_codex(
     });
     let (_schema_dir, schema_path) = temp_file("codex-schema", &request.schema)?;
     let (_output_dir, output_path) = temp_file("codex-output", "")?;
-    let mut args = vec!["exec".to_owned()];
+    let launch_args = codex_launch::exec_args(&launch_args);
+    let takes_daybreak = codex_launch::takes_daybreak(&launch_args, &binary, &cwd, &env).await;
+    let mut servers_off = Vec::new();
     if !servers.is_empty() {
         let table = servers
             .iter()
@@ -476,9 +477,18 @@ async fn run_codex(
             })
             .collect::<Vec<_>>()
             .join(",");
-        args.extend(["--config".to_owned(), format!("mcp_servers={{{table}}}")]);
+        servers_off = vec!["--config".to_owned(), format!("mcp_servers={{{table}}}")];
     }
+    let mut args = vec!["exec".to_owned()];
+    args.extend(servers_off.iter().cloned());
+    args.extend(launch_args.iter().cloned());
     args.extend(CODEX_NO_PLUGIN_ARGS.iter().map(|a| (*a).to_owned()));
+    // A launch argument's own table replaces ours.
+    let own_table = regex::Regex::new(r"\bmcp_servers\s*=")
+        .is_ok_and(|table| launch_args.iter().any(|arg| table.is_match(arg)));
+    if own_table {
+        args.extend(servers_off);
+    }
     for name in &servers {
         if !name.contains('.') && !name.contains('=') {
             args.extend([
@@ -506,11 +516,12 @@ async fn run_codex(
             "features.codex_hooks=false",
             "--config",
             "features.hooks=false",
-            "--config",
-            "daybreak=false",
         ]
         .map(str::to_owned),
     );
+    if takes_daybreak {
+        args.extend(["--config", "daybreak=false"].map(str::to_owned));
+    }
     if let Some(tier) = tier {
         args.extend(["--config".to_owned(), format!("service_tier=\"{tier}\"")]);
     }

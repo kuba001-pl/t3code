@@ -2882,6 +2882,10 @@ async fn run_turn(
                             continue;
                         }
                         failure = reason;
+                        if failure.as_ref().is_some_and(|failure| failure["class"] == "usage_limit") {
+                            let (status, id) = (providers.status.clone(), instance.clone());
+                            tokio::spawn(async move { status.refresh_usage(&id).await });
+                        }
                         if status == "failed"
                             && message["num_turns"] == 0
                             && !session.resumed

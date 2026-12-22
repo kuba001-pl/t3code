@@ -443,6 +443,22 @@ pub(super) fn codex_skill_mention_text(text: &str) -> String {
     out
 }
 
+/// `$name` mentions of the skills an agent has, as the `/name` it runs them by.
+pub(super) fn slash_mentions(raw: &str, has: impl Fn(&str) -> bool) -> String {
+    let mut text = String::with_capacity(raw.len());
+    let mut last = 0;
+    for (start, end, name) in mentions(raw) {
+        if has(&name) {
+            text.push_str(&raw[last..start]);
+            text.push('/');
+            text.push_str(&name);
+            last = end;
+        }
+    }
+    text.push_str(&raw[last..]);
+    text
+}
+
 fn is_currency(c: char) -> bool {
     static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
     PATTERN
@@ -460,17 +476,7 @@ pub fn resolve_skill_text(raw: &str, cwd: &str) -> String {
         .into_iter()
         .filter(|skill| skill.user_invocable)
         .collect();
-    let mut text = String::new();
-    let mut last = 0;
-    for (start, end, name) in mentions(raw) {
-        if skills.iter().any(|skill| skill.name == name) {
-            text.push_str(&raw[last..start]);
-            text.push('/');
-            text.push_str(&name);
-            last = end;
-        }
-    }
-    text.push_str(&raw[last..]);
+    let text = slash_mentions(raw, |name| skills.iter().any(|skill| skill.name == name));
     let invoked: Vec<(String, String)> = slash_skill_names(&text)
         .into_iter()
         .filter_map(|name| {

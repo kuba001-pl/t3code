@@ -48,6 +48,7 @@ pub enum FlavorKind {
     Generic,
     Fx,
     Kiro,
+    Devin,
 }
 
 const COPILOT: &str = "github-copilot-cli";
@@ -183,8 +184,15 @@ impl Flavor {
                     )
                 })?;
                 let agent = registry_agent(config);
+                let devin = agent == "devin";
                 Ok(Flavor {
                     url_elicitation: true,
+                    client_capabilities_meta: devin.then(super::acp_devin::capabilities_meta),
+                    kind: if devin {
+                        FlavorKind::Devin
+                    } else {
+                        FlavorKind::Generic
+                    },
                     tool_exposure: match agent.as_str() {
                         // Claude Code searches its tools itself; Copilot follows
                         // `tools/list_changed`.
@@ -219,7 +227,7 @@ impl Flavor {
         }
         let mut capabilities = json!({
             "fs": {"readTextFile": false, "writeTextFile": false},
-            "terminal": false,
+            "terminal": self.kind == FlavorKind::Devin,
             "session": {"notices": {}, "compaction": {}},
             "elicitation": elicitation,
         });
@@ -875,8 +883,10 @@ impl Configurer<'_> {
         let applied = match flavor.kind {
             FlavorKind::Fx => self.apply_fx_model(flavor, model).await.map(|()| true),
             FlavorKind::Kiro => self.apply_kiro(selection).await.map(|()| true),
-            FlavorKind::Generic if model.is_empty() => Ok(true),
-            FlavorKind::Generic => self.apply_catalog_model(flavor, model).await,
+            FlavorKind::Generic | FlavorKind::Devin if model.is_empty() => Ok(true),
+            FlavorKind::Generic | FlavorKind::Devin => {
+                self.apply_catalog_model(flavor, model).await
+            }
         };
         let rejected = |error| match error {
             AcpError::Rpc { code: -32602, .. } => ConfigureError::ModelRejected,
@@ -913,7 +923,7 @@ impl Configurer<'_> {
                 &["mode"]
             }
             FlavorKind::Kiro => &["reasoningEffort", "mode"],
-            FlavorKind::Generic => &[],
+            FlavorKind::Generic | FlavorKind::Devin => &[],
         };
         // The thread's other options the session offers (`configSelections`). No ported flavor
         // maps its native modes to runtime modes, so under an administrator's ceiling below
@@ -1388,7 +1398,7 @@ async fn fx_default_choice(flavor: &Flavor, cwd: &str) -> Option<(String, String
 /// (flavors that apply models themselves, and `default`/`auto`, always pass).
 pub(crate) fn model_not_offered(flavor: &Flavor, state: &ConfigState, model: &str) -> bool {
     let model = model.trim();
-    if flavor.kind != FlavorKind::Generic
+    if matches!(flavor.kind, FlavorKind::Fx | FlavorKind::Kiro)
         || model.is_empty()
         || model == "default"
         || model == "auto"

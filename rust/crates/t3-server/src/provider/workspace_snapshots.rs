@@ -154,10 +154,20 @@ fn snapshot(
     snapshot
 }
 
-async fn scan(driver: &str, instance_id: &str, instance: Value, cwd: &Path) -> Option<Found> {
+async fn scan(
+    status: &Status,
+    driver: &str,
+    instance_id: &str,
+    instance: Value,
+    cwd: &Path,
+) -> Option<Found> {
     match driver {
         "claudeAgent" => status::scan_claude(instance, cwd).await,
-        "codex" => status::scan_codex(&instance, cwd).await.map(Found::skills),
+        "codex" => {
+            let helpers = &status.codex_helpers;
+            let skills = super::status_codex::scan(helpers, instance_id, &instance, cwd).await?;
+            Some(Found::skills(skills))
+        }
         "cursor" => {
             let cwd = cwd.to_string_lossy().into_owned();
             let probe = move || super::cursor_skills::probe(&cwd);
@@ -243,7 +253,9 @@ impl Status {
                 let base = status.workspaces.get(&key.0, &key.1);
                 let driver = machine["driver"].as_str().unwrap_or_default();
                 let instance = status.instance_entry(&key.0);
-                if let Some(found) = scan(driver, &key.0, instance, Path::new(&scan_cwd)).await {
+                if let Some(found) =
+                    scan(&status, driver, &key.0, instance, Path::new(&scan_cwd)).await
+                {
                     let next = snapshot(&key.1, &checked_at, &machine, base.as_ref(), found);
                     status.workspaces.publish(&key, &claim, base.as_ref(), next);
                     status.publish();

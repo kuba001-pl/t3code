@@ -369,19 +369,16 @@ pub fn is_v2(version: &str) -> bool {
         .is_some_and(|major| major >= 2)
 }
 
-/// `probeOpenCodeBinary`: the installed CLI's version. `offline` keeps a mise shim from
-/// downloading a missing one.
-pub async fn binary_version(launch: &Launch, offline: bool) -> Result<String, String> {
+/// `probeOpenCodeBinary`: the installed CLI's version.
+pub async fn binary_version(launch: &Launch) -> Result<String, String> {
     let mut command = tokio::process::Command::new(&launch.binary);
     command
         .arg("--version")
         .current_dir(&launch.cwd)
         .envs(launch.env.iter().map(|(key, value)| (key, value)))
+        .env(PROBE_ENV.0, PROBE_ENV.1)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    if offline {
-        command.env(PROBE_ENV.0, PROBE_ENV.1);
-    }
     let output = tokio::time::timeout(VERSION_TIMEOUT, command.output())
         .await
         .map_err(|_| "OpenCode CLI version probe timed out after 10 seconds.".to_owned())?
@@ -495,14 +492,14 @@ pub async fn probe_opencode(instance_id: &str, instance: &Value, cwd: &Path) -> 
     let config = &instance["config"];
     let installed = async {
         if is_local(&launch.server_url) {
-            binary_version(&launch, true).await.ok()
+            binary_version(&launch).await.ok()
         } else {
             None
         }
     };
     let probe = async {
         let version = if launch.server_url.is_empty() {
-            binary_version(&launch, true).await
+            binary_version(&launch).await
         } else {
             opencode1_server::server_version(&launch).await
         };
@@ -588,7 +585,7 @@ async fn probe_v2(
 
 /// The commands, skills and models OpenCode offers in `cwd` (`snapshotForCwd`).
 pub(super) async fn scan(instance_id: &str, instance: &Value, cwd: &Path) -> Option<Found> {
-    let launch = launch_of(instance, cwd);
+    let launch = launch_of(instance, &super::opencode::host_cwd());
     let config = &instance["config"];
     let folder = cwd.display().to_string();
     if opencode1_server::runs_v2(instance_id, &launch).await.ok()? {

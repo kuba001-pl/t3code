@@ -9,6 +9,7 @@
 
 pub mod acp;
 pub mod acp_adapter;
+mod acp_devin;
 mod acp_elicitation;
 pub mod acp_flavor;
 mod acp_kiro;
@@ -17,6 +18,7 @@ pub(crate) mod acp_registry;
 pub(crate) mod acp_registry_install;
 pub(crate) mod acp_registry_manage;
 mod acp_subagents;
+mod acp_terminals;
 pub(crate) mod acp_tools;
 pub mod attachments;
 pub(crate) mod auth;
@@ -57,6 +59,7 @@ mod codex_auth;
 mod codex_failure;
 mod codex_goals;
 mod codex_items;
+mod codex_launch;
 mod codex_outcome;
 mod codex_rewind;
 mod codex_run;
@@ -114,6 +117,7 @@ pub(crate) mod start_cancel;
 pub mod status;
 mod status_acp;
 mod status_advisory;
+mod status_codex;
 mod status_cursor;
 mod status_flavors;
 mod status_merge;
@@ -316,6 +320,8 @@ struct Session {
     /// The MCP credential this agent holds while it runs.
     _mcp_lease: Option<mcp::McpLease>,
     mcp_over_acp: Option<Arc<mcp_bridge::McpOverAcp>>,
+    /// Commands Devin runs through T3.
+    terminals: Option<Arc<acp_terminals::ClientTerminals>>,
     /// The agent advertises `session/close`, so stopping closes the session first.
     can_close: bool,
     /// Kiro names each prompt (`forkFromTurn.nativeTurnId`).
@@ -357,7 +363,34 @@ impl Session {
             .await;
         }
         self.client.kill().await;
+        if let Some(terminals) = &self.terminals {
+            terminals.dispose_all().await;
+        }
     }
+
+    /// Answers a `terminal/*` request beside the turn: a wait lasts as long as its command.
+    fn serve_terminal(self: &Arc<Self>, id: Value, method: String, params: Value) {
+        let session = self.clone();
+        let turn = lock(&self.active)
+            .as_ref()
+            .map(|active| active.provider_turn_id.clone());
+        tokio::spawn(async move {
+            let answer = match &session.terminals {
+                Some(terminals) => terminals.answer(&method, &params, turn.as_deref()).await,
+                None => return refuse_method(&session.client, id, &method).await,
+            };
+            let _ = match answer {
+                Ok(result) => session.client.respond(id, result).await,
+                Err(message) => session.client.respond_error(id, -32603, &message).await,
+            };
+        });
+    }
+}
+
+/// A request T3 has no handler for (`AcpRequestError.methodNotFound`).
+async fn refuse_method(client: &AcpClient, id: Value, method: &str) {
+    let message = format!("Method not found: {method}");
+    let _ = client.respond_error(id, -32601, &message).await;
 }
 
 /// `ProviderSessionManager` stops a resumable session after this long without a turn.
@@ -884,6 +917,12 @@ pub(crate) fn instance_entry(config: &crate::config::ServerConfig, instance_id: 
 }
 
 /// What finalization restores for an ACP turn: the snapshots the run started from.
+fn model_refused(model: &str) -> String {
+    format!(
+        "The agent did not accept the model \"{model}\". Choose another model for this provider, then retry."
+    )
+}
+
 struct TurnStart {
     ctx: TurnContext,
     started: Started,
@@ -896,14 +935,8 @@ struct TurnStart {
 impl Providers {
     pub fn new(engine: Arc<Engine>) -> Self {
         let status = status::Status::new(engine.config.clone());
-        // The first probe round runs in the background, like `ProviderRegistry` at startup.
         let command_output = Arc::new(command_output::CommandOutputHub::default());
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let probing = status.clone();
-            runtime.spawn(async move {
-                probing.refresh_initial().await;
-                probing.check_on_interval().await;
-            });
             let _guard = runtime.enter();
             command_output.release_settled(&engine);
         }
@@ -926,6 +959,21 @@ impl Providers {
             continuations: continuations::Continuations::default(),
             command_output,
         }
+    }
+
+    /// Checks every instance in the background, like `ProviderRegistry` at startup, and then on
+    /// an interval.
+    pub(crate) fn start_checks(self: &Arc<Self>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        auth::warm(self);
+        let providers = self.clone();
+        runtime.spawn(async move {
+            let status = providers.status.clone();
+            status.refresh_initial(move || auth::warm(&providers)).await;
+            status.check_on_interval().await;
+        });
     }
 
     pub(crate) fn engine(&self) -> &Arc<Engine> {
@@ -1270,9 +1318,7 @@ impl Providers {
                 Ok(()) => *session.configured.lock().await = Some(picked),
                 Err(error) => {
                     let message = match error {
-                        acp_flavor::ConfigureError::ModelRejected => format!(
-                            "The agent did not accept the model \"{model}\". Choose another model for this provider, then retry."
-                        ),
+                        acp_flavor::ConfigureError::ModelRejected => model_refused(&model),
                         acp_flavor::ConfigureError::Acp(_) => START_FAILED.to_owned(),
                     };
                     let events = failed_start_terminal_with(&self.engine, &started, &message).await;
@@ -1305,7 +1351,14 @@ impl Providers {
         }
 
         // The prompt resolves before the turn is installed, so a bad attachment cannot strand it.
-        let text = handoffs.prompt(&start.text);
+        let mut text = handoffs.prompt(&start.text);
+        if let Some(terminals) = &session.terminals {
+            text = acp_devin::skill_text(&text, &self.engine.config.caches_dir(), &instance_id);
+            terminals.set_asks(matches!(
+                start.runtime_mode.as_str(),
+                "approval-required" | "auto-accept-edits"
+            ));
+        }
         let compact =
             start.attachments.is_empty() && start.raw_text.trim().eq_ignore_ascii_case("/compact");
         if compact && !session.compacts {
@@ -1877,7 +1930,8 @@ impl Providers {
                                         client.respond_error(id, -32603, &message).await
                                     }
                                     None => {
-                                        client.respond_error(id, -32601, "Method not found").await
+                                        refuse_method(&client, id, &method).await;
+                                        Ok(())
                                     }
                                 };
                             });
@@ -1905,7 +1959,7 @@ impl Providers {
         .await
         .map_err(|error| match error {
             acp_flavor::ConfigureError::Acp(error) => error.into(),
-            error => failed(error.to_string()),
+            acp_flavor::ConfigureError::ModelRejected => ProviderError::Known(model_refused(model)),
         })?;
         let now = now_iso();
         let payload = json!({
@@ -1923,6 +1977,12 @@ impl Providers {
         killer.0 = None;
         let lease = credential.as_ref().map(|config| self.mcp.hold(config));
         let flavor_kind = flavor.kind;
+        let terminals = (flavor_kind == acp_flavor::FlavorKind::Devin).then(|| {
+            Arc::new(acp_terminals::ClientTerminals::new(
+                cwd.clone(),
+                env.clone(),
+            ))
+        });
         let session = Arc::new(Session {
             client,
             native_id: Mutex::new(native_id),
@@ -1938,6 +1998,7 @@ impl Providers {
             delivered: Mutex::new((None, None)),
             _mcp_lease: lease,
             mcp_over_acp,
+            terminals,
             can_close: !initialize["agentCapabilities"]["sessionCapabilities"]["close"].is_null(),
             elicitations: Arc::default(),
             image_prompts: initialize["agentCapabilities"]["promptCapabilities"]["image"] == true,
@@ -1980,6 +2041,20 @@ impl Providers {
                     },
                     None => message,
                 };
+                let message = match message {
+                    Inbound::Request { id, method, params } if method.starts_with("terminal/") => {
+                        session.serve_terminal(id, method, params);
+                        continue;
+                    }
+                    Inbound::Notification { method, mut params } if method == "session/update" => {
+                        if let Some(terminals) = &session.terminals {
+                            terminals.fill(&mut params);
+                            acp_devin::normalize_update(&mut params);
+                        }
+                        Inbound::Notification { method, params }
+                    }
+                    message => message,
+                };
                 // Sent under the lock: a turn that ends reads what it was given last.
                 let message = match &*lock(&session.active) {
                     Some(active) => {
@@ -1989,12 +2064,19 @@ impl Providers {
                     None => message,
                 };
                 match message {
-                    Inbound::Request { id, .. } => {
-                        let _ = session
-                            .client
-                            .respond(id, json!({"outcome": {"outcome": "cancelled"}}))
-                            .await;
-                    }
+                    Inbound::Request { id, method, .. } => match method.as_str() {
+                        "session/request_permission" => {
+                            let cancelled = json!({"outcome": {"outcome": "cancelled"}});
+                            let _ = session.client.respond(id, cancelled).await;
+                        }
+                        "elicitation/create" => {
+                            let _ = session
+                                .client
+                                .respond(id, json!({"action": "cancel"}))
+                                .await;
+                        }
+                        _ => refuse_method(&session.client, id, &method).await,
+                    },
                     message => {
                         let mut idle = session.idle_thread.lock().await;
                         // A turn may have opened while this waited.
@@ -2116,6 +2198,14 @@ impl Providers {
         let pending = lock(&active.pending)
             .remove(request_id)
             .ok_or_else(|| failed(format!("Runtime request {request_id} is not pending.")))?;
+        if let (
+            Some(terminals),
+            acp_adapter::PendingKind::Approval { execute: true, .. },
+            Some(answer @ ("accept" | "acceptForSession")),
+        ) = (&session.terminals, &pending.kind, decision)
+        {
+            terminals.grant(&active.provider_turn_id, answer == "acceptForSession");
+        }
         let result = acp_adapter::answer_result(&pending, decision, answers);
         session
             .client
@@ -3616,12 +3706,8 @@ async fn signed_in_request(
     };
     let configured = flavor.auth_method_id.as_deref();
     let advertised = initialize["authMethods"].as_array();
-    let by_agent = |auth: &&Value| {
-        matches!(
-            auth.get("type").and_then(Value::as_str),
-            None | Some("agent")
-        )
-    };
+    // The protocol schema knows only terminal methods apart: every other kind reads as the agent's.
+    let by_agent = |auth: &&Value| auth["type"] != "terminal";
     let picked = match (advertised, configured) {
         (Some(all), Some(id)) => all.iter().find(|auth| auth["id"] == id),
         (Some(all), None) => all.iter().find(by_agent),
@@ -3639,7 +3725,7 @@ async fn signed_in_request(
     }
     if let Some(auth) = picked.filter(|auth| !by_agent(auth)) {
         return Err(refused(format!(
-            "ACP authentication method {} cannot run inside a headless provider session",
+            "ACP authentication method {} requires terminal authentication, which cannot run inside a headless provider session",
             auth["id"]
         )));
     }
@@ -4166,11 +4252,7 @@ async fn handle_inbound(
                     let _ = client.respond(id, json!({"action": "decline"})).await;
                 }
             },
-            _ => {
-                let _ = client
-                    .respond(id, json!({"error": "unsupported by this client"}))
-                    .await;
-            }
+            _ => refuse_method(client, id, &method).await,
         },
         Inbound::Response { .. } | Inbound::Exited | Inbound::CaughtUp(_) => {}
     }

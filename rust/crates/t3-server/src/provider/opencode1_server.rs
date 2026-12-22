@@ -92,7 +92,7 @@ pub async fn runs_v2(instance_id: &str, launch: &Launch) -> Result<bool, String>
         return Ok(true);
     }
     let version = if launch.server_url.is_empty() {
-        super::status_opencode::binary_version(launch, false).await?
+        super::status_opencode::binary_version(launch).await?
     } else {
         server_version(launch).await?
     };

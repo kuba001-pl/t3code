@@ -17,11 +17,10 @@ use serde_json::{Map, Value, json};
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use super::acp::{AcpClient, Spawn};
 use super::model_manifest::Refresh;
 use super::stream_json::StreamJsonClient;
-use super::workspace_snapshots::{Found, Models, SCAN_TIMEOUT, Workspaces};
-use super::{claude, claude_catalog, codex, model_manifest};
+use super::workspace_snapshots::{Found, Models, Workspaces};
+use super::{claude, claude_catalog, codex, model_manifest, status_codex};
 use crate::config::ServerConfig;
 use crate::orchestration::str_field;
 use crate::server_config::{self, read_settings};
@@ -179,7 +178,7 @@ pub fn apply_placeholder(provider: &mut Value, driver: &str, instance: Option<&V
             provider["continuation"] =
                 json!({"groupKey": continuation_group_key(driver, "codex", config)});
             if provider["models"].as_array().is_some_and(Vec::is_empty) {
-                provider["models"] = json!(codex_models(Vec::new(), config));
+                provider["models"] = json!(status_codex::with_custom(Vec::new(), config));
             }
         }
         "claudeAgent" => {
@@ -247,6 +246,7 @@ const ENRICHMENT_REFRESH_TIMEOUT: Duration = Duration::from_secs(25);
 #[derive(Default)]
 struct Instance {
     probing: tokio::sync::Mutex<()>,
+    reading_usage: tokio::sync::Mutex<()>,
     /// A periodic check failed and has not been shown.
     recheck: std::sync::Mutex<bool>,
     enrichment: std::sync::Mutex<Enrichment>,
@@ -366,7 +366,14 @@ impl Shared {
             let mut enrichment = super::lock(&instance.enrichment);
             if enrichment.generation == generation {
                 enrichment.pending = None;
-                self.publish_probe(instance_id, enriched.clone());
+                let mut enriched = enriched.clone();
+                // Limits read or reported during the lookup are not undone by it.
+                let current = cached_snapshot(&self.caches, instance_id);
+                if let (Some(current), Some(usage)) = (current, enriched.get_mut("usageLimits")) {
+                    let known = &current["usageLimits"];
+                    *usage = super::status_merge::resolve_usage(known, usage.take());
+                }
+                self.publish_probe(instance_id, enriched);
             }
         }
         instance
@@ -392,6 +399,7 @@ pub struct Status {
     /// The catalogue the last check of every instance ran with (`probedManifestUpdatedAt`).
     checked_catalog: std::sync::Mutex<Value>,
     pub(super) workspaces: Workspaces,
+    pub(super) codex_helpers: Arc<status_codex::Helpers>,
     shared: Arc<Shared>,
 }
 
@@ -407,6 +415,7 @@ impl Status {
             config,
             checked_catalog: std::sync::Mutex::new(catalog_date()),
             workspaces: Workspaces::default(),
+            codex_helpers: Arc::default(),
             shared,
         })
     }
@@ -424,50 +433,70 @@ impl Status {
         self.workspaces.attach(providers);
     }
 
-    /// `ManagedServerProvider.refreshUsage` after a turn hit a usage limit: only the instance's
-    /// usage windows are read again (drivers with a usage probe of their own).
+    /// `ManagedServerProvider.refreshUsage`: Codex and Cursor read their usage without a whole
+    /// check.
     pub async fn refresh_usage(&self, instance_id: &str) {
-        let state = self.shared.instance(instance_id);
-        let _probing = state.probing.lock().await;
         let caches = self.config.caches_dir();
         let Some(mut snapshot) = cached_snapshot(&caches, instance_id) else {
             return;
         };
+        let driver = str_field(&snapshot, "driver")
+            .unwrap_or_default()
+            .to_owned();
         // `canRefreshUsage`.
-        if snapshot["driver"] != "cursor"
-            || snapshot["enabled"] != true
-            || snapshot["installed"] != true
-            || snapshot["auth"]["status"] == "unauthenticated"
-        {
+        let can_refresh = match driver.as_str() {
+            "codex" | "cursor" | "claudeAgent" => {
+                snapshot["installed"] == true && snapshot["auth"]["status"] != "unauthenticated"
+            }
+            _ => {
+                let usage = &snapshot["usageLimits"];
+                !usage.is_null() && usage["unavailable"]["reason"] != "unsupported"
+            }
+        };
+        if snapshot["enabled"] != true || !can_refresh {
             return;
         }
+        let state = self.shared.instance(instance_id);
         let instance = super::instance_entry(&self.config, instance_id);
-        let key = super::cursor_auth::api_key(&self.config.secrets_dir(), instance_id, &instance);
-        snapshot["usageLimits"] =
-            super::status_cursor::usage_limits(&instance, key.as_deref()).await;
-        self.shared.write(instance_id, &snapshot);
+        match driver.as_str() {
+            "codex" => {
+                let _reading = state.reading_usage.lock().await;
+                let helpers = &self.codex_helpers;
+                let read = status_codex::probe_usage(helpers, instance_id, &instance).await;
+                let Some((usage, auth)) = read else {
+                    return;
+                };
+                let _snapshot = super::lock(&state.enrichment);
+                let before = snapshot;
+                let Some(mut snapshot) = cached_snapshot(&caches, instance_id) else {
+                    return;
+                };
+                if super::status_merge::apply_usage_read(&before, &mut snapshot, usage, auth) {
+                    self.shared.write(instance_id, &snapshot);
+                }
+            }
+            "cursor" => {
+                let _probing = state.probing.lock().await;
+                let secrets = self.config.secrets_dir();
+                let key = super::cursor_auth::api_key(&secrets, instance_id, &instance);
+                snapshot["usageLimits"] =
+                    super::status_cursor::usage_limits(&instance, key.as_deref()).await;
+                self.shared.write(instance_id, &snapshot);
+            }
+            _ => {
+                self.probe(Some(instance_id), Check::Background).await;
+            }
+        }
     }
 
-    /// `refreshUsageLimits`. Cursor alone reads its usage without a whole check here.
+    /// `refreshUsageLimits`.
     pub(super) async fn refresh_limits(&self, only: Option<&str>) {
         let providers = self.providers();
-        let checks = providers.iter().filter_map(|provider| {
-            let id = str_field(provider, "instanceId")?;
-            let is_usable = provider["enabled"] == true
-                && provider["installed"] == true
-                && provider["auth"]["status"] != "unauthenticated";
-            if !is_usable || only.is_some_and(|only| only != id) {
-                return None;
-            }
-            Some(async move {
-                if provider["driver"] == "cursor" {
-                    self.refresh_usage(id).await;
-                } else {
-                    self.probe(Some(id), Check::Background).await;
-                }
-            })
-        });
-        futures_util::future::join_all(checks).await;
+        let ids = providers
+            .iter()
+            .filter_map(|provider| str_field(provider, "instanceId"))
+            .filter(|id| only.is_none_or(|only| only == *id));
+        futures_util::future::join_all(ids.map(|id| self.refresh_usage(id))).await;
     }
 
     /// `applyUsageLimits`: usage windows an agent reported during a turn.
@@ -525,7 +554,8 @@ impl Status {
 
     /// The startup probe round: installer metadata resolved within the hour is reused, and each
     /// checked snapshot is published before its version lookup ends.
-    pub async fn refresh_initial(&self) {
+    /// `secrets_read` runs once the secrets that hold instances back were asked for.
+    pub async fn refresh_initial(&self, secrets_read: impl FnOnce()) {
         let settings = read_settings(&self.config.settings_path());
         let waiting: Vec<&String> = settings
             .get("providerInstances")
@@ -541,6 +571,7 @@ impl Status {
         let secrets = async {
             if !waiting.is_empty() {
                 super::secret_references::read(&settings, None, false).await;
+                secrets_read();
                 let checks = waiting
                     .iter()
                     .map(|id| self.probe(Some(id), Check::Background));
@@ -759,6 +790,9 @@ impl Status {
                 .unwrap_or_default()
                 .to_owned();
             let mut snapshot = super::status_merge::merge(Some(&previous), snapshot);
+            let current = cached_snapshot(&caches, &instance_id).unwrap_or(Value::Null);
+            let is_first = super::lock(&state.enrichment).generation == 0;
+            super::status_merge::keep_usage(&previous, &current, is_first, &mut snapshot);
             let enriches =
                 snapshot["enabled"] == true && super::maintenance::package_managed(&driver);
             if enriches {
@@ -879,7 +913,7 @@ async fn probe_instance(placeholder: Value, instance: &Value, server: &ServerCon
     };
     let probed = tokio::time::timeout(limit, async {
         match driver.as_str() {
-            "codex" => probe_codex(instance, cwd).await,
+            "codex" => status_codex::probe(instance, cwd).await,
             "claudeAgent" => probe_claude(instance, cwd).await,
             "acpRegistry" => super::status_acp::probe(&instance_id, instance, server).await,
             "fx" => super::status_flavors::probe_fx(instance, cwd).await,
@@ -912,19 +946,10 @@ async fn probe_instance(placeholder: Value, instance: &Value, server: &ServerCon
         snapshot.insert("driver".into(), json!(driver));
     }
     if driver == "codex" {
-        let listed = snapshot["models"].as_array().cloned().unwrap_or_default();
-        snapshot["models"] = json!(codex_models(listed, config));
         model_manifest::apply_to_codex(&mut snapshot);
     }
     stamp_setup(&mut snapshot, &driver, config);
     snapshot
-}
-
-/// `appendCustomCodexModels`: a model the user added borrows the first listed one's options.
-fn codex_models(models: Vec<Value>, config: &Value) -> Vec<Value> {
-    let mut known = models.iter().map(|model| &model["capabilities"]);
-    let borrowed = known.find(|capabilities| !capabilities.is_null()).cloned();
-    super::status_cursor::models_with_custom(models, config, &borrowed.unwrap_or_default())
 }
 
 /// `parseCliVersionResult`: the first `x.y.z` in a version banner.
@@ -1154,157 +1179,6 @@ fn apply_compatibility(snapshot: &mut Value) {
     object.insert("compatibilityAdvisory".into(), advisory);
 }
 
-// ---------------------------------------------------------------- Codex
-
-const REASONING_LABELS: [(&str, &str); 8] = [
-    ("none", "None"),
-    ("minimal", "Minimal"),
-    ("low", "Low"),
-    ("medium", "Medium"),
-    ("high", "High"),
-    ("xhigh", "Extra High"),
-    ("max", "Max"),
-    ("ultra", "Ultra"),
-];
-
-fn label_for(table: &[(&str, &str)], id: &str) -> String {
-    table
-        .iter()
-        .find(|(key, _)| *key == id)
-        .map_or_else(|| id.to_owned(), |(_, label)| (*label).to_owned())
-}
-
-/// `mapCodexModelCapabilities`.
-pub fn codex_model_capabilities(model: &Value) -> Value {
-    let slug = model["model"].as_str().unwrap_or_default();
-    let default_effort = if slug.contains("astra") && slug.starts_with("gpt-6-astra") {
-        Some("medium")
-    } else {
-        model["defaultReasoningEffort"].as_str()
-    };
-    let efforts: Vec<Value> = model["supportedReasoningEfforts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|effort| effort["reasoningEffort"].as_str())
-        .map(|id| {
-            let mut option = json!({"id": id, "label": label_for(&REASONING_LABELS, id)});
-            if Some(id) == default_effort {
-                option["isDefault"] = json!(true);
-            }
-            option
-        })
-        .collect();
-    let mut descriptors = Vec::new();
-    if !efforts.is_empty() {
-        let mut descriptor = json!({"id": "reasoningEffort", "label": "Reasoning", "type": "select", "options": efforts});
-        if let Some(default) = descriptor["options"]
-            .as_array()
-            .and_then(|o| o.iter().find(|o| o["isDefault"] == true))
-            .map(|o| o["id"].clone())
-        {
-            descriptor["currentValue"] = default;
-        }
-        descriptors.push(descriptor);
-    }
-    let tiers: Vec<Value> = match model["serviceTiers"].as_array() {
-        Some(tiers) if !tiers.is_empty() => tiers.clone(),
-        _ => model["additionalSpeedTiers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(|id| json!({"id": id, "name": if id == "fast" { "Fast" } else { id }, "description": ""}))
-            .collect(),
-    };
-    if !tiers.is_empty() {
-        let catalog_default = model["defaultServiceTier"]
-            .as_str()
-            .filter(|tier| tiers.iter().any(|t| t["id"] == *tier));
-        let default = catalog_default.unwrap_or("default");
-        let mut options = vec![json!({"id": "default", "label": "Standard"})];
-        if default == "default" {
-            options[0]["isDefault"] = json!(true);
-        }
-        for tier in &tiers {
-            let id = tier["id"].as_str().unwrap_or_default();
-            let mut option = json!({"id": id, "label": tier["name"]});
-            let description = if id == "ultrafast" {
-                "Even faster, more expensive"
-            } else {
-                tier["description"].as_str().unwrap_or_default()
-            };
-            if !description.is_empty() {
-                option["description"] = json!(description);
-            }
-            if id == default {
-                option["isDefault"] = json!(true);
-            }
-            options.push(option);
-        }
-        descriptors.push(
-            json!({"id": "serviceTier", "label": "Service Tier", "type": "select",
-            "options": options, "currentValue": default}),
-        );
-    }
-    let programs: Vec<&str> = model["availableAccessPrograms"]["cyber"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    if !programs.is_empty() {
-        let has_standard = programs.contains(&"standard");
-        let default = if has_standard {
-            "standard"
-        } else {
-            programs[0]
-        };
-        let mut list = programs.clone();
-        if !has_standard {
-            list.insert(0, "standard");
-        }
-        let labels = [
-            ("standard", "Standard"),
-            ("daybreakBlue", "Daybreak Blue"),
-            ("daybreakRed", "Daybreak Red"),
-        ];
-        let options: Vec<Value> = list
-            .iter()
-            .map(|program| {
-                let mut option = json!({"id": program, "label": label_for(&labels, program)});
-                if *program == default {
-                    option["isDefault"] = json!(true);
-                }
-                option
-            })
-            .collect();
-        descriptors.push(json!({"id": "cyberAccessProgram", "label": "Cyber Access",
-            "type": "select", "options": options, "currentValue": default}));
-    }
-    json!({"optionDescriptors": descriptors})
-}
-
-/// `codexPlanLabel`.
-fn codex_plan_label(plan: Option<&str>) -> Option<&'static str> {
-    Some(match plan? {
-        "free" => "ChatGPT Free Subscription",
-        "go" => "ChatGPT Go Subscription",
-        "plus" => "ChatGPT Plus Subscription",
-        "pro" => "ChatGPT Pro 200 Subscription",
-        "prolite" => "ChatGPT Pro 100 Subscription",
-        "promax" => "ChatGPT Pro 500 Subscription",
-        "self_serve_business_prolite" => "ChatGPT Business Premium Subscription",
-        "team" | "self_serve_business_usage_based" | "business" => "ChatGPT Business Subscription",
-        "ent26" | "enterprise_cbp_automation" | "enterprise_cbp_usage_based" | "enterprise" => {
-            "ChatGPT Enterprise Subscription"
-        }
-        "edu" | "edu_plus" | "edu_pro" => "ChatGPT Edu Subscription",
-        "unknown" => "ChatGPT Subscription",
-        _ => return None,
-    })
-}
-
 /// `applyUsageLimitsUpdate`: reported windows over the known ones; `None` when nothing changed.
 fn usage_update(previous: &Value, windows: Vec<Value>) -> Option<Value> {
     if previous["unavailable"]["reason"] == "unsupported" {
@@ -1355,310 +1229,6 @@ pub(super) fn sorted_windows(mut windows: Vec<Value>) -> Vec<Value> {
         (rank(left), left["id"].as_str()).cmp(&(rank(right), right["id"].as_str()))
     });
     windows
-}
-
-/// `codexResetCreditsToContract`.
-fn codex_reset_credits(summary: &Value) -> Option<Value> {
-    let count = summary["availableCount"].as_i64()?;
-    let next = summary["credits"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|credit| credit["status"] == "available")
-        .filter_map(|credit| credit["expiresAt"].as_i64())
-        .min();
-    let mut credits = json!({"availableCount": count.max(0)});
-    if let Some(next) = next.filter(|next| *next > 0) {
-        credits["nextExpiresAt"] = json!(crate::time::format_iso(next * 1000));
-    }
-    Some(credits)
-}
-
-/// `parseCodexSkillsListResponse`.
-fn codex_skills(response: &Value, cwd: &str) -> Vec<Value> {
-    let entries = response["data"].as_array().map_or(&[][..], Vec::as_slice);
-    let own = entries.iter().find(|entry| entry["cwd"] == cwd);
-    let listed = match own {
-        Some(entry) => std::slice::from_ref(entry),
-        None => entries,
-    };
-    let skills = listed
-        .iter()
-        .flat_map(|entry| entry["skills"].as_array().into_iter().flatten());
-    skills
-        .map(|skill| {
-            let mut entry = json!({"name": skill["name"], "path": skill["path"],
-                "enabled": skill["enabled"]});
-            let interface = &skill["interface"];
-            let short = skill["shortDescription"]
-                .as_str()
-                .or(interface["shortDescription"].as_str());
-            for (key, value) in [
-                ("description", skill["description"].as_str()),
-                ("scope", skill["scope"].as_str()),
-                ("displayName", interface["displayName"].as_str()),
-                ("shortDescription", short),
-            ] {
-                if let Some(value) = value.filter(|value| !value.is_empty()) {
-                    entry[key] = json!(value);
-                }
-            }
-            entry
-        })
-        .collect()
-}
-
-/// The skills Codex offers in `cwd`; `None` when it did not answer.
-pub(super) async fn scan_codex(instance: &Value, cwd: &Path) -> Option<Vec<Value>> {
-    let mut launch = codex::launch(instance);
-    launch
-        .env
-        .push((PROBE_ENV.0.to_owned(), PROBE_ENV.1.to_owned()));
-    let here = std::env::current_dir().ok()?;
-    let (client, _inbound) = AcpClient::spawn_with(&Spawn {
-        command: &launch.binary,
-        args: &launch.args,
-        cwd: &here,
-        env: launch.env,
-        env_remove: Vec::new(),
-        jsonrpc_member: false,
-        log_label: "codex skills",
-    })
-    .ok()?;
-    let cwd = cwd.display().to_string();
-    let read = async {
-        let initialize = codex::initialize_params(false);
-        client.request("initialize", initialize).await.ok()?;
-        client.notify("initialized", Value::Null).await.ok()?;
-        let params = json!({"cwds": [cwd], "forceReload": true});
-        client.request("skills/list", params).await.ok()
-    };
-    let listed = tokio::time::timeout(SCAN_TIMEOUT, read).await;
-    client.shutdown(Duration::from_secs(5)).await;
-    Some(codex_skills(&listed.ok()??, &cwd))
-}
-
-async fn probe_codex(instance: &Value, cwd: &Path) -> Value {
-    let mut launch = codex::launch(instance);
-    launch
-        .env
-        .push((PROBE_ENV.0.to_owned(), PROBE_ENV.1.to_owned()));
-    let spawned = AcpClient::spawn_with(&Spawn {
-        command: &launch.binary,
-        args: &launch.args,
-        cwd,
-        env: launch.env,
-        env_remove: Vec::new(),
-        jsonrpc_member: false,
-        log_label: "codex probe",
-    });
-    let Ok((client, _inbound)) = spawned else {
-        return json!({"installed": false, "version": null, "status": "error",
-            "auth": {"status": "unknown"},
-            "message": "Codex CLI (`codex`) was not found on PATH."});
-    };
-    let result = probe_codex_client(&client, cwd).await;
-    client.shutdown(Duration::from_secs(5)).await;
-    result
-}
-
-/// `CODEX_SLASH_COMMANDS`.
-fn codex_slash_commands() -> Value {
-    json!([
-        {"name": "compact", "description": "Summarize the conversation and reduce context usage"},
-        {"name": "goal", "description": "Set a goal Codex keeps working toward until it is done",
-            "input": {"hint": "Objective, or pause, resume, clear"}},
-        {"name": "feedback", "description": "Send this thread and Codex logs to OpenAI",
-            "input": {"hint": "Describe the issue (optional)"}},
-    ])
-}
-
-async fn probe_codex_client(client: &AcpClient, cwd: &Path) -> Value {
-    let initialize = match client
-        .request("initialize", codex::initialize_params(false))
-        .await
-    {
-        Ok(initialize) => initialize,
-        Err(error) => {
-            return json!({"installed": true, "version": null, "status": "error",
-                "auth": {"status": "unknown"},
-                "message": format!("Codex app-server failed to start: {error}")});
-        }
-    };
-    let _ = client.notify("initialized", Value::Null).await;
-    let version = initialize["userAgent"]
-        .as_str()
-        .and_then(|agent| agent.split_once('/'))
-        .and_then(|(_, rest)| rest.split_whitespace().next())
-        .map(str::to_owned);
-    let account = match client.request("account/read", json!({})).await {
-        Ok(account) => account,
-        // `checkCodexProviderStatus`: a failed probe reports why, with the built-in commands.
-        Err(error) => {
-            let detail = match &error {
-                super::acp::AcpError::Rpc { message, .. } => message.clone(),
-                other => other.to_string(),
-            };
-            return json!({"installed": true, "version": version, "status": "error",
-                "auth": {"status": "unknown"},
-                "message": format!("Codex app-server provider probe failed: {detail}."),
-                "models": [], "skills": [], "slashCommands": codex_slash_commands()});
-        }
-    };
-    let account_info = &account["account"];
-    let authenticated = !account_info.is_null() || account["requiresOpenaiAuth"] == false;
-    if !authenticated {
-        // `probeCodexAppServerProvider` stops at a missing login, before any discovery.
-        return json!({"installed": true, "version": version, "status": "error",
-            "auth": {"status": "unauthenticated"},
-            "message": "Codex is not signed in. Run `codex login`, then try again."});
-    }
-    let cwd_text = cwd.display().to_string();
-    let (skills, models, config) = tokio::join!(
-        client.request("skills/list", json!({"cwds": [cwd_text]})),
-        async {
-            let mut models = Vec::new();
-            let mut cursor: Option<String> = None;
-            loop {
-                let params = cursor
-                    .as_ref()
-                    .map_or_else(|| json!({}), |c| json!({"cursor": c}));
-                let Ok(page) = client.request("model/list", params).await else {
-                    break;
-                };
-                models.extend(page["data"].as_array().cloned().unwrap_or_default());
-                cursor = page["nextCursor"].as_str().map(str::to_owned);
-                if cursor.is_none() {
-                    break;
-                }
-            }
-            models
-        },
-        client.request("config/read", json!({"includeLayers": false})),
-    );
-    // Only a confirmed native route reads the login's quota (`codexRoutesSpendNativeQuota`); an
-    // unread config confirms nothing.
-    let native_usage =
-        config.is_ok() && account["requiresOpenaiAuth"] == true && account_info["type"] != "apiKey";
-    let config = config.map(|c| c["config"].clone()).unwrap_or(Value::Null);
-    let rate_limits = if native_usage && account_info["type"] == "chatgpt" {
-        client
-            .request("account/rateLimits/read", Value::Null)
-            .await
-            .ok()
-    } else {
-        None
-    };
-    let mut fields = Map::new();
-    fields.insert("installed".into(), json!(true));
-    fields.insert("version".into(), json!(version));
-    let mut auth = json!({"status": "authenticated"});
-    match account_info["type"].as_str() {
-        Some("chatgpt") => {
-            auth["type"] = json!("chatgpt");
-            let usage_plan = rate_limits
-                .as_ref()
-                .and_then(|r| r["rateLimits"]["planType"].as_str())
-                .filter(|plan| *plan != "unknown");
-            if let Some(label) =
-                codex_plan_label(usage_plan).or(codex_plan_label(account_info["planType"].as_str()))
-            {
-                auth["label"] = json!(label);
-            }
-            if let Some(email) = account_info["email"].as_str() {
-                auth["email"] = json!(email);
-            }
-            if let Some(workspace) = account["workspaceRouting"]["chatgptAccountId"].as_str() {
-                auth["workspaceId"] = json!(workspace);
-            }
-        }
-        Some("apiKey") => {
-            auth["type"] = json!("apiKey");
-            auth["label"] = json!("OpenAI API Key");
-        }
-        Some("amazonBedrock") => {
-            auth["type"] = json!("amazonBedrock");
-            auth["label"] = json!("Amazon Bedrock");
-        }
-        _ => {}
-    }
-    let mut model_list: Vec<Value> = models
-        .iter()
-        .map(|model| {
-            let mut entry =
-                json!({"slug": model["model"], "name": model["displayName"], "isCustom": false});
-            if model["isDefault"] == true {
-                entry["isDefault"] = json!(true);
-            }
-            if model["inputModalities"]
-                .as_array()
-                .is_some_and(|m| m.iter().any(|m| m == "audio"))
-            {
-                entry["supportsAudioInput"] = json!(true);
-            }
-            entry["capabilities"] = codex_model_capabilities(model);
-            entry
-        })
-        .collect();
-    // The configured service tier is each model's default (`applyConfiguredCodexServiceTier`).
-    if let Some(tier) = config["service_tier"].as_str() {
-        for model in &mut model_list {
-            if let Some(descriptor) = model["capabilities"]["optionDescriptors"]
-                .as_array_mut()
-                .and_then(|d| d.iter_mut().find(|d| d["id"] == "serviceTier"))
-            {
-                let pick = descriptor["options"].as_array().and_then(|options| {
-                    options
-                        .iter()
-                        .find(|o| o["id"] == tier || (tier == "fast" && o["id"] == "priority"))
-                        .map(|o| o["id"].clone())
-                });
-                if let Some(pick) = pick {
-                    descriptor["currentValue"] = pick.clone();
-                    for option in descriptor["options"].as_array_mut().into_iter().flatten() {
-                        if let Value::Object(option) = option {
-                            option.remove("isDefault");
-                            if option.get("id") == Some(&pick) {
-                                option.insert("isDefault".into(), json!(true));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let skill_entries = skills
-        .ok()
-        .map(|response| codex_skills(&response, &cwd_text));
-    fields.insert("status".into(), json!("ready"));
-    fields.insert("auth".into(), auth);
-    fields.insert(
-        "setup".into(),
-        json!({"canAuthenticate": true, "canInstall": false}),
-    );
-    fields.insert("models".into(), Value::Array(model_list));
-    fields.insert("slashCommands".into(), codex_slash_commands());
-    fields.insert("skills".into(), json!(skill_entries.unwrap_or_default()));
-    if let Some(limits) = rate_limits {
-        let by_id = &limits["rateLimitsByLimitId"]["codex"];
-        let snapshot = if by_id.is_null() {
-            &limits["rateLimits"]
-        } else {
-            by_id
-        };
-        let windows = sorted_windows(super::codex_failure::usage_windows(snapshot));
-        let mut usage = json!({"checkedAt": now_iso(), "windows": windows});
-        if let Some(credits) = codex_reset_credits(&limits["rateLimitResetCredits"]) {
-            usage["resetCredits"] = credits;
-        }
-        fields.insert("usageLimits".into(), usage);
-    }
-    let home = initialize["codexHome"].as_str().unwrap_or("~/.codex");
-    fields.insert(
-        "continuation".into(),
-        json!({"groupKey": format!("codex:home:{home}")}),
-    );
-    Value::Object(fields)
 }
 
 // ---------------------------------------------------------------- Claude
@@ -2033,27 +1603,6 @@ mod tests {
         assert_eq!(
             parse_version("codex-cli 0.174.0").as_deref(),
             Some("0.174.0")
-        );
-    }
-
-    #[test]
-    fn codex_models_map_like_the_ts_probe() {
-        let caps = codex_model_capabilities(&json!({
-            "model": "gpt-6-luna",
-            "defaultReasoningEffort": "medium",
-            "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}],
-            "availableAccessPrograms": {"cyber": ["standard"]},
-        }));
-        assert_eq!(
-            caps,
-            json!({"optionDescriptors": [
-                {"id": "reasoningEffort", "label": "Reasoning", "type": "select",
-                 "options": [{"id": "low", "label": "Low"}, {"id": "medium", "label": "Medium", "isDefault": true}],
-                 "currentValue": "medium"},
-                {"id": "cyberAccessProgram", "label": "Cyber Access", "type": "select",
-                 "options": [{"id": "standard", "label": "Standard", "isDefault": true}],
-                 "currentValue": "standard"}
-            ]})
         );
     }
 }

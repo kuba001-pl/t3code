@@ -37,7 +37,7 @@ impl Orchestrator {
     pub fn new(db: Arc<Db>, config: ServerConfig) -> Arc<Self> {
         let engine = Arc::new(Engine::new(db, config));
         let providers = Arc::new(Providers::new(engine.clone()));
-        crate::provider::auth::warm(&providers);
+        providers.start_checks();
         Arc::new(Self { providers, engine })
     }
 
