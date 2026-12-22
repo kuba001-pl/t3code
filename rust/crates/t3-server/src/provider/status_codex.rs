@@ -18,7 +18,6 @@ use super::codex_launch::{Launch, launch};
 use super::status::{PROBE_ENV, run_version, sorted_windows};
 use super::workspace_snapshots::SCAN_TIMEOUT;
 use super::{codex, codex_failure, lock, model_manifest};
-use crate::orchestration::str_field;
 use crate::time::now_iso;
 
 /// `CODEX_AUTH_PROBE_TIMEOUT_MS`.
@@ -206,7 +205,9 @@ fn apply_preferred_default(models: &mut [Value]) {
 }
 
 fn descriptors_mut(model: &mut Value) -> Option<&mut Vec<Value>> {
-    model["capabilities"]["optionDescriptors"].as_array_mut()
+    model
+        .pointer_mut("/capabilities/optionDescriptors")?
+        .as_array_mut()
 }
 
 /// `withConfiguredSelectDefault`.
@@ -536,10 +537,12 @@ fn describe(report: Report, instance: &Value) -> Value {
     let mut message = None;
     let mut auth = json!({"status": "unauthenticated"});
     if signed_out {
-        let home = super::codex_home::Layout::of(instance).effective.map(|home| {
-            let path = json!(home.to_string_lossy());
-            format!(" with CODEX_HOME set to {path}")
-        });
+        let home = super::codex_home::Layout::of(instance)
+            .effective
+            .map(|home| {
+                let path = json!(home.to_string_lossy());
+                format!(" with CODEX_HOME set to {path}")
+            });
         message = Some(format!(
             "Codex CLI is not signed in. Sign in from Codex's provider settings, or run `codex login`{}.",
             home.unwrap_or_default()

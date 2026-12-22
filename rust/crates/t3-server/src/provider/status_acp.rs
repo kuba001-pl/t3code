@@ -13,8 +13,8 @@ use tokio::time::timeout;
 
 use super::acp::{AcpClient, AcpError, Inbound, Spawn};
 use super::acp_flavor::{self, ConfigState, choice_id};
-use super::acp_sign_in::Confirmed;
 use super::acp_registry_install as registry;
+use super::acp_sign_in::Confirmed;
 use crate::config::ServerConfig;
 use crate::orchestration::str_field;
 
@@ -561,7 +561,12 @@ pub(super) fn apply_configuration(
             .current
             .take()
             .filter(|id| probed.iter().any(|model| model["slug"] == id.as_str()))
-            .or_else(|| probed.iter().find(|m| m["isDefault"] == true).and_then(slug));
+            .or_else(|| {
+                probed
+                    .iter()
+                    .find(|m| m["isDefault"] == true)
+                    .and_then(slug)
+            });
         live.models = probed
             .iter()
             .filter_map(|model| {

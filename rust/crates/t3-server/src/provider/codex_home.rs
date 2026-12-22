@@ -110,7 +110,9 @@ pub(crate) fn blocked(instance: &Value) -> Option<String> {
             super::lock(&PREPARED).insert(homes);
             None
         }
-        Err(detail) => Some(format!("Driver 'codex' failed to create instance: {detail}")),
+        Err(detail) => Some(format!(
+            "Driver 'codex' failed to create instance: {detail}"
+        )),
     }
 }
 
@@ -171,9 +173,7 @@ fn materialize(shared: &Path, shadow: &Path) -> Result<(), String> {
     }
     let mut entries: Vec<String> = SHARED_DIRECTORIES.map(str::to_owned).to_vec();
     for name in entry_names(shared)? {
-        if !is_private(&name)
-            && !SHADOW_LOCAL.contains(&name.as_str())
-            && !entries.contains(&name)
+        if !is_private(&name) && !SHADOW_LOCAL.contains(&name.as_str()) && !entries.contains(&name)
         {
             entries.push(name);
         }
@@ -243,4 +243,40 @@ fn share(name: &str, target: &Path, link: &Path) -> Result<(), String> {
             target.display()
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shadow_home_shares_all_but_the_sign_in() {
+        let root = tempfile::tempdir().unwrap();
+        let (shared, shadow) = (root.path().join("shared"), root.path().join("shadow"));
+        for dir in [shared.join("tmp"), shadow.join(WRITER_LOCKS)] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for file in ["auth.json", "models_cache.t3.json", "config.toml"] {
+            std::fs::write(shared.join(file), "shared").unwrap();
+        }
+        std::fs::write(shadow.join("auth.json"), "own").unwrap();
+        std::fs::write(shadow.join(WRITER_LOCKS).join("a.lock"), "").unwrap();
+        std::os::unix::fs::symlink(root.path(), shadow.join("skills")).unwrap();
+
+        materialize(&shared, &shadow).unwrap();
+        let link = |name: &str| std::fs::read_link(shadow.join(name)).ok();
+        for name in ["config.toml", "sessions", "skills"] {
+            assert_eq!(link(name), Some(shared.join(name)), "{name}");
+        }
+        for name in ["models_cache.t3.json", "tmp"] {
+            assert!(!shadow.join(name).exists(), "{name}");
+        }
+        assert_eq!(std::fs::read(shadow.join("auth.json")).unwrap(), b"own");
+        assert_eq!(link(WRITER_LOCKS), None, "a live writer keeps its lock");
+
+        std::fs::remove_file(shadow.join("config.toml")).unwrap();
+        std::fs::write(shadow.join("config.toml"), "own").unwrap();
+        assert!(materialize(&shared, &shadow).is_err());
+        assert_eq!(std::fs::read(shadow.join("config.toml")).unwrap(), b"own");
+    }
 }
