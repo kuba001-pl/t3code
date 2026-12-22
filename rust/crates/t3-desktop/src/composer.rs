@@ -59,8 +59,6 @@ pub struct Composer {
     chips_settle: bool,
     picker_search: Entity<InputState>,
     placeholder: &'static str,
-    /// The model the next send uses; reset to the thread's when the thread changes.
-    model: Option<ModelSelection>,
     picker_open: bool,
     /// The draft's branch toolbar (`ComposerSurface.ContextStrip`), set by the workspace.
     pub context_strip: Option<gpui_kit::AnyView>,
@@ -151,7 +149,6 @@ impl Composer {
                     &session,
                     window,
                     |this, _, _: &SelectionChanged, window, cx| {
-                        this.model = None;
                         this.picker_open = false;
                         this.close_permissions(cx);
                         this.switch_draft(window, cx);
@@ -170,7 +167,11 @@ impl Composer {
                     this.follow_connection(window, cx);
                     cx.notify();
                 }),
-                cx.observe(&thread, |_, _, cx| cx.notify()),
+                cx.observe(&thread, |this, _, cx| {
+                    this.session
+                        .update(cx, |session, cx| session.settle_picks(cx));
+                    cx.notify();
+                }),
                 {
                     // Ahead of the editor's own bindings, so the open menu owns its keys.
                     let composer = cx.entity().downgrade();
@@ -201,7 +202,6 @@ impl Composer {
             chips_settle: false,
             picker_search,
             placeholder: PLACEHOLDER,
-            model: None,
             picker_open: false,
             context_strip: None,
             permissions,
@@ -939,6 +939,11 @@ impl Composer {
         self.focus(window, cx);
     }
 
+    /// `composerPromptLink` without context: what is written as a link that opens a draft.
+    pub fn prompt_link(&self, cx: &App) -> Option<String> {
+        crate::message_footer::prompt_link(&crate::chips::with_labels(&self.input.read(cx).value()))
+    }
+
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
             input.set_value(text.to_owned(), window, cx);
@@ -953,10 +958,17 @@ impl Composer {
     /// The model the next send uses: the user's pick, else the open thread's, else the first
     /// usable provider's default.
     pub fn effective_model(&self, cx: &App) -> Option<ModelSelection> {
-        if let Some(model) = &self.model {
+        let session = self.session.read(cx);
+        let usable = |model: &ModelSelection| {
+            session.providers.is_empty()
+                || session
+                    .usable_providers()
+                    .any(|provider| provider.instance_id == model.instance_id)
+        };
+        let picked = session.picks(cx).and_then(|picks| picks.model.as_ref());
+        if let Some(model) = picked.filter(|model| usable(model)) {
             return Some(model.clone());
         }
-        let session = self.session.read(cx);
         if let Selection::Thread(_) = session.selection
             && let Some(detail) = &session.thread.read(cx).detail
             && session
@@ -975,7 +987,8 @@ impl Composer {
     }
 
     pub fn select_model(&mut self, model: ModelSelection, cx: &mut Context<Self>) {
-        self.model = Some(model);
+        self.session
+            .update(cx, |session, cx| session.pick_model(model, cx));
         cx.notify();
     }
 

@@ -94,7 +94,7 @@ fn sent_at(iso: &str, theme: &Theme) -> gpui_kit::Div {
 }
 
 /// `promptLinkFor`: a link that opens a new thread with this prompt.
-fn prompt_link(prompt: &str) -> Option<String> {
+pub fn prompt_link(prompt: &str) -> Option<String> {
     let prompt = prompt.trim();
     if prompt.is_empty() || prompt.encode_utf16().count() > LINK_MAX_CHARS {
         return None;

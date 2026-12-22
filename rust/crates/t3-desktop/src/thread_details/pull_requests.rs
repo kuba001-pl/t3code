@@ -1039,16 +1039,16 @@ impl ThreadDetails {
                 let prepared = result.and_then(|reply| {
                     let branch = reply["branch"].as_str().map(str::to_owned);
                     let worktree = reply["worktreePath"].as_str().map(str::to_owned);
-                    let seed = (worktree, branch.ok_or("The checkout has no branch.")?);
+                    let seed = (branch.ok_or("The checkout has no branch.")?, worktree);
                     Ok((seed, reply["isOnPullRequestHead"] != false))
                 });
                 let done = match prepared {
                     Ok((seed, on_head)) => {
                         // Another page may have opened meanwhile; its composer stays as it is.
                         if this.session.read(cx).selection == draft {
+                            let (branch, worktree) = seed;
                             this.session.update(cx, |session, cx| {
-                                session.draft_seed = Some(seed);
-                                cx.notify();
+                                session.start_on_branch(branch, worktree, cx);
                             });
                             cx.emit(Request::Compose(prompt));
                         }
@@ -1148,6 +1148,11 @@ impl ThreadDetails {
                     .text_color(muted)
                     .child(div().flex_none().child(text(link, "displayKey").to_owned()))
                     .child(host_mark(text(link, "tracker"), px(12.), muted))
+                    .children(
+                        detail
+                            .and_then(|detail| detail["assignees"].as_array())
+                            .and_then(|people| crate::linked_items::faces(people, theme)),
+                    )
                     .children(comments.map(|count| {
                         div()
                             .flex()

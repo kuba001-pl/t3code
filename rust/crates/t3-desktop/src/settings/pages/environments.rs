@@ -139,26 +139,15 @@ fn header(list: bool, theme: &Theme, cx: &Context<SettingsView>) -> Div {
                 .child(views),
         )
         .child(
-            muted_button(
-                widgets::ghost_button(
-                    "add-environment",
-                    Some("plus"),
-                    Some("Add environment".into()),
-                    24.,
-                    theme,
-                ),
+            widgets::ghost_muted_button(
+                "add-environment",
+                Some("plus"),
+                Some("Add environment".into()),
+                24.,
                 theme,
             )
             .on_click(cx.listener(|this, _, _, cx| open_add(this, None, cx))),
         )
-}
-
-/// `variant="ghost-muted"`.
-fn muted_button(button: Stateful<Div>, theme: &Theme) -> Stateful<Div> {
-    let ink = theme.foreground;
-    button
-        .text_color(theme.muted_foreground)
-        .hover(move |style| style.text_color(ink))
 }
 
 /// Every machine but this computer's, which is listed only when it needs attention.
@@ -1035,14 +1024,11 @@ fn routes_list(machine: &Machine, theme: &Theme, cx: &Context<SettingsView>) -> 
         .children(rows)
         .child(
             div().flex().ml(px(-6.)).pt_1().child(
-                muted_button(
-                    widgets::ghost_button(
-                        SharedString::from(format!("env-add-route-{key}")),
-                        None,
-                        None,
-                        24.,
-                        theme,
-                    ),
+                widgets::ghost_muted_button(
+                    SharedString::from(format!("env-add-route-{key}")),
+                    None,
+                    None,
+                    24.,
                     theme,
                 )
                 .w_auto()

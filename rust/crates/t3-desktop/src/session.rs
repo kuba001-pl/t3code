@@ -22,7 +22,7 @@ use t3_client::t3_protocol::commands::{
 };
 use t3_client::t3_protocol::common::{
     ApprovalDecision, ChatAttachment, CreationSource, InteractionMode, ModelSelection, ProjectId,
-    RunId, RuntimeMode, ThreadId, new_id,
+    RunId, ThreadId, new_id,
 };
 use t3_client::t3_protocol::errors::RpcError;
 use t3_client::t3_protocol::serde_util::Extra;
@@ -37,6 +37,7 @@ mod arrange;
 pub mod diagnosis;
 mod hosted;
 pub mod machine;
+pub mod picks;
 pub mod rewind;
 pub mod side_chat;
 pub mod triage;
@@ -174,8 +175,6 @@ pub struct Session {
     pub undo: Option<UndoNotice>,
     /// mod+z undoes the notice even from a text field until another key is pressed.
     pub undo_claims_shortcut: bool,
-    /// The worktree (if any) and branch the next draft starts on, taken by the branch toolbar.
-    pub draft_seed: Option<(Option<String>, String)>,
     /// The thread group the open draft's thread joins ("New thread in group").
     pub draft_group: Option<Group>,
     pub shell: ShellState,
@@ -188,9 +187,6 @@ pub struct Session {
     draft_created: i64,
     pub page: Page,
     pub thread: Entity<ThreadModel>,
-    /// The permission mode a new thread starts in (the draft's "Full access" control).
-    /// The permission mode picked in each composer, until it changes again.
-    pub picked_modes: HashMap<Selection, RuntimeMode>,
     /// Where a new thread runs (the draft's branch toolbar): the checkout on its branch, or a
     /// new worktree from a base ref.
     pub draft_workspace: WorkspaceStrategy,
@@ -345,7 +341,6 @@ impl Session {
             issue_states: HashMap::new(),
             undo: None,
             undo_claims_shortcut: false,
-            draft_seed: None,
             draft_group: None,
             shell: ShellState::default(),
             shell_version: 0,
@@ -354,7 +349,6 @@ impl Session {
             draft_created: 0,
             page: Page::Chat,
             thread,
-            picked_modes: HashMap::new(),
             draft_workspace: WorkspaceStrategy::Root { branch: None },
             notice: None,
             responding: HashSet::new(),
@@ -566,6 +560,7 @@ impl Session {
     /// Moves the open draft to a project, with all that is typed in it (`moveDraftToProject`).
     pub fn move_draft(&mut self, project: ProjectId, cx: &mut Context<Self>) {
         if let Some((id, home)) = self.open_draft_home() {
+            self.retarget_draft(&id, &project, cx);
             self.open_draft(id, DraftHome { project, ..home }, cx);
         }
     }
@@ -617,7 +612,11 @@ impl Session {
         });
         let (id, created_at) = match open {
             Some((id, home)) => (id, home.created_at),
-            None => (new_id(), crate::time::now_ms()),
+            None => {
+                let id = new_id();
+                self.seed_draft(&id, &project, cx);
+                (id, crate::time::now_ms())
+            }
         };
         let home = DraftHome {
             project,
@@ -949,7 +948,7 @@ impl Session {
                 match result {
                     // Open the new thread only if the user is still on the draft that made it.
                     Some(Ok(launched)) if this.selection == draft => {
-                        this.picked_modes.remove(&draft);
+                        picks::forget(&launched.thread_id, cx);
                         this.selection = Selection::Thread(launched.thread_id.clone());
                         let seed = ThreadSnapshot {
                             snapshot_sequence: launched.sequence.unwrap_or_default(),
@@ -1408,16 +1407,29 @@ impl Session {
             return;
         };
         let project = thread.project_id.clone();
-        self.draft_seed = thread.branch.clone().map(|branch| {
-            (
-                thread
-                    .worktree_path
-                    .clone()
-                    .filter(|path| !path.trim().is_empty()),
-                branch,
-            )
-        });
+        let worktree = (thread.worktree_path.clone()).filter(|path| !path.trim().is_empty());
+        let branch = thread.branch.clone();
         self.start_draft(project, cx);
+        if let Some(branch) = branch {
+            self.start_on_branch(branch, worktree, cx);
+        }
+    }
+
+    /// The open draft starts on this branch, in its worktree if it has one.
+    pub fn start_on_branch(
+        &mut self,
+        branch: String,
+        worktree_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_picks(cx, |picks| {
+            picks.workspace = Some(picks::Workspace {
+                chosen: Some(branch),
+                worktree_path,
+                explicit: true,
+                ..picks::Workspace::default()
+            });
+        });
     }
 
     /// The header's Stop sharing (`closeGuestShare`).

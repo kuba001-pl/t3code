@@ -8,10 +8,11 @@ use std::collections::HashMap;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
-    FocusHandle, Focusable as _, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    ListAlignment, ListState, MouseButton, ParentElement, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, list, px,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Div, Entity,
+    EventEmitter, FocusHandle, Focusable as _, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, ListAlignment, ListState, MouseButton, ParentElement, Pixels, Point, Render,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Window, div, list,
+    px,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ThreadId;
@@ -225,7 +226,7 @@ pub fn mini_row(
     state: Option<&str>,
     depth: usize,
     theme: &Theme,
-) -> gpui_kit::Div {
+) -> Div {
     let (glyph, tone) = match state {
         Some(state) => pr_state_glyph(state, theme),
         None => (pr_state_glyph("open", theme).0, theme.muted_foreground),
@@ -254,7 +255,7 @@ pub fn mini_row(
 
 /// The lines of `ThreadPullRequestsMiniList`, each with its pull request's address, and how many
 /// it leaves out.
-pub fn mini_rows(links: &[Value], theme: &Theme) -> (Vec<(String, gpui_kit::Div)>, usize) {
+pub fn mini_rows(links: &[Value], theme: &Theme) -> (Vec<(String, Div)>, usize) {
     let lines = lines(links);
     let hidden = lines.len().saturating_sub(PREVIEW);
     let rows = lines.into_iter().take(PREVIEW).map(|line| {
@@ -289,7 +290,7 @@ pub fn mini_rows(links: &[Value], theme: &Theme) -> (Vec<(String, gpui_kit::Div)
 }
 
 /// `ThreadPullRequestsMiniList`, the foot of a thread's hover card.
-pub fn mini_list(links: &[Value], theme: &Theme) -> Option<gpui_kit::Div> {
+pub fn mini_list(links: &[Value], theme: &Theme) -> Option<Div> {
     let (rows, hidden) = mini_rows(links, theme);
     if rows.is_empty() {
         return None;
@@ -317,7 +318,7 @@ pub fn issue_preview(
     link: &Value,
     state: Option<&Value>,
     theme: &Theme,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+) -> Stateful<Div> {
     let muted = theme.muted_foreground;
     let (glyph, tone) = match state {
         Some(state) => crate::issues::state_glyph(state, theme),
@@ -615,21 +616,11 @@ impl LinkedItems {
             .cloned()
             .unwrap_or_default();
         let status = (comments.is_some() || !assignees.is_empty()).then(|| {
-            let more = assignees.len().saturating_sub(3);
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .children((!assignees.is_empty()).then(|| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .children(assignees.iter().take(3).enumerate().map(|(at, person)| {
-                            crate::issues::avatar(text(person, "login"), 14., theme)
-                                .when(at > 0, |face| face.ml(px(-4.)))
-                        }))
-                        .children((more > 0).then(|| div().ml_1().child(format!("+{more}"))))
-                }))
+                .children(faces(&assignees, theme))
                 .children(comments.map(|count| {
                     div()
                         .flex()
@@ -1001,7 +992,7 @@ fn issue_key(link: &Value) -> String {
 }
 
 /// `PULL_REQUEST_ROW_CLASS`.
-fn row_frame(id: (&'static str, usize), theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Div> {
+fn row_frame(id: (&'static str, usize), theme: &Theme) -> Stateful<Div> {
     let hover = theme.accent.opacity(0.6);
     div()
         .id(id)
@@ -1014,6 +1005,37 @@ fn row_frame(id: (&'static str, usize), theme: &Theme) -> gpui_kit::Stateful<gpu
         .pr_1()
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
+}
+
+/// The first three assignees' avatars and how many more there are.
+pub fn faces(assignees: &[Value], theme: &Theme) -> Option<Stateful<Div>> {
+    if assignees.is_empty() {
+        return None;
+    }
+    let more = assignees.len().saturating_sub(3);
+    let names: Vec<&str> = (assignees.iter())
+        .map(|person| Some(text(person, "name")).filter(|name| !name.is_empty()))
+        .zip(assignees)
+        .map(|(name, person)| name.unwrap_or_else(|| text(person, "login")))
+        .collect();
+    let names = match names.as_slice() {
+        [rest @ .., last] if rest.len() > 1 => format!("{}, and {last}", rest.join(", ")),
+        names => names.join(" and "),
+    };
+    let shown = assignees.iter().take(3).enumerate();
+    Some(
+        div()
+            .id("assignees")
+            .flex()
+            .flex_none()
+            .items_center()
+            .children(shown.map(|(at, person)| {
+                crate::issues::avatar(text(person, "login"), 14., theme)
+                    .when(at > 0, |face| face.ml(px(-4.)))
+            }))
+            .children((more > 0).then(|| div().ml_1().child(format!("+{more}"))))
+            .tip(format!("Assignees: {names}")),
+    )
 }
 
 /// `PullRequestRowAuthor`.

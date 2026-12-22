@@ -21,10 +21,6 @@ fn shown_key(collection: &str) -> String {
     format!("theme-variant:{collection}")
 }
 
-fn modes(card: &Card) -> Vec<Appearance> {
-    card.saved.as_ref().map(palette::modes).unwrap_or_default()
-}
-
 /// `collectionVariantLabels`: the labels without the words they all begin with.
 fn short_labels(labels: &[&str]) -> Vec<String> {
     let words: Vec<Vec<&str>> = labels
@@ -113,7 +109,7 @@ pub fn card(
     let mut defaults = Vec::new();
     for mode in both {
         let options: Vec<usize> = (0..themes.len())
-            .filter(|at| modes(&themes[*at]).contains(&mode))
+            .filter(|at| themes[*at].modes().contains(&mode))
             .collect();
         let Some(first) = options.first().copied() else {
             continue;

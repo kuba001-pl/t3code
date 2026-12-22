@@ -22,7 +22,7 @@ use super::{Menu, Request, ThreadDetails};
 use crate::menu;
 use crate::session::{Selection, request};
 use crate::settings::widgets::nested_scroll;
-use crate::subagents::lineage::{mark, title, trailing};
+use crate::subagents::lineage::{mark, section_status, title, trailing};
 use crate::subagents::logic::{self, normalize};
 use crate::subagents::{Intent, OpenSubagent, Subagents};
 use crate::theme::Theme;
@@ -320,9 +320,9 @@ impl ThreadDetails {
         self.ask_titles(unasked, cx);
 
         let (active, previous) = {
+            let shell = &self.session.read(cx).shell;
             let agents = agents.read(cx);
-            let of = |finished| agents.direct(finished).cloned().collect::<Vec<_>>();
-            (of(false), of(true))
+            (agents.direct(false, shell), agents.direct(true, shell))
         };
         let subagents = !active.is_empty() || !previous.is_empty();
         let lineage = visible.has("lineage")
@@ -380,7 +380,7 @@ impl ThreadDetails {
                     .child(icon("bot", px(16.), ink))
                     .child(rows::label("Previous agents"))
                     .children(
-                        (failed > 0).then(|| trailing(format!("{failed} failed"), true, theme)),
+                        (failed > 0).then(|| section_status(format!("{failed} failed"), theme)),
                     )
                     .when(!open, |row| {
                         row.child(

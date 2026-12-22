@@ -680,6 +680,21 @@ impl Workspace {
         cx.notify();
     }
 
+    /// `toggleThemeEditorForTheme`: a new theme from the one in use.
+    fn toggle_theme_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.theme_editor.take().is_some() {
+            crate::set_appearance_mode(crate::appearance_mode(cx), cx);
+            cx.notify();
+            return;
+        }
+        let shown = theme(cx).appearance;
+        let session = crate::theme_editor::Session {
+            seed: crate::theme_half(shown, cx),
+            ..Default::default()
+        };
+        self.open_theme_editor(session, window, cx);
+    }
+
     /// Opens "Set up devices"; finishing it opens the Device panel.
     pub fn open_device_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::device_setup::{DeviceSetup, DeviceSetupEvent};
@@ -1198,7 +1213,10 @@ impl Workspace {
         }
         self.palette_return = window.focused(cx);
         let copy = self.right_panel.read(cx).copy_target(cx);
-        let palette = cx.new(|cx| Palette::new(self.session.clone(), copy, window, cx));
+        let palette = {
+            let link = self.composer.read(cx).prompt_link(cx);
+            cx.new(|cx| Palette::new(self.session.clone(), copy, link, window, cx))
+        };
         self._palette_events = Some(cx.subscribe_in(
             &palette,
             window,
@@ -1214,6 +1232,10 @@ impl Workspace {
                     this.close_palette(false, window, cx);
                     this.right_panel
                         .update(cx, |panel, cx| panel.open(surface.clone(), cx));
+                }
+                PaletteEvent::ToggleThemeEditor => {
+                    this.close_palette(false, window, cx);
+                    this.toggle_theme_editor(window, cx);
                 }
                 PaletteEvent::LinkPullRequest(thread) => {
                     this.link_pull_request(thread.clone(), window, cx);

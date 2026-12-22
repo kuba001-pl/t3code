@@ -88,6 +88,8 @@ impl EventEmitter<Request> for ThreadDetails {}
 enum Menu {
     /// "Show in thread details", where the card was right-clicked.
     Items(Point<Pixels>),
+    /// "Copy full path", where the run context row was right-clicked.
+    Path(Point<Pixels>),
     Context,
     Editors,
     Scripts,
@@ -637,11 +639,15 @@ impl ThreadDetails {
         let session = self.session.read(cx);
         let label = session.environment_label().to_owned();
         let machine = session.icon();
-        let path = session.workspace_folder().unwrap_or_default();
+        let path = session.workspace_folder();
         let toolbar = self.toolbar.read(cx);
         let draft = matches!(session.selection, Selection::Draft { .. });
-        let locked = !draft || !toolbar.offers_workspaces(cx);
-        let (workspace, _) = toolbar.workspace();
+        let machines = toolbar.machines(cx);
+        let offers_workspaces = draft && toolbar.offers_workspaces(cx);
+        let locked = !offers_workspaces && machines.len() < 2;
+        let (workspace, workspace_label) = toolbar.workspace();
+        let fresh = toolbar.is_new_worktree();
+        let hint = (path.clone().filter(|_| !fresh)).unwrap_or_else(|| workspace_label.to_string());
         let ink = theme.muted_foreground;
         let content = |row: gpui_kit::Stateful<gpui_kit::Div>| {
             row.child(
@@ -653,20 +659,35 @@ impl ThreadDetails {
                     .id("details-workspace")
                     .flex_none()
                     .child(icon(workspace, px(16.), ink))
-                    .tip(path.clone()),
+                    .tip(hint.clone()),
             )
         };
+        let own_menu = div().relative().when(path.is_some() && !fresh, |row| {
+            row.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.menu = None;
+                    this.toggle_menu(Menu::Path(event.position), window, cx);
+                }),
+            )
+        });
         if locked {
             // `text-foreground/80 dark:text-muted-foreground`.
-            return content(rows::plain("details-context", theme))
-                .when(theme.is_dark(), |row| row.text_color(ink))
-                .into_any_element();
+            let row = content(rows::plain("details-context", theme))
+                .when(theme.is_dark(), |row| row.text_color(ink));
+            return own_menu.child(row).into_any_element();
         }
         let open = self.menu == Some(Menu::Context);
-        let current = toolbar.is_new_worktree();
+        let here = session.key;
+        let machines: Vec<_> = (machines.into_iter())
+            .map(|choice| {
+                let machine = session.machine(choice.0);
+                (choice, machine.icon(), machine.saved.label.clone())
+            })
+            .collect();
         let trigger = self.select_row("details-context", Menu::Context, open, theme, cx, content);
-        div()
-            .relative()
+        own_menu
             .child(trigger)
             .when(open, |anchor| {
                 let option = |index: usize,
@@ -677,7 +698,7 @@ impl ThreadDetails {
                         ("details-workspace-option", index),
                         Some(icon(glyph, px(12.), theme.muted_foreground).into_any_element()),
                         label,
-                        current == (index == 1),
+                        fresh == (index == 1),
                         theme,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -686,10 +707,39 @@ impl ThreadDetails {
                             .update(cx, |toolbar, cx| toolbar.set_new_worktree(index == 1, cx));
                     }))
                 };
+                let picks = machines.len() > 1;
+                let run_on = picks.then(|| {
+                    let rows = machines.into_iter().map(|(choice, glyph, label)| {
+                        let key = choice.0;
+                        menu::radio(
+                            gpui_kit::SharedString::from(format!("details-run-on-{key}")),
+                            Some(icon(glyph, px(12.), theme.muted_foreground).into_any_element()),
+                            label,
+                            key == here,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_menu(cx);
+                            let choice = choice.clone();
+                            this.toolbar
+                                .update(cx, |toolbar, cx| toolbar.run_on(choice, cx));
+                        }))
+                    });
+                    div()
+                        .child(menu::group_label("Run on", theme))
+                        .children(rows)
+                });
+                let workspaces = offers_workspaces.then(|| {
+                    div()
+                        .child(menu::group_label("Workspace", theme))
+                        .child(option(0, "folder", "Current checkout", cx))
+                        .child(option(1, "folder-git-2", "New worktree", cx))
+                });
+                let both = run_on.is_some() && workspaces.is_some();
                 let body = div()
-                    .child(menu::group_label("Workspace", theme))
-                    .child(option(0, "folder", "Current checkout", cx))
-                    .child(option(1, "folder-git-2", "New worktree", cx));
+                    .children(run_on)
+                    .children(both.then(|| menu::separator(theme)))
+                    .children(workspaces);
                 anchor.child(self.row_menu(body, theme, cx))
             })
             .into_any_element()
@@ -851,7 +901,7 @@ impl ThreadDetails {
 impl Menu {
     fn index(self) -> usize {
         match self {
-            Self::Items(_) => 0,
+            Self::Items(_) | Self::Path(_) => 0,
             Self::Context => 1,
             Self::Editors => 2,
             Self::Scripts => 3,
@@ -906,6 +956,7 @@ impl Render for ThreadDetails {
         let card = self.card(room, inline.is_some(), &theme, window, cx);
         let menu = match self.menu {
             Some(Menu::Items(at)) => Some(self.items_menu(at, &theme, cx)),
+            Some(Menu::Path(at)) => Some(self.path_menu(at, &theme, cx)),
             _ => None,
         };
         let top = if inline.is_some() { GAP } else { 8. };

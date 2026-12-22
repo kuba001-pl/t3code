@@ -25,6 +25,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 use crate::bridge::{self, Pump};
 use crate::composer::Composer;
 use crate::permissions::{Closed, PermissionsMenu};
+use crate::session::picks::Workspace;
 use crate::session::{Selection, Session};
 use crate::theme::{RADIUS, Theme};
 use crate::ui::{icon, middle_truncate, popup, theme};
@@ -218,6 +219,8 @@ pub struct BranchToolbar {
     /// A ref checked out in another worktree was picked: the thread runs there.
     worktree_path: Option<String>,
     start_from_origin: bool,
+    /// The user chose the checkout or a new worktree.
+    explicit: bool,
     /// The branch a switch is moving to, shown until the stream reports it.
     switching: Option<String>,
     refs: RefList,
@@ -303,6 +306,7 @@ impl BranchToolbar {
             chosen: None,
             worktree_path: None,
             start_from_origin: false,
+            explicit: false,
             switching: None,
             refs: RefList::default(),
             refs_task: None,
@@ -344,12 +348,11 @@ impl BranchToolbar {
             && thread == self.thread
             && surface == self.surface
         {
-            self.take_seed(cx);
+            self.follow_picks(cx);
             self.follow_thread(cx);
             return;
         }
-        // A draft moved to another project or machine still starts the kind of checkout picked.
-        let moved = thread.is_none() && surface.is_some() && surface == self.surface;
+        let picks = self.picked_workspace(cx).unwrap_or_default();
         self.server = server;
         self.cwd = cwd;
         self.thread = thread;
@@ -357,11 +360,11 @@ impl BranchToolbar {
         self.status = VcsStatus::default();
         self.status_cwd = None;
         self.status_stream = None;
-        self.picked = None;
-        self.new_worktree &= moved;
-        self.chosen = None;
-        self.worktree_path = None;
-        self.start_from_origin &= moved;
+        self.adopt(if self.thread.is_none() {
+            picks
+        } else {
+            Workspace::default()
+        });
         self.switching = None;
         self.refs = RefList::default();
         self.refs_task = None;
@@ -370,7 +373,6 @@ impl BranchToolbar {
         if self.new_worktree {
             self.load_refs(cx);
         }
-        self.take_seed(cx);
         self.follow_thread(cx);
         self.follow_status(cx);
         self.publish(cx);
@@ -494,17 +496,45 @@ impl BranchToolbar {
             .map(|entry| entry.name.clone())
     }
 
-    /// "New thread on {branch}": the draft starts in the thread's worktree on its branch.
-    fn take_seed(&mut self, cx: &mut Context<Self>) {
-        let Some((worktree_path, branch)) = self
-            .session
-            .update(cx, |session, _| session.draft_seed.take())
-        else {
+    fn picked_workspace(&self, cx: &App) -> Option<Workspace> {
+        self.session.read(cx).picks(cx)?.workspace.clone()
+    }
+
+    fn adopt(&mut self, workspace: Workspace) {
+        self.new_worktree = workspace.new_worktree;
+        self.start_from_origin = workspace.start_from_origin;
+        self.explicit = workspace.explicit;
+        self.picked = workspace.picked;
+        self.chosen = workspace.chosen;
+        self.worktree_path = workspace.worktree_path;
+    }
+
+    fn own_workspace(&self) -> Workspace {
+        Workspace {
+            new_worktree: self.new_worktree,
+            start_from_origin: self.start_from_origin,
+            explicit: self.explicit,
+            picked: self.picked.clone(),
+            chosen: self.chosen.clone(),
+            worktree_path: self.worktree_path.clone(),
+        }
+    }
+
+    /// Takes on a workspace picked for the open draft elsewhere, as "New thread on {branch}" does.
+    fn follow_picks(&mut self, cx: &mut Context<Self>) {
+        if self.thread.is_some() || self.surface.is_none() {
+            return;
+        }
+        let Some(picks) = self.picked_workspace(cx) else {
             return;
         };
-        self.new_worktree = false;
-        self.chosen = Some(branch);
-        self.worktree_path = worktree_path;
+        if picks == self.own_workspace() {
+            return;
+        }
+        self.adopt(picks);
+        if self.new_worktree && !self.refs.loaded {
+            self.load_refs(cx);
+        }
         self.follow_status(cx);
         self.publish(cx);
         cx.notify();
@@ -532,7 +562,8 @@ impl BranchToolbar {
         if self.thread.is_some() {
             return;
         }
-        let strategy = if self.new_worktree {
+        // `resolveSendEnvMode`: a worktree needs a repository.
+        let strategy = if self.new_worktree && self.is_repo() {
             match self.active_branch() {
                 Some(base_ref) => {
                     let mut extra = Extra::new();
@@ -557,8 +588,17 @@ impl BranchToolbar {
                 branch: self.current(),
             }
         };
-        self.session.update(cx, |session, _| {
+        let own = self.own_workspace();
+        let surface = self.surface.clone();
+        self.session.update(cx, |session, cx| {
             session.draft_workspace = strategy;
+            if surface.is_some() && surface == session.surface_thread_id() {
+                session.edit_picks(cx, |picks| {
+                    if picks.workspace.is_some() || own != Workspace::default() {
+                        picks.workspace = Some(own);
+                    }
+                });
+            }
         });
     }
 
@@ -689,8 +729,8 @@ impl BranchToolbar {
             self.new_worktree = new_worktree;
             self.chosen = None;
             self.worktree_path = None;
-            // `resolveNewDraftStartFromOrigin` with `newWorktreesStartFromOrigin`'s default.
-            self.start_from_origin = new_worktree;
+            self.explicit = true;
+            self.start_from_origin = new_worktree && self.session.read(cx).starts_from_origin(cx);
             if new_worktree && !self.refs.loaded {
                 self.load_refs(cx);
             }

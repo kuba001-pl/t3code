@@ -75,9 +75,8 @@ impl Session {
 
     /// The mode the next turn runs in: the composer's pick, else the thread's, else the default.
     pub fn runtime_mode(&self, cx: &App) -> RuntimeMode {
-        self.picked_modes
-            .get(&self.selection)
-            .copied()
+        self.picks(cx)
+            .and_then(|picks| picks.runtime_mode)
             .or_else(|| match self.selection {
                 Selection::Thread(_) => self.thread_runtime_mode(cx),
                 _ => None,
@@ -91,8 +90,7 @@ impl Session {
     }
 
     pub fn pick_runtime_mode(&mut self, mode: RuntimeMode, cx: &mut Context<Self>) {
-        self.picked_modes.insert(self.selection.clone(), mode);
-        cx.notify();
+        self.edit_picks(cx, |picks| picks.runtime_mode = Some(mode));
     }
 
     /// `resolveCompatibleRuntimeMode`: the modes `provider` supports (all when it reports none)

@@ -38,7 +38,7 @@ impl RunOn {
 
 impl BranchToolbar {
     /// The machines the open draft can run on.
-    fn choices(&self, cx: &App) -> Vec<Choice> {
+    pub fn machines(&self, cx: &App) -> Vec<Choice> {
         let session = self.session.read(cx);
         let Selection::Draft { project, .. } = &session.selection else {
             return Vec::new();
@@ -59,7 +59,7 @@ impl BranchToolbar {
     /// (`shouldShowEnvironmentIndicator`).
     pub(super) fn run_on_label(&self, cx: &App) -> Option<(SharedString, &'static str, bool)> {
         let session = self.session.read(cx);
-        let picks = self.choices(cx).len() > 1;
+        let picks = self.machines(cx).len() > 1;
         let shown =
             picks || (session.has_several_machines() && session.key != session.primary().key);
         shown.then(|| (session.saved.label.clone().into(), session.icon(), picks))
@@ -70,7 +70,7 @@ impl BranchToolbar {
         if self.run_on.is_open() {
             self.run_on.close();
         } else {
-            let choices = self.choices(cx);
+            let choices = self.machines(cx);
             if choices.len() < 2 {
                 return;
             }
@@ -86,9 +86,13 @@ impl BranchToolbar {
     fn pick_machine(&mut self, index: usize, cx: &mut Context<Self>) {
         let choices = self.run_on.open.take().unwrap_or_default();
         cx.notify();
-        let Some((key, project)) = choices.into_iter().nth(index) else {
-            return;
-        };
+        if let Some(choice) = choices.into_iter().nth(index) {
+            self.run_on(choice, cx);
+        }
+    }
+
+    /// Moves the open draft to that machine.
+    pub fn run_on(&mut self, (key, project): Choice, cx: &mut Context<Self>) {
         if key != self.session.read(cx).key {
             self.session
                 .update(cx, |session, cx| session.move_draft_to(key, project, cx));

@@ -1,11 +1,14 @@
 //! The subagents as the thread details card lists them (`ThreadRelationshipsControl.tsx`,
 //! `ThreadLineageWorkflowRow.tsx`): one line each, workflows folding out into their phases.
 
+use std::cmp::Reverse;
+
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
 };
+use t3_client::store::ShellState;
 use t3_client::t3_protocol::common::ThreadId;
 
 use super::logic::{self, Row, Stop, Timing, Workflow, is_terminal};
@@ -63,6 +66,17 @@ pub fn trailing(text: impl Into<SharedString>, failed: bool, theme: &Theme) -> D
         .child(text.into())
 }
 
+/// `SectionHeaderStatus`.
+pub fn section_status(text: impl Into<SharedString>, theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .text_size(px(10.))
+        .line_height(px(10.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.error_foreground)
+        .child(text.into())
+}
+
 /// Where a click on a row leads.
 enum Target {
     /// A thread of this machine, beside the open one or in its place.
@@ -84,10 +98,22 @@ struct Line {
 
 impl Subagents {
     /// The thread's own subagents: the ones still at work, or those done.
-    pub fn direct(&self, finished: bool) -> impl Iterator<Item = &Row> {
-        (self.overview.rows.iter())
+    /// The newest thread first (`orderWebThreadLineageRows`), other machines' agents after them.
+    pub fn direct(&self, finished: bool, shell: &ShellState) -> Vec<Row> {
+        let mut rows: Vec<Row> = (self.overview.rows.iter())
             .filter(|row| row.depth == 0)
-            .filter(move |row| (is_terminal(row.status) || row.status == "idle") == finished)
+            .filter(|row| (is_terminal(row.status) || row.status == "idle") == finished)
+            .cloned()
+            .collect();
+        rows.sort_by_cached_key(|row| {
+            let created = row
+                .thread
+                .as_ref()
+                .and_then(|id| shell.threads.get(id))
+                .map(|thread| thread.created_at.clone());
+            (row.thread.is_none(), Reverse(created), row.thread.clone())
+        });
+        rows
     }
 
     /// Counts running times on while the card shows them.
@@ -320,7 +346,7 @@ impl Subagents {
                 .gap_2()
                 .when(!phase.running, |head| head.text_color(ink))
                 .child(rows::label(phase.title.clone()))
-                .children(failed.then(|| trailing("Failed", true, theme)))
+                .children(failed.then(|| section_status("Failed", theme)))
                 .child(trailing(
                     format!("{}/{} {agents}", phase.settled, phase.members.len()),
                     false,

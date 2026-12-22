@@ -20,7 +20,7 @@ use super::draft_store::{Draft, DraftStore, Stored, StoredFile, without_missing}
 use crate::attachment_view::AttachFile;
 use crate::attachments::{self, Attachment, Kind, Source, Upload};
 use crate::bridge::{self, Pump};
-use crate::session::{DraftHome, Outgoing, Selection, Session};
+use crate::session::{DraftHome, Outgoing, Selection, Session, picks};
 use crate::theme::{RADIUS, Theme};
 use crate::toast::{self, Toast};
 use crate::ui::{Tipped, icon, theme};
@@ -142,7 +142,14 @@ impl gpui_kit::Global for SavedDrafts {}
 
 fn saved(cx: &mut App) -> &mut SavedDrafts {
     if cx.try_global::<SavedDrafts>().is_none() {
-        let drafts = DraftStore::open(cx).into_iter().map(|(key, stored)| {
+        let stored = DraftStore::open(cx);
+        for (key, picks) in stored
+            .iter()
+            .filter_map(|(key, d)| Some((key, d.picks.clone()?)))
+        {
+            picks::edit(key, cx, |held| *held = picks);
+        }
+        let drafts = stored.into_iter().map(|(key, stored)| {
             let draft = SavedDraft {
                 attached: stored.files.len(),
                 home: stored.home,
@@ -209,6 +216,7 @@ impl SavedDrafts {
             .collect();
         for id in removed {
             DraftStore::take(&id, cx);
+            picks::forget(&id, cx);
         }
     }
 
@@ -336,6 +344,7 @@ impl Composer {
 
     /// The draft of `surface` as the composer holds it, for the disk.
     fn note(&self, surface: &Surface, cx: &mut App) {
+        let picks = picks::of(&surface.key, cx).cloned();
         let text = match self.question_request {
             Some(_) => self.stashed_prompt.clone().unwrap_or_default().into(),
             None => self.input.read(cx).value(),
@@ -346,6 +355,7 @@ impl Composer {
             reply: self.reply.as_ref(),
             files: (self.attachments.lists.get(&surface.key)).map_or(&[], Vec::as_slice),
             home: surface.home.as_ref(),
+            picks: picks.as_ref(),
         };
         DraftStore::note(&surface.key, &draft, cx);
     }
@@ -361,19 +371,22 @@ impl Composer {
         let Some(saved) = saved_drafts(cx).get(key) else {
             return;
         };
-        let (text, contexts, reply, home) = (
+        let (text, contexts, reply, home, unread) = (
             saved.text.clone(),
             saved.terminal_contexts.clone(),
             saved.reply.clone(),
             saved.home.clone(),
+            saved.unread.clone(),
         );
-        if !saved.unread.is_empty() {
+        let picks = picks::of(key, cx).cloned();
+        if !unread.is_empty() {
             let stored = Stored {
                 text,
                 contexts,
                 reply,
-                files: saved.unread.clone(),
+                files: unread,
                 home,
+                picks,
             };
             DraftStore::put(key, stored, cx);
             return;
@@ -384,6 +397,7 @@ impl Composer {
             reply: reply.as_ref(),
             files: self.attachments.lists.get(key).map_or(&[], Vec::as_slice),
             home: home.as_ref(),
+            picks: picks.as_ref(),
         };
         DraftStore::note(key, &draft, cx);
     }

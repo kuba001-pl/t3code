@@ -368,16 +368,61 @@ pub(super) fn orb_image(
 
 /// A card's theme: T3 Code (`None`), a built-in one or a saved one.
 #[derive(Clone)]
-pub(super) struct Card {
+pub struct Card {
     pub id: Option<String>,
     pub label: String,
     pub saved: Option<Value>,
 }
 
-fn use_theme(card: &Card, cx: &mut gpui_kit::App) {
+impl Card {
+    /// The appearances the theme has colours for.
+    pub fn modes(&self) -> Vec<Appearance> {
+        match &self.saved {
+            Some(saved) => palette::modes(saved),
+            None => vec![Appearance::Light, Appearance::Dark],
+        }
+    }
+
+    /// `ThemePreviewCircle`, without its edge.
+    pub fn drawing(&self, mode: Appearance) -> gpui_kit::Img {
+        let dark = mode == Appearance::Dark;
+        match &self.saved {
+            Some(saved) => gpui_kit::img(orb_image(
+                &palette::colors_for(saved, mode).unwrap_or_default(),
+                dark,
+            )),
+            None => gpui_kit::img(SharedString::from(format!(
+                "images/theme-orb-{}-{}.png",
+                self.id.as_deref().unwrap_or("t3-code"),
+                if dark { "dark" } else { "light" },
+            ))),
+        }
+    }
+}
+
+/// Every theme to pick from: T3 Code, the built-in ones, then the saved ones.
+pub fn cards(cx: &mut gpui_kit::App) -> Vec<Card> {
+    let named = |id: Option<&str>, label: &str, saved: Option<Value>| Card {
+        id: id.map(str::to_owned),
+        label: label.to_owned(),
+        saved,
+    };
+    let mut cards = vec![named(None, "T3 Code", None)];
+    cards.extend(
+        maintainer_themes()
+            .into_iter()
+            .map(|(id, label)| named(Some(id), label, None)),
+    );
+    cards.extend(palette::custom(cx).into_iter().map(|saved| {
+        let text = |key: &str| saved[key].as_str().unwrap_or_default().to_owned();
+        named(Some(&text("id")), &text("label"), Some(saved.clone()))
+    }));
+    cards
+}
+
+pub fn use_theme(card: &Card, cx: &mut gpui_kit::App) {
     let id = card.id.clone();
-    let modes = card.saved.as_ref().map(palette::modes).unwrap_or_default();
-    match modes[..] {
+    match card.modes()[..] {
         [only] => assign(id, only, cx),
         _ => set_halves(id.clone(), id, cx),
     }
@@ -512,15 +557,7 @@ fn theme_card(
             };
             let picked = owners[usize::from(dark)] == card.id;
             let id = card.id.clone();
-            let drawing = match &card.saved {
-                Some(saved) => gpui_kit::img(orb_image(
-                    &palette::colors_for(saved, mode).unwrap_or_default(),
-                    dark,
-                )),
-                None => gpui_kit::img(SharedString::from(format!(
-                    "images/theme-orb-{slug}-{key}.png"
-                ))),
-            };
+            let drawing = card.drawing(mode);
             div()
                 .id(SharedString::from(format!("theme-orb-{slug}-{key}")))
                 .relative()
@@ -913,19 +950,11 @@ pub fn render(
                 crate::theme_half(Appearance::Light, cx),
                 crate::theme_half(Appearance::Dark, cx),
             ];
-            let named = |id: Option<&str>, label: &str, saved: Option<Value>| Card {
-                id: id.map(str::to_owned),
-                label: label.to_owned(),
-                saved,
-            };
-            let mut library = vec![named(None, "T3 Code", None)];
-            for (id, label) in maintainer_themes() {
-                library.push(named(Some(id), label, None));
-            }
+            let (library, custom): (Vec<_>, Vec<_>) =
+                cards(cx).into_iter().partition(|card| card.saved.is_none());
             let mut collections: Vec<Vec<Card>> = Vec::new();
-            for saved in palette::custom(cx) {
-                let text = |key: &str| saved[key].as_str().unwrap_or_default().to_owned();
-                let card = named(Some(&text("id")), &text("label"), Some(saved.clone()));
+            for card in custom {
+                let saved = card.saved.clone().unwrap_or_default();
                 let group = &saved["collection"]["id"];
                 let same = |themes: &&mut Vec<Card>| {
                     group.is_string()

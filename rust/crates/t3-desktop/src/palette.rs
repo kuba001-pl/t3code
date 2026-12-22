@@ -6,10 +6,10 @@
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, Context, Entity,
-    EventEmitter, FontWeight, HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    StyledText, Subscription, Task, Window, div, point, px, relative,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, ClipboardItem,
+    Context, Entity, EventEmitter, FontWeight, HighlightStyle, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, StyledText, Subscription, Task, Window, div, point, px, relative,
 };
 use serde_json::Value;
 use t3_client::t3_protocol::common::{ProjectId, ThreadId};
@@ -21,7 +21,8 @@ use crate::project_icon::project_icon;
 use crate::right_panel::Surface;
 use crate::session::machine::Machine;
 use crate::session::{OpenProjectSettings, OpenUsage, Page, Selection, Session};
-use crate::theme::{AppearanceMode, RADIUS, RADIUS_2XL, Theme};
+use crate::settings::ThemeCard;
+use crate::theme::{Appearance, AppearanceMode, RADIUS, RADIUS_2XL, Theme};
 use crate::thread_menu::ThreadAct;
 use crate::ui::{icon, provider_icon, theme};
 
@@ -49,6 +50,7 @@ fn location(session: &Session, server: ServerKey) -> (Option<&'static str>, Stri
 enum View {
     Root,
     NewThreadIn,
+    Theme,
     Appearance,
     /// The open thread's Snooze, Auto-settle behavior, Copy and group submenus.
     Snooze,
@@ -71,6 +73,10 @@ enum Act {
     Thread(ThreadId),
     Project(ProjectId),
     Appearance(AppearanceMode),
+    /// A theme, by its place in `Palette::themes`.
+    Theme(usize),
+    ToggleThemeEditor,
+    CopyPromptLink,
     /// Opens settings on a page path.
     Settings(&'static str),
     Page(Page),
@@ -127,6 +133,11 @@ enum Detail {
     Machines(String),
     /// `Current` at the row's end (the appearance in use).
     Current,
+    /// A theme and whether it is in use: `Current` and its colours at the row's end.
+    Theme {
+        at: usize,
+        current: bool,
+    },
     /// A muted description after the title (`item.description` shown inline), or below it
     /// on a disabled row.
     Inline(String),
@@ -168,6 +179,7 @@ pub enum PaletteEvent {
     OpenSettings(&'static str),
     /// Close, then open this tab of the right panel.
     OpenPanel(Surface),
+    ToggleThemeEditor,
     LinkPullRequest(ThreadId),
 }
 
@@ -192,6 +204,11 @@ pub struct Palette {
     on: Option<ServerKey>,
     /// What Copy thread copies, as the workspace was when the palette opened.
     copy: Option<CopyTarget>,
+    /// The composer's text as a link, when the palette opened.
+    prompt_link: Option<String>,
+    themes: Vec<ThemeCard>,
+    /// The theme of the appearance shown.
+    theme_in_use: Option<String>,
     /// A new project is being created; Enter waits for it.
     creating: bool,
     highlight: Option<String>,
@@ -214,6 +231,7 @@ impl Palette {
     pub fn new(
         session: Entity<Session>,
         copy: Option<CopyTarget>,
+        prompt_link: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -237,8 +255,12 @@ impl Palette {
                     }
                 }),
             ];
+        let shown = theme(cx).appearance;
         Self {
             copy,
+            prompt_link,
+            themes: crate::settings::theme_cards(cx),
+            theme_in_use: crate::theme_half(shown, cx),
             session,
             input,
             view: View::Root,
@@ -706,6 +728,29 @@ impl Palette {
         items
     }
 
+    fn theme_items(&self) -> Vec<Item> {
+        let items = self.themes.iter().enumerate().map(|(at, card)| {
+            let key = card
+                .id
+                .as_deref()
+                .map_or("theme:standard".into(), |id| format!("theme:palette:{id}"));
+            let mut item = plain_item(
+                &key,
+                "palette",
+                &card.label,
+                &["theme", "appearance"],
+                None,
+                Act::Theme(at),
+            );
+            item.detail = Detail::Theme {
+                at,
+                current: card.id == self.theme_in_use,
+            };
+            item
+        });
+        items.collect()
+    }
+
     fn appearance_items(cx: &App) -> Vec<Item> {
         let current = crate::appearance_mode(cx);
         AppearanceMode::ALL
@@ -824,6 +869,16 @@ impl Palette {
                 Act::Triage,
             ));
         }
+        if self.prompt_link.is_some() {
+            items.push(plain_item(
+                "action:copy-prompt-link",
+                "link",
+                "Copy prompt link",
+                &["copy", "share", "prompt", "link"],
+                None,
+                Act::CopyPromptLink,
+            ));
+        }
         items.extend(self.thread_action_items(session, cx));
         let makes_projects = |machine: &&Machine| machine.new_projects_root.is_some();
         if session.connected_machines().iter().any(makes_projects) {
@@ -864,6 +919,17 @@ impl Palette {
             Act::AddProject,
         ));
         items.push(Item {
+            submenu: true,
+            ..plain_item(
+                "action:change-theme",
+                "palette",
+                "Change theme",
+                &["change theme", "appearance", "colors", "palette"],
+                None,
+                Act::Open(View::Theme),
+            )
+        });
+        items.push(Item {
             key: "action:change-appearance".into(),
             icon: ItemIcon::Lucide("monitor"),
             title: "Change appearance".into(),
@@ -887,6 +953,14 @@ impl Palette {
             disabled: false,
             act: Act::Open(View::Appearance),
         });
+        items.push(plain_item(
+            "action:theme-editor",
+            "palette",
+            "Toggle theme editor",
+            &["theme", "appearance", "colors", "palette", "customize"],
+            None,
+            Act::ToggleThemeEditor,
+        ));
         items.push(plain_item(
             "action:pull-requests",
             "git-pull-request-arrow",
@@ -1595,6 +1669,10 @@ impl Palette {
                 label: "Projects",
                 items: self.new_thread_in_items(session, current_project.as_ref(), cx),
             }],
+            View::Theme => vec![Group {
+                label: "Change theme",
+                items: self.theme_items(),
+            }],
             View::Appearance => vec![Group {
                 label: "Change appearance",
                 items: Self::appearance_items(cx),
@@ -1646,6 +1724,7 @@ impl Palette {
                     "New thread in...",
                     self.project_items(session, "new-thread-in", None, cx),
                 ),
+                ("Change theme", self.theme_items()),
                 ("Change appearance", Self::appearance_items(cx)),
                 (
                     "Snooze",
@@ -1853,6 +1932,22 @@ impl Palette {
                 self.session
                     .update(cx, |session, cx| session.open_project(project, cx));
                 true
+            }
+            Act::Theme(at) => {
+                if let Some(card) = self.themes.get(at) {
+                    crate::settings::use_theme(card, cx);
+                }
+                false
+            }
+            Act::ToggleThemeEditor => {
+                cx.emit(PaletteEvent::ToggleThemeEditor);
+                return;
+            }
+            Act::CopyPromptLink => {
+                if let Some(link) = &self.prompt_link {
+                    cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+                }
+                false
             }
             Act::Appearance(mode) => {
                 crate::set_appearance_mode(mode, cx);
@@ -2361,19 +2456,24 @@ impl Palette {
         };
         let has_icon = !matches!(item.icon, ItemIcon::None);
         let inline = match &item.detail {
-            Detail::Inline(text) if !item.disabled => Some(
-                div()
-                    .flex_none()
-                    .max_w(relative(0.45))
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(meta)
-                    .child(text.clone())
-                    .into_any_element(),
-            ),
+            Detail::Theme { at, .. } => match self.themes[*at].modes()[..] {
+                [Appearance::Light] => Some("For light mode".to_owned()),
+                [Appearance::Dark] => Some("For dark mode".to_owned()),
+                _ => None,
+            },
+            Detail::Inline(text) if !item.disabled => Some(text.clone()),
             _ => None,
         };
+        let inline = inline.map(|text| {
+            div()
+                .flex_none()
+                .max_w(relative(0.45))
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(meta)
+                .child(text)
+        });
         let title: AnyElement = match &item.bold {
             Some(range) => StyledText::new(item.title.clone())
                 .with_highlights(vec![(
@@ -2501,6 +2601,29 @@ impl Palette {
                     theme.muted_foreground.opacity(0.7),
                 )))
             })
+            .when_some(
+                match &item.detail {
+                    Detail::Theme { at, current } => Some((&self.themes[*at], *current)),
+                    _ => None,
+                },
+                |row, (card, current)| {
+                    row.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(meta)
+                            .when(current, |end| end.child("Current"))
+                            .child(div().flex().items_center().gap_1().children(
+                                card.modes().into_iter().map(|mode| {
+                                    card.drawing(mode).size(px(12.)).flex_none().rounded_full()
+                                }),
+                            )),
+                    )
+                },
+            )
             .when(matches!(item.detail, Detail::Current), |row| {
                 row.child(
                     div()

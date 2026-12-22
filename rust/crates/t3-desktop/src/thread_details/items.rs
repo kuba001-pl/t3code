@@ -370,13 +370,44 @@ impl ThreadDetails {
             }
             cx.notify();
         });
+        self.pointer_menu(at, rows, theme, cx)
+    }
+
+    /// The workspace folder's own menu, where the run context row was right-clicked.
+    pub(super) fn path_menu(
+        &self,
+        at: Point<Pixels>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let row = menu::row("details-copy-path", theme)
+            .child(menu::glyph("copy", theme.muted_foreground))
+            .child("Copy full path")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_menu(cx);
+                if let Some(path) = this.session.read(cx).workspace_folder() {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(path));
+                }
+            }));
+        self.pointer_menu(at, row, theme, cx)
+    }
+
+    /// A menu under the pointer, or on its other side when it does not fit.
+    fn pointer_menu(
+        &self,
+        at: Point<Pixels>,
+        rows: impl IntoElement,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         deferred(
             gpui_kit::anchored()
                 .position(at)
-                .snap_to_window_with_margin(px(5.))
+                .offset(gpui_kit::point(px(0.), px(4.)))
                 .child(
                     menu::surface(theme)
-                        .id("details-items-menu")
+                        .id("details-pointer-menu")
+                        .min_w(px(128.))
                         .occlude()
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menu(cx)))
                         .child(rows),

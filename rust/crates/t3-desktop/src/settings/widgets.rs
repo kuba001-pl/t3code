@@ -501,7 +501,29 @@ pub fn ghost_button(
     height: f32,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let hover = theme.accent;
+    ghost_colored(id, icon_name, label, height, theme.foreground, theme)
+}
+
+/// `variant="ghost-muted"`: its text is muted until hovered.
+pub fn ghost_muted_button(
+    id: impl Into<ElementId>,
+    icon_name: Option<&'static str>,
+    label: Option<SharedString>,
+    height: f32,
+    theme: &Theme,
+) -> Stateful<Div> {
+    ghost_colored(id, icon_name, label, height, theme.muted_foreground, theme)
+}
+
+fn ghost_colored(
+    id: impl Into<ElementId>,
+    icon_name: Option<&'static str>,
+    label: Option<SharedString>,
+    height: f32,
+    text: Hsla,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let (hover, ink) = (theme.accent, theme.foreground);
     let square = label.is_none();
     div()
         .id(id)
@@ -517,9 +539,9 @@ pub fn ghost_button(
         .text_xs()
         .line_height(px(16.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme.foreground)
+        .text_color(text)
         .cursor_pointer()
-        .hover(move |style| style.bg(hover))
+        .hover(move |style| style.bg(hover).text_color(ink))
         .children(icon_name.map(|name| {
             icon(
                 name,
