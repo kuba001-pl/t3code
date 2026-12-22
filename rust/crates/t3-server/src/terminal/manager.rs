@@ -1031,6 +1031,14 @@ impl Manager {
         })
     }
 
+    /// Every terminal's summary (`listMetadata`).
+    pub fn list_metadata(&self) -> Vec<Value> {
+        lock(&self.sessions)
+            .values()
+            .map(|session| session.summary_locked(&lock(&session.state)))
+            .collect()
+    }
+
     pub fn is_running(&self, input: &Value) -> bool {
         self.session(
             input["threadId"].as_str().unwrap_or_default(),

@@ -66,6 +66,8 @@ pub struct Run<'a> {
     /// Receives each stdout and stderr line (`\r\n`, `\r` or `\n` ended) as it arrives, even
     /// past the output cap (`progress` with `keepLineCallbacksAfterTruncation`).
     pub lines: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Like `lines`, for stdout alone.
+    pub stdout_lines: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     /// The command's own reading of a failure's stderr (`classifyFailure`).
     pub classify: Option<fn(&str) -> Option<&'static str>>,
 }
@@ -441,7 +443,8 @@ async fn run_unbounded(input: &Run<'_>) -> Result<Output, VcsError> {
             }
         };
         let read_stdout = async {
-            let out = collect(stdout, max, marker, stop_at_limit, input.lines.as_ref()).await;
+            let lines = input.lines.as_ref().or(input.stdout_lines.as_ref());
+            let out = collect(stdout, max, marker, stop_at_limit, lines).await;
             // SIGTERM lets git remove its lock files; it reads no further than the cap.
             if out.as_ref().is_ok_and(|o| o.truncated && stop_at_limit)
                 && let Some(pid) = pid.and_then(|p| rustix::process::Pid::from_raw(p as i32))

@@ -109,16 +109,41 @@ impl Forge {
         state: ListState,
         limit: u64,
     ) -> Result<Vec<Value>, Failure> {
+        self.list_in(cwd, head_selector, state, limit, None).await
+    }
+
+    /// `listChangeRequests` with `repository`: `owner/name` on the checkout's own host.
+    pub(super) async fn list_in(
+        &self,
+        cwd: &str,
+        head_selector: &str,
+        state: ListState,
+        limit: u64,
+        repository: Option<&str>,
+    ) -> Result<Vec<Value>, Failure> {
         if !self.github() {
             return Ok(Vec::new());
         }
-        let listed = match self.locator(cwd).await {
+        let locator = self.locator(cwd).await.map(|mut locator| {
+            if let Some((owner, name)) = repository.and_then(|r| r.split_once('/')) {
+                (locator.owner, locator.name) = (owner.to_owned(), name.to_owned());
+            }
+            locator
+        });
+        let listed = match locator {
             Ok(locator) => {
                 pulls::list_by_head(&self.settings, &locator, head_selector, state, limit).await
             }
             Err(failure) => Err(failure),
         };
         listed.map_err(|read| self.failure("listChangeRequests", cwd, head_selector, &read))
+    }
+
+    /// `getChangeRequest` on GitHub.
+    pub(super) async fn read(&self, cwd: &str, reference: &str) -> Result<Value, Failure> {
+        let read = pulls::read_pull_request(&self.settings, cwd, reference, self.host.as_deref());
+        read.await
+            .map_err(|read| self.failure("getChangeRequest", cwd, reference, &read))
     }
 
     /// `getDefaultBranch`, with its failures read as no answer.
@@ -258,6 +283,7 @@ pub async fn share_branch_base(state: &SharedState, cwd: &str, branch: &str) {
 }
 
 /// `BranchHeadContext`.
+#[derive(Clone)]
 pub(super) struct HeadContext {
     pub(super) local_branch: String,
     pub(super) head_branch: String,
@@ -265,7 +291,7 @@ pub(super) struct HeadContext {
     preferred_head_selector: String,
     pub(super) remote_name: Option<String>,
     pub(super) head_remote_url_key: Option<String>,
-    head_repository: Option<String>,
+    pub(super) head_repository: Option<String>,
     pub(super) head_owner: Option<String>,
     pub(super) is_cross_repository: bool,
 }

@@ -152,7 +152,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     let serving = state.clone();
     state.host.settings.sweep_orphaned_project_overrides().await;
     crate::host::telemetry::start(&state);
-    crate::host::storage::start_cleanup(&state);
+    crate::host::cleanup::start(&state);
     crate::host::usage_sources::start(&state);
     crate::forge::pr_linked::start(&state);
     crate::scheduled_tasks::start(&state);

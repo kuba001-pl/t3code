@@ -21,6 +21,7 @@ pub mod status;
 pub mod status_pr;
 pub mod worktree;
 pub mod worktree_create;
+pub mod worktree_removal;
 pub mod writer;
 
 use serde_json::{Value, json};

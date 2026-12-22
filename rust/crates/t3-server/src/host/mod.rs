@@ -9,6 +9,7 @@ pub mod agent_tools;
 pub mod assets;
 pub mod background;
 pub mod checks;
+pub mod cleanup;
 pub mod connect_tunnel;
 pub mod host_resources;
 pub mod keybindings;
@@ -57,10 +58,7 @@ pub struct HostState {
     lifecycle: Vec<Value>,
     preview_themes: Mutex<HashMap<String, Vec<(u64, Value)>>>,
     next_theme: std::sync::atomic::AtomicU64,
-    /// The latest storage cleanup report (`StorageCleanup.reports`).
-    pub cleanup_reports: tokio::sync::watch::Sender<Value>,
-    /// One storage sweep at a time (`makeDrainableWorker`).
-    pub cleanup_sweep: tokio::sync::Mutex<()>,
+    pub cleanup: cleanup::Cleanup,
     /// `{keybindings, issues}` after each keybindings write (`Keybindings.streamChanges`).
     keybinding_changes: tokio::sync::broadcast::Sender<Value>,
     /// Usage limits from hubs and quota servers.
@@ -79,11 +77,7 @@ impl HostState {
             lifecycle: lifecycle::events(config, environment, &crate::time::now_iso()),
             preview_themes: Mutex::new(HashMap::new()),
             next_theme: std::sync::atomic::AtomicU64::new(0),
-            cleanup_reports: tokio::sync::watch::Sender::new(storage::empty_report(
-                "automatic",
-                &crate::time::now_iso(),
-            )),
-            cleanup_sweep: tokio::sync::Mutex::new(()),
+            cleanup: cleanup::Cleanup::default(),
             keybinding_changes: tokio::sync::broadcast::channel(8).0,
             usage_sources: usage_sources::Sources::default(),
             agent_sessions: agent_sessions::Cache::default(),
@@ -408,8 +402,8 @@ async fn handle(
         ),
         "server.getDatabaseStorage" => storage::subscribe_database_storage(state),
         "server.reclaimDatabaseSpace" => fail(storage::reclaim_error(&state.config)),
-        "server.getStorageCleanupReport" => storage::subscribe_cleanup_reports(state),
-        "server.runStorageCleanup" => success(storage::run_cleanup(state).await),
+        "server.getStorageCleanupReport" => cleanup::subscribe_reports(state),
+        "server.runStorageCleanup" => success(cleanup::run_now(state).await),
         "server.upsertKeybinding" | "server.removeKeybinding" => {
             let path = state.config.keybindings_path();
             let result = if tag == "server.upsertKeybinding" {

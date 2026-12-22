@@ -23,9 +23,7 @@ const PR_LOOKUP_CACHE_CAPACITY: usize = 2_048;
 #[derive(Clone)]
 struct Lookup {
     latest: Option<Value>,
-    head_branch: String,
-    remote_name: Option<String>,
-    head_remote_url_key: Option<String>,
+    head: HeadContext,
 }
 
 #[derive(Clone)]
@@ -42,7 +40,7 @@ struct LastKnown {
 struct Caches {
     epochs: HashMap<String, u64>,
     /// `prLookupCache`: a success or a failure, until it expires.
-    lookups: HashMap<String, (Instant, Option<Lookup>)>,
+    lookups: HashMap<String, (Instant, Result<Lookup, String>)>,
     failure_streaks: HashMap<String, u32>,
     last_known: HashMap<String, LastKnown>,
 }
@@ -333,7 +331,7 @@ async fn find_latest_pr(
     cwd: &str,
     head: &HeadContext,
     default_branch: Option<&str>,
-) -> Result<Option<Value>, ()> {
+) -> Result<Option<Value>, String> {
     let owner_default = match (&head.head_owner, default_branch) {
         (Some(owner), Some(default)) if head.head_branch == default => {
             Some(format!("{owner}:{default}"))
@@ -347,7 +345,7 @@ async fn find_latest_pr(
         let listed = forge
             .list(cwd, &selector, ListState::All, limit)
             .await
-            .map_err(|_| ())?;
+            .map_err(|failure| failure.message)?;
         page_was_full |= listed.len() as u64 >= limit;
         for pr in listed {
             if !matches_head(&pr, head) {
@@ -371,7 +369,7 @@ async fn find_latest_pr(
             .map(|owner| format!("{owner}:{}", head.head_branch));
         if let Some(open) = find_open_pr(forge, cwd, head, owner.as_deref(), None)
             .await
-            .map_err(|_| ())?
+            .map_err(|failure| failure.message)?
         {
             let mut open = open;
             open["state"] = json!("open");
@@ -404,29 +402,23 @@ struct Details {
     default_branch: Option<String>,
 }
 
-async fn read_lookup(settings: &Value, cwd: &str, details: &Details) -> Result<Lookup, ()> {
+async fn read_lookup(settings: &Value, cwd: &str, details: &Details) -> Result<Lookup, String> {
     let (head, lookup) = lookup_head_context(cwd, details).await;
-    let found = |latest: Option<Value>, head: &HeadContext| Lookup {
-        latest,
-        head_branch: head.head_branch.clone(),
-        remote_name: head.remote_name.clone(),
-        head_remote_url_key: head.head_remote_url_key.clone(),
-    };
     if !lookup {
-        return Ok(found(None, &head));
+        return Ok(Lookup { latest: None, head });
     }
     if (details.upstream_ref.is_none() || head.remote_name.is_none())
         && is_unpublished_branch(cwd, &head).await
     {
-        return Ok(found(None, &head));
+        return Ok(Lookup { latest: None, head });
     }
     let forge = Forge::detect_with(settings.clone(), cwd).await;
     let latest = find_latest_pr(&forge, cwd, &head, details.default_branch.as_deref()).await?;
-    Ok(found(latest, &head))
+    Ok(Lookup { latest, head })
 }
 
 /// `resolveLastKnownPr`: the remembered answer, while the branch still has the same head.
-fn resolve_last_known(last: &LastKnown, current: &Lookup, upstream_ref: Option<&str>) -> bool {
+fn resolve_last_known(last: &LastKnown, current: &HeadContext, upstream_ref: Option<&str>) -> bool {
     if last.head_branch != current.head_branch {
         return false;
     }
@@ -451,7 +443,7 @@ async fn cached_read(
     cwd: &str,
     details: &Details,
     cache_key: String,
-) -> Option<Lookup> {
+) -> Result<Lookup, String> {
     let cached = || {
         let caches = lock();
         caches
@@ -478,13 +470,13 @@ async fn cached_read(
     if let Some(result) = cached() {
         return result;
     }
-    let read = read_lookup(settings, cwd, details).await.ok();
-    if let Some(latest) = read.as_ref().and_then(|found| found.latest.as_ref()) {
+    let read = read_lookup(settings, cwd, details).await;
+    if let Some(latest) = read.as_ref().ok().and_then(|found| found.latest.as_ref()) {
         crate::forge::pr_reads::note_lookup_state(latest);
     }
     let mut caches = lock();
     let ttl = match &read {
-        Some(found) => {
+        Ok(found) => {
             caches.failure_streaks.remove(&cache_key);
             if found
                 .latest
@@ -496,7 +488,7 @@ async fn cached_read(
                 PR_LOOKUP_NO_OPEN_PR_CACHE_TTL
             }
         }
-        None => {
+        Err(_) => {
             let streak = caches.failure_streaks.get(&cache_key).copied().unwrap_or(0) + 1;
             bounded_insert(&mut caches.failure_streaks, cache_key.clone(), streak);
             failure_ttl(streak)
@@ -552,6 +544,57 @@ pub async fn branch_pull_request(
     branch: &str,
     refresh: bool,
 ) -> Result<Option<Value>, String> {
+    let options = Lookups {
+        refresh,
+        ..Lookups::default()
+    };
+    branch_pull_request_with(settings, cwd, branch, options).await
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Lookups {
+    pub refresh: bool,
+    /// Refreshing also asks again after a failure that would otherwise stay cached.
+    pub retry_failure: bool,
+    /// Also counts a pull request merged inside a fork that is the branch's head repository.
+    pub include_head_repository: bool,
+}
+
+/// `findMergedPrInHeadRepository`.
+async fn find_merged_in_head_repository(
+    settings: &Value,
+    cwd: &str,
+    head: &HeadContext,
+) -> Result<Option<Value>, String> {
+    let Some(repository) = head
+        .head_repository
+        .as_deref()
+        .filter(|_| head.is_cross_repository)
+    else {
+        return Ok(None);
+    };
+    let mut same_repository = head.clone();
+    same_repository.is_cross_repository = false;
+    let forge = Forge::detect_with(settings.clone(), cwd).await;
+    let mut merged: Vec<Value> = forge
+        .list_in(cwd, &head.head_branch, ListState::All, 20, Some(repository))
+        .await
+        .map_err(|failure| failure.message)?
+        .into_iter()
+        .filter(|pr| pr["state"] == "merged" && matches_head(pr, &same_repository))
+        .collect();
+    by_updated_desc(&mut merged);
+    Ok(merged.into_iter().next())
+}
+
+/// `GitManager.branchPullRequest` with every option.
+pub async fn branch_pull_request_with(
+    settings: &Value,
+    cwd: &str,
+    branch: &str,
+    options: Lookups,
+) -> Result<Option<Value>, String> {
+    let failed = |detail: String| format!("Git manager failed in branchPullRequest: {detail}");
     let remotes = driver::list_remote_names(cwd, &[]).await;
     let Some(first_remote) = remotes.first().cloned() else {
         return Ok(None);
@@ -579,7 +622,9 @@ pub async fn branch_pull_request(
     let mut remote_name: Option<String> = None;
     if !part(1).is_empty() {
         if part(2).is_empty() || part(3).is_empty() {
-            return Err(format!("Saved upstream for {branch} is incomplete."));
+            return Err(failed(format!(
+                "Saved upstream for {branch} is incomplete."
+            )));
         }
         if part(2) != "." {
             remote_name = Some(part(2).to_owned());
@@ -604,9 +649,9 @@ pub async fn branch_pull_request(
             .filter(|r| refs.contains(&format!("refs/remotes/{r}/{branch}").as_str()))
             .collect();
         if matching.len() > 1 {
-            return Err(format!(
+            return Err(failed(format!(
                 "Multiple remotes track {branch}. Its pull request is ambiguous."
-            ));
+            )));
         }
         if let Some(remote) = matching.first() {
             remote_name = Some((*remote).clone());
@@ -628,12 +673,14 @@ pub async fn branch_pull_request(
         // Only a branch read from its remote-tracking ref is keyed by that remote.
         remote_name.as_deref().filter(|_| !local_branch_exists),
     );
-    if refresh {
+    if options.refresh {
         let mut caches = lock();
         if caches
             .lookups
             .get(&cache_key)
-            .is_some_and(|(expires, found)| Instant::now() < *expires && found.is_some())
+            .is_some_and(|(expires, found)| {
+                Instant::now() < *expires && (found.is_ok() || options.retry_failure)
+            })
         {
             caches.lookups.remove(&cache_key);
         }
@@ -643,10 +690,14 @@ pub async fn branch_pull_request(
         upstream_ref,
         default_branch: default_branch.clone(),
     };
-    let Some(found) = cached_read(settings, cwd, &details, cache_key).await else {
-        return Err(format!("The pull request lookup for {branch} failed."));
+    let found = cached_read(settings, cwd, &details, cache_key).await?;
+    let latest = match found.latest {
+        None if options.include_head_repository => {
+            find_merged_in_head_repository(settings, cwd, &found.head).await?
+        }
+        latest => latest,
     };
-    let Some(latest) = found.latest else {
+    let Some(latest) = latest else {
         return Ok(None);
     };
     let on_default = match &default_branch {
@@ -656,7 +707,12 @@ pub async fn branch_pull_request(
     if on_default && latest["state"] != "open" {
         return Ok(None);
     }
-    let mut pr = to_status_pr(&latest);
+    Ok(Some(to_branch_pull_request(&latest)))
+}
+
+/// A `GitBranchPullRequest`.
+fn to_branch_pull_request(latest: &Value) -> Value {
+    let mut pr = to_status_pr(latest);
     pr["closedAt"] = latest.get("closedAt").cloned().unwrap_or(Value::Null);
     pr["mergedAt"] = latest.get("mergedAt").cloned().unwrap_or(Value::Null);
     pr["headSha"] = latest.get("headSha").cloned().unwrap_or(Value::Null);
@@ -664,7 +720,75 @@ pub async fn branch_pull_request(
         .as_str()
         .and_then(repository_key_of)
         .map_or(Value::Null, Value::String);
-    Ok(Some(pr))
+    pr
+}
+
+/// `GitManager.commitPullRequest`: the change request whose head ref on the primary remote is
+/// this commit.
+pub async fn commit_pull_request(
+    settings: &Value,
+    cwd: &str,
+    commit: &str,
+) -> Result<Option<Value>, CommitLookupError> {
+    let forge = Forge::detect_with(settings.clone(), cwd).await;
+    // The only host this server reads single change requests from here.
+    if forge.kind != "github" {
+        return Ok(None);
+    }
+    let remote = super::worktree::resolve_primary_remote_name(cwd)
+        .await
+        .map_err(CommitLookupError::Git)?;
+    // Git cannot ask a remote for the refs at a commit, so the listing is read line by line.
+    let (lines, mut received) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let find = async {
+        let mut number = None;
+        while let Some(line) = received.recv().await {
+            let found = line
+                .trim()
+                .split_once('\t')
+                .filter(|(object, _)| *object == commit)
+                .and_then(|(_, name)| name.strip_prefix("refs/pull/")?.strip_suffix("/head"))
+                .and_then(|digits| {
+                    digits
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|n| n.to_string() == digits)
+                });
+            number = number.or(found);
+        }
+        number
+    };
+    let list = async {
+        driver::exec(
+            "GitManager.commitPullRequest.remoteRefs",
+            cwd,
+            &["ls-remote", "--refs", "--", &remote],
+            Opts {
+                timeout_ms: Some(20_000),
+                max_output_bytes: Some(64 * 1024),
+                append_truncation_marker: true,
+                stdout_lines: Some(lines),
+                ..Opts::default()
+            },
+        )
+        .await
+    };
+    let (listed, number) = tokio::join!(list, find);
+    listed.map_err(CommitLookupError::Git)?;
+    let Some(number) = number else {
+        return Ok(None);
+    };
+    forge
+        .read(cwd, &number.to_string())
+        .await
+        .map(|found| Some(to_branch_pull_request(&found)))
+        .map_err(|failure| CommitLookupError::Provider(failure.message))
+}
+
+#[derive(Debug)]
+pub enum CommitLookupError {
+    Git(driver::GitCommandError),
+    Provider(String),
 }
 
 /// `lookupStatusPr`: the status's `pr` and the head commit it was read at.
@@ -697,7 +821,7 @@ pub async fn lookup(
     );
     let result = cached_read(settings, cwd, &lookup_details, cache_key).await;
     match result {
-        Some(found) => {
+        Ok(found) => {
             // Merged/closed matches are usually reverse-merge history, not the thread's PR.
             let latest = found
                 .latest
@@ -712,26 +836,20 @@ pub async fn lookup(
                     pr: pr.clone(),
                     head_sha: head_sha.clone(),
                     upstream_ref: details.upstream_ref.clone(),
-                    head_branch: found.head_branch,
-                    remote_name: found.remote_name,
-                    head_remote_url_key: found.head_remote_url_key,
+                    head_branch: found.head.head_branch,
+                    remote_name: found.head.remote_name,
+                    head_remote_url_key: found.head.head_remote_url_key,
                 },
             );
             (pr, head_sha)
         }
-        None => {
+        Err(_) => {
             let last = lock().last_known.get(&branch_key).cloned();
             let Some(last) = last.filter(|l| !l.pr.is_null()) else {
                 return (Value::Null, None);
             };
             let (head, _) = lookup_head_context(cwd, &lookup_details).await;
-            let current = Lookup {
-                latest: None,
-                head_branch: head.head_branch,
-                remote_name: head.remote_name,
-                head_remote_url_key: head.head_remote_url_key,
-            };
-            if resolve_last_known(&last, &current, details.upstream_ref.as_deref()) {
+            if resolve_last_known(&last, &head, details.upstream_ref.as_deref()) {
                 (last.pr, last.head_sha)
             } else {
                 (Value::Null, None)

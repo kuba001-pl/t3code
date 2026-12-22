@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::driver::{self, GitCommandError, Opts, js_len, trim_ascii};
+use super::process::Output;
+use super::worktree_removal;
 use crate::workspace::paths;
 
 const GIT_LIST_BRANCHES_DEFAULT_LIMIT: usize = 100;
@@ -899,24 +901,39 @@ pub async fn create_worktree_with(
     Ok(json!({"worktree": {"path": worktree_path, "refName": target}}))
 }
 
+/// The last step of `vcs.removeWorktree`, with the arguments that ran.
+struct StableRun;
+
+impl worktree_removal::Run for StableRun {
+    async fn run(&self, args: &[&str], cwd: &str) -> Result<Output, GitCommandError> {
+        driver::exec(
+            "GitVcsDriver.removeWorktree",
+            cwd,
+            args,
+            Opts {
+                timeout_ms: Some(worktree_removal::WORKTREE_REMOVE_TIMEOUT_MS),
+                env: vec![("LANGUAGE".into(), "C".into())],
+                ..Opts::lenient()
+            },
+        )
+        .await
+    }
+}
+
 /// `vcs.removeWorktree` (`removeWorktree`).
 pub async fn remove_worktree(cwd: &str, path: &str, force: bool) -> Result<(), GitCommandError> {
+    // Git also matches a worktree by its short name, which can name a different folder than this
+    // path. Resolving it once keeps Git and the folder deletion on one directory.
     let target = paths::resolve(&[cwd, path]);
-    let mut args = vec!["worktree", "remove"];
-    if force {
-        args.push("--force");
-    }
-    args.extend(["--", target.as_str()]);
-    let result = driver::exec(
-        "GitVcsDriver.removeWorktree",
-        cwd,
-        &args,
-        Opts {
-            timeout_ms: Some(5 * 60 * 1000),
-            env: vec![("LANGUAGE".into(), "C".into())],
-            ..Opts::lenient()
+    let (result, argument_count) = Box::pin(worktree_removal::remove_linked_worktree(
+        worktree_removal::Removal {
+            operation: "GitVcsDriver.removeWorktree",
+            cwd,
+            worktree_path: &target,
+            force,
         },
-    )
+        &StableRun,
+    ))
     .await?;
     if result.exit_code == 0 {
         return Ok(());
@@ -928,7 +945,7 @@ pub async fn remove_worktree(cwd: &str, path: &str, force: bool) -> Result<(), G
         return super::git::prune_worktrees(cwd).await;
     }
     Err(GitCommandError {
-        argument_count: Some(args.len()),
+        argument_count: Some(argument_count),
         exit_code: Some(result.exit_code),
         stdout_length: Some(js_len(&result.stdout)),
         stderr_length: Some(js_len(&result.stderr)),

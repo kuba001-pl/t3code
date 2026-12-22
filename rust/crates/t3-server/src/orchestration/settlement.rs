@@ -17,7 +17,7 @@ use crate::time::{format_iso, now_ms, parse_iso};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 /// `Orchestrator.QUEUED_TURN_START_GRACE_MS`.
-const QUEUED_TURN_START_GRACE_MS: i64 = 2 * 60 * 1_000;
+pub const QUEUED_TURN_START_GRACE_MS: i64 = 2 * 60 * 1_000;
 const DEFAULT_AUTO_SETTLE_AFTER_DAYS: i64 = 7;
 const TERMINAL_RUN_STATUSES: [&str; 5] = [
     "completed",
