@@ -40,7 +40,7 @@ impl Signal {
         let _ = self.0.subscribe().wait_for(|fired| *fired).await;
     }
 
-    fn same(&self, other: &Self) -> bool {
+    pub fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
@@ -661,8 +661,24 @@ pub(super) struct Ending {
     broken: bool,
     last_error: Option<String>,
     completed_at: String,
-    /// The model whose context window the turn's usage needs.
-    pub model: Option<String>,
+    /// The model whose context window the turn's usage names.
+    pub model: String,
+    /// Whether the window is worth a catalog read; otherwise only a known one is used.
+    pub reads_window: bool,
+}
+
+/// What an idle session means for its turn.
+pub(super) enum Idle {
+    /// The turn's own work has not run yet.
+    Held,
+    /// No turn ran in it.
+    Quiet,
+    /// The turn ends; `settles` when what it launched settles with it.
+    Ends {
+        turn: u64,
+        status: &'static str,
+        settles: bool,
+    },
 }
 
 /// A child session a task call named, before its rules are written.
@@ -682,6 +698,7 @@ pub(super) struct Next {
 
 #[derive(Default)]
 pub(super) struct State {
+    thread_id: String,
     pub instance_id: String,
     pub provider_session_id: String,
     pub threads: Vec<Thread>,
@@ -714,6 +731,8 @@ pub(super) struct State {
 /// What a root turn starts with.
 pub(super) struct Begin {
     pub started: Started,
+    /// The native thread's own provider thread id, until a run after its fork resumes it.
+    pub own_thread_id: Option<String>,
     pub provider_turn: Value,
     pub ctx: Ctx,
     pub app_thread: Value,
@@ -726,9 +745,10 @@ pub(super) struct Begin {
 }
 
 impl State {
-    pub fn new(session: Value) -> Self {
+    pub fn new(thread_id: &str, session: Value) -> Self {
         let text = |key: &str| session[key].as_str().unwrap_or_default().to_owned();
         Self {
+            thread_id: thread_id.to_owned(),
             instance_id: text("providerInstanceId"),
             provider_session_id: text("id"),
             session,
@@ -794,7 +814,7 @@ impl State {
         current.to_owned()
     }
 
-    fn known_owner(&self, session_id: &str) -> Option<String> {
+    pub fn known_owner(&self, session_id: &str) -> Option<String> {
         self.thread(session_id)
             .map(|thread| thread.session_id.clone())
             .or_else(|| self.owners.get(session_id).cloned())
@@ -844,13 +864,9 @@ impl State {
         self.session["status"] = json!(status);
         self.session["lastError"] = json!(last_error);
         self.session["updatedAt"] = json!(now_iso());
-        let Some(thread) = self.threads.iter().find(|thread| thread.subagent.is_none()) else {
-            return;
-        };
-        let thread_id = thread.record["appThreadId"].as_str().unwrap_or_default();
         self.first.push(
             Event::new(
-                thread_id,
+                &self.thread_id,
                 "provider-session.updated",
                 &now_iso(),
                 self.session.clone(),
@@ -973,6 +989,10 @@ impl State {
             .unwrap_or_default()
             .to_owned();
         let ordinal = begin.started.run["ordinal"].clone();
+        let mut record = begin.started.provider_thread.clone();
+        if let Some(own) = &begin.own_thread_id {
+            record["id"] = json!(own);
+        }
         self.runs
             .insert(id, RunOutput::new(begin.started, provider_turn_id));
         self.current = Some(id);
@@ -980,6 +1000,7 @@ impl State {
         let mut generation = 0;
         if let Some(thread) = self.thread_mut(session_id) {
             wake = thread.wake.take();
+            thread.record = record;
             thread.app_thread = begin.app_thread.clone();
             thread.active = Some(id);
             thread.run = Some(id);
@@ -1604,7 +1625,40 @@ impl State {
         let Some(turn) = self.turns.get_mut(&id) else {
             return;
         };
-        let events = turn.oc.todo_list(todos);
+        let oc = &mut turn.oc;
+        let plan_id = oc.todo_plan();
+        let native_id = format!("{}:todo:{}", turn.session_id, oc.provider_turn_id());
+        let steps = adapter::todo_steps(&native_id, todos);
+        let done = todos.as_array().is_some_and(|todos| !todos.is_empty())
+            && steps.iter().all(|step| step["status"] == "completed");
+        let status = if done { "completed" } else { "running" };
+        let now = now_iso();
+        let completed_at = done.then_some(now.as_str());
+        let started_at = oc.provider_turn["startedAt"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let node_id = ids::provider_node(DRIVER, &native_id);
+        let mut node = oc.node(&native_id, "todo_list", status, &started_at, completed_at);
+        node.payload["nativeItemRef"] = native_ref(&native_id, "weak");
+        let mut item = oc.item_base(&native_id, status, &started_at, completed_at, &now);
+        for (key, value) in [
+            ("nativeItemRef", native_ref(&native_id, "weak")),
+            ("title", json!("Todo list")),
+            ("type", json!("todo_list")),
+            ("planId", json!(plan_id)),
+            ("steps", json!(steps)),
+        ] {
+            item.insert(key.into(), value);
+        }
+        let plan = json!({"id": plan_id, "threadId": oc.ctx.thread_id, "runId": oc.ctx.run_id,
+            "nodeId": node_id, "kind": "todo_list",
+            "status": if done { "completed" } else { "active" }, "steps": steps});
+        let events = vec![
+            node,
+            oc.event("plan.updated", &node_id, plan),
+            oc.event("turn-item.updated", &node_id, Value::Object(item)),
+        ];
         self.push(id, events);
     }
 
@@ -1738,8 +1792,8 @@ impl State {
             prior.fire();
         }
         let completed_at = now_iso();
-        let model = (status == "completed" && turn.usage.last_step.is_some())
-            .then(|| turn.model().to_owned());
+        let model = turn.model().to_owned();
+        let reads_window = status == "completed" && turn.usage.last_step.is_some();
         let parts: Vec<String> = turn.parts.iter().map(|part| part.id.clone()).collect();
         let session_id = turn.session_id.clone();
         for part in parts {
@@ -1762,6 +1816,7 @@ impl State {
             last_error,
             completed_at,
             model,
+            reads_window,
         })
     }
 
@@ -2414,39 +2469,43 @@ impl State {
         }
     }
 
-    /// `session.status` idle and `session.idle`: the turn that ends with it.
-    pub fn on_idle(&mut self, session_id: &str) -> Option<(u64, &'static str)> {
+    /// `session.status` idle and `session.idle`.
+    pub fn on_idle(&mut self, session_id: &str) -> Idle {
         self.busy.remove(session_id);
         self.unstarted.remove(session_id);
-        let id = self.active(session_id)?;
-        let turn = self.turns.get_mut(&id)?;
+        let Some(id) = self.active(session_id) else {
+            return Idle::Quiet;
+        };
+        let Some(turn) = self.turns.get_mut(&id) else {
+            return Idle::Quiet;
+        };
         if turn.admission.pending {
             turn.admission.status_sequence += 1;
         }
         if let Some(prior) = &turn.prior_wake {
             if turn.overflow.is_some() {
-                return Some((id, "completed"));
+                return Idle::Ends {
+                    turn: id,
+                    status: "completed",
+                    settles: false,
+                };
             }
             prior.fire();
-            return None;
+            return Idle::Held;
         }
         if turn.admission.pending {
             turn.admission.advance(Heard::Idle);
-            return None;
+            return Idle::Held;
         }
-        Some((
-            id,
-            if turn.interrupted {
+        Idle::Ends {
+            turn: id,
+            status: if turn.interrupted {
                 "interrupted"
             } else {
                 "completed"
             },
-        ))
-    }
-
-    /// Whether a session's launched subagents settle with its idle: not while a turn waits on.
-    pub fn is_quiet(&self, session_id: &str) -> bool {
-        self.active(session_id).is_none()
+            settles: true,
+        }
     }
 
     /// `session.error`: the turns it ends, each with its status, failure and whether the thread
@@ -2513,9 +2572,7 @@ impl State {
 
     /// The connection is lost for good: no later turn can run on it.
     pub fn fail_stream(&mut self, detail: &str) -> Vec<u64> {
-        let failure = failure(detail, "transport_error", None);
-        self.set_session("error", failure["message"].as_str());
-        self.failure = Some(failure);
+        self.fail(failure(detail, "transport_error", None));
         for thread in &mut self.threads {
             // No run can take a wake this stream will never finish.
             thread.wake = None;
@@ -2524,6 +2581,12 @@ impl State {
             .iter()
             .filter_map(|thread| thread.active)
             .collect()
+    }
+
+    /// No further turn can run; the turns that do are the caller's to end.
+    pub fn fail(&mut self, failure: Value) {
+        self.set_session("error", failure["message"].as_str());
+        self.failure = Some(failure);
     }
 
     pub fn clear_activity(&mut self) {
@@ -2598,6 +2661,30 @@ impl State {
         Some((generation, abort, turn.admission.settled.clone()))
     }
 
+    /// Whether an earlier attempt of this prompt may have reached OpenCode.
+    pub fn is_uncertain(&self, id: u64) -> bool {
+        self.turns
+            .get(&id)
+            .is_some_and(|turn| turn.admission.uncertain)
+    }
+
+    pub fn set_uncertain(&mut self, id: u64) {
+        if let Some(turn) = self.turns.get_mut(&id) {
+            turn.admission.uncertain = true;
+        }
+    }
+
+    /// OpenCode finished a `/compact`.
+    pub fn compacted(&mut self, id: u64) {
+        let failed = self.failure.is_some();
+        let shows = self.turns.get(&id).is_some_and(|turn| {
+            !turn.interrupted && !turn.finalized && turn.overflow.is_none() && !failed
+        });
+        if shows {
+            self.emit_compaction(id);
+        }
+    }
+
     /// `reconcilePromptAdmission`: the generation to check, unless a check of it runs already.
     pub fn begin_reconcile(&mut self, id: u64) -> Option<u64> {
         let generation = self.turns.get(&id)?.admission.generation;
@@ -2655,6 +2742,30 @@ impl State {
         pending.then(|| turn.admission.settled.clone())
     }
 
+    /// OpenCode did not confirm the Stop, so the turn runs on.
+    pub fn undo_interrupt(&mut self, id: u64) -> bool {
+        self.turns
+            .get_mut(&id)
+            .filter(|turn| !turn.finalized)
+            .map(|turn| turn.interrupted = false)
+            .is_some()
+    }
+
+    /// The sessions above `session_id`, found by asking OpenCode, belong to `owner`.
+    pub fn adopt(&mut self, sessions: Vec<String>, owner: &str) {
+        for session in sessions {
+            self.owners.insert(session, owner.to_owned());
+        }
+    }
+
+    /// The thread this session serves.
+    pub fn root_session(&self) -> Option<String> {
+        self.threads
+            .iter()
+            .rfind(|thread| thread.subagent.is_none())
+            .map(|thread| thread.session_id.clone())
+    }
+
     /// The root turn a command settled before it ended, unless Stop reached it already.
     pub fn stop_seen(&mut self, id: u64) -> Option<String> {
         let run = self.runs.get_mut(&id).filter(|run| !run.settled)?;
@@ -2706,6 +2817,92 @@ fn tool_prefix(server: &str) -> String {
 /// Whether a task call continues a child by its id.
 fn resumes(part: &Value, session_id: &str) -> bool {
     part["state"]["input"]["task_id"] == session_id
+}
+
+/// `openCodeBoundaryAfterProviderTurn`: the first prompt after the kept turn, or `None` at head.
+pub(super) fn boundary_after(turns: &[Value], selected: &str) -> Option<String> {
+    let ordinal = |turn: &Value| turn["ordinal"].as_i64().unwrap_or_default();
+    let selected = ordinal(turns.iter().find(|turn| turn["id"] == selected)?);
+    let mut later: Vec<&Value> = turns
+        .iter()
+        .filter(|turn| ordinal(turn) > selected)
+        .collect();
+    later.sort_by_key(|turn| ordinal(turn));
+    later
+        .iter()
+        .find_map(|turn| turn["nativeTurnRef"]["nativeId"].as_str())
+        .map(str::to_owned)
+}
+
+/// The session a background compaction copied these messages from: its id, how many messages it
+/// kept, and what they looked like then.
+pub(super) fn compaction_source(messages: &[Value]) -> Option<(String, usize, String)> {
+    let source = messages
+        .iter()
+        .flat_map(|entry| entry["parts"].as_array().into_iter().flatten())
+        .filter(|part| part["type"] == "text" && part["synthetic"] == true)
+        .filter_map(|part| part["metadata"].get("t3CompactedFrom"))
+        .next_back()?;
+    let count = source["count"].as_u64().filter(|count| *count > 0)?;
+    Some((
+        source["id"].as_str()?.to_owned(),
+        usize::try_from(count).ok()?,
+        source["snapshot"].as_str()?.to_owned(),
+    ))
+}
+
+/// `openCodeSnapshot`.
+pub(super) fn snapshot(messages: &[Value]) -> String {
+    Sha256::digest(json!(messages).to_string().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// `openCodeForkContent`: a fork gives messages and parts new ids, so only their content and the
+/// links between them compare.
+pub(super) fn fork_content(messages: &[Value]) -> Value {
+    let indices: HashMap<&str, usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| Some((entry["info"]["id"].as_str()?, index)))
+        .collect();
+    let link = |id: &Value| {
+        id.as_str()
+            .and_then(|id| indices.get(id))
+            .map_or_else(|| id.clone(), |index| json!(index))
+    };
+    let without = |value: &Value, keys: &[&str]| {
+        let mut value = value.clone();
+        if let Some(fields) = value.as_object_mut() {
+            for key in keys {
+                fields.shift_remove(*key);
+            }
+        }
+        value
+    };
+    messages
+        .iter()
+        .map(|entry| {
+            let mut info = without(&entry["info"], &["id", "sessionID"]);
+            if info["role"] == "assistant" {
+                info["parentID"] = link(&info["parentID"]);
+            }
+            let parts: Vec<Value> = entry["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|part| {
+                    let mut part = without(part, &["id", "sessionID", "messageID"]);
+                    if part["type"] == "compaction" && part.get("tail_start_id").is_some() {
+                        part["tail_start_id"] = link(&part["tail_start_id"]);
+                    }
+                    part
+                })
+                .collect();
+            json!({"info": info, "parts": parts})
+        })
+        .collect()
 }
 
 #[cfg(test)]

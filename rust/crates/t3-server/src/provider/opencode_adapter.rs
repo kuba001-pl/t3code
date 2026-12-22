@@ -686,6 +686,30 @@ pub struct OcTurn {
     pub missed_events: bool,
 }
 
+/// The plan steps of OpenCode's todos. Plan steps have no cancelled status, and a cancelled todo
+/// is not outstanding work, so it is dropped.
+pub(super) fn todo_steps(native_id: &str, todos: &Value) -> Vec<Value> {
+    todos
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, todo)| todo["status"] != "cancelled")
+        .map(|(index, todo)| {
+            let text = todo["content"].as_str().unwrap_or_default().trim();
+            json!({
+                "id": format!("{native_id}:{}", index + 1),
+                "text": if text.is_empty() { format!("Todo {}", index + 1) } else { text.to_owned() },
+                "status": match todo["status"].as_str() {
+                    Some("completed") => "completed",
+                    Some("in_progress") => "running",
+                    _ => "pending",
+                },
+            })
+        })
+        .collect()
+}
+
 impl OcTurn {
     pub fn new(ctx: Ctx, provider_turn: Value, window: Option<i64>) -> Self {
         let ordinal = provider_turn["ordinal"].as_i64().unwrap_or(1);
@@ -748,6 +772,15 @@ impl OcTurn {
                 true
             })
             .collect()
+    }
+
+    /// A child turn's items count from 1, not from its place in a thread's runs.
+    pub fn start_items_at(&mut self, ordinal: i64) {
+        self.next_ordinal = ordinal;
+    }
+
+    pub fn has_ordinal(&self, native_id: &str) -> bool {
+        self.ordinals.contains_key(native_id)
     }
 
     /// `ordinalOf`.
@@ -947,37 +980,23 @@ impl OcTurn {
         self.tools.iter().position(|(tool, _)| tool == id)
     }
 
-    /// `emitTodo`.
-    fn emit_todo(&mut self, todos: &Value) -> Vec<Event> {
-        let plan_id = self
-            .todo_plan_id
+    /// The turn's todo list plan.
+    pub fn todo_plan(&mut self) -> String {
+        self.todo_plan_id
             .get_or_insert_with(|| {
                 let run = self.ctx.run_id.as_deref().unwrap_or_default();
                 ids::plan(&self.ctx.thread_id, DRIVER, run)
             })
-            .clone();
+            .clone()
+    }
+
+    /// `emitTodo`.
+    fn emit_todo(&mut self, todos: &Value) -> Vec<Event> {
+        let plan_id = self.todo_plan();
         let native_id = format!("{}:todo:{}", self.ctx.session_id, self.provider_turn_id());
         let now = now_iso();
         let started_at = self.todo_started.get_or_insert_with(|| now.clone()).clone();
-        let steps: Vec<Value> = todos
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .filter(|(_, todo)| todo["status"] != "cancelled")
-            .map(|(index, todo)| {
-                let text = todo["content"].as_str().unwrap_or_default().trim();
-                json!({
-                    "id": format!("{native_id}:{}", index + 1),
-                    "text": if text.is_empty() { format!("Todo {}", index + 1) } else { text.to_owned() },
-                    "status": match todo["status"].as_str() {
-                        Some("completed") => "completed",
-                        Some("in_progress") => "running",
-                        _ => "pending",
-                    },
-                })
-            })
-            .collect();
+        let steps = todo_steps(&native_id, todos);
         let mut item = self.item_base(&native_id, "completed", &started_at, Some(&now), &now);
         let node_id = ids::provider_node(DRIVER, &native_id);
         let mut events = vec![self.node(
