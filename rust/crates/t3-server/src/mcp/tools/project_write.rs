@@ -433,13 +433,14 @@ pub(crate) async fn is_scratch_project(state: &SharedState, project_id: &str) ->
     root == scratch || root == real_path(&scratch)
 }
 
-/// `ProjectService.delete`: the project's threads first (with `force`), then the project.
-async fn delete_project(
+/// `ProjectService.delete` up to the project itself: its threads go first (with `force`). Says
+/// whether this is the project's first delete.
+pub(crate) async fn delete_project_threads(
     state: &SharedState,
     project_id: &str,
     command_id: &str,
     force: bool,
-) -> Result<Value, ProjectFailure> {
+) -> Result<bool, ProjectFailure> {
     let id = project_id.to_owned();
     let existing = state
         .read(move |connection| crate::orchestration::runtime::read_project_row(connection, &id))
@@ -478,6 +479,16 @@ async fn delete_project(
                 .map_err(|_| ProjectFailure::Failed)?;
         }
     }
+    Ok(first_delete)
+}
+
+async fn delete_project(
+    state: &SharedState,
+    project_id: &str,
+    command_id: &str,
+    force: bool,
+) -> Result<Value, ProjectFailure> {
+    let first_delete = delete_project_threads(state, project_id, command_id, force).await?;
     state
         .orchestrator
         .commit_project_mutation(&json!({
@@ -490,22 +501,6 @@ async fn delete_project(
         clear_project_settings_overrides(state, project_id).await;
     }
     read_committed(state, project_id, true).await
-}
-
-/// Whether `project_id` has a project row that is not deleted (a delete of it is the first).
-pub(crate) async fn is_live_project(state: &SharedState, project_id: &str) -> bool {
-    let id = project_id.to_owned();
-    state
-        .read(move |connection| {
-            connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM projection_projects
-                   WHERE project_id = ?1 AND deleted_at IS NULL)",
-                [id],
-                |row| row.get::<_, bool>(0),
-            )
-        })
-        .await
-        .unwrap_or(false)
 }
 
 /// `clearProjectSettingsOverrides` (`deletedProjectOverridePatch`), best effort.

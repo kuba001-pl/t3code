@@ -238,6 +238,7 @@ fn capabilities() -> Value {
         "scheduledTaskGateScripts",
         "npmReleaseLookup",
         "threadGroups",
+        "threadImport",
         "runScopedThreadWait",
         "mcpApprovalCodes",
         "shellThreadFamilies",

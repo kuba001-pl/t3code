@@ -374,14 +374,29 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             let deleted = (payload["type"] == "project.delete")
                 .then(|| payload["projectId"].as_str().map(str::to_owned))
                 .flatten();
-            let first_delete = match &deleted {
-                Some(project_id) => {
-                    crate::mcp::tools::project_write::is_live_project(state, project_id).await
+            let threads_gone = match (&deleted, command_id.as_str()) {
+                (Some(project_id), Some(command_id)) => {
+                    crate::mcp::tools::project_write::delete_project_threads(
+                        state,
+                        project_id,
+                        command_id,
+                        payload["force"] == true,
+                    )
+                    .await
+                    .map_err(|failure| (failure.message(), failure.cause(project_id)))
                 }
-                None => false,
+                _ => Ok(false),
             };
-            match state.orchestrator.mutate_project_with_cause(payload).await {
-                Ok(project) => {
+            let outcome = match threads_gone {
+                Ok(first_delete) => state
+                    .orchestrator
+                    .mutate_project_with_cause(payload)
+                    .await
+                    .map(|project| (project, first_delete)),
+                Err(failure) => Err(failure),
+            };
+            match outcome {
+                Ok((project, first_delete)) => {
                     // A deleted project's clone record and unfinished checkout go with it.
                     if let Some(project_id) = deleted {
                         if first_delete {

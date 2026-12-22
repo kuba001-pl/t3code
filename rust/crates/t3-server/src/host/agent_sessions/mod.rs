@@ -130,10 +130,19 @@ impl<E: std::fmt::Display> From<E> for Missed {
 }
 
 fn import(state: &SharedState, payload: &Value) -> Result<Reply, Reply> {
+    let wrong = |expected: &str, key: &str| die(format!("Expected {expected}\n  at [\"{key}\"]"));
+    if payload.get("projectId").is_some_and(|id| !id.is_string()) {
+        return Err(wrong("string", "projectId"));
+    }
     let project_id = non_blank(payload, "projectId")?.trim().to_owned();
     let expected = match payload.get("expectedWorkspaceRoot") {
         None | Some(Value::Null) => None,
-        Some(_) => Some(non_blank(payload, "expectedWorkspaceRoot")?.to_owned()),
+        Some(Value::String(_)) => Some(
+            non_blank(payload, "expectedWorkspaceRoot")?
+                .trim()
+                .to_owned(),
+        ),
+        Some(_) => return Err(wrong("string | null", "expectedWorkspaceRoot")),
     };
     let handle = Handle::current();
     let engine = &state.orchestrator.engine;
@@ -542,8 +551,9 @@ impl Importer<'_> {
         let driver = session.source.driver();
         let native_id = session.native_id();
         let provider_thread = format!(
-            "provider-thread:provider:{driver}:native-thread:{}",
-            ids::enc(&ids::native_key(session.instance, native_id))
+            "provider-thread:provider:{driver}:provider-instance:{}:native-thread:{}",
+            ids::enc(session.instance),
+            ids::enc(native_id)
         );
         let model = thread.model.as_deref().unwrap_or(match session.source {
             Source::Claude => "claude-opus-5-5",

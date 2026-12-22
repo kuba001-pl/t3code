@@ -554,8 +554,9 @@ static CWD: Select = Select::Fields(&[
 ]);
 
 /// Stops at a top-level `cwd`: Claude writes it before the message, so a record with a large
-/// image need not be read to its end.
+/// image need not be read to its end. Pi's small header must be whole before it is trusted.
 struct FindCwd<'a> {
+    stop: bool,
     found: &'a Cell<Option<String>>,
     rest: &'a mut Map<String, Value>,
 }
@@ -577,7 +578,8 @@ impl<'de> serde::de::Visitor<'de> for FindCwd<'_> {
                     continue;
                 }
             };
-            if key == "cwd"
+            if self.stop
+                && key == "cwd"
                 && let Some(cwd) = value.as_str().filter(|cwd| !js_trim(cwd).is_empty())
             {
                 self.found.set(Some(cwd.to_owned()));
@@ -638,15 +640,14 @@ fn read_cwd(source: Source, transcript: &Transcript, budget: &mut Budget) -> Opt
         let read = {
             let mut input = serde_json::Deserializer::from_reader(&mut reader);
             let find = FindCwd {
+                stop: source != Source::Pi,
                 found: &found,
                 rest: &mut record,
             };
             find.deserialize(&mut input).and_then(|()| input.end())
         };
-        // Pi's small header must be whole before its folder is trusted.
-        let found = found.into_inner();
-        if let Some(cwd) = found.as_ref().filter(|_| source != Source::Pi) {
-            return reserve(reader.budget).then(|| cwd.clone());
+        if let Some(cwd) = found.into_inner() {
+            return reserve(reader.budget).then_some(cwd);
         }
         while reader.next_byte().is_some() {}
         match reader.end {
@@ -659,9 +660,12 @@ fn read_cwd(source: Source, transcript: &Transcript, budget: &mut Budget) -> Opt
             }
         }
         if source == Source::Pi {
-            // A session header holds nothing after its folder that matters.
-            if found.is_some() && (record.get("type") == Some(&json!("session"))) {
-                return found.map(|cwd| js_trim(&cwd).to_owned());
+            let cwd = record.get("cwd").and_then(Value::as_str).map(js_trim);
+            if let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty())
+                && read.is_ok()
+                && record.get("type") == Some(&json!("session"))
+            {
+                return Some(cwd.to_owned());
             }
         } else if read.is_ok()
             && let Some(payload) = record.get("payload")

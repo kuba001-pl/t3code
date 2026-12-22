@@ -1881,7 +1881,7 @@ fn commit_project(
                 |row| row.get(0),
             )?;
             if threads > 0 {
-                // `ProjectNotEmptyError`; `force` deletes the threads before this command.
+                // `ProjectNotEmptyError`: `delete_project_threads` runs before this command.
                 return Ok(Err(ProjectFailure::NotEmpty(project_id.to_owned())));
             }
             (
