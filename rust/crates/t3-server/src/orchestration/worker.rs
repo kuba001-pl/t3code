@@ -1532,71 +1532,74 @@ async fn execute_title(
     request: &Value,
 ) -> Result<(), String> {
     let kind = request["kind"].clone();
-    let (owned_thread, owned_request, owned_kind) =
-        (thread_id.to_owned(), request_id.to_owned(), kind.clone());
-    let gathered = orchestrator
-        .engine
-        .read(move |connection| {
-            super::titles::gather(connection, &owned_thread, &owned_request, &owned_kind)
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-    let settings = crate::server_config::read_settings(&orchestrator.engine.config.settings_path());
-    let (title, failure) = match gathered {
-        super::titles::Gathered::Stale => return Ok(()),
-        super::titles::Gathered::Failed(message) => (None, Some(message.to_owned())),
-        super::titles::Gathered::Generate(inputs) => {
-            let (selection, instructions) =
-                super::titles::title_settings(&settings, &inputs.project_id);
-            let prompt = super::title_prompt::build_prompt(&super::title_prompt::TitlePrompt {
-                linked_context: None,
-                message: &inputs.message,
-                project_title: Some(&inputs.project_title),
-                previous_title: inputs.previous_title.as_deref(),
-                fork_source: inputs.fork_source.as_ref(),
-                attachments: &inputs.attachments,
-                instructions: Some(&instructions),
-            });
-            // An initial title retries twice, 2 s then 4 s apart, unless the provider refused.
-            let attempts = if str_field(&kind, "type") == Some("initial") {
-                3
-            } else {
-                1
-            };
-            let mut outcome = Err(String::new());
-            for attempt in 0..attempts {
-                if attempt > 0 {
-                    tokio::time::sleep(Duration::from_secs(2 << (attempt - 1))).await;
-                }
-                outcome = orchestrator
-                    .providers
-                    .generate_thread_title(crate::provider::text_generation::TitleRequest {
-                        cwd: inputs.cwd.clone(),
-                        prompt: prompt.clone(),
-                        selection: selection.clone(),
-                        project_id: inputs.project_id.clone(),
-                        attachments: inputs.attachments.clone(),
-                    })
-                    .await
-                    .and_then(|(raw, _)| super::title_prompt::generated_title(&raw));
-                match &outcome {
-                    Err(detail) if super::titles::retryable(detail) => {}
-                    _ => break,
-                }
+    // An initial title retries twice, 2 s then 4 s apart, unless the provider refused.
+    let attempts = if str_field(&kind, "type") == Some("initial") {
+        3
+    } else {
+        1
+    };
+    let mut attempt = 1;
+    let (settings, title, failure) = loop {
+        // Read again each time: a newer request for a title ends this one.
+        let (owned_thread, owned_request, owned_kind) =
+            (thread_id.to_owned(), request_id.to_owned(), kind.clone());
+        let gathered = orchestrator
+            .engine
+            .read(move |connection| {
+                super::titles::gather(connection, &owned_thread, &owned_request, &owned_kind)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        let settings =
+            crate::server_config::read_settings(&orchestrator.engine.config.settings_path());
+        let inputs = match gathered {
+            super::titles::Gathered::Stale => return Ok(()),
+            super::titles::Gathered::Failed(message) => {
+                break (settings, None, Some(message.to_owned()));
             }
-            match outcome {
-                Ok(title) => {
-                    let unchanged = title.trim() == "New thread"
-                        || inputs
-                            .previous_title
-                            .as_deref()
-                            .is_some_and(|previous| title.trim() == previous.trim());
-                    (if unchanged { None } else { Some(title) }, None)
-                }
-                Err(detail) => {
-                    eprintln!("thread title generation failed for {thread_id}: {detail}");
-                    (None, Some(super::titles::failure_message(&detail)))
-                }
+            super::titles::Gathered::Generate(inputs) => inputs,
+        };
+        let (selection, instructions) =
+            super::titles::title_settings(&settings, &inputs.project_id);
+        let prompt = super::title_prompt::build_prompt(&super::title_prompt::TitlePrompt {
+            linked_context: None,
+            message: &inputs.message,
+            project_title: Some(&inputs.project_title),
+            previous_title: inputs.previous_title.as_deref(),
+            fork_source: inputs.fork_source.as_ref(),
+            attachments: &inputs.attachments,
+            instructions: Some(&instructions),
+        });
+        let outcome = orchestrator
+            .providers
+            .generate_thread_title(crate::provider::text_generation::TitleRequest {
+                cwd: inputs.cwd,
+                prompt,
+                selection,
+                project_id: inputs.project_id,
+                attachments: inputs.attachments,
+            })
+            .await
+            .and_then(|(raw, _)| super::title_prompt::generated_title(&raw));
+        match outcome {
+            Ok(title) => {
+                let unchanged = title.trim() == "New thread"
+                    || inputs
+                        .previous_title
+                        .is_some_and(|previous| title.trim() == previous.trim());
+                break (settings, (!unchanged).then_some(title), None);
+            }
+            Err(detail) if attempt == attempts || !super::titles::retryable(&detail) => {
+                eprintln!("thread title generation failed for {thread_id}: {detail}");
+                break (
+                    settings,
+                    None,
+                    Some(super::titles::failure_message(&detail)),
+                );
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                attempt += 1;
             }
         }
     };
