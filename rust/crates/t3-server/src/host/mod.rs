@@ -707,10 +707,33 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
     Reply::Feed(rx)
 }
 
+fn handoff_input(tag: &str, payload: &Value) -> Result<Value, String> {
+    use crate::schema::{Field, Presence::*, object, trimmed};
+    let id = trimmed(usize::MAX);
+    let mut fields: Vec<Field<'_>> = vec![("threadId", Required, &id)];
+    match tag {
+        "threadHandoff.start" => {
+            fields.push(("environmentId", Required, &id));
+            fields.push(("projectId", Optional, &id));
+            fields.push(("turnItemId", Optional, &id));
+        }
+        "threadHandoff.cancel" => {
+            fields.push(("turnItemId", Optional, &id));
+            fields.push(("handoffId", Optional, &id));
+        }
+        _ => {}
+    }
+    object(payload, "object", &fields)
+}
+
 /// `ThreadHandoff.options` / `start` / `cancel` / `adopt`.
 async fn thread_handoff(state: &SharedState, tag: &str, payload: &Value) -> Reply {
     use crate::peer::handoff;
-    let text = |key: &str| payload[key].as_str();
+    let input = match handoff_input(tag, payload) {
+        Ok(input) => input,
+        Err(message) => return die(message),
+    };
+    let text = |key: &str| input[key].as_str();
     let thread_id = text("threadId").unwrap_or_default();
     let done = |()| json!({});
     let answer = match tag {

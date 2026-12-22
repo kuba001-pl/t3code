@@ -87,7 +87,8 @@ fn map_fields(
                 }
                 *per_host = next;
             }
-            _ => {}
+            // Anything else holds no secret Node could read, and is not kept.
+            _ => *value = json!({}),
         }
     }
 }
@@ -124,6 +125,21 @@ pub fn hydrate(settings: &mut Map<String, Value>, read: &dyn Fn(&str) -> Option<
             variable.insert("value".into(), json!(value));
         }
         variable
+    });
+}
+
+/// Empties the credentials marked as saved that the store does not hold.
+pub fn clear_missing(settings: &mut Map<String, Value>, is_stored: &dyn Fn(&str) -> bool) {
+    map_secrets(settings, &mut |slot| {
+        let missing = slot.field && slot.redacted && !is_stored(&slot.name);
+        SlotValue {
+            value: if missing {
+                String::new()
+            } else {
+                slot.value.clone()
+            },
+            redacted: slot.redacted && !missing,
+        }
     });
 }
 

@@ -188,7 +188,7 @@ async fn avcc_stream(
     };
     let hub = match state.devices.watch(&device).await {
         Ok(hub) => hub,
-        Err(error) => return device_error(&error),
+        Err(error) => return helper_error(&error),
     };
     let size = |key: &str| {
         query
@@ -290,7 +290,7 @@ async fn mjpeg_stream(
     };
     let hub = match state.devices.watch(&device).await {
         Ok(hub) => hub,
-        Err(error) => return device_error(&error),
+        Err(error) => return helper_error(&error),
     };
     let mut frames = hub.state();
     let body = async_stream(closing(&state, session), move |tx| async move {
@@ -622,7 +622,7 @@ async fn apple_accessibility(
     }
     let (device, backend) = match state.devices.locate(&device).await {
         Ok(found) => found,
-        Err(error) => return device_error(&error),
+        Err(error) => return helper_error(&error),
     };
     match backend
         .accessibility(&device.id, &crate::time::now_iso())
@@ -648,11 +648,21 @@ async fn simulator(
     found
         .filter(|(device, _)| device.platform == t3_devices::Platform::Ios)
         .map(|(device, backend)| (device.id, backend))
-        .ok_or_else(|| {
-            let mut answer = (StatusCode::NOT_FOUND, "No serve-sim device").into_response();
-            as_hub_answer(answer.headers_mut());
-            answer
-        })
+        .ok_or_else(no_simulator)
+}
+
+fn no_simulator() -> Response {
+    let mut answer = (StatusCode::NOT_FOUND, "No serve-sim device").into_response();
+    as_hub_answer(answer.headers_mut());
+    answer
+}
+
+/// The answer of a `helper/<device>` route that could not reach its device.
+fn helper_error(error: &DeviceError) -> Response {
+    match error {
+        DeviceError::NotFound(_) => no_simulator(),
+        _ => device_error(error),
+    }
 }
 
 async fn apple_config(

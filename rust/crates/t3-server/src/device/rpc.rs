@@ -50,12 +50,6 @@ fn str_field<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn missing(field: &str) -> Reply {
-    Reply::Exit(crate::rpc::die(format!(
-        "Expected {{ readonly {field}: string, ... }}, got a payload without one"
-    )))
-}
-
 fn other_host(host: Option<&str>) -> Option<Reply> {
     host.filter(|h| *h != HOST_ID).map(|host| {
         fail(json!({
@@ -64,18 +58,42 @@ fn other_host(host: Option<&str>) -> Option<Reply> {
     })
 }
 
-/// `DeviceConfigureInput`; a null field counts as left out.
-fn configure_input(payload: &Value) -> Result<Configure, String> {
-    let field = |key: &str| match payload.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(value)) => Ok(Some(*value)),
-        Some(_) => Err(format!("Expected boolean | null\n  at [\"{key}\"]")),
+/// The request `tag` takes, as its schema in `packages/contracts/src/device.ts` reads it.
+fn request(tag: &str, payload: &Value) -> Result<Value, String> {
+    let (host, device) = (trimmed(128), trimmed(256));
+    let thread = trimmed(usize::MAX);
+    let (platform, tool) = (literal(&["ios", "android"]), literal(&["hub", "agent"]));
+    let host_id: Field<'_> = ("hostId", Optional, &host);
+    let device_id: Field<'_> = ("deviceId", Required, &device);
+    let fields: Vec<Field<'_>> = match tag {
+        "device.list" => vec![
+            ("updateTool", Optional, &tool),
+            ("inspectOnly", Optional, &flag),
+            ("retryHostId", Optional, &host),
+        ],
+        "device.configure" => vec![
+            ("enabled", Optional, &flag),
+            ("agentAccessEnabled", Optional, &flag),
+            ("onboardingCompleted", Optional, &flag),
+        ],
+        "device.open" => vec![
+            ("threadId", Required, &thread),
+            host_id,
+            device_id,
+            ("platform", Required, &platform),
+            ("boot", Optional, &flag),
+        ],
+        "device.close" => vec![
+            host_id,
+            ("threadId", Required, &thread),
+            ("deviceId", Optional, &device),
+            ("shutdown", Optional, &flag),
+        ],
+        "device.shutdown" => vec![host_id, device_id, ("platform", Required, &platform)],
+        "device.detail" => vec![host_id, device_id],
+        _ => return Ok(payload.clone()),
     };
-    Ok(Configure {
-        enabled: field("enabled")?,
-        agent_access: field("agentAccessEnabled")?,
-        onboarded: field("onboardingCompleted")?,
-    })
+    object(payload, "object", &fields)
 }
 
 /// Handles `tag` if it is a device method.
@@ -94,6 +112,16 @@ pub async fn dispatch(
             "requiredPermission": scope,
         })));
     }
+    let payload = &match request(tag, payload) {
+        Ok(payload) => payload,
+        Err(message) => return Some(Reply::Exit(crate::rpc::die(message))),
+    };
+    if let Some(reply) = other_host(str_field(payload, "hostId")) {
+        // Nothing is open on a host that is gone.
+        let closed = tag == "device.close";
+        return Some(if closed { success(Value::Null) } else { reply });
+    }
+    let text = |key: &str| payload[key].as_str().unwrap_or_default();
     let devices = &state.devices;
     let device_error = |error: DeviceError| fail(error.wire());
     Some(match tag {
@@ -119,7 +147,7 @@ pub async fn dispatch(
             Reply::Feed(rx)
         }
         "device.list" => {
-            if payload.get("updateTool").is_some_and(|v| !v.is_null()) {
+            if payload["updateTool"].is_string() {
                 return Some(fail(json!({
                     "_tag": "DeviceOperationError",
                     "operation": "update device tool",
@@ -142,9 +170,10 @@ pub async fn dispatch(
             success(devices.state_json())
         }
         "device.configure" => {
-            let input = match configure_input(payload) {
-                Ok(input) => input,
-                Err(message) => return Some(Reply::Exit(crate::rpc::die(message))),
+            let input = Configure {
+                enabled: payload["enabled"].as_bool(),
+                agent_access: payload["agentAccessEnabled"].as_bool(),
+                onboarded: payload["onboardingCompleted"].as_bool(),
             };
             let save = async |patch: Map<String, Value>| {
                 let saved = state.host.settings.update(&patch, None).await;
@@ -166,64 +195,34 @@ pub async fn dispatch(
             }
         }
         "device.open" => {
-            if let Some(reply) = other_host(str_field(payload, "hostId")) {
-                return Some(reply);
-            }
-            let (Some(thread), Some(device)) = (
-                str_field(payload, "threadId"),
-                str_field(payload, "deviceId"),
-            ) else {
-                return Some(missing("threadId, deviceId"));
-            };
-            let boot = payload.get("boot") != Some(&json!(false));
-            let platform = payload
-                .get("platform")
-                .and_then(|p| serde_json::from_value(p.clone()).ok());
-            match devices.open(thread, device, platform, boot).await {
+            let boot = payload["boot"] != false;
+            let platform = serde_json::from_value(payload["platform"].clone()).ok();
+            match devices
+                .open(text("threadId"), text("deviceId"), platform, boot)
+                .await
+            {
                 Ok(session) => success(json!(session)),
                 Err(error) => device_error(error),
             }
         }
         "device.close" => {
-            if let Some(reply) = other_host(str_field(payload, "hostId")) {
-                return Some(reply);
-            }
-            let Some(thread) = str_field(payload, "threadId") else {
-                return Some(missing("threadId"));
-            };
-            let shutdown = payload.get("shutdown") == Some(&json!(true));
+            let shutdown = payload["shutdown"] == true;
             match devices
-                .close(thread, str_field(payload, "deviceId"), shutdown)
+                .close(text("threadId"), str_field(payload, "deviceId"), shutdown)
                 .await
             {
                 Ok(()) => success(Value::Null),
                 Err(error) => device_error(error),
             }
         }
-        "device.shutdown" => {
-            if let Some(reply) = other_host(str_field(payload, "hostId")) {
-                return Some(reply);
-            }
-            let Some(device) = str_field(payload, "deviceId") else {
-                return Some(missing("deviceId"));
-            };
-            match devices.shutdown(device).await {
-                Ok(()) => success(Value::Null),
-                Err(error) => device_error(error),
-            }
-        }
-        "device.detail" => {
-            if let Some(reply) = other_host(str_field(payload, "hostId")) {
-                return Some(reply);
-            }
-            let Some(device) = str_field(payload, "deviceId") else {
-                return Some(missing("deviceId"));
-            };
-            match devices.locate(device).await {
-                Ok((device, backend)) => success(detail(&device.id, backend.as_ref()).await),
-                Err(error) => device_error(error),
-            }
-        }
+        "device.shutdown" => match devices.shutdown(text("deviceId")).await {
+            Ok(()) => success(Value::Null),
+            Err(error) => device_error(error),
+        },
+        "device.detail" => match devices.locate(text("deviceId")).await {
+            Ok((device, backend)) => success(detail(&device.id, backend.as_ref()).await),
+            Err(error) => device_error(error),
+        },
         "device.action" => action(state, payload).await,
         // Remote device hosts are not served by this server; these are the answers Node's service
         // gives without them.
@@ -276,9 +275,17 @@ fn action_input(payload: &Value) -> Result<(String, Option<String>, Action), Str
         "sendPush",
     ];
     let any = trimmed(usize::MAX);
+    let (host, device) = (trimmed(128), trimmed(256));
     let between = |limit: f64| {
         move |value: &Value| match value.as_f64() {
-            None => Err("Expected number".to_owned()),
+            // JSON has no such numbers, so Node's schema reads them from their names.
+            None => Err(match value.as_str() {
+                Some("Infinity" | "-Infinity" | "NaN") => {
+                    format!("Expected a value between -{limit} and {limit}")
+                }
+                Some(_) => r#"Expected "Infinity" | "-Infinity" | "NaN""#.to_owned(),
+                None => r#"Expected number | "Infinity" | "-Infinity" | "NaN""#.to_owned(),
+            }),
             Some(number) if number.abs() > limit => {
                 Err(format!("Expected a value between -{limit} and {limit}"))
             }
@@ -347,7 +354,8 @@ fn action_input(payload: &Value) -> Result<(String, Option<String>, Action), Str
             return Err(format!("Expected {}", members.join(" | ")));
         }
     };
-    let mut fields: Vec<Field<'_>> = vec![("hostId", Optional, &any), ("deviceId", Required, &any)];
+    let mut fields: Vec<Field<'_>> =
+        vec![("hostId", Optional, &host), ("deviceId", Required, &device)];
     fields.extend(own);
     let mut input = object(payload, "object", &fields)?;
     input["type"] = payload["type"].clone();

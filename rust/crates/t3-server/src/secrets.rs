@@ -30,6 +30,10 @@ impl SecretStore {
         }
     }
 
+    pub fn has(&self, name: &str) -> bool {
+        self.path(name).exists()
+    }
+
     /// `set`: written to a temporary file, then renamed over the old value.
     pub fn set(&self, name: &str, value: &[u8]) -> std::io::Result<()> {
         create_private_dir(&self.dir)?;

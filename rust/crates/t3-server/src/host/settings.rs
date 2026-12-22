@@ -445,6 +445,7 @@ impl SettingsStore {
         changed |= hosts_moved;
         changed |= settings_secrets::move_inline(&mut settings, &self.secrets);
         if changed {
+            settings = normalize(settings)?;
             self.write_file(&settings)?;
             if hosts_moved {
                 for (from, _) in &moves {
@@ -573,9 +574,14 @@ impl SettingsStore {
             .read_file()
             .and_then(|file| self.with_legacy_providers(&file))
             .unwrap_or_else(|_| defaults().clone());
-        managed_policy::apply_to(&mut settings);
-        resolve_text_generation(&mut settings);
+        self.make_effective(&mut settings);
         settings
+    }
+
+    fn make_effective(&self, settings: &mut Map<String, Value>) {
+        settings_secrets::clear_missing(settings, &|name| self.secrets.has(name));
+        managed_policy::apply_to(settings);
+        resolve_text_generation(settings);
     }
 
     /// The effective settings with saved credentials read back from the secret store, for the
@@ -671,8 +677,7 @@ impl SettingsStore {
             return Err(error);
         }
         let mut effective = next;
-        managed_policy::apply_to(&mut effective);
-        resolve_text_generation(&mut effective);
+        self.make_effective(&mut effective);
         self.publish(&effective);
         Ok(effective)
     }

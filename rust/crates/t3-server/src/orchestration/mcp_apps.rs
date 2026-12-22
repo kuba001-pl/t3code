@@ -132,6 +132,8 @@ pub fn of_tool(tool_name: &str, output: &Value) -> Option<Value> {
 struct Refusal {
     reason: &'static str,
     cause: Option<Value>,
+    /// The thread that could not be read, when it is not the app's own.
+    thread_id: Option<String>,
 }
 
 impl Refusal {
@@ -139,28 +141,33 @@ impl Refusal {
         Self {
             reason,
             cause: None,
+            thread_id: None,
         }
     }
 
     fn failed(cause: Value) -> Self {
         Self {
-            reason: "request-failed",
             cause: Some(cause),
+            ..Self::new("request-failed")
         }
     }
 
     fn unread(thread_id: &str, name: &str, message: &str) -> Self {
-        Self::failed(json!({
+        let cause = json!({
             "name": "OrchestratorProjectionError",
             "message": format!("Failed to load orchestration projection for thread {thread_id}."),
             "cause": {"name": name, "message": message},
-        }))
+        });
+        Self {
+            thread_id: Some(thread_id.to_owned()),
+            ..Self::failed(cause)
+        }
     }
 
     fn into_error(self, thread_id: &str) -> Value {
         let mut error = json!({
             "_tag": "McpAppRequestError",
-            "threadId": thread_id,
+            "threadId": self.thread_id.as_deref().unwrap_or(thread_id),
             "reason": self.reason,
         });
         if let Some(cause) = self.cause {
