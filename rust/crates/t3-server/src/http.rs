@@ -47,6 +47,7 @@ pub fn router(state: SharedState) -> Router {
             post(revoke_connect_device),
         )
         .route("/api/orchestration/shell", get(orchestration_shell))
+        .merge(crate::orchestration::thread_http::routes())
         .route("/api/pull-requests/diff", post(pull_request_diff))
         .route(
             "/api/hooks/{hook_id}/{token}",
@@ -69,7 +70,7 @@ pub fn router(state: SharedState) -> Router {
         .with_state(state)
 }
 
-fn json_response(status: StatusCode, body: Value) -> Response {
+pub(crate) fn json_response(status: StatusCode, body: Value) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
@@ -109,7 +110,7 @@ fn denied(headers: &HeaderMap, failure: CredentialFailure) -> Response {
     }
 }
 
-fn request_invalid(reason: &str) -> Response {
+pub(crate) fn request_invalid(reason: &str) -> Response {
     json_response(
         StatusCode::BAD_REQUEST,
         json!({"_tag": "EnvironmentRequestInvalidError", "code": "invalid_request", "reason": reason, "traceId": trace_id()}),
@@ -135,7 +136,14 @@ pub(crate) fn scope_required(scope: &str) -> Response {
     )
 }
 
-fn internal_error(reason: &str, detail: impl std::fmt::Display) -> Response {
+pub(crate) fn not_found(reason: &str) -> Response {
+    json_response(
+        StatusCode::NOT_FOUND,
+        json!({"_tag": "EnvironmentResourceNotFoundError", "code": "not_found", "reason": reason, "traceId": trace_id()}),
+    )
+}
+
+pub(crate) fn internal_error(reason: &str, detail: impl std::fmt::Display) -> Response {
     json_response(
         StatusCode::INTERNAL_SERVER_ERROR,
         json!({"_tag": "EnvironmentInternalError", "code": "internal_error", "reason": reason, "detail": detail.to_string(), "traceId": trace_id()}),
@@ -1137,21 +1145,32 @@ async fn revoke_other_clients(State(state): State<SharedState>, headers: HeaderM
     }
 }
 
+/// What every orchestration read asks of its caller. Authentication runs before the protocol
+/// header is decoded, as Effect's HttpApi security does.
+pub(crate) async fn orchestration_reader(
+    state: &SharedState,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    let session = match authenticate(state, headers).await {
+        Ok(session) => session,
+        Err(failure) => return Err(denied(headers, failure)),
+    };
+    if auth::header(headers, t3_protocol::http::ORCHESTRATION_PROTOCOL_HEADER) != Some("2") {
+        return Err(schema_error());
+    }
+    if !session.has_scope("orchestration:read") {
+        return Err(scope_required("orchestration:read"));
+    }
+    Ok(())
+}
+
 async fn orchestration_shell(
     State(state): State<SharedState>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    // Authentication runs before the header is decoded, as Effect's HttpApi security does.
-    let session = match authenticate(&state, &headers).await {
-        Ok(session) => session,
-        Err(failure) => return denied(&headers, failure),
-    };
-    if auth::header(&headers, t3_protocol::http::ORCHESTRATION_PROTOCOL_HEADER) != Some("2") {
-        return schema_error();
-    }
-    if !session.has_scope("orchestration:read") {
-        return scope_required("orchestration:read");
+    if let Err(refusal) = orchestration_reader(&state, &headers).await {
+        return refusal;
     }
     // `resumeFrom` is ignored: the answer is always a full snapshot, never `{resumable: true}`.
     let asked = |key: &str| query.get(key).is_some_and(|value| value == "1");

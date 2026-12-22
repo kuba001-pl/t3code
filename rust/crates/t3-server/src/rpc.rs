@@ -9,9 +9,8 @@ use crate::SharedState;
 use crate::auth::{Session, legacy_parent};
 use crate::orchestration::engine::CommitError;
 use crate::orchestration::provider_gate;
-use crate::orchestration::thread::{
-    ThreadReadError, read_thread_projection_slice, read_thread_snapshot,
-};
+use crate::orchestration::thread::{ThreadReadError, read_thread_projection_slice};
+use crate::orchestration::thread_stream::{self, read_opening};
 use crate::orchestration::{live, shell, shell_trim};
 use crate::schema::{Presence::*, object, trimmed};
 use crate::server_config;
@@ -965,29 +964,17 @@ async fn subscribe_thread(state: &SharedState, payload: Value) -> Reply {
             "Expected { readonly threadId: ThreadId, ... }, got a payload without a threadId",
         ));
     };
+    let options = thread_stream::Options::of(&payload);
     let read_id = thread_id.clone();
     let published = state.orchestrator.engine.subscribe();
     let result = state
-        .read(move |connection| Ok(read_thread_snapshot(connection, &read_id)))
+        .read(move |connection| Ok(read_opening(connection, &read_id, options)))
         .await
         .map_err(ThreadReadError::from)
         .and_then(|inner| inner);
     match result {
-        Ok(snapshot) => {
-            let after = snapshot.snapshot_sequence;
-            let mut values = vec![json!({
-                "kind": "snapshot",
-                "snapshotSequence": snapshot.snapshot_sequence,
-                "projection": snapshot.projection,
-            })];
-            if payload.get("requestCompletionMarker") == Some(&json!(true)) {
-                values.push(json!({"kind": "synchronized"}));
-            }
-            let live = live::thread(published, thread_id.clone(), after);
-            if payload.get("acceptTextDeltas") == Some(&json!(true)) {
-                let (values, live) = crate::orchestration::text_deltas::encode_stream(values, live);
-                return Reply::Live(values, live);
-            }
+        Ok(opening) => {
+            let (values, live) = thread_stream::stream(opening, published, thread_id, options);
             Reply::Live(values, live)
         }
         Err(error) => Reply::Exit(fail(json!({

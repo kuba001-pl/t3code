@@ -2,8 +2,8 @@
 //! is taken before the snapshot is read, and anything at or before the snapshot's sequence is
 //! skipped, so no commit falls between the two.
 //!
-//! Shell rows go out whole (`thread.updated`), thread events as `event` items; of the
-//! `compact*`/`accept*` opt-ins only `acceptTextDeltas` is honored (`text_deltas`).
+//! Shell rows go out whole (`thread.updated`): the shell's `compact*`/`accept*` opt-ins are not
+//! honored. Thread events go out as `event` items, which `thread_stream` encodes per subscriber.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -169,8 +169,16 @@ pub fn thread(
 /// `projectDomainEventForWire`, plus the decoding defaults the RPC encoder fills.
 fn wire_event(event: &super::sink::Event) -> Value {
     let mut wire = event.wire();
-    let payload = &wire["payload"];
-    let projected = match event.kind {
+    let projected = wire_payload(event.kind, &wire["payload"]);
+    if let Some(projected) = projected {
+        wire["payload"] = projected;
+    }
+    wire
+}
+
+/// The payload of an event of `kind` as the wire carries it, when that differs from the stored one.
+pub(super) fn wire_payload(kind: &str, payload: &Value) -> Option<Value> {
+    match kind {
         "turn-item.updated" => Some(super::wire::project_turn_item(payload)),
         "context-handoff.updated" => Some(super::wire::project_context_handoff(payload)),
         "checkpoint.captured" => Some(super::wire::project_rewind_checkpoint(payload)),
@@ -178,9 +186,5 @@ fn wire_event(event: &super::sink::Event) -> Value {
             Some(super::sink::session_row(payload))
         }
         _ => None,
-    };
-    if let Some(projected) = projected {
-        wire["payload"] = projected;
     }
-    wire
 }

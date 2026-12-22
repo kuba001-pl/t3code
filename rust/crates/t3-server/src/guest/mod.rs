@@ -22,6 +22,7 @@ use crate::host::assets::signer::{self, BASE64URL};
 use crate::orchestration::engine::CommitError;
 use crate::orchestration::guest_share::{self, BUSY, FILES_BUSY, INACTIVE, USED};
 use crate::orchestration::str_field;
+use crate::orchestration::thread::ThreadReadError;
 
 pub use uploads::Upload;
 
@@ -558,32 +559,48 @@ pub async fn item(state: &SharedState, session: &str, item_id: &str) -> Result<V
     Ok(json!({"item": item}))
 }
 
-/// `getThreadHistoryPage`: the turns before `cursor`; `None` when they cannot be read.
-pub(crate) async fn history_page(
+/// An older page of a thread, from the cursor its snapshot or last page gave.
+pub(crate) async fn read_history_page(
     state: &SharedState,
     thread_id: &str,
-    cursor: &str,
-) -> Option<Value> {
+    cursor: &paging::Cursor,
+    request: &paging::PageRequest,
+) -> Result<Value, ThreadReadError> {
     let read_id = thread_id.to_owned();
     let snapshot = state
         .read(move |connection| {
-            Ok(crate::orchestration::thread::read_thread_snapshot(connection, &read_id).ok())
+            Ok(crate::orchestration::thread::read_thread_snapshot(
+                connection, &read_id,
+            ))
         })
         .await
-        .ok()
-        .flatten()?;
+        .map_err(ThreadReadError::from)
+        .and_then(|inner| inner)?;
     let rows = |key: &str| {
         snapshot.projection[key]
             .as_array()
             .map_or(&[][..], Vec::as_slice)
     };
-    paging::history_page(
-        rows("visibleTurnItems"),
+    let timeline = paging::Timeline {
         thread_id,
-        rows("subagents"),
-        cursor,
-        snapshot.snapshot_sequence,
-    )
+        sequence: snapshot.snapshot_sequence,
+        rows: rows("visibleTurnItems"),
+        items: rows("turnItems"),
+        subagents: rows("subagents"),
+    };
+    Ok(paging::history_page(timeline, cursor, request))
+}
+
+/// `None` when the page cannot be read or the cursor means nothing.
+pub(crate) async fn history_page(
+    state: &SharedState,
+    thread_id: &str,
+    cursor: &str,
+) -> Option<Value> {
+    let cursor = paging::decode_cursor(cursor)?;
+    read_history_page(state, thread_id, &cursor, &paging::PageRequest::default())
+        .await
+        .ok()
 }
 
 /// `history`: older turns of the shared thread, as the owner's client pages them from the

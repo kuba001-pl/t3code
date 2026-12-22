@@ -20,7 +20,7 @@ const REFERENCE_SCAN_WINDOW: i64 = 1_000;
 /// Bounds how long one purge statement holds the writer.
 const PURGE_BATCH_SIZE: usize = 50;
 const PRUNE_MARK: &str = "event-log-prune-mark";
-const PRUNED_THROUGH: &str = "event-log-pruned-through";
+pub(super) const PRUNED_THROUGH: &str = "event-log-pruned-through";
 /// Only the v2 migration made legacy receipts, so every later receipt has a higher rowid. This
 /// holds the newest legacy thread receipt a pass left, and later passes read no further.
 const LEGACY_RECEIPTS_THROUGH: &str = "legacy-receipts-through";

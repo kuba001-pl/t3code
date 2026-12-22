@@ -19,7 +19,7 @@ const MAX_ON_DEMAND_BYTES: usize = 256 * 1024;
 const MAX_DYNAMIC_VALUE_BYTES: usize = 16_384;
 const TRUNCATION_MARKER: &str = "\n… output truncated for transport";
 
-fn utf16_len(text: &str) -> usize {
+pub(super) fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
@@ -67,22 +67,24 @@ fn cap_checkpoint_files(value: &Value) -> Value {
     if files.len() <= MAX_WIRE_CHECKPOINT_FILES || value.get("filesTotal").is_some() {
         return value.clone();
     }
+    let mut capped = value.as_object().cloned().unwrap_or_default();
+    capped.insert(
+        "files".into(),
+        Value::from(files[..MAX_WIRE_CHECKPOINT_FILES].to_vec()),
+    );
+    capped.insert("filesTotal".into(), checkpoint_files_total(files));
+    Value::Object(capped)
+}
+
+/// `computeCheckpointFilesTotal`.
+pub(super) fn checkpoint_files_total(files: &[Value]) -> Value {
     let sum = |key: &str| -> i64 {
         files
             .iter()
             .filter_map(|file| file.get(key).and_then(Value::as_i64))
             .sum()
     };
-    let mut capped = value.as_object().cloned().unwrap_or_default();
-    capped.insert(
-        "files".into(),
-        Value::from(files[..MAX_WIRE_CHECKPOINT_FILES].to_vec()),
-    );
-    capped.insert(
-        "filesTotal".into(),
-        json!({"count": files.len(), "additions": sum("additions"), "deletions": sum("deletions")}),
-    );
-    Value::Object(capped)
+    json!({"count": files.len(), "additions": sum("additions"), "deletions": sum("deletions")})
 }
 
 /// Checkpoint records: capped files; an intermediate baseline reads as conversation-only.
@@ -182,7 +184,7 @@ fn has_dynamic_value(value: Option<&Value>) -> bool {
     }
 }
 
-fn is_js_space(unit: u16) -> bool {
+pub(super) fn is_js_space(unit: u16) -> bool {
     matches!(
         unit,
         0x09..=0x0d
@@ -199,7 +201,7 @@ fn is_js_space(unit: u16) -> bool {
     )
 }
 
-fn js_trim(text: &str) -> &str {
+pub(super) fn js_trim(text: &str) -> &str {
     text.trim_matches(|c: char| {
         let mut buffer = [0u16; 2];
         c.encode_utf16(&mut buffer).len() == 1 && is_js_space(buffer[0])

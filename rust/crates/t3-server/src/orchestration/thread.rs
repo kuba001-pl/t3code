@@ -569,6 +569,38 @@ pub fn read_thread_snapshot(
     })
 }
 
+/// `PROVIDER_SEND_TURN_MAX_FILE_BYTES`: a transcript is attached as one file elsewhere.
+const MAX_TRANSCRIPT_BYTES: usize = 50 * 1024 * 1024;
+
+/// `getThreadTranscript`: the whole visible timeline with its full bodies, or `None` when it is
+/// too large to attach.
+pub fn read_thread_transcript(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Option<Value>, ThreadReadError> {
+    let mut projection = read_projection(connection, thread_id, &HashSet::new())?;
+    let thread = &projection["thread"];
+    if !thread["deletedAt"].is_null() {
+        return Err(ThreadReadError::NotFound(thread_id.to_owned()));
+    }
+    let (id, title) = (thread["id"].clone(), thread["title"].clone());
+    let rows = projection["visibleTurnItems"].take();
+    let bytes: usize = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| row.to_string().len() + 1)
+        .sum();
+    Ok((bytes <= MAX_TRANSCRIPT_BYTES).then(|| {
+        json!({
+            "threadId": id,
+            "title": title,
+            "updatedAt": projection["updatedAt"],
+            "items": rows,
+        })
+    }))
+}
+
 /// `getTurnItem`: one item of the thread in full, or null.
 pub fn read_turn_item(
     connection: &Connection,
