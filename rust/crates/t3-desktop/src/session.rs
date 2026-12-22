@@ -135,6 +135,7 @@ impl Outgoing {
 pub struct DraftRestored {
     pub selection: Selection,
     pub message: Outgoing,
+    pub focus: bool,
 }
 
 /// The app's session, for renderers that have only `App` (message chips).
@@ -1146,7 +1147,11 @@ impl Session {
                     .1;
                 let send = move |this: &mut Self, cx: &mut Context<Self>| {
                     this.dispatch(Command::MessageDispatch(dispatch), cx, move |_, cx| {
-                        cx.emit(DraftRestored { selection, message });
+                        cx.emit(DraftRestored {
+                            selection,
+                            message,
+                            focus: false,
+                        });
                     });
                 };
                 if self
@@ -1170,6 +1175,7 @@ impl Session {
                             cx.emit(DraftRestored {
                                 selection: failed,
                                 message: unsent,
+                                focus: false,
                             });
                         }
                     },
@@ -1278,6 +1284,7 @@ impl Session {
                         cx.emit(DraftRestored {
                             selection: draft,
                             message,
+                            focus: false,
                         });
                     }
                     None => {}

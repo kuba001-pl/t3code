@@ -1053,6 +1053,9 @@ impl Composer {
             self.fresh.insert(thread.clone());
         }
         self.restore(&event.selection, message, contexts, window, cx);
+        if event.focus && self.session.read(cx).selection == event.selection {
+            self.focus(window, cx);
+        }
     }
 
     /// The question the banner shows, with its request id and the question count.
@@ -2143,6 +2146,55 @@ fn chosen_effort(selection: &ModelSelection) -> Option<String> {
             _ => None,
         }
     })
+}
+
+/// `ModelSwitchRow`: what a message changed of the thread's model and effort, "5.2 low → 6 high".
+pub fn model_switch(change: &serde_json::Value, providers: &[ServerProvider]) -> Option<String> {
+    let side = |name: &str| -> Option<(ModelSelection, String, Option<(String, String)>)> {
+        let selection: ModelSelection = serde_json::from_value(change[name].clone()).ok()?;
+        let provider = providers
+            .iter()
+            .find(|provider| provider.instance_id == selection.instance_id);
+        let model = provider.and_then(|provider| {
+            let mut models = provider.models.iter();
+            models.find(|model| model.slug == selection.model)
+        });
+        let name = model.zip(provider).map_or_else(
+            || selection.model.clone(),
+            |(model, provider)| {
+                let short = model.short_name.as_deref();
+                crate::model_name::trigger_name(&model.name, short, &provider.driver)
+            },
+        );
+        let chosen = chosen_effort(&selection);
+        let effort = match model {
+            Some(model) => effort_descriptor(model).and_then(|(_, options)| {
+                let picked = options.iter().find(|option| match &chosen {
+                    Some(chosen) => option.0 == *chosen,
+                    None => option.2,
+                })?;
+                Some((picked.0.clone(), picked.1.clone()))
+            }),
+            None => chosen.map(|value| (value.clone(), value)),
+        };
+        Some((selection, name, effort))
+    };
+    let (from, to) = (side("from")?, side("to")?);
+    let model_changed = from.0.model != to.0.model;
+    let efforts = from.2.zip(to.2).filter(|(from, to)| from.0 != to.0);
+    if !model_changed && efforts.is_none() {
+        return None;
+    }
+    let (from_effort, to_effort) = efforts.unzip();
+    let describe = |name: String, effort: Option<(String, String)>| {
+        let parts = [model_changed.then_some(name), effort.map(|effort| effort.1)];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(" ")
+    };
+    Some(format!(
+        "{} \u{2192} {}",
+        describe(from.1, from_effort),
+        describe(to.1, to_effort)
+    ))
 }
 
 /// A radio dot, or a checkbox for a multi-select question.

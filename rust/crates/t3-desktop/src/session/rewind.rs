@@ -436,6 +436,7 @@ impl Session {
                 cx.emit(DraftRestored {
                     selection: Selection::Thread(rewinding.thread),
                     message: rewinding.message,
+                    focus: true,
                 });
             }
             Err(error) => self.notice = Some(error.into()),

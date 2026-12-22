@@ -217,6 +217,20 @@ pub fn driver_icon_gray(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::
     driver_icon_with(driver, size, theme, true)
 }
 
+/// `providerTextColor`: a provider's name in its own colour. The package icons' colours are in
+/// their images, so those names stay as the text around them.
+pub fn driver_ink(driver: &str, theme: &Theme) -> Option<Hsla> {
+    let hex = |hex| Some(gpui_kit::rgb(hex).into());
+    match driver {
+        "codex" | "openai" | "anthropic" | "openrouter" | "ollama" => {
+            hex(if theme.is_dark() { 0xff_ff_ff } else { 0 })
+        }
+        "claudeAgent" => hex(0xd9_77_57),
+        "antigravity" => hex(0x5b_87_bf),
+        _ => None,
+    }
+}
+
 /// CSS `grayscale(1)`: each channel becomes the colour's Rec. 709 luma.
 pub fn grayscale(color: Hsla) -> Hsla {
     let rgba = color.to_rgb();
@@ -365,7 +379,8 @@ pub fn thread_card_line(
         .child(div().min_w_0().truncate().child(text))
 }
 
-const TIP_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+/// GPUI's tooltip delay, and a frame.
+const TIP_DELAY: std::time::Duration = std::time::Duration::from_millis(550);
 
 /// `.tooltip(tip("…"))`.
 pub fn tip(

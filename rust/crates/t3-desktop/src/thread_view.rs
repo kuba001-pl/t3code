@@ -1028,18 +1028,25 @@ fn render_row(
     );
     let root = &model.workspace_root;
     let (content, bottom): (AnyElement, gpui_kit::Pixels) = match row {
-        Row::User(item) => (
-            user_message(
-                &detail.rows[*item].item,
+        Row::User(item) => {
+            let message = &detail.rows[*item].item;
+            let content = user_message(
+                message,
                 crate::session::rewind::turn_count(detail, *item),
                 &model_entity,
                 &model.expanded,
                 session,
                 &theme,
                 cx,
-            ),
-            px(16.),
-        ),
+            );
+            (
+                div()
+                    .children(context_change(message, session, &theme, cx))
+                    .child(content)
+                    .into_any_element(),
+                px(16.),
+            )
+        }
         Row::Assistant(item) => {
             // Only a finished run's last reply carries the (hover) footer row.
             let item_ref = &detail.rows[*item].item;
@@ -1116,6 +1123,11 @@ fn render_row(
                     .into_any_element(),
                 px(6.),
             )
+        }
+        Row::Entry(item)
+            if let Some(divider) = event_divider(&detail.rows[*item].item, session, &theme, cx) =>
+        {
+            (divider.into_any_element(), px(8.))
         }
         Row::Entry(item) => {
             let item = &detail.rows[*item].item;
@@ -1344,61 +1356,226 @@ fn origin_divider(
         }
     };
     let session = session.clone();
+    let detail = div()
+        .min_w_0()
+        .max_w(px(320.))
+        .truncate()
+        .opacity(0.7)
+        .child(format!("·\u{a0}{detail}"));
+    let open = open.map(|open| {
+        let run: Box<dyn Fn(&mut App)> =
+            Box::new(move |cx| session.update(cx, |session, cx| open(session, cx)));
+        (action, run)
+    });
+    let pill = divider_pill(
+        "thread-origin".into(),
+        Some(glyph),
+        label.into(),
+        open,
+        theme,
+    );
+    Some(system_divider(pill.child(detail), theme))
+}
+
+/// The label of a [`system_divider`], a button where it opens something.
+fn divider_pill(
+    id: ElementId,
+    glyph: Option<&str>,
+    label: SharedString,
+    open: Option<(&'static str, Box<dyn Fn(&mut App)>)>,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     let (hover, ink) = (theme.accent, theme.foreground);
+    div()
+        .id(id)
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(px(6.))
+        .px_2()
+        .py_1()
+        .rounded_full()
+        .when_some(open, |pill, (action, open)| {
+            pill.px(px(10.))
+                .border_1()
+                .border_color(theme.border.opacity(0.7))
+                .bg(theme.background)
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover).text_color(ink))
+                .tooltip(crate::ui::tip(action))
+                .on_click(move |_, _, cx| open(cx))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .font_weight(FontWeight::MEDIUM)
+                .children(glyph.map(|glyph| icon(glyph, px(12.), theme.muted_foreground)))
+                .child(label),
+        )
+}
+
+/// `TimelineSystemDivider`: `label` in the middle of a rule.
+fn system_divider(label: impl IntoElement, theme: &Theme) -> gpui_kit::Div {
     let rule = || div().flex_1().h(px(1.)).bg(theme.border.opacity(0.7));
-    Some(
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .py_2()
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .text_color(theme.muted_foreground)
+        .child(rule())
+        .child(label)
+        .child(rule())
+}
+
+/// Where the thread's context came from another session or thread: `HandoffRow` and the fork row.
+fn event_divider(
+    item: &TurnItem,
+    session: &Entity<Session>,
+    theme: &Theme,
+    cx: &App,
+) -> Option<gpui_kit::Div> {
+    let TurnItemBody::Other(fields) = &item.body else {
+        return None;
+    };
+    let id = ElementId::from(SharedString::from(format!("divider-{}", item.base.id)));
+    if item.body.type_name() == "fork" {
+        let source = fields.get("source")?;
+        let from_run = source["type"] == "run";
+        let (label, action, thread) = if from_run {
+            (
+                "Forked from conversation",
+                "Open source conversation",
+                source["threadId"].as_str()?,
+            )
+        } else {
+            (
+                "Conversation fork",
+                "Open fork",
+                fields.get("targetThreadId")?.as_str()?,
+            )
+        };
+        let (session, thread) = (session.clone(), thread.to_owned());
+        let open: Box<dyn Fn(&mut App)> = Box::new(move |cx| {
+            session.update(cx, |session, cx| session.select_thread(thread.clone(), cx));
+        });
+        let pill = divider_pill(
+            id,
+            Some("git-fork"),
+            label.into(),
+            Some((action, open)),
+            theme,
+        );
+        return Some(system_divider(pill, theme));
+    }
+    if item.body.type_name() != "handoff" {
+        return None;
+    }
+    let providers = &session.read(cx).providers;
+    let endpoint = |instance: &str, model: Option<&str>| {
+        let provider = providers
+            .iter()
+            .find(|provider| provider.instance_id == instance);
+        let driver = provider.map_or(instance, |provider| provider.driver.as_str());
+        let known = provider
+            .zip(model)
+            .and_then(|(provider, model)| provider.models.iter().find(|m| m.slug == model));
+        let label = match (known, model) {
+            (Some(known), _) => {
+                crate::model_name::trigger_name(&known.name, known.short_name.as_deref(), driver)
+            }
+            (None, Some(model)) => model.to_owned(),
+            (None, None) => provider
+                .and_then(|provider| provider.display_name.clone())
+                .unwrap_or_else(|| instance.to_owned()),
+        };
         div()
             .flex()
             .min_w_0()
             .items_center()
-            .gap_2()
-            .py_2()
-            .text_size(px(11.))
-            .line_height(px(16.))
-            .text_color(theme.muted_foreground)
-            .child(rule())
+            .gap(px(6.))
+            .child(crate::ui::driver_icon(driver, px(12.), theme))
             .child(
                 div()
-                    .id("thread-origin")
-                    .flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(6.))
-                    .px_2()
-                    .py_1()
-                    .rounded_full()
-                    .when_some(open, |pill, open| {
-                        pill.px(px(10.))
-                            .border_1()
-                            .border_color(theme.border.opacity(0.7))
-                            .bg(theme.background)
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(hover).text_color(ink))
-                            .tooltip(crate::ui::tip(action))
-                            .on_click(move |_, _, cx| {
-                                session.update(cx, |session, cx| open(session, cx));
-                            })
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(6.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(icon(glyph, px(12.), theme.muted_foreground))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .max_w(px(320.))
-                            .truncate()
-                            .opacity(0.7)
-                            .child(format!("·\u{a0}{detail}")),
-                    ),
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .when_some(crate::ui::driver_ink(driver, theme), Styled::text_color)
+                    .child(label),
             )
-            .child(rule()),
+    };
+    let from: Vec<_> = match fields.get("fromModelSelections").and_then(Value::as_array) {
+        Some(sources) if !sources.is_empty() => sources
+            .iter()
+            .filter_map(|source| {
+                Some(endpoint(
+                    source["instanceId"].as_str()?,
+                    source["model"].as_str(),
+                ))
+            })
+            .collect(),
+        _ => fields
+            .get("fromProviderInstanceIds")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|instance| Some(endpoint(instance.as_str()?, None)))
+            .collect(),
+    };
+    let to = endpoint(
+        fields.get("toProviderInstanceId")?.as_str()?,
+        fields.get("toModel").and_then(Value::as_str),
+    );
+    let arrow = (!from.is_empty()).then(|| icon("arrow-right", px(12.), theme.muted_foreground));
+    let detail = div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(px(6.))
+        .opacity(0.7)
+        .children(from)
+        .children(arrow)
+        .child(to);
+    let label = "Context handoff".into();
+    let pill = divider_pill(id, Some("arrow-right-left"), label, None, theme).child(detail);
+    let failed = item.base.status == t3_client::t3_protocol::thread::ItemStatus::Failed;
+    Some(system_divider(pill, theme).when(failed, |row| row.text_color(theme.destructive)))
+}
+
+/// Above a user message: that it started a fresh session (`FreshSessionRow`), or changed the
+/// thread's model or effort (`ModelSwitchRow`).
+fn context_change(
+    item: &TurnItem,
+    session: &Entity<Session>,
+    theme: &Theme,
+    cx: &App,
+) -> Option<gpui_kit::Div> {
+    let TurnItemBody::UserMessage { extra, .. } = &item.body else {
+        return None;
+    };
+    let fresh = extra.get("freshContext") == Some(&Value::Bool(true));
+    let switch = extra
+        .get("modelSwitch")
+        .and_then(|change| crate::composer::model_switch(change, &session.read(cx).providers));
+    if !fresh && switch.is_none() {
+        return None;
+    }
+    let divider = |glyph: Option<&str>, label: String| {
+        let id = SharedString::from(format!("context-change-{}", item.base.id));
+        let pill = divider_pill(id.into(), glyph, label.into(), None, theme);
+        system_divider(pill, theme)
+    };
+    Some(
+        div()
+            .when(fresh, |rows| {
+                rows.child(divider(Some("eraser"), "New session".into()))
+            })
+            .children(switch.map(|change| divider(None, change))),
     )
 }
 

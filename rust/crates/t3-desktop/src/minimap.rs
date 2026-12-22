@@ -51,7 +51,7 @@ pub fn scroll_to_end(model: &Entity<ThreadModel>, theme: &Theme, cx: &App) -> Op
     Some(
         div()
             .absolute()
-            .bottom(px(4.))
+            .bottom(px(12.))
             .left_0()
             .right_0()
             .flex()

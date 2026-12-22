@@ -106,6 +106,7 @@ impl Session {
                         this.start_draft(project, cx);
                         cx.emit(DraftRestored {
                             selection: this.selection.clone(),
+                            focus: false,
                             message: Outgoing {
                                 text: prompt,
                                 context: None,

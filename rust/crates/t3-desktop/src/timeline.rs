@@ -92,7 +92,7 @@ fn is_standalone(item: &TurnItem, detail: &ThreadDetail) -> bool {
         TurnItemBody::ApprovalRequest { request_id, .. } => detail.is_pending(request_id),
         _ => matches!(
             item.body.type_name(),
-            "todo_list" | "error" | "system_notice" | "notification"
+            "todo_list" | "error" | "system_notice" | "notification" | "handoff" | "fork"
         ),
     }
 }

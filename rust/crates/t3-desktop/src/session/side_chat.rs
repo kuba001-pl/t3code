@@ -198,6 +198,7 @@ impl Session {
             message.text = format!("/side {}", message.text);
             cx.emit(DraftRestored {
                 selection: Selection::Thread(starting.parent),
+                focus: false,
                 message,
             });
         }

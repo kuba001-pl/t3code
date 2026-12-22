@@ -1490,7 +1490,7 @@ fn is_open(session: &Session, thread: &ThreadShell) -> bool {
         && matches!(&session.selection, Selection::Thread(id) if *id == thread.id)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
     Pinned,
     Active,
