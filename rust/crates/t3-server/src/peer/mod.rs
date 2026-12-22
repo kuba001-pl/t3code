@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 pub mod client;
+pub mod delegation;
 pub mod forward;
 pub mod hosts;
 pub mod pairing;
@@ -429,11 +430,13 @@ async fn sign_in_step(
         .await
         .map_err(|error| stopped(&format!("Transport error ({})", error.without_url())))?;
     let status = response.status().as_u16();
-    if status != 200 && status != 400 {
+    // Registering answers 201.
+    let accepted = matches!(status, 200 | 201);
+    if !accepted && status != 400 {
         return Err(stopped(&format!("StatusCode error ({status})")));
     }
     let body = response.json::<Value>().await.unwrap_or(Value::Null);
-    if status == 200 {
+    if accepted {
         return Ok(Ok(body));
     }
     match body.get(refusal_key).and_then(Value::as_str) {

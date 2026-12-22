@@ -34,7 +34,7 @@ fn task_message_id(command_id: &str) -> String {
     format!("message:delegated-task:{}", enc(command_id))
 }
 
-fn task_turn_item_id(command_id: &str) -> String {
+pub(super) fn task_turn_item_id(command_id: &str) -> String {
     format!("turn-item:delegated-task:{}", enc(command_id))
 }
 
@@ -369,6 +369,9 @@ pub fn decide_request(
         )));
     }
     let root_node = root_node.unwrap_or_default();
+    if super::commands::run_interrupted(connection, parent_id, parent_run_id)? {
+        return Err(Refusal(format!("Parent run {parent_run_id} is stopping.")));
+    }
     let selection = &command["modelSelection"];
     let instance = str_field(selection, "instanceId")
         .unwrap_or_default()

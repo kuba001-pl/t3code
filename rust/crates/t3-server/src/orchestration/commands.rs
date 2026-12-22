@@ -1209,7 +1209,7 @@ fn output_schema(command: &MessageDispatch) -> Result<Option<Value>, Refusal> {
 }
 
 /// `projectionStore.hasRunInterruptRequest`: a Stop reached the run.
-fn run_interrupted(
+pub(super) fn run_interrupted(
     connection: &Connection,
     thread_id: &str,
     run_id: &str,

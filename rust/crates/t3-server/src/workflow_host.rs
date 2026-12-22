@@ -71,6 +71,7 @@ async fn answered(state: &SharedState, method: &str, args: &Value) -> Answer {
         "threads.linkIssue" => link_issue(state, args).await,
         "projects.byId" => project(state, text(args, "projectId")?).await,
         "projects.byWorkspaceRoot" => project_at(state, text(args, "workspaceRoot")?).await,
+        "peers.call" => peer_call(state, args).await,
         "providers" => {
             let settings = state.host.settings.get();
             Ok(json!(crate::server_config::read_providers(
@@ -92,6 +93,25 @@ async fn answered(state: &SharedState, method: &str, args: &Value) -> Answer {
         .map_err(tagged),
         other => Err(error(format!("Unknown host call {other}."))),
     }
+}
+
+/// `PeerMcpClient.call` for a step in a linked environment. Its refusal is passed on whole.
+async fn peer_call(state: &SharedState, args: &Value) -> Answer {
+    let limit = |key: &str| text(&args["limits"], key).map(str::to_owned);
+    crate::peer::client::call(
+        state,
+        crate::peer::client::Call {
+            environment_id: text(args, "environmentId")?,
+            tool: text(args, "tool")?,
+            arguments: args["arguments"].clone(),
+            limits: access::Limits {
+                runtime_mode: limit("runtimeMode")?,
+                interaction_mode: limit("interactionMode")?,
+            },
+            sender: None,
+        },
+    )
+    .await
 }
 
 /// A tagged error's message, for a cause the engine only shows.

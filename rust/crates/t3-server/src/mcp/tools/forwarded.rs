@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 use super::{launch, ok};
 use crate::SharedState;
 use crate::mcp::{Caller, ToolResult};
-use crate::peer::forward;
+use crate::peer::{delegation, forward};
 
 fn without_group(thread: &mut Value) {
     if let Some(thread) = thread.as_object_mut() {
@@ -34,6 +34,10 @@ pub async fn call(
         }
         "t3_thread_launch" => {
             launch::after_forwarded_launch(state, caller, environment_id, &args, &result).await;
+        }
+        // There the thread's parent is here, so only this side can make a follow-up a task.
+        "t3_thread_send" => {
+            return delegation::follow_up(state, caller, environment_id, &args, result).await;
         }
         _ => {}
     }

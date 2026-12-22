@@ -159,6 +159,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     crate::host::usage_sources::start(&state);
     crate::forge::pr_linked::start(&state);
     crate::scheduled_tasks::start(&state);
+    crate::peer::delegation::start(&state);
     crate::workflows::start(&state);
     crate::host::mcp_relay::watch_policy(&state);
     crate::device::follow_x86sim_setting(&state);

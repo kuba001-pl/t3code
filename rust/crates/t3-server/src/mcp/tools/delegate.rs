@@ -24,6 +24,7 @@ use crate::orchestration::delivery::{
 use crate::orchestration::engine::{CommitError, Published};
 use crate::orchestration::mutations::runs;
 use crate::orchestration::str_field;
+use crate::peer::delegation as remote;
 use crate::server_config::{project_instance_enabled, read_providers, read_settings};
 
 const DEFAULT_WAIT_TIMEOUT_MS: f64 = 30_000.0;
@@ -339,6 +340,57 @@ fn settled_task(connection: &Connection, task: &Value) -> bool {
 struct TaskRead {
     result: Value,
     acknowledge: bool,
+    /// A task still open in a linked environment, whose run there may only be starting.
+    unanswered_remote: Option<Value>,
+}
+
+/// `readRemoteTask`: answered from the task's row here, where its follower records the result.
+fn read_remote_task(task: Value, wait_timed_out: bool) -> TaskRead {
+    let status = if task["result"].is_null() {
+        "running"
+    } else {
+        match str_field(&task, "status") {
+            Some(status) if terminal(status) => status,
+            _ => "completed",
+        }
+    };
+    let done = terminal(status);
+    let child = &task["remoteChild"];
+    let result = json!({
+        "taskId": task["id"],
+        "childThreadId": null,
+        "remoteChild": {
+            "environmentId": child["environmentId"],
+            "threadId": child["threadId"],
+            "label": child["label"],
+        },
+        "link": remote::child_link(child),
+        "childRunId": null,
+        "childNodeId": task["id"],
+        "status": status,
+        "workState": if done { "result_available" } else { "working" },
+        "hasPendingChildRuns": false,
+        "latestTerminalRunId": null,
+        "latestTerminalStatus": done.then_some(status),
+        "latestTerminalSummary": if done { task["result"].clone() } else { Value::Null },
+        "latestTerminalResultContextTransferId": null,
+        "providerInstanceId": task["providerInstanceId"],
+        "model": task["model"],
+        "executedModel": task.get("executedModel"),
+        "options": task["modelSelection"].get("options").filter(|o| o.is_array()).cloned()
+            .unwrap_or_else(|| json!([])),
+        "summary": task["result"],
+        "resultContextTransferId": null,
+        // Its questions and approvals are answered in the environment it runs in.
+        "hasPendingQuestion": false,
+        "pendingApproval": null,
+        "waitTimedOut": wait_timed_out,
+    });
+    TaskRead {
+        result,
+        acknowledge: done && !matches!(delivery_state(&task), Some("acknowledged" | "disposed")),
+        unanswered_remote: task["result"].is_null().then_some(task),
+    }
 }
 
 /// `readTask` without its acknowledgement.
@@ -356,9 +408,14 @@ fn read_task_records(
         .find(|task| {
             task["id"] == task_id && task["origin"] == "app_owned" && task["threadId"] == parent_id
         });
-    let Some(task) = task.filter(|task| !task["childThreadId"].is_null()) else {
+    let Some(task) =
+        task.filter(|task| !task["childThreadId"].is_null() || task.get("remoteChild").is_some())
+    else {
         return Err(task_not_found(connection, parent_id, task_id));
     };
+    if task["childThreadId"].is_null() {
+        return Ok(read_remote_task(task, wait_timed_out));
+    }
     let child_id = str_field(&task, "childThreadId")
         .unwrap_or_default()
         .to_owned();
@@ -629,6 +686,7 @@ fn read_task_records(
     Ok(TaskRead {
         result: Value::Object(result),
         acknowledge,
+        unanswered_remote: None,
     })
 }
 
@@ -647,10 +705,15 @@ async fn read_task(
         thread.thread_id.clone(),
         task_id.to_owned(),
     );
-    let read = read(state, move |connection| {
+    let mut read = read(state, move |connection| {
         read_task_records(connection, &environment, &parent, &task, wait_timed_out)
     })
     .await?;
+    if let Some(task) = read.unanswered_remote.take()
+        && remote::run_status(state, thread, &task).await.as_deref() == Some("starting")
+    {
+        read.result["status"] = json!("starting");
+    }
     if acknowledge && read.acknowledge {
         let parent = thread.thread_id.clone();
         let instance = thread.provider_instance_id.clone();
@@ -1029,7 +1092,7 @@ pub(super) fn resolve_target(
 }
 
 /// `taskPrompt`.
-fn task_prompt(args: &Value) -> String {
+pub(crate) fn task_prompt(args: &Value) -> String {
     let task = str_field(args, "task").unwrap_or_default();
     match str_field(args, "role") {
         None | Some("general") => task.to_owned(),
@@ -1048,12 +1111,26 @@ pub async fn delegate(state: &SharedState, caller: &Caller, args: &Value) -> Too
     if let Some(environment) = target.as_ref().and_then(|t| str_field(t, "environmentId"))
         && environment != state.environment_id
     {
-        return Err(failure(
-            "invalid_request",
-            &format!(
-                "This environment is not linked to {environment}. t3_environment_links lists the linked ones."
-            ),
-        ));
+        access::require_orchestration(caller)?;
+        let thread = thread_caller(caller, "delegate_task")?;
+        let target = target.as_ref().unwrap_or(&Value::Null);
+        // The task's child runs as an ordinary thread there; this thread keeps the task.
+        let task_id = remote::delegate(
+            state,
+            caller,
+            thread,
+            environment,
+            target,
+            title.as_deref(),
+            args,
+        )
+        .await?;
+        return ok(if str_field(args, "mode") == Some("wait") {
+            let timeout = args.get("timeoutMs").and_then(Value::as_f64);
+            await_task(state, caller, thread, &task_id, &task_id, timeout).await?
+        } else {
+            read_task(state, caller, thread, &task_id, false, true).await?
+        });
     }
     access::require_orchestration(caller)?;
     let thread = acts_as_caller(state, caller).await?;
@@ -1275,6 +1352,17 @@ pub async fn cancel(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
     let thread = acts_as_caller(state, caller).await?;
     let task_id = str_field(args, "taskId").unwrap_or_default().to_owned();
     let current = read_task(state, caller, thread, &task_id, false, false).await?;
+    if current["childThreadId"].is_null() {
+        // The task runs in a linked environment: its thread there is stopped through the link.
+        let (parent, id) = (thread.thread_id.clone(), task_id.clone());
+        let task = read(state, move |connection| {
+            crate::orchestration::remote_task::remote_task(connection, &parent, &id)
+                .map_err(refusal)?
+                .ok_or_else(|| task_not_found(connection, &parent, &id))
+        })
+        .await?;
+        return remote::cancel(state, caller, thread, &task, args).await;
+    }
     let child_id = str_field(&current, "childThreadId")
         .unwrap_or_default()
         .to_owned();
@@ -1318,7 +1406,18 @@ pub async fn cancel(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
     .await?;
     let reason = agent_stop_reason(str_field(args, "reason"));
     let stop_command_id = stable_command_id(caller, &key, "cancel-task");
+    let not_cancellable = |error: String| {
+        failure(
+            "task_not_cancellable",
+            &format!("Unable to stop delegated task {task_id}: {error}"),
+        )
+    };
     let stop_child = async {
+        state
+            .orchestrator
+            .stop_delegated_tasks(&child_id, &stop_command_id, Some(&reason))
+            .await
+            .map_err(not_cancellable)?;
         state
             .orchestrator
             .dispatch_json(json!({
@@ -1329,12 +1428,7 @@ pub async fn cancel(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
                 "reason": reason,
             }))
             .await
-            .map_err(|error| {
-                failure(
-                    "task_not_cancellable",
-                    &format!("Unable to stop delegated task {task_id}: {error}"),
-                )
-            })?;
+            .map_err(|error| not_cancellable(error.to_string()))?;
         let child_runs = read_runs(state, &child_id).await?;
         let (child, parent_thread) = (child_id.clone(), thread.thread_id.clone());
         let parent_messages = read(state, move |connection| {

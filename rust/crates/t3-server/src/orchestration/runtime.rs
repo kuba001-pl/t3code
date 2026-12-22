@@ -491,6 +491,18 @@ impl Orchestrator {
                     | "delegated_task.completion-delivery.dispose" => {
                         super::delivery::decide_resolution(connection, cmd.value, &now)
                     }
+                    "delegated_task.remote.request" => {
+                        super::remote_task::decide_request(connection, cmd.value)
+                    }
+                    "delegated_task.remote.start" => {
+                        super::remote_task::decide_start(connection, cmd.value)
+                    }
+                    "delegated_task.remote.complete" => {
+                        super::remote_task::decide_complete(connection, cmd.value)
+                    }
+                    "delegated_task.remote.stop" => {
+                        super::remote_task::decide_stop(connection, cmd.value)
+                    }
                     "delegated_task.wake-policy" => {
                         super::delivery::decide_wake_policy(connection, cmd.value, &now)
                     }
@@ -575,7 +587,11 @@ impl Orchestrator {
             drop(_guard);
             self.start_queued_run(&thread_id, selected_run.as_deref())
                 .await;
-        } else if kind == "delegated_task.wake-policy" || offers_after_acknowledgement {
+        } else if matches!(
+            kind.as_str(),
+            "delegated_task.wake-policy" | "delegated_task.remote.complete"
+        ) || offers_after_acknowledgement
+        {
             drop(_guard);
             self.offer_wakes(&thread_id).await;
         }
@@ -1371,6 +1387,10 @@ const SERVER_COMMANDS: &[&str] = &[
     "feedback_request.record",
     "handoff_request.record",
     "link_request.record",
+    "delegated_task.remote.request",
+    "delegated_task.remote.start",
+    "delegated_task.remote.complete",
+    "delegated_task.remote.stop",
     "secret_request.record",
     "thread.pull-request-watch.sync",
     "thread.pull-request-watch.checks-reopen",

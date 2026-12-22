@@ -833,7 +833,7 @@ fn scoped_provider_threads<'a>(
 }
 
 /// `derivePendingBackgroundWork` (`packages/shared/src/orchestrationV2PendingBackgroundWork.ts`).
-fn derive_pending_background_work(
+pub(super) fn derive_pending_background_work(
     latest_run_status: Option<&str>,
     provider_threads: &[Value],
     items: &[Value],

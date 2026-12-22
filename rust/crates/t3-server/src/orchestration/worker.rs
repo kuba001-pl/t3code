@@ -26,6 +26,7 @@ const PROCESS_BOUND: &[&str] = &[
 ];
 
 /// `EffectWorker.layerWithOptions`: a failed effect runs at most this many times.
+const DELEGATED_TASKS_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ATTEMPTS: i64 = 5;
 
 struct Claimed {
@@ -1151,11 +1152,19 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                 .await;
             Ok(())
         }
+        // A stop that hangs would block later work on its thread.
+        "delegated-tasks.stop" => tokio::time::timeout(
+            DELEGATED_TASKS_STOP_TIMEOUT,
+            orchestrator.stop_delegated_tasks(
+                &effect.thread_id,
+                &effect.command_id,
+                str_field(payload, "reason"),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| Err("Stopping delegated tasks timed out.".into())),
         // No terminals, previews or scheduled tasks exist on this server.
-        "delegated-tasks.stop"
-        | "terminal.cleanup"
-        | "preview.cleanup"
-        | "scheduled-tasks.cleanup" => Ok(()),
+        "terminal.cleanup" | "preview.cleanup" | "scheduled-tasks.cleanup" => Ok(()),
         other => Err(format!("{other} effects are not supported by this server")),
     };
     let effect_id = effect.effect_id.clone();
