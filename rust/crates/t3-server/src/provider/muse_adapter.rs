@@ -4,10 +4,13 @@
 //! session driver in `muse.rs` does the I/O.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::acp_adapter::with_plan_step_durations;
+use super::failure::Failure;
 use super::muse_subagents::{Shared, child_item_status};
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
@@ -15,11 +18,12 @@ use crate::time::now_iso;
 
 pub const DRIVER: &str = "muse";
 /// The adapter's 50 ms delta flush.
+/// The last instant a JavaScript `Date` holds.
+pub const LATEST_DATE_MS: f64 = 8.64e15;
 pub const FLUSH_MS: u64 = 50;
 const TOOLS_WITH_NATIVE_ROWS: &[&str] = &["write_todos", "request_user_input", "workflow"];
 /// Reminder children and other runtime items can start while the model is still retrying.
 const MODEL_OUTPUT_KINDS: &[&str] = &["agentMessage", "reasoning", "toolCall"];
-const MAX_FAILURE_MESSAGE: usize = 4_096;
 
 pub fn native_ref(native_id: &str) -> Value {
     json!({"driver": DRIVER, "nativeId": native_id, "strength": "strong"})
@@ -39,23 +43,16 @@ fn joined_summary(item: &Value) -> Option<String> {
     })
 }
 
-/// `makeProviderFailure` (bounded message).
+/// `makeProviderFailure`.
 pub fn failure(message: &str, class: &str, retryable: Option<bool>, code: Option<&str>) -> Value {
-    let message = if message.encode_utf16().count() <= MAX_FAILURE_MESSAGE {
-        message.to_owned()
-    } else {
-        let mut bounded: String = message.chars().take(MAX_FAILURE_MESSAGE - 1).collect();
-        while bounded.encode_utf16().count() > MAX_FAILURE_MESSAGE - 1 {
-            bounded.pop();
-        }
-        bounded + "…"
-    };
-    let message = if message.is_empty() {
-        "Provider turn failed.".to_owned()
-    } else {
-        message
-    };
-    json!({"class": class, "message": message, "code": code, "retryable": retryable})
+    Failure {
+        class: Some(class),
+        message: Some(message),
+        code,
+        retryable,
+        ..Failure::default()
+    }
+    .build()
 }
 
 /// `formatDuration`.
@@ -1438,14 +1435,13 @@ impl MuseTurn {
             } else {
                 "provider_error"
             };
-            let mut failure = failure(&message, class, None, None);
-            if usage_limited
-                && let Some(reset) = quota
-                    .and_then(|quota| quota["resetsAtMs"].as_f64())
-                    .filter(|ms| *ms > crate::time::now_ms() as f64)
-            {
-                failure["resetAt"] = json!(crate::time::format_iso(reset as i64));
+            let failure = Failure {
+                class: Some(class),
+                message: Some(&message),
+                reset_at: usage_limit_reset_at(self.shared.usage.as_ref(), quota, &message),
+                ..Failure::default()
             }
+            .build();
             let mut base = self.base_item(&format!("failure:{}", self.native_id), &completed_at);
             let node_id = base["nodeId"].as_str().unwrap_or_default().to_owned();
             base.insert("type".into(), json!("error"));
@@ -1479,6 +1475,43 @@ pub fn is_usage_limit_failure(message: &str) -> bool {
         .any(|word| word == "429");
     let lower = message.to_lowercase();
     has_429 && (lower.contains("quota") || lower.contains("usage limit"))
+}
+
+static NAMED_RESET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\bresets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))",
+    )
+    .expect("a valid built-in pattern")
+});
+
+/// `museUsageLimitResetAt`: when every exhausted window has reset, the latest future time that the
+/// quota, the refusal's own words or the last usage report name.
+fn usage_limit_reset_at(
+    usage: Option<&Value>,
+    quota: Option<&Value>,
+    message: &str,
+) -> Option<String> {
+    let exhausted = |window: &Value| {
+        window["resetsAtMs"].as_f64().filter(|_| {
+            window["usedPercent"]
+                .as_f64()
+                .is_some_and(|used| used >= 100.0)
+        })
+    };
+    let named = NAMED_RESET
+        .captures(message)
+        .and_then(|found| crate::time::parse_iso(&found[1]));
+    [
+        usage.and_then(|usage| exhausted(&usage["window"])),
+        usage.and_then(|usage| exhausted(&usage["weekly"])),
+        quota.and_then(|quota| quota["resetsAtMs"].as_f64()),
+        named.map(|ms| ms as f64),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|ms| *ms > crate::time::now_ms() as f64 && *ms <= LATEST_DATE_MS)
+    .reduce(f64::max)
+    .map(|ms| crate::time::format_iso(ms as i64))
 }
 
 #[cfg(test)]

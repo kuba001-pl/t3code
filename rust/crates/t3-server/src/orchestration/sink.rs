@@ -246,6 +246,9 @@ pub fn commit(
     let mut events = normalize_ordinals(connection, follow_subagents(connection, events)?)?;
     for event in &mut events {
         keep_recorded_answer(connection, event)?;
+        if event.kind == "turn-item.updated" && event.driver.is_some() {
+            super::stored_item::bound(&mut event.payload);
+        }
     }
     let mut stored = Vec::with_capacity(events.len());
     for event in events {

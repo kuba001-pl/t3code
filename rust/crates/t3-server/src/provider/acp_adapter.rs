@@ -18,6 +18,7 @@ use super::acp_flavor::FlavorKind;
 use super::acp_permission::{self, Disposition};
 use super::acp_subagents::{self, Subagents};
 use super::acp_tools::{self, Pace, ToolState};
+use super::failure::Failure;
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
 use crate::time::now_iso;
@@ -1257,17 +1258,13 @@ pub fn with_plan_step_durations(
 
 /// `makeProviderFailure({message, code, class: "provider_error"})`.
 fn provider_failure(message: &str, code: Option<String>) -> Value {
-    let message = if message.trim().is_empty() {
-        "Provider turn failed."
-    } else {
-        message.trim()
-    };
-    json!({
-        "class": "provider_error",
-        "message": message.chars().take(4_096).collect::<String>(),
-        "code": code.map(|code| code.chars().take(128).collect::<String>()).filter(|code| !code.is_empty()),
-        "retryable": null,
-    })
+    Failure {
+        class: Some("provider_error"),
+        message: Some(message),
+        code: code.as_deref(),
+        ..Failure::default()
+    }
+    .build()
 }
 
 /// A prompt that failed without an answer (`flavor.promptFailure` or `makeProviderFailure` over

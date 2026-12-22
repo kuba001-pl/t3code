@@ -78,7 +78,8 @@ pub mod mcp_bridge;
 mod mcp_elicitation;
 mod muse;
 pub mod muse_adapter;
-pub(crate) mod muse_rpc;
+pub(crate) mod muse_protocol;
+mod muse_rpc;
 mod muse_subagents;
 mod native_fork;
 pub(crate) mod notification;
@@ -94,9 +95,12 @@ pub mod opencode_server;
 mod opencode_text;
 pub mod pi;
 pub mod pi_adapter;
+mod pi_dialogs;
 mod pi_history;
 pub mod pi_launch;
+mod pi_pump;
 pub mod pi_rpc;
+mod pi_subagents;
 mod prompt_commands;
 pub mod reconfigure;
 mod registry_auth;
@@ -389,7 +393,7 @@ pub struct Providers {
     gone: tokio::sync::Mutex<HashMap<String, Arc<Session>>>,
     codex: codex::Sessions,
     claude: claude::Sessions,
-    pi: pi::Sessions,
+    pub(crate) pi: pi::Sessions,
     muse: muse::Sessions,
     cursor: cursor::Sessions,
     opencode: opencode::Sessions,

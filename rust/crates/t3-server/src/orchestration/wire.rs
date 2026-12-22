@@ -24,7 +24,7 @@ fn utf16_len(text: &str) -> usize {
 
 /// `truncateDetail`: keep a UTF-8 prefix within the budget and append the marker.
 fn truncate_detail(value: &str, max_bytes: usize) -> String {
-    if utf16_len(value) <= max_bytes && value.len() <= max_bytes {
+    if value.len() <= max_bytes {
         return value.to_owned();
     }
     let budget = max_bytes - TRUNCATION_MARKER.len();
@@ -52,7 +52,7 @@ fn truncate_detail(value: &str, max_bytes: usize) -> String {
     prefix
 }
 
-fn truncate_detail_value(value: Option<&Value>) -> Option<Value> {
+pub(super) fn truncate_detail_value(value: Option<&Value>) -> Option<Value> {
     value.map(|value| match value.as_str() {
         Some(text) => json!(truncate_detail(text, MAX_DETAIL_STRING_BYTES)),
         None => value.clone(),

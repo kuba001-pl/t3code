@@ -53,6 +53,7 @@ pub mod sink;
 pub mod start_note;
 pub mod steer;
 pub mod stop_tasks;
+mod stored_item;
 pub mod switch;
 pub mod task_questions;
 pub mod text_deltas;

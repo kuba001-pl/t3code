@@ -111,7 +111,7 @@ fn bounded(value: &str, max: usize) -> String {
 
 #[derive(Default)]
 pub struct Failure<'a> {
-    pub class: Option<&'static str>,
+    pub class: Option<&'a str>,
     pub message: Option<&'a str>,
     pub code: Option<&'a str>,
     pub retryable: Option<bool>,

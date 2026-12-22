@@ -55,8 +55,12 @@ impl Orchestrator {
             let orchestrator = self.clone();
             tokio::spawn(async move {
                 while let Some(command) = requests.recv().await {
+                    let thread = str_field(&command, "threadId").map(str::to_owned);
                     if let Err(error) = Box::pin(orchestrator.dispatch_server_json(command)).await {
                         eprintln!("provider continuation dispatch failed: {error}");
+                        if let Some(thread) = thread {
+                            orchestrator.providers.pi.refuse_wake(&thread).await;
+                        }
                     }
                 }
             });
@@ -86,8 +90,13 @@ impl Orchestrator {
             }
             Err(error) => eprintln!("shutdown: failed to read restart continuations: {error}"),
         }
+        let live = self.providers.live_session_ids().await;
         self.providers.shutdown().await;
-        match self.engine.read(worker::shutdown_session_events).await {
+        match self
+            .engine
+            .read(move |connection| worker::shutdown_session_events(connection, &live))
+            .await
+        {
             Ok(events) if !events.is_empty() => {
                 if let Err(error) = self.engine.write(events, Vec::new()).await {
                     eprintln!("shutdown: failed to record stopped provider sessions: {error}");

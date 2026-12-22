@@ -325,12 +325,42 @@ pub fn reconcile(
             thread["lineage"]["relationshipToParent"] == "subagent"
                 && thread["creationSource"] == "provider"
         });
-        let runs = payloads(
+        let mut runs = payloads(
             "SELECT payload_json FROM orchestration_v2_projection_runs
              WHERE thread_id = ?1 AND status IN ('preparing', 'starting', 'running', 'waiting')
              ORDER BY json_extract(payload_json, '$.ordinal')",
             &thread_id,
         )?;
+        // Queued messages wait for the user; an agent's own reports are read from its runtime again.
+        for mut run in super::commands::queued_runs(connection, &thread_id)
+            .map_err(|refusal| rusqlite::Error::ToSqlConversionFailure(refusal.0.into()))?
+        {
+            let message = super::sink::read_payload(
+                connection,
+                "orchestration_v2_projection_messages",
+                "message_id",
+                str_field(&run, "userMessageId").unwrap_or_default(),
+            )?;
+            if message
+                .as_ref()
+                .is_some_and(super::queued_start::is_buffered_notification)
+            {
+                runs.push(run);
+            } else if run["queueHeld"] != true {
+                run["queueHeld"] = json!(true);
+                let (id, instance) = (run["id"].clone(), run["providerInstanceId"].clone());
+                events.push(
+                    Event::new(
+                        &thread_id,
+                        "run.updated",
+                        &now,
+                        super::commands::canonical_run(run),
+                    )
+                    .run(id.as_str())
+                    .instance(instance.as_str()),
+                );
+            }
+        }
         for run in &runs {
             for request in payloads(
                 "SELECT r.payload_json FROM orchestration_v2_projection_runtime_requests r
@@ -691,8 +721,13 @@ fn orphaned_subagent_events(
 /// thread attached to it (`writeReleasedSessionEvents`, reason `server_shutdown`), from the
 /// session as the process held it (its last recorded state), then cancels the approvals it was
 /// waiting on (`writeReleasedRuntimeRequestEvents`; questions stay for the reconcile).
-pub fn shutdown_session_events(connection: &Connection) -> rusqlite::Result<Vec<Event>> {
-    release_session_events(connection, None, Release::ServerShutdown)
+/// `live` are the sessions still registered: one whose last failure left its process up is stopped
+/// like the others.
+pub fn shutdown_session_events(
+    connection: &Connection,
+    live: &[String],
+) -> rusqlite::Result<Vec<Event>> {
+    release_session_events(connection, None, live, Release::ServerShutdown)
 }
 
 /// The release records of the given live sessions (`releaseEntry`, reason `manual_shutdown`):
@@ -701,7 +736,7 @@ pub fn manual_release_events(
     connection: &Connection,
     session_ids: &[String],
 ) -> rusqlite::Result<Vec<Event>> {
-    release_session_events(connection, Some(session_ids), Release::Closed)
+    release_session_events(connection, Some(session_ids), &[], Release::Closed)
 }
 
 fn released_work_events(
@@ -723,17 +758,16 @@ fn released_work_events(
 fn release_session_events(
     connection: &Connection,
     only: Option<&[String]>,
+    live: &[String],
     release: Release,
 ) -> rusqlite::Result<Vec<Event>> {
     let now = now_iso();
     let mut statement = connection.prepare(
-        "SELECT s.provider_session_id, s.payload_json, COALESCE(b.thread_id, s.thread_id)
+        "SELECT s.provider_session_id, s.payload_json, COALESCE(b.thread_id, s.thread_id), s.status
          FROM orchestration_v2_projection_provider_sessions s
          LEFT JOIN orchestration_v2_projection_provider_session_bindings b
            ON b.provider_session_id = s.provider_session_id
-         WHERE s.status IN ('starting', 'ready', 'running')
-           -- A Muse session whose thread did not load stays registered.
-           OR (s.status = 'error' AND json_extract(s.payload_json, '$.driver') = 'muse')
+         WHERE s.status IN ('starting', 'ready', 'running', 'error')
          ORDER BY s.provider_session_id, b.rowid",
     )?;
     let rows = statement.query_map([], |row| {
@@ -741,13 +775,14 @@ fn release_session_events(
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(3)? == "error",
         ))
     })?;
     let mut events = Vec::new();
     for row in rows {
-        let (session_id, projected, thread) = row?;
+        let (session_id, projected, thread, failed) = row?;
         let Some(thread) = thread else { continue };
-        if only.is_some_and(|ids| !ids.contains(&session_id)) {
+        if (only.is_some() || failed) && !only.unwrap_or(live).contains(&session_id) {
             continue;
         }
         let recorded: Option<String> = connection

@@ -282,6 +282,31 @@ struct Instance {
     enrichment: std::sync::Mutex<Enrichment>,
     /// The newest enrichment generation that ended (published or superseded).
     done: watch::Sender<u64>,
+    /// The last account-wide usage a running CLI reported; probes of that driver cannot fetch it.
+    reported_usage: std::sync::Mutex<Option<UsageReport>>,
+}
+
+/// `ProviderUsageLimitsReport`: every window of the account, and its plan.
+pub(super) struct UsageReport {
+    pub checked_at: String,
+    pub windows: Vec<Value>,
+    pub plan: Option<String>,
+}
+
+impl UsageReport {
+    fn apply(&self, snapshot: &mut Value) {
+        snapshot["usageLimits"] = json!({"checkedAt": self.checked_at,
+            "windows": sorted_windows(self.windows.clone())});
+        match (&self.plan, snapshot["auth"].as_object_mut()) {
+            (Some(plan), Some(auth)) => {
+                auth.insert("label".into(), json!(plan));
+            }
+            (None, Some(auth)) => {
+                auth.remove("label");
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Default)]
@@ -306,6 +331,14 @@ impl Shared {
             .clone()
     }
 
+    /// Publishes a probed snapshot, with the usage only a running CLI can report.
+    fn publish_probe(&self, instance_id: &str, mut snapshot: Value) {
+        if let Some(report) = &*super::lock(&self.instance(instance_id).reported_usage) {
+            report.apply(&mut snapshot);
+        }
+        self.write(instance_id, &snapshot);
+    }
+
     fn write(&self, instance_id: &str, snapshot: &Value) {
         if let Ok(text) = serde_json::to_string_pretty(snapshot) {
             let _ = std::fs::write(self.caches.join(format!("{instance_id}.json")), text);
@@ -321,7 +354,7 @@ impl Shared {
             let mut enrichment = super::lock(&instance.enrichment);
             if enrichment.generation == generation {
                 enrichment.pending = None;
-                self.write(instance_id, enriched);
+                self.publish_probe(instance_id, enriched.clone());
             }
         }
         instance
@@ -336,7 +369,7 @@ impl Shared {
         if enrichment.generation == generation
             && let Some(snapshot) = enrichment.pending.take()
         {
-            self.write(instance_id, &snapshot);
+            self.publish_probe(instance_id, snapshot);
         }
     }
 }
@@ -396,6 +429,24 @@ impl Status {
             snapshot["usageLimits"] = usage;
             self.shared.write(instance_id, &snapshot);
         }
+    }
+
+    /// The Muse driver's `onUsageLimits`: a complete report replaces the known windows.
+    pub(super) fn report_usage(&self, instance_id: &str, report: UsageReport) {
+        let state = self.shared.instance(instance_id);
+        let _snapshot = super::lock(&state.enrichment);
+        let mut latest = super::lock(&state.reported_usage);
+        if latest
+            .as_ref()
+            .is_some_and(|latest| report.checked_at < latest.checked_at)
+        {
+            return;
+        }
+        if let Some(mut snapshot) = cached_snapshot(&self.config.caches_dir(), instance_id) {
+            report.apply(&mut snapshot);
+            self.shared.write(instance_id, &snapshot);
+        }
+        *latest = Some(report);
     }
 
     pub(super) fn claude_overage_model(&self, instance_id: &str) -> Option<String> {
@@ -532,7 +583,7 @@ impl Status {
                 if enriches && requested {
                     enrichment.pending = Some(snapshot.clone());
                 } else {
-                    self.shared.write(&instance_id, &snapshot);
+                    self.shared.publish_probe(&instance_id, snapshot.clone());
                 }
                 enrichment.generation
             };
