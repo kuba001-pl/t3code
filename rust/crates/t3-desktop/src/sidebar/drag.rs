@@ -55,11 +55,11 @@ pub(super) enum Gesture {
 #[derive(Default)]
 pub(super) struct Probes {
     /// The sidebar's top in the window.
-    origin: Cell<f32>,
+    pub origin: Cell<f32>,
     /// The first row, below the drafts.
-    start: Cell<f32>,
+    pub start: Cell<f32>,
     /// The first shelf header.
-    shelf: Cell<f32>,
+    pub shelf: Cell<f32>,
 }
 
 /// The list at pickup, read again when the threads change under the drag.
@@ -100,7 +100,7 @@ pub(super) struct Drag {
 }
 
 enum Shown<'a> {
-    Item(usize, &'a Item),
+    Item(&'a Item),
     Gap,
 }
 
@@ -281,12 +281,12 @@ impl Drag {
                     if !self.labels() || listed || lands {
                         continue;
                     }
-                    shown.push((Shown::Item(at, item), HINT));
+                    shown.push((Shown::Item(item), HINT));
                     continue;
                 }
                 _ => {}
             }
-            shown.push((Shown::Item(at, item), height));
+            shown.push((Shown::Item(item), height));
         }
         if skip.start >= target.items.len() && !settles {
             shown.push((Shown::Gap, gap));
@@ -339,8 +339,8 @@ impl Drag {
         let (mut boundary, mut shelf_top) = (0., f32::MAX);
         for (shown, top, _) in self.placed() {
             match shown {
-                Shown::Item(_, item) if *item == label => boundary = top + 4.,
-                Shown::Item(_, item) if is_shelf(item) && shelf_top == f32::MAX => shelf_top = top,
+                Shown::Item(item) if *item == label => boundary = top + 4.,
+                Shown::Item(item) if is_shelf(item) && shelf_top == f32::MAX => shelf_top = top,
                 _ => {}
             }
         }
@@ -471,7 +471,7 @@ impl Drag {
         shown
             .into_iter()
             .map(|(item, height)| {
-                if matches!(item, Shown::Item(_, item) if is_shelf(item)) {
+                if matches!(item, Shown::Item(item) if is_shelf(item)) {
                     top += space.take().unwrap_or_default();
                 }
                 let at = top;
@@ -844,7 +844,7 @@ impl Sidebar {
     fn autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         const TICK_MS: f32 = 16.;
         let view = self.view();
-        let step = |pointer: f32| {
+        let step = move |pointer: f32| {
             let edge = (view.bottom - view.top) * 0.05;
             let past = ((view.top + edge - pointer).max(0.)
                 - (pointer - view.bottom + edge).max(0.))
@@ -1079,7 +1079,7 @@ impl Sidebar {
             bottom = top + height;
             let row = match shown {
                 Shown::Gap => div().flex_none().h(px(height)).into_any_element(),
-                Shown::Item(_, Item::Marker(marker)) => match marker {
+                Shown::Item(Item::Marker(marker)) => match marker {
                     Marker::PinnedLabel if labels => {
                         boundary("Pinned", to == Section::Pinned, theme)
                     }
@@ -1105,7 +1105,7 @@ impl Sidebar {
                     }
                     _ => continue,
                 },
-                Shown::Item(_, Item::Group { group, section, .. }) => {
+                Shown::Item(Item::Group { group, section, .. }) => {
                     let members = drag.members(group, *section, rows.session);
                     let Some(outline) = self.outline(&members, *section, rows) else {
                         continue;

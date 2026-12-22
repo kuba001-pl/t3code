@@ -83,7 +83,7 @@ impl Sidebar {
                 }))
         };
         let surface = self
-            .surface(active, true, false, theme)
+            .surface(active, true, false, false, theme)
             .flex()
             .flex_col()
             .h(px(78.))

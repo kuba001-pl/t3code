@@ -490,11 +490,11 @@ impl Sections<'_> {
                 (false, false) => key.clone(),
                 (true, true) => return None,
                 (true, false) => {
-                    let upper = all().filter(|other| *other > key).min();
+                    let upper = all().filter(|other| **other > *key).min();
                     thread_order::between(Some(key), upper.map(String::as_str))?
                 }
                 (false, true) => {
-                    let lower = all().filter(|other| *other < key).max();
+                    let lower = all().filter(|other| **other < *key).max();
                     thread_order::between(lower.map(String::as_str), Some(key))?
                 }
             };

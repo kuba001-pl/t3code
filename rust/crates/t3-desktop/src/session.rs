@@ -2232,9 +2232,7 @@ impl Session {
                 "key": link["key"],
             });
             let request =
-                crate::bridge::spawn(
-                    async move { client.call::<Value>("issues.detail", input).await },
-                );
+                bridge::spawn(async move { client.call::<Value>("issues.detail", input).await });
             cx.spawn(async move |this, cx| {
                 if let Some(Ok(detail)) = request.await {
                     let _ = this.update(cx, |this, cx| {
