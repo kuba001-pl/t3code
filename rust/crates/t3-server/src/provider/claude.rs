@@ -1565,7 +1565,7 @@ pub(crate) async fn start_turn(
         events.push(phase_event(&start.thread_id, &session.payload, None));
     }
     // An init that arrived before this turn attached, as on a reused session.
-    if let Some(notice) = auto_fallback_notice(&providers, &session, turn.continuation) {
+    if let Some(notice) = auto_fallback_notice(providers, &session, turn.continuation) {
         events.push(turn.notice("auto-mode-unavailable", &notice));
     }
     events.push(turn.started_event());

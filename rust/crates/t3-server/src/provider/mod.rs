@@ -3172,6 +3172,7 @@ struct AcpPrompt {
     notes: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_turn(
     providers: Arc<Providers>,
     session: Arc<Session>,

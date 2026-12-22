@@ -260,6 +260,8 @@ fn ls_directory(node: &Value) -> Value {
     })
 }
 
+type IsValid = fn(&Value) -> bool;
+
 /// `nestedToolCallFromEnvelope`: a saved step names its tool by key (`readToolCall`).
 fn nested_tool(envelope: &Map<String, Value>) -> Option<(String, Value)> {
     let (wrapper, call) = envelope.iter().find(|(key, _)| key.ends_with("ToolCall"))?;
@@ -277,7 +279,7 @@ fn nested_tool(envelope: &Map<String, Value>) -> Option<(String, Value)> {
         &empty
     };
     let raw = &call["result"];
-    let keep = |keys: &[(&str, fn(&Value) -> bool)]| {
+    let keep = |keys: &[(&str, IsValid)]| {
         let mut kept = Map::new();
         for (key, valid) in keys {
             if valid(&args[*key]) {

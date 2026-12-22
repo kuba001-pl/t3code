@@ -161,22 +161,29 @@ impl Transcripts {
     }
 }
 
-/// The subagents running now, by task, with the run each belongs to.
+#[derive(Default)]
+struct RunningState {
+    /// The run each running subagent belongs to, by task.
+    runs: HashMap<String, String>,
+    followed: HashSet<String>,
+}
+
+/// The subagents running now.
 #[derive(Clone, Default)]
-pub(crate) struct Running(Arc<Mutex<(HashMap<String, String>, HashSet<String>)>>);
+pub(crate) struct Running(Arc<Mutex<RunningState>>);
 
 impl Running {
     pub fn set(&self, task_id: &str, run_id: Option<&str>) {
         let mut state = super::lock(&self.0);
         match run_id {
-            Some(run_id) => state.0.insert(task_id.to_owned(), run_id.to_owned()),
-            None => state.0.remove(task_id),
+            Some(run_id) => state.runs.insert(task_id.to_owned(), run_id.to_owned()),
+            None => state.runs.remove(task_id),
         };
     }
 
     fn runs_in(&self, task_id: &str, run_id: &str) -> bool {
         super::lock(&self.0)
-            .0
+            .runs
             .get(task_id)
             .is_some_and(|run| run == run_id)
     }
@@ -192,7 +199,7 @@ pub(crate) fn follow_effort(
     task_id: String,
     run_id: String,
 ) {
-    if !super::lock(&running.0).1.insert(task_id.clone()) {
+    if !super::lock(&running.0).followed.insert(task_id.clone()) {
         return;
     }
     tokio::spawn(async move {
@@ -229,6 +236,6 @@ pub(crate) fn follow_effort(
                 break;
             }
         }
-        super::lock(&running.0).1.remove(&task_id);
+        super::lock(&running.0).followed.remove(&task_id);
     });
 }
