@@ -449,14 +449,15 @@ impl Sidebar {
                                     theme.muted_foreground.opacity(0.65),
                                 ))
                             })
-                            .children(trailing.map(|trailing| {
+                            // An empty slot still takes the line's gap.
+                            .child(
                                 div()
                                     .flex()
                                     .flex_none()
                                     .h_full()
                                     .items_center()
-                                    .child(trailing)
-                            })),
+                                    .children(trailing),
+                            ),
                     )
                     .child(self.meta_line(session, thread, theme)),
             )

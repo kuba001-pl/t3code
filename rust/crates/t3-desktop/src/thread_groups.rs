@@ -214,7 +214,7 @@ impl Render for GroupDialog {
         });
         let rows: Vec<_> = rows.collect();
         let body = div().children(input).when(!rows.is_empty(), |body| {
-            body.child(div().mt_3().flex().flex_col().children(rows))
+            body.child(div().mt_4().flex().flex_col().children(rows))
         });
         let submit = match &self.request {
             Request::Dissolve(_) => title,
