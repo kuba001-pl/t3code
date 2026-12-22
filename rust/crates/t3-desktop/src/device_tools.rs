@@ -705,6 +705,7 @@ impl DevicePanel {
                     .w_full()
                     .max_w(px(288.))
                     .shadow_lg()
+                    .map(crate::ui::css_blur)
                     .occlude()
             })
             .child(header)

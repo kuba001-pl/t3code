@@ -827,25 +827,13 @@ fn surface(theme: &Theme) -> (Hsla, Hsla, BoxShadow) {
         (
             over(theme.card, theme.background),
             gpui_kit::white().opacity(0.05),
-            BoxShadow {
-                color: gpui_kit::black().opacity(0.75),
-                offset: point(px(0.), px(14.)),
-                blur_radius: px(32.),
-                spread_radius: px(-18.),
-                inset: false,
-            },
+            crate::ui::css_shadow(gpui_kit::black().opacity(0.75), 14., 32., -18.),
         )
     } else {
         (
             over(theme.card, theme.background),
             theme.foreground.opacity(0.08),
-            BoxShadow {
-                color: gpui_kit::black().opacity(0.05),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(2.),
-                spread_radius: px(0.),
-                inset: false,
-            },
+            crate::ui::css_shadow(gpui_kit::black().opacity(0.05), 1., 2., 0.),
         )
     }
 }

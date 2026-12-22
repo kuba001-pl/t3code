@@ -345,13 +345,7 @@ impl Lightbox {
                     spread_radius: px(1.),
                     inset: false,
                 },
-                BoxShadow {
-                    color: gpui_kit::black().opacity(0.25),
-                    offset: point(px(0.), px(25.)),
-                    blur_radius: px(50.),
-                    spread_radius: px(-12.),
-                    inset: false,
-                },
+                crate::ui::css_shadow(gpui_kit::black().opacity(0.25), 25., 50., -12.),
             ])
             .map(|view| {
                 if self.zoom <= 1. {

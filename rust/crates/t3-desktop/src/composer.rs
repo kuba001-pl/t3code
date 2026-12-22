@@ -1849,6 +1849,7 @@ impl Composer {
             .bg(theme.popover)
             .overflow_hidden()
             .shadow_lg()
+            .map(crate::ui::css_blur)
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.picker_open = false;
                 cx.notify();

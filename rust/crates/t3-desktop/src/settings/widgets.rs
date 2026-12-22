@@ -42,13 +42,12 @@ pub fn shadow_xs(theme: &Theme) -> Vec<BoxShadow> {
     if theme.is_dark() {
         Vec::new()
     } else {
-        vec![BoxShadow {
-            color: gpui_kit::black().opacity(0.05),
-            offset: point(px(0.), px(1.)),
-            blur_radius: px(2.),
-            spread_radius: px(0.),
-            inset: false,
-        }]
+        vec![crate::ui::css_shadow(
+            gpui_kit::black().opacity(0.05),
+            1.,
+            2.,
+            0.,
+        )]
     }
 }
 

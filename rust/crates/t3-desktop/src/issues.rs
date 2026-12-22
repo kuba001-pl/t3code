@@ -3643,13 +3643,12 @@ impl IssuesView {
                     toggle
                         .bg(crate::diff::header::segmented_active(theme))
                         .text_color(theme.foreground)
-                        .shadow(vec![gpui_kit::BoxShadow {
-                            color: gpui_kit::black().opacity(0.1),
-                            offset: gpui_kit::point(px(0.), px(1.)),
-                            blur_radius: px(2.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
+                        .shadow(vec![crate::ui::css_shadow(
+                            gpui_kit::black().opacity(0.1),
+                            1.,
+                            2.,
+                            0.,
+                        )])
                 })
                 .when(!active, |toggle| {
                     toggle

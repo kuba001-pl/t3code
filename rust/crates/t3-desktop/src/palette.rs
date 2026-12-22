@@ -2168,22 +2168,15 @@ impl Render for Palette {
                     spread_radius: px(0.),
                     inset: true,
                 },
-                BoxShadow {
-                    color: gpui_kit::black().opacity(0.9),
-                    offset: point(px(0.), px(24.)),
-                    blur_radius: px(72.),
-                    spread_radius: px(-20.),
-                    inset: false,
-                },
+                crate::ui::css_shadow(gpui_kit::black().opacity(0.9), 24., 72., -20.),
             ]
         } else {
-            vec![BoxShadow {
-                color: gpui_kit::black().opacity(0.65),
-                offset: point(px(0.), px(24.)),
-                blur_radius: px(64.),
-                spread_radius: px(-24.),
-                inset: false,
-            }]
+            vec![crate::ui::css_shadow(
+                gpui_kit::black().opacity(0.65),
+                24.,
+                64.,
+                -24.,
+            )]
         };
 
         let mut rows: Vec<AnyElement> = Vec::new();

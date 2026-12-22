@@ -1709,13 +1709,12 @@ impl Render for ThemeEditor {
             .border_color(border)
             // `dialog-glass`.
             .bg(theme.background)
-            .shadow(vec![gpui_kit::BoxShadow {
-                color: gpui_kit::black().opacity(0.65),
-                offset: gpui_kit::point(px(0.), px(24.)),
-                blur_radius: px(64.),
-                spread_radius: px(-24.),
-                inset: false,
-            }])
+            .shadow(vec![crate::ui::css_shadow(
+                gpui_kit::black().opacity(0.65),
+                24.,
+                64.,
+                -24.,
+            )])
             .text_color(theme.foreground)
             .occlude()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {

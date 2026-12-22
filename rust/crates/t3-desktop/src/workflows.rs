@@ -627,7 +627,10 @@ impl WorkflowsView {
                             if dark {
                                 toggle.bg(fade(theme.input, 0.72))
                             } else {
-                                toggle.bg(theme.background).shadow_xs()
+                                toggle
+                                    .bg(theme.background)
+                                    .shadow_xs()
+                                    .map(crate::ui::css_blur)
                             }
                         })
                     })

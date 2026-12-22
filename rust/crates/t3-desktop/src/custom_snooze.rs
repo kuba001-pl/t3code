@@ -817,13 +817,12 @@ impl Render for CustomSnooze {
                     // `dialog-glass` is background/80 over the dimmed page; GPUI has no backdrop
                     // blur and paints shadows under translucent fills, so it is drawn opaque.
                     .bg(theme.background)
-                    .shadow(vec![BoxShadow {
-                        color: gpui_kit::black().opacity(0.65),
-                        offset: point(px(0.), px(24.)),
-                        blur_radius: px(64.),
-                        spread_radius: px(-24.),
-                        inset: false,
-                    }])
+                    .shadow(vec![crate::ui::css_shadow(
+                        gpui_kit::black().opacity(0.65),
+                        24.,
+                        64.,
+                        -24.,
+                    )])
                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })

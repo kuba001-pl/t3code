@@ -858,6 +858,7 @@ impl DeviceFloat {
                         .border_color(theme.border.opacity(0.8))
                         .bg(theme.popover.opacity(0.92))
                         .shadow_lg()
+                        .map(crate::ui::css_blur)
                         .child(
                             action("device-float-dock", "panel-right", "Open in right panel")
                                 .on_click(cx.listener(|this, _, _, cx| this.open_in_panel(cx))),
@@ -971,13 +972,12 @@ impl Render for DeviceFloat {
                     .inset_0()
                     .rounded(px(radius))
                     .bg(theme.muted)
-                    .shadow(vec![gpui_kit::BoxShadow {
-                        color: gpui_kit::black().opacity(0.35),
-                        offset: gpui_kit::point(px(0.), px(25.)),
-                        blur_radius: px(50.),
-                        spread_radius: px(-12.),
-                        inset: false,
-                    }]),
+                    .shadow(vec![crate::ui::css_shadow(
+                        gpui_kit::black().opacity(0.35),
+                        25.,
+                        50.,
+                        -12.,
+                    )]),
             )
             .child(screen)
             .child(

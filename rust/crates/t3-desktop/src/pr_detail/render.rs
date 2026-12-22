@@ -2257,6 +2257,7 @@ impl PrDetail {
             .border_color(theme.border.opacity(0.6))
             .bg(surface)
             .shadow_sm()
+            .map(crate::ui::css_blur)
             .cursor_pointer()
             .hover({
                 let border = theme.border;

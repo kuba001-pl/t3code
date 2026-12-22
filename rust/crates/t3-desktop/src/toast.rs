@@ -371,6 +371,7 @@ fn card(
         // `dropdown-glass`: the popover at ~84% over a blurred backdrop.
         .bg(crate::composer::mix(theme.popover, theme.background, 0.84))
         .shadow_xl()
+        .map(crate::ui::css_blur)
         .text_sm()
         .text_color(theme.foreground)
         .child(
@@ -458,6 +459,7 @@ fn card(
                 .border_color(theme.border.opacity(0.6))
                 .bg(theme.popover.opacity(0.92))
                 .shadow_sm()
+                .map(crate::ui::css_blur)
                 .text_color(theme.muted_foreground)
                 .cursor_pointer()
                 .hover(move |style| style.bg(close_hover).text_color(close_hover_fg))

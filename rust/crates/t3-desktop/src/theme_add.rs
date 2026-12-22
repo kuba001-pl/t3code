@@ -12,11 +12,11 @@ use gpui_kit::component::Rope;
 use gpui_kit::component::input::{Editor, Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, BoxShadow, Context, Div, ElementId, Entity, EventEmitter,
-    ExternalPaths, FocusHandle, FontWeight, HighlightStyle, Hsla, Image, ImageFormat,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage as _,
-    Task, Window, deferred, div, img, point, px, rgb,
+    AnyElement, App, AppContext, Context, Div, ElementId, Entity, EventEmitter, ExternalPaths,
+    FocusHandle, FontWeight, HighlightStyle, Hsla, Image, ImageFormat, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, StyledImage as _, Task, Window, deferred, div,
+    img, point, px, rgb,
 };
 use serde_json::Value;
 
@@ -878,13 +878,12 @@ fn card(id: &'static str, width: f32, theme: &Theme) -> Stateful<Div> {
             theme.foreground.opacity(0.1)
         })
         .bg(theme.background)
-        .shadow(vec![BoxShadow {
-            color: gpui_kit::black().opacity(0.65),
-            offset: point(px(0.), px(24.)),
-            blur_radius: px(64.),
-            spread_radius: px(-24.),
-            inset: false,
-        }])
+        .shadow(vec![crate::ui::css_shadow(
+            gpui_kit::black().opacity(0.65),
+            24.,
+            64.,
+            -24.,
+        )])
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 

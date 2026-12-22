@@ -1745,6 +1745,7 @@ impl DevicePanel {
             // Opaque: GPUI paints the shadow under the box, which CSS clips away.
             .bg(theme.background)
             .shadow_sm()
+            .map(crate::ui::css_blur)
             .child(
                 rail_button("rail-home", "house", "Home", input)
                     .on_click(cx.listener(|this, _, _, cx| this.press("home", cx))),

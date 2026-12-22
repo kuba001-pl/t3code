@@ -594,6 +594,7 @@ impl ThreadView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .shadow_lg()
+                            .map(crate::ui::css_blur)
                             .child(icon("paperclip", px(16.), theme.primary))
                             .child("Drop files to attach"),
                     ),
