@@ -30,6 +30,7 @@ pub(super) const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const REQUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_ATTEMPTS: usize = 5;
+const EXIT_SETTLE: Duration = Duration::from_millis(50);
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const RECONNECT_WAIT: Duration = Duration::from_secs(30);
 const RECONCILE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -820,7 +821,10 @@ async fn follow(session: Weak<OcSession>, mut events: mpsc::UnboundedReceiver<Va
         }
         eprintln!("opencode: lost the event stream; reconnecting");
         session.stream_lost.send_replace(true);
-        if let Some(next) = Box::pin(reconnect(&session, &providers)).await {
+        session.set_startup_phase(Some("connecting")).await;
+        let next = Box::pin(reconnect(&session, &providers)).await;
+        session.set_startup_phase(None).await;
+        if let Some(next) = next {
             events = next;
             session.stream_lost.send_replace(false);
             continue;
@@ -831,7 +835,7 @@ async fn follow(session: Weak<OcSession>, mut events: mpsc::UnboundedReceiver<Va
         Box::pin(graph.fail_all(&session, STREAM_LOST)).await;
         graph.flush(&providers).await;
         drop(graph);
-        session.fail(STREAM_LOST);
+        session.fail(STREAM_LOST).await;
         return;
     }
 }
@@ -878,6 +882,9 @@ async fn reconnect(
     providers: &Arc<Providers>,
 ) -> Option<mpsc::UnboundedReceiver<Value>> {
     let instance_id = session.instance_id.as_str();
+    // A dying server's socket closes just before the process is gone; borrowing it again would
+    // only cost a retry.
+    tokio::time::sleep(EXIT_SETTLE).await;
     for attempt in 0..RECONNECT_ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(RECONNECT_DELAY).await;
@@ -1886,6 +1893,38 @@ fn command_of(text: &str) -> Option<(&str, &str)> {
 }
 
 impl OcSession {
+    /// `setStartupPhase`, on every bound thread.
+    async fn set_startup_phase(&self, phase: Option<&str>) {
+        let payload = {
+            let mut payload = lock(&self.payload);
+            match phase {
+                Some(phase) => payload["startupPhase"] = json!(phase),
+                None => {
+                    if let Value::Object(fields) = &mut *payload {
+                        fields.remove("startupPhase");
+                    }
+                }
+            }
+            payload["updatedAt"] = json!(now_iso());
+            payload.clone()
+        };
+        self.publish(&payload).await;
+    }
+
+    /// Writes a session record on every bound thread.
+    async fn publish(&self, payload: &Value) {
+        let Some(providers) = self.providers.upgrade() else {
+            return;
+        };
+        let events: Vec<Event> = lock(&self.bound)
+            .iter()
+            .map(|bound| self.session_event(bound, payload))
+            .collect();
+        for event in events {
+            let _ = providers.engine().write(vec![event], Vec::new()).await;
+        }
+    }
+
     /// A turn waits out a reconnect, and fails when the stream stays down.
     async fn wait_for_stream(&self) -> Result<(), ProviderError> {
         let mut lost = self.stream_lost.subscribe();
@@ -1912,10 +1951,7 @@ impl OcSession {
     }
 
     /// The session status `failAll` leaves, on every bound thread.
-    fn fail(&self, message: &str) {
-        let Some(providers) = self.providers.upgrade() else {
-            return;
-        };
+    async fn fail(&self, message: &str) {
         let payload = {
             let mut payload = lock(&self.payload);
             payload["status"] = json!("error");
@@ -1923,15 +1959,7 @@ impl OcSession {
             payload["updatedAt"] = json!(now_iso());
             payload.clone()
         };
-        let events: Vec<Event> = lock(&self.bound)
-            .iter()
-            .map(|bound| self.session_event(bound, &payload))
-            .collect();
-        tokio::spawn(async move {
-            for event in events {
-                let _ = providers.engine().write(vec![event], Vec::new()).await;
-            }
-        });
+        self.publish(&payload).await;
     }
 
     /// `client.session.active`: the sessions OpenCode runs right now.

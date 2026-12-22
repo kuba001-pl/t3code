@@ -419,7 +419,8 @@ pub async fn borrow(instance_id: &str, launch: &Launch) -> Result<Arc<Conn>, Str
         return Ok(conn);
     }
     if let Some(live) = &state.live {
-        if !*live.conn.exited.borrow() {
+        let running = matches!(live.child.lock().await.inner().try_wait(), Ok(None));
+        if running && !*live.conn.exited.borrow() {
             let conn = live.conn.clone();
             state.borrowers += 1;
             return Ok(conn);

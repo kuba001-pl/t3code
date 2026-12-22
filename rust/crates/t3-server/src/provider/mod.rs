@@ -3051,7 +3051,7 @@ pub(crate) async fn finalize(
                 "completedAt": settled_at,
                 "updatedAt": settled_at,
                 "type": "run_interrupt_result",
-                "message": reason.unwrap_or_else(|| commands::RUN_STOPPED_BY_USER.to_owned()),
+                "message": reason.unwrap_or_else(|| "Stopped by the provider".to_owned()),
             }),
         )));
     }

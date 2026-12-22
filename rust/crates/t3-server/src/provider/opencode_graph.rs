@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use super::notification::{Report, background_work_notification};
 use super::opencode::{self, OcSession, ThreadState};
@@ -181,10 +181,17 @@ struct Turn {
 struct Root {
     started: Started,
     provider_turn_id: String,
-    /// The run's commit queue until it settles, then one for what its background work reports.
+    /// The run's commit queue until it settles.
     writer: Option<Writer>,
+    /// Takes what background work reports once the run settled; it is written after the run's end.
+    late: Option<mpsc::UnboundedSender<Late>>,
     settled: bool,
     stop_seen: bool,
+}
+
+enum Late {
+    Events(Vec<Event>),
+    Flush(oneshot::Sender<()>),
 }
 
 struct Shell {
@@ -1216,13 +1223,15 @@ impl Graph {
         if let Some(thread) = thread {
             started.provider_thread = thread;
         }
-        let engine = providers.engine();
-        if root.stop_seen || run_settled(engine, &started.run_id).await {
-            writer.finish(Vec::new(), Vec::new()).await;
-        } else {
-            let terminal = finalize(engine, &started, status, Vec::new()).await;
-            writer.finish(terminal, checkpoint_effects(&started)).await;
-        }
+        let (late, events) = mpsc::unbounded_channel();
+        root.late = Some(late);
+        let ending = Ending {
+            started,
+            status: status.to_owned(),
+            stop_seen: root.stop_seen,
+            writer,
+        };
+        tokio::spawn(settle_run(providers.engine().clone(), ending, events));
         opencode::schedule_idle_release(&providers, session, &app_thread_id, session_id, turn_id);
         self.collect();
     }
@@ -1262,9 +1271,7 @@ impl Graph {
             .filter(|id| !roots.contains(id))
             .collect();
         for id in gone {
-            if let Some(writer) = self.roots.remove(&id).and_then(|root| root.writer) {
-                tokio::spawn(writer.finish(Vec::new(), Vec::new()));
-            }
+            self.roots.remove(&id);
         }
     }
 
@@ -1295,8 +1302,14 @@ impl Graph {
         }
         self.emit_batch(providers, current, batch);
         for (root, command) in std::mem::take(&mut self.offers) {
-            if let Some(writer) = self.roots.get(&root).and_then(|root| root.writer.as_ref()) {
-                writer.flush().await;
+            if let Some(root) = self.roots.get(&root) {
+                if let Some(late) = &root.late {
+                    let (done, flushed) = oneshot::channel();
+                    let _ = late.send(Late::Flush(done));
+                    let _ = flushed.await;
+                } else if let Some(writer) = &root.writer {
+                    writer.flush().await;
+                }
             }
             providers.continuations.offer(command);
         }
@@ -1309,6 +1322,10 @@ impl Graph {
         let Some(root) = root.and_then(|root| self.roots.get_mut(&root)) else {
             return;
         };
+        if let Some(late) = &root.late {
+            let _ = late.send(Late::Events(batch));
+            return;
+        }
         let streaming = root.started.streaming;
         root.writer
             .get_or_insert_with(|| Writer::new(providers.engine().clone(), streaming))
@@ -1334,6 +1351,7 @@ impl Graph {
                 started: begin.started.clone(),
                 provider_turn_id,
                 writer: None,
+                late: None,
                 settled: false,
                 stop_seen: false,
             },
@@ -1798,12 +1816,6 @@ impl Graph {
         self.forget_shell(id);
         self.sync_ancestors(&owner);
         true
-    }
-
-    /// Whether the thread's session tree launched this shell.
-    pub(super) fn owns_shell(&self, session_id: &str, id: &str) -> bool {
-        self.shell(id)
-            .is_some_and(|shell| self.sessions_of(session_id).contains(&shell.owner))
     }
 
     /// Running shells to poll: id, directory, cursor and output so far.
@@ -3498,6 +3510,50 @@ pub(super) struct Steer {
     pub(super) directory: String,
     /// `false` once OpenCode took this steer.
     pub(super) fresh: bool,
+}
+
+struct Ending {
+    started: Started,
+    status: String,
+    stop_seen: bool,
+    writer: Writer,
+}
+
+/// Settles a finished turn's run, then writes what its background work still reports.
+async fn settle_run(
+    engine: Arc<super::Engine>,
+    ending: Ending,
+    mut late: mpsc::UnboundedReceiver<Late>,
+) {
+    let Ending {
+        started,
+        status,
+        stop_seen,
+        writer,
+    } = ending;
+    if stop_seen || run_settled(&engine, &started.run_id).await {
+        writer.finish(Vec::new(), Vec::new()).await;
+    } else {
+        let terminal = finalize(&engine, &started, &status, Vec::new()).await;
+        writer.finish(terminal, checkpoint_effects(&started)).await;
+    }
+    let mut writer: Option<Writer> = None;
+    while let Some(message) = late.recv().await {
+        match message {
+            Late::Events(events) => writer
+                .get_or_insert_with(|| Writer::new(engine.clone(), started.streaming))
+                .emit(events),
+            Late::Flush(done) => {
+                if let Some(writer) = &writer {
+                    writer.flush().await;
+                }
+                let _ = done.send(());
+            }
+        }
+    }
+    if let Some(writer) = writer {
+        writer.finish(Vec::new(), Vec::new()).await;
+    }
 }
 
 fn terminal(status: &str) -> &'static str {
