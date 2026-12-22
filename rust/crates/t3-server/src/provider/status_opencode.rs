@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::opencode_server::{self, Conn, Launch, location};
+use super::opencode_usage;
 use super::opencode1_server::{self, CallError, Client};
 use super::status::{PROBE_ENV, parse_version};
 use super::workspace_snapshots::{Found, Models, SCAN_TIMEOUT};
@@ -506,15 +507,26 @@ pub async fn probe_opencode(instance_id: &str, instance: &Value, cwd: &Path) -> 
         let found = version.as_deref().ok();
         let v2 = opencode1_server::record(instance_id, &launch, found);
         match version {
-            Ok(version) if v2 => probe_v2(instance_id, config, &launch, cwd, version).await,
-            Ok(version) => probe_v1(instance_id, config, &launch, cwd, version).await,
-            Err(detail) => probe_failure(
-                &launch,
-                config,
-                None,
-                "Failed to execute OpenCode CLI health check",
-                &detail,
-            ),
+            Ok(version) if v2 => probe_v2(instance_id, instance, &launch, cwd, version).await,
+            Ok(version) => {
+                let (mut fields, usage) = tokio::join!(
+                    probe_v1(instance_id, config, &launch, cwd, version),
+                    opencode_usage::of_saved_key(instance, &launch),
+                );
+                fields["usageLimits"] = usage;
+                fields
+            }
+            Err(detail) => {
+                let mut fields = probe_failure(
+                    &launch,
+                    config,
+                    None,
+                    "Failed to execute OpenCode CLI health check",
+                    &detail,
+                );
+                fields["usageLimits"] = opencode_usage::workspace_failed();
+                fields
+            }
         }
     };
     let (installed, mut fields) = tokio::join!(installed, probe);
@@ -527,25 +539,34 @@ pub async fn probe_opencode(instance_id: &str, instance: &Value, cwd: &Path) -> 
 /// `checkOpenCode2`.
 async fn probe_v2(
     instance_id: &str,
-    config: &Value,
+    instance: &Value,
     launch: &Launch,
     cwd: &Path,
     version: String,
 ) -> Value {
+    let config = &instance["config"];
     let directory = launch
         .server_url
         .is_empty()
         .then(|| cwd.display().to_string());
+    let served = &version;
     let read = opencode_server::with_conn(instance_id, launch, |conn| async move {
-        let models = load_settled(&conn, directory.as_deref()).await;
-        let usage = usage_limits(&conn, directory.as_deref()).await;
+        let directory = directory.as_deref();
+        let models = load_settled(&conn, directory).await;
+        let usage =
+            opencode_usage::of_server(instance_id, instance, launch, served, &conn, directory)
+                .await;
         (models, usage)
     })
     .await;
-    let mut fields = match read {
-        Ok((Some(models), usage)) => {
+    let (models, usage) = match read {
+        Ok((models, usage)) => (models, usage),
+        Err(_) => (None, opencode_usage::workspace_failed()),
+    };
+    let mut fields = match models {
+        Some(models) => {
             let count = models.len();
-            let mut fields = json!({
+            json!({
                 "installed": true,
                 "version": version,
                 "status": if count > 0 { "ready" } else { "warning" },
@@ -557,13 +578,9 @@ async fn probe_v2(
                 } else {
                     "OpenCode 2 is running, but it did not list any models yet.".to_owned()
                 },
-            });
-            if let Some(usage) = usage {
-                fields["usageLimits"] = usage;
-            }
-            fields
+            })
         }
-        _ => json!({
+        None => json!({
             "installed": true,
             "version": version,
             "status": "error",
@@ -573,6 +590,7 @@ async fn probe_v2(
             "message": "OpenCode could not load its model list.",
         }),
     };
+    fields["usageLimits"] = usage;
     fields["showInteractionModeToggle"] = json!(true);
     fields["supportedRuntimeModes"] = json!([
         "approval-required",
@@ -953,32 +971,4 @@ fn commands_v1(commands: &Value) -> Value {
         }
     }
     listed
-}
-
-/// `connection.usageLimits`: a server without the route (404) leaves the legacy reader's result.
-async fn usage_limits(conn: &Conn, directory: Option<&str>) -> Option<Value> {
-    let query: Vec<(&str, &str)> = directory.map(location).into_iter().flatten().collect();
-    let limits = conn
-        .get("/api/experimental/usage/limits", &query)
-        .await
-        .ok()?;
-    from_server(&limits)
-}
-
-/// The server's usage report as T3's `usageLimits`; unsupported reports fall back to the legacy
-/// reader like Node.
-fn from_server(limits: &Value) -> Option<Value> {
-    let data = if limits["data"].is_object() {
-        &limits["data"]
-    } else {
-        limits
-    };
-    if data["unavailable"]["reason"] == "unsupported" {
-        return None;
-    }
-    let mut usage = json!({"checkedAt": crate::time::now_iso(), "windows": data["windows"].as_array().cloned().unwrap_or_default()});
-    if data["unavailable"].is_object() {
-        usage["unavailable"] = data["unavailable"].clone();
-    }
-    Some(usage)
 }

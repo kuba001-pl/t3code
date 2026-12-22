@@ -106,6 +106,7 @@ pub mod opencode_graph;
 mod opencode_runs;
 pub mod opencode_server;
 mod opencode_text;
+mod opencode_usage;
 pub mod pi;
 pub mod pi_adapter;
 pub(crate) mod pi_compaction;
