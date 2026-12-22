@@ -136,10 +136,18 @@ impl Starting {
     }
 
     async fn keep_goal(&mut self, events: Vec<Event>) {
+        let events = self.goal_records(events);
+        self.write(events).await;
+    }
+
+    fn goal_records(&mut self, events: Vec<Event>) -> Vec<Event> {
         if let Some(event) = events.last() {
             self.started.provider_thread["goal"] = event.payload["goal"].clone();
         }
-        self.write(events).await;
+        events
+            .into_iter()
+            .map(|event| self.started.tag(event))
+            .collect()
     }
 
     /// Codex's goal reports and turns no run owns are handled now; the rest waits for the run.
@@ -485,10 +493,7 @@ impl Starting {
         closed.payload["completedAt"] = closed.payload["startedAt"].clone();
         let mut events = vec![opened];
         let goal = self.session.goal_update(&self.native);
-        if let Some(event) = goal.last() {
-            self.started.provider_thread["goal"] = event.payload["goal"].clone();
-        }
-        events.extend(goal);
+        events.extend(self.goal_records(goal));
         if let Some(reply) = reply {
             events.extend(turn.write_answer(&native_turn, reply, false));
         }
@@ -1002,7 +1007,7 @@ pub(crate) async fn start_turn(
             .insert(native_thread_id.clone(), start.thread_id.clone());
         write(session.report_phase()).await?;
     }
-    session.goals.remember(
+    session.goals.begin_run(
         &native_thread_id,
         &started.thread_id,
         &started.provider_thread,

@@ -1335,7 +1335,8 @@ pub(crate) async fn open_session(
             // A session that took its place already told its threads.
             let sessions = providers.codex.by_instance.lock().await;
             if !sessions.contains_key(&instance) {
-                let _ = write_by_thread(providers.engine(), events).await;
+                let id = &session.provider_session_id;
+                super::record_exit(providers.engine(), events, bound, id, "codex").await;
             }
             drop(sessions);
             super::end_released(providers.engine(), released, released_at).await;

@@ -101,11 +101,7 @@ pub fn decide_background_work_settle(
     if is_live_run(stopped) && str_field(stopped, "activeAttemptId") != Some(attempt_id) {
         return Ok(plan);
     }
-    let provider_threads = thread_rows(
-        connection,
-        "orchestration_v2_projection_provider_threads",
-        thread_id,
-    )?;
+    let provider_threads = super::thread::provider_threads(connection, thread_id).map_err(sql)?;
     let turn_items = payloads(
         connection,
         "SELECT payload_json FROM orchestration_v2_projection_turn_items
@@ -419,6 +415,140 @@ fn settle_interrupted_run(
     Ok(())
 }
 
+/// Ends records of native subagents (`endOrphanedNativeSubagent`) and of the turns their child
+/// threads show (`endRunlessRootTurns`), each at most once.
+pub(super) struct SubagentEnding<'a> {
+    connection: &'a Connection,
+    status: &'static str,
+    now: &'a str,
+    written: HashSet<(&'static str, String)>,
+    pub(super) events: Vec<Event>,
+}
+
+impl<'a> SubagentEnding<'a> {
+    /// `emitted`: events of the same decision, whose records are ended already.
+    pub(super) fn new(
+        connection: &'a Connection,
+        status: &'static str,
+        now: &'a str,
+        emitted: &[Event],
+    ) -> Self {
+        Self {
+            connection,
+            status,
+            now,
+            written: emitted
+                .iter()
+                .filter_map(|event| Some((event.kind, str_field(&event.payload, "id")?.to_owned())))
+                .collect(),
+            events: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, kind: &'static str, value: &Value, tag: impl FnOnce(Event) -> Event) {
+        let id = str_field(value, "id").unwrap_or_default().to_owned();
+        if !work_active(value) || !self.written.insert((kind, id)) {
+            return;
+        }
+        let mut ended = value.clone();
+        ended["status"] = json!(self.status);
+        ended["completedAt"] = json!(self.now);
+        if ended.get("updatedAt").is_some() {
+            ended["updatedAt"] = json!(self.now);
+        }
+        if ended.get("streaming").is_some() {
+            ended["streaming"] = json!(false);
+        }
+        let thread = str_field(value, "threadId").unwrap_or_default();
+        self.events
+            .push(tag(Event::new(thread, kind, self.now, ended)));
+    }
+
+    /// The subagent, its node and, when given, its item.
+    pub(super) fn subagent(
+        &mut self,
+        subagent: &Value,
+        item: Option<&Value>,
+    ) -> Result<(), Refusal> {
+        let id = str_field(subagent, "id").unwrap_or_default();
+        let tag = |event: Event| {
+            event
+                .run(str_field(subagent, "runId"))
+                .node(Some(id))
+                .instance(str_field(subagent, "providerInstanceId"))
+        };
+        self.push("subagent.updated", subagent, |event| {
+            tag(event).driver(str_field(subagent, "driver"))
+        });
+        let node = read_payload(
+            self.connection,
+            "orchestration_v2_projection_nodes",
+            "node_id",
+            id,
+        )
+        .map_err(sql)?;
+        if let Some(node) = node {
+            self.push("node.updated", &node, tag);
+        }
+        if let Some(item) = item {
+            self.push("turn-item.updated", item, tag);
+        }
+        Ok(())
+    }
+
+    /// The turns of a thread that no run owns, with what they still show open.
+    pub(super) fn runless_turns(
+        &mut self,
+        thread_id: &str,
+        instance: Option<&str>,
+    ) -> Result<(), Refusal> {
+        let roots: Vec<Value> = payloads(
+            self.connection,
+            "SELECT payload_json FROM orchestration_v2_projection_nodes
+             WHERE thread_id = ?1 AND run_id IS NULL AND kind = 'root_turn'
+               AND status IN ('pending', 'running', 'waiting')",
+            thread_id,
+        )?;
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let items = runless_items(self.connection, thread_id)?;
+        let turns = thread_rows(
+            self.connection,
+            "orchestration_v2_projection_provider_turns",
+            thread_id,
+        )?;
+        for node in roots {
+            let node_id = str_field(&node, "id").unwrap_or_default();
+            let on_node = |row: &&Value| str_field(row, "nodeId") == Some(node_id);
+            let tag = |event: Event| event.node(Some(node_id)).instance(instance);
+            self.push("node.updated", &node, tag);
+            for item in items.iter().filter(on_node) {
+                self.push("turn-item.updated", item, tag);
+            }
+            for turn in turns
+                .iter()
+                .filter(on_node)
+                .filter(|turn| turn["runAttemptId"].is_null())
+            {
+                self.push("provider-turn.updated", turn, tag);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn runless_items(connection: &Connection, thread_id: &str) -> Result<Vec<Value>, Refusal> {
+    payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items
+         WHERE thread_id = ?1 AND run_id IS NULL
+           AND status IN ('pending', 'running', 'waiting')
+         ORDER BY ordinal",
+        thread_id,
+    )
+}
+
 /// `endNativeSubagentTrees`: native subagents that died with their process, with the turns their
 /// child threads show and the subagents those started.
 pub(super) fn end_native_subagents(
@@ -427,122 +557,36 @@ pub(super) fn end_native_subagents(
     dying: Vec<String>,
     now: &str,
 ) -> Result<(), Refusal> {
-    let mut written: HashSet<(&'static str, String)> = events
-        .iter()
-        .filter_map(|event| Some((event.kind, str_field(&event.payload, "id")?.to_owned())))
-        .collect();
+    let mut ending = SubagentEnding::new(connection, "interrupted", now, events);
     let mut dying = std::collections::VecDeque::from(dying);
     let mut children: HashSet<String> = HashSet::new();
-    let interrupted = |mut value: Value| {
-        value["status"] = json!("interrupted");
-        value["completedAt"] = json!(now);
-        value
-    };
     while let Some(id) = dying.pop_front() {
-        let read =
-            |table: &str, column: &str| read_payload(connection, table, column, &id).map_err(sql);
-        let Some(subagent) = read("orchestration_v2_projection_subagents", "subagent_id")?
-            .filter(|subagent| str_field(subagent, "origin") == Some("provider_native"))
-        else {
-            continue;
-        };
-        let owner = str_field(&subagent, "threadId")
-            .unwrap_or_default()
-            .to_owned();
-        let instance = str_field(&subagent, "providerInstanceId").map(str::to_owned);
-        let tag = |event: Event| {
-            event
-                .run(str_field(&subagent, "runId"))
-                .node(Some(&id))
-                .instance(instance.as_deref())
-        };
-        if work_active(&subagent) && written.insert(("subagent.updated", id.clone())) {
-            let mut ended = interrupted(subagent.clone());
-            ended["updatedAt"] = json!(now);
-            events.push(
-                tag(Event::new(&owner, "subagent.updated", now, ended))
-                    .driver(str_field(&subagent, "driver")),
-            );
-        }
-        if let Some(node) = read("orchestration_v2_projection_nodes", "node_id")?
-            && work_active(&node)
-            && written.insert(("node.updated", id.clone()))
-        {
-            events.push(tag(Event::new(
-                &owner,
-                "node.updated",
-                now,
-                interrupted(node),
-            )));
-        }
-        let Some(child) = str_field(&subagent, "childThreadId").map(str::to_owned) else {
-            continue;
-        };
-        if !children.insert(child.clone()) {
-            continue;
-        }
-        let items: Vec<Value> = payloads(
+        let Some(subagent) = read_payload(
             connection,
-            "SELECT payload_json FROM orchestration_v2_projection_turn_items
-             WHERE thread_id = ?1 AND run_id IS NULL
-               AND json_extract(payload_json, '$.status') IN ('pending', 'running', 'waiting')
-             ORDER BY ordinal",
-            &child,
-        )?;
-        let turns = thread_rows(
-            connection,
-            "orchestration_v2_projection_provider_turns",
-            &child,
-        )?;
-        for node in thread_rows(connection, "orchestration_v2_projection_nodes", &child)? {
-            if str_field(&node, "kind") != Some("root_turn")
-                || !node["runId"].is_null()
-                || !work_active(&node)
-            {
-                continue;
-            }
-            let node_id = str_field(&node, "id").unwrap_or_default().to_owned();
-            let mut push = |kind: &'static str, payload: Value| {
-                let id = str_field(&payload, "id").unwrap_or_default().to_owned();
-                if written.insert((kind, id)) {
-                    events.push(
-                        Event::new(&child, kind, now, payload)
-                            .node(Some(&node_id))
-                            .instance(instance.as_deref()),
-                    );
-                }
-            };
-            push("node.updated", interrupted(node));
-            for item in items
-                .iter()
-                .filter(|item| str_field(item, "nodeId") == Some(&node_id))
-            {
-                let mut ended = interrupted(item.clone());
-                ended["updatedAt"] = json!(now);
-                if matches!(
-                    str_field(item, "type"),
-                    Some("reasoning" | "assistant_message")
-                ) {
-                    ended["streaming"] = json!(false);
-                }
-                push("turn-item.updated", ended);
-            }
-            for turn in turns.iter().filter(|turn| {
-                str_field(turn, "nodeId") == Some(&node_id)
-                    && turn["runAttemptId"].is_null()
-                    && work_active(turn)
-            }) {
-                push("provider-turn.updated", interrupted(turn.clone()));
-            }
+            "orchestration_v2_projection_subagents",
+            "subagent_id",
+            &id,
+        )
+        .map_err(sql)?
+        .filter(|subagent| str_field(subagent, "origin") == Some("provider_native")) else {
+            continue;
+        };
+        ending.subagent(&subagent, None)?;
+        let Some(child) = str_field(&subagent, "childThreadId") else {
+            continue;
+        };
+        if !children.insert(child.to_owned()) {
+            continue;
         }
+        ending.runless_turns(child, str_field(&subagent, "providerInstanceId"))?;
         dying.extend(
-            items
+            runless_items(connection, child)?
                 .iter()
                 .filter(|item| str_field(item, "type") == Some("subagent"))
                 .filter_map(|item| str_field(item, "subagentId").map(str::to_owned)),
         );
         dying.extend(
-            thread_rows(connection, "orchestration_v2_projection_subagents", &child)?
+            thread_rows(connection, "orchestration_v2_projection_subagents", child)?
                 .iter()
                 .filter(|nested| {
                     str_field(nested, "origin") == Some("provider_native")
@@ -551,6 +595,7 @@ pub(super) fn end_native_subagents(
                 .filter_map(|nested| str_field(nested, "id").map(str::to_owned)),
         );
     }
+    events.append(&mut ending.events);
     Ok(())
 }
 
@@ -820,7 +865,7 @@ pub async fn stop_workflow(
                 thread,
                 load("orchestration_v2_projection_subagents")?,
                 load("orchestration_v2_projection_runs")?,
-                load("orchestration_v2_projection_provider_threads")?,
+                super::thread::provider_threads(connection, &id)?,
             )))
         })
         .await
@@ -907,7 +952,7 @@ pub async fn force_stop(
                 .map_err(|error| rusqlite::Error::InvalidParameterName(error.0))
             };
             let runs = load("orchestration_v2_projection_runs")?;
-            let provider_threads = load("orchestration_v2_projection_provider_threads")?;
+            let provider_threads = super::thread::provider_threads(connection, &id)?;
             let target = runs
                 .iter()
                 .filter(|run| is_active_run(run))

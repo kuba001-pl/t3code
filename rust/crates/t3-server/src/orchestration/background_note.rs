@@ -275,10 +275,7 @@ impl LostWork {
              )
              ORDER BY run.ordinal ASC"
         ))?;
-        let provider_threads = rows(
-            "SELECT payload_json FROM orchestration_v2_projection_provider_threads
-             WHERE thread_id = ?1 ORDER BY rowid",
-        )?;
+        let provider_threads = super::thread::provider_threads(connection, thread_id)?;
         Ok(Self {
             runs,
             provider_threads,

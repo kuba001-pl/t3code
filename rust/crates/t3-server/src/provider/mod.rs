@@ -130,10 +130,11 @@ use self::acp::{AcpClient, Inbound};
 use self::acp_adapter::{AcpTurn, PendingRequest, TurnContext};
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::commands::{self, canonical_provider_thread, checkpoint_capture_effect};
-use crate::orchestration::engine::{Engine, Published};
+use crate::orchestration::engine::{Engine, Published, Refusal};
 use crate::orchestration::lost_runtime::{self, Released};
 use crate::orchestration::sink::{Effect, Event, read_payload};
 use crate::orchestration::start_note;
+use crate::orchestration::worker::{Release, released_request_events};
 use crate::orchestration::{ids, or_null, parse_payload, str_field};
 use crate::server_config::read_settings;
 use crate::time::now_iso;
@@ -3307,6 +3308,50 @@ pub(crate) async fn released_work(
             eprintln!("provider: released work not read: {error}");
             Vec::new()
         }
+    }
+}
+
+/// The records of a session whose process died: its settled runs' open work ends, then
+/// `session` tells its threads, and its requests expire with it.
+pub(crate) async fn record_exit(
+    engine: &Engine,
+    session: Vec<Event>,
+    thread_ids: Vec<String>,
+    provider_session_id: &str,
+    driver: &'static str,
+) {
+    let (threads, id) = (thread_ids.clone(), provider_session_id.to_owned());
+    let settled = engine.write_decided(move |connection| {
+        let events = lost_runtime::settled_run_events(connection, &threads, &id, &now_iso())?;
+        Ok((events, Vec::new()))
+    });
+    if let Err(error) = settled.await {
+        eprintln!("provider: lost work not ended: {error:?}");
+    }
+    if let Err(error) = codex::write_by_thread(engine, session).await {
+        eprintln!("provider: failed to record a session's exit: {error}");
+    }
+    let id = provider_session_id.to_owned();
+    let expired = engine.write_decided(move |connection| {
+        let now = now_iso();
+        let mut events = Vec::new();
+        for thread in &thread_ids {
+            events.extend(
+                released_request_events(
+                    connection,
+                    thread,
+                    &id,
+                    Some(driver),
+                    &now,
+                    Release::Failed,
+                )
+                .map_err(|error| Refusal(error.to_string()))?,
+            );
+        }
+        Ok((events, Vec::new()))
+    });
+    if let Err(error) = expired.await {
+        eprintln!("provider: lost requests not expired: {error:?}");
     }
 }
 

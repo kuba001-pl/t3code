@@ -266,11 +266,6 @@ impl Run {
             settled_by_stop: false,
             finished: false,
         };
-        self.session.goals.remember(
-            &self.native,
-            &self.started.thread_id,
-            &self.started.provider_thread,
-        );
         self.register(&mut state);
         state
     }
@@ -298,6 +293,7 @@ impl Run {
         self.active
             .native_turn
             .send_replace(NativeTurn::Running(ctx.native_turn_id.clone()));
+        self.session.goals.begin_turn(&self.native);
         let mut events = vec![self.turn.started_event()];
         events.extend(self.goal_update());
         events.extend(self.mcp_notices(state));
@@ -307,14 +303,17 @@ impl Run {
     /// The provider thread's goal, which its later records carry too.
     fn goal_update(&mut self) -> Vec<Event> {
         let events = self.session.goal_update(&self.native);
-        self.keep_goal(&events);
-        events
+        self.keep_goal(events)
     }
 
-    fn keep_goal(&mut self, events: &[Event]) {
+    fn keep_goal(&mut self, events: Vec<Event>) -> Vec<Event> {
         if let Some(event) = events.last() {
             self.started.provider_thread["goal"] = event.payload["goal"].clone();
         }
+        events
+            .into_iter()
+            .map(|event| self.started.tag(event))
+            .collect()
     }
 
     fn mcp_notices(&mut self, state: &Loop) -> Vec<Event> {
@@ -399,7 +398,7 @@ impl Run {
             }
             "thread/goal/updated" | "thread/goal/cleared" => {
                 let events = self.session.on_goal_message(method, params);
-                self.keep_goal(&events);
+                let events = self.keep_goal(events);
                 state.writer.emit(events);
                 if matches!(state.phase, Phase::Goal(..)) && !self.session.goals.holds(&self.native)
                 {
@@ -473,7 +472,7 @@ impl Run {
             .session
             .stop_orphan(&self.native, turn_id, state.interrupting)
             .await;
-        self.keep_goal(&events);
+        let events = self.keep_goal(events);
         state.writer.emit(events);
         None
     }
@@ -585,7 +584,7 @@ impl Run {
     /// A goal must not read as active once its run ends.
     async fn pause_goal(&mut self, state: &mut Loop, waits_for_wake: bool) -> Option<End> {
         let events = self.session.pause_goal(&self.native, waits_for_wake).await;
-        self.keep_goal(&events);
+        let events = self.keep_goal(events);
         state.writer.emit(events);
         self.release_goal(state)
     }
@@ -845,8 +844,11 @@ impl Run {
             .map(|(_, pending)| pending)
             .collect();
         let mut events = Vec::new();
-        for request in pending {
-            events.extend(self.turn.cancel_events(&request));
+        // The release of a dead session expires its requests.
+        if !end.lost {
+            for request in pending {
+                events.extend(self.turn.cancel_events(&request));
+            }
         }
         if !state.finished && !end.lost {
             events.extend(self.finish_turn(&mut state, &end));

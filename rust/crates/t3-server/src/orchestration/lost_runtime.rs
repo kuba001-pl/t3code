@@ -12,6 +12,7 @@ use super::background_note::{
 };
 use super::delegation::{payloads, subagents};
 use super::engine::Refusal;
+use super::force_stop::SubagentEnding;
 use super::sink::{Effect, Event, read_payload};
 use super::str_field;
 
@@ -90,6 +91,11 @@ pub fn run_events(connection: &Connection, run: &Value, now: &str) -> Result<Vec
             )
             .run(str_field(value, "runId").or(Some(run_id)))
             .node(node)
+            .driver(if kind == "subagent.updated" {
+                str_field(value, "driver")
+            } else {
+                None
+            })
             .instance(instance),
         );
     };
@@ -146,6 +152,41 @@ pub fn run_events(connection: &Connection, run: &Value, now: &str) -> Result<Vec
     Ok(events)
 }
 
+/// `endWorkLostAfterRootRun`: what completed runs of a dead session still had running.
+pub fn settled_run_events(
+    connection: &Connection,
+    thread_ids: &[String],
+    provider_session_id: &str,
+    now: &str,
+) -> Result<Vec<Event>, Refusal> {
+    let mut events = Vec::new();
+    for thread_id in thread_ids {
+        let owned: HashSet<String> = super::thread::provider_threads(connection, thread_id)
+            .map_err(sql)?
+            .iter()
+            .filter(|thread| str_field(thread, "providerSessionId") == Some(provider_session_id))
+            .filter_map(|thread| str_field(thread, "id").map(str::to_owned))
+            .collect();
+        for run in payloads(
+            connection,
+            "SELECT payload_json FROM orchestration_v2_projection_runs AS run
+             WHERE thread_id = ?1 AND status = 'completed'
+               AND EXISTS (
+                 SELECT 1 FROM orchestration_v2_projection_turn_items AS item
+                 WHERE item.run_id = run.run_id AND item.status IN ('pending', 'running', 'waiting')
+                   AND item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+               )
+             ORDER BY json_extract(payload_json, '$.ordinal')",
+            thread_id,
+        )? {
+            if str_field(&run, "providerThreadId").is_some_and(|id| owned.contains(id)) {
+                events.extend(run_events(connection, &run, now)?);
+            }
+        }
+    }
+    Ok(events)
+}
+
 /// `backgroundTasksEndWithProcess`. OpenCode's work runs in a server that can outlive the session,
 /// and ACP agents do not say.
 fn ends_with_process(driver: &str) -> bool {
@@ -180,12 +221,7 @@ pub fn released(
         } else {
             Vec::new()
         };
-        for thread in payloads(
-            connection,
-            "SELECT payload_json FROM orchestration_v2_projection_provider_threads
-             WHERE thread_id = ?1",
-            thread_id,
-        )? {
+        for thread in super::thread::provider_threads(connection, thread_id).map_err(sql)? {
             if str_field(&thread, "providerSessionId") != Some(provider_session_id)
                 || !ends_with_process(str_field(&thread, "driver").unwrap_or_default())
             {
@@ -325,32 +361,13 @@ pub fn released_events(
         {
             continue;
         }
-        let mut ending = Vec::new();
-        super::force_stop::end_native_subagents(
-            connection,
-            &mut ending,
-            vec![id.to_owned()],
-            &now,
-        )?;
-        if let Some(item) = shown {
-            let own = ending
-                .iter()
-                .take_while(|event| event.payload["id"] == id)
-                .count();
-            ending.insert(
-                own,
-                Event::new(
-                    thread_id,
-                    "turn-item.updated",
-                    &now,
-                    ended(item, "interrupted", &now),
-                )
-                .run(str_field(subagent, "runId"))
-                .node(Some(id))
-                .instance(str_field(subagent, "providerInstanceId")),
-            );
+        let mut ending = SubagentEnding::new(connection, "interrupted", &now, &events);
+        ending.subagent(subagent, shown)?;
+        if let Some(child) = str_field(subagent, "childThreadId") {
+            ending.runless_turns(child, str_field(subagent, "providerInstanceId"))?;
         }
-        events.extend(ending);
+        let mut ended = ending.events;
+        events.append(&mut ended);
     }
     let (note, effects) = lost_work_note(connection, released, &events)?;
     events.extend(note);

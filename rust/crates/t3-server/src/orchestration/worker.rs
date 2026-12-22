@@ -270,6 +270,14 @@ pub fn reconcile(
                WHERE status = 'active' AND thread_id IS NOT NULL
              UNION SELECT thread_id FROM orchestration_v2_projection_provider_sessions
                WHERE status IN ('starting', 'ready', 'running') AND thread_id IS NOT NULL
+             UNION SELECT thread_id FROM orchestration_v2_projection_subagents
+               WHERE origin = 'provider_native' AND status IN ('pending', 'running', 'waiting')
+             UNION SELECT subagent.child_thread_id
+               FROM orchestration_v2_projection_subagents AS subagent
+               JOIN orchestration_v2_projection_nodes AS node
+                 ON node.thread_id = subagent.child_thread_id
+               WHERE node.status IN ('pending', 'running', 'waiting')
+                 AND node.run_id IS NULL AND node.kind = 'root_turn'
              UNION SELECT item.thread_id FROM orchestration_v2_projection_turn_items AS item
                WHERE item.type IN ('command_execution', 'dynamic_tool', 'subagent')
                  AND item.status IN ('pending', 'running', 'waiting')
@@ -578,6 +586,10 @@ pub fn reconcile(
             );
         }
         events.extend(lost.cancel_stale_items(connection, &thread_id, &cut_runs, &now)?);
+        // No provider process survives the server, so nothing else can end these.
+        events.extend(orphaned_subagent_events(
+            connection, &thread_id, &events, &now,
+        )?);
         for mut provider_thread in payloads(
             "SELECT payload_json FROM orchestration_v2_projection_provider_threads
              WHERE thread_id = ?1 AND (status = 'active'
@@ -633,12 +645,54 @@ pub fn reconcile(
     Ok(out)
 }
 
+fn orphaned_subagent_events(
+    connection: &Connection,
+    thread_id: &str,
+    emitted: &[Event],
+    now: &str,
+) -> rusqlite::Result<Vec<Event>> {
+    let failed =
+        |refusal: super::engine::Refusal| rusqlite::Error::ToSqlConversionFailure(refusal.0.into());
+    let mut ending = super::force_stop::SubagentEnding::new(connection, "cancelled", now, emitted);
+    for subagent in super::delegation::subagents(connection, thread_id)
+        .map_err(failed)?
+        .iter()
+        .filter(|subagent| subagent["origin"] == "provider_native")
+    {
+        let id = str_field(subagent, "id").unwrap_or_default();
+        let item: Option<String> = connection
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1 AND type = 'subagent'
+                   AND status IN ('pending', 'running', 'waiting')
+                   AND json_extract(payload_json, '$.subagentId') = ?2
+                 LIMIT 1",
+                params![thread_id, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let item = item.as_deref().map(parse_payload).transpose()?;
+        ending.subagent(subagent, item.as_ref()).map_err(failed)?;
+    }
+    let thread = super::sink::read_payload(
+        connection,
+        "orchestration_v2_projection_threads",
+        "thread_id",
+        thread_id,
+    )?;
+    let instance = thread
+        .as_ref()
+        .and_then(|thread| str_field(thread, "providerInstanceId"));
+    ending.runless_turns(thread_id, instance).map_err(failed)?;
+    Ok(ending.events.into_iter().map(Event::cleanup).collect())
+}
+
 /// `ProviderSessionManager.shutdown`: each live session's release records it stopped for every
 /// thread attached to it (`writeReleasedSessionEvents`, reason `server_shutdown`), from the
 /// session as the process held it (its last recorded state), then cancels the approvals it was
 /// waiting on (`writeReleasedRuntimeRequestEvents`; questions stay for the reconcile).
 pub fn shutdown_session_events(connection: &Connection) -> rusqlite::Result<Vec<Event>> {
-    release_session_events(connection, None, false)
+    release_session_events(connection, None, Release::ServerShutdown)
 }
 
 /// The release records of the given live sessions (`releaseEntry`, reason `manual_shutdown`):
@@ -647,7 +701,7 @@ pub fn manual_release_events(
     connection: &Connection,
     session_ids: &[String],
 ) -> rusqlite::Result<Vec<Event>> {
-    release_session_events(connection, Some(session_ids), true)
+    release_session_events(connection, Some(session_ids), Release::Closed)
 }
 
 fn released_work_events(
@@ -669,7 +723,7 @@ fn released_work_events(
 fn release_session_events(
     connection: &Connection,
     only: Option<&[String]>,
-    include_questions: bool,
+    release: Release,
 ) -> rusqlite::Result<Vec<Event>> {
     let now = now_iso();
     let mut statement = connection.prepare(
@@ -731,7 +785,7 @@ fn release_session_events(
             &session_id,
             driver.as_deref(),
             &now,
-            include_questions,
+            release,
         )?);
         if only.is_some() {
             events.extend(released_work_events(connection, thread, &session_id, &now)?);
@@ -759,18 +813,30 @@ fn question_item(
     text.map(|text| parse_payload(&text)).transpose()
 }
 
-/// `writeReleasedRuntimeRequestEvents` for a manual or server shutdown: the session's pending
-/// live approvals (and, outside a server shutdown, questions) are cancelled with their nodes and
-/// cards.
-fn released_request_events(
+/// Why a session went away, as `writeReleasedRuntimeRequestEvents` tells them apart.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Release {
+    ServerShutdown,
+    Closed,
+    Failed,
+}
+
+/// `writeReleasedRuntimeRequestEvents`: the session's pending live requests end with their nodes
+/// and cards. A server shutdown leaves questions to the reconcile.
+pub fn released_request_events(
     connection: &Connection,
     thread: &str,
     session_id: &str,
     driver: Option<&str>,
     now: &str,
-    include_questions: bool,
+    release: Release,
 ) -> rusqlite::Result<Vec<Event>> {
-    const REASON: &str = "Provider session was closed before this runtime request was resolved.";
+    let (status, row_status, how) = match release {
+        Release::Failed => ("expired", "failed", "failed"),
+        Release::ServerShutdown | Release::Closed => ("cancelled", "cancelled", "was closed"),
+    };
+    let reason = format!("Provider session {how} before this runtime request was resolved.");
+    let include_questions = release != Release::ServerShutdown;
     let mut statement = connection.prepare(
         "SELECT payload_json FROM orchestration_v2_projection_runtime_requests
          WHERE thread_id = ?1 AND status = 'pending' AND (?3 OR kind != 'user_input')
@@ -788,8 +854,8 @@ fn released_request_events(
         let mut request = parse_payload(&request)?;
         let request_id = str_field(&request, "id").unwrap_or_default().to_owned();
         let node_id = str_field(&request, "nodeId").unwrap_or_default().to_owned();
-        request["status"] = json!("cancelled");
-        request["responseCapability"] = json!({"type": "not_resumable", "reason": REASON});
+        request["status"] = json!(status);
+        request["responseCapability"] = json!({"type": "not_resumable", "reason": reason});
         request["resolvedAt"] = json!(now);
         events.push(
             Event::new(thread, "runtime-request.updated", now, request)
@@ -804,7 +870,7 @@ fn released_request_events(
         )?;
         if let Some(mut node) = node {
             let run = str_field(&node, "runId").map(str::to_owned);
-            node["status"] = json!("cancelled");
+            node["status"] = json!(row_status);
             node["completedAt"] = json!(now);
             events.push(
                 Event::new(thread, "node.updated", now, node)
@@ -827,7 +893,7 @@ fn released_request_events(
             let mut item = parse_payload(&item)?;
             let run = str_field(&item, "runId").map(str::to_owned);
             let node = str_field(&item, "nodeId").map(str::to_owned);
-            item["status"] = json!("cancelled");
+            item["status"] = json!(row_status);
             item["completedAt"] = json!(now);
             item["updatedAt"] = json!(now);
             events.push(

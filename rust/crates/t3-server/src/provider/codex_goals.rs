@@ -48,6 +48,8 @@ struct ThreadGoal {
     orphan: Option<Orphan>,
     /// The provider thread as last recorded, once this session ran a turn on it.
     record: Option<(String, Value)>,
+    /// The record its run started with.
+    run_record: Option<(String, Value)>,
 }
 
 struct Activation {
@@ -172,8 +174,31 @@ impl Goals {
 
     /// `rememberRootProviderThread`.
     pub(super) fn remember(&self, native: &str, thread_id: &str, record: &Value) {
+        let mut record = record.clone();
+        for (key, empty) in [
+            ("nativeMetadata", Value::Null),
+            ("pendingBackgroundTasks", json!([])),
+        ] {
+            if record.get(key).is_none() {
+                record[key] = empty;
+            }
+        }
         self.with(native, |goal| {
-            goal.record = Some((thread_id.to_owned(), record.clone()));
+            goal.record = Some((thread_id.to_owned(), record));
+        });
+    }
+
+    /// `remember`, for the thread a run starts with; each of its turns shows the goal again.
+    pub(super) fn begin_run(&self, native: &str, thread_id: &str, record: &Value) {
+        self.remember(native, thread_id, record);
+        self.with(native, |goal| goal.run_record = goal.record.clone());
+    }
+
+    pub(super) fn begin_turn(&self, native: &str) {
+        self.with(native, |goal| {
+            if goal.run_record.is_some() {
+                goal.record = goal.run_record.clone();
+            }
         });
     }
 
