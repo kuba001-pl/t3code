@@ -404,7 +404,7 @@ impl Workspace {
                 }
                 if let Some(view) = &this.workflows {
                     view.update(cx, |view, cx| {
-                        view.open_run_on(event.0, event.1.clone(), cx)
+                        view.open_run_on(event.0, event.1.clone(), cx);
                     });
                 }
             },
@@ -953,7 +953,7 @@ impl Workspace {
                     .update(cx, |panel, cx| panel.open_subagent(&event, cx));
             }
             Request::Subagents => self.right_panel.update(cx, |panel, cx| {
-                panel.open(crate::right_panel::Surface::Subagents, cx)
+                panel.open(crate::right_panel::Surface::Subagents, cx);
             }),
             Request::Automations(task) => {
                 self.open_settings("/settings/scheduled-tasks", window, cx);

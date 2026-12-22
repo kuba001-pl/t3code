@@ -443,8 +443,11 @@ struct Saves {
     pending: usize,
     saved: Vec<String>,
     failed: Vec<String>,
-    done: Option<Box<dyn FnOnce(bool, &mut gpui_kit::App)>>,
+    done: Option<SavesDone>,
 }
+
+/// Told whether every machine took the change.
+type SavesDone = Box<dyn FnOnce(bool, &mut gpui_kit::App)>;
 
 impl Saves {
     fn settle(&mut self, label: String, error: Option<String>, cx: &mut gpui_kit::App) {

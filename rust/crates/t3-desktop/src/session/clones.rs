@@ -134,11 +134,11 @@ impl Session {
         let (pump, mut batches) = bridge::pump(feed);
         let task = cx.spawn(async move |this, cx| {
             while let Some(batch) = batches.recv().await {
-                let lists = batch.into_iter().filter_map(|event| match event {
+                let mut lists = batch.into_iter().filter_map(|event| match event {
                     Ok(StreamEvent::Item(list)) => Some(list),
                     _ => None,
                 });
-                let Some(clones) = lists.last() else {
+                let Some(clones) = lists.next_back() else {
                     continue;
                 };
                 let applied = this.update(cx, |this, cx| {

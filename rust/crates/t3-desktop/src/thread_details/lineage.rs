@@ -288,7 +288,7 @@ impl ThreadDetails {
         let fork = detail.filter(|detail| {
             detail.thread.lineage.relationship_to_parent.as_deref() == Some("fork")
         });
-        let merge = fork.map(|detail| merge_run(&detail.runs).map(|run| run.id.to_string()));
+        let merge = fork.map(|detail| merge_run(&detail.runs).map(|run| run.id.clone()));
         let detach = detail.is_some_and(can_detach);
         let delegated = detail.and_then(|detail| detail.thread.extra.get("delegatedFrom"));
         let delegated = delegated.filter(|from| from.is_object()).cloned();

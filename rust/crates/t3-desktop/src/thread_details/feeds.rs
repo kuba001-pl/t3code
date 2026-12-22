@@ -192,7 +192,7 @@ impl ThreadDetails {
                             .min_w_0()
                             .gap(px(2.))
                             .line_height(px(16.))
-                            .when(pid.is_some(), |text| text.pr_6())
+                            .when(pid.is_some(), Styled::pr_6)
                             .child(
                                 div()
                                     .truncate()

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui_kit::{AppContext, Context, Task};
+use gpui_kit::{AppContext, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use t3_client::t3_protocol::config::ServerConfigEvent;
@@ -131,8 +131,10 @@ impl Session {
         link.keep = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(WRITE_DELAY).await;
             let kept = this.update(cx, |this, _| {
-                if let Some(link) = this.links.get_mut(&key) {
-                    link.keep.take().map(Task::detach);
+                if let Some(link) = this.links.get_mut(&key)
+                    && let Some(this_task) = link.keep.take()
+                {
+                    this_task.detach();
                 }
                 this.kept(key)
             });

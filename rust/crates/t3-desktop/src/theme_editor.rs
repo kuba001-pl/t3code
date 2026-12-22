@@ -1439,7 +1439,7 @@ impl ThemeEditor {
                 })
                 .when(locked, |toggle| toggle.opacity(0.64))
                 .child(label)
-                .when_some(lock, |toggle, reason| toggle.tip(reason))
+                .when_some(lock, Tipped::tip)
                 .when(!locked, |toggle| {
                     toggle
                         .cursor_pointer()

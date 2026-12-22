@@ -254,7 +254,7 @@ impl Graph {
                     let reachable = matches!(
                         &edge.kind,
                         EdgeKind::Link { health: Health::Reachable { .. }, link }
-                            if link.access == Access::FullAccess
+                            if link.access == Access::Full
                     );
                     let manages = matches!(
                         self.nodes[edge.from].kind,

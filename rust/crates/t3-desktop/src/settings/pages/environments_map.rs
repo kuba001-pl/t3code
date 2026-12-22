@@ -246,7 +246,7 @@ fn access_stroke(access: Access) -> (f32, f32) {
         Access::ApprovalRequired => (1.75, 0.5),
         Access::AutoAcceptEdits => (2.25, 0.62),
         Access::Auto => (2.75, 0.76),
-        Access::FullAccess => (3.5, 0.9),
+        Access::Full => (3.5, 0.9),
     }
 }
 

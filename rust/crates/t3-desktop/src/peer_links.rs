@@ -10,7 +10,8 @@ pub enum Access {
     ApprovalRequired,
     AutoAcceptEdits,
     Auto,
-    FullAccess,
+    #[serde(rename = "full-access")]
+    Full,
 }
 
 impl Access {
@@ -19,7 +20,7 @@ impl Access {
         Self::ApprovalRequired,
         Self::AutoAcceptEdits,
         Self::Auto,
-        Self::FullAccess,
+        Self::Full,
     ];
 
     pub fn value(self) -> &'static str {
@@ -28,7 +29,7 @@ impl Access {
             Self::ApprovalRequired => "approval-required",
             Self::AutoAcceptEdits => "auto-accept-edits",
             Self::Auto => "auto",
-            Self::FullAccess => "full-access",
+            Self::Full => "full-access",
         }
     }
 
@@ -59,7 +60,7 @@ impl Access {
                 "Supported providers approve routine actions; others still ask.",
                 "shield-check",
             ),
-            Self::FullAccess => (
+            Self::Full => (
                 "Full access",
                 "Allow commands and edits without prompts.",
                 "shield-off",

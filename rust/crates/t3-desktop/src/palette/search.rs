@@ -317,7 +317,8 @@ fn find_joined(field: &Field, token: &[char]) -> Option<Hit> {
                 if word.starts_with(rest) {
                     runs.push(at..at + rest.len());
                     rest = &[];
-                } else if let Some(after) = rest.strip_prefix(word) {
+                } else {
+                    let after = rest.strip_prefix(word)?;
                     runs.push(at..end);
                     rest = after;
                     at = end;
@@ -331,8 +332,6 @@ fn find_joined(field: &Field, token: &[char]) -> Option<Hit> {
                             at += 1;
                         }
                     }
-                } else {
-                    return None;
                 }
             }
             let (last, before) = runs.split_last()?;
@@ -543,7 +542,7 @@ fn match_exact(query: &Query, fields: &[Weighted]) -> Option<FieldsMatch> {
             ranges.push(field.source(&range));
         }
     }
-    (best > 0.).then(|| FieldsMatch {
+    (best > 0.).then_some(FieldsMatch {
         quality: best + bonus,
         whole_words: best >= WHOLE_WORD,
         strong: true,

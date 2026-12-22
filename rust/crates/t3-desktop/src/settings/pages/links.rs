@@ -519,7 +519,7 @@ fn targets(view: &SettingsView, source: ServerKey, cx: &gpui_kit::App) -> Vec<Ta
         };
         for link in links {
             let usable = link.environment_id != source_id
-                && link.access == Access::FullAccess
+                && link.access == Access::Full
                 && matches!(link.health(now), Health::Reachable { .. });
             if !usable {
                 continue;
@@ -880,7 +880,7 @@ fn resolve(view: &SettingsView, dialog: &Dialog, form: &One, cx: &gpui_kit::App)
         let via = host.machine(*via);
         // The machine holding the link refuses a level this app's session there does not hold.
         let allowed = match dialog.access {
-            Access::FullAccess => {
+            Access::Full => {
                 granted(view, via, "settings:write", cx) == Some(true)
                     && granted(view, via, "source-control:write", cx) == Some(true)
             }
@@ -1457,7 +1457,7 @@ impl Linker {
         });
         answer.await.map_err(|failure| {
             // Only the linking machine's own error passes on: any other may carry the request.
-            let error = match failure.error {
+            let error = match failure.error.map(|error| *error) {
                 Some(RpcError::Other(error)) if error["_tag"] == "PeerLinkError" => error,
                 _ => {
                     return Failed {

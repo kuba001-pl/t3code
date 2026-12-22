@@ -222,7 +222,7 @@ pub struct OpenAddProject;
 /// Why a unary call failed, with the server's own error when it sent one.
 pub struct CallFailure {
     pub message: String,
-    pub error: Option<RpcError>,
+    pub error: Option<Box<RpcError>>,
 }
 
 /// Opens settings on a page path (`/settings/...`), from the sidebar footer and the palette.
@@ -1788,7 +1788,7 @@ impl Session {
                         return Err(CallFailure {
                             message: error.to_string(),
                             error: match error {
-                                CallError::Failed(error) => Some(*error),
+                                CallError::Failed(error) => Some(error),
                                 _ => None,
                             },
                         });

@@ -746,7 +746,7 @@ fn two_lines(
                 .text_color(theme.muted_foreground)
                 .child(detail)
         }))
-        .when_some(detail, |lines, detail| lines.tip(detail))
+        .when_some(detail, Tipped::tip)
 }
 
 fn progress_row(progress: &Progress, theme: &Theme) -> AnyElement {

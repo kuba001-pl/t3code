@@ -25,8 +25,7 @@ fn steps(detail: &ThreadDetail) -> Option<&Vec<Value>> {
         .filter(|plan| plan["kind"] == "todo_list" && plan["status"] != "superseded")
         .max_by_key(|plan| {
             let run = plan["runId"].as_str();
-            run.and_then(|run| ordinals.get(run))
-                .map(|ordinal| *ordinal)
+            run.and_then(|run| ordinals.get(run)).copied()
         })?;
     latest["steps"].as_array().filter(|steps| !steps.is_empty())
 }

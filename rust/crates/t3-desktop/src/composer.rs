@@ -168,8 +168,7 @@ impl Composer {
                     cx.notify();
                 }),
                 cx.observe(&thread, |this, _, cx| {
-                    this.session
-                        .update(cx, |session, cx| session.settle_picks(cx));
+                    this.session.update(cx, Session::settle_picks);
                     cx.notify();
                 }),
                 {
@@ -1614,7 +1613,7 @@ impl Composer {
                 .tip("Hide this server's threads. Switch it on again in Environments.")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.session.update(cx, |session, cx| {
-                        session.set_machine_enabled(key, false, cx)
+                        session.set_machine_enabled(key, false, cx);
                     });
                 }))
         });
@@ -2625,7 +2624,7 @@ impl Render for Composer {
                 .when(has_text && can_send, |button| {
                     button.cursor_pointer().hover(move |style| style.bg(hover))
                 })
-                .when_some(blocked, |button, reason| button.tip(reason))
+                .when_some(blocked, Tipped::tip)
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                 .into_any_element()
         };
