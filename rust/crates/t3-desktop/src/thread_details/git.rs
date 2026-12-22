@@ -17,6 +17,7 @@ use super::{Menu, Request, ThreadDetails, rows};
 use crate::bridge::{self, Pump};
 use crate::diff::view::{addition_foreground, compact_count, deletion_foreground};
 use crate::menu;
+use crate::session::request;
 use crate::theme::Theme;
 use crate::toast::{Kind, Toast};
 use crate::ui::{host_mark, icon, tip};
@@ -339,9 +340,7 @@ impl ThreadDetails {
     /// `vcs.refreshStatus`; the answer comes on the status stream.
     fn refresh_status(&self, folder: &str, cx: &mut Context<Self>) {
         let input = json!({"cwd": folder, "omitResult": true});
-        self.session.update(cx, |session, cx| {
-            session.rpc("vcs.refreshStatus", input, cx, |_, _, _| {});
-        });
+        request(&self.session, "vcs.refreshStatus", input, cx, |_, _, _| {});
     }
 
     fn pull(&mut self, cx: &mut Context<Self>) {
@@ -360,28 +359,24 @@ impl ThreadDetails {
         };
         self.runner.running.insert(folder.clone(), progress);
         cx.notify();
-        let this = cx.weak_entity();
-        self.session.update(cx, |session, cx| {
-            session.rpc("vcs.pull", json!({"cwd": folder}), cx, move |_, result, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.runner.running.remove(&folder);
-                    this.refresh_status(&folder, cx);
-                    cx.notify();
-                    let reply = match result {
-                        Ok(reply) => reply,
-                        Err(error) => return failed("Pull failed", error, cx),
-                    };
-                    let branch = reply["refName"].as_str().unwrap_or_default();
-                    let (title, detail) = if reply["status"] == "pulled" {
-                        let from = reply["upstreamRef"].as_str().unwrap_or("upstream");
-                        ("Pulled", format!("Updated {branch} from {from}"))
-                    } else {
-                        let detail = format!("{branch} is already synchronized.");
-                        ("Already up to date", detail)
-                    };
-                    this.succeed(folder, title.into(), Some(detail), cx);
-                });
-            });
+        let input = json!({"cwd": folder});
+        request(&self.session, "vcs.pull", input, cx, move |this: &mut Self, result, cx| {
+            this.runner.running.remove(&folder);
+            this.refresh_status(&folder, cx);
+            cx.notify();
+            let reply = match result {
+                Ok(reply) => reply,
+                Err(error) => return failed("Pull failed", error, cx),
+            };
+            let branch = reply["refName"].as_str().unwrap_or_default();
+            let (title, detail) = if reply["status"] == "pulled" {
+                let from = reply["upstreamRef"].as_str().unwrap_or("upstream");
+                ("Pulled", format!("Updated {branch} from {from}"))
+            } else {
+                let detail = format!("{branch} is already synchronized.");
+                ("Already up to date", detail)
+            };
+            this.succeed(folder, title.into(), Some(detail), cx);
         });
     }
 
@@ -393,18 +388,14 @@ impl ThreadDetails {
             return;
         }
         cx.notify();
-        let this = cx.weak_entity();
-        self.session.update(cx, |session, cx| {
-            session.rpc("vcs.init", json!({"cwd": folder}), cx, move |_, result, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.runner.initializing.remove(&folder);
-                    this.refresh_status(&folder, cx);
-                    cx.notify();
-                });
-                if let Err(error) = result {
-                    failed("Git initialization failed", error, cx);
-                }
-            });
+        let input = json!({"cwd": folder});
+        request(&self.session, "vcs.init", input, cx, move |this: &mut Self, result, cx| {
+            this.runner.initializing.remove(&folder);
+            this.refresh_status(&folder, cx);
+            cx.notify();
+            if let Err(error) = result {
+                failed("Git initialization failed", error, cx);
+            }
         });
     }
 
@@ -440,21 +431,17 @@ impl ThreadDetails {
             "metadataOnly": true,
             "sourceKind": "branch-range",
         });
-        let this = cx.weak_entity();
-        self.session.update(cx, |session, cx| {
-            session.rpc("review.getDiffPreview", input, cx, move |_, result, cx| {
-                let source = result.ok().and_then(|preview| {
-                    let sources = preview["sources"].as_array()?;
-                    let found = sources.iter().find(|s| s["kind"] == "branch-range")?;
-                    Some(found.clone())
-                });
-                let _ = this.update(cx, |this, cx| {
-                    if this.preview_for == key {
-                        this.preview = source.map(|source| (folder, source));
-                        cx.notify();
-                    }
-                });
+        let method = "review.getDiffPreview";
+        request(&self.session, method, input, cx, move |this: &mut Self, result, cx| {
+            if this.preview_for != key {
+                return;
+            }
+            this.preview = result.ok().and_then(|preview| {
+                let sources = preview["sources"].as_array()?;
+                let found = sources.iter().find(|s| s["kind"] == "branch-range")?;
+                Some((folder, found.clone()))
             });
+            cx.notify();
         });
     }
 

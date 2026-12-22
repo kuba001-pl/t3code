@@ -20,13 +20,15 @@ use crate::device_panel::{Device, DevicePanel, DevicePanelEvent};
 use crate::diff::DiffPanel;
 use crate::files::{FilesEvent, FilesPanel, Target};
 use crate::issues::IssuesView;
+use crate::linked_items::{LinkedItems, LinkedItemsEvent};
 use crate::pr_detail::{PrDetail, PrRef};
 use crate::session::side_chat::{OpenSideChat, SideChatDeleted};
 use crate::session::{Selection, Session};
 use crate::settings::widgets::kbd;
 use crate::side_chat::{SideChatEvent, SideChatPane};
 use crate::terminal::drawer::{PanelChange, TerminalDrawer};
-use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
+use crate::subagents::{Intent, OpenSubagent, Subagents, opens_in_panel};
+use crate::theme::{INFO, RADIUS, TOPBAR_HEIGHT, Theme};
 use crate::ui::{icon, popup, theme, tip};
 
 /// `PREVIEW_PANEL_DEFAULT_WIDTH` / `_MIN_WIDTH` / `_MAX_WIDTH_FRACTION` / `SIBLING_COLUMN_MIN_WIDTH`.
@@ -55,8 +57,11 @@ pub enum Surface {
     Issue(SharedString),
     /// A sent file (`attachment:<id>`).
     Attachment(SharedString),
-    /// A side chat (`thread:<id>`).
+    /// A side chat or a subagent (`thread:<id>`).
     Thread(SharedString),
+    /// The thread's linked issues and pull requests (`pull-requests`).
+    LinkedItems,
+    Subagents,
 }
 
 impl Surface {
@@ -67,6 +72,8 @@ impl Surface {
             Surface::Device => "device",
             Surface::Terminal(id) => id,
             Surface::Files => "files",
+            Surface::LinkedItems => "pull-requests",
+            Surface::Subagents => "subagents",
             Surface::File(id)
             | Surface::PullRequest(id)
             | Surface::Issue(id)
@@ -189,6 +196,8 @@ impl Surface {
             "diff" => Some(Surface::Diff),
             "device" => Some(Surface::Device),
             "files" => Some(Surface::Files),
+            "pull-requests" => Some(Surface::LinkedItems),
+            "subagents" => Some(Surface::Subagents),
             _ if id.starts_with("file:") => Some(Surface::File(id.to_owned().into())),
             _ if id.starts_with("thread:") => Some(Surface::Thread(id.to_owned().into())),
             _ if id.starts_with("terminal:") => Some(Surface::Terminal(id.to_owned().into())),
@@ -213,6 +222,8 @@ enum Launch {
     Device,
     Terminal,
     PullRequest,
+    LinkedItems,
+    Subagents,
     SideChat,
 }
 
@@ -278,7 +289,7 @@ const ACTIONS: [Action; 9] = [
         label: "Linked items",
         icon: "link",
         shortcut: "L",
-        surface: None,
+        surface: Some(Launch::LinkedItems),
         reason: "No linked items available.",
     },
     Action {
@@ -292,7 +303,7 @@ const ACTIONS: [Action; 9] = [
         label: "Subagents",
         icon: "bot",
         shortcut: "A",
-        surface: None,
+        surface: Some(Launch::Subagents),
         reason: "No subagents in this thread yet.",
     },
     Action {
@@ -330,6 +341,14 @@ pub struct RightPanel {
     issues: HashMap<(String, SharedString), Entity<IssuesView>>,
     /// Sent files' previews, by thread and surface id.
     attachments: HashMap<(String, SharedString), Entity<FilePreview>>,
+    /// The Linked items and Subagents tabs' panels for the open thread, made when first shown.
+    linked_items: Option<Entity<LinkedItems>>,
+    subagents: Option<Entity<Subagents>>,
+    /// The open tab menu and its tab.
+    menu: Option<(MenuState, Surface)>,
+    /// Shift-clicked tabs: from the active one to this one.
+    selected_to: Option<Surface>,
+    menu_focus: FocusHandle,
     /// The side chat on screen; a hidden one holds no subscription.
     side_chat: Option<(ThreadId, Entity<SideChatPane>)>,
     /// The side chat's composer takes the focus once it is drawn.
@@ -370,6 +389,8 @@ pub enum RightPanelEvent {
     SetupDevices,
     /// A reference for the end of the thread's draft.
     AddToChat(String),
+    /// Open the "Link pull request" dialog.
+    LinkPullRequest(ThreadId),
 }
 
 impl gpui_kit::EventEmitter<RightPanelEvent> for RightPanel {}
@@ -505,6 +526,11 @@ impl RightPanel {
             pull_requests: HashMap::new(),
             issues: HashMap::new(),
             attachments: HashMap::new(),
+            linked_items: None,
+            subagents: None,
+            menu: None,
+            selected_to: None,
+            menu_focus: cx.focus_handle(),
             side_chat: None,
             focus_side_chat: false,
         }
@@ -750,6 +776,7 @@ impl RightPanel {
             .and_then(Surface::thread_id);
         self.side_chat
             .take_if(|(thread, _)| side_chat.as_ref() != Some(thread));
+        self.sync_lists(open.then_some(active.as_ref()).flatten(), cx);
         let target = active.filter(|_| open).and_then(|active| {
             let trail = self
                 .state(cx)
@@ -946,6 +973,8 @@ impl RightPanel {
                     self.open_pull_request(&reference, cx);
                 }
             }
+            Launch::LinkedItems => self.open(Surface::LinkedItems, cx),
+            Launch::Subagents => self.open(Surface::Subagents, cx),
             // Its tab opens once the fork is there.
             Launch::SideChat => {
                 self.add_menu_open = false;
@@ -1118,6 +1147,10 @@ impl RightPanel {
             Some(Launch::Files) => self.files.read(cx).workspace(cx).is_some(),
             Some(Launch::Terminal) => self.terminal.read(cx).available(cx),
             Some(Launch::PullRequest) => self.thread_pull_request(cx).is_some(),
+            Some(Launch::LinkedItems) => {
+                matches!(self.session.read(cx).selection, Selection::Thread(_))
+            }
+            Some(Launch::Subagents) => self.has_subagents(cx),
             Some(Launch::SideChat) => self.session.read(cx).side_chat_blocked(cx).is_none(),
             None => false,
         }
@@ -1152,6 +1185,11 @@ impl RightPanel {
         let (glyph, title): (&str, SharedString) = match &surface {
             Surface::Diff => ("file-diff", "Diff".into()),
             Surface::Files => ("files", "Files".into()),
+            Surface::LinkedItems => ("link-2", "Linked items".into()),
+            Surface::Subagents => {
+                dot = self.subagents_dot(theme, cx);
+                ("bot", "Subagents".into())
+            }
             Surface::File(_) => {
                 let path = surface.file_path().unwrap_or_default();
                 let (glyph, light, dark) = crate::file_icons::file_icon(path);
@@ -1173,15 +1211,21 @@ impl RightPanel {
                 // `sideChatTabState`; what waits on the user is `--info`.
                 dot = chat.and_then(|chat| match ThreadIndicator::of(chat) {
                     ThreadIndicator::Approval | ThreadIndicator::Input => {
-                        Some(gpui_kit::rgb(0x2b_7f_ff).into())
+                        Some(gpui_kit::rgb(INFO).into())
                     }
                     ThreadIndicator::Preparing | ThreadIndicator::Working => {
                         Some(theme.muted_foreground)
                     }
                     _ => None,
                 });
-                let title = chat.map_or_else(|| "Side chat".into(), |chat| chat.title.clone());
-                ("messages-square", title.into())
+                match chat {
+                    Some(chat) if !chat.is_side_chat() => (
+                        "bot",
+                        crate::subagents::logic::display_title(&chat.title).into(),
+                    ),
+                    Some(chat) => ("messages-square", chat.title.clone().into()),
+                    None => ("messages-square", "Side chat".into()),
+                }
             }
             Surface::Device => (
                 self.device.read(cx).platform_icon(cx),
@@ -1695,6 +1739,14 @@ impl Render for RightPanel {
             Some(surface @ Surface::Thread(_)) => surface.thread_id().map_or_else(
                 || div().into_any_element(),
                 |thread| self.side_chat_pane(thread, window, cx).into_any_element(),
+            ),
+            Some(Surface::LinkedItems) => self.linked_items.clone().map_or_else(
+                || div().into_any_element(),
+                IntoElement::into_any_element,
+            ),
+            Some(Surface::Subagents) => self.subagents.clone().map_or_else(
+                || div().into_any_element(),
+                IntoElement::into_any_element,
             ),
             Some(Surface::Diff) => self.diff.clone().into_any_element(),
             Some(Surface::Device) => self.device.clone().into_any_element(),

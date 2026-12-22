@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{Menu, Request, ThreadDetails, rows};
 use crate::menu;
-use crate::session::Session;
+use crate::session::{Session, request};
 use crate::settings::store;
 use crate::theme::Theme;
 use crate::ui::{icon, tip};
@@ -177,28 +177,22 @@ impl ThreadDetails {
         let Some(folder) = self.session.read(cx).workspace_folder() else {
             return;
         };
-        let this = cx.weak_entity();
         let input = json!({"cwd": folder, "relativePath": "t3.json"});
-        self.session.update(cx, |session, cx| {
-            session.rpc("projects.readFile", input, cx, move |_, result, cx| {
-                let scripts = result
-                    .ok()
-                    .filter(|file| !flag(file, "truncated"))
-                    .and_then(|file| {
-                        serde_json::from_str::<Value>(file["contents"].as_str()?).ok()
-                    })
-                    .and_then(|file| file["scripts"].as_array().cloned())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|script| script["name"].is_string() && script["command"].is_string())
-                    .collect();
-                let _ = this.update(cx, |this, cx| {
-                    if this.file_scripts.get(&folder) != Some(&scripts) {
-                        this.file_scripts.insert(folder, scripts);
-                        cx.notify();
-                    }
-                });
-            });
+        let method = "projects.readFile";
+        request(&self.session, method, input, cx, move |this: &mut Self, result, cx| {
+            let scripts = result
+                .ok()
+                .filter(|file| !flag(file, "truncated"))
+                .and_then(|file| serde_json::from_str::<Value>(file["contents"].as_str()?).ok())
+                .and_then(|file| file["scripts"].as_array().cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|script| script["name"].is_string() && script["command"].is_string())
+                .collect();
+            if this.file_scripts.get(&folder) != Some(&scripts) {
+                this.file_scripts.insert(folder, scripts);
+                cx.notify();
+            }
         });
     }
 

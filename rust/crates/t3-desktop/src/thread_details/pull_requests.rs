@@ -15,7 +15,7 @@ use super::git_logic::Terms;
 use super::{Menu, Request, ThreadDetails, rows};
 use crate::pr_detail::render::{amber, check_glyph, emerald};
 use crate::pr_detail::{self, PrRef, logic};
-use crate::session::Selection;
+use crate::session::{Selection, request};
 use crate::theme::{RADIUS, Theme};
 use crate::toast::{Kind, Toast};
 use crate::ui::{host_mark, host_of_url, icon, popup, tip};
@@ -301,21 +301,18 @@ impl ThreadDetails {
                 at: Instant::now(),
             },
         );
-        let this = cx.weak_entity();
-        self.session.update(cx, |session, cx| {
-            session.rpc("pullRequests.detail", input, cx, move |session, result, cx| {
-                let Ok(detail) = result else {
-                    return;
-                };
-                session.observe_pr(&detail, cx);
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(read) = this.pulls.reads.get_mut(&key) {
-                        read.detail = Some(detail);
-                    }
-                    this.poll_checks(cx);
-                    cx.notify();
-                });
-            });
+        let method = "pullRequests.detail";
+        request(&self.session, method, input, cx, move |this: &mut Self, result, cx| {
+            let Ok(detail) = result else {
+                return;
+            };
+            this.session
+                .update(cx, |session, cx| session.observe_pr(&detail, cx));
+            if let Some(read) = this.pulls.reads.get_mut(&key) {
+                read.detail = Some(detail);
+            }
+            this.poll_checks(cx);
+            cx.notify();
         });
     }
 
@@ -364,27 +361,22 @@ impl ThreadDetails {
                 continue;
             }
             let input = read.reference.input();
-            let this = cx.weak_entity();
-            self.session.update(cx, |session, cx| {
-                session.rpc("pullRequests.checks", input, cx, move |_, result, cx| {
-                    let Some(answer) = result.ok().filter(Value::is_object) else {
-                        return;
-                    };
-                    let _ = this.update(cx, |this, cx| {
-                        let read = this.pulls.reads.get_mut(&key);
-                        let Some(detail) = read.and_then(|read| read.detail.as_mut()) else {
-                            return;
-                        };
-                        // A merge is final; the checks answer may predate it.
-                        if detail["state"] != "merged" {
-                            detail["state"] = answer["state"].clone();
-                        }
-                        if detail["checks"] != answer["checks"] {
-                            detail["checks"] = answer["checks"].clone();
-                        }
-                        cx.notify();
-                    });
-                });
+            let method = "pullRequests.checks";
+            request(&self.session, method, input, cx, move |this: &mut Self, result, cx| {
+                let read = this.pulls.reads.get_mut(&key);
+                let detail = read.and_then(|read| read.detail.as_mut());
+                let (Some(answer), Some(detail)) = (result.ok().filter(Value::is_object), detail)
+                else {
+                    return;
+                };
+                // A merge is final; the checks answer may predate it.
+                if detail["state"] != "merged" {
+                    detail["state"] = answer["state"].clone();
+                }
+                if detail["checks"] != answer["checks"] {
+                    detail["checks"] = answer["checks"].clone();
+                }
+                cx.notify();
             });
         }
     }
@@ -932,30 +924,26 @@ impl ThreadDetails {
         }
         self.pulls.acting = Some((reference.key(), action));
         cx.notify();
-        let this = cx.weak_entity();
         let reference = reference.clone();
-        self.session.update(cx, |session, cx| {
-            session.rpc("pullRequests.runAction", input, cx, move |_, result, cx| {
-                match result {
-                    Ok(_) => {
-                        let title = if action == "merge" {
-                            "Merge requested"
-                        } else {
-                            "Marked ready for review"
-                        };
-                        crate::toast::show(Toast::new(Kind::Success, title), cx);
-                    }
-                    Err(error) => {
-                        pr_detail::toast_error(pr_detail::action_failure(action), error, cx);
-                    }
+        let method = "pullRequests.runAction";
+        request(&self.session, method, input, cx, move |this: &mut Self, result, cx| {
+            match result {
+                Ok(_) => {
+                    let title = if action == "merge" {
+                        "Merge requested"
+                    } else {
+                        "Marked ready for review"
+                    };
+                    crate::toast::show(Toast::new(Kind::Success, title), cx);
                 }
-                let _ = this.update(cx, |this, cx| {
-                    this.pulls.acting = None;
-                    this.read_pull(reference, cx);
-                    this.git_menu_opened(cx);
-                    cx.notify();
-                });
-            });
+                Err(error) => {
+                    pr_detail::toast_error(pr_detail::action_failure(action), error, cx);
+                }
+            }
+            this.pulls.acting = None;
+            this.read_pull(reference, cx);
+            this.git_menu_opened(cx);
+            cx.notify();
         });
     }
 
@@ -994,59 +982,53 @@ impl ThreadDetails {
                 .timeout(Duration::from_secs(3600)),
             cx,
         );
-        let this = cx.weak_entity();
-        self.session.update(cx, |session, cx| {
+        let thread = self.session.update(cx, |session, cx| {
             session.start_draft(project.clone().into(), cx);
-            let input = json!({
-                "cwd": cwd,
-                "reference": url,
-                "mode": "worktree",
-                "threadId": session.surface_thread_id(),
+            session.surface_thread_id()
+        });
+        let input = json!({
+            "cwd": cwd,
+            "reference": url,
+            "mode": "worktree",
+            "threadId": thread,
+        });
+        let draft = Selection::Draft(project.into());
+        let method = "git.preparePullRequestThread";
+        request(&self.session, method, input, cx, move |this: &mut Self, result, cx| {
+            this.pulls.handoff = None;
+            cx.notify();
+            let prepared = result.and_then(|reply| {
+                let branch = reply["branch"].as_str().map(str::to_owned);
+                let worktree = reply["worktreePath"].as_str().map(str::to_owned);
+                let seed = (worktree, branch.ok_or("The checkout has no branch.")?);
+                Ok((seed, reply["isOnPullRequestHead"] != false))
             });
-            let draft = Selection::Draft(project.into());
-            session.rpc(
-                "git.preparePullRequestThread",
-                input,
-                cx,
-                move |session, result, cx| {
-                    let prepared = result.and_then(|reply| {
-                        let branch = reply["branch"].as_str().map(str::to_owned);
-                        let worktree = reply["worktreePath"].as_str().map(str::to_owned);
-                        let seed = (worktree, branch.ok_or("The checkout has no branch.")?);
-                        Ok((seed, reply["isOnPullRequestHead"] != false))
-                    });
-                    let done = match prepared {
-                        Ok((seed, on_head)) => {
-                            // Another page may have opened meanwhile; its composer stays as it is.
-                            if session.selection == draft {
-                                session.draft_seed = Some(seed);
-                                cx.notify();
-                                let _ = this.update(cx, |_, cx| cx.emit(Request::Compose(prompt)));
-                            }
-                            if on_head {
-                                Toast::new(Kind::Success, "Checkout ready").description(
-                                    "The task is in the composer. Read it over, then send.",
-                                )
-                            } else {
-                                let title = "Checked out, but not confirmed on the latest commit";
-                                Toast::new(Kind::Warning, title).description(format!(
-                                    "This checkout could not be confirmed at the {long}'s latest commit, so its code may differ. Local commits or uncommitted work keep a checkout where it is."
-                                ))
-                            }
-                        }
-                        Err(error) => Toast::new(
-                            Kind::Error,
-                            format!("Could not prepare the {long} checkout"),
-                        )
-                        .description(error),
-                    };
-                    crate::toast::show(done.id(toast), cx);
-                    let _ = this.update(cx, |this, cx| {
-                        this.pulls.handoff = None;
-                        cx.notify();
-                    });
-                },
-            );
+            let done = match prepared {
+                Ok((seed, on_head)) => {
+                    // Another page may have opened meanwhile; its composer stays as it is.
+                    if this.session.read(cx).selection == draft {
+                        this.session.update(cx, |session, cx| {
+                            session.draft_seed = Some(seed);
+                            cx.notify();
+                        });
+                        cx.emit(Request::Compose(prompt));
+                    }
+                    if on_head {
+                        Toast::new(Kind::Success, "Checkout ready")
+                            .description("The task is in the composer. Read it over, then send.")
+                    } else {
+                        let title = "Checked out, but not confirmed on the latest commit";
+                        Toast::new(Kind::Warning, title).description(format!(
+                            "This checkout could not be confirmed at the {long}'s latest commit, so its code may differ. Local commits or uncommitted work keep a checkout where it is."
+                        ))
+                    }
+                }
+                Err(error) => {
+                    let title = format!("Could not prepare the {long} checkout");
+                    Toast::new(Kind::Error, title).description(error)
+                }
+            };
+            crate::toast::show(done.id(toast), cx);
         });
     }
 
@@ -1067,15 +1049,10 @@ impl ThreadDetails {
                 "scope": link["scope"],
                 "key": link["key"],
             });
-            let this = cx.weak_entity();
-            let key = key.clone();
-            self.session.update(cx, |session, cx| {
-                session.rpc("issues.detail", input, cx, move |_, result, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.pulls.issues.insert(key, result.ok());
-                        cx.notify();
-                    });
-                });
+            let (method, key) = ("issues.detail", key.clone());
+            request(&self.session, method, input, cx, move |this: &mut Self, result, cx| {
+                this.pulls.issues.insert(key, result.ok());
+                cx.notify();
             });
         }
         let detail = self.pulls.issues.get(&key).and_then(Option::as_ref);

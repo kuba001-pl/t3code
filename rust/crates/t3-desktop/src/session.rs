@@ -1903,6 +1903,25 @@ impl Session {
         self.host.is_some()
     }
 
+    fn send_request(
+        &self,
+        method: &'static str,
+        payload: Value,
+    ) -> impl Future<Output = Result<Value, String>> + use<> {
+        let request = self
+            .client
+            .clone()
+            .map(|client| bridge::spawn(async move { client.call::<Value>(method, payload).await }));
+        async move {
+            match request.ok_or("Not connected.")?.await {
+                Some(Ok(value)) => Ok(value),
+                Some(Err(error)) => Err(error.to_string()),
+                None => Err("The request was cancelled.".into()),
+            }
+        }
+    }
+
+
     /// A unary call whose answer comes back on the session.
     pub fn rpc(
         &mut self,
@@ -1911,17 +1930,9 @@ impl Session {
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Result<Value, String>, &mut Context<Self>) + 'static,
     ) {
-        let Some(client) = self.client.clone() else {
-            on_done(self, Err("Not connected.".into()), cx);
-            return;
-        };
-        let request = bridge::spawn(async move { client.call::<Value>(method, payload).await });
+        let answer = self.send_request(method, payload);
         cx.spawn(async move |this, cx| {
-            let result = match request.await {
-                Some(Ok(value)) => Ok(value),
-                Some(Err(error)) => Err(error.to_string()),
-                None => Err("The request was cancelled.".into()),
-            };
+            let result = answer.await;
             let _ = this.update(cx, |this, cx| {
                 on_done(this, result, cx);
                 cx.notify();
@@ -2718,4 +2729,21 @@ fn favicon_format(bytes: &[u8]) -> Option<gpui_kit::ImageFormat> {
         image::ImageFormat::Ico => ImageFormat::Ico,
         _ => return None,
     })
+}
+
+/// [`Session::rpc`] for another entity, which gets the answer outside any update of the session
+/// and may read it.
+pub fn request<T: 'static>(
+    session: &Entity<Session>,
+    method: &'static str,
+    payload: Value,
+    cx: &mut Context<T>,
+    on_done: impl FnOnce(&mut T, Result<Value, String>, &mut Context<T>) + 'static,
+) {
+    let answer = session.read(cx).send_request(method, payload);
+    cx.spawn(async move |this, cx| {
+        let result = answer.await;
+        let _ = this.update(cx, |this, cx| on_done(this, result, cx));
+    })
+    .detach();
 }

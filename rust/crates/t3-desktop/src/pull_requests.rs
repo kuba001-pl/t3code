@@ -23,8 +23,10 @@ use gpui_kit::Focusable as _;
 
 use crate::assets::MONO_FONT;
 use crate::bridge;
+use crate::diff::view::{addition_foreground, compact_count};
 use crate::issues::{avatar, label_chip, page_button};
 use crate::menu;
+use crate::pr_detail::render::{amber, emerald};
 use crate::saved_views::SavedViewsHost as _;
 use crate::session::Session;
 use crate::settings::widgets::field_bg;
@@ -773,18 +775,6 @@ impl PullRequestsView {
             },
             theme,
         );
-        let checks = match entry["checksState"].as_str() {
-            Some("passing") => Some((
-                "circle-check",
-                crate::branch_toolbar::pr_state_glyph("open", theme).1,
-            )),
-            Some("failing") => Some(("circle-x", theme.error_foreground)),
-            Some("pending") => Some(("circle-dashed", theme.warning_foreground)),
-            _ => None,
-        };
-        let awaiting = entry["reviewDecision"].as_str() == Some("review-required");
-        let additions = entry["additions"].as_u64();
-        let deletions = entry["deletions"].as_u64();
         let author = entry["author"]["login"]
             .as_str()
             .unwrap_or("ghost")
@@ -795,12 +785,34 @@ impl PullRequestsView {
             .unwrap_or_default();
         let labels = entry["labels"].as_array().cloned().unwrap_or_default();
         let hover = theme.accent.opacity(0.6);
-        let addition = crate::diff::view::addition_foreground(theme);
-        let deletion: gpui_kit::Hsla = if theme.is_dark() {
-            gpui_kit::rgb(0xfb2c36).into()
-        } else {
-            gpui_kit::rgb(0xe7000b).into()
-        };
+        let index = usize::try_from(entry["number"].as_u64().unwrap_or(0)).unwrap_or_default();
+        let checks = checks_icon(("pr-checks", index), &entry["checksState"], theme);
+        let review = review_icon(("pr-review", index), &entry["reviewDecision"], theme);
+        let status = entry["additions"]
+            .as_u64()
+            .zip(entry["deletions"].as_u64())
+            .and_then(|(additions, deletions)| diff_stat(additions, deletions, theme));
+        let mut meta = vec![
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .child(avatar(&author, 14., theme))
+                .child(author)
+                .into_any_element(),
+            div()
+                .truncate()
+                .child(entry["repository"].as_str().unwrap_or_default().to_owned())
+                .into_any_element(),
+        ];
+        meta.extend(
+            labels
+                .iter()
+                .take(3)
+                .filter_map(|label| label_chip(label, false, theme))
+                .map(IntoElement::into_any_element),
+        );
         div()
             .id(ElementId::Name(format!("pr-{key}").into()))
             .flex()
@@ -825,108 +837,191 @@ impl PullRequestsView {
                     .mt(px(3.))
                     .child(icon(glyph, px(16.), ink)),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .min_w_0()
-                            .items_center()
-                            .gap(px(6.))
-                            .h(px(20.))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("#{}", entry["number"].as_u64().unwrap_or(0))),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(theme.foreground)
-                                    .child(entry["title"].as_str().unwrap_or_default().to_owned()),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap_1()
-                                    .children(
-                                        checks.map(|(glyph, tone)| icon(glyph, px(14.), tone)),
-                                    )
-                                    .when(awaiting, |signals| {
-                                        signals.child(icon(
-                                            "user-round",
-                                            px(14.),
-                                            theme.muted_foreground.opacity(0.6),
-                                        ))
-                                    }),
-                            )
-                            .when_some(additions.zip(deletions), |line, (add, del)| {
-                                line.child(
-                                    div()
-                                        .ml_auto()
-                                        .flex()
-                                        .flex_none()
-                                        .gap_1()
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(11.))
-                                        .line_height(px(16.))
-                                        .child(div().text_color(addition).child(format!("+{add}")))
-                                        .child(div().text_color(deletion).child(format!("-{del}"))),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .min_w_0()
-                            .items_center()
-                            .gap(px(6.))
-                            .overflow_hidden()
-                            .text_size(px(11.))
-                            .line_height(px(16.))
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(avatar(&author, 14., theme))
-                                    .child(author),
-                            )
-                            .child(
-                                div().truncate().child(
-                                    entry["repository"].as_str().unwrap_or_default().to_owned(),
-                                ),
-                            )
-                            .children(
-                                labels
-                                    .iter()
-                                    .take(3)
-                                    .filter_map(|label| label_chip(label, false, theme)),
-                            )
-                            .child(
-                                div()
-                                    .ml_auto()
-                                    .flex_none()
-                                    .whitespace_nowrap()
-                                    .child(updated),
-                            ),
-                    ),
-            )
+            .child(row_lines(
+                RowLines {
+                    number: div()
+                        .child(format!("#{}", entry["number"].as_u64().unwrap_or(0)))
+                        .into_any_element(),
+                    title: entry["title"].as_str().unwrap_or_default().to_owned(),
+                    signals: checks.into_iter().chain(review).collect(),
+                    status,
+                    meta,
+                    updated,
+                },
+                theme,
+            ))
             .into_any_element()
     }
+}
+
+/// `PullRequestRowLines`: the number, title, signals and status over the row's details.
+pub struct RowLines {
+    pub number: AnyElement,
+    pub title: String,
+    pub signals: Vec<AnyElement>,
+    pub status: Option<AnyElement>,
+    pub meta: Vec<AnyElement>,
+    pub updated: String,
+}
+
+pub fn row_lines(lines: RowLines, theme: &Theme) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .h(px(20.))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(MONO_FONT)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(lines.number),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(theme.foreground)
+                        .child(lines.title),
+                )
+                .when(!lines.signals.is_empty(), |line| {
+                    line.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .children(lines.signals),
+                    )
+                })
+                .children(lines.status.map(|status| {
+                    div()
+                        .ml_auto()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .child(status)
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .overflow_hidden()
+                .text_size(px(11.))
+                .line_height(px(16.))
+                .text_color(theme.muted_foreground)
+                .children(lines.meta)
+                .when(!lines.updated.is_empty(), |line| {
+                    line.child(
+                        div()
+                            .ml_auto()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .child(lines.updated),
+                    )
+                }),
+        )
+}
+
+/// `ChecksGlyph`.
+pub fn checks_icon(
+    id: (&'static str, usize),
+    state: &Value,
+    theme: &Theme,
+) -> Option<AnyElement> {
+    let (glyph, tone, label) = match state.as_str()? {
+        "passing" => ("circle-check", emerald(theme), "All checks have passed"),
+        "failing" => (
+            "circle-x",
+            theme.destructive,
+            "Some checks were not successful",
+        ),
+        "pending" => (
+            "circle-dot",
+            amber(theme, true),
+            "Some checks haven't completed yet",
+        ),
+        _ => return None,
+    };
+    Some(signal(id, glyph, tone, label))
+}
+
+/// `PullRequestReviewDecisionGlyph`.
+pub fn review_icon(
+    id: (&'static str, usize),
+    decision: &Value,
+    theme: &Theme,
+) -> Option<AnyElement> {
+    let (glyph, tone, label) = match decision.as_str()? {
+        "approved" => (
+            "user-check",
+            emerald(theme),
+            "Approved",
+        ),
+        "changes-requested" => (
+            "user-round-x",
+            amber(theme, true),
+            "Changes requested",
+        ),
+        "review-required" => (
+            "user-round",
+            theme.muted_foreground.opacity(0.6),
+            "Awaiting review",
+        ),
+        _ => return None,
+    };
+    Some(signal(id, glyph, tone, label))
+}
+
+fn signal(
+    id: (&'static str, usize),
+    glyph: &'static str,
+    tone: gpui_kit::Hsla,
+    label: &'static str,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex_none()
+        .child(icon(glyph, px(14.), tone))
+        .tooltip(tip(label))
+        .into_any_element()
+}
+
+/// `PullRequestDiffStat`.
+pub fn diff_stat(additions: u64, deletions: u64, theme: &Theme) -> Option<AnyElement> {
+    let count = |value: u64| compact_count(usize::try_from(value).unwrap_or(usize::MAX));
+    (additions + deletions > 0).then(|| {
+        div()
+            .flex()
+            .flex_none()
+            .gap_1()
+            .font_family(MONO_FONT)
+            .child(
+                div()
+                    .text_color(addition_foreground(theme))
+                    .child(format!("+{}", count(additions))),
+            )
+            .child(
+                div()
+                    .text_color(theme.destructive)
+                    .child(format!("-{}", count(deletions))),
+            )
+            .into_any_element()
+    })
 }
 
 fn entry_key(entry: &Value) -> String {

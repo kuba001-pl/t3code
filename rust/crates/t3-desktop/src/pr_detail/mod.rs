@@ -45,6 +45,10 @@ impl PrRef {
         let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
         let (repository, number) = match parts.as_slice() {
             [owner, repo, "pull", number, ..] => (format!("{owner}/{repo}"), number),
+            // Forgejo and Bitbucket.
+            [owner, repo, "pulls" | "pull-requests", number, ..] if host != "github.com" => {
+                (format!("{owner}/{repo}"), number)
+            }
             [scope @ .., "-", "merge_requests", number] if scope.len() >= 2 => {
                 (scope.join("/"), number)
             }

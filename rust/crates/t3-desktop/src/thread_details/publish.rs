@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::script_editor::input_box;
 use crate::dialog::{self, Dismissed};
-use crate::session::Session;
+use crate::session::{Session, request};
 use crate::settings::pages::source_control::option;
 use crate::settings::pages::wizard;
 use crate::settings::widgets;
@@ -103,20 +103,16 @@ impl PublishDialog {
         })];
         let stops = [cx.focus_handle(), cx.focus_handle()];
         window.focus(&stops[0], cx);
-        let this = cx.weak_entity();
-        session.update(cx, |session, cx| {
-            session.rpc("server.discoverSourceControl", json!({}), cx, move |_, result, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    match result {
-                        Ok(found) => {
-                            let list = found["sourceControlProviders"].as_array();
-                            this.providers = list.cloned().unwrap_or_default();
-                        }
-                        Err(error) => this.error = Some(error),
-                    }
-                    cx.notify();
-                });
-            });
+        let method = "server.discoverSourceControl";
+        request(&session, method, json!({}), cx, |this: &mut Self, result, cx| {
+            match result {
+                Ok(found) => {
+                    let list = found["sourceControlProviders"].as_array();
+                    this.providers = list.cloned().unwrap_or_default();
+                }
+                Err(error) => this.error = Some(error),
+            }
+            cx.notify();
         });
         Self {
             session,
@@ -230,24 +226,19 @@ impl PublishDialog {
         self.publishing = true;
         self.error = None;
         cx.notify();
-        let this = cx.weak_entity();
-        let folder = self.folder.clone();
-        self.session.update(cx, |session, cx| {
-            session.rpc("sourceControl.publishRepository", input, cx, move |session, result, cx| {
-                let input = json!({"cwd": folder, "omitResult": true});
-                session.rpc("vcs.refreshStatus", input, cx, |_, _, _| {});
-                let _ = this.update(cx, |this, cx| {
-                    this.publishing = false;
-                    match result {
-                        Ok(result) => {
-                            this.result = Some(result);
-                            this.step = 2;
-                        }
-                        Err(error) => this.error = Some(error),
-                    }
-                    cx.notify();
-                });
-            });
+        let method = "sourceControl.publishRepository";
+        request(&self.session, method, input, cx, |this: &mut Self, result, cx| {
+            let input = json!({"cwd": this.folder, "omitResult": true});
+            request(&this.session, "vcs.refreshStatus", input, cx, |_, _, _| {});
+            this.publishing = false;
+            match result {
+                Ok(result) => {
+                    this.result = Some(result);
+                    this.step = 2;
+                }
+                Err(error) => this.error = Some(error),
+            }
+            cx.notify();
         });
     }
 
