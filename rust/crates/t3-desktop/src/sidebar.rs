@@ -4,6 +4,7 @@
 //! the Snooze and Settle controls.
 
 mod groups;
+mod hover_card;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -57,6 +58,7 @@ pub struct Sidebar {
     /// The card under the pointer: its status slot shows the row controls. Held as state, not a
     /// hover style, because the swap changes layout.
     hovered: Option<ThreadId>,
+    hover_card: hover_card::HoverCard,
     /// The session state cards show (shell, providers, selection); other changes don't redraw.
     seen: (u64, u64, Selection, crate::session::Page),
     /// Linked issues' live states for the row badges (`useSidebarLinkedIssueState`), by
@@ -129,6 +131,7 @@ impl Sidebar {
             menu_focus: cx.focus_handle(),
             group_buttons: Rc::default(),
             hovered: None,
+            hover_card: hover_card::HoverCard::default(),
             seen,
             issue_states: HashMap::new(),
             _subscriptions: subscriptions,
@@ -624,15 +627,30 @@ impl Sidebar {
         let (id, hover_id, menu_id) = (thread.id.clone(), thread.id.clone(), thread.id.clone());
         div()
             .id(SharedString::from(format!("thread-{}", thread.id)))
+            .relative()
+            .children(self.row_card(thread, cx))
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.hide_card();
+                    cx.notify();
+                }),
+            )
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered || this.hovered.as_ref() == Some(&hover_id) {
                     this.hovered = hovered.then(|| hover_id.clone());
+                    if *hovered {
+                        this.rest_on_row(&hover_id, cx);
+                    } else {
+                        this.hide_card();
+                    }
                     cx.notify();
                 }
             }))
             .on_mouse_down(
                 gpui_kit::MouseButton::Right,
                 cx.listener(move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    this.hide_card();
                     // Keeps an ancestor from taking the focus the menu asks for.
                     window.prevent_default();
                     this.open_row_menu(menu_id.clone(), event.position, window, cx);
