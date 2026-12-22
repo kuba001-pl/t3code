@@ -331,6 +331,11 @@ impl Generation {
                 }
             }
             Asked::Configuration => {
+                // Models and modes are options in v2; its schema has no lists of them.
+                if let Value::Object(fields) = &mut answer {
+                    fields.shift_remove("models");
+                    fields.shift_remove("modes");
+                }
                 if answer.get("configOptions").is_some() {
                     answer["configOptions"] = known_options(&answer["configOptions"]);
                 }

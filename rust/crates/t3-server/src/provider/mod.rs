@@ -349,6 +349,8 @@ struct Session {
     wake: Mutex<acp_wake::Wake>,
     /// Settled turns whose subagents still run (`carryoverSubagents`).
     carried: Mutex<Vec<AcpTurn>>,
+    /// The last turn left subagents running, whether or not they ended since.
+    left_subagents: AtomicBool,
     /// Prompts whose run ended before the agent answered them (`pendingWirePrompts`).
     held_prompts: Mutex<HashSet<i64>>,
     /// What T3 numbers and tracks across the session's turns.
@@ -596,6 +598,8 @@ struct ActiveTurn {
     steer: mpsc::UnboundedSender<PromptSteer>,
     progress: tokio::sync::watch::Sender<acp_kiro::Progress>,
     pending: Mutex<HashMap<String, PendingRequest>>,
+    /// The agent got an answer it waited for.
+    answered: tokio::sync::Notify,
     /// Flips once the turn's terminal events are written (`interruptAndAwaitTerminal`).
     ended: tokio::sync::watch::Sender<bool>,
     /// The turn wrote what it reports before a force stop settles the run.
@@ -1731,6 +1735,7 @@ impl Providers {
             interrupt: interrupt_tx,
             steer: steer_tx,
             progress: tokio::sync::watch::channel(acp_kiro::Progress::default()).0,
+            answered: tokio::sync::Notify::new(),
             pending: Mutex::new(HashMap::new()),
             ended: tokio::sync::watch::channel(false).0,
             exit_reported: tokio::sync::watch::channel(false).0,
@@ -2289,6 +2294,7 @@ impl Providers {
                 ..Default::default()
             }),
             carried: Mutex::default(),
+            left_subagents: AtomicBool::new(false),
             held_prompts: Mutex::default(),
             work: Arc::default(),
             image_prompts: initialize["agentCapabilities"]["promptCapabilities"]["image"] == true,
@@ -2539,6 +2545,7 @@ impl Providers {
             .client
             .respond(pending.transport_id.clone(), result)
             .await?;
+        active.answered.notify_one();
         Ok(())
     }
 
@@ -2595,14 +2602,19 @@ impl Providers {
         }
         // Work that outlived its turn runs in the agent, so Stop retires it; the next turn
         // launches a new one.
+        self.retire(provider_session_id, &session).await;
+        session.close().await;
+        Ok(())
+    }
+
+    /// `requireRuntimeRestart`: the next turn launches a new agent. Answers whether that is news.
+    async fn retire(&self, provider_session_id: &str, session: &Arc<Session>) -> bool {
         self.sessions.lock().await.remove(provider_session_id);
         self.gone
             .lock()
             .await
             .insert(provider_session_id.to_owned(), session.clone());
-        session.gone.store(true, Ordering::SeqCst);
-        session.close().await;
-        Ok(())
+        !session.gone.swap(true, Ordering::SeqCst)
     }
 
     /// The Stop button's interrupt: waits for the turn to end, and fails as unresponsive when the
@@ -4180,7 +4192,8 @@ async fn run_turn(
     let writer = Writer::new(engine.clone(), start.started.streaming);
     let emit = |events: Vec<Event>| writer.emit(events);
     let mut turn = AcpTurn::new(start.ctx.clone()).with_session(session.work.clone());
-    let carries_subagents = !lock(&session.carried).is_empty();
+    let carries_subagents =
+        session.left_subagents.swap(false, Ordering::SeqCst) || !lock(&session.carried).is_empty();
     turn.context_used = used_tokens(&start.turn_thread);
     turn.outgoing = prompt_parts.as_ref().map(|parts| json!(parts.blocks));
     let client = session.client.clone();
@@ -4261,7 +4274,9 @@ async fn run_turn(
                         (Some(acp_wake::EndOfWork::Quiet), _) => {
                             quiet_at = Some(tokio::time::Instant::now() + acp_wake::QUIET);
                         }
-                        (Some(acp_wake::EndOfWork::State), Some(false)) => {
+                        (Some(acp_wake::EndOfWork::State), Some(false))
+                            if lock(&active.pending).is_empty() =>
+                        {
                             break Ok(acp_v2::end_of(&wake.idle));
                         }
                         (Some(acp_wake::EndOfWork::State), _) | (_, Some(true)) => accepted = true,
@@ -4299,11 +4314,23 @@ async fn run_turn(
                             forget_usage(&mut start);
                         }
                     }
-                    if let Some(idle) = idle {
+                    if let Some(idle) = idle
+                        && lock(&active.pending).is_empty()
+                    {
                         break Ok(acp_v2::end_of(&idle));
                     }
                 }
             },
+            // Its own work ended while it waited for this answer.
+            () = active.answered.notified(), if start.waking && replayed => {
+                let wake = lock(&session.wake);
+                if ends == Some(acp_wake::EndOfWork::State)
+                    && wake.working == Some(false)
+                    && lock(&active.pending).is_empty()
+                {
+                    break Ok(acp_v2::end_of(&wake.idle));
+                }
+            }
             Some(steer) = steers.recv() => {
                 if turn.interrupted {
                     let _ = steer.sent.send(false);
@@ -4328,8 +4355,29 @@ async fn run_turn(
                 let _ = client.notify("session/cancel", json!({"sessionId": native_id})).await;
             }
             Some(()) = interrupts.recv() => {
+                // Cancelling leaves an ACP v2 agent's own subagents alive; closing its session
+                // confirms that all of it stopped. A refused close leaves the turn running.
+                let closes = ends == Some(acp_wake::EndOfWork::State)
+                    && !superseded(&engine, &start.started).await;
+                if closes {
+                    let close = client.request("session/close", json!({"sessionId": native_id}));
+                    if !matches!(tokio::time::timeout(STOP_CONFIRM_TIMEOUT, close).await, Ok(Ok(_))) {
+                        continue;
+                    }
+                    while let Ok(message) = inbound.try_recv() {
+                        if matches!(message, Inbound::Notification { .. }) {
+                            handle_inbound(&mut turn, &active, &session, &native_id, message, &emit).await;
+                        }
+                    }
+                    let id = str_field(&lock(&session.payload), "id").unwrap_or_default().to_owned();
+                    if providers.retire(&id, &session).await {
+                        emit(vec![launch_phase(&session)]);
+                    }
+                }
                 turn.interrupted = true;
-                if session.flavor.kind == acp_flavor::FlavorKind::Kiro
+                if closes {
+                    // The closed session has no prompt left to cancel.
+                } else if session.flavor.kind == acp_flavor::FlavorKind::Kiro
                     && !active.progress.borrow().started
                 {
                     cancel_at = Some(sent_at + acp_kiro::START_HOLD);
@@ -4343,7 +4391,11 @@ async fn run_turn(
                         .await;
                     emit(turn.cancel_events(&request));
                 }
-                if resend_at.is_some()
+                if closes {
+                    client.kill().await;
+                }
+                if closes
+                    || resend_at.is_some()
                     || (start.waking && ends != Some(acp_wake::EndOfWork::State))
                 {
                     break Ok(json!({"stopReason": "cancelled"}));
@@ -4461,6 +4513,9 @@ async fn run_turn(
         }
         events.extend(turn.fail_open_tools());
         events.extend(turn.end_open_subagents("failed"));
+        for mut carried in std::mem::take(&mut *lock(&session.carried)) {
+            events.extend(carried.end_open_subagents("failed"));
+        }
         let pending: Vec<PendingRequest> = lock(&active.pending).drain().map(|(_, p)| p).collect();
         for request in pending {
             events.extend(turn.cancel_events(&request));
@@ -4582,6 +4637,10 @@ async fn run_turn(
     if status == "completed" && turn.has_running_subagents() {
         lock(&session.carried).push(turn);
     }
+    let leaves_subagents = !lock(&session.carried).is_empty();
+    session
+        .left_subagents
+        .store(leaves_subagents, Ordering::SeqCst);
     let mut late = Vec::new();
     while let Ok(message) = inbound.try_recv() {
         late.extend(session.idle_message(&providers, &mut idle, message));
