@@ -340,13 +340,18 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         }
         "server.refreshProviders" => {
             let catalog_only = payload["modelCatalogOnly"] == true;
-            let one = !payload["instanceId"].is_null();
+            let one = payload["instanceId"].as_str();
             // The sources belong to no instance, so a refresh of one leaves them alone.
-            if !one && !catalog_only {
+            if one.is_none() && !catalog_only {
                 crate::host::usage_sources::refresh(state).await;
             }
-            let providers = state.orchestrator.providers.status.refresh().await;
-            let omitted = payload["omitProviders"] == true && !(one && !payload["cwd"].is_null());
+            let registry = &state.orchestrator.providers;
+            if payload["reloadSecrets"] == true {
+                crate::provider::reconfigure::reload_secrets(registry, one).await;
+            }
+            let providers = registry.status.refresh_only(one).await;
+            let omitted =
+                payload["omitProviders"] == true && (one.is_none() || payload["cwd"].is_null());
             if catalog_only || payload["limitsOnly"] == true || omitted {
                 return success(json!({"providers": []}));
             }

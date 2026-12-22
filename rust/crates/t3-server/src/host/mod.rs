@@ -349,7 +349,9 @@ async fn handle(
         ),
         "server.checkSecretSource" => {
             let source = payload.get("source").cloned().unwrap_or(Value::Null);
-            success(checks::check_secret_source(&host.settings.get(), &source).await)
+            let providers = &state.orchestrator.providers;
+            let read = crate::provider::reconfigure::check_secret(providers, &source).await;
+            success(checks::secret_check(&host.settings.get(), &source, read))
         }
         "server.checkOtlpEndpoint" => {
             success(checks::check_otlp_endpoint(&host.settings.get(), payload).await)

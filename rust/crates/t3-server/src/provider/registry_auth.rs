@@ -3,7 +3,6 @@
 //! steps), terminal methods run in a PTY, then a test session to confirm it worked.
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,6 +15,7 @@ use super::acp_flavor::Flavor;
 use super::auth_flow::{FlowCtx, SetupError, acp_request_cause};
 use super::lock;
 use super::status::Status;
+use crate::config::ServerConfig;
 use crate::orchestration::str_field;
 
 const MAX_ERROR_MESSAGE_LENGTH: usize = 500;
@@ -128,7 +128,7 @@ fn web_url(text: &str) -> Option<String> {
 pub(crate) struct RegistryAuth {
     instance_id: String,
     instance: Value,
-    cwd: PathBuf,
+    config: ServerConfig,
     status: Arc<Status>,
 }
 
@@ -138,11 +138,16 @@ struct Agent {
 }
 
 impl RegistryAuth {
-    pub fn new(instance_id: &str, instance: &Value, cwd: PathBuf, status: Arc<Status>) -> Self {
+    pub fn new(
+        instance_id: &str,
+        instance: &Value,
+        config: ServerConfig,
+        status: Arc<Status>,
+    ) -> Self {
         Self {
             instance_id: instance_id.to_owned(),
             instance: instance.clone(),
-            cwd,
+            config,
             status,
         }
     }
@@ -163,16 +168,23 @@ impl RegistryAuth {
             .map(str::to_owned)
     }
 
-    fn flavor(&self, operation: &str) -> Result<Flavor, SetupError> {
-        Flavor::for_instance("acpRegistry", &self.instance_id, &self.instance)
-            .map_err(|_| SetupError::new(operation, "Could not prepare the selected ACP agent."))
+    async fn flavor(&self, operation: &str) -> Result<Flavor, SetupError> {
+        let unprepared = || SetupError::new(operation, "Could not prepare the selected ACP agent.");
+        let instance = super::acp_registry_install::launchable(
+            &self.config.base_dir,
+            &self.config.caches_dir(),
+            &self.instance,
+        )
+        .await
+        .map_err(|_| unprepared())?;
+        Flavor::for_instance("acpRegistry", &self.instance_id, &instance).map_err(|_| unprepared())
     }
 
     async fn spawn(&self, flavor: &Flavor, operation: &str) -> Result<Agent, SetupError> {
         let (client, inbound) = AcpClient::spawn_with(&Spawn {
             command: &flavor.command,
             args: &flavor.args,
-            cwd: &self.cwd,
+            cwd: &self.config.cwd,
             env: flavor.env.clone(),
             env_remove: Vec::new(),
             jsonrpc_member: true,
@@ -199,7 +211,7 @@ impl RegistryAuth {
     /// `discoverMethods`.
     pub async fn methods(&self) -> Result<Vec<Value>, SetupError> {
         let discover = async {
-            let flavor = self.flavor("methods")?;
+            let flavor = self.flavor("methods").await?;
             let agent = self.spawn(&flavor, "methods").await?;
             let initialized = self.initialize(&agent).await;
             agent.client.shutdown(Duration::from_secs(3)).await;
@@ -228,7 +240,7 @@ impl RegistryAuth {
                 "Enable this provider before signing in.",
             ));
         }
-        let flavor = self.flavor("start")?;
+        let flavor = self.flavor("start").await?;
         let agent = self.spawn(&flavor, "start").await?;
         let closing = agent.client.clone();
         ctx.add_finalizer(async move { closing.shutdown(Duration::from_secs(3)).await });
@@ -315,7 +327,7 @@ impl RegistryAuth {
         client
             .request(
                 "session/new",
-                json!({"cwd": self.cwd.display().to_string(), "mcpServers": []}),
+                json!({"cwd": self.config.cwd.display().to_string(), "mcpServers": []}),
             )
             .await
             .map(|_| ())
@@ -343,7 +355,7 @@ impl RegistryAuth {
         if let Some(args) = method["args"].as_array() {
             command.args(args.iter().filter_map(Value::as_str));
         }
-        command.cwd(&self.cwd);
+        command.cwd(&self.config.cwd);
         for (name, value) in &flavor.env {
             command.env(name, value);
         }
@@ -499,7 +511,7 @@ impl RegistryAuth {
 
     pub async fn logout(&self) -> Result<(), SetupError> {
         let run = async {
-            let flavor = self.flavor("start")?;
+            let flavor = self.flavor("start").await?;
             let agent = self.spawn(&flavor, "start").await?;
             let result = async {
                 self.initialize(&agent).await?;

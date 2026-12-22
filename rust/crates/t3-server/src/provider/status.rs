@@ -35,6 +35,8 @@ fn manifest() -> &'static Value {
 }
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
+/// An ACP agent's probe may install the agent first and bounds each of its steps itself.
+const ACP_PROBE_TIMEOUT: Duration = Duration::from_secs(1_800);
 
 /// Each driver's presentation and static defaults (`*_PRESENTATION`, `buildServerProvider`
 /// inputs that do not come from a probe).
@@ -259,16 +261,6 @@ pub fn supports_runtime_mode(
         .is_none_or(|modes| modes.is_empty() || modes.iter().any(|known| known == mode))
 }
 
-/// Drivers this server can run turns for.
-fn runnable(driver: &str, config: &Value) -> bool {
-    match driver {
-        "codex" | "claudeAgent" => true,
-        "acpRegistry" => str_field(config, "commandPath").is_some(),
-        "fx" | "kiro" | "pi" | "muse" | "cursor" | "opencode" => true,
-        _ => false,
-    }
-}
-
 /// `ENRICHMENT_REFRESH_TIMEOUT`: how long a requested refresh waits for the version lookup
 /// before it publishes the checked snapshot without it.
 const ENRICHMENT_REFRESH_TIMEOUT: Duration = Duration::from_secs(25);
@@ -473,8 +465,27 @@ impl Status {
 
     /// The startup probe round: installer metadata resolved within the hour is reused, and each
     /// checked snapshot is published before its version lookup ends.
-    pub async fn refresh_initial(&self) -> Vec<Value> {
-        self.probe(None, false).await
+    pub async fn refresh_initial(&self) {
+        let settings = read_settings(&self.config.settings_path());
+        let waiting: Vec<&String> = settings
+            .get("providerInstances")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(_, instance)| {
+                super::secret_references::blocked(&settings, instance).is_some()
+            })
+            .map(|(id, _)| id)
+            .collect();
+        // Reading secrets can wait on a vault unlock, which holds up no other instance.
+        let secrets = async {
+            if !waiting.is_empty() {
+                super::secret_references::read(&settings, None, false).await;
+                let checks = waiting.iter().map(|id| self.probe(Some(id), false));
+                futures_util::future::join_all(checks).await;
+            }
+        };
+        tokio::join!(self.probe(None, false), secrets);
     }
 
     /// `refreshInstance`: probes one instance (all of them for `None`), waiting up to
@@ -503,6 +514,8 @@ impl Status {
 
     /// A rebuilt instance's first check: published before its version lookup ends.
     pub async fn recheck(&self, instance_id: &str) {
+        let settings = read_settings(&self.config.settings_path());
+        super::secret_references::read(&settings, Some(instance_id), false).await;
         self.probe(Some(instance_id), false).await;
     }
 
@@ -525,7 +538,10 @@ impl Status {
             .unwrap_or(true);
         let probes = placeholders
             .into_iter()
-            .filter(|placeholder| only.is_none_or(|id| placeholder["instanceId"] == id))
+            .filter(|placeholder| {
+                only.is_none_or(|id| placeholder["instanceId"] == id)
+                    && placeholder["availability"] != "unavailable"
+            })
             .map(|placeholder| {
                 let instance_id = str_field(&placeholder, "instanceId")
                     .unwrap_or_default()
@@ -547,14 +563,6 @@ impl Status {
         requested: bool,
     ) {
         let caches = self.config.caches_dir();
-        // Claude's machine probe runs in the state dir (`checkClaudeProviderStatus(stateDir)`).
-        let cwd = if placeholder["driver"] == "claudeAgent" {
-            self.config.state_dir.clone()
-        } else if placeholder["driver"] == "pi" {
-            caches.join("pi-status-probe")
-        } else {
-            self.config.cwd.clone()
-        };
         let state = self.shared.instance(&instance_id);
         let generation = {
             let _probing = state.probing.lock().await;
@@ -565,8 +573,7 @@ impl Status {
                         && cached["enabled"] == placeholder["enabled"]
                 })
                 .unwrap_or_else(|| placeholder.clone());
-            let snapshot =
-                probe_instance(placeholder, &instance, &cwd, &self.config.secrets_dir()).await;
+            let snapshot = probe_instance(placeholder, &instance, &self.config).await;
             let driver = str_field(&snapshot, "driver")
                 .unwrap_or_default()
                 .to_owned();
@@ -664,16 +671,18 @@ fn keep_known_latest_version(previous: &Value, probed: &mut Value) {
     }
 }
 
-async fn probe_instance(
-    placeholder: Value,
-    instance: &Value,
-    cwd: &Path,
-    secrets_dir: &Path,
-) -> Value {
+async fn probe_instance(placeholder: Value, instance: &Value, server: &ServerConfig) -> Value {
     let config = &instance["config"];
     let driver = str_field(&placeholder, "driver")
         .unwrap_or_default()
         .to_owned();
+    // Claude's machine probe runs in the state dir (`checkClaudeProviderStatus(stateDir)`).
+    let cwd = match driver.as_str() {
+        "claudeAgent" => server.state_dir.clone(),
+        "pi" => server.caches_dir().join("pi-status-probe"),
+        _ => server.cwd.clone(),
+    };
+    let cwd = cwd.as_path();
     let instance_id = str_field(&placeholder, "instanceId")
         .unwrap_or_default()
         .to_owned();
@@ -681,17 +690,23 @@ async fn probe_instance(
     if snapshot["enabled"] != true {
         return snapshot;
     }
-    let probed = tokio::time::timeout(PROBE_TIMEOUT, async {
+    let limit = if driver == "acpRegistry" {
+        ACP_PROBE_TIMEOUT
+    } else {
+        PROBE_TIMEOUT
+    };
+    let probed = tokio::time::timeout(limit, async {
         match driver.as_str() {
             "codex" => probe_codex(instance, cwd).await,
             "claudeAgent" => probe_claude(instance, cwd).await,
-            "acpRegistry" if runnable(&driver, config) => probe_acp(instance, cwd).await,
+            "acpRegistry" => super::status_acp::probe(&instance_id, instance, server).await,
             "fx" => super::status_flavors::probe_fx(instance, cwd).await,
             "kiro" => super::status_flavors::probe_kiro(instance, cwd).await,
             "pi" => super::status_pi::probe_pi(instance, cwd).await,
             "muse" => super::status_muse::probe_muse(instance, cwd).await,
             "cursor" => {
-                super::status_cursor::probe_cursor(&instance_id, instance, secrets_dir).await
+                super::status_cursor::probe_cursor(&instance_id, instance, &server.secrets_dir())
+                    .await
             }
             "opencode" => super::status_opencode::probe_opencode(&instance_id, instance, cwd).await,
             _ => probe_binary_only(&driver, config, cwd).await,
@@ -704,7 +719,7 @@ async fn probe_instance(
             "installed": true,
             "status": "error",
             "auth": {"status": "unknown"},
-            "message": format!("Timed out after {}s while checking provider status.", PROBE_TIMEOUT.as_secs()),
+            "message": format!("Timed out after {}s while checking provider status.", limit.as_secs()),
         }),
     };
     if let (Value::Object(snapshot), Value::Object(fields)) = (&mut snapshot, fields) {
@@ -2047,139 +2062,6 @@ fn title_case(value: &str) -> String {
 }
 
 // ---------------------------------------------------------------- ACP and the rest
-
-/// The probes' `clientCapabilities` (`AcpRegistryProviderAuth`, `probeAcpRegistryConfiguration`).
-fn acp_probe_initialize(client_name: &str) -> Value {
-    super::acp_flavor::initialize_params(
-        json!({
-            "fs": {"readTextFile": false, "writeTextFile": false},
-            "terminal": false,
-            "session": {"notices": {}, "compaction": {}},
-            "auth": {"terminal": true},
-            "elicitation": {"url": {}},
-        }),
-        json!({"name": client_name, "version": "0.0.0"}),
-    )
-}
-
-/// `modelsFromDiscovery` for an agent's `models` state ("Default" when it lists none).
-fn acp_discovered_models(setup: &Value) -> Vec<Value> {
-    let current = setup["models"]["currentModelId"].as_str();
-    let models: Vec<Value> = setup["models"]["availableModels"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|model| {
-            let slug = model["modelId"].as_str()?;
-            let mut entry = json!({"slug": slug, "name": model["name"].as_str().unwrap_or(slug),
-                "isCustom": false});
-            if Some(slug) == current {
-                entry["isDefault"] = json!(true);
-            }
-            entry["capabilities"] = json!({"optionDescriptors": []});
-            Some(entry)
-        })
-        .collect();
-    if models.is_empty() {
-        return vec![
-            json!({"slug": "default", "name": "Default", "isCustom": false,
-            "isDefault": true, "capabilities": {"optionDescriptors": []}}),
-        ];
-    }
-    models
-}
-
-/// A local ACP Registry agent's status (`checkAcpRegistryProviderStatus`): a test session in the
-/// server's folder.
-async fn probe_acp(instance: &Value, cwd: &Path) -> Value {
-    let config = &instance["config"];
-    let mut env = super::acp_flavor::instance_env(instance);
-    env.push((PROBE_ENV.0.to_owned(), PROBE_ENV.1.to_owned()));
-    let command = str_field(config, "commandPath").unwrap_or_default();
-    let args: Vec<String> = config["commandArgs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|arg| arg.as_str().map(str::to_owned))
-        .collect();
-    let Ok((client, _inbound)) = AcpClient::spawn_with(&Spawn {
-        command,
-        args: &args,
-        cwd,
-        env,
-        env_remove: Vec::new(),
-        jsonrpc_member: true,
-        log_label: "acp agent",
-    }) else {
-        return json!({"installed": false, "version": null, "status": "error",
-            "auth": {"status": "unknown", "canLogout": false},
-            "setup": {"canInstall": false, "canAuthenticate": false},
-            "message": format!("{command} could not be started.")});
-    };
-    let result = async {
-        let initialize = client
-            .request("initialize", acp_probe_initialize("t3-code-provider-test"))
-            .await?;
-        let session = client
-            .request(
-                "session/new",
-                json!({"cwd": cwd.display().to_string(), "mcpServers": []}),
-            )
-            .await;
-        Ok::<_, super::acp::AcpError>((initialize, session))
-    }
-    .await;
-    client.kill().await;
-    match result {
-        Ok((initialize, Ok(session))) => {
-            let capabilities = &initialize["agentCapabilities"];
-            let session_capabilities = &capabilities["sessionCapabilities"];
-            let auth_methods = initialize["authMethods"].as_array().map_or(0, Vec::len);
-            let version = initialize["agentInfo"]["version"]
-                .as_str()
-                .map(str::trim)
-                .filter(|v| !v.is_empty());
-            json!({
-                "installed": true,
-                "version": version,
-                "status": "ready",
-                "auth": {"status": "unknown", "canLogout": !capabilities["auth"]["logout"].is_null()},
-                "setup": {"canInstall": false, "canAuthenticate": auth_methods > 0},
-                "models": acp_discovered_models(&session),
-                "nativeSessions": {
-                    "canList": !session_capabilities["list"].is_null(),
-                    "canLoad": capabilities["loadSession"] == true,
-                    "canResume": !session_capabilities["resume"].is_null(),
-                    "canDelete": !session_capabilities["delete"].is_null(),
-                },
-                "configurableProviders": !capabilities["providers"].is_null(),
-                "slashCommands": [],
-                "skills": [],
-            })
-        }
-        Ok((initialize, Err(error))) => {
-            let message = error.to_string();
-            let auth = matches!(error, super::acp::AcpError::Rpc { code: -32000, .. })
-                || ["authenticat", "credential", "login", "log in", "log-in"]
-                    .iter()
-                    .any(|word| message.to_lowercase().contains(word));
-            let methods = initialize["authMethods"].as_array().map_or(0, Vec::len);
-            json!({"installed": true, "version": initialize["agentInfo"]["version"], "status": "warning",
-                "auth": {"status": if auth { "unauthenticated" } else { "unknown" }, "canLogout": false},
-                "setup": {"canInstall": false, "canAuthenticate": methods > 0},
-                "models": acp_discovered_models(&Value::Null),
-                "slashCommands": [], "skills": [],
-                "message": if auth { "The ACP agent could not complete authentication." }
-                    else { "The ACP agent could not create a test session." }})
-        }
-        Err(_) => json!({"installed": true, "version": null, "status": "warning",
-            "auth": {"status": "unknown", "canLogout": false},
-            "setup": {"canInstall": false, "canAuthenticate": false},
-            "models": acp_discovered_models(&Value::Null),
-            "slashCommands": [], "skills": [],
-            "message": "The ACP agent could not create a test session."}),
-    }
-}
 
 fn default_binary(driver: &str) -> Option<&'static str> {
     Some(match driver {

@@ -186,11 +186,11 @@ fn lookup(providers: &Providers, instance_id: &str) -> Lookup {
                 Backend::CodexCli(auth),
             ))
         }
-        "acpRegistry" if config["source"] == "local" => {
+        "acpRegistry" => {
             let auth = super::registry_auth::RegistryAuth::new(
                 instance_id,
                 &entry,
-                providers.engine().config.cwd.clone(),
+                providers.engine().config.clone(),
                 status,
             );
             let key = auth.credential_key();
@@ -200,7 +200,7 @@ fn lookup(providers: &Providers, instance_id: &str) -> Lookup {
                 Backend::Registry(auth),
             ))
         }
-        "codex" | "antigravity" | "acpRegistry" => return Lookup::NotPorted,
+        "codex" | "antigravity" => return Lookup::NotPorted,
         _ => return Lookup::Unsupported,
     };
     let previous =

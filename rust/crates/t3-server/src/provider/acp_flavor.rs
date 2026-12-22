@@ -36,6 +36,10 @@ pub struct Flavor {
     pub mcp_over_http: bool,
     /// The sign-in method picked in the instance's settings (`authMethodId`).
     pub auth_method_id: Option<String>,
+    /// Models the user added by id (`customModels`): the agent judges them, not its catalog.
+    pub custom_models: Vec<String>,
+    /// The ACP Registry id of the agent, or what its local command is known to be.
+    pub agent: String,
     pub kind: FlavorKind,
 }
 
@@ -44,6 +48,48 @@ pub enum FlavorKind {
     Generic,
     Fx,
     Kiro,
+}
+
+const COPILOT: &str = "github-copilot-cli";
+
+/// The file name of an instance's command, in lower case and without its Windows extension.
+fn command_name(config: &Value) -> String {
+    let command = str_field(config, "commandPath").unwrap_or_default().trim();
+    let name = command.rsplit(['/', '\\']).next().unwrap_or_default();
+    let name = name.to_ascii_lowercase();
+    let stem = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".cmd"));
+    stem.unwrap_or(&name).to_owned()
+}
+
+fn registry_agent(config: &Value) -> String {
+    if config["source"] != "local" {
+        let id = str_field(config, "agentId").unwrap_or_default();
+        return id.trim().to_owned();
+    }
+    match command_name(config).as_str() {
+        "claude-agent-acp" => "claude-acp",
+        "copilot" => COPILOT,
+        "vibe" | "vibe-acp" | "mistral-vibe" | "mistral-vibe-acp" => "mistral-vibe",
+        _ => "",
+    }
+    .to_owned()
+}
+
+/// `prefersHttpMcpTransport`: Command Code takes T3's MCP endpoint over HTTP.
+fn prefers_http_mcp(config: &Value) -> bool {
+    let entry_point = |argument: &String| {
+        let path = format!("/{}", argument.to_ascii_lowercase().replace('\\', "/"));
+        path.contains("/node_modules/command-code/")
+            || path.ends_with("/command-code/dist/index.mjs")
+            || path.ends_with("/command-code/dist/cli.mjs")
+    };
+    config["source"] == "local"
+        && (matches!(
+            command_name(config).as_str(),
+            "cmdc" | "command-code" | "commandcode"
+        ) || string_list(&config["commandArgs"]).iter().any(entry_point))
 }
 
 fn string_list(value: &Value) -> Vec<String> {
@@ -106,6 +152,8 @@ impl Flavor {
             tool_exposure: Some("deferred-proxy"),
             mcp_over_http: false,
             auth_method_id: None,
+            custom_models: Vec::new(),
+            agent: String::new(),
             kind: FlavorKind::Generic,
         };
         match driver {
@@ -134,8 +182,22 @@ impl Flavor {
                          ACP agents configured with source \"local\"."
                     )
                 })?;
+                let agent = registry_agent(config);
                 Ok(Flavor {
                     url_elicitation: true,
+                    tool_exposure: match agent.as_str() {
+                        // Claude Code searches its tools itself; Copilot follows
+                        // `tools/list_changed`.
+                        "claude-acp" => None,
+                        COPILOT => Some("deferred"),
+                        _ => Some("deferred-proxy"),
+                    },
+                    mcp_over_http: agent == COPILOT || prefers_http_mcp(config),
+                    custom_models: super::status_cursor::custom_model_entries(config)
+                        .into_iter()
+                        .map(|entry| entry.slug)
+                        .collect(),
+                    agent,
                     auth_method_id: str_field(config, "authMethodId")
                         .map(|id| id.trim().to_owned())
                         .filter(|id| !id.is_empty()),
@@ -181,6 +243,10 @@ impl Flavor {
         let mut capabilities = declared(&self.driver);
         if self.kind == FlavorKind::Fx {
             capabilities["turns"]["supportsActiveSteering"] = json!(fx_steers(initialize));
+        }
+        if self.agent == COPILOT {
+            // Cancelling a Copilot prompt also kills the background agents it started.
+            capabilities["turns"]["supportsSteeringByInterruptRestart"] = json!(false);
         }
         capabilities["tools"]["supportsMcpTools"] = json!(true);
         let agent = &initialize["agentCapabilities"];
@@ -541,14 +607,14 @@ impl ConfigState {
         }
     }
 
-    fn option(&self, id: &str) -> Option<&Value> {
+    pub(super) fn option(&self, id: &str) -> Option<&Value> {
         self.config_options
             .iter()
             .find(|option| option["id"].as_str().map(str::trim) == Some(id.trim()))
     }
 
     /// `findModelConfigOption`.
-    fn model_option(&self) -> Option<&Value> {
+    pub(super) fn model_option(&self) -> Option<&Value> {
         self.config_options.iter().find(|option| {
             option["category"] == "model"
                 && option["type"] == "select"
@@ -643,7 +709,27 @@ pub struct Selection<'a> {
 }
 
 /// The option T3 offers an agent's session modes under (`ACP_SESSION_MODE_OPTION_ID`).
-const SESSION_MODE_OPTION: &str = "_t3/session-mode";
+pub(super) const SESSION_MODE_OPTION: &str = "_t3/session-mode";
+
+/// The choice T3 offers an agent's empty value as (`ACP_EMPTY_OPTION_VALUE`).
+const EMPTY_CHOICE: &str = "_t3/empty";
+
+/// The choice for an agent's own value that reads like [`EMPTY_CHOICE`]; longer than any value T3
+/// takes from an agent.
+fn literal_empty_choice() -> String {
+    format!("{:_<257}", format_args!("{EMPTY_CHOICE}/").to_string())
+}
+
+/// `acpChoiceId`: the choice T3 offers a select value as, `None` when it cannot.
+pub(super) fn choice_id(value: &str) -> Option<String> {
+    match value {
+        "" => Some(EMPTY_CHOICE.to_owned()),
+        EMPTY_CHOICE => Some(literal_empty_choice()),
+        value => {
+            (value == value.trim() && value.encode_utf16().count() <= 256).then(|| value.to_owned())
+        }
+    }
+}
 
 /// Why a session could not be configured.
 #[derive(Debug, thiserror::Error)]
@@ -748,14 +834,17 @@ impl Configurer<'_> {
     }
 
     /// The generic catalog write (`applyCatalogModel`); false when the session does not offer it.
-    async fn apply_catalog_model(&self, model: &str) -> Result<bool, AcpError> {
+    async fn apply_catalog_model(&self, flavor: &Flavor, model: &str) -> Result<bool, AcpError> {
         let state = self.snapshot();
+        let custom = flavor.custom_models.iter().any(|custom| custom == model);
         if let Some(option) = state.model_option() {
-            if !select_values(option).iter().any(|value| value == model) {
+            if !custom && !select_values(option).iter().any(|value| value == model) {
                 return Ok(false);
             }
             let id = option["id"].as_str().unwrap_or("model").to_owned();
-            self.set_option(&id, json!(model), false).await?;
+            // A new Copilot session names a built-in default, not the model it runs.
+            let resend = flavor.agent == COPILOT;
+            self.set_option(&id, json!(model), resend).await?;
             return Ok(true);
         }
         if let Some(models) = &state.models {
@@ -764,7 +853,7 @@ impl Configurer<'_> {
                 .into_iter()
                 .flatten()
                 .any(|entry| entry["modelId"] == model);
-            if !offered {
+            if !offered && !custom {
                 return Ok(false);
             }
             if models["currentModelId"] != model {
@@ -784,15 +873,33 @@ impl Configurer<'_> {
     ) -> Result<(), ConfigureError> {
         let model = selection.model.trim();
         let applied = match flavor.kind {
-            FlavorKind::Fx => self.apply_fx_model(flavor, model).await,
-            FlavorKind::Kiro => self.apply_kiro(selection).await,
-            FlavorKind::Generic if matches!(model, "" | "default" | "auto") => Ok(()),
-            FlavorKind::Generic => self.apply_catalog_model(model).await.map(drop),
+            FlavorKind::Fx => self.apply_fx_model(flavor, model).await.map(|()| true),
+            FlavorKind::Kiro => self.apply_kiro(selection).await.map(|()| true),
+            FlavorKind::Generic if model.is_empty() => Ok(true),
+            FlavorKind::Generic => self.apply_catalog_model(flavor, model).await,
         };
-        applied.map_err(|error| match error {
+        let rejected = |error| match error {
             AcpError::Rpc { code: -32602, .. } => ConfigureError::ModelRejected,
             error => ConfigureError::Acp(error),
-        })?;
+        };
+        // The catalog can follow another picked option (a provider switch), so the model is tried
+        // again after those; without one it is refused before anything of the agent's changes.
+        let mut pending = false;
+        if !applied.map_err(rejected)? {
+            let state = self.snapshot();
+            pending = selection.options.iter().any(|option| {
+                state.config_options.iter().any(|live| {
+                    live["id"] == option["id"]
+                        && !matches!(
+                            live["category"].as_str(),
+                            Some("mode" | "collaboration_mode")
+                        )
+                })
+            });
+            if !pending && model_not_offered(flavor, &state, model) {
+                return Err(ConfigureError::ModelRejected);
+            }
+        }
         let owned: &[&str] = match flavor.kind {
             FlavorKind::Fx => {
                 if selection.string_option("effort").is_none() {
@@ -838,16 +945,30 @@ impl Configurer<'_> {
             let Some(live) = live else {
                 continue;
             };
+            let value = match option["value"].as_str() {
+                Some(EMPTY_CHOICE) => json!(""),
+                Some(value) if value == literal_empty_choice() => json!(EMPTY_CHOICE),
+                _ => option["value"].clone(),
+            };
             if live["type"] == "select"
-                && let Some(value) = option["value"].as_str()
+                && let Some(value) = value.as_str()
                 && !select_values(live).iter().any(|v| v == value)
             {
                 continue;
             }
-            match self.set_option(id, option["value"].clone(), false).await {
+            match self.set_option(id, value, false).await {
                 Err(AcpError::Rpc { code: -32602, .. }) | Ok(()) => {}
                 Err(error) => return Err(error.into()),
             }
+        }
+        if pending
+            && !self
+                .apply_catalog_model(flavor, model)
+                .await
+                .map_err(rejected)?
+            && model_not_offered(flavor, &self.snapshot(), model)
+        {
+            return Err(ConfigureError::ModelRejected);
         }
         // `sessionConfigForPolicy`.
         if flavor.kind == FlavorKind::Kiro {
@@ -1271,6 +1392,7 @@ pub(crate) fn model_not_offered(flavor: &Flavor, state: &ConfigState, model: &st
         || model.is_empty()
         || model == "default"
         || model == "auto"
+        || flavor.custom_models.iter().any(|custom| custom == model)
     {
         return false;
     }

@@ -104,9 +104,11 @@ mod pi_subagents;
 mod prompt_commands;
 pub mod reconfigure;
 mod registry_auth;
+pub(crate) mod secret_references;
 pub(crate) mod setup;
 pub(crate) mod start_cancel;
 pub mod status;
+mod status_acp;
 mod status_advisory;
 mod status_cursor;
 mod status_flavors;
@@ -850,6 +852,13 @@ pub(crate) fn hydrate_settings(
             .flatten()
             .and_then(|bytes| String::from_utf8(bytes).ok())
     });
+    let Some(Value::Object(mut instances)) = settings.remove("providerInstances") else {
+        return;
+    };
+    for instance in instances.values_mut() {
+        secret_references::resolve(settings, instance);
+    }
+    settings.insert("providerInstances".into(), Value::Object(instances));
 }
 
 /// A provider instance's entry in `settings.json`, with its saved credentials read back.
@@ -863,6 +872,7 @@ pub(crate) fn instance_entry(config: &crate::config::ServerConfig, instance_id: 
         return Value::Null;
     };
     let mut only = Map::new();
+    only.extend(settings.remove_entry("secretProviders"));
     only.insert("providerInstances".into(), json!({ instance_id: entry }));
     hydrate_settings(config, &mut only);
     only["providerInstances"][instance_id].take()
@@ -917,8 +927,19 @@ impl Providers {
     }
 
     /// The ACP flavor for a provider instance.
-    fn flavor(&self, driver: &str, instance_id: &str) -> Result<acp_flavor::Flavor, ProviderError> {
-        let instance = instance_entry(&self.engine.config, instance_id);
+    async fn flavor(
+        &self,
+        driver: &str,
+        instance_id: &str,
+    ) -> Result<acp_flavor::Flavor, ProviderError> {
+        let config = &self.engine.config;
+        let mut instance = instance_entry(config, instance_id);
+        if driver == "acpRegistry" {
+            instance =
+                acp_registry_install::launchable(&config.base_dir, &config.caches_dir(), &instance)
+                    .await
+                    .map_err(|error| failed(str_field(&error, "message").unwrap_or_default()))?;
+        }
         acp_flavor::Flavor::for_instance(driver, instance_id, &instance).map_err(failed)
     }
 
@@ -1213,12 +1234,13 @@ impl Providers {
         // the agent does not take fails the turn.
         let picked = Configured::of(&start);
         if relaunch.is_none() {
-            let rejected =
-                acp_flavor::model_not_offered(&session.flavor, &lock(&session.config), &model);
-            let configured = if rejected {
-                Err(acp_flavor::ConfigureError::ModelRejected)
-            } else if session.configured.lock().await.as_ref() == Some(&picked) {
-                Ok(())
+            let configured = if session.configured.lock().await.as_ref() == Some(&picked) {
+                let state = lock(&session.config);
+                if acp_flavor::model_not_offered(&session.flavor, &state, &model) {
+                    Err(acp_flavor::ConfigureError::ModelRejected)
+                } else {
+                    Ok(())
+                }
             } else {
                 *session.configured.lock().await = None;
                 let cwd = lock(&session.payload)["cwd"]
@@ -1680,7 +1702,7 @@ impl Providers {
         model: &str,
         relaunch: bool,
     ) -> Result<(Arc<Session>, Value), ProviderError> {
-        let flavor = self.flavor(driver, instance_id)?;
+        let flavor = self.flavor(driver, instance_id).await?;
         let credential = start
             .prepare_mcp(self, false)
             .await

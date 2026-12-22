@@ -171,7 +171,11 @@ pub fn read_providers(caches_dir: &Path, settings: &Map<String, Value>) -> Vec<V
                 .and_then(Value::as_str)
                 .unwrap_or_else(|| display_name(&driver))
                 .to_owned();
-            if let Some(reason) = managed_policy::disallowed_driver(&driver) {
+            let blocked = managed_policy::disallowed_driver(&driver).or_else(|| {
+                let instance = instance.filter(|_| enabled)?;
+                crate::provider::secret_references::blocked(settings, instance)
+            });
+            if let Some(reason) = blocked {
                 let name = instance
                     .and_then(|instance| instance["displayName"].as_str())
                     .map(crate::mcp_oauth::js_trim)

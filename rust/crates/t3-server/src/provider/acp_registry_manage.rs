@@ -179,8 +179,11 @@ async fn project_root(providers: &Providers, project_id: &str) -> Result<String,
     })
 }
 
-/// `AcpRegistrySessions.sessionManager`: the instance's settings entry and its last snapshot.
-fn session_manager(providers: &Providers, instance_id: &str) -> Result<(Value, Value), Value> {
+/// `AcpRegistrySessions.sessionManager`: the instance, ready to launch, and its last snapshot.
+async fn session_manager(
+    providers: &Providers,
+    instance_id: &str,
+) -> Result<(Value, Value), Value> {
     let config = &providers.engine().config;
     let settings = read_settings(&config.settings_path());
     let placeholders =
@@ -202,8 +205,10 @@ fn session_manager(providers: &Providers, instance_id: &str) -> Result<(Value, V
         .and_then(|instances| instances.get(instance_id))
         .cloned()
         .unwrap_or(Value::Null);
-    let snapshot =
-        super::status::cached_snapshot(&config.caches_dir(), instance_id).unwrap_or(Value::Null);
+    let caches = config.caches_dir();
+    let instance =
+        super::acp_registry_install::launchable(&config.base_dir, &caches, &instance).await?;
+    let snapshot = super::status::cached_snapshot(&caches, instance_id).unwrap_or(Value::Null);
     Ok((instance, snapshot))
 }
 
@@ -319,7 +324,7 @@ fn forget_session(instance_id: &str, session_id: &str) {
 async fn list_sessions(providers: &Providers, input: &Value) -> Result<Value, Value> {
     let instance_id = str_field(input, "instanceId").unwrap_or_default();
     let cwd = project_root(providers, str_field(input, "projectId").unwrap_or_default()).await?;
-    let (instance, snapshot) = session_manager(providers, instance_id)?;
+    let (instance, snapshot) = session_manager(providers, instance_id).await?;
     if snapshot["nativeSessions"]["canList"] != true {
         return Err(operation_error(
             "session_list_unsupported",
@@ -498,7 +503,7 @@ async fn delete_session(providers: &Providers, input: &Value) -> Result<Value, V
     let session_id = str_field(input, "sessionId").unwrap_or_default().to_owned();
     let session_id_for_pages = session_id.clone();
     let cwd = project_root(providers, str_field(input, "projectId").unwrap_or_default()).await?;
-    let (instance, snapshot) = session_manager(providers, instance_id)?;
+    let (instance, snapshot) = session_manager(providers, instance_id).await?;
     if snapshot["nativeSessions"]["canDelete"] != true {
         return Err(operation_error(
             "session_delete_unsupported",
@@ -587,7 +592,7 @@ async fn providers_list(instance_id: &str, instance: &Value, cwd: &str) -> Resul
 async fn list_providers(providers: &Providers, input: &Value) -> Result<Value, Value> {
     let instance_id = str_field(input, "instanceId").unwrap_or_default();
     let cwd = project_root(providers, str_field(input, "projectId").unwrap_or_default()).await?;
-    let (instance, snapshot) = session_manager(providers, instance_id)?;
+    let (instance, snapshot) = session_manager(providers, instance_id).await?;
     if snapshot["configurableProviders"] != true {
         return Err(operation_error(
             "providers_unsupported",
@@ -608,7 +613,7 @@ async fn configure_provider(
         .unwrap_or_default()
         .to_owned();
     let cwd = project_root(providers, str_field(input, "projectId").unwrap_or_default()).await?;
-    let (instance, _) = session_manager(providers, instance_id)?;
+    let (instance, _) = session_manager(providers, instance_id).await?;
     if !disable
         && input["headers"]
             .as_object()
@@ -701,7 +706,7 @@ async fn configure_provider(
 
 async fn logout(providers: &Arc<Providers>, input: &Value) -> Result<Value, Value> {
     let instance_id = str_field(input, "instanceId").unwrap_or_default();
-    let (instance, snapshot) = session_manager(providers, instance_id)?;
+    let (instance, snapshot) = session_manager(providers, instance_id).await?;
     if snapshot["auth"]["canLogout"] != true {
         return Err(operation_error(
             "logout_unsupported",
