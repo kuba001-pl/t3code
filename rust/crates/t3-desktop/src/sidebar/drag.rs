@@ -1165,6 +1165,7 @@ impl Sidebar {
                     .rounded(ROW_RADIUS)
                     .bg(theme.sidebar)
                     .shadow_lg()
+                    .map(crate::ui::css_blur)
                     .child(self.heading(&outline, &members, rows, cx));
                 let shown = drag.list.items[drag.block()]
                     .iter()

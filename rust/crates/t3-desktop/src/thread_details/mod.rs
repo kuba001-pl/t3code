@@ -460,6 +460,7 @@ impl ThreadDetails {
             .size_full(),
         );
         popup(theme)
+            .shadow(Vec::new())
             .id("thread-details")
             .track_focus(&self.menu_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.on_key(event, cx)))

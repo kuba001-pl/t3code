@@ -216,6 +216,7 @@ impl Render for Dragged {
             .border_color(theme.border.opacity(0.65))
             .bg(theme.popover)
             .shadow_md()
+            .map(crate::ui::css_blur)
             .text_size(px(13.))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(theme.foreground.opacity(0.8))

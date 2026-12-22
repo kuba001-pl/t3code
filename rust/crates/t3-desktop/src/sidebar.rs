@@ -706,7 +706,8 @@ impl Sidebar {
             return div()
                 .rounded(ROW_RADIUS)
                 .bg(base.blend(theme.sidebar_row_active))
-                .shadow_lg();
+                .shadow_lg()
+                .map(crate::ui::css_blur);
         }
         let (rest, hover) = if draft {
             (theme.warning.opacity(0.04), theme.warning.opacity(0.08))
@@ -775,7 +776,7 @@ impl Sidebar {
             // A receded title comes forward under the pointer (`group-hover:text-foreground`).
             color: if recede
                 && self.hovered.as_ref() != Some(&thread.id)
-                && self.lifted(&thread.id).is_none()
+                && !self.lifted(&thread.id).is_some_and(|row| row.hovered)
             {
                 theme.sidebar_foreground.opacity(0.75)
             } else {
