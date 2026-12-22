@@ -1419,7 +1419,10 @@ impl Composer {
                                     }),
                             ),
                     )
-                    .child(kbd(&(number + 1).to_string(), theme)),
+                    .child(crate::settings::widgets::kbd(
+                        (number + 1).to_string(),
+                        theme,
+                    )),
             );
         }
         banner.child(options).into_any_element()
@@ -1997,25 +2000,6 @@ fn banner(border: gpui_kit::Hsla, surface: gpui_kit::Hsla) -> gpui_kit::Div {
         .line_height(px(16.))
 }
 
-fn kbd(text: &str, theme: &Theme) -> AnyElement {
-    div()
-        .flex_none()
-        .min_w(px(20.))
-        .h(px(20.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_1()
-        .rounded(px(4.))
-        .bg(theme.muted)
-        .border_1()
-        .border_color(theme.border)
-        .text_xs()
-        .text_color(theme.muted_foreground)
-        .child(text.to_owned())
-        .into_any_element()
-}
-
 fn ghost_icon_button(
     id: &'static str,
     name: &'static str,
@@ -2380,13 +2364,13 @@ impl Render for Composer {
                                 .items_center()
                                 .gap(px(6.))
                                 .h(px(28.))
-                                .ml(px(2.))
+                                .ml(px(3.))
                                 .pl(px(6.))
-                                .pr_2()
+                                .pr(px(9.))
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground.opacity(0.8))
-                                .child(icon("lock", px(16.), theme.muted_foreground))
+                                .child(icon("lock", px(16.), theme.foreground.opacity(0.8)))
                                 .when(labels, |chip| chip.child("Supervised")),
                         )
                     })
