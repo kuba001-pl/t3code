@@ -222,9 +222,8 @@ pub fn start(state: &SharedState) {
             publish_status(&reclaiming).await;
             tokio::time::sleep(MINUTE).await;
             let db = reclaiming.db.clone();
-            match tokio::task::spawn_blocking(move || reclaim(&db)).await {
-                Ok(Err(error)) => eprintln!("Database space reclamation failed: {error}"),
-                Ok(Ok(())) | Err(_) => {}
+            if let Ok(Err(error)) = tokio::task::spawn_blocking(move || reclaim(&db)).await {
+                eprintln!("Database space reclamation failed: {error}");
             }
         }
     });

@@ -35,7 +35,7 @@ pub fn defaults() -> &'static Map<String, Value> {
 fn normalize(settings: Map<String, Value>) -> Result<Map<String, Value>, SettingsError> {
     let mut settings =
         settings_schema::decode_file(&Value::Object(settings)).map_err(|issues| SettingsError {
-            cause: Some(Cause::schema(issues.to_string())),
+            cause: Some(Box::new(Cause::schema(issues.to_string()))),
             ..SettingsError::new("normalize")
         })?;
     settings_patch::normalize_provider_instances(&mut settings);
@@ -290,7 +290,7 @@ impl Cause {
 pub struct SettingsError {
     pub operation: &'static str,
     pub provider_instance_id: Option<String>,
-    pub cause: Option<Cause>,
+    pub cause: Option<Box<Cause>>,
     /// The policy's refusal: the locked setting, or the provider's label, and who manages it.
     pub managed_setting: Option<String>,
     pub provider_label: Option<String>,
@@ -407,7 +407,7 @@ impl SettingsStore {
 
     fn read_file(&self) -> Result<std::sync::Arc<SettingsFile>, SettingsError> {
         settings_file::load(&self.path).map_err(|error| SettingsError {
-            cause: Some(Cause::error(error.to_string())),
+            cause: Some(Box::new(Cause::error(error.to_string()))),
             ..SettingsError::new("read-file")
         })
     }
@@ -425,7 +425,7 @@ impl SettingsStore {
             && settings["projectSettingsFolded"] != true
         {
             let rows = migration::read_project_rows(database).map_err(|error| SettingsError {
-                cause: Some(Cause::error(error.to_string())),
+                cause: Some(Box::new(Cause::error(error.to_string()))),
                 ..SettingsError::new("read-project-settings")
             })?;
             changed |= migration::fold_project_settings(&mut settings, &rows);
@@ -471,7 +471,7 @@ impl SettingsStore {
                 .map(migration::read_provider_history)
                 .transpose()
                 .map_err(|error| SettingsError {
-                    cause: Some(Cause::error(error.to_string())),
+                    cause: Some(Box::new(Cause::error(error.to_string()))),
                     ..SettingsError::new("read-provider-history")
                 })?
                 .unwrap_or_default();
@@ -563,7 +563,7 @@ impl SettingsStore {
             serde_json::to_string_pretty(&stripped).expect("settings encode")
         );
         write_atomically(&self.path, &text).map_err(|error| SettingsError {
-            cause: Some(Cause::error(error.to_string())),
+            cause: Some(Box::new(Cause::error(error.to_string()))),
             ..SettingsError::new("write-file")
         })
     }
@@ -612,7 +612,7 @@ impl SettingsStore {
         let current = self.load_migrated()?;
         if let Some(failure) = &self.read_file()?.failure {
             return Err(SettingsError {
-                cause: Some(Cause::schema(failure.clone())),
+                cause: Some(Box::new(Cause::schema(failure.clone()))),
                 ..SettingsError::new("read-file")
             });
         }
@@ -637,7 +637,7 @@ impl SettingsStore {
                 continue;
             };
             return Err(SettingsError {
-                cause: Some(Cause::error(problem)),
+                cause: Some(Box::new(Cause::error(problem))),
                 ..SettingsError::new("write-secret-provider")
             });
         }
@@ -745,7 +745,7 @@ impl SettingsStore {
             if let Err(error) = outcome {
                 self.rollback(applied);
                 return Err(SettingsError {
-                    cause: Some(Cause::error(error.to_string())),
+                    cause: Some(Box::new(Cause::error(error.to_string()))),
                     ..SettingsError::new(if result.is_some() {
                         "write-secret"
                     } else {

@@ -171,12 +171,11 @@ async fn history(
         return refusal;
     }
     let trimmed = |key: &str| match query.get(key).map(|value| value.trim()) {
-        Some("") => Err(StatusCode::BAD_REQUEST.into_response()),
+        Some("") => Err(()),
         value => Ok(value.map(str::to_owned)),
     };
-    let (cursor, through) = match (trimmed("cursor"), trimmed("throughEntryId")) {
-        (Ok(Some(cursor)), Ok(through)) => (cursor, through),
-        _ => return StatusCode::BAD_REQUEST.into_response(),
+    let (Ok(Some(cursor)), Ok(through)) = (trimmed("cursor"), trimmed("throughEntryId")) else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
     let view = query.get("view").map(String::as_str);
     if !matches!(view, None | Some("conversation" | "activity" | "work")) {

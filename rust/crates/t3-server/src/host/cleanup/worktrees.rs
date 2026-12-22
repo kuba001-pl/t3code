@@ -218,7 +218,7 @@ impl<'a> Sweep<'a> {
 
     /// `pendingSettleScripts.has`.
     async fn settle_script_queued(&self, ids: &[String]) -> Result<bool, Fault> {
-        let pending = crate::orchestration::settle_scripts::pending(&self.input.state).await?;
+        let pending = crate::orchestration::settle_scripts::pending(self.input.state).await?;
         Ok(ids.iter().any(|id| pending.contains(id)))
     }
 
