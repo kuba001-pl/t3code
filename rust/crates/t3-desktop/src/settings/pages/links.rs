@@ -286,7 +286,7 @@ fn link_row(
         .items_center()
         .gap_3()
         .px_4()
-        .py(px(10.))
+        .py_3()
         .child(
             div()
                 .flex()

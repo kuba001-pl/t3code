@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use t3_protocol::http::{EnvironmentDescriptor, HttpError, ORCHESTRATION_PROTOCOL_VERSION};
+use t3_protocol::http::{
+    EnvironmentDescriptor, HttpError, ORCHESTRATION_PROTOCOL_VERSION, WELL_KNOWN_ENVIRONMENT_PATH,
+};
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -23,8 +25,6 @@ const DESCRIPTOR_TIMEOUT: Duration = Duration::from_secs(10);
 const ROUTE_CHECK_TIMEOUT: Duration = Duration::from_millis(2_500);
 /// Routes are tried in saved order until this has passed, then in the order they answer.
 const ROUTE_HEAD_START: Duration = Duration::from_millis(500);
-
-const NETWORK_BLOCKING_HINT: &str = "Your DNS or firewall may be blocking T3 Connect. Try another network, such as a different Wi-Fi or mobile data.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureReason {
@@ -115,10 +115,6 @@ impl ConnectError {
             self.reason,
             FailureReason::Authentication | FailureReason::Permission
         )
-    }
-
-    fn network(detail: String, reason: FailureReason) -> Self {
-        Self::new(reason, format!("{detail} {NETWORK_BLOCKING_HINT}"))
     }
 
     fn refused(status: u16, body: Option<&HttpError>, url: &Url) -> Self {
@@ -216,12 +212,12 @@ impl ConnectError {
                 FailureReason::RemoteUnavailable,
                 format!("Remote environment endpoint returned an invalid response from {url}."),
             ),
-            HttpRequestError::Transport(error) => Self::network(
+            HttpRequestError::Transport(error) => Self::new(
+                FailureReason::Network,
                 format!(
                     "Failed to fetch remote environment endpoint {url} ({}).",
                     root_cause(error)
                 ),
-                FailureReason::Network,
             ),
             HttpRequestError::Status { status, body } => {
                 Self::refused(status.as_u16(), body.as_deref(), url)
@@ -275,15 +271,18 @@ pub fn protocol_error(descriptor: &EnvironmentDescriptor) -> Option<ConnectError
 
 /// Who answers at `base`, within `limit`.
 pub async fn describe(base: &Url, limit: Duration) -> Result<EnvironmentDescriptor, ConnectError> {
+    let url = &base
+        .join(WELL_KNOWN_ENVIRONMENT_PATH)
+        .unwrap_or_else(|_| base.clone());
     match timeout(limit, http::fetch_descriptor(base)).await {
         Ok(Ok(descriptor)) => Ok(descriptor),
-        Ok(Err(error)) => Err(ConnectError::from_http(&error, base)),
-        Err(_) => Err(ConnectError::network(
+        Ok(Err(error)) => Err(ConnectError::from_http(&error, url)),
+        Err(_) => Err(ConnectError::new(
+            FailureReason::Timeout,
             format!(
-                "Remote environment endpoint {base} timed out after {}ms.",
+                "Remote environment endpoint {url} timed out after {}ms.",
                 limit.as_millis()
             ),
-            FailureReason::Timeout,
         )),
     }
 }
@@ -330,16 +329,16 @@ async fn open(route: &Route) -> Result<Socket, ConnectError> {
                 base,
             ))
         }
-        Ok(Err(error)) => Err(ConnectError::network(
-            format!("Failed to fetch remote environment endpoint {base} ({error})."),
+        Ok(Err(error)) => Err(ConnectError::new(
             FailureReason::Network,
+            format!("Failed to fetch remote environment endpoint {base} ({error})."),
         )),
-        Err(_) => Err(ConnectError::network(
+        Err(_) => Err(ConnectError::new(
+            FailureReason::Timeout,
             format!(
                 "Remote environment endpoint {base} timed out after {}ms.",
                 OPEN_TIMEOUT.as_millis()
             ),
-            FailureReason::Timeout,
         )),
     }
 }

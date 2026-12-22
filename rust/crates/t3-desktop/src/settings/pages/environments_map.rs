@@ -464,8 +464,8 @@ pub(super) fn health_tone(health: &Health, theme: &Theme) -> Hsla {
         Health::Unreachable(_) => theme.muted_foreground,
         Health::Reachable {
             expires_in_days: Some(_),
-        } => theme.warning_foreground,
-        Health::Reachable { .. } => theme.success_foreground,
+        } => theme.warning,
+        Health::Reachable { .. } => theme.foreground.opacity(0.7),
     }
 }
 
@@ -1735,11 +1735,16 @@ fn card(
                         .absolute()
                         .right(scene.n(-4.))
                         .bottom(scene.n(-4.))
+                        .p(px(2.))
                         .size(scene.n(10.))
                         .rounded_full()
-                        .border_2()
-                        .border_color(theme.card)
-                        .bg(status_color(phase, theme)),
+                        .bg(theme.card)
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded_full()
+                                .bg(status_color(phase, theme)),
+                        ),
                 );
             let color = if failed {
                 theme.destructive
