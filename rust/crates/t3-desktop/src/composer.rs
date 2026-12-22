@@ -69,6 +69,8 @@ pub struct Composer {
     drafts: HashMap<String, DraftAnswer>,
     /// The question whose card is folded to its header.
     folded_question: Option<String>,
+    /// The composer's laid-out width, from the last frame.
+    width: f32,
     question_index: usize,
     /// The prompt typed before a question took the text box; it comes back after.
     stashed_prompt: Option<String>,
@@ -163,6 +165,7 @@ impl Composer {
             question_request: None,
             drafts: HashMap::new(),
             folded_question: None,
+            width: f32::MAX,
             question_index: 0,
             stashed_prompt: None,
             terminal_contexts: HashMap::new(),
@@ -2021,6 +2024,7 @@ fn ghost_icon_button(
     div()
         .id(id)
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
         .size(px(28.))
@@ -2035,6 +2039,7 @@ fn stop_button(theme: &Theme, size: f32, stopping: bool, cx: &Context<Composer>)
     div()
         .id("stop")
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
         .size(px(size))
@@ -2149,6 +2154,7 @@ impl Render for Composer {
             div()
                 .id("submit-answer")
                 .flex()
+                .flex_none()
                 .items_center()
                 .h(px(28.))
                 .px_3()
@@ -2172,6 +2178,7 @@ impl Render for Composer {
             div()
                 .id("send")
                 .flex()
+                .flex_none()
                 .items_center()
                 .justify_center()
                 .size(px(32.))
@@ -2244,6 +2251,16 @@ impl Render for Composer {
                 None,
             ),
         };
+        // `resolveRestingComposerControlsLayout`: the permissions chip drops its label first.
+        let labels = {
+            // Medium weight runs about 2% wider than what is measured.
+            let text = |text: &str| f32::from(crate::ui::text_width(text, px(14.), window)) * 1.02;
+            let effort = effort_label.as_ref().map_or(0., |label| 4. + text(label));
+            let model = 40. + text(&model_name).min(224.) + effort;
+            let submit = if question.is_some() { 105. } else { 32. };
+            let row = self.width.min(f32::from(CONTENT_MAX_WIDTH)) - 18.;
+            model + 40. + text("Supervised") + 8. + 28. + 8. + 36. + submit <= row
+        };
         let picker_trigger =
             div()
                 .id("model-trigger")
@@ -2280,94 +2297,97 @@ impl Render for Composer {
                         })),
                 );
 
-        let card =
-            div()
-                .flex()
-                .flex_col()
-                .rounded(RADIUS_2XL)
-                .border_1()
-                .border_color(if theme.is_dark() {
-                    theme.foreground.opacity(0.05)
-                } else {
-                    theme.foreground.opacity(0.08)
-                })
-                // The web card is `--chat-composer-glass-surface` at 80% over a blurred
-                // backdrop; without backdrop blur, the same tone mixed over the canvas.
-                .bg(mix(theme.card, theme.background, 0.8))
-                .when(theme.shadow, Styled::shadow_sm)
-                .child(
-                    // `px-4 pt-4 pb-2` around the editor; the textarea's own inset (4px at its
-                    // smallest size) is taken out of the horizontal padding.
-                    // The editor lays its placeholder out on one line; the web's wraps, so it is
-                    // drawn here, under the empty editor.
-                    div()
-                        .px(px(12.))
-                        .pt_4()
-                        .pb_2()
-                        .text_sm()
-                        .children(self.attachment_strip(&theme, cx))
-                        .child(
-                            div()
-                                .relative()
-                                .when(self.input.read(cx).value().is_empty(), |editor| {
-                                    editor.child(
-                                        div()
-                                            .absolute()
-                                            .top_0()
-                                            .left(px(4.))
-                                            .right(px(4.))
-                                            .line_height(BODY_LINE)
-                                            .text_color(theme.muted_foreground)
-                                            .child(self.placeholder),
-                                    )
-                                })
-                                .child(self.editor(cx)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .px_2()
-                        .pb_2()
-                        .when(question.is_some(), |footer| footer.pt_2())
-                        .children(self.attach_button(&theme, cx))
-                        .child(div().flex_1())
-                        .child(div().relative().child(picker_trigger).children(
-                            self.picker_open.then(|| {
-                                deferred(
+        let card = div()
+            .flex()
+            .flex_col()
+            .rounded(RADIUS_2XL)
+            .border_1()
+            .border_color(if theme.is_dark() {
+                theme.foreground.opacity(0.05)
+            } else {
+                theme.foreground.opacity(0.08)
+            })
+            // The web card is `--chat-composer-glass-surface` at 80% over a blurred
+            // backdrop; without backdrop blur, the same tone mixed over the canvas.
+            .bg(mix(theme.card, theme.background, 0.8))
+            .when(theme.shadow, Styled::shadow_sm)
+            .child(
+                // `px-4 pt-4 pb-2` around the editor; the textarea's own inset (4px at its
+                // smallest size) is taken out of the horizontal padding.
+                // The editor lays its placeholder out on one line; the web's wraps, so it is
+                // drawn here, under the empty editor.
+                div()
+                    .px(px(12.))
+                    .pt_4()
+                    .pb_2()
+                    .text_sm()
+                    .children(self.attachment_strip(&theme, cx))
+                    .child(
+                        div()
+                            .relative()
+                            .when(self.input.read(cx).value().is_empty(), |editor| {
+                                editor.child(
                                     div()
                                         .absolute()
-                                        .bottom(px(32.))
-                                        .right_0()
-                                        .child(self.model_picker(&theme, window, cx)),
+                                        .top_0()
+                                        .left(px(4.))
+                                        .right(px(4.))
+                                        .line_height(BODY_LINE)
+                                        .text_color(theme.muted_foreground)
+                                        .child(self.placeholder),
                                 )
-                                .with_priority(1)
-                            }),
-                        ))
-                        .when(supervised, |row| {
-                            row.child(
+                            })
+                            .child(self.editor(cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .pb_2()
+                    .when(question.is_some(), |footer| footer.pt_2())
+                    .children(self.attach_button(&theme, cx))
+                    .child(div().flex_1())
+                    .child(div().relative().min_w_0().child(picker_trigger).children(
+                        self.picker_open.then(|| {
+                            deferred(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .h(px(28.))
-                                    .px_2()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.foreground.opacity(0.8))
-                                    .child(icon("lock", px(16.), theme.muted_foreground))
-                                    .child("Supervised"),
+                                    .absolute()
+                                    .bottom(px(32.))
+                                    .right_0()
+                                    .child(self.model_picker(&theme, window, cx)),
                             )
-                        })
-                        .child(div().w(px(8.)))
-                        .child(ghost_icon_button("voice", "mic", &theme))
-                        .child(div().w(px(8.)))
-                        .children(previous)
-                        .child(primary)
-                        .children(stop.map(|stop| div().ml(px(6.)).child(stop))),
-                );
+                            .with_priority(1)
+                        }),
+                    ))
+                    .when(supervised, |row| {
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(6.))
+                                .h(px(28.))
+                                .ml(px(2.))
+                                .pl(px(6.))
+                                .pr_2()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground.opacity(0.8))
+                                .child(icon("lock", px(16.), theme.muted_foreground))
+                                .when(labels, |chip| chip.child("Supervised")),
+                        )
+                    })
+                    .child(div().w(px(8.)))
+                    .child(ghost_icon_button("voice", "mic", &theme))
+                    .child(div().w(px(8.)))
+                    .children(previous)
+                    .child(primary)
+                    .children(stop.map(|stop| div().ml(px(6.)).child(stop))),
+            );
 
+        let this = cx.entity();
         div()
             .relative()
             .flex()
@@ -2377,7 +2397,20 @@ impl Render for Composer {
             .pb(px(20.))
             .child(
                 gpui_kit::canvas(
-                    |bounds, _, _| HEIGHT.set(f32::from(bounds.size.height)),
+                    move |bounds, _, cx| {
+                        HEIGHT.set(f32::from(bounds.size.height));
+                        // Its own padding is 48px on each side.
+                        let width = f32::from(bounds.size.width) - 96.;
+                        if this.read(cx).width != width {
+                            let this = this.clone();
+                            cx.defer(move |cx| {
+                                this.update(cx, |this, cx| {
+                                    this.width = width;
+                                    cx.notify();
+                                });
+                            });
+                        }
+                    },
                     |_, _, _, _| {},
                 )
                 .absolute()
