@@ -37,6 +37,7 @@ mod message_footer;
 mod model_name;
 mod open_vsx;
 mod palette;
+mod editors;
 mod permissions;
 mod pr_detail;
 mod project_icon;
@@ -91,6 +92,7 @@ actions!(
         ToggleRightPanelMaximized,
         CloseRightPanelSurface,
         ToggleDiff,
+        ToggleThreadDetails,
         TogglePalette,
         NewThread,
         NewLocalThread,

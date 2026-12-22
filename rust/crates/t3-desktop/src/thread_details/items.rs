@@ -1,0 +1,329 @@
+//! What the card shows and in which order (`threadDetailsItems.ts`, `ThreadDetailsItemsMenu.tsx`,
+//! `ThreadDetailsBlocks.tsx`).
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, Div, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled, Window, deferred, div,
+    px,
+};
+use serde_json::{Map, Value, json};
+
+use super::ThreadDetails;
+use crate::menu;
+use crate::settings::store;
+use crate::theme::{RADIUS, Theme};
+use crate::ui::{icon, theme};
+
+/// `THREAD_DETAILS_ITEMS` this client has: the id settings keep, and its label.
+pub const ITEMS: [(&str, &str); 6] = [
+    ("environment", "Environment and worktree"),
+    ("openIn", "Open in editor"),
+    ("scripts", "Project scripts"),
+    ("branch", "Branch and pull request"),
+    ("gitActions", "Git actions"),
+    ("changes", "Changes"),
+];
+
+/// `THREAD_DETAILS_BLOCKS`: what moves as one. Neighbours of a group share a section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Block {
+    Environment,
+    OpenIn,
+    Scripts,
+    Branch,
+    Git,
+}
+
+const BLOCKS: [Block; 5] = [
+    Block::Environment,
+    Block::OpenIn,
+    Block::Scripts,
+    Block::Branch,
+    Block::Git,
+];
+
+impl Block {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Environment => "environment",
+            Self::OpenIn => "openIn",
+            Self::Scripts => "scripts",
+            Self::Branch => "branch",
+            Self::Git => "git",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Environment => "Environment and worktree",
+            Self::OpenIn => "Open in editor",
+            Self::Scripts => "Project scripts",
+            Self::Branch => "Branch and pull request",
+            Self::Git => "Git actions",
+        }
+    }
+
+    pub fn group(self) -> &'static str {
+        match self {
+            Self::Environment | Self::OpenIn | Self::Scripts => "workspace",
+            Self::Branch | Self::Git => "versionControl",
+        }
+    }
+}
+
+/// The settings' choices that differ from the defaults; every item here shows by default.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Visibility(Map<String, Value>);
+
+impl Visibility {
+    pub fn has(&self, id: &str) -> bool {
+        self.0.get(id) != Some(&Value::Bool(false))
+    }
+}
+
+pub fn visibility(cx: &mut App) -> Visibility {
+    let chosen = store::client_value("threadDetailsItems", cx);
+    Visibility(chosen.as_object().cloned().unwrap_or_default())
+}
+
+pub fn visible_count(cx: &mut App) -> usize {
+    let visible = visibility(cx);
+    ITEMS.iter().filter(|(id, _)| visible.has(id)).count()
+}
+
+/// `resolveThreadDetailsOrder`: the saved order, with a block it never mentions after its default
+/// neighbour.
+pub fn order(cx: &mut App) -> Vec<Block> {
+    let saved = store::client_value("threadDetailsOrder", cx);
+    let mut order: Vec<Block> = Vec::new();
+    for id in saved.as_array().into_iter().flatten() {
+        if let Some(block) = BLOCKS.into_iter().find(|block| *id == block.id())
+            && !order.contains(&block)
+        {
+            order.push(block);
+        }
+    }
+    for (index, block) in BLOCKS.into_iter().enumerate() {
+        if !order.contains(&block) {
+            let after = index
+                .checked_sub(1)
+                .and_then(|before| order.iter().position(|b| *b == BLOCKS[before]));
+            order.insert(after.map_or(0, |at| at + 1), block);
+        }
+    }
+    order
+}
+
+/// `moveThreadDetailsBlock`; the default order saves as `[]`.
+fn move_block(block: Block, target: Block, cx: &mut App) {
+    let mut next = order(cx);
+    let (Some(from), Some(to)) = (
+        next.iter().position(|b| *b == block),
+        next.iter().position(|b| *b == target),
+    ) else {
+        return;
+    };
+    let moved = next.remove(from);
+    next.insert(to, moved);
+    let ids: Vec<&str> = if next == BLOCKS {
+        Vec::new()
+    } else {
+        next.iter().map(|block| block.id()).collect()
+    };
+    store::set_client(vec![("threadDetailsOrder".into(), json!(ids))], cx);
+}
+
+/// `setThreadDetailsItem`.
+fn set_item(id: &str, shown: bool, cx: &mut App) {
+    let mut chosen = visibility(cx).0;
+    if shown {
+        chosen.remove(id);
+    } else {
+        chosen.insert(id.to_owned(), Value::Bool(false));
+    }
+    store::set_client(
+        vec![("threadDetailsItems".into(), Value::Object(chosen))],
+        cx,
+    );
+}
+
+/// The menu's rows, which the card's context menu and Settings share. `changed` runs after each
+/// choice.
+pub fn menu_rows<T: 'static>(
+    theme: &Theme,
+    cx: &mut Context<T>,
+    changed: impl Fn(&mut T, bool, &mut Context<T>) + Clone + 'static,
+) -> Div {
+    let visible = visibility(cx);
+    let customized = visible != Visibility(Map::new()) || order(cx) != BLOCKS;
+    let checks = ITEMS.map(|(id, label)| {
+        let shown = visible.has(id);
+        let changed = changed.clone();
+        menu::checkbox(id, shown, label, theme).on_click(cx.listener(move |this, _, _, cx| {
+            set_item(id, !shown, cx);
+            changed(this, false, cx);
+        }))
+    });
+    div()
+        .child(menu::group_label("Show in thread details", theme))
+        .children(checks)
+        .child(menu::separator(theme))
+        .child(
+            menu::row("details-items-reset", theme)
+                .child("Reset to default")
+                .when(!customized, |row| row.opacity(0.64).cursor_default())
+                .when(customized, |row| {
+                    row.on_click(cx.listener(move |this, _, _, cx| {
+                        store::set_client(
+                            vec![
+                                ("threadDetailsItems".into(), json!({})),
+                                ("threadDetailsOrder".into(), json!([])),
+                                ("threadDetailsUsageEnabled".into(), Value::Bool(false)),
+                            ],
+                            cx,
+                        );
+                        changed(this, true, cx);
+                    }))
+                }),
+        )
+}
+
+/// The block under the pointer while its grip is dragged (`DragOverlay`).
+struct Dragged(Block);
+
+impl Render for Dragged {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme(cx);
+        div()
+            .font_family(crate::assets::UI_FONT)
+            .flex()
+            .items_center()
+            .h(px(32.))
+            .gap(px(10.))
+            .px(px(10.))
+            .rounded(RADIUS)
+            .border_1()
+            .border_color(theme.border.opacity(0.65))
+            .bg(theme.popover)
+            .shadow_md()
+            .text_size(px(13.))
+            .font_weight(gpui_kit::FontWeight::MEDIUM)
+            .text_color(theme.foreground.opacity(0.8))
+            .child(icon("grip-vertical", px(12.), theme.muted_foreground))
+            .child(self.0.label())
+    }
+}
+
+impl ThreadDetails {
+    /// `BlockGrip`: a block with the grip in its left gutter, which drags it to another's place.
+    pub(super) fn movable(
+        &self,
+        block: Block,
+        rows: AnyElement,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let group: SharedString = format!("details-block-{}", block.id()).into();
+        let target = group.clone();
+        let ink = theme.muted_foreground.opacity(0.7);
+        let line = theme.primary;
+        let order = order(cx);
+        let at = order.iter().position(|b| *b == block);
+        let below = self
+            .dragging
+            .and_then(|dragged| order.iter().position(|b| *b == dragged))
+            < at;
+        let dimmed = self.dragging == Some(block) && cx.has_active_drag();
+        let this = cx.weak_entity();
+        div()
+            .id(block.id())
+            .group(group.clone())
+            .relative()
+            .when(dimmed, |row| row.opacity(0.4))
+            .child(
+                div()
+                    .id("grip")
+                    .absolute()
+                    .left(px(-8.))
+                    .top_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(10.))
+                    .h(px(32.))
+                    .cursor_grab()
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+                    .child(icon("grip-vertical", px(12.), ink))
+                    .on_drag(DragBlock(block), move |dragged, _, _, cx| {
+                        let block = dragged.0;
+                        let _ = this.update(cx, |this, cx| {
+                            this.dragging = Some(block);
+                            cx.notify();
+                        });
+                        cx.new(|_| Dragged(block))
+                    }),
+            )
+            .child(rows)
+            // The line marks where the block lands: after its target when it moves down.
+            .child(
+                div()
+                    .absolute()
+                    .left_2()
+                    .right_2()
+                    .h(px(2.))
+                    .rounded_full()
+                    .map(|rule| {
+                        if below {
+                            rule.bottom(px(-1.))
+                        } else {
+                            rule.top(px(-1.))
+                        }
+                    })
+                    .when(self.dragging != Some(block), |rule| {
+                        rule.group_drag_over::<DragBlock>(target, move |style| style.bg(line))
+                    }),
+            )
+            .on_drop(cx.listener(move |this, dragged: &DragBlock, _, cx| {
+                this.dragging = None;
+                if dragged.0 != block {
+                    move_block(dragged.0, block, cx);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// The card's context menu.
+    pub(super) fn items_menu(
+        &self,
+        at: Point<Pixels>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rows = menu_rows(theme, cx, |this: &mut Self, reset, cx| {
+            if reset {
+                this.close_menu(cx);
+            }
+            cx.notify();
+        });
+        deferred(
+            gpui_kit::anchored()
+                .position(at)
+                .snap_to_window_with_margin(px(5.))
+                .child(
+                    menu::surface(theme)
+                        .id("details-items-menu")
+                        .occlude()
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menu(cx)))
+                        .child(rows),
+                ),
+        )
+        .with_priority(3)
+        .into_any_element()
+    }
+}
+
+/// A block in flight.
+struct DragBlock(Block);

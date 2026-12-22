@@ -33,35 +33,6 @@ pub const LINE_HEIGHT: f32 = 20.;
 pub const CODE_SIZE: f32 = 13.;
 const CH: f32 = 7.8;
 
-/// `EDITORS` labels (`packages/contracts/src/editor.ts`); the file manager is "Files" on Linux.
-pub(crate) fn editor_label(id: &str) -> &'static str {
-    match id {
-        "cursor" => "Cursor",
-        "trae" => "Trae",
-        "kiro" => "Kiro",
-        "vscode" => "VS Code",
-        "vscode-insiders" => "VS Code Insiders",
-        "vscodium" => "VSCodium",
-        "zed" => "Zed",
-        "antigravity" => "Antigravity",
-        "idea" => "IntelliJ IDEA",
-        "aqua" => "Aqua",
-        "clion" => "CLion",
-        "datagrip" => "DataGrip",
-        "dataspell" => "DataSpell",
-        "goland" => "GoLand",
-        "phpstorm" => "PhpStorm",
-        "pycharm" => "PyCharm",
-        "rider" => "Rider",
-        "rubymine" => "RubyMine",
-        "rustrover" => "RustRover",
-        "webstorm" => "WebStorm",
-        "file-manager" => "Files",
-        "devin" => "Devin",
-        _ => "Editor",
-    }
-}
-
 /// The code view's colours: `--code-background` and Pierre's line numbers and caret line.
 struct CodeColors {
     bg: Hsla,
@@ -835,19 +806,8 @@ impl FilesPanel {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let session = self.session.read(cx);
-        let available: Vec<String> = session.server_config["availableEditors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.as_str().map(str::to_owned))
-            .collect();
-        let stored = crate::settings::store::client_value("lastEditor", cx);
-        let preferred = stored
-            .as_str()
-            .filter(|e| available.iter().any(|a| a == e))
-            .map(str::to_owned)
-            .or_else(|| available.first().cloned());
+        let session = self.session.clone();
+        let (available, preferred) = session.read(cx).editors(cx);
         let border = theme.input;
         let bg = if theme.is_dark() {
             theme.foreground.opacity(0.035)
@@ -855,15 +815,8 @@ impl FilesPanel {
             theme.background
         };
         let hover = theme.accent;
-        let glyph = match preferred.as_deref() {
-            Some("file-manager") => "folder-closed",
-            _ => "square-arrow-out-up-right",
-        };
         let target = path.to_owned();
         let menu_open = self.editor_menu;
-        let chord = crate::keybindings::shortcut("editor.openFavorite", "mod+o", cx)
-            .map(|spec| crate::keybindings::label(&spec));
-        let _ = folder;
         div()
             .relative()
             .flex()
@@ -883,7 +836,7 @@ impl FilesPanel {
                     .bg(bg)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .child(icon(glyph, px(14.), theme.muted_foreground))
+                    .child(crate::editors::mark(preferred, px(14.), theme))
                     .tooltip(tip("Open file in preferred editor"))
                     .on_click(cx.listener(move |this, _, _, cx| this.open_in_editor(&target, cx))),
             )
@@ -915,78 +868,9 @@ impl FilesPanel {
                     })),
             )
             .when(menu_open, |anchor| {
-                let rows = if available.is_empty() {
-                    vec![
-                        div()
-                            .px_2()
-                            .h(px(32.))
-                            .flex()
-                            .items_center()
-                            .text_sm()
-                            .opacity(0.64)
-                            .child("No installed editors found")
-                            .into_any_element(),
-                    ]
-                } else {
-                    available
-                        .iter()
-                        .enumerate()
-                        .map(|(index, editor)| {
-                            let editor = editor.clone();
-                            let glyph = if editor == "file-manager" {
-                                "folder-closed"
-                            } else {
-                                "square-arrow-out-up-right"
-                            };
-                            // `MenuItem`: `sm:min-h-7`, and its icon's `-mx-0.5` at 80%.
-                            div()
-                                .id(("editor", index))
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .h(px(28.))
-                                .px_2()
-                                .rounded(px(4.))
-                                .text_sm()
-                                .text_color(theme.foreground)
-                                .cursor_pointer()
-                                .hover(move |style| style.bg(hover))
-                                .child(div().mx(px(-2.)).child(icon(
-                                    glyph,
-                                    px(16.),
-                                    theme.muted_foreground.opacity(0.8),
-                                )))
-                                .child(editor_label(&editor))
-                                .when_some(
-                                    chord
-                                        .clone()
-                                        .filter(|_| preferred.as_deref() == Some(editor.as_str())),
-                                    |row, chord| {
-                                        row.child(
-                                            div()
-                                                .ml_auto()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.muted_foreground)
-                                                .child(chord),
-                                        )
-                                    },
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    crate::settings::store::set_client(
-                                        vec![(
-                                            "lastEditor".into(),
-                                            serde_json::Value::from(editor.clone()),
-                                        )],
-                                        cx,
-                                    );
-                                    this.editor_menu = false;
-                                    cx.notify();
-                                }))
-                                .into_any_element()
-                        })
-                        .collect()
-                };
+                let rows = crate::editors::rows(&available, preferred, theme, cx, |this: &mut Self, _| {
+                    this.editor_menu = false;
+                });
                 anchor.child(
                     deferred(
                         div().absolute().top(px(28.)).right_0().child(
@@ -1009,7 +893,7 @@ impl FilesPanel {
                                     this.editor_menu = false;
                                     cx.notify();
                                 }))
-                                .children(rows),
+                                .child(rows),
                         ),
                     )
                     .with_priority(1),

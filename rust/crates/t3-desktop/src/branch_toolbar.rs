@@ -694,6 +694,73 @@ impl BranchToolbar {
         Some(composer.read(cx).effective_model(cx)?.instance_id)
     }
 
+    /// The workspace's glyph and name (`resolveCurrentWorkspaceLabel`).
+    pub fn workspace(&self) -> (&'static str, &'static str) {
+        if self.new_worktree {
+            ("folder-git-2", "New worktree")
+        } else if self.worktree_path.is_some() {
+            ("folder-git", "Current worktree")
+        } else {
+            ("folder", "Current checkout")
+        }
+    }
+
+    pub fn trigger_label(&self) -> String {
+        let active = self.active_branch();
+        let is_remote = active.as_ref().and_then(|name| {
+            let refs = &self.refs.refs;
+            let entry = refs.iter().find(|entry| &entry.name == name)?;
+            Some(entry.is_remote)
+        });
+        branch_trigger_label(
+            active.as_deref(),
+            self.new_worktree,
+            self.start_from_origin,
+            is_remote,
+        )
+    }
+
+    /// `isGitRepo`: assumed until the status says otherwise.
+    pub fn is_repo(&self) -> bool {
+        let local = self.status.local.as_ref();
+        local.is_none_or(|local| local["isRepo"].as_bool() != Some(false))
+    }
+
+    /// "No project" runs in the shared scratch folder, which never gets git.
+    pub fn is_scratch(&self, cx: &App) -> bool {
+        self.cwd.as_deref().is_some_and(|cwd| {
+            let root = self.session.read(cx).scratch_root();
+            root.is_some_and(|root| cwd.trim_end_matches('/') == root.trim_end_matches('/'))
+        })
+    }
+
+    /// `offersWorkspaceModes`.
+    pub fn offers_workspaces(&self, cx: &App) -> bool {
+        self.is_repo() && !self.is_scratch(cx)
+    }
+
+    /// "New worktree" is picked and none exists yet.
+    pub fn is_new_worktree(&self) -> bool {
+        self.new_worktree
+    }
+
+    /// The folder the branch and the git actions belong to.
+    pub fn folder(&self) -> Option<&str> {
+        self.status_cwd.as_deref()
+    }
+
+    /// Follows a branch a git action created (`branchFollower.follow`).
+    pub fn follow_created(&mut self, branch: String, cx: &mut Context<Self>) {
+        let worktree = self.worktree_path.clone();
+        self.set_branch(branch, worktree, cx);
+    }
+
+    pub fn close_popups(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.picker_open) {
+            cx.notify();
+        }
+    }
+
     fn close_permissions(&self, cx: &mut Context<Self>) {
         self.permissions.update(cx, |menu, cx| menu.close(cx));
     }
@@ -1033,7 +1100,7 @@ impl BranchToolbar {
 
     /// `useOpenPrLink`: in the thread's right panel unless `pullRequestLinksOpenInApp` is off or
     /// a modifier asks for the browser (`shouldOpenPullRequestExternally`).
-    fn open_pull_request(
+    pub fn open_pull_request(
         &mut self,
         url: &str,
         event: &gpui_kit::ClickEvent,
@@ -1509,56 +1576,23 @@ impl Render for BranchToolbar {
             .compatible_runtime_mode(self.provider(cx).as_deref(), cx);
         let (mode_label, mode_icon) = crate::ui::runtime_mode_label(mode);
         let permissions_open = self.permissions.read(cx).open;
-        let session = self.session.clone();
-        let (workspace_icon, workspace_label) = if self.new_worktree {
-            ("folder-git-2", "New worktree")
-        } else if self.worktree_path.is_some() {
-            ("folder-git", "Current worktree")
-        } else {
-            ("folder", "Current checkout")
-        };
-        let active = self.active_branch();
-        let is_remote = active.as_ref().and_then(|name| {
-            self.refs
-                .refs
-                .iter()
-                .find(|entry| &entry.name == name)
-                .map(|entry| entry.is_remote)
-        });
-        let branch_label = branch_trigger_label(
-            active.as_deref(),
-            self.new_worktree,
-            self.start_from_origin,
-            is_remote,
-        );
+        let (workspace_icon, workspace_label) = self.workspace();
         // `ComposerContextLabel` caps it at 240px; `MiddleTruncate` keeps the last segment.
-        let branch_label = crate::ui::fit_middle(&branch_label, px(240.), px(12.), window);
+        let branch_label = crate::ui::fit_middle(&self.trigger_label(), px(240.), px(12.), window);
         let track_trigger = |this: &mut Self, hovered: &bool, cx: &mut Context<Self>| {
             this.over_trigger = *hovered;
             cx.notify();
         };
-        // `isGitRepo` assumes a repository until the status says otherwise; "No project" never
-        // offers workspace modes (`offersWorkspaceModes`).
-        let is_repo = self
-            .status
-            .local
-            .as_ref()
-            .and_then(|local| local["isRepo"].as_bool())
-            .unwrap_or(true);
-        let is_scratch = self.cwd.as_deref().is_some_and(|cwd| {
-            session
-                .read(cx)
-                .scratch_root()
-                .is_some_and(|root| cwd.trim_end_matches('/') == root.trim_end_matches('/'))
-        });
+        let offers_workspaces = self.offers_workspaces(cx);
+        let offers_branches = self.cwd.is_some() && self.is_repo();
         // `labelsOverflow`: every label hides (icons only) when the strip can't hold them all,
         // and comes back only with 16px to spare.
         let label_width = |label: &str| f32::from(crate::ui::text_width(label, px(12.), window));
         let mut needed = Vec::new();
-        if is_repo && !is_scratch {
+        if offers_workspaces {
             needed.push(label_width(workspace_label));
         }
-        if self.cwd.is_some() && is_repo {
+        if offers_branches {
             needed.push(label_width(&branch_label));
         }
         needed.push(label_width(mode_label));
@@ -1686,10 +1720,10 @@ impl Render for BranchToolbar {
                 .absolute()
                 .size_full(),
             )
-            .when(is_repo && !is_scratch, |strip| strip.child(workspace))
+            .when(offers_workspaces, |strip| strip.child(workspace))
             .when(wide, |strip| strip.child(div().flex_1()))
             .children(pr_badge)
-            .when(self.cwd.is_some() && is_repo, |strip| strip.child(branch))
+            .when(offers_branches, |strip| strip.child(branch))
             .when(!wide, |strip| strip.child(div().flex_1()))
             .child(permissions)
     }
