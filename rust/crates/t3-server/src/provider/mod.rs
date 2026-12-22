@@ -3606,8 +3606,16 @@ async fn handle_inbound(
     }
 }
 
+/// What a turn whose run moved to another attempt still writes: the provider thread belongs to
+/// the new attempt.
+pub(crate) fn superseded_events(events: Vec<Event>) -> Vec<Event> {
+    let mut events = events;
+    events.retain(|event| event.kind != "provider-thread.updated");
+    events
+}
+
 /// Whether the run moved on to another attempt (a steering restart).
-async fn superseded(engine: &Engine, started: &Started) -> bool {
+pub(crate) async fn superseded(engine: &Engine, started: &Started) -> bool {
     let run_id = started.run_id.clone();
     let attempt_id = str_field(&started.attempt, "id")
         .unwrap_or_default()

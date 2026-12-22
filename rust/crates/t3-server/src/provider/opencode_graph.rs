@@ -14,7 +14,9 @@ use super::notification::{Report, background_work_notification};
 use super::opencode::{self, OcSession, ThreadState};
 use super::opencode_adapter::{self as adapter, Ctx, DRIVER, OcTurn, Pending, ShellTool};
 use super::opencode_server::location;
-use super::{Providers, Started, Writer, checkpoint_effects, finalize, lock, run_settled};
+use super::{
+    Providers, Started, Writer, checkpoint_effects, finalize, lock, run_settled, superseded,
+};
 use crate::orchestration::commands::canonical_provider_thread;
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
@@ -3605,7 +3607,10 @@ async fn settle_run(
         stop_seen,
         writer,
     } = ending;
-    if stop_seen || run_settled(&engine, &started.run_id).await {
+    if stop_seen
+        || superseded(&engine, &started).await
+        || run_settled(&engine, &started.run_id).await
+    {
         writer.finish(Vec::new(), Vec::new()).await;
     } else {
         let terminal = finalize(&engine, &started, &status, Vec::new()).await;

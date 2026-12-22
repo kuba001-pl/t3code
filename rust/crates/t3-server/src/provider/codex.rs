@@ -19,6 +19,7 @@ use super::mcp::McpLease;
 use super::{
     Event, ProviderError, Providers, RunStartContext, Writer, begin_run, canonical_session,
     checkpoint_effects, failed, finalize, instance_entry, lock, run_settled, session_events,
+    superseded, superseded_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::mcp::sessions::McpProviderSessionConfig;
@@ -961,7 +962,11 @@ pub(crate) async fn open_session(
             let Some(session) = routed.upgrade() else {
                 break;
             };
-            *lock(&session.last_activity) = tokio::time::Instant::now();
+            // An unload's own answer is not activity.
+            if !matches!(&message, Inbound::Notification { method, .. } if method == "thread/closed")
+            {
+                *lock(&session.last_activity) = tokio::time::Instant::now();
+            }
             let thread_id = match &message {
                 Inbound::Notification { params, .. } | Inbound::Request { params, .. } => {
                     params["threadId"]
@@ -1321,13 +1326,7 @@ pub(crate) async fn start_turn(
             None
         };
         match attempt {
-            Some(Ok(native)) => {
-                lock(&session.phase)
-                    .app_by_native
-                    .insert(native.clone(), start.thread_id.clone());
-                write(session.report_phase()).await?;
-                forked = Some((fork, native));
-            }
+            Some(Ok(native)) => forked = Some((fork, native)),
             Some(Err(error)) => {
                 // `ProviderAdapterForkThreadError` wraps the cause, so the notice names the thread.
                 let failure = format!(
@@ -1492,6 +1491,13 @@ pub(crate) async fn start_turn(
         session
             .apply_thread_name(&native_thread_id, &start.thread_title)
             .await;
+    }
+    // A fork reaches its first turn without being started or resumed.
+    if forked.is_some() {
+        lock(&session.phase)
+            .app_by_native
+            .insert(native_thread_id.clone(), start.thread_id.clone());
+        write(session.report_phase()).await?;
     }
     let codex_config = config_read(&client, &start.cwd).await;
     let (approval, reviewer, sandbox) = turn_permissions(&start.runtime_mode);
@@ -1946,7 +1952,9 @@ async fn run_turn(
             &completed_at,
         ));
     }
-    if settled_by_stop || run_settled(&engine, &started.run_id).await {
+    if superseded(&engine, &started).await {
+        writer.finish(superseded_events(events), Vec::new()).await;
+    } else if settled_by_stop || run_settled(&engine, &started.run_id).await {
         // The command that stopped the run already settled it and captured its checkpoint.
         writer.finish(events, Vec::new()).await;
     } else {
@@ -2803,10 +2811,9 @@ pub(super) async fn write_by_thread(
     engine.write(batch, Vec::new()).await
 }
 
-/// `ProviderSessionManager`'s idle release. The app-server closes once none of its threads ran a
-/// turn or reported anything for [`super::IDLE_TIMEOUT`]; while others are busy, only this thread
-/// is unloaded. Background work, and a dev server an agent started, would end with the process
-/// and keep it open.
+/// `ProviderSessionManager`'s idle release: this thread is unloaded, then the app-server closes
+/// once none of its threads ran a turn or reported anything for [`super::IDLE_TIMEOUT`].
+/// Background work, and a dev server an agent started, would end with either and keep it open.
 async fn release_when_idle(
     providers: &Providers,
     session: &Arc<CodexSession>,
@@ -2821,34 +2828,33 @@ async fn release_when_idle(
         if !unloaded && lock(&session.thread_turns).get(thread_id).copied() != generation {
             return;
         }
-        let quiet = lock(&session.last_activity).elapsed();
-        if lock(&session.turns).is_empty() && quiet >= super::IDLE_TIMEOUT {
-            let bound = lock(&session.bound).clone();
-            if session.has_pending_work(None) || has_agent_server_for_threads(bound).await {
+        if !unloaded {
+            if session.has_pending_work(Some(native_thread_id))
+                || has_agent_server_for_threads(vec![thread_id.clone()]).await
+            {
                 tokio::time::sleep(super::IDLE_TIMEOUT).await;
                 continue;
             }
-            if release_idle_session(providers, session, &started.instance_id).await {
-                return;
-            }
-            continue;
+            detach_idle(providers, session, started, native_thread_id).await;
+            unloaded = true;
         }
-        if unloaded {
-            // The busy thread's own turn end starts the next wait.
-            if !lock(&session.turns).is_empty() {
-                return;
-            }
+        // The busy thread's own turn end starts the next wait.
+        if !lock(&session.turns).is_empty() {
+            return;
+        }
+        let quiet = lock(&session.last_activity).elapsed();
+        if quiet < super::IDLE_TIMEOUT {
             tokio::time::sleep(super::IDLE_TIMEOUT.saturating_sub(quiet)).await;
             continue;
         }
-        if session.has_pending_work(Some(native_thread_id))
-            || has_agent_server_for_threads(vec![thread_id.clone()]).await
-        {
+        let bound = lock(&session.bound).clone();
+        if session.has_pending_work(None) || has_agent_server_for_threads(bound).await {
             tokio::time::sleep(super::IDLE_TIMEOUT).await;
             continue;
         }
-        detach_idle(providers, session, started, native_thread_id).await;
-        unloaded = true;
+        if release_idle_session(providers, session, &started.instance_id).await {
+            return;
+        }
     }
 }
 
@@ -2899,7 +2905,9 @@ async fn detach_idle(
     native_thread_id: &str,
 ) {
     let thread_id = &started.thread_id;
-    session.unload(native_thread_id, thread_id).await;
+    if !session.unload(native_thread_id, thread_id).await {
+        return;
+    }
     let now = now_iso();
     let event = Event::new(
         thread_id,
@@ -2928,12 +2936,16 @@ impl CodexSession {
     }
 
     /// Unloads a thread from the app-server (`thread/unsubscribe`) and forgets it; its next turn
-    /// attaches and resumes it.
-    async fn unload(&self, native_thread_id: &str, thread_id: &str) {
-        let _ = self
+    /// attaches and resumes it. False when Codex refused, which keeps the thread attached.
+    async fn unload(&self, native_thread_id: &str, thread_id: &str) -> bool {
+        if let Err(error) = self
             .client
             .request("thread/unsubscribe", json!({"threadId": native_thread_id}))
-            .await;
+            .await
+        {
+            eprintln!("codex: failed to unload an idle thread: {error}");
+            return false;
+        }
         lock(&self.loaded).remove(native_thread_id);
         lock(&self.routes).remove(native_thread_id);
         lock(&self.bound).retain(|bound| bound != thread_id);
@@ -2943,6 +2955,7 @@ impl CodexSession {
             phase.forget_starting(native_thread_id);
         }
         lock(&self.thread_turns).remove(thread_id);
+        true
     }
 
     /// Republishes the session to every attached thread when its startup phase changed

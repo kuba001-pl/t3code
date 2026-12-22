@@ -16,7 +16,8 @@ use super::cursor_worker::{RunItem, Worker, WorkerFailure, WorkerPool};
 use super::mcp::McpLease;
 use super::{
     ProviderError, Providers, RunStartContext, Started, Writer, begin_run, canonical_session,
-    checkpoint_effects, failed, finalize, lock, run_settled, session_events,
+    checkpoint_effects, failed, finalize, lock, run_settled, session_events, superseded,
+    superseded_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::sink::Event;
@@ -1490,7 +1491,12 @@ async fn run_turn(
     }
     // A restart starts the next turn as soon as this one is recorded ended.
     *lock(&session.active) = None;
-    writer.emit(ended);
+    let restarted = superseded(&engine, &started).await;
+    writer.emit(if restarted {
+        superseded_events(ended)
+    } else {
+        ended
+    });
     // `reportAgentGone`.
     let mut terminal = Vec::new();
     if lock(&session.startup_phase).is_none()
@@ -1504,7 +1510,7 @@ async fn run_turn(
     if !had_goal && let Value::Object(thread) = &mut started.provider_thread {
         thread.remove("goal");
     }
-    if stop_seen || run_settled(&engine, &started.run_id).await {
+    if restarted || stop_seen || run_settled(&engine, &started.run_id).await {
         writer.finish(terminal, Vec::new()).await;
     } else {
         let terminal = finalize(&engine, &started, status, terminal).await;
