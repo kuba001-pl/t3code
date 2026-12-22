@@ -612,7 +612,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
 /// `nextProviderTurnOrdinal`: past the last stored turn, and past every attempt since that started
 /// without one being stored.
 fn next_provider_turn_ordinal(
-    connection: &rusqlite::Connection,
+    connection: &Connection,
     thread_id: &str,
     provider_thread_id: &str,
     attempt_id: &str,

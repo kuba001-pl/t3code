@@ -678,11 +678,13 @@ impl CodexTurn {
                     &now,
                     Value::Object(extra),
                 );
-                vec![
-                    self.event("node.updated", Some(&node_id), node),
-                    self.event("message.updated", Some(&node_id), message),
-                    self.event("turn-item.updated", Some(&node_id), item),
-                ]
+                let mut events = vec![self.event("node.updated", Some(&node_id), node)];
+                // Only the finished text is a message; the turn item streams.
+                if !streaming {
+                    events.push(self.event("message.updated", Some(&node_id), message));
+                }
+                events.push(self.event("turn-item.updated", Some(&node_id), item));
+                events
             }
             TextKind::Plan => {
                 let plan_id = self
