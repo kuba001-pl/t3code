@@ -64,6 +64,7 @@ impl Render for DefaultBranchDialog {
         let blocked = git_logic::no_feature_branch(*action, branch, changes);
         let [abort, here, feature] = &self.stops;
         let footer = dialog::bare_footer()
+            .flex_wrap()
             .child(
                 dialog::outline_button(true, "default-branch-abort", "Abort", abort, &theme)
                     .mr_auto()

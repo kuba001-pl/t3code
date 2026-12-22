@@ -280,7 +280,16 @@ fn driver_icon_with(driver: &str, size: Pixels, theme: &Theme, gray: bool) -> gp
 
 /// The web's tooltip-style popover (`PopoverPopup tooltipStyle`): `w-fit rounded-md text-xs
 /// shadow-md/5`, `py-1 px-2`, on the popover surface.
-pub struct Tip(SharedString);
+pub struct Tip(Option<SharedString>);
+
+thread_local! {
+    static PRESSED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Notes a mouse press: the tooltip that was about to show stays away, as the web's does.
+pub fn pressed() {
+    PRESSED.set(Some(std::time::Instant::now()));
+}
 
 impl gpui_kit::Render for Tip {
     fn render(
@@ -288,7 +297,7 @@ impl gpui_kit::Render for Tip {
         _: &mut gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
     ) -> impl gpui_kit::IntoElement {
-        tip_box(self.0.clone(), theme(cx))
+        div().children(self.0.clone().map(|text| tip_box(text, theme(cx))))
     }
 }
 
@@ -309,12 +318,19 @@ pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
         .child(text.into())
 }
 
+const TIP_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// `.tooltip(tip("…"))`.
 pub fn tip(
     text: impl Into<SharedString>,
 ) -> impl Fn(&mut gpui_kit::Window, &mut App) -> gpui_kit::AnyView + 'static {
     let text = text.into();
-    move |_, cx| gpui_kit::AppContext::new(cx, |_| Tip(text.clone())).into()
+    move |_, cx| {
+        // GPUI's delay runs on through a press.
+        let pressed = PRESSED.get().is_some_and(|at| at.elapsed() < TIP_DELAY);
+        let text = (!pressed).then(|| text.clone());
+        gpui_kit::AppContext::new(cx, |_| Tip(text)).into()
+    }
 }
 
 /// `topbar-scroll-fade`: what scrolls away under a header fades out over its last 24px. The

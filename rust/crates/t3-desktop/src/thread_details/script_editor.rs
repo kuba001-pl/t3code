@@ -263,7 +263,8 @@ impl ScriptEditor {
 
     fn icon_picker(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let button = widgets::outline_button_with("script-icon", None, "", false, theme)
-            .size(px(36.))
+            .w(px(36.))
+            .h(px(32.))
             .px_0()
             .child(icon(glyph(Some(self.icon)), px(18.), theme.foreground))
             .on_hover(cx.listener(|this, hovered: &bool, _, _| this.over_picker = *hovered))
@@ -290,7 +291,7 @@ impl ScriptEditor {
                 .flex_col()
                 .items_center()
                 .gap_2()
-                .p(px(7.))
+                .p_2()
                 .rounded(px(6.))
                 .border_1()
                 .border_color(border)
@@ -358,8 +359,8 @@ impl ScriptEditor {
             .items_center()
             .justify_between()
             .gap_3()
-            .px(px(11.))
-            .py(px(7.))
+            .px_3()
+            .py_2()
             .rounded(px(6.))
             .border_1()
             .map(|row| {
@@ -394,11 +395,13 @@ fn group(label: &'static str, control: impl IntoElement, theme: &Theme) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        // An inline `Label` in a 24px line, with its own 6px margin.
         .child(
             div()
+                .h(px(27.5))
+                .pt(px(5.5))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(px(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(label),
@@ -408,6 +411,7 @@ fn group(label: &'static str, control: impl IntoElement, theme: &Theme) -> Div {
 
 fn hint(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
+        .mt(px(6.))
         .text_xs()
         .line_height(px(16.))
         .text_color(theme.muted_foreground)
@@ -467,14 +471,14 @@ impl Render for ScriptEditor {
             })
             .child(crate::ui::resizable(
                 "script-command-resize",
-                (68., 400.),
+                (70., 400.),
                 move |height| {
                     Textarea::new(&state)
                         .appearance(false)
                         .small()
                         .px(px(3.))
                         .py(px(3.))
-                        .min_h(px(68.))
+                        .min_h(px(70.))
                         .when_some(height, Textarea::h)
                         .into_any_element()
                 },

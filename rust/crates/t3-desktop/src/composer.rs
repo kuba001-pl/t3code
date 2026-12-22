@@ -2693,7 +2693,7 @@ impl Render for Composer {
                                         div()
                                             .absolute()
                                             .bottom(px(32.))
-                                            .left_0()
+                                            .right_0()
                                             .child(self.permissions.clone()),
                                     )
                                     .with_priority(1),

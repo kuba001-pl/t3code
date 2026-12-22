@@ -18,7 +18,7 @@ use super::git_logic::Action;
 use crate::branch_toolbar::VcsStatus;
 use crate::bridge::{self, Pump};
 use crate::dialog::{self, Dismissed};
-use crate::diff::view::{addition_foreground, compact_count, deletion_foreground};
+use crate::diff::view::compact_count;
 use crate::session::Session;
 use crate::settings::pages::pairing_link::checkbox;
 use crate::settings::widgets;
@@ -66,7 +66,8 @@ impl CommitDialog {
         });
         let events = cx.subscribe(&message, |_, _, _: &InputEvent, cx| cx.notify());
         let stops = [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()];
-        window.focus(&stops[0], cx);
+        let focus = message.focus_handle(cx);
+        window.focus(&focus, cx);
         let name = {
             let session = session.read(cx);
             let project = session.current_project(cx);
@@ -204,7 +205,9 @@ impl CommitDialog {
             Some(root.trim_end_matches('/').to_owned())
         });
         let muted = theme.muted_foreground;
-        let (added, removed) = (addition_foreground(theme), deletion_foreground(theme));
+        // `text-diff-addition` and `text-diff-deletion`.
+        let added = gpui_kit::Hsla::from(gpui_kit::rgb(0x00_bc_7d));
+        let removed = theme.destructive;
         let count = |sign: char, value: u64| {
             format!(
                 "{sign}{}",
@@ -320,7 +323,7 @@ impl CommitDialog {
                     .flex()
                     .justify_end()
                     .child(div().text_color(added).child(count('+', insertions)))
-                    .child(div().text_color(muted).child("\u{a0}/\u{a0}"))
+                    .child(div().text_color(muted).child("/"))
                     .child(div().text_color(removed).child(count('-', deletions))),
             )
             .into_any_element()

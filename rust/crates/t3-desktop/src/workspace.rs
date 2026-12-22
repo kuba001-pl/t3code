@@ -27,9 +27,10 @@ use crate::thread_details::{Placed, Request, ThreadDetails};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{
-    CloseRightPanelSurface, NewLocalThread, NewScratchThread, OpenFavoriteEditor, OpenSettings,
-    PinThread, SettleThread, ToggleDiff, TogglePalette, ToggleRightPanel,
-    ToggleRightPanelMaximized, ToggleSidebar, ToggleThreadDetails, UndoThreadAction,
+    CloseRightPanelSurface, NewLocalThread, NewRightPanelSurface, NewScratchThread,
+    OpenFavoriteEditor, OpenSettings, PinThread, SettleThread, ToggleDiff, TogglePalette,
+    ToggleRightPanel, ToggleRightPanelMaximized, ToggleSidebar, ToggleThreadDetails,
+    UndoThreadAction,
 };
 
 pub struct Workspace {
@@ -1948,6 +1949,13 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CloseRightPanelSurface, _, cx| {
                 this.right_panel.update(cx, RightPanel::close_active);
             }))
+            .on_action(cx.listener(|this, _: &NewRightPanelSurface, window, cx| {
+                this.right_panel.update(cx, |panel, cx| {
+                    if panel.is_open(cx) && !panel.modal_open {
+                        panel.open_add_menu(window, cx);
+                    }
+                });
+            }))
             .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
                 this.toggle_terminal(window, cx);
             }))
@@ -2132,9 +2140,19 @@ impl Render for Workspace {
         .child(self.toasts.clone())
         // Painted last: closes the automation frame log's timing of this frame.
         .child(
-            gpui_kit::canvas(|_, _, _| {}, |_, _, _, _| crate::frames::frame_painted())
-                .absolute()
-                .size_0(),
+            gpui_kit::canvas(
+                |_, _, _| {},
+                |_, _, window, _| {
+                    crate::frames::frame_painted();
+                    window.on_mouse_event(|_: &gpui_kit::MouseDownEvent, phase, _, _| {
+                        if phase.capture() {
+                            crate::ui::pressed();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0(),
         )
     }
 }

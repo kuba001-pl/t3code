@@ -4,6 +4,7 @@
 
 use std::future::Future;
 
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -1354,8 +1355,13 @@ impl BranchToolbar {
                             theme.muted_foreground.opacity(0.55),
                         )))
                         .child(
-                            div().h(px(26.)).pl(px(20.)).text_sm().child(
-                                Input::new(&self.search).appearance(false).px_0().h(px(26.)),
+                            div().flex().items_center().h(px(26.)).child(
+                                Input::new(&self.search)
+                                    .appearance(false)
+                                    .xsmall()
+                                    .pl(px(20.))
+                                    .pr_0()
+                                    .text_sm(),
                             ),
                         ),
                 ),

@@ -260,8 +260,8 @@ impl ThreadDetails {
         if scripts.is_empty() && imports.is_empty() {
             return Some(
                 rows::row("details-add-script", theme)
-                    .child(icon("plus", px(14.), theme.foreground.opacity(0.8)))
-                    .child(rows::label("Add project script"))
+                    .child(icon("plus", px(14.), theme.foreground.opacity(0.64)))
+                    .child(rows::label("Add project script").ml(px(2.)))
                     .tooltip(tip("Add project script"))
                     .on_click(cx.listener(|this, _, _, cx| this.edit_script(None, cx)))
                     .into_any_element(),

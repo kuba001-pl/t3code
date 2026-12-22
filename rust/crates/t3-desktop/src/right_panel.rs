@@ -258,7 +258,7 @@ struct Action {
 const ACTIONS: [Action; 9] = [
     Action {
         label: "Browser",
-        icon: "globe",
+        icon: "earth",
         shortcut: "B",
         surface: None,
         reason: "Only available in the desktop app.",
@@ -286,14 +286,14 @@ const ACTIONS: [Action; 9] = [
     },
     Action {
         label: "Pull request",
-        icon: "git-pull-request",
+        icon: "git-pull-request-arrow",
         shortcut: "P",
         surface: Some(Launch::PullRequest),
         reason: "No pull request on this branch yet.",
     },
     Action {
         label: "Linked items",
-        icon: "link",
+        icon: "link-2",
         shortcut: "L",
         surface: Some(Launch::LinkedItems),
         reason: "No linked items available.",
@@ -328,7 +328,11 @@ pub struct RightPanel {
     pub files: Entity<FilesPanel>,
     terminal: Entity<TerminalDrawer>,
     threads: HashMap<String, PanelState>,
-    pub add_menu_open: bool,
+    add_menu_open: bool,
+    add_menu_highlight: Option<usize>,
+    add_menu_focus: FocusHandle,
+    /// What had the focus before the menu.
+    add_menu_restore: Option<FocusHandle>,
     over_add_trigger: bool,
     /// The launcher's keyboard highlight (`highlightIndex`).
     highlight: Option<usize>,
@@ -613,6 +617,9 @@ impl RightPanel {
             terminal,
             threads,
             add_menu_open: false,
+            add_menu_highlight: None,
+            add_menu_focus: cx.focus_handle(),
+            add_menu_restore: None,
             over_add_trigger: false,
             highlight: None,
             focus: cx.focus_handle(),
@@ -1228,6 +1235,24 @@ impl RightPanel {
         crate::settings::store::set_client(vec![(WIDTHS_KEY.into(), Value::Object(widths))], cx);
     }
 
+    pub fn open_add_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_menu_open = true;
+        self.add_menu_highlight = None;
+        self.add_menu_restore = window.focused(cx);
+        window.focus(&self.add_menu_focus, cx);
+        cx.notify();
+    }
+
+    fn close_add_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_menu_open = false;
+        if self.add_menu_focus.is_focused(window)
+            && let Some(focus) = self.add_menu_restore.take()
+        {
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
     fn on_launcher_key(
         &mut self,
         event: &KeyDownEvent,
@@ -1242,10 +1267,15 @@ impl RightPanel {
             .filter(|index| self.available(&ACTIONS[*index], cx))
             .filter(|index| self.offered(&ACTIONS[*index], cx))
             .collect();
+        let highlight = if self.add_menu_open {
+            self.add_menu_highlight
+        } else {
+            self.highlight
+        };
         match keys.key.as_str() {
+            "escape" if self.add_menu_open => self.close_add_menu(window, cx),
             "down" | "up" => {
-                let position = self
-                    .highlight
+                let position = highlight
                     .and_then(|current| available.iter().position(|index| *index == current));
                 let next = match (keys.key.as_str(), position) {
                     ("down", None) => 0,
@@ -1253,11 +1283,16 @@ impl RightPanel {
                     (_, None) => available.len() - 1,
                     (_, Some(position)) => (position + available.len() - 1) % available.len(),
                 };
-                self.highlight = available.get(next).copied();
+                let next = available.get(next).copied();
+                if self.add_menu_open {
+                    self.add_menu_highlight = next;
+                } else {
+                    self.highlight = next;
+                }
                 cx.notify();
             }
             "enter" | "space" => {
-                if let Some(launch) = self.highlight.and_then(|index| ACTIONS[index].surface) {
+                if let Some(launch) = highlight.and_then(|index| ACTIONS[index].surface) {
                     self.launch(launch, window, cx);
                 }
             }
@@ -1395,6 +1430,7 @@ impl RightPanel {
                 let available = self.available(action, cx);
                 let surface = action.surface;
                 let hover = theme.accent;
+                let highlighted = self.add_menu_highlight == Some(index);
                 div()
                     .id(("add-surface", index))
                     .flex()
@@ -1408,6 +1444,7 @@ impl RightPanel {
                     .when(!available, |row| row.opacity(0.64))
                     .when(available, |row| {
                         row.cursor_pointer()
+                            .when(highlighted, |row| row.bg(hover))
                             .hover(move |style| style.bg(hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(launch) = surface {
@@ -1436,10 +1473,14 @@ impl RightPanel {
             .id("add-surface-menu")
             .min_w(px(160.))
             .p_1()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .track_focus(&self.add_menu_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.on_launcher_key(event, window, cx);
+                cx.stop_propagation();
+            }))
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 if !this.over_add_trigger {
-                    this.add_menu_open = false;
-                    cx.notify();
+                    this.close_add_menu(window, cx);
                 }
             }))
             .children(rows)
@@ -1512,6 +1553,7 @@ impl RightPanel {
             });
         div()
             .id("surface-launcher")
+            .line_height(px(20.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.on_launcher_key(event, window, cx);
@@ -1701,9 +1743,12 @@ impl Render for RightPanel {
                         this.over_add_trigger = *hovered;
                         cx.notify();
                     }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.add_menu_open = !this.add_menu_open;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.add_menu_open {
+                            this.close_add_menu(window, cx);
+                        } else {
+                            this.open_add_menu(window, cx);
+                        }
                     })),
             )
             .children(self.add_menu_open.then(|| {

@@ -493,7 +493,7 @@ impl RightPanel {
                         tint = Some(ink);
                         glyph
                     }
-                    None => "git-pull-request",
+                    None => "git-pull-request-arrow",
                 };
                 let number = surface
                     .pull_request_ref()

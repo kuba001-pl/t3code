@@ -96,6 +96,7 @@ actions!(
         ToggleRightPanel,
         ToggleRightPanelMaximized,
         CloseRightPanelSurface,
+        NewRightPanelSurface,
         ToggleDiff,
         ToggleThreadDetails,
         TogglePalette,

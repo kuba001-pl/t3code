@@ -822,6 +822,9 @@ fn changes_row(
                         .ml_auto()
                         .pl_2()
                         .gap_2()
+                        // The mono face sits higher in the same line box.
+                        .relative()
+                        .top(px(2.))
                         .font_family(crate::assets::MONO_FONT)
                         .child(count("+", totals.insertions, addition_foreground(theme)))
                         .child(count("-", totals.deletions, deletion_foreground(theme))),

@@ -562,7 +562,10 @@ impl ThreadDetails {
             )
         };
         if locked {
-            return content(rows::plain("details-context", theme)).into_any_element();
+            // `text-foreground/80 dark:text-muted-foreground`.
+            return content(rows::plain("details-context", theme))
+                .when(theme.is_dark(), |row| row.text_color(ink))
+                .into_any_element();
         }
         let open = self.menu == Some(Menu::Context);
         let current = toolbar.is_new_worktree();
