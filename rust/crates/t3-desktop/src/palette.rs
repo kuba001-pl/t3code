@@ -16,8 +16,10 @@ use t3_client::t3_protocol::common::{ProjectId, ThreadId};
 use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
 
 use crate::add_project::{self, Entry};
+use crate::copy_reference::CopyTarget;
 use crate::project_icon::project_icon;
-use crate::session::{Selection, Session};
+use crate::right_panel::Surface;
+use crate::session::{OpenProjectSettings, OpenUsage, Page, Selection, Session};
 use crate::theme::{AppearanceMode, RADIUS, RADIUS_2XL, Theme};
 use crate::thread_menu::ThreadAct;
 use crate::ui::{icon, provider_icon, theme};
@@ -39,10 +41,11 @@ enum View {
     Root,
     NewThreadIn,
     Appearance,
-    /// The open thread's Snooze, Auto-settle behavior and Copy submenus.
+    /// The open thread's Snooze, Auto-settle behavior, Copy and group submenus.
     Snooze,
     AutoSettle,
     Copy,
+    Group,
     /// Add project: its sources, the new-project name, and folder browsing.
     AddProject,
     NewProject,
@@ -53,12 +56,15 @@ enum View {
 enum Act {
     NewThread(ProjectId),
     Open(View),
+    CopyReference,
     Thread(ThreadId),
     Project(ProjectId),
     Appearance(AppearanceMode),
     /// Opens settings on a page path.
     Settings(&'static str),
-    Workflows,
+    Page(Page),
+    Usage,
+    ProjectSettings(ProjectId),
     /// An action on the open thread (`useCommandPaletteThreadActions`).
     OnThread(ThreadId, ThreadAct),
     /// Local folder: browse from `addProjectBaseDirectory`.
@@ -69,6 +75,10 @@ enum Act {
     ExistingProject,
     /// `startScratchThread`: a new thread in "No project".
     NewScratch,
+    Triage,
+    LinkPullRequest(ThreadId),
+    /// Opens a tab of the right panel.
+    Panel(Surface),
 }
 
 #[derive(Clone)]
@@ -132,9 +142,14 @@ struct Group {
 
 pub enum PaletteEvent {
     /// Close the palette; `focus_composer` when the action opened a thread or draft.
-    Close { focus_composer: bool },
+    Close {
+        focus_composer: bool,
+    },
     /// Close, then open settings on this path.
     OpenSettings(&'static str),
+    /// Close, then open this tab of the right panel.
+    OpenPanel(Surface),
+    LinkPullRequest(ThreadId),
 }
 
 /// The folder listing for the typed directory (`filesystem.browse`).
@@ -154,6 +169,8 @@ pub struct Palette {
     /// The views under this one and their queries, given back on Back.
     stack: Vec<(View, String)>,
     browse: BrowseState,
+    /// What Copy thread copies, as the workspace was when the palette opened.
+    copy: Option<CopyTarget>,
     /// A new project is being created; Enter waits for it.
     creating: bool,
     highlight: Option<String>,
@@ -173,7 +190,12 @@ pub const MOTION: std::time::Duration = std::time::Duration::from_millis(200);
 impl EventEmitter<PaletteEvent> for Palette {}
 
 impl Palette {
-    pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Entity<Session>,
+        copy: Option<CopyTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search commands, projects, and threads...")
         });
@@ -195,6 +217,7 @@ impl Palette {
                 }),
             ];
         Self {
+            copy,
             session,
             input,
             view: View::Root,
@@ -696,16 +719,16 @@ impl Palette {
                 crate::keybindings::shortcut("chat.newWithoutProject", "mod+alt+n", cx);
             items.push(scratch);
         }
-        if let Selection::Thread(id) = &session.selection
-            && crate::guest_share::available(session)
-        {
+        if session.supports("triage") {
             items.push(plain_item(
-                "action:share-thread-with-guest",
-                "user-plus",
-                "Share with guest",
-                &["share", "guest", "invite", "link", "teammate"],
-                None,
-                Act::OnThread(id.clone(), ThreadAct::ShareWithGuest),
+                "action:triage",
+                "bug",
+                "Triage an issue",
+                &[
+                    "triage", "bug", "issue", "report", "broken", "debug", "help", "support",
+                ],
+                Some("An agent investigates a T3 Code problem and helps file an issue"),
+                Act::Triage,
             ));
         }
         items.extend(self.thread_action_items(session, cx));
@@ -746,31 +769,6 @@ impl Palette {
             None,
             Act::Open(View::AddProject),
         ));
-        if crate::workflows::is_enabled(session) {
-            items.push(plain_item(
-                "action:workflows",
-                "workflow",
-                "Open workflows",
-                &[
-                    "workflows",
-                    "workflow",
-                    "runs",
-                    "automation",
-                    "definitions",
-                    "schedule",
-                ],
-                None,
-                Act::Workflows,
-            ));
-        }
-        items.push(plain_item(
-            "action:settings",
-            "settings",
-            "Open settings",
-            &["settings", "preferences", "configuration", "keybindings"],
-            None,
-            Act::Settings("/settings"),
-        ));
         items.push(Item {
             key: "action:change-appearance".into(),
             icon: ItemIcon::Lucide("monitor"),
@@ -795,12 +793,116 @@ impl Palette {
             disabled: false,
             act: Act::Open(View::Appearance),
         });
+        items.push(plain_item(
+            "action:pull-requests",
+            "git-pull-request-arrow",
+            "Open pull requests",
+            &[
+                "pull requests",
+                "merge requests",
+                "prs",
+                "pr",
+                "mrs",
+                "mr",
+                "github",
+                "gitlab",
+                "bitbucket",
+                "azure",
+                "devops",
+                "forgejo",
+                "review",
+                "merge",
+                "branch",
+            ],
+            None,
+            Act::Page(Page::PullRequests),
+        ));
+        if session.supports("issues") {
+            items.push(plain_item(
+                "action:issues",
+                "circle-dot",
+                "Open issues",
+                &["issues", "issue", "bugs", "tracker", "github", "triage"],
+                None,
+                Act::Page(Page::Issues),
+            ));
+        }
+        if crate::workflows::is_enabled(session) {
+            items.push(plain_item(
+                "action:workflows",
+                "workflow",
+                "Open workflows",
+                &[
+                    "workflows",
+                    "workflow",
+                    "runs",
+                    "automation",
+                    "definitions",
+                    "schedule",
+                ],
+                None,
+                Act::Page(Page::Workflows),
+            ));
+        }
+        items.push(Item {
+            shortcut: crate::keybindings::shortcut("usage.open", "mod+u", cx),
+            ..plain_item(
+                "action:usage",
+                "chart-no-axes-column",
+                "Open usage",
+                &[
+                    "usage",
+                    "use",
+                    "tokens",
+                    "cost",
+                    "spend",
+                    "limits",
+                    "stats",
+                    "analytics",
+                ],
+                None,
+                Act::Usage,
+            )
+        });
+        items.push(plain_item(
+            "action:settings",
+            "settings",
+            "Open settings",
+            &["settings", "preferences", "configuration", "keybindings"],
+            None,
+            Act::Settings("/settings"),
+        ));
+        let projects = &session.shell.projects;
+        let contextual = current_project
+            .and_then(|id| projects.iter().find(|project| project.id == *id))
+            .or(projects.first());
+        if let Some(project) = contextual {
+            items.push(plain_item(
+                "action:project-settings",
+                "folder",
+                "Project settings",
+                &[
+                    "project",
+                    "settings",
+                    "name",
+                    "icon",
+                    "scripts",
+                    "model",
+                    "workspace",
+                    "grouping",
+                    "checkout",
+                    "remove",
+                    "t3.json",
+                ],
+                Some(&project.title),
+                Act::ProjectSettings(project.id.clone()),
+            ));
+        }
         items
     }
 
     /// The open thread's actions (`Copy thread`, then `buildThreadActionMenuItems` as palette
-    /// rows). Link pull request, Show linked items, Show subagents and Restart agent session
-    /// need panels or provider calls this client doesn't have, so they are left out.
+    /// rows).
     fn thread_action_items(&self, session: &Session, cx: &App) -> Vec<Item> {
         let Selection::Thread(id) = &session.selection else {
             return Vec::new();
@@ -826,38 +928,68 @@ impl Palette {
         let shortcut = |command: &str, default: &'static str| {
             crate::keybindings::shortcut(command, default, cx)
         };
-        let running = matches!(
-            thread.status,
-            ThreadStatus::Preparing
-                | ThreadStatus::Queued
-                | ThreadStatus::Starting
-                | ThreadStatus::Running
-                | ThreadStatus::Waiting
-        );
+        let busy = crate::thread_menu::busy(thread);
         let mut items = Vec::new();
+        if let Some(target) = &self.copy {
+            items.push(Item {
+                shortcut: shortcut("thread.copyReference", "mod+shift+c"),
+                ..plain_item(
+                    "action:copy-thread-reference",
+                    "link",
+                    target.title,
+                    target.terms,
+                    Some(&target.description),
+                    Act::CopyReference,
+                )
+            });
+        }
+        items.push(plain_item(
+            "action:link-pull-request",
+            "link-2",
+            "Link pull request to thread",
+            &["link", "pull request", "pr", "attach", "stack"],
+            None,
+            Act::LinkPullRequest(id.clone()),
+        ));
         items.push(Item {
-            key: "action:copy-thread-reference".into(),
-            terms: [
-                "Copy thread",
-                "copy",
-                "thread",
-                "thread id",
-                "link",
-                "reference",
-            ]
-            .map(str::to_owned)
-            .to_vec(),
-            detail: Detail::Inline(thread.title.clone()),
-            shortcut: shortcut("thread.copyReference", "mod+shift+c"),
-            ..item(
-                "copy-reference",
-                "link",
-                "Copy thread".into(),
-                ThreadAct::CopyReference,
+            disabled: !crate::right_panel::has_linked_items(session),
+            ..plain_item(
+                "action:open-thread-pull-requests",
+                "link-2",
+                "Show linked items",
+                &["pull requests", "issues", "linked", "stack", "prs"],
+                None,
+                Act::Panel(Surface::LinkedItems),
             )
         });
-        // `action:restart-agent-session`. Link pull request, Show linked items and Show
-        // subagents open a dialog and right-panel views this client doesn't have.
+        items.push(Item {
+            disabled: !crate::right_panel::has_subagents(session, cx),
+            ..plain_item(
+                "action:open-thread-subagents",
+                "bot",
+                "Show subagents",
+                &[
+                    "subagents",
+                    "agents",
+                    "lineage",
+                    "delegated",
+                    "children",
+                    "panel",
+                ],
+                None,
+                Act::Panel(Surface::Subagents),
+            )
+        });
+        if crate::guest_share::available(session) {
+            items.push(plain_item(
+                "action:share-thread-with-guest",
+                "user-plus",
+                "Share with guest",
+                &["share", "guest", "invite", "link", "teammate"],
+                None,
+                Act::OnThread(id.clone(), ThreadAct::ShareWithGuest),
+            ));
+        }
         items.push(Item {
             key: "action:restart-agent-session".into(),
             terms: [
@@ -936,12 +1068,53 @@ impl Palette {
                 ..item("snooze", "clock", "Snooze".into(), ThreadAct::Wake)
             });
         }
+        if session.thread_groups() {
+            items.push(if joinable_groups(session, thread).is_empty() {
+                Item {
+                    title: format!("{}…", group_label(thread)).into(),
+                    ..item(
+                        "group",
+                        "list-tree",
+                        group_label(thread).into(),
+                        ThreadAct::Group,
+                    )
+                }
+            } else {
+                Item {
+                    submenu: true,
+                    act: Act::Open(View::Group),
+                    ..item(
+                        "groups",
+                        "list-tree",
+                        group_label(thread).into(),
+                        ThreadAct::Group,
+                    )
+                }
+            });
+            if crate::thread_list::group(thread).is_some() {
+                items.push(item(
+                    "ungroup",
+                    "ungroup",
+                    "Remove from group".into(),
+                    ThreadAct::Ungroup,
+                ));
+            }
+        }
+        let regenerating = thread
+            .extra
+            .get("titleRegeneration")
+            .is_some_and(|state| !state.is_null());
         items.push(Item {
             shortcut: shortcut("thread.regenerateTitle", ""),
+            disabled: regenerating,
             ..item(
                 "regenerate-title",
                 "refresh-cw",
-                "Regenerate title".into(),
+                if regenerating {
+                    "Regenerating…".into()
+                } else {
+                    "Regenerate title".into()
+                },
                 ThreadAct::RegenerateTitle,
             )
         });
@@ -952,6 +1125,36 @@ impl Palette {
                 "Mark unread".into(),
                 ThreadAct::MarkUnread,
             ));
+        }
+        for (offered, key, icon_name, title, act) in [
+            (
+                crate::thread_move::can_move(session, thread),
+                "move-workspace",
+                "folder",
+                "Move to project…",
+                ThreadAct::MoveToProject,
+            ),
+            (
+                crate::thread_move::can_continue_elsewhere(session, thread),
+                "continue-elsewhere",
+                "monitor-up",
+                "Continue on another machine…",
+                ThreadAct::ContinueElsewhere,
+            ),
+            (
+                crate::thread_move::can_become_project(session, thread),
+                "turn-into-project",
+                "folder-plus",
+                "Turn into project",
+                ThreadAct::TurnIntoProject,
+            ),
+        ] {
+            if offered {
+                items.push(Item {
+                    disabled: busy,
+                    ..item(key, icon_name, title.into(), act)
+                });
+            }
         }
         items.push(Item {
             submenu: true,
@@ -969,7 +1172,7 @@ impl Palette {
             ..item("copy", "copy", "Copy".into(), ThreadAct::CopyReference)
         });
         items.push(Item {
-            disabled: running,
+            disabled: busy,
             ..item(
                 "archive",
                 "archive",
@@ -1116,6 +1319,27 @@ impl Palette {
                 }
                 items
             }
+            View::Group => joinable_groups(session, thread)
+                .into_iter()
+                .map(|group| Item {
+                    icon: ItemIcon::None,
+                    ..option(
+                        format!("group:{}", group.id),
+                        "list-tree",
+                        group.name.clone(),
+                        ThreadAct::JoinGroup(group),
+                    )
+                })
+                .chain(std::iter::once(Item {
+                    icon: ItemIcon::None,
+                    ..option(
+                        "group".into(),
+                        "list-tree",
+                        "New group…".into(),
+                        ThreadAct::Group,
+                    )
+                }))
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -1236,6 +1460,10 @@ impl Palette {
         let current_project = session.current_project(cx);
         let now = crate::time::now();
         let actions = self.action_items(session, current_project.as_ref(), cx);
+        let group_title = match &session.selection {
+            Selection::Thread(id) => session.shell.threads.get(id).map_or("", group_label),
+            _ => "",
+        };
         let view_groups = match self.view {
             View::Root => {
                 let current_thread = match &session.selection {
@@ -1280,6 +1508,10 @@ impl Palette {
                 label: "Copy",
                 items: self.thread_submenu_items(View::Copy, session, cx),
             }],
+            View::Group => vec![Group {
+                label: group_title,
+                items: self.thread_submenu_items(View::Group, session, cx),
+            }],
             View::AddProject => vec![Group {
                 label: "Sources",
                 items: Self::source_items(session),
@@ -1315,6 +1547,10 @@ impl Palette {
                 (
                     "Auto-settle behavior",
                     self.thread_submenu_items(View::AutoSettle, session, cx),
+                ),
+                (
+                    group_title,
+                    self.thread_submenu_items(View::Group, session, cx),
                 ),
                 ("Copy", self.thread_submenu_items(View::Copy, session, cx)),
             ] {
@@ -1425,6 +1661,12 @@ impl Palette {
                 };
                 focus
             }
+            Act::CopyReference => {
+                if let Some(target) = &self.copy {
+                    target.copy(cx);
+                }
+                false
+            }
             Act::Open(view) => {
                 self.set_view(view, window, cx);
                 return;
@@ -1469,6 +1711,18 @@ impl Palette {
                 self.session.update(cx, Session::start_scratch);
                 true
             }
+            Act::Triage => {
+                self.session.update(cx, Session::start_triage);
+                false
+            }
+            Act::LinkPullRequest(thread) => {
+                cx.emit(PaletteEvent::LinkPullRequest(thread));
+                return;
+            }
+            Act::Panel(surface) => {
+                cx.emit(PaletteEvent::OpenPanel(surface));
+                return;
+            }
             Act::Thread(thread) => {
                 self.session
                     .update(cx, |session, cx| session.select_thread(thread, cx));
@@ -1487,10 +1741,18 @@ impl Palette {
                 cx.emit(PaletteEvent::OpenSettings(path));
                 return;
             }
-            Act::Workflows => {
-                self.session.update(cx, |session, cx| {
-                    session.open_page(crate::session::Page::Workflows, cx);
-                });
+            Act::Page(page) => {
+                self.session
+                    .update(cx, |session, cx| session.open_page(page, cx));
+                false
+            }
+            Act::Usage => {
+                self.session.update(cx, |_, cx| cx.emit(OpenUsage));
+                false
+            }
+            Act::ProjectSettings(project) => {
+                self.session
+                    .update(cx, |_, cx| cx.emit(OpenProjectSettings(project)));
                 false
             }
         };
@@ -1629,6 +1891,23 @@ impl Palette {
 }
 
 /// A row with an icon, title, search terms and an optional inline description.
+/// The other groups the thread can join (`joinableGroups`).
+fn joinable_groups(session: &Session, thread: &ThreadShell) -> Vec<crate::thread_list::Group> {
+    let own = crate::thread_list::group(thread);
+    crate::thread_list::groups(&session.shell)
+        .into_iter()
+        .filter(|group| own.as_ref().is_none_or(|own| own.id != group.id))
+        .collect()
+}
+
+fn group_label(thread: &ThreadShell) -> &'static str {
+    if crate::thread_list::group(thread).is_some() {
+        "Move to group"
+    } else {
+        "Add to group"
+    }
+}
+
 fn plain_item(
     key: &str,
     icon_name: &'static str,
@@ -1684,38 +1963,78 @@ pub(crate) fn recent_use(thread: &ThreadShell) -> i64 {
     activity.max(opened)
 }
 
-/// A simplified `scoreSearchTerms`: every query word has to start a word in some term (or,
-/// weaker, appear inside one); a name equal to the whole query ranks first.
-fn score(item: &Item, query: &str) -> Option<f32> {
+/// `FILLER_WORDS`: a query may hold them without the item doing so.
+const FILLER: [&str; 10] = [
+    "a", "an", "and", "for", "in", "of", "on", "the", "to", "with",
+];
+
+/// How well an item matches, and how much that counts for its group.
+#[derive(Clone, Copy)]
+struct Match {
+    quality: f32,
+    group: f32,
+}
+
+/// `matchToken` without typos: 1 for a whole word, less for a word's start, and for a thread's
+/// title 0.3 inside one.
+fn token_quality(term: &str, token: &str, inside: bool) -> Option<f32> {
+    term.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.starts_with(token))
+        .map(|word| {
+            if word == token {
+                1.
+            } else {
+                0.7 + 0.2 * token.chars().count() as f32 / word.chars().count() as f32
+            }
+        })
+        .reduce(f32::max)
+        .or_else(|| (inside && token.len() >= 4 && term.contains(token)).then_some(0.3))
+}
+
+/// `scoreSearchTerms`: every query word has to match the name or a keyword. Keywords count less,
+/// and only as whole words for a short query, so hidden terms never outrank a name.
+fn score(item: &Item, query: &str) -> Option<Match> {
     let terms: Vec<String> = item.terms.iter().map(|term| term.to_lowercase()).collect();
-    if terms.first().is_some_and(|name| name == query) {
-        return Some(3.);
-    }
-    let mut total = 0.;
-    for token in query.split_whitespace() {
-        let best = terms
+    let name = terms.first()?;
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    let filler = |token: &str| FILLER.contains(&token);
+    let all_filler = tokens.iter().all(|token| filler(token));
+    let meaningful: usize = tokens
+        .iter()
+        .filter(|token| all_filler || !filler(token))
+        .map(|token| token.chars().count() + 1)
+        .sum();
+    let short = meaningful < 5;
+    let inside = matches!(item.act, Act::Thread(_));
+    let (mut total, mut counted, mut named) = (0., 0, false);
+    for token in &tokens {
+        let in_name = token_quality(name, token, inside);
+        named |= in_name.is_some();
+        let keyword = terms[1..]
             .iter()
-            .filter_map(|term| {
-                let words = term.split(|c: char| !c.is_alphanumeric());
-                let mut best: Option<f32> = None;
-                for word in words {
-                    let quality = if word == token {
-                        1.
-                    } else if word.starts_with(token) {
-                        0.8
-                    } else {
-                        continue;
-                    };
-                    best = Some(best.map_or(quality, |b: f32| b.max(quality)));
-                }
-                best.or_else(|| term.contains(token).then_some(0.3))
-            })
-            .fold(None, |best: Option<f32>, quality| {
-                Some(best.map_or(quality, |b| b.max(quality)))
-            })?;
-        total += best;
+            .filter_map(|term| token_quality(term, token, false))
+            .filter(|quality| !short || *quality == 1.)
+            .map(|quality| quality * if short { 0.8 } else { 0.6 })
+            .reduce(f32::max);
+        match in_name.into_iter().chain(keyword).reduce(f32::max) {
+            Some(best) => {
+                total += best;
+                counted += 1;
+            }
+            None if filler(token) && !all_filler => {}
+            None => return None,
+        }
     }
-    Some(total / query.split_whitespace().count().max(1) as f32)
+    let mut quality = total / counted.max(1) as f32;
+    if name == query {
+        quality += 0.5;
+    } else if tokens.len() > 1 && name.contains(query) {
+        quality += 0.25;
+    }
+    Some(Match {
+        quality,
+        group: if named { quality } else { quality.min(0.65) },
+    })
 }
 
 /// `rankSearchGroups` (simplified): matching items by score, groups by their best match, and
@@ -1724,16 +2043,18 @@ fn rank(groups: Vec<Group>, query: &str, limit: impl Fn(&str) -> usize) -> Vec<G
     let mut ranked: Vec<(f32, Group)> = groups
         .into_iter()
         .filter_map(|group| {
-            let mut items: Vec<(f32, Item)> = group
+            let mut items: Vec<(Match, Item)> = group
                 .items
                 .into_iter()
                 .filter_map(|item| score(&item, query).map(|score| (score, item)))
                 .collect();
-            items.sort_by(|a, b| a.1.secondary.cmp(&b.1.secondary).then(b.0.total_cmp(&a.0)));
+            items.sort_by(|a, b| {
+                (a.1.secondary.cmp(&b.1.secondary)).then(b.0.quality.total_cmp(&a.0.quality))
+            });
             let best = items
                 .iter()
                 .filter(|(_, item)| !item.secondary)
-                .map(|(score, _)| *score)
+                .map(|(score, _)| score.group)
                 .fold(0., f32::max);
             let items: Vec<Item> = items
                 .into_iter()
@@ -2004,6 +2325,8 @@ impl Palette {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
+                    // The empty icon column keeps its gap.
+                    .when(!has_icon, Styled::pl_2)
                     .when(has_icon, |row| {
                         row.child(
                             div()
@@ -2423,7 +2746,7 @@ impl Render for Palette {
                         div().flex_none().px_2().py(px(6.)).child(
                             div()
                                 .relative()
-                                .h(px(34.))
+                                .h(px(36.))
                                 .pl(px(32.))
                                 .when(accessory.is_some(), |row| {
                                     row.pr(px(if will_create || browse_highlighted {
@@ -2436,14 +2759,14 @@ impl Render for Palette {
                                     div()
                                         .absolute()
                                         .left(px(10.))
-                                        .top(px(9.))
+                                        .top(px(10.))
                                         .child(search_icon),
                                 )
                                 .child(
                                     Input::new(&self.input)
                                         .appearance(false)
                                         .px_0()
-                                        .h(px(34.))
+                                        .h(px(36.))
                                         .text_sm(),
                                 )
                                 .children(accessory),
@@ -2551,8 +2874,9 @@ mod tests {
         assert!(score(&new_thread, "new th").is_some());
         assert!(score(&new_thread, "zzz").is_none());
         let start = score(&item("Change appearance", &["Change appearance"]), "app").unwrap();
-        let inner = score(&item("Unwrapped", &["Unwrapped"]), "app").unwrap();
-        assert!(start > inner);
+        assert!(score(&item("Unwrapped", &["Unwrapped"]), "wrap").is_none());
+        let keyword = score(&item("Settings", &["Settings", "appearance"]), "appe").unwrap();
+        assert!(start.quality > keyword.quality && keyword.group < 0.7);
     }
 
     #[test]

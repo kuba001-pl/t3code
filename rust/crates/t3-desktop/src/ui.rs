@@ -217,6 +217,20 @@ pub fn driver_icon_gray(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::
     driver_icon_with(driver, size, theme, true)
 }
 
+/// `providerTextColor`: a provider's name in its own colour. The package icons' colours are in
+/// their images, so those names stay as the text around them.
+pub fn driver_ink(driver: &str, theme: &Theme) -> Option<Hsla> {
+    let hex = |hex| Some(gpui_kit::rgb(hex).into());
+    match driver {
+        "codex" | "openai" | "anthropic" | "openrouter" | "ollama" => {
+            hex(if theme.is_dark() { 0xff_ff_ff } else { 0 })
+        }
+        "claudeAgent" => hex(0xd9_77_57),
+        "antigravity" => hex(0x5b_87_bf),
+        _ => None,
+    }
+}
+
 /// CSS `grayscale(1)`: each channel becomes the colour's Rec. 709 luma.
 pub fn grayscale(color: Hsla) -> Hsla {
     let rgba = color.to_rgb();
@@ -280,7 +294,16 @@ fn driver_icon_with(driver: &str, size: Pixels, theme: &Theme, gray: bool) -> gp
 
 /// The web's tooltip-style popover (`PopoverPopup tooltipStyle`): `w-fit rounded-md text-xs
 /// shadow-md/5`, `py-1 px-2`, on the popover surface.
-pub struct Tip(SharedString);
+pub struct Tip(Option<SharedString>);
+
+thread_local! {
+    static PRESSED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Notes a mouse press: the tooltip that was about to show stays away, as the web's does.
+pub fn pressed() {
+    PRESSED.set(Some(std::time::Instant::now()));
+}
 
 impl gpui_kit::Render for Tip {
     fn render(
@@ -288,7 +311,7 @@ impl gpui_kit::Render for Tip {
         _: &mut gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
     ) -> impl gpui_kit::IntoElement {
-        tip_box(self.0.clone(), theme(cx))
+        div().children(self.0.clone().map(|text| tip_box(text, theme(cx))))
     }
 }
 
@@ -309,12 +332,67 @@ pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
         .child(text.into())
 }
 
+/// `ThreadHoverCard`: a thread's title over a few lines about it.
+pub fn thread_card(
+    title: String,
+    lines: Vec<gpui_kit::AnyElement>,
+    theme: &Theme,
+) -> gpui_kit::Div {
+    popup(theme)
+        .max_w(px(320.))
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .text_xs()
+        .line_height(px(16.))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .line_height(px(15.))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .child(title),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .pl(px(2.))
+                .text_color(theme.muted_foreground)
+                .children(lines),
+        )
+}
+
+pub fn thread_card_line(
+    mark: impl gpui_kit::IntoElement,
+    text: impl gpui_kit::IntoElement,
+) -> gpui_kit::Div {
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .child(mark)
+        .child(div().min_w_0().truncate().child(text))
+}
+
+/// GPUI's tooltip delay, and a frame.
+const TIP_DELAY: std::time::Duration = std::time::Duration::from_millis(550);
+
 /// `.tooltip(tip("…"))`.
 pub fn tip(
     text: impl Into<SharedString>,
 ) -> impl Fn(&mut gpui_kit::Window, &mut App) -> gpui_kit::AnyView + 'static {
     let text = text.into();
-    move |_, cx| gpui_kit::AppContext::new(cx, |_| Tip(text.clone())).into()
+    move |_, cx| {
+        // GPUI's delay runs on through a press.
+        let pressed = PRESSED.get().is_some_and(|at| at.elapsed() < TIP_DELAY);
+        let text = (!pressed).then(|| text.clone());
+        gpui_kit::AppContext::new(cx, |_| Tip(text)).into()
+    }
 }
 
 /// `topbar-scroll-fade`: what scrolls away under a header fades out over its last 24px. The
@@ -372,6 +450,44 @@ pub fn popup(theme: &Theme) -> gpui_kit::Div {
         .bg(theme.popover)
         .shadow(vec![shadow])
         .overflow_hidden()
+}
+
+/// `scrollFade`: rows fade over `size` at each edge the area can still scroll past, painted in the
+/// colour under them (GPUI has no masks). An overlay for a `relative` parent of the scrolled
+/// element, painted from the scroll handle like [`scrollbar`].
+pub fn scroll_fades(
+    handle: &gpui_kit::ScrollHandle,
+    size: f32,
+    background: Hsla,
+) -> impl gpui_kit::IntoElement {
+    let handle = handle.clone();
+    gpui_kit::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let max = handle.max_offset().y;
+            let scrolled = (-handle.offset().y).clamp(px(0.), max.max(px(0.)));
+            let mut paint = |angle: f32, y: Pixels, height: Pixels| {
+                if height > px(0.) {
+                    window.paint_quad(gpui_kit::fill(
+                        gpui_kit::Bounds {
+                            origin: gpui_kit::point(bounds.origin.x, y),
+                            size: gpui_kit::size(bounds.size.width, height),
+                        },
+                        gpui_kit::linear_gradient(
+                            angle,
+                            gpui_kit::linear_color_stop(background.opacity(0.), 0.),
+                            gpui_kit::linear_color_stop(background, 1.),
+                        ),
+                    ));
+                }
+            };
+            paint(0., bounds.top(), scrolled.min(px(size)));
+            let below = (max - scrolled).min(px(size));
+            paint(180., bounds.bottom() - below, below);
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// The web's `ScrollBar` (`scroll-area.tsx`): a 6px rounded thumb, 1px from the right edge and 4px

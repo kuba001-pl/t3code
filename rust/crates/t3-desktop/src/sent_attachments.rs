@@ -377,42 +377,58 @@ fn show(items: Vec<Item>, index: usize, cx: &mut App) {
     session.update(cx, |_, cx| cx.emit(OpenAttachments { items, index }));
 }
 
+/// The attachments of the message that holds the context record, and the record's own.
+fn referenced(context_id: &str, cx: &App) -> Option<(SentAttachments, String)> {
+    let session = cx.global::<SessionHandle>().0.read(cx);
+    let detail = session.thread.read(cx).detail.as_ref()?;
+    detail.rows.iter().find_map(|row| {
+        let TurnItemBody::UserMessage {
+            attachments, extra, ..
+        } = &row.item.body
+        else {
+            return None;
+        };
+        let record = extra
+            .get("context")?
+            .get("records")?
+            .as_array()?
+            .iter()
+            .find(|record| record["contextId"] == context_id)?;
+        let id = record["attachmentId"].as_str()?.to_owned();
+        Some((SentAttachments::new(attachments), id))
+    })
+}
+
+/// `userMessageFileLabel` for a chip: whether its file is a folded paste.
+pub fn is_pasted_text(context_id: &str, cx: &App) -> bool {
+    referenced(context_id, cx).is_some_and(|(sent, id)| {
+        sent.files
+            .iter()
+            .any(|file| file.pasted_text && file.sent.id == id)
+    })
+}
+
 /// Opens the attachment a chip in a sent message names, by its context record.
 pub fn open_reference(context_id: &str, cx: &mut App) {
-    let found = {
-        let session = cx.global::<SessionHandle>().0.read(cx);
-        let model = session.thread.read(cx);
-        model.detail.as_ref().and_then(|detail| {
-            detail.rows.iter().find_map(|row| {
-                let TurnItemBody::UserMessage {
-                    attachments, extra, ..
-                } = &row.item.body
-                else {
-                    return None;
-                };
-                let record = extra
-                    .get("context")?
-                    .get("records")?
-                    .as_array()?
-                    .iter()
-                    .find(|record| record["contextId"] == context_id)?;
-                let id = record["attachmentId"].as_str()?;
-                let sent = SentAttachments::new(attachments);
-                if let Some(index) = sent.images.iter().position(|image| image.id == id) {
-                    let images = sent.images.into_iter();
-                    return Some((images.map(|image| Item::sent(true, image)).collect(), index));
-                }
-                let file = sent
-                    .videos
-                    .into_iter()
-                    .chain(sent.files.into_iter().map(|file| file.sent))
-                    .find(|file| file.id == id)?;
-                Some((vec![Item::sent(false, file)], 0))
-            })
-        })
+    let Some((sent, id)) = referenced(context_id, cx) else {
+        return;
     };
-    if let Some((items, index)) = found {
-        show(items, index, cx);
+    if let Some(index) = sent.images.iter().position(|image| image.id == id) {
+        let images = sent.images.into_iter();
+        show(
+            images.map(|image| Item::sent(true, image)).collect(),
+            index,
+            cx,
+        );
+        return;
+    }
+    let file = sent
+        .videos
+        .into_iter()
+        .chain(sent.files.into_iter().map(|file| file.sent))
+        .find(|file| file.id == id);
+    if let Some(file) = file {
+        show(vec![Item::sent(false, file)], 0, cx);
     }
 }
 

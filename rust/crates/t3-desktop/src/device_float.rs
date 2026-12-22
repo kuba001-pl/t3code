@@ -23,6 +23,8 @@ use crate::session::{Page, Session};
 use crate::theme::RADIUS;
 use crate::ui::{icon, theme, tip};
 
+use crate::thread_details::CLEARANCE;
+
 const GAP: f32 = 12.;
 const PADDING: f32 = 48.;
 const MAX_CHAT: f32 = 736.;
@@ -56,14 +58,36 @@ struct ComposerSpan {
     height: f32,
 }
 
-fn overlaps(x: f32, width: f32, composer: &ComposerSpan) -> bool {
-    x < composer.right && x + width > composer.left
+/// The thread details card where it sits, or would sit, beside the chat.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CardSpan {
+    pub left: f32,
+    pub right: f32,
+    pub bottom: f32,
 }
 
-fn floor_for(x: f32, width: f32, container: Area, composer: Option<ComposerSpan>) -> f32 {
-    match composer {
-        Some(c) if overlaps(x, width, &c) => container.height - c.height.max(0.),
+/// What the player keeps clear of (`PreviewMiniPlayerObstacles`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Obstacles {
+    composer: Option<ComposerSpan>,
+    card: Option<CardSpan>,
+}
+
+fn overlaps(x: f32, width: f32, left: f32, right: f32) -> bool {
+    x < right && x + width > left
+}
+
+fn floor_for(x: f32, width: f32, container: Area, obstacles: Obstacles) -> f32 {
+    match obstacles.composer {
+        Some(c) if overlaps(x, width, c.left, c.right) => container.height - c.height.max(0.),
         _ => container.height,
+    }
+}
+
+fn ceiling_for(x: f32, width: f32, obstacles: Obstacles) -> f32 {
+    match obstacles.card {
+        Some(card) if overlaps(x, width, card.left, card.right) => card.bottom.max(0.),
+        _ => 0.,
     }
 }
 
@@ -100,20 +124,24 @@ fn clamp_position(
     y: f32,
     container: Area,
     player: Area,
-    composer: Option<ComposerSpan>,
+    obstacles: Obstacles,
     min_x: f32,
 ) -> (f32, f32) {
     let inside = clamp_to_container(x, y, container, player, min_x);
-    let hits = |x: f32, y: f32| y + player.height > floor_for(x, player.width, container, composer);
+    let hits = |x: f32, y: f32| {
+        y + player.height > floor_for(x, player.width, container, obstacles)
+            || y < ceiling_for(x, player.width, obstacles)
+    };
     if !hits(inside.0, inside.1) {
         return inside;
     }
     let fit_rows = |x: f32| {
-        let floor = floor_for(x, player.width, container, composer);
+        let floor = floor_for(x, player.width, container, obstacles);
+        let ceiling = ceiling_for(x, player.width, obstacles);
         let y = inside
             .1
             .min(floor - GAP - player.height)
-            .max(GAP)
+            .max(ceiling + GAP)
             .min(container.height - GAP - player.height);
         (x, y)
     };
@@ -124,10 +152,15 @@ fn clamp_position(
     } else {
         (fallback.1 - inside.1).abs()
     };
-    if let Some(composer) = composer
-        && overlaps(inside.0, player.width, &composer)
-    {
-        for x in [composer.left - GAP - player.width, composer.right + GAP] {
+    let spans = [
+        obstacles.composer.map(|c| (c.left, c.right)),
+        obstacles.card.map(|c| (c.left, c.right)),
+    ];
+    for (left, right) in spans.into_iter().flatten() {
+        if !overlaps(inside.0, player.width, left, right) {
+            continue;
+        }
+        for x in [left - GAP - player.width, right + GAP] {
             let candidate = fit_rows(x);
             let reachable = clamp_to_container(candidate.0, candidate.1, container, player, min_x);
             if reachable.0 != x || hits(candidate.0, candidate.1) {
@@ -149,13 +182,13 @@ fn resolve_frame(
     position: Option<(f32, f32)>,
     source: Area,
     container: Area,
-    composer: Option<ComposerSpan>,
+    obstacles: Obstacles,
 ) -> Frame {
     let area = |span: Option<(f32, f32)>| Area {
         width: container.width - GAP * 2.,
         height: match span {
-            Some((x, w)) => floor_for(x, w, container, composer),
-            None => container.height - composer.map_or(0., |c| c.height.max(0.)),
+            Some((x, w)) => floor_for(x, w, container, obstacles) - ceiling_for(x, w, obstacles),
+            None => container.height - obstacles.composer.map_or(0., |c| c.height.max(0.)),
         } - GAP * 2.,
     };
     let span = position.zip(width).map(|((x, y), width)| {
@@ -171,7 +204,7 @@ fn resolve_frame(
     );
     let place = |player: Area| {
         let (x, y) = position.unwrap_or((container.width - GAP - player.width, GAP));
-        let (x, y) = clamp_position(x, y, container, player, composer, GAP);
+        let (x, y) = clamp_position(x, y, container, player, obstacles, GAP);
         Frame {
             x,
             y,
@@ -180,7 +213,8 @@ fn resolve_frame(
         }
     };
     let frame = place(size);
-    let covered = frame.y + frame.height > floor_for(frame.x, frame.width, container, composer);
+    let covered = frame.y + frame.height > floor_for(frame.x, frame.width, container, obstacles)
+        || frame.y < ceiling_for(frame.x, frame.width, obstacles);
     if width.is_some() || !covered {
         return frame;
     }
@@ -229,7 +263,7 @@ fn resize(start: Frame, (h, v): Edges, dx: f32, dy: f32, source: Area, container
         },
         container,
         size,
-        None,
+        Obstacles::default(),
         GAP,
     );
     Frame {
@@ -251,22 +285,38 @@ pub struct ChatInsets {
     pub bottom: f32,
 }
 
-/// `resolveChatCanvasLayout` for a player and no details card.
+/// The chat lane without a player: centred, or left of the details card.
+fn lane(container: Area, card: Option<CardSpan>) -> (f32, f32, f32) {
+    let centered = MAX_CHAT.min(container.width - PADDING * 2.).max(0.);
+    let right = card.map_or(container.width - PADDING, |card| card.left - CLEARANCE);
+    let width = centered.min(right - PADDING).max(0.);
+    let left = PADDING.max(((container.width - width) / 2.).min(right - width));
+    (left, width, right)
+}
+
+fn lane_insets(container: Area, left: f32, width: f32) -> ChatInsets {
+    ChatInsets {
+        end: (container.width - left * 2. - width).max(0.),
+        ..ChatInsets::default()
+    }
+}
+
+/// `resolveChatCanvasLayout` for a player.
 fn canvas_layout(
     container: Area,
     composer_height: f32,
     width: Option<f32>,
     position: Option<(f32, f32)>,
     source: Area,
+    card: Option<CardSpan>,
 ) -> (Frame, ChatInsets) {
-    let centered = MAX_CHAT.min(container.width - PADDING * 2.).max(0.);
-    let lane_right = container.width - PADDING;
-    let normal_left = PADDING.max((container.width - centered) / 2.);
-    let normal_right = normal_left + centered;
-    let end_of = |left: f32, width: f32| (container.width - left * 2. - width).max(0.);
+    let free = Obstacles::default();
+    let (normal_left, normal_width, lane_right) = lane(container, card);
+    let normal_right = normal_left + normal_width;
     let sized = width.is_some();
-    let can_reflow = container.width > PADDING + MIN_CHAT + MIN_WIDTH + GAP * 2.;
-    let mut frame = resolve_frame(width, position, source, container, None);
+    let can_reflow = normal_width == MAX_CHAT.min(container.width - PADDING * 2.).max(0.)
+        && container.width > PADDING + MIN_CHAT + MIN_WIDTH + GAP * 2.;
+    let mut frame = resolve_frame(width, position, source, container, free);
     let min_x =
         if sized || !can_reflow || container.width <= PADDING + MIN_CHAT + frame.width + GAP * 2. {
             GAP
@@ -277,9 +327,9 @@ fn canvas_layout(
         frame.y = container.height - frame.height - GAP;
     }
     if sized && composer_height > 0. {
-        let lane = centered.min(MIN_CHAT);
-        let transition = GAP.max(centered - lane);
-        let lift = ((PADDING + centered + GAP - frame.x) / transition).clamp(0., 1.);
+        let lane = normal_width.min(MIN_CHAT);
+        let transition = GAP.max(normal_width - lane);
+        let lift = ((PADDING + normal_width + GAP - frame.x) / transition).clamp(0., 1.);
         if lift > 0. {
             let height = (GAP * 2. + 1.).max(container.height - composer_height * lift);
             frame = resolve_frame(
@@ -290,7 +340,7 @@ fn canvas_layout(
                     height,
                     ..container
                 },
-                None,
+                free,
             );
         }
     }
@@ -298,55 +348,80 @@ fn canvas_layout(
         width: f.width,
         height: f.height,
     };
-    (frame.x, frame.y) = clamp_position(frame.x, frame.y, container, size(&frame), None, min_x);
+    let clamped = |frame: Frame, obstacles: Obstacles| {
+        let (x, y) = clamp_position(frame.x, frame.y, container, size(&frame), obstacles, min_x);
+        Frame { x, y, ..frame }
+    };
+    let preferred = clamped(frame, free);
+    // A dragged player may cover the card, which then gives way.
+    let avoided = card.filter(|_| position.is_none());
+    frame = clamped(
+        frame,
+        Obstacles {
+            card: avoided,
+            composer: None,
+        },
+    );
     let lane_at = |left: f32, width: f32| ChatInsets {
         start: left - PADDING,
         end: (container.width - PADDING - left - width).max(0.),
         bottom: 0.,
     };
-    let normal = ChatInsets {
-        end: end_of(normal_left, centered),
-        ..ChatInsets::default()
-    };
-    let beside = if frame.x >= normal_right + GAP {
-        Some(normal)
-    } else if !can_reflow {
-        None
-    } else {
+    let normal = lane_insets(container, normal_left, normal_width);
+    let beside = |frame: &Frame| {
+        if frame.x >= normal_right + GAP {
+            return Some(normal);
+        }
+        if !can_reflow {
+            return None;
+        }
         let width = MAX_CHAT.min(frame.x - GAP - PADDING);
         if width < MIN_CHAT {
             let start = frame.x + frame.width + GAP;
             if start <= normal_left {
-                Some(normal)
-            } else {
-                let width = MAX_CHAT.min(lane_right - start);
-                (width >= MIN_CHAT).then(|| lane_at(start, width))
+                return Some(normal);
             }
-        } else {
-            let left = normal_left.min(frame.x - GAP - width);
-            Some(ChatInsets {
-                end: end_of(left, width),
-                ..ChatInsets::default()
-            })
+            let width = MAX_CHAT.min(lane_right - start);
+            return (width >= MIN_CHAT).then(|| lane_at(start, width));
         }
+        let left = normal_left.min(frame.x - GAP - width);
+        Some(lane_insets(container, left, width))
     };
-    if let Some(insets) = beside {
+    if let Some(insets) = beside(&frame) {
         return (frame, insets);
+    }
+    if card.is_some()
+        && let Some(insets) = beside(&preferred)
+    {
+        return (preferred, insets);
     }
     let mut insets = normal;
     if sized && can_reflow {
-        let width = centered.min(MIN_CHAT);
+        let width = normal_width.min(MIN_CHAT);
         let on_left = frame.x + frame.width / 2. < (PADDING + lane_right) / 2.;
         insets = lane_at(if on_left { lane_right - width } else { PADDING }, width);
     } else {
-        let composer = Some(ComposerSpan {
+        let composer = ComposerSpan {
             left: normal_left,
             right: normal_right,
             height: composer_height,
-        });
-        frame = resolve_frame(width, position, source, container, composer);
+        };
+        let obstacles = Obstacles {
+            composer: Some(composer),
+            card: avoided,
+        };
+        frame = resolve_frame(width, position, source, container, obstacles);
         let (x, y) = position.unwrap_or((frame.x, container.height - frame.height - GAP));
-        (frame.x, frame.y) = clamp_position(x, y, container, size(&frame), composer, min_x);
+        frame = clamped(Frame { x, y, ..frame }, obstacles);
+        if overlaps(frame.x, frame.width, composer.left, composer.right)
+            && frame.y + frame.height > container.height - composer_height
+        {
+            let obstacles = Obstacles {
+                card: None,
+                ..obstacles
+            };
+            frame = clamped(frame, obstacles);
+        }
     }
     if frame.y + frame.height / 2. >= container.height / 2. {
         insets.bottom = (container.height - frame.y).ceil();
@@ -398,8 +473,8 @@ struct Gesture {
     moved: bool,
 }
 
-/// The chat's insets changed.
-pub struct InsetsChanged(pub ChatInsets);
+/// The chat's insets, or the player over the details card (its left, right and top), changed.
+pub struct InsetsChanged(pub ChatInsets, pub Option<(f32, f32, f32)>);
 
 pub struct DeviceFloat {
     session: Entity<Session>,
@@ -412,6 +487,9 @@ pub struct DeviceFloat {
     composer_height: f32,
     frame: Option<Frame>,
     insets: ChatInsets,
+    /// The details card's place, and whether it shows there.
+    card: Option<(CardSpan, bool)>,
+    covers_card: Option<(f32, f32, f32)>,
     gesture: Option<Gesture>,
     /// The hover pill shows.
     pill: bool,
@@ -454,6 +532,8 @@ impl DeviceFloat {
             composer_height: 0.,
             frame: None,
             insets: ChatInsets::default(),
+            card: None,
+            covers_card: None,
             gesture: None,
             pill: false,
             touching: false,
@@ -550,6 +630,13 @@ impl DeviceFloat {
         }
     }
 
+    pub fn set_card(&mut self, card: Option<(CardSpan, bool)>, cx: &mut Context<Self>) {
+        if self.card != card {
+            self.card = card;
+            self.relayout(cx);
+        }
+    }
+
     fn source(&self, player: &Player, cx: &App) -> Area {
         let screen = self
             .stream
@@ -568,6 +655,7 @@ impl DeviceFloat {
 
     fn relayout(&mut self, cx: &mut Context<Self>) {
         let area = self.area();
+        let shown_card = self.card.filter(|(_, open)| *open).map(|(card, _)| card);
         let laid = self
             .shown(cx)
             .filter(|_| area.width > 0. && area.height > 0.)
@@ -576,25 +664,39 @@ impl DeviceFloat {
                     Some(gesture) if gesture.edges.is_some() => gesture.source,
                     _ => self.source(player, cx),
                 };
-                canvas_layout(
-                    area,
-                    self.composer_height,
-                    player.width,
-                    player.position,
-                    source,
-                )
+                let lay = |card| {
+                    let (width, at) = (player.width, player.position);
+                    canvas_layout(area, self.composer_height, width, at, source, card)
+                };
+                // A closed card has to know whether it would open under the player.
+                let opened = self
+                    .card
+                    .map(|(card, open)| (card, if open { None } else { Some(lay(Some(card)).0) }));
+                let laid = lay(shown_card);
+                let covers = opened.and_then(|(card, frame)| {
+                    let frame = frame.unwrap_or(laid.0);
+                    let over = overlaps(frame.x, frame.width, card.left, card.right)
+                        && frame.y < card.bottom;
+                    over.then_some((frame.x, frame.x + frame.width, frame.y))
+                });
+                (laid, covers)
             });
-        let (frame, insets) = match laid {
-            Some((frame, insets)) => (Some(frame), insets),
-            None => (None, ChatInsets::default()),
+        let (frame, insets, covers) = match laid {
+            Some(((frame, insets), covers)) => (Some(frame), insets, covers),
+            None if area.width > 0. => {
+                let (left, width, _) = lane(area, shown_card);
+                (None, lane_insets(area, left, width), None)
+            }
+            None => (None, ChatInsets::default(), None),
         };
         if self.frame != frame {
             self.frame = frame;
             cx.notify();
         }
-        if self.insets != insets {
+        if self.insets != insets || self.covers_card != covers {
             self.insets = insets;
-            cx.emit(InsetsChanged(insets));
+            self.covers_card = covers;
+            cx.emit(InsetsChanged(insets, covers));
         }
     }
 
@@ -636,7 +738,14 @@ impl DeviceFloat {
                     width: start.width,
                     height: start.height,
                 };
-                let to = clamp_position(start.x + dx, start.y + dy, container, player, None, GAP);
+                let to = clamp_position(
+                    start.x + dx,
+                    start.y + dy,
+                    container,
+                    player,
+                    Obstacles::default(),
+                    GAP,
+                );
                 (to, None)
             }
             Some(edges) => {
@@ -904,9 +1013,6 @@ const HANDLES: [(Edges, CursorStyle); 8] = [
 
 impl Render for DeviceFloat {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some((_, player)) = self.shown(cx) else {
-            return div().into_any_element();
-        };
         let theme = theme(cx).clone();
         let measured = self.container.clone();
         let entity = cx.entity().downgrade();
@@ -954,7 +1060,7 @@ impl Render for DeviceFloat {
             .absolute()
             .size_full(),
         );
-        let Some(frame) = self.frame else {
+        let (Some(frame), Some((_, player))) = (self.frame, self.shown(cx)) else {
             return root.into_any_element();
         };
         let radius = corner_radius(&player.device.platform, &frame);
@@ -1033,7 +1139,7 @@ mod tests {
             width: 1400.,
             height: 800.,
         };
-        let (frame, insets) = canvas_layout(wide, 150., None, None, PORTRAIT);
+        let (frame, insets) = canvas_layout(wide, 150., None, None, PORTRAIT, None);
         assert_eq!((frame.width, frame.height), (144., 320.));
         assert_eq!((frame.x, frame.y), (1244., 468.));
         assert_eq!(insets, ChatInsets::default());
@@ -1047,6 +1153,7 @@ mod tests {
             None,
             None,
             PORTRAIT,
+            None,
         );
         assert_eq!(frame.x, 804.);
         assert!(insets.end > 0. && insets.bottom == 0.);
@@ -1061,9 +1168,35 @@ mod tests {
             None,
             None,
             PORTRAIT,
+            None,
         );
         assert!(frame.y + frame.height <= 650.);
         assert!(insets.bottom > 150.);
+    }
+
+    #[test]
+    fn the_chat_and_the_player_make_room_for_the_details_card() {
+        let container = Area {
+            width: 1180.,
+            height: 800.,
+        };
+        let card = CardSpan {
+            left: 888.,
+            right: 1168.,
+            bottom: 300.,
+        };
+        let (left, width, right) = lane(container, Some(card));
+        assert_eq!((left, width, right), (120., 736., 856.));
+        // The default corner is under the card, so the player keeps it.
+        let (frame, _) = canvas_layout(container, 150., None, None, PORTRAIT, Some(card));
+        assert!(frame.y >= card.bottom + GAP);
+        // A card too tall for that pushes the player beside it.
+        let tall = CardSpan {
+            bottom: 700.,
+            ..card
+        };
+        let (frame, _) = canvas_layout(container, 150., None, None, PORTRAIT, Some(tall));
+        assert_eq!(frame.x + frame.width, card.left - GAP);
     }
 
     #[test]

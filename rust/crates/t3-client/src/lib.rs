@@ -172,6 +172,7 @@ enum Op {
         payload: Value,
         items: mpsc::UnboundedSender<StreamMsg>,
         resume: Option<ResumeCursor>,
+        once: bool,
     },
     /// Drop a call or stream; the server is told to stop it.
     Interrupt { id: u64 },
@@ -253,14 +254,25 @@ impl Client {
         method: &str,
         payload: impl Serialize,
     ) -> Result<Subscription<T>, CallError> {
-        self.stream_resumable(method, payload, None)
+        self.open_stream(method, payload, None, false)
     }
 
-    fn stream_resumable<T: DeserializeOwned>(
+    /// A command that streams its progress. A lost socket ends it with
+    /// [`CallError::Disconnected`] instead of asking again, which would run it twice.
+    pub fn stream_once<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        payload: impl Serialize,
+    ) -> Result<Subscription<T>, CallError> {
+        self.open_stream(method, payload, None, true)
+    }
+
+    fn open_stream<T: DeserializeOwned>(
         &self,
         method: &str,
         payload: impl Serialize,
         resume: Option<ResumeCursor>,
+        once: bool,
     ) -> Result<Subscription<T>, CallError> {
         let payload =
             serde_json::to_value(payload).map_err(|e| CallError::Decode(e.to_string()))?;
@@ -273,6 +285,7 @@ impl Client {
                 payload,
                 items,
                 resume,
+                once,
             })
             .map_err(|_| CallError::Closed)?;
         Ok(Subscription {
@@ -334,7 +347,7 @@ impl Client {
                 .extra
                 .insert("acceptTextDeltas".into(), Value::Bool(true));
         }
-        self.stream_resumable(methods::SUBSCRIBE_THREAD, input, options.resume)
+        self.open_stream(methods::SUBSCRIBE_THREAD, input, options.resume, false)
     }
 
     /// `orchestration.dispatchCommand`.

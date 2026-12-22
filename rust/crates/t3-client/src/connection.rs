@@ -98,6 +98,8 @@ struct OpenStream {
     sent: bool,
     /// A resubscribe asks to replay from here (`afterSequence`) instead of a fresh snapshot.
     resume: Option<ResumeCursor>,
+    /// Asking again would run a command twice: the stream ends with its socket.
+    once: bool,
 }
 
 impl OpenStream {
@@ -123,6 +125,14 @@ struct State {
 }
 
 impl State {
+    fn end_once(&mut self) {
+        for (_, stream) in self.streams.extract_if(|_, stream| stream.once) {
+            let _ = stream
+                .items
+                .send(StreamMsg::End(Err(CallError::Disconnected)));
+        }
+    }
+
     fn end_streams(&mut self, error: &CallError) {
         for (_, stream) in self.streams.drain() {
             let _ = stream.items.send(StreamMsg::End(Err(error.clone())));
@@ -147,6 +157,7 @@ pub(crate) async fn run(
         for (_, reply) in state.calls.drain() {
             let _ = reply.send(Err(CallError::Disconnected));
         }
+        state.end_once();
         if matches!(outcome, Outcome::ClientGone) {
             status.send_replace(ConnectionStatus::Closed);
             return;
@@ -248,11 +259,17 @@ fn queue_offline(op: Op, state: &mut State) {
             let _ = reply.send(Err(CallError::Disconnected));
         }
         Op::Stream {
+            once: true, items, ..
+        } => {
+            let _ = items.send(StreamMsg::End(Err(CallError::Disconnected)));
+        }
+        Op::Stream {
             id,
             method,
             payload,
             items,
             resume,
+            once,
         } => {
             state.streams.insert(
                 id,
@@ -262,6 +279,7 @@ fn queue_offline(op: Op, state: &mut State) {
                     items,
                     sent: false,
                     resume,
+                    once,
                 },
             );
         }
@@ -370,6 +388,7 @@ async fn send_op(
             payload,
             items,
             resume,
+            once,
         } => {
             let request = request_message(id, &method, &payload);
             state.streams.insert(
@@ -380,6 +399,7 @@ async fn send_op(
                     items,
                     sent: true,
                     resume,
+                    once,
                 },
             );
             send(options, socket, &request).await

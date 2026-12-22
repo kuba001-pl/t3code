@@ -337,10 +337,19 @@ pub struct ThreadDetail {
     pub thread: AppThread,
     pub runs: Vec<Run>,
     pub attempts: Vec<Value>,
+    /// The provider's own conversations and turns, which decide how far a rewind can go.
+    pub provider_threads: Vec<Value>,
+    pub provider_turns: Vec<Value>,
+    pub context_handoffs: Vec<Value>,
     pub runtime_requests: Vec<RuntimeRequest>,
     /// `projection.checkpoints` and `checkpointScopes`, for turn diffs (the diff panel).
     pub checkpoints: Vec<Value>,
     pub checkpoint_scopes: Vec<Value>,
+    /// `projection.subagents`: what the thread started, over all its turns.
+    pub subagents: Vec<Value>,
+    /// The turn a provider runs by itself, in one of its own subagents: the newest root node
+    /// without a run.
+    pub own_turn: Option<Value>,
     /// Every turn item received, in arrival order.
     pub items: Vec<TurnItem>,
     /// What the timeline shows, in order.
@@ -352,6 +361,18 @@ pub struct ThreadDetail {
     next_version: u64,
 }
 
+/// `isQueuedProviderThreadPlaceholder`.
+fn is_queued_placeholder(provider_thread: &Value) -> bool {
+    provider_thread["status"] == "not_loaded"
+        && ["firstRunOrdinal", "nativeThreadRef", "providerSessionId"]
+            .iter()
+            .all(|name| provider_thread[*name].is_null())
+}
+
+fn is_own_turn(node: &Value) -> bool {
+    node["kind"] == "root_turn" && node["runId"].is_null()
+}
+
 impl ThreadDetail {
     pub fn from_snapshot(snapshot: ThreadSnapshot) -> Self {
         let projection = snapshot.projection;
@@ -359,9 +380,14 @@ impl ThreadDetail {
             thread: projection.thread,
             runs: projection.runs,
             attempts: projection.attempts,
+            provider_threads: projection.provider_threads,
+            provider_turns: projection.provider_turns,
+            context_handoffs: projection.context_handoffs,
             runtime_requests: projection.runtime_requests,
             checkpoints: projection.checkpoints,
             checkpoint_scopes: projection.checkpoint_scopes,
+            subagents: projection.subagents,
+            own_turn: projection.nodes.into_iter().rfind(is_own_turn),
             items: projection.turn_items,
             rows: projection.visible_turn_items,
             cursor: snapshot.snapshot_sequence,
@@ -448,13 +474,46 @@ impl ThreadDetail {
             DomainEventBody::Other {
                 event_type,
                 payload,
-            } if event_type == "checkpoint.captured"
-                || event_type == "checkpoint-scope.created" =>
+            } if event_type == "node.updated" => {
+                let held = self.own_turn.as_ref().map(|node| &node["startedAt"]);
+                // An older turn's late update doesn't take the newest one's place.
+                let newest = held.is_none_or(|held| held.as_str() <= payload["startedAt"].as_str());
+                if !is_own_turn(&payload) || !newest {
+                    return ThreadChange::default();
+                }
+                self.own_turn = Some(payload);
+                ThreadChange {
+                    rows: RowsChange::None,
+                    meta: true,
+                }
+            }
+            DomainEventBody::Other {
+                event_type,
+                payload,
+            } if matches!(
+                event_type.as_str(),
+                "checkpoint.captured"
+                    | "checkpoint-scope.created"
+                    | "subagent.updated"
+                    | "provider-thread.updated"
+                    | "provider-turn.updated"
+                    | "context-handoff.updated"
+            ) =>
             {
-                let list = if event_type == "checkpoint.captured" {
-                    &mut self.checkpoints
-                } else {
-                    &mut self.checkpoint_scopes
+                if event_type == "provider-thread.updated"
+                    && payload["appThreadId"] == self.thread.id.as_str()
+                    && !is_queued_placeholder(&payload)
+                {
+                    self.thread.active_provider_thread_id =
+                        str_field(&payload, "id").map(Into::into);
+                }
+                let list = match event_type.as_str() {
+                    "checkpoint.captured" => &mut self.checkpoints,
+                    "checkpoint-scope.created" => &mut self.checkpoint_scopes,
+                    "provider-thread.updated" => &mut self.provider_threads,
+                    "provider-turn.updated" => &mut self.provider_turns,
+                    "context-handoff.updated" => &mut self.context_handoffs,
+                    _ => &mut self.subagents,
                 };
                 upsert_by(list, payload, |held, new| {
                     held.get("id").is_some() && held.get("id") == new.get("id")

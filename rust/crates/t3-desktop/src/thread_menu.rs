@@ -8,6 +8,7 @@ use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
 
 use crate::context_menu::Item;
 use crate::session::{RequestThreadExit, Session, ThreadExit};
+use crate::thread_list::Group;
 
 #[derive(Clone)]
 pub enum ThreadAct {
@@ -21,6 +22,7 @@ pub enum ThreadAct {
     CustomSnooze,
     ShareWithGuest,
     Group,
+    JoinGroup(Group),
     Ungroup,
     MoveToProject,
     TurnIntoProject,
@@ -67,17 +69,8 @@ pub fn run(
     };
     match act {
         ThreadAct::CopyReference => {
-            let link = format!(
-                "https://app.t3.codes/threads/{}/{}",
-                environment.unwrap_or_default(),
-                thread_id
-            );
-            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(link));
-            crate::toast::show(
-                crate::toast::Toast::new(crate::toast::Kind::Success, "Thread copied")
-                    .description(title),
-                cx,
-            );
+            crate::copy_reference::CopyTarget::thread(environment.as_deref(), &thread_id, &title)
+                .copy(cx);
         }
         ThreadAct::Copy(text) => {
             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
@@ -144,6 +137,9 @@ pub fn run(
             });
             return None;
         }
+        ThreadAct::JoinGroup(group) => session.update(cx, |session, cx| {
+            session.set_group(vec![thread_id], Some(group), cx);
+        }),
         ThreadAct::Ungroup => session.update(cx, |session, cx| {
             session.set_group(vec![thread_id], None, cx);
         }),
@@ -169,6 +165,14 @@ pub fn run(
         }
     }
     Some(false)
+}
+
+/// A run is under way (`!threadRuntimeCanArchive`): archive and moves wait for it.
+pub fn busy(thread: &ThreadShell) -> bool {
+    matches!(
+        thread.status,
+        ThreadStatus::Preparing | ThreadStatus::Starting | ThreadStatus::Running
+    )
 }
 
 /// What a row of the sidebar menu does.
@@ -241,10 +245,7 @@ pub fn sidebar_items(
             .filter(|spec| !spec.is_empty())
             .map(|spec| crate::keybindings::label(&spec))
     };
-    let busy = matches!(
-        thread.status,
-        ThreadStatus::Preparing | ThreadStatus::Starting | ThreadStatus::Running
-    );
+    let busy = busy(thread);
     let pin = shortcut("thread.pin", "mod+shift+p");
     let settle = shortcut("thread.settle", "mod+shift+s");
     let mut items = vec![if crate::thread_list::is_pinned(thread) {

@@ -451,12 +451,10 @@ pub fn without_reference(text: &str, context_id: &str) -> String {
         .into_owned()
 }
 
-/// `deriveThreadTitleSeed`: context references as their labels, file links as their names, model
-/// mentions as slugs, whitespace collapsed, cut to 50 characters plus `...`. A message with no
-/// words is named after its images or its first file.
-pub fn title_seed(text: &str, attachments: &[crate::attachments::Attachment]) -> String {
+/// `text` with its context references as their labels and its file links as their names.
+pub fn plain_text(text: &str, images: bool) -> String {
     let prose = CONTEXT_LINK.replace_all(text, |link: &regex::Captures<'_>| {
-        if &link[1] == "!" || link[3].starts_with("t3-context://v1/image/") {
+        if !images && (&link[1] == "!" || link[3].starts_with("t3-context://v1/image/")) {
             String::new()
         } else {
             link[2].to_owned()
@@ -475,6 +473,14 @@ pub fn title_seed(text: &str, attachments: &[crate::attachments::Attachment]) ->
         }
     }
     plain.push_str(&prose[cursor..]);
+    plain
+}
+
+/// `deriveThreadTitleSeed`: context references as their labels, file links as their names, model
+/// mentions as slugs, whitespace collapsed, cut to 50 characters plus `...`. A message with no
+/// words is named after its images or its first file.
+pub fn title_seed(text: &str, attachments: &[crate::attachments::Attachment]) -> String {
+    let plain = plain_text(text, false);
     let slugs = MODEL_MENTION.replace_all(&plain, |mention: &regex::Captures<'_>| {
         let at = mention.get(0).map_or(0, |m| m.start());
         let boundary = plain[..at]
@@ -664,23 +670,32 @@ impl MarkdownPlugin for ChipLinks {
         let Some(link) = node.data::<LinkChip>() else {
             return div().child(node.as_text().to_owned()).into_any_element();
         };
-        let session = cx.global::<crate::session::SessionHandle>().0.clone();
-        let theme = theme(cx).clone();
-        let session = session.read(cx);
-        let tip = match &link.chip {
-            Chip::File { path } => path.clone(),
-            _ => link.label.to_string(),
-        };
         let reference = match &link.chip {
             Chip::Attachment { image, id } => {
                 Some(format!("{}_{id}", if *image { "image" } else { "file" }))
             }
             _ => None,
         };
+        // Only a paste's own file name is worth looking its record up for.
+        let pasted = link.label.starts_with("pasted-text")
+            && reference
+                .as_ref()
+                .is_some_and(|id| crate::sent_attachments::is_pasted_text(id, cx));
+        let label = if pasted {
+            "Pasted text".into()
+        } else {
+            link.label.clone()
+        };
+        let tip = match &link.chip {
+            Chip::File { path } => path.clone(),
+            _ => label.to_string(),
+        };
+        let session = cx.global::<crate::session::SessionHandle>().0.read(cx);
+        let theme = theme(cx);
         div()
             .id(SharedString::from(format!("chip-{}", link.chip.id())))
             .max_w_full()
-            .child(render(&link.chip, &link.label, session, &theme))
+            .child(render(&link.chip, &label, session, theme))
             .tooltip(crate::ui::tip(tip))
             .when_some(reference, |chip, reference| {
                 chip.cursor_pointer().on_click(move |_, _, cx| {

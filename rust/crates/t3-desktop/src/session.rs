@@ -9,9 +9,10 @@ use std::future::Future;
 use std::time::Duration;
 
 use gpui_kit::{
-    App, AppContext, Context, Entity, EventEmitter, FollowMode, ListAlignment, ListState,
-    SharedString, Task, px,
+    App, AppContext, Context, Entity, EventEmitter, FollowMode, ListAlignment, ListOffset,
+    ListState, SharedString, Task, px,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use t3_client::store::{NeedsResync, RowsChange, ShellState, ThreadChange, ThreadDetail};
 use t3_client::t3_protocol::commands::{
@@ -25,8 +26,8 @@ use t3_client::t3_protocol::common::{
 use t3_client::t3_protocol::config::{ServerConfigEvent, ServerProvider};
 use t3_client::t3_protocol::http::parse_pairing_url;
 use t3_client::t3_protocol::serde_util::Extra;
-use t3_client::t3_protocol::shell::ShellStreamItem;
-use t3_client::t3_protocol::thread::{ThreadSnapshot, ThreadStreamItem};
+use t3_client::t3_protocol::shell::{ShellStreamItem, ThreadShell};
+use t3_client::t3_protocol::thread::{ThreadSnapshot, ThreadStreamItem, TurnItemBody};
 use t3_client::{
     CallError, Client, ConnectError, ConnectOptions, ConnectionStatus, ResumeCursor, StreamEvent,
     ThreadSubscribeOptions, http,
@@ -34,14 +35,18 @@ use t3_client::{
 use tokio::sync::watch;
 use url::Url;
 
+mod arrange;
 mod hosted;
+pub mod rewind;
 pub mod side_chat;
+pub mod triage;
 
 use crate::attachments::Attachment;
 use crate::bridge::{self, Batch, Pump};
 use crate::credentials::{self, SavedServer};
 use crate::thread_list::Group;
 use crate::timeline::{self, Row, Timeline};
+pub use arrange::DropStep;
 
 /// The web app waits this long before it calls a dropped socket "reconnecting".
 const RECONNECT_WARNING_GRACE: Duration = Duration::from_secs(2);
@@ -68,12 +73,26 @@ pub enum Connection {
     Failed(SharedString),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Selection {
     None,
     Thread(ThreadId),
     /// A new thread in this project; it is created by the first send.
-    Draft(ProjectId),
+    Draft {
+        project: ProjectId,
+        /// The thread it becomes, so its terminal and device sessions carry over
+        /// (`draftThread.threadId`).
+        id: ThreadId,
+    },
+}
+
+/// What an unsent new thread keeps besides its text (`DraftSessionState`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftHome {
+    pub project: ProjectId,
+    pub group: Option<Group>,
+    pub created_at: i64,
 }
 
 /// Emitted when the open thread changes, so the composer can reset.
@@ -86,14 +105,22 @@ pub struct Outgoing {
     pub text: String,
     pub context: Option<Value>,
     pub attachments: Vec<Attachment>,
+    /// The record of the response it replies to, which `context` holds too.
+    pub reply: Option<Value>,
+    /// Starts a fresh provider session (`/clear`).
+    pub fresh: bool,
 }
 
 impl Outgoing {
     fn body(&self) -> String {
-        if self.text.is_empty() {
-            crate::attachments::BOOTSTRAP_PROMPT.into()
+        let text = if self.text.is_empty() {
+            crate::attachments::BOOTSTRAP_PROMPT
         } else {
-            self.text.clone()
+            &self.text
+        };
+        match &self.reply {
+            Some(record) => crate::reply::with_reference(text, record),
+            None => text.to_owned(),
         }
     }
 
@@ -110,6 +137,7 @@ impl Outgoing {
 pub struct DraftRestored {
     pub selection: Selection,
     pub message: Outgoing,
+    pub focus: bool,
 }
 
 /// The app's session, for renderers that have only `App` (message chips).
@@ -145,6 +173,8 @@ pub struct Session {
     /// `sharedPullRequestSummaryAtom` in miniature: the state each pull request URL last
     /// answered with (list or detail, not branch status), which tints a thread's link badge.
     pub observed_prs: HashMap<String, PrObservation>,
+    /// The state of each thread's first linked issue, by [`issue_key`]; `None` until it answers.
+    issue_states: HashMap<String, Option<Value>>,
     /// Project favicons being fetched, by `project_icon::favicon_key`.
     favicon_loading: HashSet<String>,
     /// `settings.snoozePresets`, when the server sent them (else the defaults apply).
@@ -171,13 +201,13 @@ pub struct Session {
     /// Bumped whenever `providers` or `environment_label` change.
     pub config_version: u64,
     pub selection: Selection,
-    /// The thread a draft becomes on its first send, so its terminal and device sessions
-    /// carry over (`draftThread.threadId`).
-    draft_thread_id: ThreadId,
+    /// When the open draft was started, in milliseconds.
+    draft_created: i64,
     pub page: Page,
     pub thread: Entity<ThreadModel>,
     /// The permission mode a new thread starts in (the draft's "Full access" control).
-    pub draft_runtime_mode: RuntimeMode,
+    /// The permission mode picked in each composer, until it changes again.
+    pub picked_modes: HashMap<Selection, RuntimeMode>,
     /// Where a new thread runs (the draft's branch toolbar): the checkout on its branch, or a
     /// new worktree from a base ref.
     pub draft_workspace: WorkspaceStrategy,
@@ -186,6 +216,10 @@ pub struct Session {
     /// Approvals and questions answered (or being answered) this connection; their buttons are
     /// disabled so one click sends one response (`respondingRequestIds`).
     pub responding: HashSet<String>,
+    /// "Edit from here" on its way.
+    pub rewinding: Option<rewind::Rewinding>,
+    /// The composer's text links a triage playbook.
+    pub triage_draft: bool,
     /// The run Stop is stopping, so repeat presses send nothing until it ends or times out.
     interrupting: Option<(RunId, Task<()>)>,
     /// The socket has been reconnecting longer than the grace period.
@@ -209,6 +243,9 @@ pub struct OpenAddProject;
 /// Opens settings on a page path (`/settings/...`), from the sidebar footer and the palette.
 pub struct OpenSettings(pub &'static str);
 
+/// Opens the Projects settings on one project (`openProjectSettings`).
+pub struct OpenProjectSettings(pub ProjectId);
+
 /// The main column's page: the chat (a thread or a draft) or a utility page the sidebar footer
 /// opens (`/issues`, `/pull-requests`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -221,6 +258,7 @@ pub enum Page {
 }
 
 impl EventEmitter<OpenSettings> for Session {}
+impl EventEmitter<OpenProjectSettings> for Session {}
 
 /// The sidebar footer's Usage button (`/usage`).
 pub struct OpenUsage;
@@ -234,6 +272,11 @@ pub struct OpenPullRequest {
 }
 
 impl EventEmitter<OpenPullRequest> for Session {}
+
+/// A sidebar badge for linked items: the workspace opens the thread's Linked items tab.
+pub struct OpenLinkedItems(pub ThreadId);
+
+impl EventEmitter<OpenLinkedItems> for Session {}
 
 /// A thread's "Open run": the workspace shows the workflow run the thread is a step of.
 pub struct OpenWorkflowRun(pub String);
@@ -308,6 +351,9 @@ impl Session {
     }
 
     fn disconnected(cx: &mut Context<Self>) -> Self {
+        let thread = cx.new(|_| ThreadModel::new());
+        cx.observe(&thread, |this, _, cx| this.follow_rewind(cx))
+            .detach();
         Self {
             connection: Connection::Pairing {
                 error: None,
@@ -325,6 +371,7 @@ impl Session {
             keybindings: None,
             favorites: Vec::new(),
             observed_prs: HashMap::new(),
+            issue_states: HashMap::new(),
             snooze_presets: None,
             server_settings: Value::Null,
             server_config: Value::Null,
@@ -338,13 +385,15 @@ impl Session {
             shell_version: 0,
             config_version: 0,
             selection: Selection::None,
-            draft_thread_id: new_id(),
+            draft_created: 0,
             page: Page::Chat,
-            thread: cx.new(|_| ThreadModel::new()),
-            draft_runtime_mode: RuntimeMode::FullAccess,
+            thread,
+            picked_modes: HashMap::new(),
             draft_workspace: WorkspaceStrategy::Root { branch: None },
             notice: None,
             responding: HashSet::new(),
+            rewinding: None,
+            triage_draft: false,
             interrupting: None,
             reconnect_warning: false,
             reconnect_timer: None,
@@ -783,6 +832,36 @@ impl Session {
             cx.emit(side_chat::OpenSideChat { parent, chat: id });
             return;
         }
+        self.open_in_main_view(id, cx);
+    }
+
+    /// Opens a thread at one of its messages (`openAssistantCitation`).
+    pub fn show_message(&mut self, thread: ThreadId, message: String, cx: &mut Context<Self>) {
+        if self.selection != Selection::Thread(thread.clone()) {
+            if let Some(host) = &self.host {
+                host.update(cx, |host, cx| host.show_message(thread, message, cx));
+                return;
+            }
+            self.open_in_main_view(thread, cx);
+        }
+        self.thread
+            .update(cx, |model, cx| model.show_message(message, cx));
+    }
+
+    /// The thread a subagent leads back to, unless its panel is already beside it
+    /// (`parentThreadLink`).
+    pub fn subagent_parent(&self, thread: &ThreadShell, cx: &App) -> Option<ThreadId> {
+        let parent = thread.lineage.parent_thread_id.clone()?;
+        let host = self.host.as_ref().map(|host| &host.read(cx).selection);
+        (host != Some(&Selection::Thread(parent.clone()))).then_some(parent)
+    }
+
+    /// Shows a thread as the main chat, even one that otherwise opens beside its parent.
+    pub fn open_in_main_view(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        if let Some(host) = &self.host {
+            host.update(cx, |host, cx| host.open_in_main_view(id, cx));
+            return;
+        }
         self.open_page(Page::Chat, cx);
         if self.selection == Selection::Thread(id.clone()) {
             return;
@@ -833,16 +912,54 @@ impl Session {
     }
 
     pub fn start_draft(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
+        self.begin_draft(project_id, None, cx);
+    }
+
+    /// A draft with something in it stays in the sidebar and a new one opens; an empty one of the
+    /// same project and group is used again (`useNewThreadHandler`).
+    fn begin_draft(&mut self, project: ProjectId, group: Option<Group>, cx: &mut Context<Self>) {
+        let open = self.open_draft_home().filter(|(id, home)| {
+            home.project == project
+                && home.group.as_ref().map(|group| &group.id) == group.as_ref().map(|g| &g.id)
+                && !crate::composer::draft_written(id, cx)
+        });
+        let (id, created_at) = match open {
+            Some((id, home)) => (id, home.created_at),
+            None => (new_id(), crate::time::now_ms()),
+        };
+        let home = DraftHome {
+            project,
+            group,
+            created_at,
+        };
+        self.open_draft(id, home, cx);
+    }
+
+    /// The open draft: its thread to be, and where it starts.
+    pub fn open_draft_home(&self) -> Option<(ThreadId, DraftHome)> {
+        let Selection::Draft { project, id } = &self.selection else {
+            return None;
+        };
+        let home = DraftHome {
+            project: project.clone(),
+            group: self.draft_group.clone(),
+            created_at: self.draft_created,
+        };
+        Some((id.clone(), home))
+    }
+
+    pub fn open_draft(&mut self, id: ThreadId, home: DraftHome, cx: &mut Context<Self>) {
         if let Some(host) = &self.host {
-            host.update(cx, |host, cx| host.start_draft(project_id, cx));
+            host.update(cx, |host, cx| host.open_draft(id, home, cx));
             return;
         }
         self.page = Page::Chat;
-        if self.selection != Selection::Draft(project_id.clone()) {
-            self.draft_thread_id = new_id();
-        }
-        self.selection = Selection::Draft(project_id);
-        self.draft_group = None;
+        self.selection = Selection::Draft {
+            project: home.project,
+            id,
+        };
+        self.draft_group = home.group;
+        self.draft_created = home.created_at;
         self.notice = None;
         self.thread.update(cx, ThreadModel::close);
         cx.emit(SelectionChanged);
@@ -855,8 +972,7 @@ impl Session {
         group: Group,
         cx: &mut Context<Self>,
     ) {
-        self.start_draft(project_id, cx);
-        self.draft_group = Some(group);
+        self.begin_draft(project_id, Some(group), cx);
     }
 
     /// The server's Thread groups setting (Settings → Labs).
@@ -914,7 +1030,7 @@ impl Session {
     pub fn surface_thread_id(&self) -> Option<ThreadId> {
         match &self.selection {
             Selection::Thread(id) => Some(id.clone()),
-            Selection::Draft(_) => Some(self.draft_thread_id.clone()),
+            Selection::Draft { id, .. } => Some(id.clone()),
             Selection::None => None,
         }
     }
@@ -922,7 +1038,7 @@ impl Session {
     /// The project for a new thread: the open thread's, else the first listed.
     pub fn current_project(&self, cx: &App) -> Option<ProjectId> {
         match &self.selection {
-            Selection::Draft(project) => Some(project.clone()),
+            Selection::Draft { project, .. } => Some(project.clone()),
             Selection::Thread(id) => self
                 .shell
                 .threads
@@ -960,6 +1076,27 @@ impl Session {
             .unwrap_or_default()
     }
 
+    /// The folder the open thread or draft works in: its worktree, else its project's root.
+    pub fn workspace_folder(&self) -> Option<String> {
+        let (worktree, project) = match &self.selection {
+            Selection::Thread(id) => {
+                let thread = self.shell.threads.get(id)?;
+                (thread.worktree_path.clone(), &thread.project_id)
+            }
+            Selection::Draft { project, .. } => match &self.draft_workspace {
+                WorkspaceStrategy::ExistingWorktree { worktree_path, .. } => {
+                    (Some(worktree_path.clone()), project)
+                }
+                _ => (None, project),
+            },
+            Selection::None => return None,
+        };
+        worktree
+            .filter(|path| !path.is_empty())
+            .or_else(|| self.project_root(project))
+            .filter(|path| !path.is_empty())
+    }
+
     pub fn project_root(&self, project_id: &str) -> Option<String> {
         self.shell
             .projects
@@ -994,7 +1131,8 @@ impl Session {
             Selection::Thread(thread_id) => {
                 // `useComposerSend`: the model the composer shows, the title seed and the
                 // context records the prompt still references ride on every send.
-                let mut dispatch = MessageDispatch::new(thread_id, message.body());
+                let (failed, unsent) = (selection.clone(), message.clone());
+                let mut dispatch = MessageDispatch::new(thread_id.clone(), message.body());
                 dispatch.attachments = message.wire();
                 dispatch.model_selection = model.or_else(|| {
                     self.thread
@@ -1010,12 +1148,54 @@ impl Session {
                 if let Some(context) = message.context.clone() {
                     dispatch.extra.insert("context".into(), context);
                 }
-                self.dispatch(Command::MessageDispatch(dispatch), cx, move |_, cx| {
-                    cx.emit(DraftRestored { selection, message });
-                });
+                if message.fresh {
+                    dispatch.extra.insert("freshContext".into(), true.into());
+                }
+                let provider = dispatch.model_selection.as_ref();
+                let mode = self
+                    .compatible_runtime_mode(provider.map(|model| model.instance_id.as_str()), cx)
+                    .1;
+                let send = move |this: &mut Self, cx: &mut Context<Self>| {
+                    this.dispatch(Command::MessageDispatch(dispatch), cx, move |_, cx| {
+                        cx.emit(DraftRestored {
+                            selection,
+                            message,
+                            focus: false,
+                        });
+                    });
+                };
+                if self
+                    .thread_runtime_mode(cx)
+                    .is_none_or(|current| current == mode)
+                {
+                    send(self, cx);
+                    return true;
+                }
+                // The turn has to start in the picked mode, so the message waits for it.
+                let fields = json!({"runtimeMode": mode, "createdAt": crate::time::iso_from_ms(crate::time::now_ms())});
+                self.thread_command(
+                    "thread.runtime-mode.set",
+                    &thread_id,
+                    fields,
+                    cx,
+                    move |this, error, cx| match error {
+                        None => send(this, cx),
+                        Some(error) => {
+                            this.notice = Some(error.into());
+                            cx.emit(DraftRestored {
+                                selection: failed,
+                                message: unsent,
+                                focus: false,
+                            });
+                        }
+                    },
+                );
                 true
             }
-            Selection::Draft(project_id) => {
+            Selection::Draft {
+                project: project_id,
+                ..
+            } => {
                 let Some(model) = model else {
                     self.notice = Some("Pick a model first.".into());
                     cx.notify();
@@ -1041,13 +1221,15 @@ impl Session {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let thread_id = self.draft_thread_id.clone();
+        let draft = self.selection.clone();
+        let Selection::Draft { id: thread_id, .. } = draft.clone() else {
+            return;
+        };
         let title = crate::chips::title_seed(&message.text, &message.attachments);
         let mut message_extra = Extra::new();
         if let Some(context) = message.context.clone() {
             message_extra.insert("context".into(), context);
         }
-        let draft = Selection::Draft(project_id.clone());
         let launch = ThreadLaunch {
             command_id: new_id(),
             creation_source: Some(CreationSource::Web),
@@ -1055,8 +1237,8 @@ impl Session {
             project_id,
             title,
             generate_title: Some(true),
-            model_selection: model,
-            runtime_mode: self.draft_runtime_mode,
+            model_selection: model.clone(),
+            runtime_mode: self.compatible_runtime_mode(Some(&model.instance_id), cx).1,
             interaction_mode: InteractionMode::Default,
             workspace_strategy: self.draft_workspace.clone(),
             initial_message: Some(InitialMessage {
@@ -1085,14 +1267,10 @@ impl Session {
             let _ = this.update(cx, |this, cx| {
                 this.thread
                     .update(cx, |thread, cx| thread.set_busy(false, cx));
-                if let Some(Ok(launched)) = &result
-                    && this.draft_thread_id == launched.thread_id
-                {
-                    this.draft_thread_id = new_id();
-                }
                 match result {
                     // Open the new thread only if the user is still on the draft that made it.
                     Some(Ok(launched)) if this.selection == draft => {
+                        this.picked_modes.remove(&draft);
                         this.selection = Selection::Thread(launched.thread_id.clone());
                         let seed = ThreadSnapshot {
                             snapshot_sequence: launched.sequence.unwrap_or_default(),
@@ -1116,6 +1294,7 @@ impl Session {
                         cx.emit(DraftRestored {
                             selection: draft,
                             message,
+                            focus: false,
                         });
                     }
                     None => {}
@@ -1124,17 +1303,6 @@ impl Session {
             });
         })
         .detach();
-    }
-
-    /// Cycles the draft's permission mode (`runtimeModeConfig.ts` order).
-    pub fn cycle_draft_runtime_mode(&mut self, cx: &mut Context<Self>) {
-        self.draft_runtime_mode = match self.draft_runtime_mode {
-            RuntimeMode::FullAccess => RuntimeMode::ApprovalRequired,
-            RuntimeMode::ApprovalRequired => RuntimeMode::AutoAcceptEdits,
-            RuntimeMode::AutoAcceptEdits => RuntimeMode::Auto,
-            RuntimeMode::Auto => RuntimeMode::FullAccess,
-        };
-        cx.notify();
     }
 
     /// Whether Stop was pressed for the open thread's live run and hasn't landed yet.
@@ -1337,7 +1505,25 @@ impl Session {
 
     /// `discardComposerDraft`, from the thread's sidebar row.
     pub fn discard_draft(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        if let Some((id, home)) = self.open_draft_home()
+            && id == thread_id
+        {
+            // The composer puts the draft away before it can be discarded.
+            self.open_draft(
+                new_id(),
+                DraftHome {
+                    group: None,
+                    created_at: crate::time::now_ms(),
+                    ..home
+                },
+                cx,
+            );
+            let session = cx.entity();
+            cx.defer(move |cx| session.update(cx, |this, cx| this.discard_draft(thread_id, cx)));
+            return;
+        }
         if let Some(draft) = crate::composer::SavedDrafts::discard(&thread_id, cx) {
+            let draft = Box::new(draft);
             self.show_undo(UndoAction::Discarded { thread_id, draft }, cx);
         }
     }
@@ -1375,7 +1561,7 @@ impl Session {
                     continue;
                 }
                 UndoAction::Discarded { thread_id, draft } => {
-                    if !crate::composer::SavedDrafts::restore(&thread_id, draft, cx) {
+                    if !crate::composer::SavedDrafts::restore(&thread_id, *draft, cx) {
                         crate::toast::show(
                             crate::toast::Toast::new(
                                 crate::toast::Kind::Error,
@@ -1863,6 +2049,23 @@ impl Session {
         self.host.is_some()
     }
 
+    fn send_request(
+        &self,
+        method: &'static str,
+        payload: Value,
+    ) -> impl Future<Output = Result<Value, String>> + use<> {
+        let request = self.client.clone().map(|client| {
+            bridge::spawn(async move { client.call::<Value>(method, payload).await })
+        });
+        async move {
+            match request.ok_or("Not connected.")?.await {
+                Some(Ok(value)) => Ok(value),
+                Some(Err(error)) => Err(error.to_string()),
+                None => Err("The request was cancelled.".into()),
+            }
+        }
+    }
+
     /// A unary call whose answer comes back on the session.
     pub fn rpc(
         &mut self,
@@ -1871,17 +2074,9 @@ impl Session {
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Result<Value, String>, &mut Context<Self>) + 'static,
     ) {
-        let Some(client) = self.client.clone() else {
-            on_done(self, Err("Not connected.".into()), cx);
-            return;
-        };
-        let request = bridge::spawn(async move { client.call::<Value>(method, payload).await });
+        let answer = self.send_request(method, payload);
         cx.spawn(async move |this, cx| {
-            let result = match request.await {
-                Some(Ok(value)) => Ok(value),
-                Some(Err(error)) => Err(error.to_string()),
-                None => Err("The request was cancelled.".into()),
-            };
+            let result = answer.await;
             let _ = this.update(cx, |this, cx| {
                 on_done(this, result, cx);
                 cx.notify();
@@ -1893,48 +2088,7 @@ impl Session {
     /// `useOpenInPreferredEditor`: opens a host path (with an optional `:line:col`) in the
     /// editor last used here, else the first available one in `EDITORS` order.
     pub fn open_in_editor(&mut self, target: String, cx: &mut Context<Self>) {
-        /// `EDITORS` (`packages/contracts/src/editor.ts`), in order.
-        const EDITORS: [&str; 22] = [
-            "cursor",
-            "trae",
-            "kiro",
-            "vscode",
-            "vscode-insiders",
-            "vscodium",
-            "zed",
-            "antigravity",
-            "idea",
-            "aqua",
-            "clion",
-            "datagrip",
-            "dataspell",
-            "goland",
-            "phpstorm",
-            "pycharm",
-            "rider",
-            "rubymine",
-            "rustrover",
-            "webstorm",
-            "file-manager",
-            "devin",
-        ];
-        let available: Vec<String> = self.server_config["availableEditors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|editor| editor.as_str().map(str::to_owned))
-            .collect();
-        let stored = crate::settings::store::client_value("lastEditor", cx);
-        let editor = stored
-            .as_str()
-            .filter(|editor| available.iter().any(|a| a == editor))
-            .map(str::to_owned)
-            .or_else(|| {
-                EDITORS
-                    .iter()
-                    .find(|editor| available.iter().any(|a| a == *editor))
-                    .map(|editor| (*editor).to_owned())
-            });
+        let (_, editor) = self.editors(cx);
         let Some(editor) = editor else {
             crate::toast::show(
                 crate::toast::Toast::new(crate::toast::Kind::Error, "Unable to open path")
@@ -1943,12 +2097,7 @@ impl Session {
             );
             return;
         };
-        if stored.as_str() != Some(editor.as_str()) {
-            crate::settings::store::set_client(
-                vec![("lastEditor".into(), Value::from(editor.clone()))],
-                cx,
-            );
-        }
+        crate::settings::store::set_client(vec![("lastEditor".into(), Value::from(editor))], cx);
         self.rpc(
             "shell.openInEditor",
             serde_json::json!({"cwd": target, "editor": editor}),
@@ -2058,6 +2207,65 @@ impl Session {
                 ),
             },
         );
+    }
+
+    /// Reads the live state of each listed thread's first linked issue once (`issues.detail`).
+    pub fn fetch_issue_states(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client().cloned() else {
+            return;
+        };
+        let wanted: Vec<Value> = self
+            .shell
+            .threads
+            .values()
+            .filter_map(|thread| linked_issues(thread).first().cloned())
+            .filter(|link| !self.issue_states.contains_key(&issue_key(link)))
+            .collect();
+        for link in wanted {
+            let key = issue_key(&link);
+            self.issue_states.insert(key.clone(), None);
+            let client = client.clone();
+            let input = serde_json::json!({
+                "projectId": link["projectId"],
+                "tracker": link["tracker"],
+                "host": link["host"],
+                "scope": link["scope"],
+                "key": link["key"],
+            });
+            let request =
+                bridge::spawn(async move { client.call::<Value>("issues.detail", input).await });
+            cx.spawn(async move |this, cx| {
+                if let Some(Ok(detail)) = request.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.issue_states.insert(key, Some(detail["state"].clone()));
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// `ThreadLinkedIssueBadgeControl`: the glyph, its ink and the key, or the count of several.
+    pub fn issue_badge(
+        &self,
+        thread: &ThreadShell,
+        theme: &crate::theme::Theme,
+    ) -> Option<(&'static str, gpui_kit::Hsla, String)> {
+        let issues = linked_issues(thread);
+        let first = issues.first()?;
+        let state = self.issue_states.get(&issue_key(first)).cloned().flatten();
+        let (glyph, tone) = match &state {
+            Some(state) => crate::issues::state_glyph(state, theme),
+            None => ("circle-dot", theme.muted_foreground),
+        };
+        let text = if issues.len() == 1 {
+            let key = first["displayKey"].as_str().unwrap_or_default().trim();
+            key.trim_start_matches('#').to_owned()
+        } else {
+            format!("+{}", issues.len())
+        };
+        Some((glyph, tone, text))
     }
 
     /// Records a pull request answer (`{url, state, isDraft}`); repaints only on a change.
@@ -2373,6 +2581,8 @@ pub struct ThreadModel {
     pub workspace_root: String,
     pub list: ListState,
     pub error: Option<SharedString>,
+    /// A message to scroll to once the thread is in.
+    wanted: Option<String>,
     /// A launch is in flight.
     pub busy: bool,
     client: Option<Client>,
@@ -2399,6 +2609,7 @@ impl ThreadModel {
             workspace_root: String::new(),
             list: new_list_state(0),
             error: None,
+            wanted: None,
             busy: false,
             client: None,
             pump: None,
@@ -2429,6 +2640,7 @@ impl ThreadModel {
         self.timeline = Timeline::default();
         self.expanded.clear();
         self.error = None;
+        self.wanted = None;
         self.list = new_list_state(0);
         cx.notify();
     }
@@ -2560,6 +2772,49 @@ impl ThreadModel {
             self.list.splice(old, new_len);
         }
         self.ensure_ticker(cx);
+        if let Some(message) = self.wanted.take() {
+            self.show_message(message, cx);
+        }
+    }
+
+    /// Scrolls to a row, a little under the top (`TIMELINE_MINIMAP_TARGET_OFFSET`).
+    pub fn scroll_to_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        self.list.scroll_to(ListOffset {
+            item_ix: row,
+            offset_in_item: px(0.),
+        });
+        self.list.scroll_by(px(-24.));
+        cx.notify();
+    }
+
+    /// Scrolls to a message, opening the fold it is in.
+    fn show_message(&mut self, message: String, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else {
+            self.wanted = Some(message);
+            return;
+        };
+        let Some(item) = detail.rows.iter().position(|row| match &row.item.body {
+            TurnItemBody::UserMessage { message_id, .. }
+            | TurnItemBody::AssistantMessage { message_id, .. } => *message_id == message,
+            _ => false,
+        }) else {
+            return;
+        };
+        let place = |rows: &[Row]| {
+            rows.iter()
+                .position(|row| matches!(row, Row::User(at) | Row::Assistant(at) if *at == item))
+        };
+        if place(self.rows()).is_none()
+            && let Some(run) = &detail.rows[item].item.base.run_id
+        {
+            let fold = format!("fold:{run}");
+            if !self.expanded.contains(&fold) {
+                self.toggle(fold, cx);
+            }
+        }
+        if let Some(row) = place(self.rows()) {
+            self.scroll_to_row(row, cx);
+        }
     }
 
     /// Opens or closes a fold or work group.
@@ -2643,7 +2898,7 @@ pub enum UndoAction {
     },
     Discarded {
         thread_id: ThreadId,
-        draft: crate::composer::SavedDraft,
+        draft: Box<crate::composer::SavedDraft>,
     },
 }
 
@@ -2724,4 +2979,32 @@ fn favicon_format(bytes: &[u8]) -> Option<gpui_kit::ImageFormat> {
         image::ImageFormat::Ico => ImageFormat::Ico,
         _ => return None,
     })
+}
+
+/// [`Session::rpc`] for another entity, which gets the answer outside any update of the session
+/// and may read it.
+pub fn request<T: 'static>(
+    session: &Entity<Session>,
+    method: &'static str,
+    payload: Value,
+    cx: &mut Context<T>,
+    on_done: impl FnOnce(&mut T, Result<Value, String>, &mut Context<T>) + 'static,
+) {
+    let answer = session.read(cx).send_request(method, payload);
+    cx.spawn(async move |this, cx| {
+        let result = answer.await;
+        let _ = this.update(cx, |this, cx| on_done(this, result, cx));
+    })
+    .detach();
+}
+
+fn linked_issues(thread: &ThreadShell) -> &[Value] {
+    let issues = thread.extra.get("issues").and_then(Value::as_array);
+    issues.map_or(&[], Vec::as_slice)
+}
+
+fn issue_key(link: &Value) -> String {
+    ["tracker", "host", "scope", "key"]
+        .map(|field| link[field].as_str().unwrap_or_default().to_lowercase())
+        .join(" ")
 }

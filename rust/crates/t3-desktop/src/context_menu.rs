@@ -298,7 +298,9 @@ fn row(
             })
         })
         .children(item.icon.map(|glyph| {
-            if app_menu {
+            if item.destructive {
+                icon(glyph, px(16.), theme.error_foreground).when(app_menu, |icon| icon.mx(px(-2.)))
+            } else if app_menu {
                 icon(glyph, px(16.), theme.muted_foreground.opacity(0.8)).mx(px(-2.))
             } else {
                 icon(glyph, px(16.), theme.muted_foreground)

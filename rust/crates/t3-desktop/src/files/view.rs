@@ -10,14 +10,15 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, DispatchPhase, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, StyledText, TextRun, WeakEntity, Window, deferred, div, img, list, px, rgb,
-    uniform_list,
+    AnyElement, App, AppContext, Context, DispatchPhase, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement, Render, ScrollEvent, SharedString, StatefulInteractiveElement,
+    Styled, StyledImage, StyledText, TextRun, WeakEntity, Window, deferred, div, img, list, px,
+    rgb, uniform_list,
 };
 
 use super::model::{Row, breadcrumbs, name_of};
+use super::table::{TablePreview, delimiter};
 use super::{FileState, FilesPanel, Picture, Text};
 use crate::assets::MONO_FONT;
 use crate::theme::Theme;
@@ -32,35 +33,6 @@ const ICON_GAP: f32 = 4.4;
 pub const LINE_HEIGHT: f32 = 20.;
 pub const CODE_SIZE: f32 = 13.;
 const CH: f32 = 7.8;
-
-/// `EDITORS` labels (`packages/contracts/src/editor.ts`); the file manager is "Files" on Linux.
-pub(crate) fn editor_label(id: &str) -> &'static str {
-    match id {
-        "cursor" => "Cursor",
-        "trae" => "Trae",
-        "kiro" => "Kiro",
-        "vscode" => "VS Code",
-        "vscode-insiders" => "VS Code Insiders",
-        "vscodium" => "VSCodium",
-        "zed" => "Zed",
-        "antigravity" => "Antigravity",
-        "idea" => "IntelliJ IDEA",
-        "aqua" => "Aqua",
-        "clion" => "CLion",
-        "datagrip" => "DataGrip",
-        "dataspell" => "DataSpell",
-        "goland" => "GoLand",
-        "phpstorm" => "PhpStorm",
-        "pycharm" => "PyCharm",
-        "rider" => "Rider",
-        "rubymine" => "RubyMine",
-        "rustrover" => "RustRover",
-        "webstorm" => "WebStorm",
-        "file-manager" => "Files",
-        "devin" => "Devin",
-        _ => "Editor",
-    }
-}
 
 /// The code view's colours: `--code-background` and Pierre's line numbers and caret line.
 struct CodeColors {
@@ -728,9 +700,10 @@ impl FilesPanel {
             matches!(file.map(|f| &f.state), Some(FileState::Folder)) || self.target.path.is_none();
         let previewing = !is_folder;
         let wrap = self.word_wrap(cx);
-        let markdown = name_of(&path).to_ascii_lowercase().ends_with(".md");
+        let mode = Rendered::of(name_of(&path), None).filter(|_| text.is_some());
+        let rendered = mode.is_some_and(|mode| mode.preferred(cx));
         // `showsRawText`: word wrap only applies to the source view.
-        let raw = text.is_some() && !(markdown && render_markdown(cx));
+        let raw = text.is_some() && !rendered;
         let copyable = text
             .as_ref()
             .is_some_and(|text| !text.contents.is_empty() && !text.truncated);
@@ -754,7 +727,7 @@ impl FilesPanel {
                     .text_xs()
                     .children(crumb_elements),
             )
-            .child(self.open_in(&path, is_folder, theme, cx))
+            .child(self.open_in(&path, theme, cx))
             .when(raw, |row| {
                 row.child(wrap_action("files-wrap", wrap, theme).on_click(cx.listener(
                     move |this, _, _, cx| {
@@ -763,29 +736,16 @@ impl FilesPanel {
                     },
                 )))
             })
-            .when(markdown && text.is_some(), |row| {
-                let rendered = render_markdown(cx);
-                row.child(
-                    action(
-                        "files-render",
-                        if rendered { "code-xml" } else { "eye" },
-                        if rendered {
-                            "Show markdown source"
-                        } else {
-                            "Show rendered markdown"
-                        },
-                        Some(rendered),
-                        theme,
-                    )
+            .children(mode.map(|mode| {
+                mode.toggle("files-render", rendered, theme)
                     .on_click(cx.listener(move |_, _, _, cx| {
                         crate::settings::store::set_client(
-                            vec![("renderMarkdown".into(), serde_json::Value::from(!rendered))],
+                            vec![(mode.setting().into(), serde_json::Value::from(!rendered))],
                             cx,
                         );
                         cx.notify();
-                    })),
-                )
-            })
+                    }))
+            }))
             .when(copyable, |row| {
                 row.child(
                     action(
@@ -828,26 +788,9 @@ impl FilesPanel {
     }
 
     /// `OpenInPicker compact`: the preferred editor, and the menu that picks it.
-    fn open_in(
-        &mut self,
-        path: &str,
-        folder: bool,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let session = self.session.read(cx);
-        let available: Vec<String> = session.server_config["availableEditors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.as_str().map(str::to_owned))
-            .collect();
-        let stored = crate::settings::store::client_value("lastEditor", cx);
-        let preferred = stored
-            .as_str()
-            .filter(|e| available.iter().any(|a| a == e))
-            .map(str::to_owned)
-            .or_else(|| available.first().cloned());
+    fn open_in(&mut self, path: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let session = self.session.clone();
+        let (available, preferred) = session.update(cx, |session, cx| session.editors(cx));
         let border = theme.input;
         let bg = if theme.is_dark() {
             theme.foreground.opacity(0.035)
@@ -855,15 +798,8 @@ impl FilesPanel {
             theme.background
         };
         let hover = theme.accent;
-        let glyph = match preferred.as_deref() {
-            Some("file-manager") => "folder-closed",
-            _ => "square-arrow-out-up-right",
-        };
         let target = path.to_owned();
         let menu_open = self.editor_menu;
-        let chord = crate::keybindings::shortcut("editor.openFavorite", "mod+o", cx)
-            .map(|spec| crate::keybindings::label(&spec));
-        let _ = folder;
         div()
             .relative()
             .flex()
@@ -883,7 +819,7 @@ impl FilesPanel {
                     .bg(bg)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .child(icon(glyph, px(14.), theme.muted_foreground))
+                    .child(crate::editors::mark(preferred, px(14.), theme))
                     .tooltip(tip("Open file in preferred editor"))
                     .on_click(cx.listener(move |this, _, _, cx| this.open_in_editor(&target, cx))),
             )
@@ -915,78 +851,10 @@ impl FilesPanel {
                     })),
             )
             .when(menu_open, |anchor| {
-                let rows = if available.is_empty() {
-                    vec![
-                        div()
-                            .px_2()
-                            .h(px(32.))
-                            .flex()
-                            .items_center()
-                            .text_sm()
-                            .opacity(0.64)
-                            .child("No installed editors found")
-                            .into_any_element(),
-                    ]
-                } else {
-                    available
-                        .iter()
-                        .enumerate()
-                        .map(|(index, editor)| {
-                            let editor = editor.clone();
-                            let glyph = if editor == "file-manager" {
-                                "folder-closed"
-                            } else {
-                                "square-arrow-out-up-right"
-                            };
-                            // `MenuItem`: `sm:min-h-7`, and its icon's `-mx-0.5` at 80%.
-                            div()
-                                .id(("editor", index))
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .h(px(28.))
-                                .px_2()
-                                .rounded(px(4.))
-                                .text_sm()
-                                .text_color(theme.foreground)
-                                .cursor_pointer()
-                                .hover(move |style| style.bg(hover))
-                                .child(div().mx(px(-2.)).child(icon(
-                                    glyph,
-                                    px(16.),
-                                    theme.muted_foreground.opacity(0.8),
-                                )))
-                                .child(editor_label(&editor))
-                                .when_some(
-                                    chord
-                                        .clone()
-                                        .filter(|_| preferred.as_deref() == Some(editor.as_str())),
-                                    |row, chord| {
-                                        row.child(
-                                            div()
-                                                .ml_auto()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.muted_foreground)
-                                                .child(chord),
-                                        )
-                                    },
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    crate::settings::store::set_client(
-                                        vec![(
-                                            "lastEditor".into(),
-                                            serde_json::Value::from(editor.clone()),
-                                        )],
-                                        cx,
-                                    );
-                                    this.editor_menu = false;
-                                    cx.notify();
-                                }))
-                                .into_any_element()
-                        })
-                        .collect()
-                };
+                let rows =
+                    crate::editors::rows(&available, preferred, theme, cx, |this: &mut Self, _| {
+                        this.editor_menu = false;
+                    });
                 anchor.child(
                     deferred(
                         div().absolute().top(px(28.)).right_0().child(
@@ -1009,7 +877,7 @@ impl FilesPanel {
                                     this.editor_menu = false;
                                     cx.notify();
                                 }))
-                                .children(rows),
+                                .child(rows),
                         ),
                     )
                     .with_priority(1),
@@ -1377,14 +1245,23 @@ impl FilesPanel {
             }
         });
         let _ = window;
-        let markdown = self
+        let mode = self
             .target
             .path
             .as_deref()
-            .is_some_and(|path| name_of(path).to_ascii_lowercase().ends_with(".md"));
+            .and_then(|path| Rendered::of(name_of(path), None))
+            .filter(|mode| mode.preferred(cx));
         match state {
-            Some(Body::Text(text)) if markdown && render_markdown(cx) => {
+            Some(Body::Text(text)) if mode == Some(Rendered::Markdown) => {
                 rendered_markdown(&text, 6., &theme)
+            }
+            Some(Body::Text(text)) if let Some(Rendered::Table(delimiter)) = mode => {
+                let shown = self.table.take().filter(|(of, _)| Arc::ptr_eq(of, &text));
+                let (_, table) = self.table.insert(shown.unwrap_or_else(|| {
+                    let table = cx.new(|cx| TablePreview::new(text.clone(), delimiter, cx));
+                    (text, table)
+                }));
+                table.clone().into_any_element()
             }
             Some(Body::Text(text)) => self.code(&text, &theme, window, cx),
             Some(Body::Image(picture)) => self.image(&picture, &theme, cx),
@@ -1535,11 +1412,57 @@ struct RowState {
     solid: Option<usize>,
 }
 
-/// `t3code.renderMarkdown`: markdown files open rendered instead of as source.
-fn render_markdown(cx: &mut App) -> bool {
-    crate::settings::store::client_value("renderMarkdown", cx)
-        .as_bool()
-        .unwrap_or(false)
+/// What a text file can show instead of its source.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Rendered {
+    Markdown,
+    /// Cells split by the character.
+    Table(char),
+}
+
+impl Rendered {
+    pub fn of(name: &str, mime: Option<&str>) -> Option<Self> {
+        let extension = name.rsplit_once('.').map(|(_, of)| of.to_ascii_lowercase());
+        let markdown = matches!(mime, Some("text/markdown" | "text/x-markdown"))
+            || matches!(
+                extension.as_deref(),
+                Some("md" | "mdx" | "markdown" | "mdown" | "mkd")
+            );
+        if markdown {
+            return Some(Self::Markdown);
+        }
+        delimiter(name, mime).map(Self::Table)
+    }
+
+    /// The `t3code.` storage key that keeps the choice.
+    fn setting(self) -> &'static str {
+        match self {
+            Self::Markdown => "renderMarkdown",
+            Self::Table(_) => "renderTable",
+        }
+    }
+
+    fn preferred(self, cx: &mut App) -> bool {
+        crate::settings::store::client_value(self.setting(), cx)
+            .as_bool()
+            .unwrap_or(self != Self::Markdown)
+    }
+
+    pub fn toggle(
+        self,
+        id: &'static str,
+        rendered: bool,
+        theme: &Theme,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let label = match (self, rendered) {
+            (Self::Markdown, true) => "Show markdown source",
+            (Self::Markdown, false) => "Show rendered markdown",
+            (Self::Table(_), true) => "Show source",
+            (Self::Table(_), false) => "Show table",
+        };
+        let glyph = if rendered { "code-xml" } else { "eye" };
+        action(id, glyph, label, Some(rendered), theme)
+    }
 }
 
 /// `ChunkedMarkdown`: the chat's markdown in a `max-w-4xl px-6` column, 6px gutters each side.

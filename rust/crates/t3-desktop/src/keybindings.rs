@@ -45,14 +45,18 @@ fn action_name(command: &str) -> Option<&'static str> {
         "rightPanel.toggle" => "t3::ToggleRightPanel",
         "rightPanel.toggleMaximized" => "t3::ToggleRightPanelMaximized",
         "rightPanel.close" => "t3::CloseRightPanelSurface",
+        "rightPanel.new" => "t3::NewRightPanelSurface",
+        "threadPanel.toggle" => "t3::ToggleThreadDetails",
         "diff.toggle" => "t3::ToggleDiff",
         "commandPalette.toggle" => "t3::TogglePalette",
         "chat.new" => "t3::NewThread",
         "chat.newLocal" => "t3::NewLocalThread",
         "chat.newWithoutProject" => "t3::NewScratchThread",
         "appearance.cycle" => "t3::CycleAppearance",
+        "usage.open" => "t3::OpenUsage",
         "thread.settle" => "t3::SettleThread",
         "thread.pin" => "t3::PinThread",
+        "thread.copyReference" => "t3::CopyReference",
         "thread.undo" => "t3::UndoThreadAction",
         "editor.openFavorite" => "t3::OpenFavoriteEditor",
         "terminal.toggle" => "terminal::ToggleTerminal",
@@ -62,8 +66,13 @@ fn action_name(command: &str) -> Option<&'static str> {
         "terminal.close" => "terminal::CloseTerminal",
         "terminal.previous" => "terminal::PreviousTerminal",
         "terminal.next" => "terminal::NextTerminal",
-        _ => return None,
+        _ => script_id(command).map(|_| "t3::RunScript")?,
     })
+}
+
+/// `projectScriptIdFromCommand`.
+fn script_id(command: &str) -> Option<&str> {
+    command.strip_prefix("script.")?.strip_suffix(".run")
 }
 
 fn action(command: &str) -> Option<Box<dyn Action>> {
@@ -72,14 +81,18 @@ fn action(command: &str) -> Option<Box<dyn Action>> {
         "rightPanel.toggle" => Box::new(ToggleRightPanel),
         "rightPanel.toggleMaximized" => Box::new(crate::ToggleRightPanelMaximized),
         "rightPanel.close" => Box::new(crate::CloseRightPanelSurface),
+        "rightPanel.new" => Box::new(crate::NewRightPanelSurface),
+        "threadPanel.toggle" => Box::new(crate::ToggleThreadDetails),
         "diff.toggle" => Box::new(crate::ToggleDiff),
         "commandPalette.toggle" => Box::new(TogglePalette),
         "chat.new" => Box::new(crate::NewThread),
         "chat.newLocal" => Box::new(NewLocalThread),
         "chat.newWithoutProject" => Box::new(NewScratchThread),
         "appearance.cycle" => Box::new(CycleAppearance),
+        "usage.open" => Box::new(crate::OpenUsage),
         "thread.settle" => Box::new(SettleThread),
         "thread.pin" => Box::new(PinThread),
+        "thread.copyReference" => Box::new(crate::CopyReference),
         "thread.undo" => Box::new(UndoThreadAction),
         "editor.openFavorite" => Box::new(crate::OpenFavoriteEditor),
         "terminal.toggle" => Box::new(ToggleTerminal),
@@ -89,7 +102,7 @@ fn action(command: &str) -> Option<Box<dyn Action>> {
         "terminal.close" => Box::new(CloseTerminal),
         "terminal.previous" => Box::new(PreviousTerminal),
         "terminal.next" => Box::new(NextTerminal),
-        _ => return None,
+        _ => Box::new(crate::RunScript(script_id(command)?.to_owned())),
     })
 }
 
@@ -299,14 +312,16 @@ pub fn label(spec: &str) -> String {
 /// `shortcutLabelForCommand`. `default` stands until the server's list arrives.
 pub fn shortcut(command: &str, default: &'static str, cx: &App) -> Option<String> {
     match cx.try_global::<ServerBindings>() {
-        Some(state) if !state.labels.is_empty() => state
-            .labels
-            .iter()
-            .rev()
-            .find(|(name, _)| name == command)
-            .map(|(_, spec)| spec.clone()),
+        Some(state) if !state.labels.is_empty() => shortcut_of(command, cx),
         _ => Some(default.to_owned()),
     }
+}
+
+/// The shortcut the server binds a command without a default to, such as a script's.
+pub fn shortcut_of(command: &str, cx: &App) -> Option<String> {
+    let labels = &cx.try_global::<ServerBindings>()?.labels;
+    let (_, spec) = labels.iter().rev().find(|(name, _)| name == command)?;
+    Some(spec.clone())
 }
 
 #[cfg(test)]

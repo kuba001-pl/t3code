@@ -13,6 +13,7 @@ use t3_client::store::{ThreadIndicator, unseen_completion};
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
+use super::drag::Key;
 use super::{Pick, ROW_RADIUS, Section, Sidebar, draft_mark, is_open, snooze_label};
 use crate::context_menu::{Item, MenuState};
 use crate::project_icon::{ICON_SIZE, project_icon_with};
@@ -34,9 +35,9 @@ pub(super) struct Rows<'a> {
 
 /// One group's block in one section.
 #[derive(Clone)]
-struct Outline {
+pub(super) struct Outline {
     id: SharedString,
-    group: Group,
+    pub group: Group,
     section: Section,
     members: Vec<ThreadId>,
     fold_key: String,
@@ -49,7 +50,7 @@ struct Outline {
 
 /// Snoozed and Settled hold threads set aside, so their groups start folded and keep their own
 /// fold keys; Pinned, Active and Working share the bare group id.
-fn fold_key(section: Section, group: &Group) -> (String, bool) {
+pub(super) fn fold_key(section: Section, group: &Group) -> (String, bool) {
     match section {
         Section::Snoozed => (format!("snoozed:{}", group.id), true),
         Section::Settled => (format!("settled:{}", group.id), true),
@@ -106,7 +107,7 @@ impl Sidebar {
                 _ => false,
             })
             .flat_map(|block| match of(block[0]) {
-                Some(group) => self.group(group, block, section, rows, cx),
+                Some(_) => self.group(block, section, rows, cx),
                 None => vec![self.row(block[0], section, rows, cx)],
             })
             .collect()
@@ -127,14 +128,13 @@ impl Sidebar {
         }
     }
 
-    fn group(
+    pub(super) fn outline(
         &self,
-        group: Group,
         members: &[&ThreadShell],
         section: Section,
         rows: &Rows,
-        cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> Option<Outline> {
+        let group = group(members.first()?)?;
         let (fold_key, starts_folded) = fold_key(section, &group);
         let wake = (section == Section::Snoozed)
             .then(|| snooze::snoozed_until(members[0]))
@@ -144,7 +144,7 @@ impl Sidebar {
                     .iter()
                     .all(|thread| snooze::snoozed_until(thread) == Some(wake))
             });
-        let outline = Outline {
+        Some(Outline {
             id: format!("group-{}-{}", section as u8, group.id).into(),
             section,
             members: members.iter().map(|thread| thread.id.clone()).collect(),
@@ -153,23 +153,30 @@ impl Sidebar {
             active: members.iter().any(|thread| is_open(rows.session, thread)),
             wake: wake.map(str::to_owned),
             group,
+        })
+    }
+
+    fn group(
+        &self,
+        members: &[&ThreadShell],
+        section: Section,
+        rows: &Rows,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some(outline) = self.outline(members, section, rows) else {
+            return Vec::new();
         };
-        let shown: Vec<&&ThreadShell> = members
-            .iter()
-            .filter(|thread| !outline.folded || is_open(rows.session, thread))
-            .collect();
-        let last = shown.len().saturating_sub(1);
         let mut list = vec![self.heading(&outline, members, rows, cx)];
         list.extend(
-            shown
-                .into_iter()
-                .enumerate()
-                .map(|(index, thread)| self.outline_row(thread, &outline, index == last, rows, cx)),
+            members
+                .iter()
+                .filter(|thread| !outline.folded || is_open(rows.session, thread))
+                .map(|thread| self.outline_row(thread, &outline, rows, cx)),
         );
         list
     }
 
-    fn heading(
+    pub(super) fn heading(
         &self,
         outline: &Outline,
         members: &[&ThreadShell],
@@ -331,6 +338,12 @@ impl Sidebar {
             .mb(px(1.))
             .child(button)
             .child(actions)
+            .on_mouse_down(gpui_kit::MouseButton::Left, {
+                let key = Key::Group(outline.group.id.clone(), outline.section);
+                cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                    this.press(key.clone(), event.position, cx);
+                })
+            })
             .on_mouse_down(
                 gpui_kit::MouseButton::Right,
                 cx.listener(move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
@@ -344,20 +357,24 @@ impl Sidebar {
 
     /// A row under a heading: the title line, then the machine with the pull request and the
     /// provider at the end.
-    fn outline_row(
+    pub(super) fn outline_row(
         &self,
         thread: &ThreadShell,
         outline: &Outline,
-        last: bool,
         rows: &Rows,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let last = outline.folded || outline.members.last() == Some(&thread.id);
+        let lifted = self.lifted(&thread.id);
+        let in_group = lifted.is_none_or(|lifted| lifted.in_group);
         let (session, theme, section) = (rows.session, rows.theme, outline.section);
         let look = self.look(session, thread, theme, cx);
         let settled = section == Section::Settled;
         let menu_open = self.snooze_menu.as_ref() == Some(&thread.id);
         let hovered = self.hovered.as_ref() == Some(&thread.id);
-        let trailing = if hovered || menu_open {
+        let trailing = if let Some(lifted) = lifted {
+            Some(lifted.badge(theme))
+        } else if hovered || menu_open {
             Some(self.row_controls(thread, section, menu_open, true, theme, cx))
         } else if section == Section::Snoozed {
             snooze::snoozed_until(thread)
@@ -418,11 +435,10 @@ impl Sidebar {
             );
         self.row_shell(thread, cx)
             .relative()
-            .pl(px(20.))
             .mb(px(1.))
-            .child(rail)
+            .when(in_group, |row| row.pl(px(20.)).child(rail))
             .child(
-                self.surface(look.active, look.draft, menu_open, theme)
+                self.surface(look.active, look.draft, menu_open, lifted, theme)
                     .flex()
                     .flex_col()
                     .pl(px(12.))
@@ -443,13 +459,16 @@ impl Sidebar {
                             ))
                             .children(look.draft.then(|| draft_mark(theme)))
                             .child(title)
-                            .when(is_pinned(thread), |line| {
-                                line.child(icon(
-                                    "pin",
-                                    px(12.),
-                                    theme.muted_foreground.opacity(0.65),
-                                ))
-                            })
+                            .when(
+                                is_pinned(thread) && lifted.is_none_or(|row| row.shows_pin),
+                                |line| {
+                                    line.child(icon(
+                                        "pin",
+                                        px(12.),
+                                        theme.muted_foreground.opacity(0.65),
+                                    ))
+                                },
+                            )
                             // An empty slot still takes the line's gap.
                             .child(
                                 div()
@@ -460,7 +479,7 @@ impl Sidebar {
                                     .children(trailing),
                             ),
                     )
-                    .child(self.meta_line(session, thread, theme)),
+                    .child(self.meta_line(session, thread, true, theme)),
             )
             .into_any_element()
     }

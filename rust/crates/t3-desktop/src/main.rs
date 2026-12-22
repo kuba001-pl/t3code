@@ -13,6 +13,7 @@ mod chips;
 mod code_block;
 mod composer;
 mod context_menu;
+mod copy_reference;
 mod credentials;
 mod custom_snooze;
 mod device_float;
@@ -23,6 +24,7 @@ mod device_stream;
 mod device_video;
 mod dialog;
 mod diff;
+mod editors;
 mod file_icons;
 mod file_link;
 mod files;
@@ -31,17 +33,21 @@ mod guest_share;
 mod highlight;
 mod issues;
 mod keybindings;
+mod linked_items;
 mod mentions;
 mod menu;
 mod message_footer;
+mod minimap;
 mod model_name;
 mod open_vsx;
 mod palette;
+mod permissions;
 mod pr_detail;
 mod project_icon;
 mod pull_requests;
 mod qr;
 mod reactions;
+mod reply;
 mod right_panel;
 mod saved_views;
 mod sent_attachments;
@@ -51,6 +57,7 @@ mod side_chat;
 mod sidebar;
 mod snooze;
 mod standalone;
+mod subagents;
 mod table_copy;
 mod terminal;
 mod theme;
@@ -58,6 +65,7 @@ mod theme_add;
 mod theme_editor;
 mod theme_import;
 mod theme_palette;
+mod thread_details;
 mod thread_groups;
 mod thread_list;
 mod thread_menu;
@@ -89,18 +97,28 @@ actions!(
         ToggleRightPanel,
         ToggleRightPanelMaximized,
         CloseRightPanelSurface,
+        NewRightPanelSurface,
         ToggleDiff,
+        ToggleThreadDetails,
         TogglePalette,
         NewThread,
         NewLocalThread,
         NewScratchThread,
+        /// `usage.open`.
+        OpenUsage,
         SettleThread,
         PinThread,
+        CopyReference,
         UndoThreadAction,
         OpenSettings,
         OpenFavoriteEditor
     ]
 );
+
+/// Runs one of the project's scripts from its own shortcut (`script.<id>.run`).
+#[derive(Clone, PartialEq, gpui_kit::Action)]
+#[action(namespace = t3, no_json)]
+pub struct RunScript(pub String);
 
 /// The built-in theme owning `appearance` (`t3code:theme-halves:v1`), or `None` for T3 Code.
 pub fn theme_half(appearance: Appearance, cx: &mut App) -> Option<String> {
@@ -190,6 +208,12 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
             "appearance.cycle",
             not_terminal,
         ),
+        (pick("cmd-u", "ctrl-u"), "usage.open", not_terminal),
+        (
+            pick("cmd-shift-b", "ctrl-shift-b"),
+            "threadPanel.toggle",
+            not_terminal,
+        ),
         (pick("cmd-j", "ctrl-j"), "terminal.toggle", None),
         (pick("cmd-o", "ctrl-o"), "editor.openFavorite", None),
         (pick("cmd-d", "ctrl-d"), "terminal.split", terminal),
@@ -214,6 +238,11 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
         (
             pick("cmd-shift-p", "ctrl-shift-p"),
             "thread.pin",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-c", "ctrl-shift-c"),
+            "thread.copyReference",
             not_terminal,
         ),
         (

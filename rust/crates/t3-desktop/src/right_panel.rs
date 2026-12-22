@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, DispatchPhase, Entity, FocusHandle, Focusable,
@@ -12,18 +13,23 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 use serde_json::{Map, Value};
-use t3_client::store::ThreadIndicator;
 use t3_client::t3_protocol::common::ThreadId;
+use t3_client::t3_protocol::shell::ThreadShell;
 
 use crate::attachment_view::{FilePreview, Item, Origin};
+use crate::context_menu::MenuState;
+use crate::copy_reference::CopyTarget;
 use crate::device_panel::{Device, DevicePanel, DevicePanelEvent};
-use crate::diff::DiffPanel;
+use crate::diff::{DiffPanel, GitKind, Resolved};
 use crate::files::{FilesEvent, FilesPanel, Target};
+use crate::issues::IssuesView;
+use crate::linked_items::{LinkedItems, LinkedItemsEvent};
 use crate::pr_detail::{PrDetail, PrRef};
 use crate::session::side_chat::{OpenSideChat, SideChatDeleted};
 use crate::session::{Selection, Session};
 use crate::settings::widgets::kbd;
 use crate::side_chat::{SideChatEvent, SideChatPane};
+use crate::subagents::{OpenSubagent, Subagents, logic, opens_in_panel};
 use crate::terminal::drawer::{PanelChange, TerminalDrawer};
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
 use crate::ui::{icon, popup, theme, tip};
@@ -38,6 +44,8 @@ const WIDTHS_KEY: &str = "previewPanelWidths";
 /// Per-thread tabs (`t3code:right-panel-state:v2`'s `byThreadKey`).
 const STATE_KEY: &str = "rightPanelState";
 
+mod tabs;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Surface {
     Diff,
@@ -50,10 +58,15 @@ pub enum Surface {
     File(SharedString),
     /// A pull request (`pull-request:<project>:[<host>:]<repository>:<number>`).
     PullRequest(SharedString),
+    /// An issue (`issue:<project>:<tracker>:[<host>:]<scope>:<key>`).
+    Issue(SharedString),
     /// A sent file (`attachment:<id>`).
     Attachment(SharedString),
-    /// A side chat (`thread:<id>`).
+    /// A side chat or a subagent (`thread:<id>`).
     Thread(SharedString),
+    /// The thread's linked issues and pull requests (`pull-requests`).
+    LinkedItems,
+    Subagents,
 }
 
 impl Surface {
@@ -64,8 +77,11 @@ impl Surface {
             Surface::Device => "device",
             Surface::Terminal(id) => id,
             Surface::Files => "files",
+            Surface::LinkedItems => "pull-requests",
+            Surface::Subagents => "subagents",
             Surface::File(id)
             | Surface::PullRequest(id)
+            | Surface::Issue(id)
             | Surface::Attachment(id)
             | Surface::Thread(id) => id,
         }
@@ -87,6 +103,48 @@ impl Surface {
             )
             .into(),
         )
+    }
+
+    /// `issueSurfaceId`, from an issue or a thread's link to one.
+    pub fn issue(issue: &Value) -> Option<Self> {
+        let field = |key: &str| issue[key].as_str().filter(|text| !text.is_empty());
+        let host = field("host")
+            .map(|host| format!("{}:", encode_component(&host.to_lowercase())))
+            .unwrap_or_default();
+        Some(Surface::Issue(
+            format!(
+                "issue:{}:{}:{host}{}:{}",
+                encode_component(field("projectId")?),
+                field("tracker")?,
+                encode_component(&field("scope")?.to_lowercase()),
+                encode_component(field("key")?)
+            )
+            .into(),
+        ))
+    }
+
+    /// The issue an `issue:` id names, as a list row holds it.
+    fn issue_ref(&self) -> Option<Value> {
+        let Surface::Issue(id) = self else {
+            return None;
+        };
+        let parts: Vec<String> = id
+            .strip_prefix("issue:")?
+            .split(':')
+            .map(crate::chips::percent_decode)
+            .collect();
+        let (project, tracker, host, scope, key) = match parts.as_slice() {
+            [project, tracker, scope, key] => (project, tracker, "", scope, key),
+            [project, tracker, host, scope, key] => (project, tracker, host.as_str(), scope, key),
+            _ => return None,
+        };
+        Some(serde_json::json!({
+            "projectId": project,
+            "tracker": tracker,
+            "host": host,
+            "scope": scope,
+            "key": key,
+        }))
     }
 
     /// The pull request a `pull-request:` id names.
@@ -143,12 +201,18 @@ impl Surface {
             "diff" => Some(Surface::Diff),
             "device" => Some(Surface::Device),
             "files" => Some(Surface::Files),
+            "pull-requests" => Some(Surface::LinkedItems),
+            "subagents" => Some(Surface::Subagents),
             _ if id.starts_with("file:") => Some(Surface::File(id.to_owned().into())),
             _ if id.starts_with("thread:") => Some(Surface::Thread(id.to_owned().into())),
             _ if id.starts_with("terminal:") => Some(Surface::Terminal(id.to_owned().into())),
             _ if id.starts_with("pull-request:") => {
                 let surface = Surface::PullRequest(id.to_owned().into());
                 surface.pull_request_ref().map(|_| surface)
+            }
+            _ if id.starts_with("issue:") => {
+                let surface = Surface::Issue(id.to_owned().into());
+                surface.issue_ref().map(|_| surface)
             }
             _ => None,
         }
@@ -163,6 +227,8 @@ enum Launch {
     Device,
     Terminal,
     PullRequest,
+    LinkedItems,
+    Subagents,
     SideChat,
 }
 
@@ -177,6 +243,8 @@ struct PanelState {
     preview: Option<Surface>,
     /// Per tab, the breadcrumb trail kept after moving up (`folderTrail`).
     trails: HashMap<String, String>,
+    /// The Device tab's own name (`renameDevice`).
+    device_title: Option<String>,
 }
 
 /// A launcher or add-menu row (`SurfaceAction`).
@@ -185,71 +253,83 @@ struct Action {
     icon: &'static str,
     shortcut: &'static str,
     surface: Option<Launch>,
+    /// Why the row is off, as the launcher says it (`SURFACE_UNAVAILABLE_HINTS`).
+    hint: &'static str,
+    /// The same, as the add-surface menu says it (`SURFACE_DISABLED_REASONS`).
     reason: &'static str,
 }
 
 const ACTIONS: [Action; 9] = [
     Action {
         label: "Browser",
-        icon: "globe",
+        icon: "earth",
         shortcut: "B",
         surface: None,
-        reason: "Only available in the desktop app.",
+        hint: "Only available in the desktop app.",
+        reason: "Browser previews are only available in the T3 Code desktop app.",
     },
     Action {
         label: "Terminal",
         icon: "square-terminal",
         shortcut: "T",
         surface: Some(Launch::Terminal),
-        reason: "Not available in this environment.",
+        hint: "Available when a project is open.",
+        reason: "Terminal surfaces are only available from a project thread.",
     },
     Action {
         label: "Files",
         icon: "files",
         shortcut: "F",
         surface: Some(Launch::Files),
-        reason: "Available when a project is open.",
+        hint: "Available when a project is open.",
+        reason: "Files are only available when a project is open.",
     },
     Action {
         label: "Diff",
         icon: "file-diff",
         shortcut: "D",
         surface: Some(Launch::Diff),
-        reason: "Available for Git repositories.",
+        hint: "Available for Git repositories.",
+        reason: "Diff is only available for server threads in Git repositories.",
     },
     Action {
         label: "Pull request",
-        icon: "git-pull-request",
+        icon: "git-pull-request-arrow",
         shortcut: "P",
         surface: Some(Launch::PullRequest),
-        reason: "No pull request on this branch yet.",
+        hint: "No pull request on this branch yet.",
+        reason: "This thread's branch has no pull request yet.",
     },
     Action {
         label: "Linked items",
-        icon: "link",
+        icon: "link-2",
         shortcut: "L",
-        surface: None,
-        reason: "No linked items available.",
+        surface: Some(Launch::LinkedItems),
+        hint: "No linked items available.",
+        reason: "This thread has no linked items.",
     },
     Action {
         label: "Device",
         icon: "smartphone",
         shortcut: "M",
         surface: Some(Launch::Device),
-        reason: "Available from a thread.",
+        hint: "Available from a thread.",
+        reason: "Devices are only available from a thread.",
     },
     Action {
         label: "Subagents",
         icon: "bot",
         shortcut: "A",
-        surface: None,
-        reason: "No subagents in this thread yet.",
+        surface: Some(Launch::Subagents),
+        hint: "No subagents in this thread yet.",
+        reason: "This thread has no subagents yet.",
     },
     Action {
         label: "Side chat",
         icon: "messages-square",
         shortcut: "S",
         surface: Some(Launch::SideChat),
+        hint: "Available after the first message.",
         reason: "Side chats start after the first message.",
     },
 ];
@@ -261,7 +341,11 @@ pub struct RightPanel {
     pub files: Entity<FilesPanel>,
     terminal: Entity<TerminalDrawer>,
     threads: HashMap<String, PanelState>,
-    pub add_menu_open: bool,
+    add_menu_open: bool,
+    add_menu_highlight: Option<usize>,
+    add_menu_focus: FocusHandle,
+    /// What had the focus before the menu.
+    add_menu_restore: Option<FocusHandle>,
     over_add_trigger: bool,
     /// The launcher's keyboard highlight (`highlightIndex`).
     highlight: Option<usize>,
@@ -276,8 +360,23 @@ pub struct RightPanel {
     pub modal_open: bool,
     /// Pull request tabs' panels, by thread and surface id, made when first shown.
     pull_requests: HashMap<(String, SharedString), Entity<PrDetail>>,
+    /// Issue tabs' panels, likewise.
+    issues: HashMap<(String, SharedString), Entity<IssuesView>>,
     /// Sent files' previews, by thread and surface id.
     attachments: HashMap<(String, SharedString), Entity<FilePreview>>,
+    /// The Linked items and Subagents tabs' panels for the open thread, made when first shown.
+    linked_items: Option<Entity<LinkedItems>>,
+    subagents: Option<Entity<Subagents>>,
+    /// The open tab menu and its tab.
+    menu: Option<(MenuState, Surface)>,
+    menu_focus: FocusHandle,
+    /// Shift-clicked tabs: from the active one, named first, to the other one.
+    selection: Option<(Surface, Surface)>,
+    /// The Device tab's name while it is edited.
+    renaming: Option<Entity<InputState>>,
+    /// Tabs that go once closing their terminals is confirmed.
+    closing: Vec<Surface>,
+    strip: tabs::Strip,
     /// The side chat on screen; a hidden one holds no subscription.
     side_chat: Option<(ThreadId, Entity<SideChatPane>)>,
     /// The side chat's composer takes the focus once it is drawn.
@@ -318,6 +417,8 @@ pub enum RightPanelEvent {
     SetupDevices,
     /// A reference for the end of the thread's draft.
     AddToChat(String),
+    /// Open the "Link pull request" dialog.
+    LinkPullRequest(ThreadId),
 }
 
 impl gpui_kit::EventEmitter<RightPanelEvent> for RightPanel {}
@@ -332,22 +433,103 @@ impl PanelState {
         self.open = true;
     }
 
-    /// Drops a tab; its neighbour becomes active, and the last one closes the panel
-    /// (`isOpen: surfaces.length > 0 && isOpen`).
-    fn remove(&mut self, surface: &Surface) {
-        let index = self.surfaces.iter().position(|s| s == surface);
-        self.surfaces.retain(|s| s != surface);
-        if self.active.as_ref() == Some(surface) {
-            self.active = index
-                .and_then(|index| {
-                    self.surfaces
-                        .get(index)
-                        .or_else(|| self.surfaces.get(index.saturating_sub(1)))
-                })
-                .cloned();
+    /// `closeSurfaces`: the tab that takes the closed active one's place becomes active, and the
+    /// last one to go closes the panel.
+    fn remove(&mut self, closing: &[Surface]) {
+        let kept = |surface: &&Surface| !closing.contains(surface);
+        if let Some(active) = self
+            .active
+            .as_ref()
+            .filter(|active| closing.contains(active))
+        {
+            let before = self
+                .surfaces
+                .iter()
+                .take_while(|surface| *surface != active);
+            let index = before.filter(kept).count();
+            let left: Vec<&Surface> = self.surfaces.iter().filter(kept).collect();
+            self.active = left
+                .get(index.min(left.len().saturating_sub(1)))
+                .map(|surface| (*surface).clone());
+        }
+        self.surfaces.retain(|surface| !closing.contains(surface));
+        if closing.contains(&Surface::Device) {
+            self.device_title = None;
         }
         self.open = self.open && !self.surfaces.is_empty();
     }
+
+    /// `moveSurfaces`: `moving` lands on the far side of `target`, and a moved preview tab stays.
+    fn move_tabs(&mut self, moving: &[Surface], target: &Surface) {
+        let at = |surface: &Surface| self.surfaces.iter().position(|s| s == surface);
+        let first = self.surfaces.iter().position(|s| moving.contains(s));
+        let (Some(first), Some(to)) = (first, at(target)) else {
+            return;
+        };
+        if moving.contains(target) {
+            return;
+        }
+        let (moved, mut rest): (Vec<Surface>, Vec<Surface>) =
+            self.surfaces.drain(..).partition(|s| moving.contains(s));
+        let index = rest.iter().position(|s| s == target).unwrap_or_default();
+        let index = index + usize::from(first < to);
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| moved.contains(preview))
+        {
+            self.preview = None;
+        }
+        rest.splice(index..index, moved);
+        self.surfaces = rest;
+    }
+}
+
+/// The shell says a subagent still runs, before the thread's detail lists it.
+fn server_thread(session: &Session) -> Option<&ThreadShell> {
+    match &session.selection {
+        Selection::Thread(id) => session.shell.threads.get(id),
+        _ => None,
+    }
+}
+
+/// `linkedItemsSurfaceAvailable`.
+pub fn has_linked_items(session: &Session) -> bool {
+    server_thread(session).is_some_and(|thread| {
+        let issues = thread.extra.get("issues").and_then(Value::as_array);
+        issues.is_some_and(|issues| !issues.is_empty())
+            || crate::pr_detail::links(thread).next().is_some()
+    })
+}
+
+/// `subagentsSurfaceAvailable`.
+pub fn has_subagents(session: &Session, cx: &App) -> bool {
+    let Some(thread) = server_thread(session) else {
+        return false;
+    };
+    if background_subagents(thread) {
+        return true;
+    }
+    let detail = session.thread.read(cx).detail.as_ref();
+    let (runs, agents) = detail
+        .filter(|detail| detail.thread.id == thread.id)
+        .map_or((&[][..], &[][..]), |detail| {
+            (&detail.runs[..], &detail.subagents[..])
+        });
+    logic::has_any(&thread.id, runs, agents, session.shell.threads.values())
+}
+
+fn background_subagents(thread: &ThreadShell) -> bool {
+    let running = thread
+        .extra
+        .get("runningSubagentCount")
+        .and_then(Value::as_u64);
+    let pending = thread
+        .extra
+        .get("pendingBackgroundTasks")
+        .and_then(Value::as_array);
+    running.is_some_and(|count| count > 0)
+        || pending.is_some_and(|tasks| tasks.iter().any(|task| task["kind"] == "subagent"))
 }
 
 impl RightPanel {
@@ -398,7 +580,7 @@ impl RightPanel {
                     this.threads
                         .entry(thread.clone())
                         .or_default()
-                        .remove(&Surface::Device);
+                        .remove(&[Surface::Device]);
                 }
             }
             this.persist(cx);
@@ -419,7 +601,7 @@ impl RightPanel {
             let surface = Surface::thread(&event.0);
             for state in this.threads.values_mut() {
                 if state.surfaces.contains(&surface) {
-                    state.remove(&surface);
+                    state.remove(std::slice::from_ref(&surface));
                 }
             }
             this.persist(cx);
@@ -430,7 +612,13 @@ impl RightPanel {
         cx.observe(&terminal, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&terminal, |this, _, event: &PanelChange, cx| match event {
             PanelChange::Opened(id) => this.open(Surface::Terminal(id.clone()), cx),
-            PanelChange::Emptied(id) => this.remove_surface(&Surface::Terminal(id.clone()), cx),
+            PanelChange::Emptied(id) => {
+                this.finish_close(&[Surface::Terminal(id.clone())], cx);
+            }
+            PanelChange::Confirmed => {
+                let closing = std::mem::take(&mut this.closing);
+                this.finish_close(&closing, cx);
+            }
         })
         .detach();
         let threads = Self::load(&terminal, cx);
@@ -442,6 +630,9 @@ impl RightPanel {
             terminal,
             threads,
             add_menu_open: false,
+            add_menu_highlight: None,
+            add_menu_focus: cx.focus_handle(),
+            add_menu_restore: None,
             over_add_trigger: false,
             highlight: None,
             focus: cx.focus_handle(),
@@ -451,7 +642,16 @@ impl RightPanel {
             terminal_available: false,
             modal_open: false,
             pull_requests: HashMap::new(),
+            issues: HashMap::new(),
             attachments: HashMap::new(),
+            linked_items: None,
+            subagents: None,
+            menu: None,
+            menu_focus: cx.focus_handle(),
+            selection: None,
+            renaming: None,
+            closing: Vec::new(),
+            strip: tabs::Strip::default(),
             side_chat: None,
             focus_side_chat: false,
         }
@@ -469,8 +669,8 @@ impl RightPanel {
             pane.clone()
         } else {
             let session = self.session.clone();
-            let id = thread.clone();
-            let pane = cx.new(|cx| SideChatPane::new(session, id, window, cx));
+            let (id, subagents) = (thread.clone(), self.subagents.clone());
+            let pane = cx.new(|cx| SideChatPane::new(session, id, subagents, window, cx));
             let surface = Surface::thread(&thread);
             cx.subscribe(
                 &pane,
@@ -479,6 +679,10 @@ impl RightPanel {
                         cx.emit(RightPanelEvent::AddToChat(reference.clone()));
                     }
                     SideChatEvent::Close => this.close_surface(surface.clone(), cx),
+                    SideChatEvent::BackToSubagents => this.open(Surface::Subagents, cx),
+                    SideChatEvent::OpenInMainView => {
+                        this.move_to_main_view(&surface, cx);
+                    }
                 },
             )
             .detach();
@@ -497,6 +701,34 @@ impl RightPanel {
     /// `openPullRequest`: the pull request's tab, added or brought forward, and the panel open.
     pub fn open_pull_request(&mut self, reference: &PrRef, cx: &mut Context<Self>) {
         self.open(Surface::pull_request(reference), cx);
+    }
+
+    /// `openIssue`: the issue's tab, likewise.
+    pub fn open_issue(&mut self, issue: &Value, cx: &mut Context<Self>) {
+        if let Some(surface) = Surface::issue(issue) {
+            self.open(surface, cx);
+        }
+    }
+
+    /// The issue tab's panel for this thread, made on first show.
+    fn issue_panel(
+        &mut self,
+        surface: &Surface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<IssuesView>> {
+        let Surface::Issue(id) = surface else {
+            return None;
+        };
+        let key = (self.thread_key(cx)?, id.clone());
+        if let Some(panel) = self.issues.get(&key) {
+            return Some(panel.clone());
+        }
+        let entry = surface.issue_ref()?;
+        let session = self.session.clone();
+        let panel = cx.new(|cx| IssuesView::single(session, entry, window, cx));
+        self.issues.insert(key, panel.clone());
+        Some(panel)
     }
 
     /// `openAttachment`: a sent file's tab.
@@ -582,6 +814,7 @@ impl RightPanel {
                     active,
                     preview,
                     trails,
+                    device_title: value["deviceTitle"].as_str().map(str::to_owned),
                 };
                 Some((key.clone(), state))
             })
@@ -602,6 +835,9 @@ impl RightPanel {
                 });
                 if let Some(preview) = &state.preview {
                     value["previewSurfaceId"] = preview.id().into();
+                }
+                if let Some(title) = &state.device_title {
+                    value["deviceTitle"] = title.as_str().into();
                 }
                 if !state.trails.is_empty() {
                     value["folderTrails"] = serde_json::json!(state.trails);
@@ -669,6 +905,7 @@ impl RightPanel {
             .and_then(Surface::thread_id);
         self.side_chat
             .take_if(|(thread, _)| side_chat.as_ref() != Some(thread));
+        self.sync_lists(open.then_some(active.as_ref()).flatten(), cx);
         let target = active.filter(|_| open).and_then(|active| {
             let trail = self
                 .state(cx)
@@ -865,6 +1102,8 @@ impl RightPanel {
                     self.open_pull_request(&reference, cx);
                 }
             }
+            Launch::LinkedItems => self.open(Surface::LinkedItems, cx),
+            Launch::Subagents => self.open(Surface::Subagents, cx),
             // Its tab opens once the fork is there.
             Launch::SideChat => {
                 self.add_menu_open = false;
@@ -877,6 +1116,7 @@ impl RightPanel {
 
     /// Activates a tab; a Terminal tab's active terminal takes focus.
     fn activate(&mut self, surface: Surface, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection = None;
         self.update_state(cx, |state| state.active = Some(surface.clone()));
         self.focus_side_chat = matches!(surface, Surface::Thread(_));
         if let Surface::Terminal(id) = surface {
@@ -897,37 +1137,64 @@ impl RightPanel {
         }
     }
 
-    /// A Terminal tab is confirmed first and leaves once its terminals have closed.
-    pub fn close_surface(&mut self, surface: Surface, cx: &mut Context<Self>) {
-        if let Surface::Terminal(id) = &surface {
-            self.terminal
-                .update(cx, |drawer, cx| drawer.request_close_surface(id, cx));
+    /// Closes tabs; terminals among them are confirmed first (`useRightPanelSurfaceClose`).
+    pub fn close_surfaces(&mut self, surfaces: Vec<Surface>, cx: &mut Context<Self>) {
+        let terminals: Vec<SharedString> = surfaces
+            .iter()
+            .filter_map(|surface| match surface {
+                Surface::Terminal(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let labels = self.terminal.read(cx).panel_labels(&terminals, cx);
+        if labels.is_empty() {
+            self.finish_close(&surfaces, cx);
             return;
         }
-        if let Some(chat) = surface.thread_id() {
-            self.session
-                .update(cx, |session, cx| session.discard_side_chat(&chat, cx));
-        }
-        self.remove_surface(&surface, cx);
+        self.closing = surfaces;
+        self.terminal.update(cx, |drawer, cx| {
+            drawer.request_close_surfaces(terminals, labels, cx);
+        });
     }
 
-    fn remove_surface(&mut self, surface: &Surface, cx: &mut Context<Self>) {
-        if let (Surface::PullRequest(id), Some(key)) = (surface, self.thread_key(cx)) {
-            self.pull_requests.remove(&(key, id.clone()));
+    fn close_surface(&mut self, surface: Surface, cx: &mut Context<Self>) {
+        self.close_surfaces(vec![surface], cx);
+    }
+
+    fn finish_close(&mut self, surfaces: &[Surface], cx: &mut Context<Self>) {
+        let Some(key) = self.thread_key(cx) else {
+            return;
+        };
+        for surface in surfaces {
+            match surface {
+                Surface::PullRequest(id) => {
+                    self.pull_requests.remove(&(key.clone(), id.clone()));
+                }
+                Surface::Issue(id) => {
+                    self.issues.remove(&(key.clone(), id.clone()));
+                }
+                Surface::Attachment(id) => {
+                    self.attachments.remove(&(key.clone(), id.clone()));
+                }
+                _ => {}
+            }
+            if let Some(chat) = surface.thread_id() {
+                self.session
+                    .update(cx, |session, cx| session.discard_side_chat(&chat, cx));
+            }
         }
-        if let (Surface::Attachment(id), Some(key)) = (surface, self.thread_key(cx)) {
-            self.attachments.remove(&(key, id.clone()));
-        }
-        self.update_state(cx, |state| state.remove(surface));
+        self.update_state(cx, |state| state.remove(surfaces));
     }
 
     /// `rightPanel.close`: closes the active tab.
     pub fn close_active(&mut self, cx: &mut Context<Self>) {
-        if let Some(active) = self
-            .state(cx)
-            .filter(|s| s.open)
-            .and_then(|s| s.active.clone())
-        {
+        let Some(state) = self.state(cx).filter(|state| state.open) else {
+            return;
+        };
+        let selected = self.selected(state);
+        if !selected.is_empty() {
+            self.close_surfaces(selected, cx);
+        } else if let Some(active) = state.active.clone() {
             self.close_surface(active, cx);
         }
     }
@@ -981,6 +1248,24 @@ impl RightPanel {
         crate::settings::store::set_client(vec![(WIDTHS_KEY.into(), Value::Object(widths))], cx);
     }
 
+    pub fn open_add_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_menu_open = true;
+        self.add_menu_highlight = None;
+        self.add_menu_restore = window.focused(cx);
+        window.focus(&self.add_menu_focus, cx);
+        cx.notify();
+    }
+
+    fn close_add_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_menu_open = false;
+        if self.add_menu_focus.is_focused(window)
+            && let Some(focus) = self.add_menu_restore.take()
+        {
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
     fn on_launcher_key(
         &mut self,
         event: &KeyDownEvent,
@@ -995,10 +1280,15 @@ impl RightPanel {
             .filter(|index| self.available(&ACTIONS[*index], cx))
             .filter(|index| self.offered(&ACTIONS[*index], cx))
             .collect();
+        let highlight = if self.add_menu_open {
+            self.add_menu_highlight
+        } else {
+            self.highlight
+        };
         match keys.key.as_str() {
+            "escape" if self.add_menu_open => self.close_add_menu(window, cx),
             "down" | "up" => {
-                let position = self
-                    .highlight
+                let position = highlight
                     .and_then(|current| available.iter().position(|index| *index == current));
                 let next = match (keys.key.as_str(), position) {
                     ("down", None) => 0,
@@ -1006,11 +1296,16 @@ impl RightPanel {
                     (_, None) => available.len() - 1,
                     (_, Some(position)) => (position + available.len() - 1) % available.len(),
                 };
-                self.highlight = available.get(next).copied();
+                let next = available.get(next).copied();
+                if self.add_menu_open {
+                    self.add_menu_highlight = next;
+                } else {
+                    self.highlight = next;
+                }
                 cx.notify();
             }
             "enter" | "space" => {
-                if let Some(launch) = self.highlight.and_then(|index| ACTIONS[index].surface) {
+                if let Some(launch) = highlight.and_then(|index| ACTIONS[index].surface) {
                     self.launch(launch, window, cx);
                 }
             }
@@ -1034,9 +1329,93 @@ impl RightPanel {
             Some(Launch::Files) => self.files.read(cx).workspace(cx).is_some(),
             Some(Launch::Terminal) => self.terminal.read(cx).available(cx),
             Some(Launch::PullRequest) => self.thread_pull_request(cx).is_some(),
+            Some(Launch::LinkedItems) => has_linked_items(self.session.read(cx)),
+            Some(Launch::Subagents) => has_subagents(self.session.read(cx), cx),
             Some(Launch::SideChat) => self.session.read(cx).side_chat_blocked(cx).is_none(),
             None => false,
         }
+    }
+
+    /// The open thread, unless it is a draft (`isServerThread`).
+    fn server_thread<'a>(&self, cx: &'a App) -> Option<&'a ThreadShell> {
+        server_thread(self.session.read(cx))
+    }
+
+    /// Makes the panels the active tab needs and drops the rest.
+    fn sync_lists(&mut self, active: Option<&Surface>, cx: &mut Context<Self>) {
+        let thread = self.server_thread(cx).map(|thread| thread.id.clone());
+        let linked = thread
+            .clone()
+            .filter(|_| active == Some(&Surface::LinkedItems));
+        self.linked_items
+            .take_if(|list| linked.as_ref() != Some(&list.read(cx).thread));
+        if let Some(thread) = linked
+            && self.linked_items.is_none()
+        {
+            let session = self.session.clone();
+            let list = cx.new(|cx| LinkedItems::new(session, thread, cx));
+            cx.subscribe(&list, |this, _, event: &LinkedItemsEvent, cx| match event {
+                LinkedItemsEvent::PullRequest(reference) => this.open_pull_request(reference, cx),
+                LinkedItemsEvent::Issue(issue) => this.open_issue(issue, cx),
+                LinkedItemsEvent::Link(thread) => {
+                    cx.emit(RightPanelEvent::LinkPullRequest(thread.clone()));
+                }
+            })
+            .detach();
+            self.linked_items = Some(list);
+        }
+        // A subagent's tab reads its status from its parent's list.
+        let side_chat = |chat: &ThreadId| {
+            let shell = self.session.read(cx).shell.threads.get(chat);
+            shell.is_some_and(ThreadShell::is_side_chat)
+        };
+        let listing = match active {
+            Some(Surface::Subagents) => true,
+            Some(surface) => surface.thread_id().is_some_and(|id| !side_chat(&id)),
+            None => false,
+        };
+        let listing = thread.filter(|_| listing);
+        self.subagents
+            .take_if(|list| listing.as_ref() != Some(&list.read(cx).thread));
+        if let Some(thread) = listing
+            && self.subagents.is_none()
+        {
+            let session = self.session.clone();
+            let list = cx.new(|cx| Subagents::new(session, thread, cx));
+            cx.subscribe(&list, |this, _, event: &OpenSubagent, cx| {
+                this.open_subagent(event, cx);
+            })
+            .detach();
+            self.subagents = Some(list);
+        }
+        if let Some(list) = &self.subagents {
+            let open = self.state(cx).into_iter().flat_map(|state| &state.surfaces);
+            let open = open.filter_map(Surface::thread_id).collect();
+            list.update(cx, |list, cx| list.set_open(open, cx));
+        }
+    }
+
+    /// `openSideThread`: a tab beside its parent, or the main view.
+    fn open_subagent(&mut self, event: &OpenSubagent, cx: &mut Context<Self>) {
+        if opens_in_panel(event.intent, cx) {
+            self.focus_side_chat = true;
+            self.open(Surface::thread(&event.thread), cx);
+        } else {
+            self.open_in_main_view(event.thread.clone(), cx);
+        }
+    }
+
+    /// `useOpenSurfaceInMainView`: the thread's tab goes and the thread becomes the main chat.
+    fn move_to_main_view(&mut self, surface: &Surface, cx: &mut Context<Self>) {
+        if let Some(thread) = surface.thread_id() {
+            self.update_state(cx, |state| state.remove(std::slice::from_ref(surface)));
+            self.open_in_main_view(thread, cx);
+        }
+    }
+
+    fn open_in_main_view(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
+        self.session
+            .update(cx, |session, cx| session.open_in_main_view(thread, cx));
     }
 
     /// `threadPullRequestPanelTarget`: the newest open linked pull request, else the last
@@ -1047,206 +1426,63 @@ impl RightPanel {
             return None;
         };
         let thread = session.shell.threads.get(id)?;
-        let text = |link: &Value, name: &str| link[name].as_str().unwrap_or_default().to_owned();
-        let links: Vec<&Value> = thread
-            .extra
-            .get("pullRequests")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|link| link["source"].as_str() != Some("stack-dismissed"))
-            .collect();
-        let current = links
-            .iter()
-            .copied()
-            .filter(|link| matches!(link["snapshot"]["state"].as_str(), None | Some("open")))
-            .max_by_key(|link| text(link, "linkedAt"))
-            .or_else(|| {
-                links
-                    .iter()
-                    .copied()
-                    .max_by_key(|link| text(&link["snapshot"], "updatedAt"))
-            });
-        let set = |name: &str| thread.extra.get(name).filter(|link| !link.is_null());
-        let link = current
-            .or_else(|| set("linkedPullRequest"))
-            .or_else(|| set("branchPullRequest"))?;
-        PrRef::from_url(&thread.project_id, link["url"].as_str()?)
+        PrRef::from_url(
+            &thread.project_id,
+            &crate::copy_reference::pull_request_url(thread)?,
+        )
     }
 
-    /// The tab of one surface (`RightPanelTab`): `h-6 rounded-md pl-1.5 pr-2 text-xs`, its icon
-    /// turning into the close button while the tab is hovered.
-    fn tab(
-        &self,
-        surface: Surface,
-        active: bool,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut tint = None;
-        let mut dot = None;
-        let (glyph, title): (&str, SharedString) = match &surface {
-            Surface::Diff => ("file-diff", "Diff".into()),
-            Surface::Files => ("files", "Files".into()),
-            Surface::File(_) => {
-                let path = surface.file_path().unwrap_or_default();
-                let (glyph, light, dark) = crate::file_icons::file_icon(path);
-                tint = Some(gpui_kit::rgb(if theme.is_dark() { dark } else { light }).into());
-                (glyph, crate::files::model::name_of(path).to_owned().into())
+    /// `resolveActiveReferenceCopyTarget`: the active tab's own link, path or commit, else the
+    /// open thread's. `None` while a pull request or issue tab is still loading.
+    pub fn copy_target(&self, cx: &App) -> Option<CopyTarget> {
+        let session = self.session.read(cx);
+        let active = self
+            .is_open(cx)
+            .then(|| self.state(cx)?.active.clone())
+            .flatten();
+        match active {
+            Some(Surface::PullRequest(id)) => {
+                let panel = self.pull_requests.get(&(self.thread_key(cx)?, id))?;
+                return Some(CopyTarget::pull_request(panel.read(cx).url()?.to_owned()));
             }
-            Surface::Attachment(id) => {
-                let name = self
-                    .attachment(id, cx)
-                    .map(|preview| preview.read(cx).item.name.clone())
-                    .unwrap_or_default();
-                let (glyph, light, dark) = crate::file_icons::file_icon(&name);
-                tint = Some(gpui_kit::rgb(if theme.is_dark() { dark } else { light }).into());
-                (glyph, name.into())
+            Some(Surface::Issue(id)) => {
+                let panel = self.issues.get(&(self.thread_key(cx)?, id))?;
+                return Some(CopyTarget::issue(panel.read(cx).open_url()?.to_owned()));
             }
-            Surface::Thread(_) => {
-                let threads = &self.session.read(cx).shell.threads;
-                let chat = surface.thread_id().and_then(|id| threads.get(&id));
-                // `sideChatTabState`; what waits on the user is `--info`.
-                dot = chat.and_then(|chat| match ThreadIndicator::of(chat) {
-                    ThreadIndicator::Approval | ThreadIndicator::Input => {
-                        Some(gpui_kit::rgb(0x2b_7f_ff).into())
-                    }
-                    ThreadIndicator::Preparing | ThreadIndicator::Working => {
-                        Some(theme.muted_foreground)
-                    }
-                    _ => None,
-                });
-                let title = chat.map_or_else(|| "Side chat".into(), |chat| chat.title.clone());
-                ("messages-square", title.into())
+            Some(surface @ Surface::File(_)) => {
+                return Some(CopyTarget::file(surface.file_path()?.to_owned()));
             }
-            Surface::Device => (
-                self.device.read(cx).platform_icon(cx),
-                self.device
-                    .read(cx)
-                    .tab_title(cx)
-                    .unwrap_or_else(|| "Device".into()),
-            ),
-            Surface::Terminal(id) => (
-                "square-terminal",
-                self.terminal.read(cx).panel_title(id, cx),
-            ),
-            // `PullRequestSurfaceIcon`: the state's glyph once read, else a muted one.
-            Surface::PullRequest(id) => {
-                let shown = self
-                    .thread_key(cx)
-                    .and_then(|key| self.pull_requests.get(&(key, id.clone())))
-                    .filter(|panel| panel.read(cx).is_read());
-                let glyph = match shown {
-                    Some(panel) => {
-                        let (glyph, ink) = panel.read(cx).state_glyph(theme);
-                        tint = Some(ink);
-                        glyph
-                    }
-                    None => "git-pull-request",
-                };
-                let number = surface
-                    .pull_request_ref()
-                    .map(|reference| reference.number)
-                    .unwrap_or_default();
-                (glyph, format!("#{number}").into())
-            }
-        };
-        let preview = self.state(cx).and_then(|state| state.preview.as_ref()) == Some(&surface);
-        let group: SharedString = format!("right-panel-tab-{surface:?}").into();
-        let hover = theme.accent.opacity(0.6);
-        let foreground = theme.foreground;
-        let close_label: SharedString = format!("Close {title}").into();
-        div()
-            .id(SharedString::from(format!("tab-{surface:?}")))
-            .group(group.clone())
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(2.))
-            .h(px(24.))
-            .max_w(px(144.))
-            .pl(px(6.))
-            .pr(px(8.))
-            .rounded(px(6.))
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .cursor_pointer()
-            .map(|tab| {
-                if active {
-                    tab.bg(theme.accent).text_color(theme.foreground)
-                } else {
-                    tab.text_color(theme.muted_foreground)
-                        .hover(move |style| style.bg(hover).text_color(foreground))
+            Some(Surface::Files) => {
+                if let Some(folder) = session.workspace_folder() {
+                    return Some(CopyTarget::folder(folder));
                 }
-            })
-            .on_click(cx.listener({
-                let surface = surface.clone();
-                move |this, event: &gpui_kit::ClickEvent, window, cx| {
-                    if event.click_count() >= 2 && !event.modifiers().shift {
-                        this.keep_file(&surface, cx);
-                    }
-                    this.activate(surface.clone(), window, cx);
+            }
+            Some(Surface::Diff) => {
+                if let Resolved::Git {
+                    kind: GitKind::Commit,
+                    sha: Some(sha),
+                    ..
+                } = self.diff.read(cx).resolved(cx)
+                {
+                    return Some(CopyTarget::commit(sha));
                 }
-            }))
-            .child(
-                div()
-                    .id(SharedString::from(format!("close-{surface:?}")))
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(16.))
-                    .rounded(px(4.))
-                    .hover(|style| style.bg(theme.muted))
-                    .child(
-                        div()
-                            .relative()
-                            .group_hover(group.clone(), Styled::invisible)
-                            .child(
-                                icon(glyph, px(12.), gpui_kit::transparent_black()).text_color(
-                                    tint.unwrap_or(if active {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    }),
-                                ),
-                            )
-                            .children(dot.map(|ink| {
-                                div()
-                                    .absolute()
-                                    .top(px(-2.))
-                                    .right(px(-2.))
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .bg(ink)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(2.))
-                            .left(px(2.))
-                            .invisible()
-                            .group_hover(group, Styled::visible)
-                            .child(icon("x", px(12.), theme.foreground)),
-                    )
-                    // GPUI keeps a tooltip up while the pointer is inside its trigger, even
-                    // under a dialog opened from the keyboard; the web's closes with the dialog.
-                    .when(!self.modal_open, |close| close.tooltip(tip(close_label)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.close_surface(surface.clone(), cx);
-                    })),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .when(preview, Styled::italic)
-                    .child(title),
-            )
-            .into_any_element()
+            }
+            Some(surface @ Surface::Thread(_)) => {
+                let id = surface.thread_id()?;
+                let title = session
+                    .shell
+                    .threads
+                    .get(&id)
+                    .map_or("", |thread| &thread.title);
+                return Some(CopyTarget::thread(
+                    session.environment_id.as_deref(),
+                    &id,
+                    title,
+                ));
+            }
+            _ => {}
+        }
+        CopyTarget::open_thread(session)
     }
 
     /// The add-surface menu (`MenuPopup` with `SurfaceMenuItem`s).
@@ -1259,6 +1495,7 @@ impl RightPanel {
                 let available = self.available(action, cx);
                 let surface = action.surface;
                 let hover = theme.accent;
+                let highlighted = self.add_menu_highlight == Some(index);
                 div()
                     .id(("add-surface", index))
                     .flex()
@@ -1272,6 +1509,7 @@ impl RightPanel {
                     .when(!available, |row| row.opacity(0.64))
                     .when(available, |row| {
                         row.cursor_pointer()
+                            .when(highlighted, |row| row.bg(hover))
                             .hover(move |style| style.bg(hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(launch) = surface {
@@ -1279,7 +1517,9 @@ impl RightPanel {
                                 }
                             }))
                     })
-                    .when(!available, |row| row.tooltip(tip(self.reason(action, cx))))
+                    .when(!available, |row| {
+                        row.tooltip(tip(self.reason(action, action.reason, cx)))
+                    })
                     .child(icon(
                         action.icon,
                         px(16.),
@@ -1300,22 +1540,26 @@ impl RightPanel {
             .id("add-surface-menu")
             .min_w(px(160.))
             .p_1()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .track_focus(&self.add_menu_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.on_launcher_key(event, window, cx);
+                cx.stop_propagation();
+            }))
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 if !this.over_add_trigger {
-                    this.add_menu_open = false;
-                    cx.notify();
+                    this.close_add_menu(window, cx);
                 }
             }))
             .children(rows)
             .into_any_element()
     }
 
-    fn reason(&self, action: &Action, cx: &App) -> &'static str {
+    fn reason(&self, action: &Action, otherwise: &'static str, cx: &App) -> &'static str {
         match action.surface {
             Some(Launch::SideChat) => self.session.read(cx).side_chat_blocked(cx),
             _ => None,
         }
-        .unwrap_or(action.reason)
+        .unwrap_or(otherwise)
     }
 
     /// Subagents is listed only for a thread the server has (`isServerThread`), not a draft.
@@ -1350,7 +1594,8 @@ impl RightPanel {
                     .text_sm()
                     .text_color(theme.foreground)
                     .when(!available, |row| {
-                        row.opacity(0.5).tooltip(tip(self.reason(action, cx)))
+                        row.opacity(0.5)
+                            .tooltip(tip(self.reason(action, action.hint, cx)))
                     })
                     .when(available, |row| {
                         row.cursor_pointer()
@@ -1376,6 +1621,7 @@ impl RightPanel {
             });
         div()
             .id("surface-launcher")
+            .line_height(px(20.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.on_launcher_key(event, window, cx);
@@ -1565,9 +1811,12 @@ impl Render for RightPanel {
                         this.over_add_trigger = *hovered;
                         cx.notify();
                     }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.add_menu_open = !this.add_menu_open;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.add_menu_open {
+                            this.close_add_menu(window, cx);
+                        } else {
+                            this.open_add_menu(window, cx);
+                        }
                     })),
             )
             .children(self.add_menu_open.then(|| {
@@ -1585,25 +1834,17 @@ impl Render for RightPanel {
             .flex()
             .flex_none()
             .items_center()
-            .gap_1()
             .h(TOPBAR_HEIGHT)
             .pl_2()
             .pr(px(112.))
-            .children(
-                state
-                    .surfaces
-                    .iter()
-                    .map(|surface| {
-                        let active = state.active.as_ref() == Some(surface);
-                        self.tab(surface.clone(), active, &theme, cx)
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .child(add_trigger)
+            .child(self.tab_strip(&state, add_trigger, &theme, cx))
             .child(self.controls(state.maximized, &theme, cx));
         let body = match &state.active {
             Some(surface @ Surface::PullRequest(_)) => self
                 .pull_request_panel(surface, window, cx)
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Some(surface @ Surface::Issue(_)) => self
+                .issue_panel(surface, window, cx)
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Some(Surface::Attachment(id)) => self.attachment(id, cx).map_or_else(
                 || div().into_any_element(),
@@ -1613,6 +1854,14 @@ impl Render for RightPanel {
                 || div().into_any_element(),
                 |thread| self.side_chat_pane(thread, window, cx).into_any_element(),
             ),
+            Some(Surface::LinkedItems) => self
+                .linked_items
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Some(Surface::Subagents) => self
+                .subagents
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Some(Surface::Diff) => self.diff.clone().into_any_element(),
             Some(Surface::Device) => self.device.clone().into_any_element(),
             Some(Surface::Files | Surface::File(_)) => self.files.clone().into_any_element(),
@@ -1643,6 +1892,7 @@ impl Render for RightPanel {
                         .child(body),
                 ),
             )
+            .children(self.tab_menu(&theme, cx))
             // The invisible resize strip over the left border.
             .when(!state.maximized, |panel| {
                 panel.child(

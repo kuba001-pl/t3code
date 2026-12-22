@@ -1474,15 +1474,21 @@ pub fn field_row(
             let secret = field["secret"].as_bool() == Some(true) || control == "password";
             let value = config[&key].as_str().unwrap_or_default().to_owned();
             let configured = secret && !value.is_empty();
-            let placeholder = if configured {
-                "Saved".to_owned()
-            } else {
-                field["placeholder"].as_str().unwrap_or_default().to_owned()
+            let placeholder = match (secret, stacked) {
+                (true, false) if configured => "Stored secret, enter a new value to replace",
+                (true, false) => "Not set",
+                _ if configured => "Saved",
+                _ => field["placeholder"].as_str().unwrap_or_default(),
             };
+            let clear = (configured && !stacked).then(|| {
+                let save = save.clone();
+                clear_button(format!("{prefix}-{key}-clear"), theme)
+                    .on_click(cx.listener(move |this, _, _, cx| save(this, Value::from(""), cx)))
+            });
             let input = view.wide_text_field(
                 &format!("{prefix}-{key}"),
                 if secret { "" } else { &value },
-                &placeholder,
+                placeholder,
                 secret,
                 false,
                 window,
@@ -1497,7 +1503,14 @@ pub fn field_row(
             if stacked {
                 input
             } else {
-                div().w(px(224.)).child(input).into_any_element()
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w(px(if secret { 320. } else { 224. }))
+                    .child(input)
+                    .children(clear)
+                    .into_any_element()
             }
         }
     };
@@ -1509,6 +1522,22 @@ pub fn field_row(
         row = row.description(description.to_owned());
     }
     row.render(theme)
+}
+
+/// Forgets a stored secret.
+fn clear_button(id: String, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let destructive = theme.destructive;
+    div()
+        .id(SharedString::from(id))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .rounded(crate::theme::RADIUS)
+        .cursor_pointer()
+        .hover(move |style| style.bg(widgets::fade(destructive, 0.1)))
+        .child(icon("x", px(14.), destructive))
 }
 
 /// `ProviderEnvironmentFieldRow`: a dedicated environment variable (an API key).
@@ -1586,21 +1615,8 @@ fn environment_field_row(
             }
         },
     );
-    let destructive = theme.destructive;
     let clear = configured.then(|| {
-        div()
-            .id(SharedString::from(format!(
-                "provider-{id}-env-{name}-clear"
-            )))
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(px(28.))
-            .rounded(crate::theme::RADIUS)
-            .cursor_pointer()
-            .hover(move |style| style.bg(widgets::fade(destructive, 0.1)))
-            .child(icon("x", px(14.), theme.destructive))
+        clear_button(format!("provider-{id}-env-{name}-clear"), theme)
             .on_click(cx.listener(move |this, _, _, cx| save(this, None, cx)))
     });
     let mut row = Row::new(field["label"].as_str().unwrap_or_default().to_owned())

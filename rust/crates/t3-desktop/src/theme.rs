@@ -126,6 +126,8 @@ pub const RADIUS: Pixels = px(8.);
 pub const RADIUS_XL: Pixels = px(12.);
 /// `rounded-2xl`: the composer and the user bubble.
 pub const RADIUS_2XL: Pixels = px(16.);
+/// `--info`.
+pub const INFO: u32 = 0x2b_7f_ff;
 
 impl Global for Theme {}
 

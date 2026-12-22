@@ -3,9 +3,10 @@
 //! the attachments, and the pending question's options above it.
 
 mod attachments;
-pub use attachments::{ConfirmRemoveImage, SavedDraft, SavedDrafts};
+mod draft_store;
+pub use attachments::{ConfirmRemoveImage, DraftRow, SavedDraft, SavedDrafts, draft_written};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui_kit::Focusable as _;
@@ -22,14 +23,18 @@ use gpui_kit::{
 use t3_client::store::{
     DraftAnswer, build_answers, is_option_selected, set_custom_answer, toggle_option,
 };
-use t3_client::t3_protocol::common::{ModelSelection, OptionValue, RuntimeMode};
+use t3_client::t3_protocol::common::{ModelSelection, OptionValue, RuntimeMode, ThreadId};
 use t3_client::t3_protocol::config::{
     ProviderOptionDescriptor, ServerProvider, ServerProviderModel,
 };
+use t3_client::t3_protocol::shell::ThreadShell;
 use t3_client::t3_protocol::thread::{ResponseCapability, TurnItemBody, UserInputQuestion};
 
 use crate::mentions::{self, Mentions};
+use crate::permissions::{Closed, PermissionsMenu};
 use crate::session::{Connection, DraftRestored, Outgoing, Selection, SelectionChanged, Session};
+use crate::settings::widgets::ghost_button;
+use crate::subagents::bar::{BarStatus, bar, is_provider_subagent};
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, Theme, mix};
 use crate::ui::{icon, provider_icon, theme, tip};
 
@@ -57,6 +62,11 @@ pub struct Composer {
     picker_open: bool,
     /// The draft's branch toolbar (`ComposerSurface.ContextStrip`), set by the workspace.
     pub context_strip: Option<gpui_kit::AnyView>,
+    /// The Permissions menu, from the footer's chip and from the model picker's footer.
+    permissions: Entity<PermissionsMenu>,
+    picker_permissions: Entity<PermissionsMenu>,
+    /// The status of a provider's own subagent, which takes no messages.
+    bar_status: Entity<BarStatus>,
     /// The trigger menu above the card.
     mentions: Mentions,
     /// Scrolls the menu's highlighted row into view.
@@ -76,6 +86,10 @@ pub struct Composer {
     stashed_prompt: Option<String>,
     /// Terminal excerpts added to chat, as context records by context id (`terminalContexts`).
     terminal_contexts: HashMap<String, serde_json::Value>,
+    /// The record of the response the draft replies to (`replyTo`).
+    reply: Option<serde_json::Value>,
+    /// Threads whose next message starts a fresh provider session (`freshSessionArms`).
+    fresh: HashSet<ThreadId>,
     attachments: attachments::Attachments,
     _subscriptions: Vec<Subscription>,
 }
@@ -87,6 +101,9 @@ impl Composer {
                 .auto_grow(2, 9)
                 .submit_on_enter(true)
         });
+        let permissions = cx.new(|cx| PermissionsMenu::new(session.clone(), cx));
+        let picker_permissions = cx.new(|cx| PermissionsMenu::new(session.clone(), cx));
+        let bar_status = cx.new(|cx| BarStatus::new(session.clone(), cx));
         let picker_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
         let thread = session.read(cx).thread.clone();
@@ -105,6 +122,21 @@ impl Composer {
                         _ => {}
                     }
                 }),
+                cx.observe(&permissions, |_, _, cx| cx.notify()),
+                // Whatever changed the draft, the copy on disk follows.
+                cx.observe_self(|this, cx| this.note_draft(cx)),
+                cx.observe(&picker_permissions, |_, _, cx| cx.notify()),
+                cx.subscribe_in(&permissions, window, |this, _, _: &Closed, window, cx| {
+                    this.focus(window, cx);
+                }),
+                cx.subscribe_in(
+                    &picker_permissions,
+                    window,
+                    |this, _, _: &Closed, window, cx| {
+                        this.picker_search
+                            .update(cx, |search, cx| search.focus(window, cx));
+                    },
+                ),
                 cx.subscribe(&picker_search, |_, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
                         cx.notify();
@@ -116,11 +148,19 @@ impl Composer {
                     |this, _, _: &SelectionChanged, window, cx| {
                         this.model = None;
                         this.picker_open = false;
+                        this.close_permissions(cx);
                         this.switch_draft(window, cx);
                         cx.notify();
                     },
                 ),
                 cx.subscribe_in(&session, window, Self::restore_draft),
+                cx.subscribe_in(
+                    &session,
+                    window,
+                    |this, _, event: &crate::reply::ReplyRequested, window, cx| {
+                        this.reply_to(&event.0, window, cx);
+                    },
+                ),
                 cx.observe_in(&session, window, |this, _, window, cx| {
                     this.follow_connection(window, cx);
                     cx.notify();
@@ -159,6 +199,9 @@ impl Composer {
             model: None,
             picker_open: false,
             context_strip: None,
+            permissions,
+            picker_permissions,
+            bar_status,
             mentions: Mentions::default(),
             mention_list: gpui_kit::ScrollHandle::new(),
             picker_provider: None,
@@ -169,6 +212,8 @@ impl Composer {
             question_index: 0,
             stashed_prompt: None,
             terminal_contexts: HashMap::new(),
+            reply: None,
+            fresh: HashSet::new(),
             attachments: attachments::Attachments::default(),
             _subscriptions: subscriptions,
         };
@@ -182,7 +227,20 @@ impl Composer {
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.provider_subagent(cx).is_some() {
+            return;
+        }
         self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// The open thread, when a provider runs it by itself.
+    fn provider_subagent<'a>(&self, cx: &'a App) -> Option<&'a ThreadShell> {
+        let session = self.session.read(cx);
+        let Selection::Thread(id) = &session.selection else {
+            return None;
+        };
+        let thread = session.shell.threads.get(id)?;
+        is_provider_subagent(thread).then_some(thread)
     }
 
     /// Opens, narrows or closes the trigger menu as the text or caret changes.
@@ -309,7 +367,7 @@ impl Composer {
                 Selection::Thread(id) => Some(id.clone()),
                 _ => None,
             };
-            let mut threads: Vec<(f32, i64, &t3_client::t3_protocol::shell::ThreadShell)> = session
+            let mut threads: Vec<(f32, i64, &ThreadShell)> = session
                 .shell
                 .threads
                 .values()
@@ -428,13 +486,17 @@ impl Composer {
     /// (`slashCommandItemsForPromptPosition`), ranked by `searchSlashCommandItems`.
     fn command_items(&self, trigger: &mentions::Trigger, cx: &App) -> Vec<mentions::Item> {
         let session = self.session.read(cx);
+        let fresh = self.fresh_offered(cx);
         let mut items = vec![mentions::Item {
             id: "slash:model".into(),
             kind: mentions::ItemKind::Command("model"),
             label: "/model".into(),
             description: "Switch response model for this thread".into(),
         }];
-        if session.side_chats_offered() && matches!(session.selection, Selection::Thread(_)) {
+        if trigger.start == 0
+            && session.side_chats_offered()
+            && matches!(session.selection, Selection::Thread(_))
+        {
             let blocked = session.side_chat_blocked(cx);
             for (command, description) in [
                 ("side", "Ask a side question in a new side chat"),
@@ -448,6 +510,14 @@ impl Composer {
                 });
             }
         }
+        if trigger.start == 0 && fresh {
+            items.push(mentions::Item {
+                id: "slash:clear".into(),
+                kind: mentions::ItemKind::Command("clear"),
+                label: "/clear".into(),
+                description: "Start a fresh session; earlier messages stay visible".into(),
+            });
+        }
         let provider = self.effective_model(cx).and_then(|model| {
             session
                 .providers
@@ -460,7 +530,7 @@ impl Composer {
             items.extend(provider.slash_commands.iter().filter_map(|command| {
                 let name = command["name"].as_str()?.to_owned();
                 // T3's own `/clear` replaces the provider's; `/compact` needs the server's say.
-                if name == "clear" || name == "compact" {
+                if (name == "clear" && fresh) || name == "compact" {
                     return None;
                 }
                 let description = command["description"]
@@ -483,6 +553,13 @@ impl Composer {
     /// editor shows each reference as one atomic chip while the text keeps its source.
     fn sync_chips(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
+        let triage = crate::session::triage::is_prompt(&text);
+        if self.session.read(cx).triage_draft != triage {
+            self.session.update(cx, |session, cx| {
+                session.triage_draft = triage;
+                cx.notify();
+            });
+        }
         let skills: Vec<String> = self
             .provider_skills(cx)
             .into_iter()
@@ -528,7 +605,7 @@ impl Composer {
     fn message_context(&self, text: &str, cx: &App) -> Option<serde_json::Value> {
         let session = self.session.read(cx);
         let environment = session.environment_id.clone()?;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut records: Vec<serde_json::Value> =
             crate::chips::composer_chips(&format!("{text} "), |_, _| None, |_| None)
                 .into_iter()
@@ -558,29 +635,13 @@ impl Composer {
                 .iter()
                 .filter_map(crate::attachments::Attachment::context_record),
         );
+        records.extend(self.reply.clone());
         (!records.is_empty()).then(|| serde_json::json!({"version": 1, "records": records}))
     }
 
     /// The checkout the thread works in: its worktree, else its project.
     fn mention_cwd(&self, cx: &App) -> Option<String> {
-        let session = self.session.read(cx);
-        match &session.selection {
-            Selection::Thread(id) => {
-                let thread = session.shell.threads.get(id)?;
-                thread
-                    .worktree_path
-                    .clone()
-                    .or_else(|| session.project_root(&thread.project_id))
-            }
-            Selection::Draft(project) => match &session.draft_workspace {
-                t3_client::t3_protocol::commands::WorkspaceStrategy::ExistingWorktree {
-                    worktree_path,
-                    ..
-                } => Some(worktree_path.clone()),
-                _ => session.project_root(project),
-            },
-            Selection::None => None,
-        }
+        self.session.read(cx).workspace_folder()
     }
 
     /// `projects.searchEntries`, debounced; the previous rows stay until the answer lands.
@@ -665,8 +726,10 @@ impl Composer {
                 input.replace(String::new(), window, cx);
             });
             self.rebuild_items(false, cx);
-            if item.kind == mentions::ItemKind::Command("model") {
-                self.set_picker_open(true, window, cx);
+            match item.kind {
+                mentions::ItemKind::Command("model") => self.set_picker_open(true, window, cx),
+                mentions::ItemKind::Command("clear") => self.set_fresh(true, cx),
+                _ => {}
             }
             cx.notify();
             return;
@@ -854,9 +917,27 @@ impl Composer {
         cx.notify();
     }
 
+    /// `appendHandoff`: a task after what is written, unless it is there already.
+    pub fn append_task(&mut self, task: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let written = self.input.read(cx).value().to_string();
+        let (kept, task) = (written.trim_end(), task.trim());
+        if !format!("\n\n{}\n\n", kept.trim_start()).contains(&format!("\n\n{task}\n\n")) {
+            let next = if kept.is_empty() {
+                task.to_owned()
+            } else {
+                format!("{kept}\n\n{task}")
+            };
+            self.set_text(&next, window, cx);
+        }
+        self.focus(window, cx);
+    }
+
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.input
-            .update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+        self.input.update(cx, |input, cx| {
+            input.set_value(text.to_owned(), window, cx);
+            // `focusAtEnd`.
+            input.set_selected_range(text.len()..text.len(), cx);
+        });
         // `set_value` emits no change event: follow the new text's trigger and chips here.
         self.follow_mentions(cx);
         self.sync_chips(cx);
@@ -891,9 +972,36 @@ impl Composer {
         cx.notify();
     }
 
+    fn close_permissions(&self, cx: &mut Context<Self>) {
+        for menu in [&self.permissions, &self.picker_permissions] {
+            menu.update(cx, PermissionsMenu::close);
+        }
+    }
+
+    fn toggle_permissions(
+        &self,
+        menu: &Entity<PermissionsMenu>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let provider = self.effective_model(cx).map(|model| model.instance_id);
+        menu.update(cx, |menu, cx| menu.toggle(provider, window, cx));
+    }
+
+    /// The mode the next turn runs in, with the open thread's or draft's default.
+    fn runtime_modes(&self, cx: &App) -> (RuntimeMode, RuntimeMode) {
+        let provider = self.effective_model(cx).map(|model| model.instance_id);
+        let session = self.session.read(cx);
+        (
+            session.compatible_runtime_mode(provider.as_deref(), cx).1,
+            session.default_runtime_mode(cx),
+        )
+    }
+
     /// Opening focuses the model search, as the web does; closing gives focus back to the editor.
     pub fn set_picker_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.picker_open = open;
+        self.close_permissions(cx);
         if !open {
             self.focus(window, cx);
             cx.notify();
@@ -942,14 +1050,18 @@ impl Composer {
                 Some((id.to_owned(), record.clone()))
             })
             .collect();
-        self.restore(
-            &event.selection,
-            &message.text,
-            &message.attachments,
-            contexts,
-            window,
-            cx,
-        );
+        if message.fresh
+            && let Selection::Thread(thread) = &event.selection
+        {
+            self.fresh.insert(thread.clone());
+        }
+        self.restore(&event.selection, message, contexts, window, cx);
+        if self.session.read(cx).selection == event.selection {
+            self.list_open_draft(cx);
+            if event.focus {
+                self.focus(window, cx);
+            }
+        }
     }
 
     /// The question the banner shows, with its request id and the question count.
@@ -1133,6 +1245,15 @@ impl Composer {
         if text.is_empty() && self.attached(cx).is_empty() {
             return;
         }
+        if text.eq_ignore_ascii_case("/clear")
+            && self.reply.is_none()
+            && self.attached(cx).is_empty()
+            && self.fresh_offered(cx)
+        {
+            self.set_fresh(true, cx);
+            self.set_text("", window, cx);
+            return;
+        }
         if !self.attachments_ready(cx) {
             if self.session.read(cx).can_send() {
                 self.hold(window, cx);
@@ -1143,6 +1264,8 @@ impl Composer {
         let message = Outgoing {
             context: self.message_context(&text, cx),
             attachments: self.attached(cx).to_vec(),
+            reply: self.reply.clone(),
+            fresh: self.is_fresh(cx),
             text,
         };
         let sent = self
@@ -1151,6 +1274,8 @@ impl Composer {
         if sent {
             // Before the text: its references leave with it, and would park their files.
             self.take_attachments(cx);
+            self.reply = None;
+            self.set_fresh(false, cx);
             self.set_text("", window, cx);
         }
     }
@@ -1194,6 +1319,8 @@ impl Composer {
                 text: prompt,
                 context,
                 attachments,
+                reply: self.reply.clone(),
+                fresh: false,
             },
             model,
         ));
@@ -1201,6 +1328,7 @@ impl Composer {
             .update(cx, |session, cx| session.start_side_chat(message, cx));
         if !answering {
             self.take_attachments(cx);
+            self.reply = None;
         }
         self.set_text("", window, cx);
         true
@@ -1430,7 +1558,7 @@ impl Composer {
 
     /// The composer banner for a connection that is down (`useSystemComposerBanners`): "is
     /// reconnecting" after a grace period, "is offline" once the client gave up.
-    fn connection_banner(&self, theme: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+    fn connection_banner(&self, theme: &Theme, cx: &Context<Self>) -> Option<gpui_kit::Div> {
         let session = self.session.read(cx);
         let label = session
             .environment_label
@@ -1445,74 +1573,140 @@ impl Composer {
         };
         // `ConnectionDiagnosisHeadline` for a direct server that stopped answering.
         let description = format!("T3 Code on {label} did not answer");
-        let hover = theme.accent;
-        let surface = theme.composer;
         Some(
             banner(
                 theme.warning.opacity(0.28),
-                mix(theme.warning, surface, 0.08),
+                mix(theme.warning, theme.composer, 0.08),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .min_h(px(24.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .w(px(24.))
-                            .child(icon("wifi-off", px(12.), theme.muted_foreground)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .whitespace_nowrap()
-                            .line_height(px(24.))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.foreground)
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(theme.muted_foreground)
-                                    .child(description),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("reconnect")
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .h(px(24.))
-                            .px(px(7.))
-                            .rounded(RADIUS)
-                            .rounded_tr(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(hover))
-                            .child(action)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.session.update(cx, Session::retry);
-                            })),
-                    ),
-            )
-            .into_any_element(),
+            .child(notice_row(
+                "wifi-off",
+                title,
+                description,
+                notice_button("reconnect", action, theme).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.session.update(cx, Session::retry);
+                    },
+                )),
+                theme,
+            )),
         )
+    }
+
+    /// Whether `/clear` can start a fresh session on the next message.
+    fn fresh_offered(&self, cx: &App) -> bool {
+        let session = self.session.read(cx);
+        session.supports("freshContext")
+            && session
+                .thread
+                .read(cx)
+                .detail
+                .as_ref()
+                .is_some_and(|detail| {
+                    detail.pending_question().is_none()
+                        && detail
+                            .rows
+                            .iter()
+                            .any(|row| matches!(row.item.body, TurnItemBody::UserMessage { .. }))
+                })
+            && !self.pending_approval(cx)
+    }
+
+    fn open_thread(&self, cx: &App) -> Option<ThreadId> {
+        match &self.session.read(cx).selection {
+            Selection::Thread(id) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    fn set_fresh(&mut self, fresh: bool, cx: &mut Context<Self>) {
+        if let Some(thread) = self.open_thread(cx) {
+            if fresh {
+                self.fresh.insert(thread);
+            } else {
+                self.fresh.remove(&thread);
+            }
+            cx.notify();
+        }
+    }
+
+    fn is_fresh(&self, cx: &App) -> bool {
+        self.open_thread(cx)
+            .is_some_and(|thread| self.fresh.contains(&thread))
+            && self.fresh_offered(cx)
+    }
+
+    /// `replyToResponse`: an open question owns the composer, and its answer carries no reply.
+    fn reply_to(
+        &mut self,
+        record: &serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_question(cx).is_some() {
+            crate::toast::show(
+                crate::toast::Toast::new(crate::toast::Kind::Warning, "The composer is not ready")
+                    .description("Try replying after the connection or pending input is resolved."),
+                cx,
+            );
+            return;
+        }
+        self.reply = Some(record.clone());
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The notices attached to the card (`ComposerBannerStack`), joined edge to edge.
+    fn notices(&self, theme: &Theme, cx: &Context<Self>) -> Vec<gpui_kit::Div> {
+        let mut notices: Vec<_> = self.connection_banner(theme, cx).into_iter().collect();
+        let mut attach = |row: gpui_kit::Div| {
+            notices.push(
+                banner(theme.composer_border, theme.composer)
+                    .when(!notices.is_empty(), |joined| {
+                        joined.rounded_none().border_t_0().pt(px(6.))
+                    })
+                    .child(row),
+            );
+        };
+        let answering = self.active_question(cx).is_some();
+        if !answering && self.is_fresh(cx) {
+            attach(notice_row(
+                "eraser",
+                "Your next message starts a fresh session",
+                "The agent won't see earlier messages in this thread.",
+                notice_dismiss("keep-session", "Keep the current session", theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_fresh(false, cx))),
+                theme,
+            ));
+        }
+        if let Some(label) = self.held_banner(cx) {
+            attach(attachments::held_row(label, theme, cx));
+        }
+        if let Some(record) = self.reply.as_ref().filter(|_| !answering) {
+            let title = match crate::reply::subagents(record) {
+                Some(titles) => format!("Replying to {titles}"),
+                None => "Replying to".into(),
+            };
+            let (session, target, ink) = (self.session.clone(), record.clone(), theme.foreground);
+            attach(notice_row(
+                "reply",
+                title,
+                div()
+                    .id("reply-source")
+                    .truncate()
+                    .cursor_pointer()
+                    .hover(move |style| style.text_color(ink))
+                    .child(crate::reply::preview(record))
+                    .on_click(move |_, _, cx| crate::reply::show(&target, &session, cx)),
+                notice_dismiss("cancel-reply", "Cancel reply", theme).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.reply = None;
+                        cx.notify();
+                    },
+                )),
+                theme,
+            ));
+        }
+        notices
     }
 
     fn model_picker(&self, theme: &Theme, window: &Window, cx: &Context<Self>) -> AnyElement {
@@ -1530,18 +1724,8 @@ impl Composer {
             .is_focused(window);
         let hover = theme.foreground.opacity(0.09);
         let rail_hover = theme.foreground.opacity(0.1);
-        // The footer names the runtime mode the next turn runs in: the thread's, or the draft's.
-        let mode = match session.selection {
-            Selection::Thread(_) => session
-                .thread
-                .read(cx)
-                .detail
-                .as_ref()
-                .map(|detail| detail.thread.runtime_mode),
-            _ => None,
-        }
-        .unwrap_or(session.draft_runtime_mode);
-        let (mode_label, mode_icon) = crate::ui::runtime_mode_label(mode);
+        let (mode_label, mode_icon) = crate::ui::runtime_mode_label(self.runtime_modes(cx).0);
+        let permissions_open = self.picker_permissions.read(cx).open;
 
         let mut rail = div()
             .flex()
@@ -1884,16 +2068,46 @@ impl Composer {
                     .border_color(theme.border)
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .h(px(28.))
-                            .px_2()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(icon(mode_icon, px(14.), theme.muted_foreground))
-                            .child(mode_label)
-                            .child(icon("chevron-up", px(12.), theme.muted_foreground)),
+                            .relative()
+                            .child(
+                                div()
+                                    .id("picker-permissions")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .h(px(28.))
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .cursor_pointer()
+                                    .when(permissions_open, |button| button.bg(hover))
+                                    .hover(move |style| style.bg(hover))
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        let hovered = *hovered;
+                                        this.picker_permissions
+                                            .update(cx, |menu, _| menu.over_trigger = hovered);
+                                    }))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let menu = this.picker_permissions.clone();
+                                        this.toggle_permissions(&menu, window, cx);
+                                    }))
+                                    .child(icon(mode_icon, px(14.), theme.muted_foreground))
+                                    .child(mode_label)
+                                    .child(icon("chevron-up", px(12.), theme.muted_foreground)),
+                            )
+                            .when(permissions_open, |anchor| {
+                                anchor.child(
+                                    deferred(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(32.))
+                                            .right_0()
+                                            .child(self.picker_permissions.clone()),
+                                    )
+                                    .with_priority(2),
+                                )
+                            }),
                     ),
             )
             .into_any_element()
@@ -1938,6 +2152,55 @@ fn chosen_effort(selection: &ModelSelection) -> Option<String> {
             _ => None,
         }
     })
+}
+
+/// `ModelSwitchRow`: what a message changed of the thread's model and effort, "5.2 low → 6 high".
+pub fn model_switch(change: &serde_json::Value, providers: &[ServerProvider]) -> Option<String> {
+    let side = |name: &str| {
+        let selection: ModelSelection = serde_json::from_value(change[name].clone()).ok()?;
+        let provider = providers
+            .iter()
+            .find(|provider| provider.instance_id == selection.instance_id);
+        let model = provider.and_then(|provider| {
+            let mut models = provider.models.iter();
+            models.find(|model| model.slug == selection.model)
+        });
+        let name = model.zip(provider).map_or_else(
+            || selection.model.clone(),
+            |(model, provider)| {
+                let short = model.short_name.as_deref();
+                crate::model_name::trigger_name(&model.name, short, &provider.driver)
+            },
+        );
+        let chosen = chosen_effort(&selection);
+        let effort = match model {
+            Some(model) => effort_descriptor(model).and_then(|(_, options)| {
+                let picked = options.iter().find(|option| match &chosen {
+                    Some(chosen) => option.0 == *chosen,
+                    None => option.2,
+                })?;
+                Some((picked.0.clone(), picked.1.clone()))
+            }),
+            None => chosen.map(|value| (value.clone(), value)),
+        };
+        Some((selection, name, effort))
+    };
+    let (from, to) = (side("from")?, side("to")?);
+    let model_changed = from.0.model != to.0.model;
+    let efforts = from.2.zip(to.2).filter(|(from, to)| from.0 != to.0);
+    if !model_changed && efforts.is_none() {
+        return None;
+    }
+    let (from_effort, to_effort) = efforts.unzip();
+    let describe = |name: String, effort: Option<(String, String)>| {
+        let parts = [model_changed.then_some(name), effort.map(|effort| effort.1)];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(" ")
+    };
+    Some(format!(
+        "{} \u{2192} {}",
+        describe(from.1, from_effort),
+        describe(to.1, to_effort)
+    ))
 }
 
 /// A radio dot, or a checkbox for a multi-select question.
@@ -1987,6 +2250,100 @@ fn banner(border: gpui_kit::Hsla, surface: gpui_kit::Hsla) -> gpui_kit::Div {
         .line_height(px(16.))
 }
 
+/// `ComposerBanner.Row`: a glyph, a title with its description beside it, and an action.
+fn notice_row(
+    glyph: &'static str,
+    title: impl Into<SharedString>,
+    description: impl IntoElement,
+    action: impl IntoElement,
+    theme: &Theme,
+) -> gpui_kit::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .min_h(px(24.))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(24.))
+                .child(icon(glyph, px(12.), theme.muted_foreground)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .whitespace_nowrap()
+                .line_height(px(24.))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.muted_foreground)
+                        .child(description),
+                ),
+        )
+        .child(action)
+}
+
+/// A notice's action. Its outer corner follows the card's.
+fn notice_button(
+    id: &'static str,
+    label: &'static str,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let hover = theme.accent;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(24.))
+        .px(px(7.))
+        .rounded(RADIUS)
+        .rounded_tr(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.foreground)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(label)
+}
+
+/// `ComposerBanner.Dismiss`.
+fn notice_dismiss(
+    id: &'static str,
+    label: &'static str,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let hover = theme.accent;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .size(px(24.))
+        .items_center()
+        .justify_center()
+        .rounded(RADIUS)
+        .rounded_tr(px(12.))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .tooltip(tip(label))
+        .child(icon("x", px(14.), theme.muted_foreground))
+}
+
 fn ghost_icon_button(
     id: &'static str,
     name: &'static str,
@@ -2031,6 +2388,17 @@ fn stop_button(theme: &Theme, size: f32, stopping: bool, cx: &Context<Composer>)
         .into_any_element()
 }
 
+fn card_surface(theme: &Theme) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_col()
+        .rounded(RADIUS_2XL)
+        .border_1()
+        .border_color(theme.composer_border)
+        .bg(theme.composer)
+        .shadow(crate::settings::widgets::shadow_xs(theme))
+}
+
 thread_local! {
     static HEIGHT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
 }
@@ -2051,7 +2419,7 @@ impl Render for Composer {
             window.on_next_frame(move |_, cx| input.update(cx, |_, cx| cx.notify()));
         }
         let theme = theme(cx).clone();
-        let is_draft = matches!(self.session.read(cx).selection, Selection::Draft(_));
+        let is_draft = matches!(self.session.read(cx).selection, Selection::Draft { .. });
         self.sync_question(window, cx);
         self.typed_answer(cx);
         let question = self.active_question(cx);
@@ -2095,13 +2463,10 @@ impl Render for Composer {
         let catalog = selection
             .as_ref()
             .and_then(|selection| Self::catalog(session, selection));
-        let supervised = matches!(session.selection, Selection::Thread(_))
-            && session
-                .thread
-                .read(cx)
-                .detail
-                .as_ref()
-                .is_some_and(|detail| detail.thread.runtime_mode == RuntimeMode::ApprovalRequired);
+        // A thread names its mode only when it isn't the default one; a draft's strip has its own.
+        let (mode, default_mode) = self.runtime_modes(cx);
+        let mode_chip = (matches!(session.selection, Selection::Thread(_)) && mode != default_mode)
+            .then(|| crate::ui::runtime_mode_label(mode));
 
         let primary: AnyElement = if let Some((request_id, questions, index)) = &question {
             let index = *index;
@@ -2233,6 +2598,7 @@ impl Render for Composer {
                 None,
             ),
         };
+        let (bar_model, bar_effort) = (model_name.clone(), effort_label.clone());
         // `resolveRestingComposerControlsLayout`: the permissions chip drops its label first.
         let labels = {
             // Medium weight runs about 2% wider than what is measured.
@@ -2241,7 +2607,15 @@ impl Render for Composer {
             let model = 40. + text(&model_name).min(224.) + effort;
             let submit = if question.is_some() { 105. } else { 32. };
             let row = self.width.min(f32::from(CONTENT_MAX_WIDTH)) - 18.;
-            model + 40. + text("Supervised") + 8. + 28. + 8. + 36. + submit <= row
+            model
+                + 40.
+                + mode_chip.map_or(0., |(label, _)| text(label))
+                + 8.
+                + 28.
+                + 8.
+                + 36.
+                + submit
+                <= row
         };
         let picker_trigger =
             div()
@@ -2279,14 +2653,7 @@ impl Render for Composer {
                         })),
                 );
 
-        let card = div()
-            .flex()
-            .flex_col()
-            .rounded(RADIUS_2XL)
-            .border_1()
-            .border_color(theme.composer_border)
-            .bg(theme.composer)
-            .shadow(crate::settings::widgets::shadow_xs(&theme))
+        let card = card_surface(&theme)
             .child(
                 // `px-4 pt-4 pb-2` around the editor; the textarea's own inset (4px at its
                 // smallest size) is taken out of the horizontal padding.
@@ -2337,24 +2704,60 @@ impl Render for Composer {
                             .with_priority(1)
                         }),
                     ))
-                    .when(supervised, |row| {
-                        row.child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap(px(6.))
-                                .h(px(28.))
-                                .ml(px(3.))
-                                .pl(px(6.))
-                                .pr(px(9.))
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground.opacity(0.8))
-                                .child(icon("lock", px(16.), theme.foreground.opacity(0.8)))
-                                .when(labels, |chip| chip.child("Supervised")),
-                        )
-                    })
+                    .children(mode_chip.map(|(label, glyph)| {
+                        let ink = theme.foreground.opacity(0.8);
+                        let open = self.permissions.read(cx).open;
+                        div()
+                            .relative()
+                            .flex_none()
+                            .ml(px(3.))
+                            .child(
+                                div()
+                                    .id("permissions-trigger")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .h(px(28.))
+                                    .pl(px(6.))
+                                    .pr(px(9.))
+                                    .rounded(RADIUS)
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ink)
+                                    .cursor_pointer()
+                                    .when(open, |chip| chip.bg(hover))
+                                    .hover(move |style| style.bg(hover))
+                                    .when(!open, |chip| {
+                                        chip.tooltip(tip(format!(
+                                            "Permissions: {label}. {}",
+                                            crate::permissions::description(mode)
+                                        )))
+                                    })
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        let hovered = *hovered;
+                                        this.permissions
+                                            .update(cx, |menu, _| menu.over_trigger = hovered);
+                                    }))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let menu = this.permissions.clone();
+                                        this.toggle_permissions(&menu, window, cx);
+                                    }))
+                                    .child(icon(glyph, px(16.), ink))
+                                    .when(labels, |chip| chip.child(label)),
+                            )
+                            .when(open, |anchor| {
+                                anchor.child(
+                                    deferred(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(32.))
+                                            .right_0()
+                                            .child(self.permissions.clone()),
+                                    )
+                                    .with_priority(1),
+                                )
+                            })
+                    }))
                     .child(div().w(px(8.)))
                     .children(previous)
                     .child(
@@ -2365,6 +2768,38 @@ impl Render for Composer {
                     .child(primary)
                     .children(stop.map(|stop| div().ml(px(6.)).child(stop))),
             );
+        let card = match self.provider_subagent(cx) {
+            Some(thread) => {
+                let session = self.session.read(cx);
+                let parent = session.subagent_parent(thread, cx).map(|parent| {
+                    ghost_button(
+                        "open-parent",
+                        Some("arrow-up-left"),
+                        Some("Open parent".into()),
+                        28.,
+                        &theme,
+                    )
+                    .text_sm()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let parent = parent.clone();
+                        this.session
+                            .update(cx, |session, cx| session.select_thread(parent, cx));
+                    }))
+                    .into_any_element()
+                });
+                let glyph = provider_icon(&thread.provider_instance_id, session, px(16.), &theme);
+                card_surface(&theme).child(bar(
+                    glyph,
+                    bar_model.into(),
+                    bar_effort.map(Into::into),
+                    self.bar_status.clone(),
+                    parent,
+                    self.width.min(f32::from(CONTENT_MAX_WIDTH)),
+                    &theme,
+                ))
+            }
+            None => card,
+        };
 
         let this = cx.entity();
         div()
@@ -2401,11 +2836,7 @@ impl Render for Composer {
                     .flex_col()
                     .w_full()
                     .max_w(CONTENT_MAX_WIDTH)
-                    .children(self.connection_banner(&theme, cx))
-                    .children(self.held_banner(cx).map(|label| {
-                        banner(theme.border, theme.composer)
-                            .child(attachments::held_row(label, &theme, cx))
-                    }))
+                    .children(self.notices(&theme, cx))
                     .children(notice.map(|notice| {
                         div()
                             .mb_2()

@@ -8,18 +8,19 @@ use std::sync::{Arc, OnceLock};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClipboardEntry, Context, FontWeight, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, PathPromptOptions, StatefulInteractiveElement, Styled,
-    StyledImage, Task, Window, deferred, div, img, px,
+    AnyElement, App, AppContext, ClipboardEntry, Context, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, PathPromptOptions, StatefulInteractiveElement, Styled, StyledImage,
+    Task, Window, deferred, div, img, px,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::{RuntimeMode, ThreadId};
 
 use super::Composer;
+use super::draft_store::{Draft, DraftStore, Stored, StoredFile, without_missing};
 use crate::attachment_view::AttachFile;
 use crate::attachments::{self, Attachment, Kind, Source, Upload};
 use crate::bridge::{self, Pump};
-use crate::session::{Connection, Selection, Session};
+use crate::session::{Connection, DraftHome, Outgoing, Selection, Session};
 use crate::theme::{RADIUS, Theme};
 use crate::toast::{self, Toast};
 use crate::ui::{icon, theme, tip};
@@ -33,15 +34,30 @@ const MAX_INPUT_CHARS: usize = 120_000;
 pub struct SavedDraft {
     pub(super) text: String,
     terminal_contexts: HashMap<String, Value>,
-    /// Files of it wait in its composer.
-    attached: bool,
+    reply: Option<Value>,
+    /// How many files of it wait in its composer.
+    attached: usize,
+    /// Set for a new thread's draft, which the sidebar lists.
+    home: Option<DraftHome>,
+    /// Those of the last run, until a composer shows the draft.
+    unread: Vec<StoredFile>,
+    /// What the disk held of a discarded draft, for undo.
+    stored: Option<Stored>,
 }
 
-/// The thread or draft the composer is writing to: its key, and the thread a draft becomes.
+/// The thread or draft the composer is writing to. A draft's key is the thread it becomes.
 #[derive(Clone, PartialEq)]
 struct Surface {
-    key: String,
-    thread_id: ThreadId,
+    key: ThreadId,
+    home: Option<DraftHome>,
+}
+
+/// An unsent new thread as the sidebar lists it (`SidebarDraftRow`).
+#[derive(Clone, PartialEq)]
+pub struct DraftRow {
+    pub id: ThreadId,
+    pub home: DraftHome,
+    pub preview: String,
 }
 
 struct Running {
@@ -118,12 +134,37 @@ pub struct SavedDrafts {
     drafts: HashMap<String, SavedDraft>,
     /// Discarded from the sidebar: their files go once a composer next shows the thread.
     discarded: HashSet<String>,
+    /// The open draft's row, as it was when the draft was opened, so it stays put while typing.
+    open: Option<DraftRow>,
 }
 
 impl gpui_kit::Global for SavedDrafts {}
 
+fn saved(cx: &mut App) -> &mut SavedDrafts {
+    if cx.try_global::<SavedDrafts>().is_none() {
+        let drafts = DraftStore::open(cx).into_iter().map(|(key, stored)| {
+            let draft = SavedDraft {
+                attached: stored.files.len(),
+                home: stored.home,
+                text: stored.text,
+                terminal_contexts: stored.contexts,
+                reply: stored.reply,
+                unread: stored.files,
+                stored: None,
+            };
+            (key, draft)
+        });
+        let saved = SavedDrafts {
+            drafts: drafts.collect(),
+            ..SavedDrafts::default()
+        };
+        cx.set_global(saved);
+    }
+    cx.global_mut::<SavedDrafts>()
+}
+
 fn saved_drafts(cx: &mut App) -> &mut HashMap<String, SavedDraft> {
-    &mut cx.default_global::<SavedDrafts>().drafts
+    &mut saved(cx).drafts
 }
 
 impl SavedDrafts {
@@ -131,40 +172,84 @@ impl SavedDrafts {
     pub fn has(thread: &str, cx: &App) -> bool {
         cx.try_global::<Self>()
             .and_then(|saved| saved.drafts.get(thread))
-            .is_some_and(|draft| {
-                draft.attached
-                    || !draft.text.trim().is_empty()
-                    || !draft.terminal_contexts.is_empty()
-            })
+            .is_some_and(SavedDraft::written)
+    }
+
+    /// `useSidebarDrafts`: the unsent new threads, newest first.
+    pub fn rows(cx: &App) -> Vec<DraftRow> {
+        let Some(saved) = cx.try_global::<Self>() else {
+            return Vec::new();
+        };
+        let mut rows: Vec<DraftRow> = (saved.drafts.iter())
+            .filter_map(|(id, draft)| draft.row(id))
+            .chain(saved.open.clone())
+            .collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.home.created_at));
+        rows
     }
 
     pub fn discard(thread: &str, cx: &mut App) -> Option<SavedDraft> {
-        let saved = cx.default_global::<Self>();
-        let draft = saved.drafts.remove(thread)?;
+        let saved = saved(cx);
+        saved.open.take_if(|open| open.id == thread);
+        let mut draft = saved.drafts.remove(thread).filter(SavedDraft::written)?;
         saved.discarded.insert(thread.to_owned());
+        draft.stored = DraftStore::take(thread, cx);
         Some(draft)
     }
 
     /// Takes a discard back, unless the thread has a new draft by now.
-    pub fn restore(thread: &str, draft: SavedDraft, cx: &mut App) -> bool {
-        let saved = cx.default_global::<Self>();
-        if saved.drafts.contains_key(thread) || !saved.discarded.remove(thread) {
+    pub fn restore(thread: &str, mut draft: SavedDraft, cx: &mut App) -> bool {
+        let stored = draft.stored.take();
+        let saved = saved(cx);
+        if saved.drafts.get(thread).is_some_and(SavedDraft::written)
+            || !saved.discarded.remove(thread)
+        {
             return false;
         }
         saved.drafts.insert(thread.to_owned(), draft);
+        if let Some(stored) = stored {
+            DraftStore::put(thread, stored, cx);
+        }
         true
     }
 }
 
+impl SavedDraft {
+    /// `composerDraftHasUserContent`.
+    fn written(&self) -> bool {
+        self.attached > 0
+            || !self.text.trim().is_empty()
+            || !self.terminal_contexts.is_empty()
+            || self.reply.is_some()
+    }
+
+    fn row(&self, id: &str) -> Option<DraftRow> {
+        let home = self.home.clone().filter(|_| self.written())?;
+        let text = crate::chips::plain_text(&self.text, true);
+        let preview = match text.trim().lines().next() {
+            Some(line) => line.to_owned(),
+            None => match self.attached + self.terminal_contexts.len() {
+                1 => "1 attachment".to_owned(),
+                count => format!("{count} attachments"),
+            },
+        };
+        Some(DraftRow {
+            id: id.to_owned(),
+            home,
+            preview,
+        })
+    }
+}
+
+/// Whether the draft of `id` holds anything, open or not.
+pub fn draft_written(id: &str, cx: &App) -> bool {
+    DraftStore::written(id, cx)
+}
+
 fn surface(session: &Session) -> Option<Surface> {
-    let key = match &session.selection {
-        Selection::Thread(id) => id.clone(),
-        Selection::Draft(project) => format!("draft:{project}"),
-        Selection::None => return None,
-    };
     Some(Surface {
-        key,
-        thread_id: session.surface_thread_id()?,
+        key: session.surface_thread_id()?,
+        home: session.open_draft_home().map(|(_, home)| home),
     })
 }
 
@@ -172,41 +257,126 @@ impl Composer {
     /// Each thread and draft has its own prompt and attachments: puts the old ones away and
     /// brings the new ones back.
     pub(super) fn switch_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        saved(cx);
         let next = surface(self.session.read(cx));
         let previous = std::mem::replace(&mut self.attachments.surface, next.clone());
         if previous == next {
             return;
         }
+        let home = |surface: &Option<Surface>| surface.as_ref().is_some_and(|s| s.home.is_some());
+        let drafts = home(&previous) || home(&next);
         // The draft became its thread.
         if let (Some(previous), Some(next)) = (&previous, &next)
-            && previous.thread_id == next.thread_id
+            && previous.key == next.key
         {
-            if let Some(list) = self.attachments.lists.remove(&previous.key) {
-                self.attachments.lists.insert(next.key.clone(), list);
-            }
+            saved(cx).open = None;
+            self.note_draft(cx);
             return;
         }
         self.attachments.held = false;
         self.attachments.menu = false;
         self.save_draft(previous, cx);
         if let Some(next) = &next
-            && cx
-                .default_global::<SavedDrafts>()
-                .discarded
-                .remove(&next.key)
+            && saved(cx).discarded.remove(&next.key)
         {
             for file in self.attachments.lists.remove(&next.key).unwrap_or_default() {
                 self.discard(&file, cx);
             }
         }
         let saved = next
+            .as_ref()
             .and_then(|next| saved_drafts(cx).remove(&next.key))
             .unwrap_or_default();
+        if drafts {
+            let row = next.as_ref().and_then(|next| saved.row(&next.key));
+            cx.global_mut::<SavedDrafts>().open = row;
+        }
         self.terminal_contexts = saved.terminal_contexts;
-        self.set_text(&saved.text, window, cx);
+        self.reply = saved.reply;
+        let mut gone = Vec::new();
+        let (mut images, mut files) = (Vec::new(), Vec::new());
+        for file in saved.unread {
+            let context = file.context_id();
+            match file.attachment() {
+                Some(file) if file.image => images.push(file),
+                Some(file) => files.push(file),
+                None => gone.push(context),
+            }
+        }
+        if let Some(next) = next {
+            let ids: Vec<String> = files.iter().map(|file| file.id.clone()).collect();
+            let list = self.attachments.lists.entry(next.key.clone()).or_default();
+            list.extend(files);
+            self.set_text(&without_missing(saved.text, &gone), window, cx);
+            for id in ids {
+                self.start_upload(&id, window, cx);
+            }
+            if !images.is_empty() {
+                self.prepare(next.key, images, false, window, cx);
+            }
+        } else {
+            self.set_text("", window, cx);
+        }
+    }
+
+    /// The draft of `surface` as the composer holds it, for the disk.
+    fn note(&self, surface: &Surface, cx: &mut App) {
+        let text = match self.question_request {
+            Some(_) => self.stashed_prompt.clone().unwrap_or_default().into(),
+            None => self.input.read(cx).value(),
+        };
+        let draft = Draft {
+            text: &text,
+            contexts: &self.terminal_contexts,
+            reply: self.reply.as_ref(),
+            files: (self.attachments.lists.get(&surface.key)).map_or(&[], Vec::as_slice),
+            home: surface.home.as_ref(),
+        };
+        DraftStore::note(&surface.key, &draft, cx);
+    }
+
+    pub(super) fn note_draft(&self, cx: &mut App) {
+        if let Some(surface) = &self.attachments.surface {
+            self.note(surface, cx);
+        }
+    }
+
+    /// [`Self::note`] for a draft that is put away.
+    fn note_saved(&self, key: &str, cx: &mut App) {
+        let Some(saved) = saved_drafts(cx).get(key) else {
+            return;
+        };
+        let (text, contexts, reply, home) = (
+            saved.text.clone(),
+            saved.terminal_contexts.clone(),
+            saved.reply.clone(),
+            saved.home.clone(),
+        );
+        if !saved.unread.is_empty() {
+            let stored = Stored {
+                text,
+                contexts,
+                reply,
+                files: saved.unread.clone(),
+                home,
+            };
+            DraftStore::put(key, stored, cx);
+            return;
+        }
+        let draft = Draft {
+            text: &text,
+            contexts: &contexts,
+            reply: reply.as_ref(),
+            files: self.attachments.lists.get(key).map_or(&[], Vec::as_slice),
+            home: home.as_ref(),
+        };
+        DraftStore::note(key, &draft, cx);
     }
 
     fn save_draft(&mut self, surface: Option<Surface>, cx: &mut App) {
+        if let Some(surface) = &surface {
+            self.note(surface, cx);
+        }
         let text = if self.question_request.take().is_some() {
             self.drafts.clear();
             self.question_index = 0;
@@ -215,20 +385,35 @@ impl Composer {
             self.input.read(cx).value().to_string()
         };
         let terminal_contexts = std::mem::take(&mut self.terminal_contexts);
+        let reply = self.reply.take();
         if let Some(surface) = surface {
-            let attached =
-                (self.attachments.lists.get(&surface.key)).is_some_and(|files| !files.is_empty());
-            if attached || !text.is_empty() {
-                saved_drafts(cx).insert(
-                    surface.key,
-                    SavedDraft {
-                        text,
-                        terminal_contexts,
-                        attached,
-                    },
-                );
+            let draft = SavedDraft {
+                attached: (self.attachments.lists.get(&surface.key)).map_or(0, Vec::len),
+                text,
+                terminal_contexts,
+                reply,
+                home: surface.home,
+                ..SavedDraft::default()
+            };
+            // An emptied new thread stays too: its text returns here when its send fails.
+            if draft.home.is_some() || draft.written() {
+                saved_drafts(cx).insert(surface.key, draft);
             }
         }
+    }
+
+    /// Lists the open draft with what it holds now: it opened with this text.
+    pub(super) fn list_open_draft(&self, cx: &mut App) {
+        let Some(surface) = (self.attachments.surface.as_ref()).filter(|s| s.home.is_some()) else {
+            return;
+        };
+        let draft = SavedDraft {
+            attached: (self.attachments.lists.get(&surface.key)).map_or(0, Vec::len),
+            text: self.input.read(cx).value().to_string(),
+            home: surface.home.clone(),
+            ..SavedDraft::default()
+        };
+        saved(cx).open = draft.row(&surface.key);
     }
 
     /// A composer that closes leaves its text for the next one on the same thread.
@@ -322,7 +507,6 @@ impl Composer {
     pub fn attach_bytes(&mut self, file: &AttachFile, window: &mut Window, cx: &mut Context<Self>) {
         let incoming = Incoming::bytes(&file.name, &file.mime, file.bytes.to_vec());
         self.stage(self.attachment_key(cx), vec![incoming], window, cx);
-        self.focus(window, cx);
     }
 
     /// `stageComposerAttachments`.
@@ -578,6 +762,7 @@ impl Composer {
                 saved.push(' ');
             }
             saved.push_str(&text);
+            self.note_saved(key, cx);
             return;
         }
         self.insert_reference(&text, window, cx);
@@ -826,44 +1011,49 @@ impl Composer {
         }
     }
 
-    /// A message that could not be sent comes back to its draft, ahead of anything typed since.
+    /// A message that could not be sent comes back to its draft, after anything typed since.
     /// The server may have claimed its uploads, so they are sent again.
     pub(super) fn restore(
         &mut self,
         selection: &Selection,
-        text: &str,
-        attachments: &[Attachment],
+        message: &Outgoing,
         contexts: HashMap<String, Value>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = match selection {
-            Selection::Thread(id) => id.clone(),
-            Selection::Draft(project) => format!("draft:{project}"),
+            Selection::Thread(id) | Selection::Draft { id, .. } => id.clone(),
             Selection::None => return,
         };
+        let (text, attachments) = (&message.text, &message.attachments);
         let list = self.attachments.lists.entry(key.clone()).or_default();
-        list.splice(0..0, attachments.iter().cloned());
+        list.extend(attachments.iter().cloned());
         let merge = |current: &str| {
             if current.trim().is_empty() {
-                text.to_owned()
+                text.clone()
             } else if text.is_empty() {
                 current.to_owned()
             } else {
-                format!("{text}\n\n{current}")
+                format!("{current}\n\n{text}")
             }
         };
         if self.draft_key().as_ref() != Some(&key) {
-            let saved = saved_drafts(cx).entry(key).or_default();
-            saved.attached |= !attachments.is_empty();
+            let saved = saved_drafts(cx).entry(key.clone()).or_default();
+            saved.attached += attachments.len();
             saved.text = merge(&saved.text);
             saved.terminal_contexts.extend(contexts);
-        } else if self.question_request.is_some() {
-            let stashed = self.stashed_prompt.take().unwrap_or_default();
-            self.stashed_prompt = Some(merge(&stashed));
+            saved.reply = saved.reply.take().or_else(|| message.reply.clone());
+            self.note_saved(&key, cx);
         } else {
-            let current = self.input.read(cx).value().to_string();
-            self.set_text(&merge(&current), window, cx);
+            self.terminal_contexts.extend(contexts);
+            self.reply = self.reply.take().or_else(|| message.reply.clone());
+            if self.question_request.is_some() {
+                let stashed = self.stashed_prompt.take().unwrap_or_default();
+                self.stashed_prompt = Some(merge(&stashed));
+            } else {
+                let current = self.input.read(cx).value().to_string();
+                self.set_text(&merge(&current), window, cx);
+            }
         }
         for attachment in attachments {
             self.start_upload(&attachment.id, window, cx);
@@ -871,17 +1061,9 @@ impl Composer {
     }
 
     fn full_access(&self, cx: &App) -> bool {
+        let provider = self.effective_model(cx).map(|model| model.instance_id);
         let session = self.session.read(cx);
-        let mode = match &session.selection {
-            Selection::Thread(_) => session
-                .thread
-                .read(cx)
-                .detail
-                .as_ref()
-                .map(|detail| detail.thread.runtime_mode),
-            _ => Some(session.draft_runtime_mode),
-        };
-        mode == Some(RuntimeMode::FullAccess)
+        session.compatible_runtime_mode(provider.as_deref(), cx).1 == RuntimeMode::FullAccess
     }
 
     /// Ctrl+V with files or an image, or with enough text to become a file. False leaves the
@@ -1406,66 +1588,18 @@ fn file_row(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElem
 }
 
 /// `HeldComposerSendStatus`, in the banner's slots.
-pub(super) fn held_row(label: String, theme: &Theme, cx: &Context<Composer>) -> AnyElement {
-    let hover = theme.accent;
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .min_h(px(24.))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .w(px(24.))
-                .child(icon("loader-circle", px(12.), theme.muted_foreground)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .gap_1()
-                .whitespace_nowrap()
-                .line_height(px(24.))
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(theme.muted_foreground)
-                        .child("Edit or press Esc to cancel"),
-                ),
-        )
-        .child(
-            div()
-                .id("cancel-held")
-                .flex()
-                .flex_none()
-                .items_center()
-                .h(px(24.))
-                .px(px(7.))
-                .rounded(RADIUS)
-                .rounded_tr(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.foreground)
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover))
-                .child("Cancel")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.cancel_hold(cx);
-                })),
-        )
-        .into_any_element()
+pub(super) fn held_row(label: String, theme: &Theme, cx: &Context<Composer>) -> gpui_kit::Div {
+    super::notice_row(
+        "loader-circle",
+        label,
+        "Edit or press Esc to cancel",
+        super::notice_button("cancel-held", "Cancel", theme).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.cancel_hold(cx);
+            },
+        )),
+        theme,
+    )
 }
 
 /// The chip of a draft attachment (`FileContextChip`, `ImageContextChip`).

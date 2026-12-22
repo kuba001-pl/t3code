@@ -40,8 +40,16 @@ pub enum Kind {
     Success,
     #[cfg_attr(not(automation), allow(dead_code))]
     Info,
+    Loading,
     Warning,
     Error,
+}
+
+/// A button under the text (`actionProps`); running it closes the toast.
+#[derive(Clone)]
+pub struct Action {
+    label: SharedString,
+    run: std::rc::Rc<dyn Fn(&mut App)>,
 }
 
 #[derive(Clone)]
@@ -51,7 +59,9 @@ pub struct Toast {
     pub kind: Kind,
     pub title: SharedString,
     pub description: Option<SharedString>,
+    /// Zero keeps the toast until it is dismissed.
     pub timeout: Duration,
+    pub action: Option<Action>,
 }
 
 impl Toast {
@@ -62,7 +72,20 @@ impl Toast {
             title: title.into(),
             description: None,
             timeout: DEFAULT_TIMEOUT,
+            action: None,
         }
+    }
+
+    pub fn action(
+        mut self,
+        label: impl Into<SharedString>,
+        run: impl Fn(&mut App) + 'static,
+    ) -> Self {
+        self.action = Some(Action {
+            label: label.into(),
+            run: std::rc::Rc::new(run),
+        });
+        self
     }
 
     pub fn id(mut self, id: impl Into<SharedString>) -> Self {
@@ -112,6 +135,25 @@ pub fn show(toast: Toast, cx: &mut App) {
         return;
     };
     toasts.update(cx, |toasts, cx| toasts.add(toast, cx));
+}
+
+/// Closes the toast with this id, if it is up.
+pub fn dismiss(id: &str, cx: &mut App) {
+    if let Some(toasts) = cx
+        .try_global::<ToastsGlobal>()
+        .and_then(|global| global.0.upgrade())
+    {
+        toasts.update(cx, |toasts, cx| {
+            let key = toasts
+                .live
+                .iter()
+                .find(|live| !live.leaving && live.toast.id.as_deref() == Some(id))
+                .map(|live| live.key);
+            if let Some(key) = key {
+                toasts.close(key, cx);
+            }
+        });
+    }
 }
 
 impl Toasts {
@@ -167,7 +209,7 @@ impl Toasts {
         let Some(live) = self.live.iter_mut().find(|live| live.key == key) else {
             return;
         };
-        if hovered || live.leaving {
+        if hovered || live.leaving || live.toast.timeout.is_zero() {
             live.timer = None;
             return;
         }
@@ -255,6 +297,7 @@ fn kind_icon(kind: Kind, theme: &Theme) -> Option<(&'static str, Hsla)> {
         Kind::Plain => return None,
         Kind::Success => ("circle-check", theme.success_foreground),
         Kind::Info => ("info", theme.info_foreground),
+        Kind::Loading => ("loader-circle", theme.foreground.opacity(0.8)),
         Kind::Warning => ("triangle-alert", theme.warning),
         Kind::Error => ("circle-alert", theme.destructive),
     })
@@ -344,7 +387,9 @@ impl Render for Toasts {
 fn toast_height(toast: &Toast) -> f32 {
     let lines = 1 + usize::from(toast.description.is_some());
     // `py-3`, the lines with `gap-0.5` between them, and the 1px border.
-    24. + 20. * lines as f32 + 2. * (lines - 1) as f32 + 2.
+    let text = 20. * lines as f32 + 2. * (lines - 1) as f32 + 2.;
+    // With an action: `py-2.5`, and a `gap-2` row of 24px buttons.
+    text + if toast.action.is_some() { 52. } else { 24. }
 }
 
 fn card(
@@ -359,7 +404,9 @@ fn card(
     let close_hover = theme.popover;
     let close_hover_fg = theme.foreground;
     // `copyErrorText`: an error with a description gets a copy button at the end.
-    let copy_text = (toast.kind == Kind::Error)
+    let action = toast.action.clone();
+    // The web leaves the copy button out of the toasts that offer an action here.
+    let copy_text = (toast.kind == Kind::Error && action.is_none())
         .then(|| toast.description.clone())
         .flatten();
     let trailing = copy_text.is_some();
@@ -381,7 +428,13 @@ fn card(
                 .gap(px(6.))
                 .pl(px(14.))
                 .pr(px(if trailing { 24. } else { 14. }))
-                .py_3()
+                .map(|body| {
+                    if action.is_some() {
+                        body.flex_col().items_stretch().gap_2().py(px(10.))
+                    } else {
+                        body.py_3()
+                    }
+                })
                 .when(!content, |body| body.opacity(0.))
                 .child(
                     div()
@@ -418,6 +471,24 @@ fn card(
                                 .child(description)
                         })),
                 )
+                .children(action.map(|action| {
+                    let run = action.run.clone();
+                    div().flex().justify_end().child(
+                        crate::ui::button(
+                            ("toast-action", key),
+                            action.label,
+                            crate::ui::ButtonKind::Primary,
+                            theme,
+                        )
+                        .h(px(24.))
+                        .px(px(8.))
+                        .text_xs()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            run(cx);
+                            this.close(key, cx);
+                        })),
+                    )
+                }))
                 .children(copy_text.map(|text| {
                     div()
                         .id(("toast-copy", key))

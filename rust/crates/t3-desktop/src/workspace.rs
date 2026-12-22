@@ -19,12 +19,18 @@ use crate::right_panel::RightPanel;
 use crate::session::{Connection, RequestThreadExit, Selection, Session, ThreadExit};
 use crate::sidebar::Sidebar;
 use crate::terminal::drawer::{ConfirmClose, TerminalDrawer, ToggleTerminal};
+use crate::thread_details::commit::CommitDialog;
+use crate::thread_details::default_branch::DefaultBranchDialog;
+use crate::thread_details::publish::PublishDialog;
+use crate::thread_details::script_editor::{DeleteScript, ScriptEditor};
+use crate::thread_details::{Placed, Request, ThreadDetails};
 use crate::thread_view::ThreadView;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{
-    CloseRightPanelSurface, NewLocalThread, NewScratchThread, OpenFavoriteEditor, OpenSettings,
-    PinThread, SettleThread, ToggleDiff, TogglePalette, ToggleRightPanel,
-    ToggleRightPanelMaximized, ToggleSidebar, UndoThreadAction,
+    CloseRightPanelSurface, CopyReference, NewLocalThread, NewRightPanelSurface, NewScratchThread,
+    OpenFavoriteEditor, OpenSettings, PinThread, SettleThread, ToggleDiff, TogglePalette,
+    ToggleRightPanel, ToggleRightPanelMaximized, ToggleSidebar, ToggleThreadDetails,
+    UndoThreadAction,
 };
 
 pub struct Workspace {
@@ -47,6 +53,7 @@ pub struct Workspace {
     sidebar_sheet: Option<SidebarSheet>,
     pub right_panel: Entity<RightPanel>,
     device_float: Entity<DeviceFloat>,
+    pub details: Entity<ThreadDetails>,
     pub terminal: Entity<TerminalDrawer>,
     /// Driven by the debug automation hook.
     #[cfg_attr(not(automation), allow(dead_code))]
@@ -114,8 +121,14 @@ impl Workspace {
         cx.set_global(crate::session::SessionHandle(session.clone()));
         let composer = cx.new(|cx| Composer::new(session.clone(), window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(session.clone(), window, cx));
-        let branch_toolbar =
-            cx.new(|cx| crate::branch_toolbar::BranchToolbar::new(session.clone(), window, cx));
+        let branch_toolbar = cx.new(|cx| {
+            crate::branch_toolbar::BranchToolbar::new(
+                session.clone(),
+                composer.downgrade(),
+                window,
+                cx,
+            )
+        });
         composer.update(cx, |composer, _| {
             composer.context_strip = Some(branch_toolbar.clone().into());
         });
@@ -144,6 +157,9 @@ impl Workspace {
                     });
                 }
                 RightPanelEvent::FloatDevice { .. } => {}
+                RightPanelEvent::LinkPullRequest(thread) => {
+                    this.link_pull_request(thread.clone(), window, cx);
+                }
             }
         })
         .detach();
@@ -151,6 +167,8 @@ impl Workspace {
         cx.subscribe(&device_float, |this, _, event: &InsetsChanged, cx| {
             this.thread_view_entity
                 .update(cx, |view, cx| view.set_insets(event.0, cx));
+            this.details
+                .update(cx, |details, cx| details.set_obstacle(event.1, cx));
         })
         .detach();
         cx.subscribe(
@@ -161,6 +179,28 @@ impl Workspace {
                     .update(cx, |float, cx| float.set_composer_height(height, cx));
             },
         )
+        .detach();
+        let details = cx.new(|cx| ThreadDetails::new(session.clone(), branch_toolbar.clone(), cx));
+        let over = details.read(cx).over_toggle.clone();
+        thread_view.update(cx, |view, _| view.over_details_toggle = over);
+        cx.subscribe(&details, |this, _, event: &Placed, cx| {
+            this.device_float
+                .update(cx, |float, cx| float.set_card(event.0, cx));
+        })
+        .detach();
+        cx.observe(&details, |this, details, cx| {
+            let open = details.update(cx, |details, cx| details.is_open(cx));
+            this.thread_view_entity.update(cx, |view, cx| {
+                if view.details_open != open {
+                    view.details_open = open;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.subscribe_in(&details, window, |this, _, event: &Request, window, cx| {
+            this.details_request(event, window, cx);
+        })
         .detach();
         let server_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:3773"));
@@ -249,6 +289,9 @@ impl Workspace {
             window,
             |this, _, _: &crate::session::SelectionChanged, window, cx| {
                 this.close_sidebar_sheet(window, cx);
+                // `useFocusComposerOnThreadOpen`.
+                this.composer
+                    .update(cx, |composer, cx| composer.focus(window, cx));
             },
         )
         .detach();
@@ -293,6 +336,20 @@ impl Workspace {
         cx.subscribe_in(
             &session,
             window,
+            |this, _, event: &crate::session::OpenProjectSettings, window, cx| {
+                this.open_settings("/settings/projects", window, cx);
+                if let Some(settings) = &this.settings {
+                    settings.update(cx, |settings, cx| {
+                        settings.selected_project = Some(event.0.clone());
+                        cx.notify();
+                    });
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
             |this, _, _: &crate::session::OpenUsage, window, cx| this.open_usage(window, cx),
         )
         .detach();
@@ -315,6 +372,17 @@ impl Workspace {
                 session.update(cx, |session, cx| session.select_thread(thread_id, cx));
                 this.right_panel
                     .update(cx, |panel, cx| panel.open_pull_request(&reference, cx));
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &session,
+            |this, session, event: &crate::session::OpenLinkedItems, cx| {
+                let thread_id = event.0.clone();
+                session.update(cx, |session, cx| session.select_thread(thread_id, cx));
+                this.right_panel.update(cx, |panel, cx| {
+                    panel.open(crate::right_panel::Surface::LinkedItems, cx);
+                });
             },
         )
         .detach();
@@ -419,12 +487,53 @@ impl Workspace {
                                 "It is referenced in your text; removing it also removes every reference."
                                     .into(),
                             ),
+                            ..Default::default()
                         },
                         on_confirm: Box::new(move |_, window, cx| {
                             composer.update(cx, |composer, cx| {
                                 composer.drop_attachment(&id, window, cx);
                             });
                         }),
+                    },
+                    window,
+                    cx,
+                );
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &crate::session::rewind::AskRewind, window, cx| {
+                let rewind = |restore_files: bool| {
+                    let (session, target) = (event.session.clone(), event.target.clone());
+                    move |cx: &mut gpui_kit::App| {
+                        session.update(cx, |session, cx| {
+                            session.rewind(target.clone(), restore_files, cx);
+                        });
+                    }
+                };
+                let keep = rewind(false);
+                this.ask(
+                    PendingConfirmArgs {
+                        dialog: crate::dialog::Confirm {
+                            title: "Edit from here?".into(),
+                            description: Some(
+                                "Rewind chat to before this message. Your prompt and attachments return to the composer. “Revert files too” also undoes your own edits."
+                                    .into(),
+                            ),
+                            action: Some(crate::dialog::Action {
+                                label: "Revert and keep changes",
+                                destructive: false,
+                                small: false,
+                            }),
+                            other: Some(crate::dialog::Other {
+                                label: "Revert files too",
+                                disabled: !event.files,
+                                run: std::rc::Rc::new(rewind(true)),
+                            }),
+                        },
+                        on_confirm: Box::new(move |_, _, cx| keep(cx)),
                     },
                     window,
                     cx,
@@ -457,6 +566,7 @@ impl Workspace {
             sidebar_sheet: None,
             right_panel,
             device_float,
+            details,
             terminal,
             branch_toolbar,
             confirm: None,
@@ -579,7 +689,7 @@ impl Workspace {
                 DeviceSetupEvent::Complete => right.open(Surface::Device, cx),
                 // `onDismissSetup`: a surface that cannot show goes with the dialog.
                 DeviceSetupEvent::Close if right.device.read(cx).surface => {
-                    right.close_surface(Surface::Device, cx);
+                    right.close_surfaces(vec![Surface::Device], cx);
                 }
                 DeviceSetupEvent::Close => {}
             });
@@ -696,12 +806,23 @@ impl Workspace {
         cx.notify();
     }
 
+    fn link_pull_request(
+        &mut self,
+        thread: t3_client::t3_protocol::common::ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_thread_dialog(window, cx, |session, window, cx| {
+            crate::linked_items::LinkDialog::new(session, thread, window, cx)
+        });
+    }
+
     fn show_thread_dialog<D: Render + gpui_kit::EventEmitter<crate::dialog::Dismissed>>(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         build: impl FnOnce(Entity<Session>, &mut Window, &mut Context<D>) -> D,
-    ) {
+    ) -> Entity<D> {
         if self.palette.is_some() {
             self.close_palette(false, window, cx);
         }
@@ -720,8 +841,112 @@ impl Workspace {
             },
         )
         .detach();
-        self.thread_dialog = Some(dialog.into());
+        self.thread_dialog = Some(dialog.clone().into());
         cx.notify();
+        dialog
+    }
+
+    /// What the details card asks of the rest of the window.
+    fn details_request(&mut self, event: &Request, window: &mut Window, cx: &mut Context<Self>) {
+        let details = self.details.clone();
+        let folder = self.branch_toolbar.read(cx).folder().map(str::to_owned);
+        match event {
+            Request::Commit => {
+                if let Some(folder) = folder {
+                    self.show_thread_dialog(window, cx, |session, window, cx| {
+                        CommitDialog::new(session, details, folder, window, cx)
+                    });
+                }
+            }
+            Request::Publish => {
+                if let Some(folder) = folder {
+                    self.show_thread_dialog(window, cx, |session, window, cx| {
+                        PublishDialog::new(session, folder, window, cx)
+                    });
+                }
+            }
+            Request::DefaultBranch(pending) => {
+                let pending = pending.clone();
+                self.show_thread_dialog(window, cx, |_, window, cx| {
+                    DefaultBranchDialog::new(details, pending, window, cx)
+                });
+            }
+            Request::Diff => self.right_panel.update(cx, RightPanel::toggle_diff),
+            Request::Script(script) => self.edit_script(script.as_ref(), window, cx),
+            Request::RunScript(script) => self
+                .terminal
+                .update(cx, |drawer, cx| drawer.run_script(script, window, cx)),
+            Request::Merge(merge) => {
+                let method = merge.method.as_deref().unwrap_or("merge");
+                let dialog = crate::dialog::Confirm {
+                    title: format!("Merge {}?", merge.terms.long).into(),
+                    description: Some(
+                        format!("This merges #{} using {method}.", merge.reference.number).into(),
+                    ),
+                    action: Some(crate::dialog::Action {
+                        label: "Merge",
+                        destructive: false,
+                        small: true,
+                    }),
+                    ..Default::default()
+                };
+                let merge = merge.clone();
+                let on_confirm: Box<ConfirmAction> = Box::new(move |this, _, cx| {
+                    this.details
+                        .update(cx, |details, cx| details.merge(&merge, cx));
+                });
+                self.ask(PendingConfirmArgs { dialog, on_confirm }, window, cx);
+            }
+            Request::OpenPr(reference) => self
+                .right_panel
+                .update(cx, |panel, cx| panel.open_pull_request(reference, cx)),
+            Request::Issue(issue) if self.session.read(cx).supports("issues") => self
+                .right_panel
+                .update(cx, |panel, cx| panel.open_issue(issue, cx)),
+            Request::Issue(issue) => cx.open_url(issue["url"].as_str().unwrap_or_default()),
+            Request::Compose(task) => self
+                .composer
+                .update(cx, |composer, cx| composer.append_task(task, window, cx)),
+        }
+    }
+
+    fn edit_script(
+        &mut self,
+        script: Option<&serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.session.read(cx).current_project(cx) else {
+            return;
+        };
+        let editor = self.show_thread_dialog(window, cx, |session, window, cx| {
+            ScriptEditor::new(session, project, script, window, cx)
+        });
+        cx.subscribe_in(
+            &editor,
+            window,
+            |this, editor, event: &DeleteScript, window, cx| {
+                let (editor, project, id) =
+                    (editor.clone(), event.project.clone(), event.id.clone());
+                let dialog = crate::dialog::Confirm {
+                    title: format!("Delete action \"{}\"?", event.name).into(),
+                    description: Some("This action cannot be undone.".into()),
+                    action: Some(crate::dialog::Action {
+                        label: "Delete action",
+                        destructive: true,
+                        small: false,
+                    }),
+                    ..Default::default()
+                };
+                let on_confirm: Box<ConfirmAction> = Box::new(move |this, _, cx| {
+                    editor.update(cx, |_, cx| cx.emit(crate::dialog::Dismissed));
+                    this.session
+                        .update(cx, |session, cx| session.delete_script(&project, &id, cx));
+                });
+                this.ask(PendingConfirmArgs { dialog, on_confirm }, window, cx);
+            },
+        )
+        .detach();
     }
 
     fn exit_threads(
@@ -794,6 +1019,7 @@ impl Workspace {
                 dialog: crate::dialog::Confirm {
                     title: title.into(),
                     description: description.map(Into::into),
+                    ..Default::default()
                 },
                 on_confirm: Box::new(move |this, _, cx| run(this, cx)),
             },
@@ -853,6 +1079,7 @@ impl Workspace {
                             dialog: crate::dialog::Confirm {
                                 title: title.clone(),
                                 description: Some(description.clone()),
+                                ..Default::default()
                             },
                             on_confirm: Box::new(move |this, _, cx| {
                                 if let Some(settings) = this.settings.clone() {
@@ -942,7 +1169,8 @@ impl Workspace {
             return;
         }
         self.palette_return = window.focused(cx);
-        let palette = cx.new(|cx| Palette::new(self.session.clone(), window, cx));
+        let copy = self.right_panel.read(cx).copy_target(cx);
+        let palette = cx.new(|cx| Palette::new(self.session.clone(), copy, window, cx));
         self._palette_events = Some(cx.subscribe_in(
             &palette,
             window,
@@ -953,6 +1181,14 @@ impl Workspace {
                 PaletteEvent::OpenSettings(path) => {
                     this.close_palette(false, window, cx);
                     this.open_settings(path, window, cx);
+                }
+                PaletteEvent::OpenPanel(surface) => {
+                    this.close_palette(false, window, cx);
+                    this.right_panel
+                        .update(cx, |panel, cx| panel.open(surface.clone(), cx));
+                }
+                PaletteEvent::LinkPullRequest(thread) => {
+                    this.link_pull_request(thread.clone(), window, cx);
                 }
             },
         ));
@@ -1335,6 +1571,7 @@ impl Workspace {
                             dialog: crate::dialog::Confirm {
                                 title: title.clone(),
                                 description: Some(description.clone()),
+                                ..Default::default()
                             },
                             on_confirm: Box::new(move |this, window, cx| {
                                 if let Some(view) = this.workflows.clone() {
@@ -1741,8 +1978,23 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CloseRightPanelSurface, _, cx| {
                 this.right_panel.update(cx, RightPanel::close_active);
             }))
+            .on_action(cx.listener(|this, _: &NewRightPanelSurface, window, cx| {
+                this.right_panel.update(cx, |panel, cx| {
+                    if panel.is_open(cx) && !panel.modal_open {
+                        panel.open_add_menu(window, cx);
+                    }
+                });
+            }))
             .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
                 this.toggle_terminal(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleThreadDetails, window, cx| {
+                this.details
+                    .update(cx, |details, cx| details.toggle(window, cx));
+            }))
+            .on_action(cx.listener(|this, script: &crate::RunScript, _, cx| {
+                this.details
+                    .update(cx, |details, cx| details.run_script_id(&script.0, cx));
             }))
             .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
                 this.toggle_palette(window, cx);
@@ -1756,6 +2008,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewLocalThread, window, cx| {
                 this.new_local_thread(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &crate::OpenUsage, window, cx| {
+                this.open_usage(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewScratchThread, window, cx| {
                 this.new_scratch_thread(window, cx);
             }))
@@ -1765,6 +2020,14 @@ impl Render for Workspace {
                         session.settle(id, cx);
                     }
                 });
+            }))
+            .on_action(cx.listener(|this, _: &CopyReference, window, cx| {
+                if let Some(target) = this.right_panel.read(cx).copy_target(cx) {
+                    if this.palette.is_some() {
+                        this.close_palette(false, window, cx);
+                    }
+                    target.copy(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &PinThread, _, cx| {
                 this.session.update(cx, |session, cx| {
@@ -1860,6 +2123,7 @@ impl Render for Workspace {
                                                     .bottom_0()
                                                     .left_0()
                                                     .right_0()
+                                                    .child(self.details.clone())
                                                     .child(self.device_float.clone()),
                                             ),
                                     )
@@ -1916,9 +2180,19 @@ impl Render for Workspace {
         .child(self.toasts.clone())
         // Painted last: closes the automation frame log's timing of this frame.
         .child(
-            gpui_kit::canvas(|_, _, _| {}, |_, _, _, _| crate::frames::frame_painted())
-                .absolute()
-                .size_0(),
+            gpui_kit::canvas(
+                |_, _, _| {},
+                |_, _, window, _| {
+                    crate::frames::frame_painted();
+                    window.on_mouse_event(|_: &gpui_kit::MouseDownEvent, phase, _, _| {
+                        if phase.capture() {
+                            crate::ui::pressed();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0(),
         )
     }
 }
@@ -1952,6 +2226,7 @@ fn terminal_close_dialog(labels: &[String]) -> crate::dialog::Confirm {
         return crate::dialog::Confirm {
             title: format!("Close terminal \"{label}\"?").into(),
             description: Some("This stops the running process and clears its history.".into()),
+            ..Default::default()
         };
     }
     let names = labels
@@ -1965,5 +2240,6 @@ fn terminal_close_dialog(labels: &[String]) -> crate::dialog::Confirm {
             format!("This stops their running processes and clears their histories: {names}.")
                 .into(),
         ),
+        ..Default::default()
     }
 }

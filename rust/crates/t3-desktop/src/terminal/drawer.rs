@@ -46,6 +46,8 @@ const DEFAULT_HEIGHT: f32 = 280.;
 const MIN_HEIGHT: f32 = 180.;
 /// `MAX_TERMINALS_PER_GROUP`.
 const MAX_PER_GROUP: usize = 4;
+/// `SCRIPT_TERMINAL_COLS` and `SCRIPT_TERMINAL_ROWS`.
+const SCRIPT_SIZE: (u32, u32) = (120, 30);
 /// Where the drawer state is saved (`t3code:terminal-state:v1`).
 const STATE_KEY: &str = "terminalState";
 /// base-ui's `openOnHover` delay for the action buttons' popovers.
@@ -404,12 +406,33 @@ fn terminal_number(terminal_id: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
+/// Where a shell starts (`TerminalLaunchLocation`) and the environment it gets.
+pub struct Launch {
+    pub cwd: String,
+    pub worktree: Option<String>,
+    project_root: Option<String>,
+}
+
+impl Launch {
+    /// `projectScriptRuntimeEnv`.
+    pub fn env(&self) -> Value {
+        let mut env = Map::new();
+        if let Some(root) = &self.project_root {
+            env.insert("T3CODE_PROJECT_ROOT".into(), json!(root));
+        }
+        if let Some(worktree) = &self.worktree {
+            env.insert("T3CODE_WORKTREE_PATH".into(), json!(worktree));
+        }
+        Value::Object(env)
+    }
+}
+
 /// What a confirmed close stops.
 #[derive(Clone, Debug)]
 pub enum CloseTarget {
     Terminal(String),
-    /// A whole right-panel Terminal tab.
-    Surface(SharedString),
+    /// Whole right-panel Terminal tabs.
+    Surfaces(Vec<SharedString>),
 }
 
 /// Asks the workspace to confirm a destructive close (`confirmTerminalClose`).
@@ -423,6 +446,8 @@ pub struct ConfirmClose {
 pub enum PanelChange {
     Opened(SharedString),
     Emptied(SharedString),
+    /// The tabs of a [`TerminalDrawer::request_close_surfaces`] may go.
+    Confirmed,
 }
 
 /// "Add to chat" on a terminal selection (`TerminalContextSelection`).
@@ -785,14 +810,14 @@ impl TerminalDrawer {
         }
     }
 
-    /// The cwd and worktree a new terminal starts in: the thread's worktree, else its project.
-    fn launch_location(&self, cx: &App) -> Option<(String, Option<String>)> {
+    /// Where a new terminal starts: the thread's worktree, else its project.
+    fn launch_location(&self, cx: &App) -> Option<Launch> {
         let session = self.session.read(cx);
         let thread_id = self.thread_id(cx)?;
         let shell = session.shell.threads.get(&thread_id);
         let (worktree, project) = match (shell, &session.selection) {
             (Some(thread), _) => (thread.worktree_path.clone(), Some(&thread.project_id)),
-            (None, Selection::Draft(project)) => (
+            (None, Selection::Draft { project, .. }) => (
                 match &session.draft_workspace {
                     WorkspaceStrategy::ExistingWorktree { worktree_path, .. } => {
                         Some(worktree_path.clone())
@@ -804,8 +829,11 @@ impl TerminalDrawer {
             _ => (None, None),
         };
         let project_root = project.and_then(|project| session.project_root(project));
-        let cwd = worktree.clone().or(project_root)?;
-        Some((cwd, worktree))
+        Some(Launch {
+            cwd: worktree.clone().or_else(|| project_root.clone())?,
+            worktree,
+            project_root,
+        })
     }
 
     /// `allocateTerminalId`: the lowest `term-N` no drawer tab, panel tab or server terminal of
@@ -925,6 +953,90 @@ impl TerminalDrawer {
         }
         cx.notify();
         self.focus_owner_active(window, cx);
+    }
+
+    /// Runs a project script in the drawer (`runProjectScript`): in an idle terminal, the active
+    /// one first, or in a new one.
+    pub fn run_script(&mut self, script: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(thread), Some(launch)) = (self.thread_id(cx), self.launch_location(cx)) else {
+            return;
+        };
+        let stop_on_settle = script["stopOnSettle"] == true;
+        let reused = self.idle_terminal(&thread).filter(|_| !stop_on_settle);
+        let id = reused.clone().unwrap_or_else(|| self.allocate_id(&thread));
+        self.unsuppress(&thread, &id);
+        let state = self.threads.entry(thread.clone()).or_default();
+        if state.contains(&id) {
+            state.active = id.clone();
+            state.open = true;
+        } else {
+            state.add_group(id.clone());
+        }
+        let mut input = json!({
+            "threadId": thread,
+            "terminalId": id,
+            "cwd": launch.cwd,
+            "env": launch.env(),
+            "stopOnSettle": stop_on_settle,
+        });
+        if let Some(worktree) = &launch.worktree {
+            input["worktreePath"] = json!(worktree);
+        }
+        if reused.is_none() {
+            input["cols"] = json!(SCRIPT_SIZE.0);
+            input["rows"] = json!(SCRIPT_SIZE.1);
+        }
+        // The leading space keeps the command out of the shell's history.
+        let command = script["command"].as_str().unwrap_or_default();
+        let write = json!({"threadId": thread, "terminalId": id, "data": format!(" {command}\r")});
+        self.session.update(cx, |session, cx| {
+            session.rpc("terminal.open", input, cx, move |session, result, cx| {
+                if let Err(error) = result {
+                    session.notice = Some(error.into());
+                    return;
+                }
+                session.rpc("terminal.write", write, cx, |session, result, _| {
+                    if let Err(error) = result {
+                        session.notice = Some(error.into());
+                    }
+                });
+            });
+        });
+        self.persist(cx);
+        cx.notify();
+        self.focus_active(window, cx);
+    }
+
+    /// `findReusableProjectScriptTerminal`: right-panel shells and the setup script's are not
+    /// the drawer's to reuse.
+    fn idle_terminal(&self, thread: &str) -> Option<String> {
+        let panel = self.panel_ids(thread);
+        let suppressed = self.suppressed.get(thread);
+        let idle = |id: &str| {
+            let summary = self.metadata.get(&(thread.to_owned(), id.to_owned()));
+            terminal_number(id).is_some()
+                && !panel.contains(id)
+                && !suppressed.is_some_and(|ids| ids.contains(id))
+                && !summary.is_some_and(|summary| summary.running_subprocess)
+        };
+        let state = self.threads.get(thread);
+        if let Some(state) = state.filter(|state| state.contains(&state.active))
+            && idle(&state.active)
+        {
+            return Some(state.active.clone());
+        }
+        let drawer = state.into_iter().flat_map(ThreadTerminals::ids);
+        let mut listed: Vec<(&String, u64)> = self
+            .metadata
+            .iter()
+            .filter(|((other, _), _)| other == thread)
+            .map(|((_, id), summary)| (id, summary.seq))
+            .collect();
+        listed.sort_by_key(|(_, seq)| *seq);
+        drawer
+            .chain(listed.into_iter().map(|(id, _)| id))
+            .find(|id| idle(id))
+            .cloned()
     }
 
     /// Opens a right-panel Terminal tab with a new shell (the launcher's Terminal row).
@@ -1079,29 +1191,38 @@ impl TerminalDrawer {
         });
     }
 
-    /// Closing a panel Terminal tab: every terminal in it, the active one named first
-    /// (`useRightPanelSurfaceClose`).
-    pub fn request_close_surface(&mut self, surface: &str, cx: &mut Context<Self>) {
+    /// The terminals in panel Terminal tabs. A tab closed alone names its active one first.
+    pub fn panel_labels(&self, surfaces: &[SharedString], cx: &App) -> Vec<String> {
         let Some(thread_id) = self.thread_id(cx) else {
-            return;
+            return Vec::new();
         };
-        let Some(panel) = self.panel(surface, cx) else {
-            cx.emit(PanelChange::Emptied(surface.to_owned().into()));
-            return;
-        };
-        let mut labels = vec![self.label(&thread_id, &panel.active)];
-        labels.extend(
-            panel
-                .terminals
-                .iter()
-                .filter(|id| **id != panel.active)
-                .map(|id| self.label(&thread_id, id)),
-        );
-        cx.emit(ConfirmClose {
-            labels,
-            thread_id,
-            target: CloseTarget::Surface(surface.to_owned().into()),
-        });
+        let panels = surfaces
+            .iter()
+            .filter_map(|surface| self.panel(surface, cx));
+        let mut ids: Vec<(bool, &String)> = panels
+            .flat_map(|panel| panel.terminals.iter().map(|id| (*id == panel.active, id)))
+            .collect();
+        if surfaces.len() == 1 {
+            ids.sort_by_key(|(active, _)| !active);
+        }
+        ids.into_iter()
+            .map(|(_, id)| self.label(&thread_id, id))
+            .collect()
+    }
+
+    pub fn request_close_surfaces(
+        &mut self,
+        surfaces: Vec<SharedString>,
+        labels: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(thread_id) = self.thread_id(cx) {
+            cx.emit(ConfirmClose {
+                labels,
+                thread_id,
+                target: CloseTarget::Surfaces(surfaces),
+            });
+        }
     }
 
     /// Runs a confirmed close.
@@ -1114,13 +1235,16 @@ impl TerminalDrawer {
     ) {
         match target {
             CloseTarget::Terminal(terminal_id) => self.close(thread_id, terminal_id, window, cx),
-            CloseTarget::Surface(surface) => {
-                let terminals = self
+            CloseTarget::Surfaces(surfaces) => {
+                cx.emit(PanelChange::Confirmed);
+                let terminals: Vec<String> = self
                     .panels
                     .get(thread_id)
-                    .and_then(|panels| panels.iter().find(|panel| panel.id == *surface))
-                    .map(|panel| panel.terminals.clone())
-                    .unwrap_or_default();
+                    .into_iter()
+                    .flatten()
+                    .filter(|panel| surfaces.contains(&panel.id))
+                    .flat_map(|panel| panel.terminals.clone())
+                    .collect();
                 for terminal_id in terminals {
                     self.close(thread_id, &terminal_id, window, cx);
                 }
@@ -1316,12 +1440,12 @@ impl TerminalDrawer {
             return Some(pane.clone());
         }
         let client = self.session.read(cx).client().cloned()?;
-        let (cwd, worktree) = self.launch_location(cx)?;
+        let launch = self.launch_location(cx)?;
         let key = TerminalKey {
             thread_id: thread_id.to_owned(),
             terminal_id: terminal_id.to_owned(),
         };
-        let pane = cx.new(|cx| TerminalPane::new(client, key, cwd, worktree, cx));
+        let pane = cx.new(|cx| TerminalPane::new(client, key, launch, cx));
         let ended = cx.subscribe_in(&pane, window, |_, pane, _: &PaneEnded, window, cx| {
             // The shell exited: the tab goes on the next tick, which also tells the server.
             let key = pane.read(cx).key.clone();

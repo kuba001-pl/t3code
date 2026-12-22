@@ -7,6 +7,7 @@
 //! a file reads when it is shown.
 
 pub mod model;
+pub mod table;
 pub(crate) mod view;
 
 pub use view::{CODE_SIZE, CodeGutter, LINE_HEIGHT};
@@ -167,6 +168,8 @@ pub struct FilesPanel {
     /// The code's sideways scroll when it does not wrap.
     pub scroll_x: f32,
     pub wrap_override: Option<bool>,
+    /// The shown text as a table, for the text it was made from.
+    pub table: Option<(Arc<Text>, Entity<table::TablePreview>)>,
     /// The editor's caret line (1-based), drawn as the current line.
     pub active_line: usize,
     pub code: ListState,
@@ -250,6 +253,7 @@ impl FilesPanel {
             image_viewport: Rc::default(),
             scroll_x: 0.,
             wrap_override: None,
+            table: None,
             active_line: 1,
             code: ListState::new(0, ListAlignment::Top, px(800.)),
             tree_scroll: UniformListScrollHandle::new(),
@@ -277,7 +281,7 @@ impl FilesPanel {
                 let thread = session.shell.threads.get(id)?;
                 (thread.worktree_path.clone(), thread.project_id.clone())
             }
-            Selection::Draft(project) => (None, project.clone()),
+            Selection::Draft { project, .. } => (None, project.clone()),
             Selection::None => return None,
         };
         let name = session
@@ -1221,7 +1225,7 @@ impl FilesPanel {
                     .find(|action| Some(&action["editor:".len()..]) == editor.as_str())?;
                 Some(Item::new(
                     *action,
-                    view::editor_label(&action["editor:".len()..]),
+                    crate::editors::label(&action["editor:".len()..]),
                 ))
             })
             .collect();
@@ -1305,7 +1309,7 @@ impl FilesPanel {
             editor if editor.starts_with("editor:") => {
                 if let Some(absolute) = self.absolute(&row.path) {
                     let editor = &editor["editor:".len()..];
-                    let title = format!("Could not open in {}", view::editor_label(editor));
+                    let title = format!("Could not open in {}", crate::editors::label(editor));
                     let payload = serde_json::json!({ "cwd": absolute, "editor": editor });
                     self.session.update(cx, |session, cx| {
                         session.rpc("shell.openInEditor", payload, cx, move |_, result, cx| {
