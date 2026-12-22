@@ -267,6 +267,8 @@ impl Focusable for RightPanel {
 pub enum RightPanelEvent {
     /// Float a device over a thread's chat.
     FloatDevice { thread: String, device: Device },
+    /// Open "Set up devices".
+    SetupDevices,
 }
 
 impl gpui_kit::EventEmitter<RightPanelEvent> for RightPanel {}
@@ -333,6 +335,10 @@ impl RightPanel {
                     }
                     state.active = Some(Surface::Device);
                     state.open = true;
+                }
+                DevicePanelEvent::NeedsSetup => {
+                    cx.emit(RightPanelEvent::SetupDevices);
+                    return;
                 }
                 DevicePanelEvent::Closed(thread) => {
                     this.threads
@@ -715,6 +721,10 @@ impl RightPanel {
         match launch {
             Launch::Files => self.open(Surface::Files, cx),
             Launch::Diff => self.open(Surface::Diff, cx),
+            // `addDeviceSurface`.
+            Launch::Device if self.device.read(cx).needs_setup(cx) => {
+                cx.emit(RightPanelEvent::SetupDevices);
+            }
             Launch::Device => self.open(Surface::Device, cx),
             // `addTerminalSurface`: the drawer starts the shell and reports the new tab.
             Launch::Terminal => self

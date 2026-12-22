@@ -16,6 +16,7 @@ mod custom_snooze;
 mod device_float;
 mod device_panel;
 mod device_phone;
+mod device_setup;
 mod device_stream;
 mod device_video;
 mod dialog;

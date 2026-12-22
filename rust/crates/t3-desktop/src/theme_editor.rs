@@ -19,7 +19,7 @@ use gpui_kit::{
 use serde_json::Value;
 
 use crate::assets::MONO_FONT;
-use crate::settings::widgets::{fade, field, ghost_button, shadow_xs, switch};
+use crate::settings::widgets::{fade, field, focus_ring, ghost_button, shadow_xs, switch};
 use crate::settings::{hex_to_hsv, hsv_to_hex};
 use crate::theme::{Appearance, RADIUS, RADIUS_XL, Theme};
 use crate::theme_palette::{self as palette, Colors};
@@ -884,7 +884,7 @@ impl ThemeEditor {
                     .font_family(MONO_FONT)
                     .text_xs()
                     .px(px(9.))
-                    .when(focused, |field| field.border_color(theme.ring))
+                    .when(focused, |field| focus_ring(field, theme))
                     .when(invalid, |field| {
                         field.border_color(theme.destructive.opacity(0.64))
                     })
@@ -1419,7 +1419,7 @@ impl ThemeEditor {
                 .h(px(24.))
                 .px(px(10.))
                 .rounded(px(6.))
-                .text_xs()
+                .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if on {
                     theme.foreground
@@ -1463,6 +1463,7 @@ impl ThemeEditor {
                     block.child(
                         div()
                             .text_xs()
+                            .line_height(px(16.))
                             .text_color(theme.muted_foreground)
                             .child("Two colors, rest derived"),
                     )
@@ -1519,7 +1520,7 @@ impl ThemeEditor {
                     .child(row(
                         title("Theme name").into_any_element(),
                         field(theme, None)
-                            .when(name_focused, |field| field.border_color(theme.ring))
+                            .when(name_focused, |field| focus_ring(field, theme))
                             .child(
                                 div().flex_1().min_w_0().child(
                                     Input::new(&self.name)
@@ -1700,7 +1701,8 @@ impl Render for ThemeEditor {
             .rounded(RADIUS_XL)
             .border_1()
             .border_color(border)
-            .bg(theme.popover)
+            // `dialog-glass`.
+            .bg(theme.background)
             .shadow(vec![gpui_kit::BoxShadow {
                 color: gpui_kit::black().opacity(0.65),
                 offset: gpui_kit::point(px(0.), px(24.)),

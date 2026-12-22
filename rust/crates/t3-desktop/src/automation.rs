@@ -519,6 +519,14 @@ fn run(
                 workspace.open_theme_add(window, cx);
             }
         }
+        // `device-setup [<verb>]`: opens Set up devices, then drives it (`DeviceSetup::automate`).
+        "device-setup" => {
+            if let Some(dialog) = workspace.device_setup.clone() {
+                dialog.update(cx, |dialog, cx| dialog.automate(rest, cx));
+            } else {
+                workspace.open_device_setup(window, cx);
+            }
+        }
         // `guest-share [create]`: opens Share with guest for the open thread, then drives it.
         "guest-share" => {
             if let Some(dialog) = workspace.guest_share.clone() {

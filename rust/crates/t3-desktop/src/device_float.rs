@@ -439,7 +439,9 @@ impl DeviceFloat {
         })
         .detach();
         cx.subscribe(&right_panel, |this, _, event: &RightPanelEvent, cx| {
-            let RightPanelEvent::FloatDevice { thread, device } = event;
+            let RightPanelEvent::FloatDevice { thread, device } = event else {
+                return;
+            };
             this.open(thread.clone(), device.clone(), cx);
         })
         .detach();

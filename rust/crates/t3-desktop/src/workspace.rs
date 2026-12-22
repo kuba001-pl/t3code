@@ -80,6 +80,7 @@ pub struct Workspace {
     pub theme_editor: Option<Entity<crate::theme_editor::ThemeEditor>>,
     pub guest_share: Option<Entity<crate::guest_share::GuestShareDialog>>,
     pub theme_add: Option<Entity<crate::theme_add::ThemeAdd>>,
+    pub device_setup: Option<Entity<crate::device_setup::DeviceSetup>>,
     /// The sidebar was open when Workflows collapsed it.
     sidebar_before_workflows: bool,
     /// The first-run Welcome page (`/welcome`), over the whole window while it shows.
@@ -123,6 +124,12 @@ impl Workspace {
                 }
             });
             cx.notify();
+        })
+        .detach();
+        cx.subscribe_in(&right_panel, window, |this, _, event, window, cx| {
+            if matches!(event, crate::right_panel::RightPanelEvent::SetupDevices) {
+                this.open_device_setup(window, cx);
+            }
         })
         .detach();
         let device_float = cx.new(|cx| DeviceFloat::new(session.clone(), right_panel.clone(), cx));
@@ -365,6 +372,7 @@ impl Workspace {
             _custom_snooze_events: None,
             guest_share: None,
             theme_add: None,
+            device_setup: None,
             theme_editor: None,
             issues: None,
             pull_requests: None,
@@ -442,6 +450,38 @@ impl Workspace {
         )
         .detach();
         self.theme_editor = Some(editor);
+        cx.notify();
+    }
+
+    /// Opens "Set up devices"; finishing it opens the Device panel.
+    pub fn open_device_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::device_setup::{DeviceSetup, DeviceSetupEvent};
+        use crate::right_panel::Surface;
+        if self.device_setup.is_some() {
+            return;
+        }
+        let restore = window.focused(cx);
+        let panel = self.right_panel.read(cx).device.clone();
+        let session = self.session.clone();
+        let dialog = cx.new(|cx| DeviceSetup::new(session, panel.clone(), window, cx));
+        cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| {
+            this.device_setup = None;
+            panel.update(cx, |panel, cx| panel.set_setup(false, cx));
+            this.right_panel.update(cx, |right, cx| match event {
+                DeviceSetupEvent::Complete => right.open(Surface::Device, cx),
+                // `onDismissSetup`: a surface that cannot show goes with the dialog.
+                DeviceSetupEvent::Close if right.device.read(cx).surface => {
+                    right.close_surface(Surface::Device, cx);
+                }
+                DeviceSetupEvent::Close => {}
+            });
+            if let Some(handle) = &restore {
+                window.focus(handle, cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        self.device_setup = Some(dialog);
         cx.notify();
     }
 
@@ -1581,6 +1621,7 @@ impl Render for Workspace {
         .children(self.custom_snooze.clone())
         .children(self.guest_share.clone())
         .children(self.theme_add.clone())
+        .children(self.device_setup.clone())
         .children(self.confirm_dialog(cx))
         .child(self.toasts.clone())
         // Painted last: closes the automation frame log's timing of this frame.

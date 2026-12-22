@@ -44,6 +44,8 @@ pub enum DevicePanelEvent {
     Reveal(String),
     /// The shown device was closed or powered off: its tab goes (`closeSurface`).
     Closed(String),
+    /// The surface is open but devices are off: "Set up devices" takes its place.
+    NeedsSetup,
 }
 
 impl gpui_kit::EventEmitter<DevicePanelEvent> for DevicePanel {}
@@ -53,6 +55,8 @@ impl gpui_kit::EventEmitter<DevicePanelEvent> for DevicePanel {}
 pub struct PlatformAvailability {
     pub platform: String,
     pub available: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -64,6 +68,8 @@ pub struct Host {
     pub label: String,
     #[serde(default)]
     pub platforms: Vec<PlatformAvailability>,
+    #[serde(default)]
+    pub agent_device_installed: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -90,7 +96,7 @@ pub struct DeviceSession {
     pub device_id: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceState {
     pub host_status: String,
@@ -106,6 +112,10 @@ pub struct DeviceState {
     pub booting_devices: Vec<Device>,
     #[serde(default)]
     pub host_statuses: HashMap<String, Value>,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default)]
+    pub agent_access_enabled: bool,
 }
 
 /// The rail's open menu.
@@ -159,6 +169,8 @@ pub struct DevicePanel {
     view_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The stream's status and input state when the panel last re-rendered for them.
     stream_seen: Option<(Status, bool)>,
+    /// "Set up devices" is open and reads the state.
+    setup: bool,
     /// A device floats over some thread's chat.
     pub floating: bool,
     /// The device shown in the 3D view; the others show flat (`DeviceStreamView`'s presentation).
@@ -288,6 +300,7 @@ impl DevicePanel {
             focus: cx.focus_handle(),
             view_bounds: Rc::new(Cell::new(Bounds::default())),
             stream_seen: None,
+            setup: false,
             floating: false,
             phone_view: None,
             phone: None,
@@ -359,7 +372,22 @@ impl DevicePanel {
         let session = self.session.read(cx);
         let on = |key: &str| session.server_settings[key] == Value::Bool(true);
         session.client().is_some()
-            && (self.floating || on("enableDeviceSupport") && on("enableAgentDeviceAccess"))
+            && (self.setup
+                || self.floating
+                || on("enableDeviceSupport") && on("enableAgentDeviceAccess"))
+    }
+
+    pub fn set_setup(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.setup = open;
+        self.sync(cx);
+    }
+
+    pub fn state(&self) -> Option<&DeviceState> {
+        self.state.as_ref()
+    }
+
+    pub fn needs_setup(&self, cx: &App) -> bool {
+        crate::device_setup::needed(self.state(), &self.session.read(cx).server_settings)
     }
 
     pub fn set_floating(&mut self, floating: bool, cx: &mut Context<Self>) {
@@ -418,6 +446,9 @@ impl DevicePanel {
                             Ok(StreamEvent::Item(state)) => {
                                 this.show_agent_opened(&state, cx);
                                 this.state = Some(state);
+                                if this.visible && this.surface && this.needs_setup(cx) {
+                                    cx.emit(DevicePanelEvent::NeedsSetup);
+                                }
                                 this.load_error = None;
                             }
                             Ok(StreamEvent::Resubscribed) => {}
@@ -2729,7 +2760,8 @@ impl Render for DevicePanel {
         self.prepare_tools(window, cx);
         let theme = theme(cx).clone();
         let active = self.active_device(cx);
-        if !self.surface {
+        let blocked = self.state.is_some() && self.needs_setup(cx);
+        if !self.surface || blocked {
             return div().into_any_element();
         }
         let mut root = div()

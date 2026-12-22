@@ -102,7 +102,7 @@ pub fn card(
                     SharedString::from(format!("{id}-close")),
                     Some("x"),
                     None,
-                    28.,
+                    32.,
                     theme,
                 )
                 .on_click(cx.listener(|this, _, _, cx| close(this, cx))),
@@ -181,16 +181,16 @@ pub fn header(
         .into_any_element()
 }
 
-pub type OnStep = std::rc::Rc<dyn Fn(&mut SettingsView, usize, &mut Context<SettingsView>)>;
+pub type OnStep<T = SettingsView> = std::rc::Rc<dyn Fn(&mut T, usize, &mut Context<T>)>;
 
 /// `WizardSteps`: numbered steps, the current one raised; earlier ones checked.
-pub fn steps(
+pub fn steps<T: 'static>(
     id: &str,
     labels: &[&str],
     current: usize,
-    on_step: Option<OnStep>,
+    on_step: Option<OnStep<T>>,
     theme: &Theme,
-    cx: &mut Context<SettingsView>,
+    cx: &mut Context<T>,
 ) -> AnyElement {
     let dark = theme.is_dark();
     let ring = if dark {
@@ -282,6 +282,7 @@ pub fn steps(
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .text_sm()
+                        .line_height(px(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if active {
                             theme.foreground

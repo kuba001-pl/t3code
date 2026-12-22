@@ -1,7 +1,7 @@
 //! Settings (`routes/_chat.settings*.tsx`): the `AppRouteModal` over the app, its section
 //! navigation with search (`SettingsSidebarNav`), the breadcrumb header and the pages.
 
-mod pages;
+pub mod pages;
 pub use pages::appearance::set_halves;
 pub use pages::color_picker::{hex_to_hsv, hsv_to_hex};
 pub use pages::diagnostics::{bytes as bytes_text, tracked};
