@@ -103,6 +103,13 @@ pub fn now_ms() -> i64 {
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
+/// The wait until the clock's next multiple of `every` milliseconds. Views that count on the clock
+/// repaint together, in one frame.
+pub fn until_next(every: i64) -> std::time::Duration {
+    let wait = every - now_ms().rem_euclid(every);
+    std::time::Duration::from_millis(wait as u64 + 1)
+}
+
 /// `formatDuration` (`packages/shared/src/orchestrationTimingCopy.ts`).
 pub fn format_duration(seconds: f64) -> String {
     if seconds < 1. {

@@ -2084,7 +2084,8 @@ impl Render for Composer {
         self.sync_question(window, cx);
         self.typed_answer(cx);
         let question = self.active_question(cx);
-        let placeholder = if let Some((_, questions, index)) = &question {
+        let mut dictation = !self.pending_approval(cx);
+        let placeholder = if let Some((request_id, questions, index)) = &question {
             let active = &questions[*index];
             let has_options = !active.options.is_empty();
             let chosen = self
@@ -2097,6 +2098,7 @@ impl Render for Composer {
                 .get("allowCustomAnswer")
                 .and_then(serde_json::Value::as_bool)
                 != Some(false);
+            dictation = typed_allowed && !self.session.read(cx).responding.contains(request_id);
             match (has_options, chosen, typed_allowed) {
                 (false, _, _) => QUESTION_PLACEHOLDER,
                 (true, false, _) | (true, true, false) => CHOOSE_PLACEHOLDER,
@@ -2152,6 +2154,9 @@ impl Render for Composer {
                 "Next"
             };
             let hover = theme.primary_hover;
+            // `disabled:opacity-64` fades the pill as one picture.
+            let surface = mix(theme.card, theme.background, 0.8);
+            let faded = |color: gpui_kit::Hsla| surface.blend(color.opacity(0.64));
             div()
                 .id("submit-answer")
                 .flex()
@@ -2162,13 +2167,17 @@ impl Render for Composer {
                 .rounded_full()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
-                .bg(theme.primary)
-                .text_color(theme.primary_foreground)
-                .when_else(
-                    ready,
-                    |pill| pill.cursor_pointer().hover(move |style| style.bg(hover)),
-                    |pill| pill.opacity(0.5),
-                )
+                .map(|pill| {
+                    if ready {
+                        pill.bg(theme.primary)
+                            .text_color(theme.primary_foreground)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                    } else {
+                        pill.bg(faded(theme.primary))
+                            .text_color(faded(theme.primary_foreground))
+                    }
+                })
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                 .child(label)
                 .into_any_element()
@@ -2209,17 +2218,18 @@ impl Render for Composer {
                 div()
                     .id("previous-question")
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .h(px(28.))
-                    .px_3()
-                    .mr_2()
+                    .justify_center()
+                    .size(px(28.))
+                    .mr(px(6.))
                     .rounded(RADIUS)
                     .border_1()
                     .border_color(theme.input)
-                    .text_sm()
+                    .bg(crate::settings::widgets::outline_bg(&theme))
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .child("Previous")
+                    .child(icon("chevron-left", px(14.), theme.foreground))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let index = this.question_index.saturating_sub(1);
                         this.show_question(index, window, cx);
@@ -2311,7 +2321,7 @@ impl Render for Composer {
             // The web card is `--chat-composer-glass-surface` at 80% over a blurred
             // backdrop; without backdrop blur, the same tone mixed over the canvas.
             .bg(mix(theme.card, theme.background, 0.8))
-            .when(theme.shadow, Styled::shadow_sm)
+            .shadow(crate::settings::widgets::shadow_xs(&theme))
             .child(
                 // `px-4 pt-4 pb-2` around the editor; the textarea's own inset (4px at its
                 // smallest size) is taken out of the horizontal padding.
@@ -2381,9 +2391,12 @@ impl Render for Composer {
                         )
                     })
                     .child(div().w(px(8.)))
-                    .child(ghost_icon_button("voice", "mic", &theme))
-                    .child(div().w(px(8.)))
                     .children(previous)
+                    .child(
+                        ghost_icon_button("voice", "mic", &theme)
+                            .when(!dictation, |button| button.opacity(0.64)),
+                    )
+                    .child(div().w(px(if question.is_some() { 6. } else { 8. })))
                     .child(primary)
                     .children(stop.map(|stop| div().ml(px(6.)).child(stop))),
             );

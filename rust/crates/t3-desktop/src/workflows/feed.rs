@@ -91,7 +91,8 @@ fn reference_mark(reference: &Subject, theme: &Theme) -> (&'static str, Hsla) {
     } else {
         return ("link", muted);
     };
-    (glyph, if state.is_none() { muted } else { ink })
+    let subject = reference.origin.is_none();
+    (glyph, if subject { muted } else { ink })
 }
 
 /// `WorkflowReferencePanel` for a kind with no view of its own: what the run knows of it.

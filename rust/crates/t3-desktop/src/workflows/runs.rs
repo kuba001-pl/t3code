@@ -2,7 +2,6 @@
 //! with its decision, and the keys that work it.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -1127,10 +1126,9 @@ impl WorkflowsView {
             return;
         }
         let every = if live { 1_000 } else { 60_000 };
-        let wait = every - time::now_ms().rem_euclid(every);
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(wait as u64 + 1))
+                .timer(time::until_next(every))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.runs.tick = None;

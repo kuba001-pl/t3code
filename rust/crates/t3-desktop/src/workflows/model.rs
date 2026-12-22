@@ -19,8 +19,9 @@ pub struct Subject {
     #[serde(default)]
     pub title: String,
     pub url: Option<String>,
-    /// Only a run's reference says where it stands.
     pub state: Option<String>,
+    /// Only a run's reference has one; a run's subject says nothing of where it stands.
+    pub origin: Option<String>,
     #[serde(default)]
     pub steps: Vec<String>,
 }

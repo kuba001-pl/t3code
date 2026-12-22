@@ -2838,7 +2838,7 @@ impl IssuesView {
                         theme.foreground.opacity(0.08)
                     })
                     .bg(crate::composer::mix(theme.card, theme.background, 0.8))
-                    .when(theme.shadow, Styled::shadow_sm)
+                    .shadow(shadow_xs(theme))
                     .child(
                         div()
                             .px(px(10.))

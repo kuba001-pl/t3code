@@ -2581,7 +2581,9 @@ impl ThreadModel {
         }
         self.ticker = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+                cx.background_executor()
+                    .timer(crate::time::until_next(1_000))
+                    .await;
                 let keep = this
                     .update(cx, |this, cx| {
                         let Some(ix) = this
