@@ -796,23 +796,12 @@ async fn rewind(
             return Err(UNVERIFIED.into());
         }
     }
-    let mut events = session.moved_to(&file, leaf.clone(), data.is_none()).await;
+    let events = session.moved_to(&file, leaf.clone(), data.is_none()).await;
     thread["nativeThreadRef"] = native_ref(&file, "strong");
     thread["nativeConversationHeadRef"] = leaf
         .as_deref()
         .map_or(Value::Null, |leaf| native_ref(leaf, "strong"));
-    let now = now_iso();
-    thread["updatedAt"] = json!(now);
-    events.push(
-        Event::new(
-            input.thread_id,
-            "provider-thread.updated",
-            &now,
-            crate::orchestration::commands::canonical_provider_thread(thread.clone()),
-        )
-        .driver(Some(DRIVER))
-        .instance(Some(instance_id)),
-    );
+    thread["updatedAt"] = json!(now_iso());
     Ok((events, thread))
 }
 
