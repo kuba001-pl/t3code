@@ -188,6 +188,7 @@ async fn runs_of(state: &SharedState, thread_id: &str) -> Result<Vec<Value>> {
 }
 
 async fn cards_of(state: &SharedState, thread_id: &str) -> Result<Vec<Value>> {
+    thread_of(state, thread_id).await?;
     let id = thread_id.to_owned();
     read(state, move |connection| {
         handoff_request::cards(connection, &id)

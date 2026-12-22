@@ -1247,9 +1247,7 @@ async fn dispatch_command(state: &SharedState, payload: Value) -> Reply {
             }
             success(json!({"sequence": sequence}))
         }
-        Err(CommitError::Invalid(error)) => Reply::Exit(die(format!(
-            "Expected OrchestrationV2Command, got an undecodable payload: {error}"
-        ))),
+        Err(CommitError::Invalid(issue)) => Reply::Exit(die(issue)),
         Err(error) => Reply::Exit(fail(dispatch_error(&payload, &error))),
     }
 }

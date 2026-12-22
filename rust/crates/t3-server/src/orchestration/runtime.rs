@@ -15,6 +15,7 @@ use super::{ids, mutations, parse_payload, str_field, worker};
 use crate::config::ServerConfig;
 use crate::persistence::Db;
 use crate::provider::Providers;
+use crate::schema::under;
 use crate::server_config::read_settings;
 use crate::time::now_iso;
 
@@ -385,8 +386,11 @@ impl Orchestrator {
             kind.as_str(),
             "message.dispatch" | "runtime-request.respond" | "run.interrupt"
         ) {
-            let command = serde_json::from_value::<Command>(payload)
-                .map_err(|error| CommitError::Invalid(error.to_string()))?;
+            let command = serde_json::from_value::<Command>(payload).map_err(|error| {
+                CommitError::Invalid(format!(
+                    "Expected OrchestrationV2Command, got an undecodable payload: {error}"
+                ))
+            })?;
             if let Command::MessageDispatch(message) = &command {
                 // The run-end start can lag behind a new send; start the queue first.
                 self.start_next_queued_run(&message.thread_id).await;
@@ -1416,7 +1420,7 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
     let kind = str_field(payload, "type").unwrap_or_default();
     if !CLIENT_COMMANDS.contains(&kind) {
         return Err(CommitError::Invalid(format!(
-            "unknown command type {kind:?}"
+            "Expected OrchestrationV2Command, got the unknown type {kind:?}"
         )));
     }
     let strings: &[&str] = match kind {
@@ -1472,11 +1476,15 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
         _ => &["commandId", "threadId"],
     };
     for key in strings {
-        if !payload.get(*key).is_some_and(Value::is_string) {
-            return Err(CommitError::Invalid(format!(
-                "{kind}: {key} is missing or not a string"
-            )));
-        }
+        let issue = match payload.get(*key) {
+            Some(Value::String(_)) => continue,
+            Some(_) => "Expected string",
+            None => "Missing key",
+        };
+        return Err(CommitError::Invalid(under(
+            &format!("[\"{key}\"]"),
+            issue.into(),
+        )));
     }
     let present: &[&str] = match kind {
         "thread.auto-settle.set" => &["enabled"],
@@ -1495,14 +1503,15 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
     };
     for key in present {
         if payload.get(*key).is_none() {
-            return Err(CommitError::Invalid(format!("{kind}: {key} is missing")));
+            let step = format!("[\"{key}\"]");
+            return Err(CommitError::Invalid(under(&step, "Missing key".into())));
         }
     }
     if kind == "thread.visit"
         && str_field(payload, "searchQuery").is_some_and(|q| q.encode_utf16().count() > 200)
     {
         return Err(CommitError::Invalid(
-            "thread.visit: searchQuery is longer than 200 characters".into(),
+            "Expected a value with a length of at most 200\n  at [\"searchQuery\"]".into(),
         ));
     }
     Ok(())
