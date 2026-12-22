@@ -504,7 +504,8 @@ impl ThreadDetail {
                     && payload["appThreadId"] == self.thread.id.as_str()
                     && !is_queued_placeholder(&payload)
                 {
-                    self.thread.active_provider_thread_id = str_field(&payload, "id").map(Into::into);
+                    self.thread.active_provider_thread_id =
+                        str_field(&payload, "id").map(Into::into);
                 }
                 let list = match event_type.as_str() {
                     "checkpoint.captured" => &mut self.checkpoints,

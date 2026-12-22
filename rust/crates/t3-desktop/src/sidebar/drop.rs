@@ -614,6 +614,9 @@ mod tests {
         };
         assert!(("b".."d").contains(&keys[0].1.as_str()), "{keys:?}");
         assert!(drop(7, 3).is_none(), "ungrouped rows list below groups");
+        let (target, plan) = drop(5, 6).unwrap();
+        assert_eq!(target.group, None);
+        assert!(matches!(plan, Some(Plan::MoveActive { keys, .. }) if keys[0].0 == "b".into()));
     }
 
     #[test]
