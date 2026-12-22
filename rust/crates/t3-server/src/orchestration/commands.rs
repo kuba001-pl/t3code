@@ -1475,18 +1475,34 @@ pub fn decide_message_dispatch(
     }
     let thread = thread(connection, thread_id)?;
     if let Some(run) = active_or_capturing_run(connection, thread_id)? {
-        return match super::steer::route(connection, command, &run)? {
-            super::steer::Route::Queue { steer_when_ready } => decide_queue_message(
+        return match super::steer::route(connection, command, &run, settings)? {
+            super::steer::Route::Queue {
+                steer_when_ready,
+                stop,
+            } => decide_queue_message(
                 connection,
                 command,
                 &run,
                 steer_when_ready.as_deref(),
+                stop,
                 settings,
             ),
             super::steer::Route::Steer {
                 target,
                 force_restart,
-            } => decide_steer(connection, command, &target, force_restart, live_sessions),
+            } => {
+                let selection = match &command.model_selection {
+                    Some(selection) => serde_json::to_value(selection).map_err(json_error)?,
+                    None => super::or_null(&thread, "modelSelection"),
+                };
+                super::goal_command::ensure_supported(
+                    settings,
+                    str_field(&selection, "instanceId").unwrap_or_default(),
+                    &command.text,
+                    command.attachments.len(),
+                )?;
+                decide_steer(connection, command, &target, force_restart, live_sessions)
+            }
         };
     }
     // A steer whose run already ended still keeps its place in the queue.
@@ -1498,7 +1514,7 @@ pub fn decide_message_dispatch(
             .into_iter()
             .find(|run| str_field(run, "id") == Some(source))
     {
-        return decide_queue_message(connection, command, &ended, None, settings);
+        return decide_queue_message(connection, command, &ended, None, None, settings);
     }
     // A scheduled fresh run is a side conversation, so it does not drop the fork's context.
     let fresh_supersedes = command.extra.get("freshContext") == Some(&json!(true))
@@ -1542,6 +1558,12 @@ pub fn decide_message_dispatch(
     let instance_id = str_field(&model_selection, "instanceId")
         .unwrap_or_default()
         .to_owned();
+    super::goal_command::ensure_supported(
+        settings,
+        &instance_id,
+        &command.text,
+        command.attachments.len(),
+    )?;
     let fresh = command.extra.get("freshContext") == Some(&json!(true));
     let merge_backs = super::fork_dispatch::pending_merge_backs(connection, thread_id)?;
     super::fork_dispatch::refuse_mixed_merge_backs(thread_id, &merge_backs)?;
@@ -2012,6 +2034,7 @@ fn decide_queue_message(
     command: &MessageDispatch,
     active: &Value,
     steer_when_ready: Option<&str>,
+    stop: Option<super::steer::QueuedStop>,
     settings: &Map<String, Value>,
 ) -> Result<Plan, Refusal> {
     let thread_id = command.thread_id.as_str();
@@ -2080,6 +2103,7 @@ fn decide_queue_message(
     let model_selection = match &command.model_selection {
         Some(selection) => serde_json::to_value(selection).map_err(json_error)?,
         None if steer_when_ready.is_none()
+            && stop.is_none()
             && !steer_follow_up_of_active
             && !follows_current
             && !buffered =>
@@ -2091,6 +2115,12 @@ fn decide_queue_message(
     let instance_id = str_field(&model_selection, "instanceId")
         .unwrap_or_default()
         .to_owned();
+    super::goal_command::ensure_supported(
+        settings,
+        &instance_id,
+        &command.text,
+        command.attachments.len(),
+    )?;
     let ordinal = next_run_ordinal(connection, thread_id)?;
     let run_id = ids::run(thread_id, ordinal);
     let node_id = ids::root_node(&run_id);
@@ -2153,6 +2183,7 @@ fn decide_queue_message(
         )?,
     };
     let queue_held = !released
+        && !stop.as_ref().is_some_and(|stop| stop.skips_held)
         && queued
             .iter()
             .any(|run| run.get("queueHeld") == Some(&json!(true)));
@@ -2185,6 +2216,7 @@ fn decide_queue_message(
         .map(position)
         .fold(0, i64::max)
         + 1;
+    let queue_position = if stop.is_some() { 1 } else { queue_position };
     let mut run = json!({
         "id": run_id,
         "threadId": thread_id,
@@ -2386,10 +2418,21 @@ fn decide_queue_message(
         item["updatedAt"] = json!(now);
         events.push(tag(Event::new(thread_id, "turn-item.updated", &now, item)));
     }
-    Ok(Plan {
-        events,
-        effects: preamble_effects,
-    })
+    let mut effects = preamble_effects;
+    if let Some(stop) = &stop {
+        super::steer::stop_for_queued_command(
+            connection,
+            &command.command_id,
+            thread_id,
+            &run_id,
+            Some(&stop.run_id),
+            stop.reason,
+            &now,
+            &mut events,
+            &mut effects,
+        )?;
+    }
+    Ok(Plan { events, effects })
 }
 
 /// Messages before this one on the timeline: declined steers have newer runs but keep their place.
@@ -3294,7 +3337,7 @@ pub(super) fn json_error(error: serde_json::Error) -> Refusal {
     Refusal(error.to_string())
 }
 
-/// `latestExecutedRun`: the latest run that started (`runRanAfter` reduces to ordinal here).
+/// `latestExecutedRun`: the latest run that started.
 pub(super) fn latest_executed_run(runs: &[Value]) -> Option<&Value> {
     runs.iter()
         .filter(|run| {
@@ -3302,7 +3345,13 @@ pub(super) fn latest_executed_run(runs: &[Value]) -> Option<&Value> {
             status != "queued"
                 && !(status == "cancelled" && run.get("startedAt").is_none_or(Value::is_null))
         })
-        .max_by_key(|run| run["ordinal"].as_i64().unwrap_or_default())
+        .reduce(|latest, run| {
+            if super::delivery::ran_after(run, latest) {
+                run
+            } else {
+                latest
+            }
+        })
 }
 
 /// `markStoppedRun`: records that Stop reached a run it could not interrupt.

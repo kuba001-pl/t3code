@@ -1965,6 +1965,8 @@ pub(crate) async fn start_turn(
         })
     };
     turn.continuation = start.provider_continuation;
+    turn.wants_auto = !turn.continuation
+        && permission_mode(&start.runtime_mode, &start.interaction_mode) == "auto";
     if turn.continuation {
         turn.subagents.wake.offered = false;
     } else {
@@ -2011,7 +2013,7 @@ pub(crate) async fn start_turn(
         ));
     }
     // An init that arrived before this turn attached, as on a reused session.
-    if let Some(notice) = auto_fallback_notice(providers, &session, turn.continuation) {
+    if let Some(notice) = auto_fallback_notice(providers, &session, turn.wants_auto) {
         events.push(turn.notice("auto-mode-unavailable", &notice));
     }
     events.push(turn.started_event());
@@ -2119,12 +2121,12 @@ fn restores_model_ledger(version: Option<&str>) -> bool {
 fn auto_fallback_notice(
     providers: &Providers,
     session: &ClaudeSession,
-    continuation: bool,
+    wants_auto: bool,
 ) -> Option<String> {
     let opened = lock(&session.opened_mode).clone()?;
     if session.requested_mode != "auto"
+        || !wants_auto
         || opened == "auto"
-        || continuation
         || !lock(&providers.claude.auto_fallbacks).insert(session.native_id())
     {
         return None;
@@ -2894,7 +2896,7 @@ async fn run_turn(
                             writer.emit(turn.roster_update());
                         }
                         if let Some(notice) =
-                            auto_fallback_notice(&providers, &session, turn.continuation)
+                            auto_fallback_notice(&providers, &session, turn.wants_auto)
                         {
                             writer.emit(vec![turn.notice("auto-mode-unavailable", &notice)]);
                         }
@@ -3105,7 +3107,8 @@ async fn run_turn(
     // A steer still unread settles with the turn (`finalizeActiveTurn`'s dropped steers).
     let unread: Vec<Steer> = std::mem::take(&mut *lock(&active.steers));
     // Nothing can read a steer once the CLI exited; it stays pending and runs as the next turn.
-    let stays_pending = status != "interrupted" && session.process_gone.load(Ordering::Relaxed);
+    let stays_pending = status != "interrupted"
+        && (result.is_none() || session.process_gone.load(Ordering::Relaxed));
     if !unread.is_empty() && !stays_pending {
         writer.flush().await;
         for steer in &unread {

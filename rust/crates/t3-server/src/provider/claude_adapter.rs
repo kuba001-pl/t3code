@@ -252,6 +252,8 @@ pub struct ClaudeTurn {
     /// A continuation run (`isClaudeProviderContinuationTurn`): it sent no prompt and ingests a
     /// held wake.
     pub continuation: bool,
+    /// Its own prompt asked for Auto, so a session Claude opened in another mode says so.
+    pub wants_auto: bool,
     /// The apps the settling calls show, by tool use.
     pub(crate) apps: HashMap<String, Value>,
     /// The provider thread as last published, the base of roster updates.
@@ -728,6 +730,7 @@ impl ClaudeTurn {
             app_thread: Value::Null,
             run_model_selection: Value::Null,
             continuation: false,
+            wants_auto: false,
             provider_thread: Value::Null,
             event_run: None,
             idle_frame: false,

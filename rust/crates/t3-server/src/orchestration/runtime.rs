@@ -10,6 +10,8 @@ use t3_protocol::commands::{Command, DispatchMode, ThreadLaunch, WorkspaceStrate
 
 use super::commands;
 use super::engine::{CommitError, Engine, OwnedCommand, Plan, Published, Refusal};
+use super::queue_hold::Trigger;
+use super::queued_start::QueueStep;
 use super::sink::Effect;
 use super::thread::read_thread_snapshot;
 use super::{ids, mutations, parse_payload, str_field, worker};
@@ -380,7 +382,8 @@ impl Orchestrator {
             // A steer follow-up takes its place first and starts the queue after it commits.
             if message.extra.contains_key("steerFollowUpOfRunId") {
                 let sequence = self.dispatch(command).await?;
-                self.start_queued_run(&thread_id, None).await;
+                self.start_queued_run(&thread_id, None, Trigger::RunEnded)
+                    .await;
                 return Ok(sequence);
             }
             // The run-end start can lag behind a new send; start the queue first.
@@ -477,7 +480,9 @@ impl Orchestrator {
                     "thread.merge_back" => mutations::decide_merge_back(connection, &cmd, &now),
                     "checkpoint.rollback" => mutations::decide_rollback(connection, &cmd, &now),
                     "queued-run.cancel" => mutations::decide_queued_cancel(connection, &cmd, &now),
-                    "queued-run.edit" => mutations::decide_queued_edit(connection, &cmd, &now),
+                    "queued-run.edit" => {
+                        mutations::decide_queued_edit(connection, &cmd, &settings, &now)
+                    }
                     "queue.resume" | "queued-run.start" => {
                         mutations::decide_queue_resume(connection, &cmd, &now)
                     }
@@ -499,6 +504,7 @@ impl Orchestrator {
                         cmd.str("queuedRunId").unwrap_or_default(),
                         cmd.str("targetRunId").unwrap_or_default(),
                         &live,
+                        &settings,
                     )
                     .map(|(events, effects)| Plan { events, effects }),
                     "queued-run.reorder" => {
@@ -614,7 +620,12 @@ impl Orchestrator {
                 && crate::host::managed_policy::runtime_mode_ceiling().is_some())
         {
             drop(_guard);
-            self.start_queued_run(&thread_id, selected_run.as_deref())
+            let trigger = if kind == "thread.runtime-mode.set" {
+                Trigger::Other
+            } else {
+                Trigger::User
+            };
+            self.start_queued_run(&thread_id, selected_run.as_deref(), trigger)
                 .await;
         } else if matches!(
             kind.as_str(),
@@ -970,8 +981,10 @@ impl Orchestrator {
     /// The run-end reaction: once the thread is idle, its unread steers take their places and the
     /// next queued run starts.
     pub async fn start_next_queued_run(&self, thread_id: &str) {
+        self.release_unattended_holds(thread_id).await;
         self.requeue_unread_steers(thread_id).await;
-        self.start_queued_run(thread_id, None).await;
+        self.start_queued_run(thread_id, None, Trigger::RunEnded)
+            .await;
     }
 
     /// Steers the last process ended before the provider read them.
@@ -979,7 +992,9 @@ impl Orchestrator {
         match self.engine.read(super::unread_steers::threads).await {
             Ok(threads) => {
                 for thread_id in threads {
-                    self.start_next_queued_run(&thread_id).await;
+                    self.requeue_unread_steers(&thread_id).await;
+                    self.start_queued_run(&thread_id, None, Trigger::Other)
+                        .await;
                 }
             }
             Err(error) => eprintln!("recovery: failed to read unread steers: {error}"),
@@ -1025,8 +1040,40 @@ impl Orchestrator {
         }
     }
 
-    /// `startNextQueuedRun`, optionally for the run `queued-run.start` picked.
-    async fn start_queued_run(&self, thread_id: &str, selected: Option<&str>) {
+    async fn release_unattended_holds(&self, thread_id: &str) {
+        let lock = self.engine.thread_lock(thread_id);
+        let _guard = lock.lock().await;
+        let id = thread_id.to_owned();
+        let released = self
+            .engine
+            .read(move |connection| Ok(super::queue_hold::release_unattended(connection, &id)))
+            .await;
+        let written = match released {
+            Ok(Ok(events)) if events.is_empty() => return,
+            Ok(Ok(events)) => self.engine.write(events, Vec::new()).await.map(|_| ()),
+            Ok(Err(refusal)) => Err(CommitError::Refused(refusal)),
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = written {
+            eprintln!("releasing the held queue of {thread_id} failed: {error}");
+        }
+    }
+
+    /// `startNextQueuedRun`, optionally for the run `queued-run.start` picked. A hold that lets
+    /// buffered wakes through starts the first of them.
+    async fn start_queued_run(&self, thread_id: &str, selected: Option<&str>, trigger: Trigger) {
+        if self.start_queued_once(thread_id, selected, trigger).await {
+            self.start_queued_once(thread_id, None, Trigger::Other)
+                .await;
+        }
+    }
+
+    async fn start_queued_once(
+        &self,
+        thread_id: &str,
+        selected: Option<&str>,
+        trigger: Trigger,
+    ) -> bool {
         let lock = self.engine.thread_lock(thread_id);
         let _guard = lock.lock().await;
         let id = thread_id.to_owned();
@@ -1052,7 +1099,7 @@ impl Orchestrator {
             if mode
                 .is_some_and(|mode| crate::mcp::tools::access::runtime_mode_above(&mode, ceiling))
             {
-                return;
+                return false;
             }
         }
         let decided = self
@@ -1062,20 +1109,25 @@ impl Orchestrator {
                     connection,
                     &id,
                     selected.as_deref(),
+                    trigger,
                     &settings,
                 ))
             })
             .await;
         match decided {
-            Ok(Ok(Some((events, effects)))) => {
-                if let Err(error) = self.engine.write(events, effects).await {
-                    eprintln!("starting the queued run of {thread_id} failed: {error}");
-                }
-            }
+            Ok(Ok(Some(QueueStep {
+                events,
+                effects,
+                wakes_go,
+            }))) => match self.engine.write(events, effects).await {
+                Ok(_) => return wakes_go,
+                Err(error) => eprintln!("starting the queued run of {thread_id} failed: {error}"),
+            },
             Ok(Ok(None)) => {}
             Ok(Err(refusal)) => eprintln!("queued run of {thread_id} not started: {refusal}"),
             Err(error) => eprintln!("queued run of {thread_id} not started: {error}"),
         }
+        false
     }
 
     /// `orchestration.dispatchCommand` for the typed turn-flow commands.
