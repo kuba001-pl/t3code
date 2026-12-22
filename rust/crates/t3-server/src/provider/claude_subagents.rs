@@ -142,14 +142,14 @@ pub(crate) fn native_ref(native_id: &str) -> Value {
 
 /// `resolveClaudeModelSlug`: a catalog slug, or the model an alias names.
 pub fn canonical_model(model: &str) -> String {
-    super::status::claude_model_slug(model).unwrap_or_else(|| model.to_owned())
+    super::claude_catalog::model_slug(model).unwrap_or_else(|| model.to_owned())
 }
 
 /// `claudeSubagentModelSelection`: effort only when the model offers that level.
 fn model_selection(instance_id: &str, model: &str, effort: Option<&str>) -> Value {
     let mut selection = json!({"instanceId": instance_id, "model": model});
     if let Some(effort) = effort
-        && super::status::claude_offers_option(model, "effort", effort)
+        && super::claude_catalog::offers_option(model, "effort", effort)
     {
         selection["options"] = json!([{"id": "effort", "value": effort}]);
     }

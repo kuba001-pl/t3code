@@ -35,10 +35,11 @@ fn slots(instance: &mut Value) -> Vec<(String, &mut Value)> {
             ("environment", Value::Array(variables)) => {
                 for variable in variables {
                     let name = variable["name"].as_str().unwrap_or_default().to_owned();
-                    if let Some(value) =
-                        variable.get_mut("value").filter(|v| is_secret_reference(v))
-                    {
-                        slots.push((name, value));
+                    // A variable stores its reference beside a blank value.
+                    let secret = variable.as_object_mut().and_then(|v| v.remove("secret"));
+                    if let Some(secret) = secret.filter(is_secret_reference) {
+                        variable["value"] = secret;
+                        slots.push((name, &mut variable["value"]));
                     }
                 }
             }

@@ -82,6 +82,35 @@ async fn project_root(engine: &Engine, project_id: &str) -> Option<String> {
         .flatten()
 }
 
+/// `ProjectService.workspaceScanDirectory`: a managed worktree that is gone is scanned as its
+/// project's own folder.
+pub async fn scan_directory(engine: &Engine, folder: &str) -> String {
+    if Path::new(folder).exists() || !is_managed_worktree_path(engine, folder) {
+        return folder.to_owned();
+    }
+    let path = folder.to_owned();
+    let project = engine
+        .read(move |connection| {
+            connection
+                .query_row(
+                    "SELECT json_extract(payload_json, '$.projectId')
+                     FROM orchestration_v2_projection_threads
+                     WHERE json_extract(payload_json, '$.worktreePath') = ?1
+                       AND json_extract(payload_json, '$.branch') IS NOT NULL
+                     LIMIT 1",
+                    [path],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+        })
+        .await;
+    let root = match project.ok().flatten() {
+        Some(project) => project_root(engine, &project).await,
+        None => None,
+    };
+    root.unwrap_or_else(|| folder.to_owned())
+}
+
 /// The nearest real ancestor of a path plus its missing components, as Git follows links.
 fn real_location(target: &str) -> String {
     match std::fs::canonicalize(target) {

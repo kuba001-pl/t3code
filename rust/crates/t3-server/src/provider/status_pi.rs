@@ -277,6 +277,23 @@ fn discovery_client(
     Ok(client)
 }
 
+/// `discoverPiCommandsForCwd`: the commands and skills Pi offers in `cwd`.
+pub(super) async fn scan(instance: &Value, cwd: &Path) -> Option<(Vec<Value>, Vec<Value>)> {
+    let config = &instance["config"];
+    let binary = str_field(config, "binaryPath")
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .unwrap_or("pi");
+    let arguments = str_field(config, "launchArgs").unwrap_or_default();
+    let arguments = pi_launch::resolve_launch_args(arguments).ok()?;
+    let client = discovery_client(binary, &arguments, &probe_env(instance), cwd, false).ok()?;
+    let commands = client
+        .request(json!({"type": "get_commands"}), DISCOVERY_TIMEOUT)
+        .await;
+    client.terminate().await;
+    Some(discovered_commands(Some(&commands.ok()?)))
+}
+
 struct Inventory {
     state: Value,
     models: Value,

@@ -1596,6 +1596,11 @@ pub(crate) fn invalidate(capabilities: &Capabilities) {
     }
 }
 
+/// `ProviderLatestVersions.invalidateAll`.
+pub(crate) fn invalidate_all() {
+    lock(latest_versions()).entries.clear();
+}
+
 /// `resolveLatestProviderVersion`.
 pub(crate) async fn latest_version(
     capabilities: &Capabilities,

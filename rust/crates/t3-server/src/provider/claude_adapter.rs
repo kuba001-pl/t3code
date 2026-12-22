@@ -364,22 +364,6 @@ pub fn ledger_delta(previous: Option<&Ledger>, current: Option<&Ledger>) -> Opti
     )
 }
 
-/// `resolveClaudeReportedModelSlug`, for catalog slugs and their dated ids.
-fn reported_model_slug(reported: &str) -> String {
-    let catalog = super::status::claude_in_catalog;
-    if catalog(reported) {
-        return reported.to_owned();
-    }
-    let undated = reported
-        .rsplit_once('-')
-        .filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
-        .map(|(base, _)| base);
-    match undated {
-        Some(base) if catalog(base) => base.to_owned(),
-        _ => reported.to_owned(),
-    }
-}
-
 /// `normalizeClaudeTurnTokenUsage` for a turn without steered segments or subagents.
 fn add_ledger(left: Option<(i64, i64)>, right: Option<(i64, i64)>) -> Option<(i64, i64)> {
     Some((left?.0 + right?.0, left?.1 + right?.1))
@@ -1205,7 +1189,7 @@ impl ClaudeTurn {
         let mut events = Vec::new();
         // Token usage and model ride on every assistant message, reported before its content.
         if let Some(model) = message["model"].as_str().filter(|m| *m != "<synthetic>") {
-            let slug = reported_model_slug(model);
+            let slug = super::claude_catalog::reported_slug(model);
             if !self.root_models.contains(&slug) {
                 self.root_models.push(slug.clone());
             }
@@ -2638,7 +2622,7 @@ mod tests {
             attempt_id: "run-attempt:run:x:attempt:1".into(),
             provider_turn_ordinal: 1,
             model: "claude-haiku-5-5".into(),
-            context_window: super::super::status::claude_context_window(
+            context_window: super::super::claude_catalog::context_window(
                 "claude-haiku-5-5",
                 &Value::Null,
             ),

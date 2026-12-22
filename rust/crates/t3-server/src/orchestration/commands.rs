@@ -2168,17 +2168,9 @@ fn decide_queue_message(
         })
     });
     let scope_id = ids::root_scope(thread_id);
-    let cwd = read_payload(
-        connection,
-        "orchestration_v2_projection_checkpoint_scopes",
-        "scope_id",
-        &scope_id,
-    )
-    .map_err(sql)?
-    .and_then(|scope| str_field(&scope, "cwd").map(str::to_owned))
-    .or_else(|| str_field(&thread, "worktreePath").map(str::to_owned));
-    let cwd = match cwd {
-        Some(cwd) => cwd,
+    // Not the stored scope's folder: the thread may have moved since its last run.
+    let cwd = match str_field(&thread, "worktreePath") {
+        Some(worktree) => worktree.to_owned(),
         None => project_root(
             connection,
             str_field(&thread, "projectId").unwrap_or_default(),

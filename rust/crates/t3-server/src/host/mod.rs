@@ -45,6 +45,7 @@ use serde_json::{Map, Value, json};
 
 use crate::SharedState;
 use crate::auth::Session;
+use crate::provider::workspace_snapshots::OnDemand;
 use crate::rpc::Reply;
 use crate::server_config;
 use crate::workspace::wire::{die, fail, require, success};
@@ -571,6 +572,8 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
             )
         }
     };
+    let on_demand = OnDemand::of(payload);
+    let status = state.orchestrator.providers.status.clone();
     let mut first = snapshot(&last_sent);
     let mut label = first["config"]["environment"]["label"].clone();
     let sources = &state.host.usage_sources;
@@ -581,10 +584,16 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
     // Limits a source reports put `/usage-limits` in the provider lists.
     let mut coverage =
         (payload.get("usageLimitsCommand") == Some(&json!(true))).then(|| sources.subscribe());
-    if let Some(coverage) = &mut coverage
-        && let Some(providers) = first["config"]["providers"].as_array_mut()
-    {
-        usage_sources::with_commands(providers, &coverage.borrow_and_update());
+    let for_client = move |providers: &mut [Value], usage: Option<&[Value]>| {
+        status.attach_workspaces(providers);
+        if let Some(usage) = usage {
+            usage_sources::with_commands(providers, usage);
+        }
+        on_demand.trim(providers);
+    };
+    if let Some(providers) = first["config"]["providers"].as_array_mut() {
+        let usage = coverage.as_mut().map(|usage| usage.borrow_and_update());
+        for_client(providers, usage.as_ref().map(|usage| usage.as_slice()));
     }
     // Provider lists already sent are not sent again (`Stream.changesWith`), and a burst of
     // changes sends only its last list (`PROVIDER_STATUS_DEBOUNCE_MS`).
@@ -615,9 +624,9 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
                     providers_due = None;
                     let settings = server_config::read_settings(&config.settings_path());
                     let mut providers = server_config::read_providers(&config.caches_dir(), &settings);
-                    if let Some(coverage) = &mut coverage {
-                        usage_sources::with_commands(&mut providers, &coverage.borrow());
-                    }
+                    let usage = coverage.as_ref().map(|usage| usage.borrow());
+                    for_client(&mut providers, usage.as_ref().map(|usage| usage.as_slice()));
+                    drop(usage);
                     let providers = Value::Array(providers);
                     if providers == last_providers {
                         continue;
@@ -638,10 +647,9 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
                     let event = if renamed["label"] != label {
                         label = renamed["label"].clone();
                         let mut event = snapshot(&redacted);
-                        if let Some(coverage) = &coverage
-                            && let Some(providers) = event["config"]["providers"].as_array_mut()
-                        {
-                            usage_sources::with_commands(providers, &coverage.borrow());
+                        if let Some(providers) = event["config"]["providers"].as_array_mut() {
+                            let usage = coverage.as_ref().map(|usage| usage.borrow());
+                            for_client(providers, usage.as_ref().map(|usage| usage.as_slice()));
                         }
                         event
                     } else if sparse {

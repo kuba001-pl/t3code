@@ -299,12 +299,12 @@ fn is_subagent(thread: &Value) -> bool {
     str_field(&thread["lineage"], "relationshipToParent") == Some("subagent")
 }
 
+pub const SUBAGENT_READ_ONLY: &str = "This subagent is run by its provider and cannot take messages. Message the parent thread instead.";
+
 /// `refuseNativeSubagentMessage`: a provider owns its subagents' conversations.
 pub fn refuse_native_subagent(thread: &Value) -> Result<(), Refusal> {
     if is_subagent(thread) && str_field(thread, "creationSource") == Some("provider") {
-        return refuse(
-            "This subagent is run by its provider and cannot take messages. Message the parent thread instead.",
-        );
+        return refuse(SUBAGENT_READ_ONLY);
     }
     Ok(())
 }

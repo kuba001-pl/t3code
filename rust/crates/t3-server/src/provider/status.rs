@@ -18,22 +18,17 @@ use tokio::process::Command;
 use tokio::sync::watch;
 
 use super::acp::{AcpClient, Spawn};
+use super::model_manifest::Refresh;
 use super::stream_json::StreamJsonClient;
-use super::{claude, codex};
+use super::workspace_snapshots::{Found, Models, SCAN_TIMEOUT, Workspaces};
+use super::{claude, claude_catalog, codex, model_manifest};
 use crate::config::ServerConfig;
 use crate::orchestration::str_field;
 use crate::server_config::{self, read_settings};
 use crate::time::now_iso;
 
-/// The bundled model manifest (`apps/server/src/provider/model-manifest.json`).
-const MODEL_MANIFEST: &str =
-    include_str!("../../../../../apps/server/src/provider/model-manifest.json");
-
-fn manifest() -> &'static Value {
-    static MANIFEST: OnceLock<Value> = OnceLock::new();
-    MANIFEST.get_or_init(|| serde_json::from_str(MODEL_MANIFEST).unwrap_or(Value::Null))
-}
-
+/// How soon a failed periodic check is repeated.
+const FAILED_CHECK_RECHECK_DELAY: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 /// An ACP agent's probe may install the agent first and bounds each of its steps itself.
 const ACP_PROBE_TIMEOUT: Duration = Duration::from_secs(1_800);
@@ -183,14 +178,15 @@ pub fn apply_placeholder(provider: &mut Value, driver: &str, instance: Option<&V
         "codex" => {
             provider["continuation"] =
                 json!({"groupKey": continuation_group_key(driver, "codex", config)});
+            if provider["models"].as_array().is_some_and(Vec::is_empty) {
+                provider["models"] = json!(codex_models(Vec::new(), config));
+            }
         }
         "claudeAgent" => {
             provider["continuation"] =
                 json!({"groupKey": continuation_group_key(driver, "claudeAgent", config)});
             if provider["models"].as_array().is_some_and(Vec::is_empty) {
-                let mut models = claude_catalog_models(None);
-                mark_legacy(driver, &mut models);
-                provider["models"] = Value::Array(models);
+                provider["models"] = json!(claude_catalog::all_models(config));
             }
         }
         "cursor" => super::status_cursor::initial(provider, instance),
@@ -218,26 +214,6 @@ fn stamp_setup(provider: &mut Value, driver: &str, config: &Value) {
         _ => return,
     };
     provider["setup"] = json!({"canAuthenticate": true, "canInstall": can_install});
-}
-
-/// Manifest models a provider marks legacy.
-fn mark_legacy(driver: &str, models: &mut [Value]) {
-    let legacy: Vec<&str> = manifest()["providers"][driver]["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|model| model["status"] == "legacy")
-        .filter_map(|model| model["slug"].as_str())
-        .collect();
-    for model in models {
-        if model["slug"]
-            .as_str()
-            .is_some_and(|slug| legacy.contains(&slug))
-            && let Value::Object(object) = model
-        {
-            object.insert("isLegacy".into(), json!(true));
-        }
-    }
 }
 
 /// The last snapshot a probe wrote for an instance.
@@ -271,6 +247,8 @@ const ENRICHMENT_REFRESH_TIMEOUT: Duration = Duration::from_secs(25);
 #[derive(Default)]
 struct Instance {
     probing: tokio::sync::Mutex<()>,
+    /// A periodic check failed and has not been shown.
+    recheck: std::sync::Mutex<bool>,
     enrichment: std::sync::Mutex<Enrichment>,
     /// The newest enrichment generation that ended (published or superseded).
     done: watch::Sender<u64>,
@@ -301,6 +279,28 @@ impl UsageReport {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Check {
+    /// Published before its version lookup ends.
+    Background,
+    /// Like `Background`, but a first failure stays unpublished.
+    Periodic,
+    /// Someone waits for it, version lookup included.
+    Requested,
+}
+
+/// `refreshOnInterval`: OpenCode is looked at again only while its state is not known.
+fn checks_on_interval(provider: &Value) -> bool {
+    provider["driver"] != "opencode"
+        || (provider["installed"] == true
+            && provider["status"] != "ready"
+            && provider["auth"]["status"] == "unknown")
+}
+
+fn catalog_date() -> Value {
+    model_manifest::current()["updatedAt"].clone()
+}
+
 #[derive(Default)]
 struct Enrichment {
     generation: u64,
@@ -328,7 +328,27 @@ impl Shared {
         if let Some(report) = &*super::lock(&self.instance(instance_id).reported_usage) {
             report.apply(&mut snapshot);
         }
+        apply_compatibility(&mut snapshot);
         self.write(instance_id, &snapshot);
+    }
+
+    /// `refreshCompatibility`: rates every known version by a catalogue that just came in.
+    fn reclassify(&self) {
+        let instances: Vec<(String, Arc<Instance>)> = super::lock(&self.instances)
+            .iter()
+            .map(|(id, instance)| (id.clone(), instance.clone()))
+            .collect();
+        for (id, instance) in instances {
+            let _snapshot = super::lock(&instance.enrichment);
+            let Some(held) = cached_snapshot(&self.caches, &id) else {
+                continue;
+            };
+            let mut rated = held.clone();
+            apply_compatibility(&mut rated);
+            if rated != held {
+                self.write(&id, &rated);
+            }
+        }
     }
 
     fn write(&self, instance_id: &str, snapshot: &Value) {
@@ -369,21 +389,39 @@ impl Shared {
 /// The provider statuses and a counter that moves whenever a probe round finishes.
 pub struct Status {
     config: ServerConfig,
+    /// The catalogue the last check of every instance ran with (`probedManifestUpdatedAt`).
+    checked_catalog: std::sync::Mutex<Value>,
+    pub(super) workspaces: Workspaces,
     shared: Arc<Shared>,
 }
 
 impl Status {
     pub fn new(config: ServerConfig) -> Arc<Self> {
+        model_manifest::load(&config);
         let shared = Arc::new(Shared {
             caches: config.caches_dir(),
             round: watch::channel(0).0,
             instances: std::sync::Mutex::default(),
         });
-        Arc::new(Self { config, shared })
+        Arc::new(Self {
+            config,
+            checked_catalog: std::sync::Mutex::new(catalog_date()),
+            workspaces: Workspaces::default(),
+            shared,
+        })
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.shared.round.subscribe()
+    }
+
+    pub(super) fn instance_entry(&self, instance_id: &str) -> Value {
+        super::instance_entry(&self.config, instance_id)
+    }
+
+    /// Adds what is known of single project folders to a provider list.
+    pub fn attach_workspaces(&self, providers: &mut [Value]) {
+        self.workspaces.attach(providers);
     }
 
     /// `ManagedServerProvider.refreshUsage` after a turn hit a usage limit: only the instance's
@@ -408,6 +446,28 @@ impl Status {
         snapshot["usageLimits"] =
             super::status_cursor::usage_limits(&instance, key.as_deref()).await;
         self.shared.write(instance_id, &snapshot);
+    }
+
+    /// `refreshUsageLimits`. Cursor alone reads its usage without a whole check here.
+    pub(super) async fn refresh_limits(&self, only: Option<&str>) {
+        let providers = self.providers();
+        let checks = providers.iter().filter_map(|provider| {
+            let id = str_field(provider, "instanceId")?;
+            let is_usable = provider["enabled"] == true
+                && provider["installed"] == true
+                && provider["auth"]["status"] != "unauthenticated";
+            if !is_usable || only.is_some_and(|only| only != id) {
+                return None;
+            }
+            Some(async move {
+                if provider["driver"] == "cursor" {
+                    self.refresh_usage(id).await;
+                } else {
+                    self.probe(Some(id), Check::Background).await;
+                }
+            })
+        });
+        futures_util::future::join_all(checks).await;
     }
 
     /// `applyUsageLimits`: usage windows an agent reported during a turn.
@@ -481,17 +541,19 @@ impl Status {
         let secrets = async {
             if !waiting.is_empty() {
                 super::secret_references::read(&settings, None, false).await;
-                let checks = waiting.iter().map(|id| self.probe(Some(id), false));
+                let checks = waiting
+                    .iter()
+                    .map(|id| self.probe(Some(id), Check::Background));
                 futures_util::future::join_all(checks).await;
             }
         };
-        tokio::join!(self.probe(None, false), secrets);
+        tokio::join!(self.probe(None, Check::Background), secrets);
     }
 
     /// `refreshInstance`: probes one instance (all of them for `None`), waiting up to
     /// [`ENRICHMENT_REFRESH_TIMEOUT`] for its version lookup before publishing.
     pub async fn refresh_only(&self, only: Option<&str>) -> Vec<Value> {
-        self.probe(only, true).await
+        self.probe(only, Check::Requested).await
     }
 
     /// `refuseBroken` (`ProviderAdapterRegistryV2`): why no session of this instance can open. The
@@ -516,10 +578,115 @@ impl Status {
     pub async fn recheck(&self, instance_id: &str) {
         let settings = read_settings(&self.config.settings_path());
         super::secret_references::read(&settings, Some(instance_id), false).await;
-        self.probe(Some(instance_id), false).await;
+        self.probe(Some(instance_id), Check::Background).await;
     }
 
-    async fn probe(&self, only: Option<&str>, requested: bool) -> Vec<Value> {
+    /// Downloads a newer catalogue when one is due and rates the known versions by it. Its new
+    /// models show with the next check.
+    async fn refresh_catalog(config: &ServerConfig, shared: &Shared, how: Refresh) {
+        if model_manifest::refresh(config, how).await {
+            shared.reclassify();
+        }
+    }
+
+    /// `manifestService.forceRefresh`, before a check that must see today's catalogue.
+    pub(super) async fn reload_catalog(&self) {
+        Self::refresh_catalog(&self.config, &self.shared, Refresh::Forced).await;
+    }
+
+    /// `invalidateModelCaches`.
+    pub(super) async fn forget_models(&self, only: Option<&str>) {
+        self.reload_catalog().await;
+        let Some(instance_id) = only else {
+            super::maintenance::invalidate_all();
+            return;
+        };
+        let instance = self.instance_entry(instance_id);
+        let driver = str_field(&instance, "driver")
+            .unwrap_or_default()
+            .to_owned();
+        let npm_cache = self.config.caches_dir().join("npm");
+        let capabilities = super::maintenance::instance_capabilities(
+            instance_id,
+            &driver,
+            &instance,
+            &npm_cache,
+            None,
+            true,
+        );
+        super::maintenance::invalidate(&capabilities.await);
+    }
+
+    /// `refreshModelCatalog`: a client opened its model list. A catalogue newer than the last
+    /// check's has every instance checked again.
+    pub(super) async fn refresh_model_catalog(&self) {
+        Self::refresh_catalog(&self.config, &self.shared, Refresh::OnDemand).await;
+        let wanted = catalog_date();
+        // The first round can be one that started before the download.
+        for _ in 0..2 {
+            if *super::lock(&self.checked_catalog) == wanted {
+                return;
+            }
+            // A new model usually ships with the CLI release that supports it.
+            super::maintenance::invalidate_all();
+            self.refresh().await;
+        }
+    }
+
+    /// The periodic check of `ManagedServerProvider`, while a client watches the provider status.
+    pub async fn check_on_interval(&self) {
+        let interval = || {
+            let settings = read_settings(&self.config.settings_path());
+            crate::host::settings_patch::provider_health_interval(&settings)
+        };
+        let mut rechecks: Vec<String> = Vec::new();
+        loop {
+            let wait = match interval() {
+                Some(_) if !rechecks.is_empty() => FAILED_CHECK_RECHECK_DELAY,
+                Some(interval) => interval,
+                None => Duration::from_secs(60),
+            };
+            tokio::time::sleep(wait).await;
+            if interval().is_none() {
+                continue;
+            }
+            let settings = read_settings(&self.config.settings_path());
+            let watched = |scope: Value| {
+                crate::host::background::get().should_run_scope_work(&scope, &settings)
+            };
+            let everyone = watched(json!({"type": "provider-status"}));
+            let failed = std::mem::take(&mut rechecks);
+            let due: Vec<String> = self
+                .providers()
+                .iter()
+                .filter(|provider| provider["enabled"] == true && checks_on_interval(provider))
+                .filter_map(|provider| str_field(provider, "instanceId"))
+                .filter(|id| failed.is_empty() || failed.iter().any(|failed| failed == id))
+                .filter(|id| {
+                    everyone || watched(json!({"type": "provider-status", "instanceId": id}))
+                })
+                .map(str::to_owned)
+                .collect();
+            let checks = due.iter().map(|id| {
+                let how = if failed.contains(id) {
+                    Check::Background
+                } else {
+                    Check::Periodic
+                };
+                self.probe(Some(id), how)
+            });
+            futures_util::future::join_all(checks).await;
+            rechecks = due
+                .into_iter()
+                .filter(|id| std::mem::take(&mut *super::lock(&self.shared.instance(id).recheck)))
+                .collect();
+        }
+    }
+
+    async fn probe(&self, only: Option<&str>, how: Check) -> Vec<Value> {
+        let (config, shared) = (self.config.clone(), self.shared.clone());
+        tokio::spawn(async move { Self::refresh_catalog(&config, &shared, Refresh::Stale).await });
+        let catalog = catalog_date();
         let settings = read_settings(&self.config.settings_path());
         let caches = self.config.caches_dir();
         let _ = std::fs::create_dir_all(&caches);
@@ -547,9 +714,12 @@ impl Status {
                     .unwrap_or_default()
                     .to_owned();
                 let instance = configured.get(&instance_id).cloned().unwrap_or(Value::Null);
-                self.probe_one(placeholder, instance_id, instance, enable_checks, requested)
+                self.probe_one(placeholder, instance_id, instance, enable_checks, how)
             });
         futures_util::future::join_all(probes).await;
+        if only.is_none() {
+            *super::lock(&self.checked_catalog) = catalog;
+        }
         self.shared.round.send_modify(|round| *round += 1);
         server_config::read_providers(&caches, &settings)
     }
@@ -560,8 +730,9 @@ impl Status {
         instance_id: String,
         instance: Value,
         enable_checks: bool,
-        requested: bool,
+        how: Check,
     ) {
+        let requested = how == Check::Requested;
         let caches = self.config.caches_dir();
         let state = self.shared.instance(&instance_id);
         let generation = {
@@ -574,6 +745,16 @@ impl Status {
                 })
                 .unwrap_or_else(|| placeholder.clone());
             let snapshot = probe_instance(placeholder, &instance, &self.config).await;
+            // One failed periodic check over a ready provider is often transient, so it is
+            // repeated before it shows.
+            if how == Check::Periodic
+                && previous["status"] == "ready"
+                && snapshot["status"] == "error"
+                && snapshot["auth"]["status"] != "unauthenticated"
+            {
+                *super::lock(&state.recheck) = true;
+                return;
+            }
             let driver = str_field(&snapshot, "driver")
                 .unwrap_or_default()
                 .to_owned();
@@ -625,8 +806,9 @@ impl Status {
                 )
                 .await;
                 super::maintenance::enrich(&mut snapshot, &capabilities, enable_checks, true).await;
-                // The latest version's compatibility follows the looked-up version.
-                apply_compatibility(&mut snapshot, &driver);
+                if driver == "claudeAgent" {
+                    claude_catalog::scope_upgrade_message(&mut snapshot);
+                }
                 shared.finish_enrichment(&id, generation, &snapshot);
             });
             generation
@@ -729,12 +911,20 @@ async fn probe_instance(placeholder: Value, instance: &Value, server: &ServerCon
         snapshot.insert("instanceId".into(), json!(instance_id));
         snapshot.insert("driver".into(), json!(driver));
     }
-    if let Some(models) = snapshot["models"].as_array_mut() {
-        mark_legacy(&driver, models);
+    if driver == "codex" {
+        let listed = snapshot["models"].as_array().cloned().unwrap_or_default();
+        snapshot["models"] = json!(codex_models(listed, config));
+        model_manifest::apply_to_codex(&mut snapshot);
     }
     stamp_setup(&mut snapshot, &driver, config);
-    apply_compatibility(&mut snapshot, &driver);
     snapshot
+}
+
+/// `appendCustomCodexModels`: a model the user added borrows the first listed one's options.
+fn codex_models(models: Vec<Value>, config: &Value) -> Vec<Value> {
+    let mut known = models.iter().map(|model| &model["capabilities"]);
+    let borrowed = known.find(|capabilities| !capabilities.is_null()).cloned();
+    super::status_cursor::models_with_custom(models, config, &borrowed.unwrap_or_default())
 }
 
 /// `parseCliVersionResult`: the first `x.y.z` in a version banner.
@@ -793,7 +983,7 @@ fn version_triple(text: &str) -> Option<((u64, u64, u64), bool, bool)> {
 }
 
 /// `satisfiesSemverRange`: `||` groups of space-separated comparators.
-fn in_range(version: &str, range: &str) -> bool {
+pub(super) fn in_range(version: &str, range: &str) -> bool {
     static VERSION: OnceLock<regex::Regex> = OnceLock::new();
     let pattern = VERSION.get_or_init(|| {
         regex::Regex::new(
@@ -875,16 +1065,15 @@ pub(super) fn broken_version(driver: &str, name: &str, version: &str) -> Option<
 }
 
 pub(super) fn compatibility_advisory(driver: &str, version: Option<&str>) -> Option<Value> {
-    let policy = manifest()["compatibility"]
-        .as_array()?
-        .iter()
-        .find(|entry| {
-            entry["driver"] == driver
-                && in_range(
-                    codex::CLIENT_VERSION,
-                    entry["t3CodeRange"].as_str().unwrap_or_default(),
-                )
-        })?;
+    let rate = |manifest: &Value| rate_version(manifest, driver, version);
+    rate(&model_manifest::current()).or_else(|| rate(&model_manifest::bundled()))
+}
+
+fn rate_version(manifest: &Value, driver: &str, version: Option<&str>) -> Option<Value> {
+    let policy = manifest["compatibility"].as_array()?.iter().find(|entry| {
+        let releases = entry["t3CodeRange"].as_str().unwrap_or_default();
+        entry["driver"] == driver && in_range(codex::CLIENT_VERSION, releases)
+    })?;
     let unprefixed = version.map(|version| version.strip_prefix('v').unwrap_or(version));
     let stable = match (policy["versionPattern"].as_str(), unprefixed) {
         (Some(pattern), Some(text)) => regex::Regex::new(pattern)
@@ -896,15 +1085,8 @@ pub(super) fn compatibility_advisory(driver: &str, version: Option<&str>) -> Opt
             .or(Some(text)),
         (_, text) => text,
     };
-    let plain = |text: &str| {
-        let parts: Vec<&str> = text.split('.').collect();
-        parts.len() == 3
-            && parts
-                .iter()
-                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-    };
     let status = stable
-        .filter(|stable| plain(stable))
+        .filter(|stable| model_manifest::is_release(stable))
         .and_then(|stable| {
             policy["ranges"]
                 .as_array()?
@@ -948,7 +1130,8 @@ pub(super) fn compatibility_advisory(driver: &str, version: Option<&str>) -> Opt
 
 /// `applyProviderCompatibility`: enabled, installed snapshots carry the advisory for their
 /// version, and for the latest version when one is known.
-fn apply_compatibility(snapshot: &mut Value, driver: &str) {
+fn apply_compatibility(snapshot: &mut Value) {
+    let driver = &str_field(snapshot, "driver").unwrap_or_default().to_owned();
     let Value::Object(object) = snapshot else {
         return;
     };
@@ -969,23 +1152,6 @@ fn apply_compatibility(snapshot: &mut Value, driver: &str) {
         advisory["latestVersionStatus"] = latest["status"].clone();
     }
     object.insert("compatibilityAdvisory".into(), advisory);
-}
-
-/// Manifest models that need a newer CLI than the installed one.
-fn update_required_models(driver: &str, adapter: &str, version: Option<&str>) -> Vec<Value> {
-    let Some(version) = version else {
-        return Vec::new();
-    };
-    manifest()["providers"][driver]["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|model| {
-            let min = model["adapter"][adapter]["minVersion"].as_str()?;
-            (!in_range(version, &format!(">={min}")))
-                .then(|| json!({"slug": model["slug"], "name": model["name"], "minVersion": min}))
-        })
-        .collect()
 }
 
 // ---------------------------------------------------------------- Codex
@@ -1208,6 +1374,70 @@ fn codex_reset_credits(summary: &Value) -> Option<Value> {
     Some(credits)
 }
 
+/// `parseCodexSkillsListResponse`.
+fn codex_skills(response: &Value, cwd: &str) -> Vec<Value> {
+    let entries = response["data"].as_array().map_or(&[][..], Vec::as_slice);
+    let own = entries.iter().find(|entry| entry["cwd"] == cwd);
+    let listed = match own {
+        Some(entry) => std::slice::from_ref(entry),
+        None => entries,
+    };
+    let skills = listed
+        .iter()
+        .flat_map(|entry| entry["skills"].as_array().into_iter().flatten());
+    skills
+        .map(|skill| {
+            let mut entry = json!({"name": skill["name"], "path": skill["path"],
+                "enabled": skill["enabled"]});
+            let interface = &skill["interface"];
+            let short = skill["shortDescription"]
+                .as_str()
+                .or(interface["shortDescription"].as_str());
+            for (key, value) in [
+                ("description", skill["description"].as_str()),
+                ("scope", skill["scope"].as_str()),
+                ("displayName", interface["displayName"].as_str()),
+                ("shortDescription", short),
+            ] {
+                if let Some(value) = value.filter(|value| !value.is_empty()) {
+                    entry[key] = json!(value);
+                }
+            }
+            entry
+        })
+        .collect()
+}
+
+/// The skills Codex offers in `cwd`; `None` when it did not answer.
+pub(super) async fn scan_codex(instance: &Value, cwd: &Path) -> Option<Vec<Value>> {
+    let mut launch = codex::launch(instance);
+    launch
+        .env
+        .push((PROBE_ENV.0.to_owned(), PROBE_ENV.1.to_owned()));
+    let here = std::env::current_dir().ok()?;
+    let (client, _inbound) = AcpClient::spawn_with(&Spawn {
+        command: &launch.binary,
+        args: &launch.args,
+        cwd: &here,
+        env: launch.env,
+        env_remove: Vec::new(),
+        jsonrpc_member: false,
+        log_label: "codex skills",
+    })
+    .ok()?;
+    let cwd = cwd.display().to_string();
+    let read = async {
+        let initialize = codex::initialize_params(false);
+        client.request("initialize", initialize).await.ok()?;
+        client.notify("initialized", Value::Null).await.ok()?;
+        let params = json!({"cwds": [cwd], "forceReload": true});
+        client.request("skills/list", params).await.ok()
+    };
+    let listed = tokio::time::timeout(SCAN_TIMEOUT, read).await;
+    client.shutdown(Duration::from_secs(5)).await;
+    Some(codex_skills(&listed.ok()??, &cwd))
+}
+
 async fn probe_codex(instance: &Value, cwd: &Path) -> Value {
     let mut launch = codex::launch(instance);
     launch
@@ -1269,15 +1499,10 @@ async fn probe_codex_client(client: &AcpClient, cwd: &Path) -> Value {
                 super::acp::AcpError::Rpc { message, .. } => message.clone(),
                 other => other.to_string(),
             };
-            let mut fields = json!({"installed": true, "version": version, "status": "error",
+            return json!({"installed": true, "version": version, "status": "error",
                 "auth": {"status": "unknown"},
                 "message": format!("Codex app-server provider probe failed: {detail}."),
                 "models": [], "skills": [], "slashCommands": codex_slash_commands()});
-            let required = update_required_models("codex", "codex", version.as_deref());
-            if !required.is_empty() {
-                fields["updateRequiredModels"] = Value::Array(required);
-            }
-            return fields;
         }
     };
     let account_info = &account["account"];
@@ -1327,7 +1552,6 @@ async fn probe_codex_client(client: &AcpClient, cwd: &Path) -> Value {
     let mut fields = Map::new();
     fields.insert("installed".into(), json!(true));
     fields.insert("version".into(), json!(version));
-    let compat = compatibility_advisory("codex", version.as_deref());
     let mut auth = json!({"status": "authenticated"});
     match account_info["type"].as_str() {
         Some("chatgpt") => {
@@ -1403,38 +1627,9 @@ async fn probe_codex_client(client: &AcpClient, cwd: &Path) -> Value {
             }
         }
     }
-    let skill_entries = skills.ok().map(|response| {
-        let data = response["data"].as_array().cloned().unwrap_or_default();
-        let matching = data.iter().find(|entry| entry["cwd"] == cwd_text);
-        let list: Vec<Value> = match matching {
-            Some(entry) => entry["skills"].as_array().cloned().unwrap_or_default(),
-            None => data
-                .iter()
-                .flat_map(|entry| entry["skills"].as_array().cloned().unwrap_or_default())
-                .collect(),
-        };
-        list.iter()
-            .map(|skill| {
-                let mut entry = json!({"name": skill["name"], "path": skill["path"], "enabled": skill["enabled"]});
-                if let Some(d) = skill["description"].as_str().filter(|d| !d.is_empty()) {
-                    entry["description"] = json!(d);
-                }
-                if let Some(scope) = skill["scope"].as_str() {
-                    entry["scope"] = json!(scope);
-                }
-                if let Some(name) = skill["interface"]["displayName"].as_str() {
-                    entry["displayName"] = json!(name);
-                }
-                if let Some(short) = skill["shortDescription"]
-                    .as_str()
-                    .or(skill["interface"]["shortDescription"].as_str())
-                {
-                    entry["shortDescription"] = json!(short);
-                }
-                entry
-            })
-            .collect::<Vec<_>>()
-    });
+    let skill_entries = skills
+        .ok()
+        .map(|response| codex_skills(&response, &cwd_text));
     fields.insert("status".into(), json!("ready"));
     fields.insert("auth".into(), auth);
     fields.insert(
@@ -1458,391 +1653,21 @@ async fn probe_codex_client(client: &AcpClient, cwd: &Path) -> Value {
         }
         fields.insert("usageLimits".into(), usage);
     }
-    let required = update_required_models("codex", "codex", version.as_deref());
-    if !required.is_empty() {
-        fields.insert("updateRequiredModels".into(), Value::Array(required));
-    }
     let home = initialize["codexHome"].as_str().unwrap_or("~/.codex");
     fields.insert(
         "continuation".into(),
         json!({"groupKey": format!("codex:home:{home}")}),
     );
-    if let Some(compat) = compat {
-        fields.insert("compatibilityAdvisory".into(), compat);
-    }
     Value::Object(fields)
 }
 
 // ---------------------------------------------------------------- Claude
 
-/// `withUltracodeToggle`: Ultracode is its own switch, not a reasoning level.
-fn with_ultracode_toggle(capabilities: &Value) -> Value {
-    let mut descriptors = Vec::new();
-    for descriptor in capabilities["optionDescriptors"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        if descriptor["id"] == "effort"
-            && descriptor["options"]
-                .as_array()
-                .is_some_and(|options| options.iter().any(|o| o["id"] == "ultracode"))
-        {
-            let mut effort = descriptor.clone();
-            if let Some(options) = effort["options"].as_array_mut() {
-                options.retain(|o| o["id"] != "ultracode");
-            }
-            descriptors.push(effort);
-            descriptors.push(json!({"id": "ultracode", "label": "Ultracode", "type": "boolean"}));
-        } else {
-            descriptors.push(descriptor.clone());
-        }
-    }
-    json!({"optionDescriptors": descriptors})
-}
-
-/// The bundled Claude catalog models the installed CLI can run.
-pub fn claude_catalog_models(version: Option<&str>) -> Vec<Value> {
-    let provider = &manifest()["providers"]["claudeAgent"];
-    let default = provider["defaults"]["chat"].as_str().unwrap_or_default();
-    provider["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|model| {
-            match (
-                version,
-                model["adapter"]["claudeCode"]["minVersion"].as_str(),
-            ) {
-                (Some(version), Some(min)) => in_range(version, &format!(">={min}")),
-                _ => true,
-            }
-        })
-        .map(|model| {
-            let profile = model["profile"].as_str().unwrap_or_default();
-            let capabilities = &provider["profiles"][profile]["capabilities"];
-            let mut entry = json!({"slug": model["slug"], "name": model["name"]});
-            if let Some(aliases) = model.get("aliases") {
-                entry["aliases"] = aliases.clone();
-            }
-            entry["isCustom"] = json!(false);
-            if model["slug"] == default {
-                entry["isDefault"] = json!(true);
-            }
-            entry["capabilities"] = if capabilities.is_null() {
-                json!({"optionDescriptors": []})
-            } else {
-                with_ultracode_toggle(capabilities)
-            };
-            entry
-        })
-        .collect()
-}
-
-fn claude_catalog_entry(model: &str) -> Option<(&'static Value, &'static Value)> {
-    let provider = &manifest()["providers"]["claudeAgent"];
-    let entry = provider["models"].as_array()?.iter().find(|m| {
-        m["slug"] == model
-            || m["aliases"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|x| x == model))
-    })?;
-    Some((entry, &provider["profiles"][entry["profile"].as_str()?]))
-}
-
-pub fn claude_in_catalog(model: &str) -> bool {
-    claude_catalog_entry(model).is_some()
-}
-
-/// `resolveClaudeCatalogModel(...).model.slug`: exact slugs first, then aliases ignoring case.
-pub fn claude_model_slug(model: &str) -> Option<String> {
-    let value = model.trim();
-    if value.is_empty() {
-        return None;
-    }
-    let models = manifest()["providers"]["claudeAgent"]["models"].as_array()?;
-    models
-        .iter()
-        .find(|m| m["slug"] == value)
-        .or_else(|| {
-            models.iter().find(|m| {
-                m["aliases"].as_array().is_some_and(|aliases| {
-                    aliases
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .any(|alias| alias.eq_ignore_ascii_case(value))
-                })
-            })
-        })
-        .and_then(|m| m["slug"].as_str())
-        .map(str::to_owned)
-}
-
-/// Whether the model's select option `id` offers `value` (`claudeSubagentModelSelection`).
-pub fn claude_offers_option(model: &str, id: &str, value: &str) -> bool {
-    let Some((_, profile)) = claude_catalog_entry(model) else {
-        return false;
-    };
-    profile["capabilities"]["optionDescriptors"]
-        .as_array()
-        .and_then(|descriptors| descriptors.iter().find(|d| d["id"] == id))
-        .filter(|descriptor| descriptor["type"] == "select")
-        .and_then(|descriptor| descriptor["options"].as_array())
-        .is_some_and(|options| options.iter().any(|option| option["id"] == value))
-}
-
-/// A select option's current value: the selection when the model offers it, else its default.
-fn claude_option_value(profile: &Value, id: &str, options: &Value) -> Option<String> {
-    let descriptor = profile["capabilities"]["optionDescriptors"]
-        .as_array()?
-        .iter()
-        .find(|d| d["id"] == id)?;
-    let choices = descriptor["options"].as_array()?;
-    let selected = options
-        .as_array()
-        .and_then(|list| list.iter().find(|o| o["id"] == id))
-        .and_then(|o| o["value"].as_str())
-        .filter(|value| choices.iter().any(|c| c["id"] == *value));
-    selected
-        .or_else(|| {
-            choices
-                .iter()
-                .find(|c| c["isDefault"] == true)
-                .and_then(|c| c["id"].as_str())
-        })
-        .map(str::to_owned)
-}
-
-/// `resolveClaudeCatalogContextWindowTokens`: the fixed window, else the selected window's size.
-pub fn claude_context_window(model: &str, options: &Value) -> Option<i64> {
-    let (_, profile) = claude_catalog_entry(model)?;
-    let runtime = &profile["adapter"]["claudeCode"];
-    if let Some(fixed) = runtime["fixedContextWindowTokens"].as_i64() {
-        return Some(fixed);
-    }
-    let window = claude_option_value(profile, "contextWindow", options)?;
-    runtime["contextWindowTokens"][window.as_str()].as_i64()
-}
-
-/// `resolveClaudeCatalogEffort` then `normalizeClaudeCatalogEffort`: the effort Claude Code is
-/// launched with (the catalog's `effortMap` renames or drops some levels).
-pub fn claude_effort(model: &str, options: &Value) -> Option<String> {
-    let raw = options
-        .as_array()
-        .and_then(|list| list.iter().find(|o| o["id"] == "effort"))
-        .and_then(|o| o["value"].as_str());
-    let Some((_, profile)) = claude_catalog_entry(model) else {
-        return raw
-            .map(str::trim)
-            .filter(|e| ["low", "medium", "high", "xhigh", "max"].contains(e))
-            .map(str::to_owned);
-    };
-    let effort = claude_option_value(profile, "effort", options)?;
-    match profile["adapter"]["claudeCode"]["effortMap"].get(&effort) {
-        Some(mapped) => mapped.as_str().map(str::to_owned),
-        None => Some(effort),
-    }
-}
-
-/// `compileClaudeModelSelection(...).settings`: the selection's switches as Claude settings.
-pub fn claude_selection_settings(model: &str, options: &Value) -> Map<String, Value> {
-    let selected = |id: &str| {
-        options
-            .as_array()
-            .and_then(|list| list.iter().find(|o| o["id"] == id))
-            .map(|o| o["value"].clone())
-    };
-    let entry = claude_catalog_entry(model);
-    let descriptor = |id: &str| {
-        entry.and_then(|(_, profile)| {
-            profile["capabilities"]["optionDescriptors"]
-                .as_array()?
-                .iter()
-                .find(|d| d["id"] == id && d["type"] == "boolean")
-        })
-    };
-    let mut settings = Map::new();
-    if (entry.is_none() || descriptor("thinking").is_some())
-        && let Some(thinking) = selected("thinking").filter(Value::is_boolean)
-    {
-        settings.insert("alwaysThinkingEnabled".into(), thinking);
-    }
-    if descriptor("fastMode").is_some() {
-        let fast = selected("fastMode").filter(Value::is_boolean);
-        settings.insert("fastMode".into(), fast.unwrap_or(Value::Bool(false)));
-    }
-    if let Some(descriptor) = descriptor("ultracode") {
-        let raw = if selected("effort").is_some_and(|effort| effort == "ultracode") {
-            selected("ultracode").or(Some(Value::Bool(true)))
-        } else {
-            selected("ultracode")
-        };
-        let ultracode = raw.unwrap_or_else(|| descriptor["currentValue"].clone());
-        if ultracode.is_boolean() {
-            settings.insert("ultracode".into(), ultracode);
-        }
-    }
-    settings
-}
-
-/// `claudeLiveSelectionFlagSettings(compileClaudeModelSelection(...))`: what
-/// `apply_flag_settings` carries for a live selection change.
-pub fn claude_flag_settings(model: &str, options: &Value) -> Value {
-    let selection = claude_selection_settings(model, options);
-    let switch = |id: &str| selection.get(id).cloned().unwrap_or(Value::Null);
-    let mut settings = Map::new();
-    if let Some(effort) = claude_effort(model, options) {
-        settings.insert("effortLevel".into(), Value::String(effort));
-    }
-    settings.insert("fastMode".into(), switch("fastMode"));
-    settings.insert("ultracode".into(), switch("ultracode"));
-    Value::Object(settings)
-}
-
-/// `resolveClaudeCatalogApiModelId`: the canonical slug plus any option suffix (`[1m]`).
-pub fn claude_api_model(model: &str, options: &Value) -> String {
-    let Some((entry, profile)) = claude_catalog_entry(model) else {
-        return model.to_owned();
-    };
-    let slug = entry["slug"].as_str().unwrap_or(model);
-    if let Some(suffixes) = profile["adapter"]["claudeCode"]["modelSuffixes"].as_object() {
-        for (option, values) in suffixes {
-            if let Some(suffix) = claude_option_value(profile, option, options)
-                .and_then(|value| values[value.as_str()].as_str().map(str::to_owned))
-            {
-                return format!("{slug}{suffix}");
-            }
-        }
-    }
-    slug.to_owned()
-}
-
-const CLAUDE_EFFORT_LABELS: [(&str, &str); 5] = [
-    ("low", "Low"),
-    ("medium", "Medium"),
-    ("high", "High"),
-    ("xhigh", "Extra High"),
-    ("max", "Max"),
-];
-
-/// `claudeReportedModels`: models the CLI lists that the catalog does not.
-fn claude_reported_models(catalog: &[Value], reported: &[Value]) -> Vec<Value> {
-    let strip = |id: &str| id.trim_end_matches("[1m]").to_lowercase();
-    let mut known: std::collections::HashSet<String> = catalog
-        .iter()
-        .flat_map(|model| {
-            let mut ids = vec![model["slug"].as_str().unwrap_or_default().to_owned()];
-            ids.extend(
-                model["aliases"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|a| a.as_str().map(str::to_owned)),
-            );
-            ids
-        })
-        .map(|id| strip(&id))
-        .collect();
-    let mut models = Vec::new();
-    for info in reported {
-        let slug = info["value"].as_str().unwrap_or_default().trim();
-        if slug.is_empty() || slug == "default" {
-            continue;
-        }
-        let ids: Vec<String> = [Some(slug), info["resolvedModel"].as_str()]
-            .into_iter()
-            .flatten()
-            .map(strip)
-            .filter(|id| !id.is_empty())
-            .collect();
-        if ids.iter().any(|id| known.contains(id)) {
-            continue;
-        }
-        known.extend(ids);
-        let efforts: Vec<&str> = if info["supportsEffort"] == true {
-            info["supportedEffortLevels"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let descriptors = if efforts.is_empty() {
-            json!([])
-        } else {
-            let mut options = vec![json!({"id": "default", "label": "Default", "isDefault": true})];
-            options.extend(
-                efforts
-                    .iter()
-                    .map(|id| json!({"id": id, "label": label_for(&CLAUDE_EFFORT_LABELS, id)})),
-            );
-            json!([{"id": "effort", "label": "Reasoning", "type": "select", "options": options}])
-        };
-        let name = info["displayName"]
-            .as_str()
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .unwrap_or(slug);
-        models.push(json!({"slug": slug, "name": name, "isCustom": false,
-            "capabilities": {"optionDescriptors": descriptors}}));
-    }
-    models
-}
-
-async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
-    let launch = claude::launch_base(instance);
-    // `mergeClaudeProcessEnvironment`: every Claude process carries T3's entrypoint unless the
-    // user's Claude settings name another (already in `launch.env`, which wins).
-    let mut version_env = vec![("CLAUDE_CODE_ENTRYPOINT".to_owned(), "t3-code".to_owned())];
-    version_env.extend(launch.env.iter().cloned());
-    let version = match run_version(&launch.binary, cwd, &version_env).await {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return json!({"installed": false, "version": null, "status": "error",
-                "auth": {"status": "unknown"},
-                "models": claude_catalog_models(None),
-                "message": "Claude Agent CLI (`claude`) was not found on PATH."});
-        }
-        Err(_) => {
-            return json!({"installed": true, "version": null, "status": "error",
-                "auth": {"status": "unknown"},
-                "message": "Failed to execute Claude Agent CLI health check."});
-        }
-        Ok((false, version)) => {
-            return json!({"installed": true, "version": version, "status": "error",
-                "auth": {"status": "unknown"},
-                "message": "Claude Agent CLI is installed but failed to run."});
-        }
-        Ok((true, version)) => version,
-    };
-    let catalog = claude_catalog_models(version.as_deref());
-    let mut fields = Map::new();
-    fields.insert("installed".into(), json!(true));
-    fields.insert("version".into(), json!(version));
-    fields.insert(
-        "setup".into(),
-        json!({"canAuthenticate": true, "canInstall": false}),
-    );
-    let home = launch
-        .env
-        .iter()
-        .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
-        .map(|(_, v)| v.clone())
-        .unwrap_or_else(|| codex::expand_home("~/.claude"));
-    fields.insert(
-        "continuation".into(),
-        json!({"groupKey": format!("claude:home:{home}")}),
-    );
-    if let Some(compat) = compatibility_advisory("claudeAgent", version.as_deref()) {
-        fields.insert("compatibilityAdvisory".into(), compat);
-    }
-    let compact = json!({"name": "compact", "description": "Summarize the conversation and reduce context usage"});
-    let required = claude_update_required_models(version.as_deref());
-    if !required.is_empty() {
-        fields.insert("updateRequiredModels".into(), Value::Array(required));
-    }
-    // The capabilities probe: a stream-json process that only answers control requests.
+/// The capabilities probe: a stream-json process that only answers control requests.
+fn claude_control(
+    launch: &claude::Launch,
+    cwd: &Path,
+) -> Result<Arc<StreamJsonClient>, super::stream_json::StreamError> {
     let mut args = claude::stream_json_args();
     args.extend([
         "--setting-sources=user,project,local".to_owned(),
@@ -1868,36 +1693,16 @@ async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
         "CLAUDE_CODE_SDK_READS_SESSION_STATE".to_owned(),
         "1".to_owned(),
     ));
-    let probe = async {
-        let (client, _inbound) = StreamJsonClient::spawn(&launch.binary, &args, cwd, &probe_env)?;
-        let initialize = client
-            .control(json!({"subtype": "initialize", "systemPrompt": [""]}))
-            .await;
-        let usage = client
-            .control(json!({"subtype": "get_usage", "skip_behaviors": true}))
-            .await;
-        let settings = client.control(json!({"subtype": "get_settings"})).await;
-        client.close().await;
-        Ok::<_, super::stream_json::StreamError>((initialize?, usage.ok(), settings.ok()))
-    };
-    let Ok((initialize, usage, settings)) = probe.await else {
-        fields.insert("status".into(), json!("warning"));
-        fields.insert("auth".into(), json!({"status": "unknown"}));
-        fields.insert("models".into(), Value::Array(catalog));
-        fields.insert("slashCommands".into(), json!([compact]));
-        fields.insert(
-            "message".into(),
-            json!("Claude Agent CLI failed while checking account status."),
-        );
-        return Value::Object(fields);
-    };
-    let reported = initialize["models"].as_array().cloned().unwrap_or_default();
-    let mut models = catalog.clone();
-    models.extend(claude_reported_models(&catalog, &reported));
-    // `parseClaudeInitializationCommands` + `dedupeSlashCommands`: names match case-blind, and
-    // a later duplicate fills a description or hint the first lacked.
+    let (client, _inbound) = StreamJsonClient::spawn(&launch.binary, &args, cwd, &probe_env)?;
+    Ok(client)
+}
+
+/// `parseClaudeInitializationCommands` + `dedupeSlashCommands`: names match case-blind, and a
+/// later duplicate fills a description or hint the first lacked.
+fn claude_commands(listed: &Value) -> Vec<Value> {
+    let compact = json!({"name": "compact", "description": "Summarize the conversation and reduce context usage"});
     let mut commands = vec![compact];
-    for command in initialize["commands"].as_array().into_iter().flatten() {
+    for command in listed.as_array().into_iter().flatten() {
         let trimmed = |key: &str| {
             command[key]
                 .as_str()
@@ -1930,6 +1735,112 @@ async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
             None => commands.push(entry),
         }
     }
+    commands
+}
+
+/// `probeClaudeWorkspaceSnapshot`: the skills in Claude's files and the commands it names in
+/// `cwd`. A deleted folder can never answer, so it is not left pending.
+pub(super) async fn scan_claude(instance: Value, cwd: &Path) -> Option<Found> {
+    let launch = Arc::new(claude::launch_base(&instance));
+    let (files, folder) = (launch.clone(), cwd.to_owned());
+    let read = move || super::claude_skills::discover(&files, &folder);
+    let skills = tokio::task::spawn_blocking(read).await.ok()?;
+    let exists = cwd.exists();
+    let commands = async {
+        let client = claude_control(&launch, cwd).ok()?;
+        let initialize = json!({"subtype": "initialize", "systemPrompt": [""]});
+        let initialize = client.control(initialize).await;
+        client.close().await;
+        Some(claude_commands(&initialize.ok()?["commands"]))
+    };
+    let commands = if exists { commands.await } else { None };
+    Some(Found {
+        skills,
+        pending: Some(exists && commands.is_none()),
+        slash_commands: commands,
+        models: Models::Machine,
+    })
+}
+
+async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
+    let launch = claude::launch_base(instance);
+    // `mergeClaudeProcessEnvironment`: every Claude process carries T3's entrypoint unless the
+    // user's Claude settings name another (already in `launch.env`, which wins).
+    let mut version_env = vec![("CLAUDE_CODE_ENTRYPOINT".to_owned(), "t3-code".to_owned())];
+    version_env.extend(launch.env.iter().cloned());
+    let version = match run_version(&launch.binary, cwd, &version_env).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return json!({"installed": false, "version": null, "status": "error",
+                "auth": {"status": "unknown"},
+                "models": claude_catalog::all_models(&instance["config"]),
+                "message": "Claude Agent CLI (`claude`) was not found on PATH."});
+        }
+        Err(_) => {
+            return json!({"installed": true, "version": null, "status": "error",
+                "auth": {"status": "unknown"},
+                "message": "Failed to execute Claude Agent CLI health check."});
+        }
+        Ok((false, version)) => {
+            return json!({"installed": true, "version": version, "status": "error",
+                "auth": {"status": "unknown"},
+                "message": "Claude Agent CLI is installed but failed to run."});
+        }
+        Ok((true, version)) => version,
+    };
+    let mut fields = Map::new();
+    fields.insert("installed".into(), json!(true));
+    fields.insert("version".into(), json!(version));
+    fields.insert(
+        "setup".into(),
+        json!({"canAuthenticate": true, "canInstall": false}),
+    );
+    let home = launch
+        .env
+        .iter()
+        .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| codex::expand_home("~/.claude"));
+    fields.insert(
+        "continuation".into(),
+        json!({"groupKey": format!("claude:home:{home}")}),
+    );
+    let required = claude_catalog::update_required_models(version.as_deref());
+    if !required.is_empty() {
+        fields.insert("updateRequiredModels".into(), Value::Array(required));
+    }
+    let probe = async {
+        let client = claude_control(&launch, cwd)?;
+        let initialize = client
+            .control(json!({"subtype": "initialize", "systemPrompt": [""]}))
+            .await;
+        let usage = client
+            .control(json!({"subtype": "get_usage", "skip_behaviors": true}))
+            .await;
+        let settings = client.control(json!({"subtype": "get_settings"})).await;
+        client.close().await;
+        Ok::<_, super::stream_json::StreamError>((initialize?, usage.ok(), settings.ok()))
+    };
+    let Ok((initialize, usage, settings)) = probe.await else {
+        fields.insert("status".into(), json!("warning"));
+        fields.insert("auth".into(), json!({"status": "unknown"}));
+        let config = &instance["config"];
+        let (models, _) = claude_catalog::installed_models(version.as_deref(), config, &[], None);
+        fields.insert("models".into(), json!(models));
+        fields.insert("slashCommands".into(), json!(claude_commands(&Value::Null)));
+        fields.insert(
+            "message".into(),
+            json!("Claude Agent CLI failed while checking account status."),
+        );
+        return Value::Object(fields);
+    };
+    let reported = initialize["models"].as_array().cloned().unwrap_or_default();
+    let (models, reports_gateway) = claude_catalog::installed_models(
+        version.as_deref(),
+        &instance["config"],
+        &reported,
+        settings.as_ref(),
+    );
+    let commands = claude_commands(&initialize["commands"]);
     let account = &initialize["account"];
     let base_url = settings
         .as_ref()
@@ -1949,7 +1860,7 @@ async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
     let api_provider = account["apiProvider"].as_str();
     let subscription = account["subscriptionType"]
         .as_str()
-        .or(usage.as_ref().and_then(|u| u["subscription_type"].as_str()));
+        .filter(|subscription| !subscription.is_empty());
     let email = account["email"].as_str();
     let has_key = api_key_source.is_some_and(|s| s != "none");
     let authenticated = api_provider.is_some_and(|p| p != "firstParty")
@@ -1962,7 +1873,19 @@ async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
         fields.insert("auth".into(), json!({"status": "unauthenticated"}));
         fields.insert("models".into(), Value::Array(models));
         fields.insert("slashCommands".into(), Value::Array(commands));
-        fields.insert("message".into(), json!("Claude Code is not signed in. Sign in to Claude Code in this provider's settings, or run `claude auth login`, then try again."));
+        let own = launch
+            .env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "CLAUDE_CONFIG_DIR");
+        let config_dir = own
+            .map(|(_, dir)| dir.clone())
+            .or_else(|| std::env::var("CLAUDE_CONFIG_DIR").ok());
+        let message = match config_dir {
+            Some(dir) => super::claude_outcome::signed_out_message(Some(&dir), &cwd.to_string_lossy()),
+            None => "Claude Code is not signed in. Sign in to Claude Code in this provider's settings, or run `claude auth login`, then try again.".to_owned(),
+        };
+        fields.insert("message".into(), json!(message));
         return Value::Object(fields);
     }
     let mut auth = json!({"status": "authenticated"});
@@ -1976,21 +1899,21 @@ async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
         auth["type"] = json!("customEndpoint");
         auth["label"] = json!("Custom API endpoint");
         auth["endpoint"] = json!(endpoint);
-    } else if has_key || matches!(token_source, Some("apiKey" | "ANTHROPIC_API_KEY")) {
+    } else if has_key || is_api_key(token_source.unwrap_or_default()) {
         auth["type"] = json!("apiKey");
         auth["label"] = json!("Claude API Key");
     } else if let Some(subscription) = subscription {
         auth["type"] = json!(subscription);
-        auth["label"] = json!(format!("Claude {} Subscription", title_case(subscription)));
+        auth["label"] = json!(subscription_label(subscription));
     }
     let usage_limits = super::claude_usage::limits(usage.as_ref());
     fields.insert("status".into(), json!("ready"));
     fields.insert("auth".into(), auth);
-    if let Some(message) = claude_upgrade_message(version.as_deref()) {
+    if let Some(message) = claude_catalog::upgrade_message(version.as_deref(), None) {
         fields.insert("message".into(), json!(message));
     }
     // Claude Code lists gateway models only while its gateway cache holds this base URL.
-    if models.len() == catalog.len() {
+    if !reports_gateway {
         fields.insert("modelsIncomplete".into(), json!(true));
     }
     fields.insert("models".into(), Value::Array(models));
@@ -1999,52 +1922,42 @@ async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
     Value::Object(fields)
 }
 
-/// `resolveClaudeUpdateRequiredModels`: current models the installed CLI is too old for.
-fn claude_update_required_models(version: Option<&str>) -> Vec<Value> {
-    let Some(version) = version else {
-        return Vec::new();
-    };
-    manifest()["providers"]["claudeAgent"]["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|model| model["status"] != "legacy")
-        .filter_map(|model| {
-            let min = model["adapter"]["claudeCode"]["minVersion"].as_str()?;
-            if in_range(version, &format!(">={min}")) {
-                return None;
-            }
-            let mut entry = json!({"slug": model["slug"], "name": model["name"]});
-            if let Some(badge) = model.get("badge") {
-                entry["badge"] = badge.clone();
-            }
-            entry["minVersion"] = json!(min);
-            Some(entry)
-        })
+/// Lowercase, without the separators the CLI's versions spell differently.
+fn squashed(value: &str) -> String {
+    let is_separator = |c: &char| c.is_whitespace() || matches!(c, '_' | '-');
+    value
+        .to_lowercase()
+        .chars()
+        .filter(|c| !is_separator(c))
         .collect()
 }
 
-/// `formatClaudeVersionUpgradeMessage` without an install channel: the model with the lowest
-/// minimum version the CLI is too old for.
-fn claude_upgrade_message(version: Option<&str>) -> Option<String> {
-    let parse = |text: &str| -> Option<(u64, u64, u64)> {
-        let mut parts = text.split('.').map(|p| p.parse::<u64>().ok());
-        Some((parts.next()??, parts.next()??, parts.next()??))
+/// `normalizeClaudeAuthMethod`.
+fn is_api_key(token_source: &str) -> bool {
+    let source = squashed(token_source);
+    ["apikey", "anthropicapikey", "anthropicauthtoken"].contains(&source.as_str())
+}
+
+/// `formatClaudeSubscriptionAuthLabel`.
+fn subscription_label(subscription: &str) -> String {
+    let plan = match squashed(subscription).as_str() {
+        "claudemaxsubscription" | "claudemax5xsubscription" | "max" | "maxplan" | "max5" => {
+            "Max".to_owned()
+        }
+        "claudemax20xsubscription" | "max20" => "Ultra".to_owned(),
+        "claudeenterprisesubscription" | "enterprise" => "Enterprise".to_owned(),
+        "claudeteamsubscription" | "team" => "Team".to_owned(),
+        "claudeprosubscription" | "pro" => "Pro".to_owned(),
+        "claudefreesubscription" | "free" => "Free".to_owned(),
+        _ => title_case(subscription),
     };
-    let (model, min) = manifest()["providers"]["claudeAgent"]["models"]
-        .as_array()?
-        .iter()
-        .filter_map(|model| {
-            let min = model["adapter"]["claudeCode"]["minVersion"].as_str()?;
-            let too_old = version.is_none_or(|version| !in_range(version, &format!(">={min}")));
-            too_old.then_some((model, min))
-        })
-        .min_by_key(|(_, min)| parse(min))?;
-    let label = version.map_or("the installed version".to_owned(), |v| format!("v{v}"));
-    Some(format!(
-        "Claude Code {label} is too old for {}. Upgrade to v{min} or newer to access it.",
-        model["name"].as_str().unwrap_or_default()
-    ))
+    let known = squashed(&plan);
+    match (known.starts_with("claude"), known.ends_with("subscription")) {
+        (true, true) => plan,
+        (true, false) => format!("{plan} Subscription"),
+        (false, true) => format!("Claude {plan}"),
+        (false, false) => format!("Claude {plan} Subscription"),
+    }
 }
 
 fn title_case(value: &str) -> String {
@@ -2141,27 +2054,6 @@ mod tests {
                  "options": [{"id": "standard", "label": "Standard", "isDefault": true}],
                  "currentValue": "standard"}
             ]})
-        );
-    }
-
-    #[test]
-    fn claude_catalog_splits_ultracode() {
-        let models = claude_catalog_models(Some("2.1.337"));
-        let opus = models
-            .iter()
-            .find(|m| m["slug"] == "claude-opus-5-5")
-            .unwrap();
-        assert_eq!(opus["isDefault"], true);
-        let descriptors = opus["capabilities"]["optionDescriptors"]
-            .as_array()
-            .unwrap();
-        assert_eq!(descriptors[1]["id"], "ultracode");
-        assert!(
-            !descriptors[0]["options"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|o| o["id"] == "ultracode")
         );
     }
 }

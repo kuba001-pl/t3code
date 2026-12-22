@@ -11,9 +11,12 @@ use serde_json::{Value, json};
 use super::opencode_server::{self, Conn, Launch, location};
 use super::opencode1_server::{self, CallError, Client};
 use super::status::{PROBE_ENV, parse_version};
+use super::workspace_snapshots::{Found, Models, SCAN_TIMEOUT};
 
 /// `OPENCODE_2_CATALOG_SETTLE_TIMEOUT_MS`.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a 1.x server may take for one list of a folder.
+const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const PROVIDER_NAME_TIMEOUT: Duration = Duration::from_secs(3);
 /// Stops a hung `--version`; wrapped installs can take several seconds to start cold.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -581,6 +584,115 @@ async fn probe_v2(
         "full-access"
     ]);
     fields
+}
+
+/// The commands, skills and models OpenCode offers in `cwd` (`snapshotForCwd`).
+pub(super) async fn scan(instance_id: &str, instance: &Value, cwd: &Path) -> Option<Found> {
+    let launch = launch_of(instance, cwd);
+    let config = &instance["config"];
+    let folder = cwd.display().to_string();
+    if opencode1_server::runs_v2(instance_id, &launch).await.ok()? {
+        let read = opencode_server::with_conn(instance_id, &launch, |conn| async move {
+            // The settled model list answers once OpenCode has scanned the folder.
+            let models = load_settled(&conn, Some(&folder)).await;
+            let query = location(&folder);
+            let (skills, commands) = tokio::join!(
+                conn.get("/api/skill", &query),
+                conn.get("/api/command", &query)
+            );
+            Some((models, skills.ok()?, commands.ok()?))
+        });
+        let (models, skills, commands) = tokio::time::timeout(SCAN_TIMEOUT, read)
+            .await
+            .ok()?
+            .ok()??;
+        let commands = commands_v2(&commands["data"]);
+        return Some(Found {
+            skills: skills_v2(&skills["data"]),
+            pending: (commands.len() > 1).then_some(false),
+            slash_commands: Some(commands),
+            models: models.map_or(Models::Pending, |models| {
+                Models::Own(provider_models(config, &models))
+            }),
+        });
+    }
+    let read =
+        opencode1_server::with_client(instance_id, &launch, &folder, |client, _| async move {
+            let limit = |path: &'static str| {
+                let client = &client;
+                async move { tokio::time::timeout(LIST_TIMEOUT, client.get(path)).await }
+            };
+            tokio::join!(
+                client.get("/skill"),
+                limit("/command"),
+                limit("/provider"),
+                limit("/agent")
+            )
+        });
+    let (skills, commands, providers, agents) =
+        tokio::time::timeout(SCAN_TIMEOUT, read).await.ok()?.ok()?;
+    let models = match (providers, agents) {
+        (Ok(Ok(providers)), Ok(agents)) => {
+            let models = models_v1(&providers, &agents.unwrap_or_default());
+            Models::Own(with_custom_models(models, config))
+        }
+        _ => Models::Pending,
+    };
+    Some(Found {
+        skills: skills_v1(&skills.ok()?),
+        pending: match &commands {
+            Ok(Ok(_)) => Some(false),
+            Ok(Err(_)) => None,
+            Err(_) => Some(true),
+        },
+        slash_commands: Some(list_of(commands_v1(
+            &commands.ok().and_then(Result::ok).unwrap_or_default(),
+        ))),
+        models,
+    })
+}
+
+fn list_of(value: Value) -> Vec<Value> {
+    match value {
+        Value::Array(list) => list,
+        _ => Vec::new(),
+    }
+}
+
+/// `openCode2SkillsToServerProviderSkills`.
+fn skills_v2(skills: &Value) -> Vec<Value> {
+    let mut listed: Vec<Value> = entries(skills)
+        .map(|skill| {
+            let mut entry = json!({"name": skill["id"], "path": skill["path"], "enabled": true});
+            if skill["name"] != skill["id"] {
+                entry["displayName"] = skill["name"].clone();
+            }
+            if let Some(description) = trimmed(&skill["description"]) {
+                entry["description"] = json!(description);
+                entry["shortDescription"] = json!(description);
+            }
+            entry
+        })
+        .collect();
+    let name = |skill: &Value| skill["name"].as_str().unwrap_or_default().to_owned();
+    listed.sort_by(|a, b| locale_order(&name(a), &name(b)));
+    listed
+}
+
+/// `openCode2CommandsToServerProviderSlashCommands`.
+fn commands_v2(commands: &Value) -> Vec<Value> {
+    let mut listed = list_of(compact());
+    let mut names = HashSet::from(["compact"]);
+    for command in entries(commands) {
+        if let Some(name) = trimmed(&command["name"]).filter(|name| names.insert(name)) {
+            let mut entry = json!({"name": name});
+            if let Some(description) = trimmed(&command["description"]) {
+                entry["description"] = json!(description);
+            }
+            listed.push(entry);
+        }
+    }
+    listed
 }
 
 /// 1.x's providers, agents, skills and commands (`OpenCodeInventory`).

@@ -722,9 +722,13 @@ pub fn steer_into_run(
     let next_attempt_id = ids::attempt(target_id, attempt_ordinal);
     let next_root_id = ids::root_node_attempt(target_id, attempt_ordinal);
     let thread = mutations::load_thread(connection, thread_id)?;
-    let cwd = str_field(&thread, "worktreePath")
-        .or_else(|| str_field(&session, "cwd"))
-        .map(str::to_owned);
+    let cwd = match str_field(&thread, "worktreePath") {
+        Some(worktree) => worktree.to_owned(),
+        None => commands::project_root(
+            connection,
+            str_field(&thread, "projectId").unwrap_or_default(),
+        )?,
+    };
     let scope_id = ids::root_scope(thread_id);
     let mut events = Vec::new();
     let old = |event: Event| {

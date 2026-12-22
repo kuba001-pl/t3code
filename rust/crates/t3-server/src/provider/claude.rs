@@ -332,7 +332,7 @@ fn t3_mcp_servers(session: Option<&McpProviderSessionConfig>) -> Option<Value> {
 }
 
 fn flag_settings(selection: &Value) -> Value {
-    super::status::claude_flag_settings(
+    super::claude_catalog::flag_settings(
         selection["model"].as_str().unwrap_or_default(),
         &selection["options"],
     )
@@ -347,8 +347,8 @@ impl ClaudeSession {
         }
         let selection = &start.run["modelSelection"];
         let model = start.model();
-        let wanted = super::status::claude_api_model(model, &selection["options"]);
-        let settings = super::status::claude_selection_settings(model, &selection["options"]);
+        let wanted = super::claude_catalog::api_model(model, &selection["options"]);
+        let settings = super::claude_catalog::selection_settings(model, &selection["options"]);
         let live = self.selection.lock().await;
         let opened = lock(&self.opened_mode).clone();
         self.thinking == settings.get("alwaysThinkingEnabled").cloned()
@@ -387,7 +387,7 @@ impl ClaudeSession {
     async fn apply_selection(&self, selection: &Value) -> Result<(), ProviderError> {
         let model = selection["model"].as_str().unwrap_or_default();
         let wanted = (
-            super::status::claude_api_model(model, &selection["options"]),
+            super::claude_catalog::api_model(model, &selection["options"]),
             flag_settings(selection),
         );
         let mut live = self.selection.lock().await;
@@ -411,7 +411,7 @@ impl ClaudeSession {
 
 /// The id Claude Code is given for the selected model (`compileClaudeModelSelection().apiModelId`).
 fn api_model(start: &RunStartContext) -> String {
-    super::status::claude_api_model(start.model(), &start.run["modelSelection"]["options"])
+    super::claude_catalog::api_model(start.model(), &start.run["modelSelection"]["options"])
 }
 
 /// The SDK's argv for this session (`ProcessTransport`'s flag order).
@@ -426,7 +426,7 @@ fn session_args(
 ) -> Vec<String> {
     let launch = &plan.base.launch_args;
     let options = &start.run["modelSelection"]["options"];
-    let selection = super::status::claude_selection_settings(start.model(), options);
+    let selection = super::claude_catalog::selection_settings(start.model(), options);
     let summaries =
         selection.get("alwaysThinkingEnabled") != Some(&json!(false)) && !launch.omits_thinking();
     let mut args = stream_json_args();
@@ -434,7 +434,7 @@ fn session_args(
         args.push("--thinking=adaptive".into());
         args.push("--thinking-display=summarized".into());
     }
-    if let Some(effort) = super::status::claude_effort(start.model(), options) {
+    if let Some(effort) = super::claude_catalog::effort(start.model(), options) {
         args.push(format!("--effort={effort}"));
     }
     args.push(format!("--model={}", api_model(start)));
@@ -1469,7 +1469,7 @@ async fn open_session(
             api_model(start),
             flag_settings(&start.run["modelSelection"]),
         )),
-        thinking: super::status::claude_selection_settings(
+        thinking: super::claude_catalog::selection_settings(
             start.model(),
             &start.run["modelSelection"]["options"],
         )
@@ -1928,7 +1928,7 @@ pub(crate) async fn start_turn(
             .to_owned(),
         provider_turn_ordinal: start.provider_turn_ordinal,
         model: start.model().to_owned(),
-        context_window: super::status::claude_context_window(
+        context_window: super::claude_catalog::context_window(
             start.model(),
             &start.run["modelSelection"]["options"],
         ),
