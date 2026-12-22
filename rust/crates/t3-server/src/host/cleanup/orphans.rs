@@ -221,10 +221,10 @@ async fn measure_orphans(found: &[Orphan], sizes: &mut Sizes, manual: bool) {
             continue;
         }
         let measured = if std::mem::take(&mut first) {
-            Some(measure_bounded(&orphan.path, Repositories::Ignore).await)
+            Some(measure_bounded(&orphan.path, Repositories::Ignore, &[]).await)
         } else {
             let Some(limit) = remaining() else { break };
-            measure_within(&orphan.path, Repositories::Ignore, limit).await
+            measure_within(&orphan.path, Repositories::Ignore, &[], limit).await
         };
         if let Some(measured) = measured {
             sizes.push((orphan.path.clone(), measured.bytes));
@@ -235,7 +235,7 @@ async fn measure_orphans(found: &[Orphan], sizes: &mut Sizes, manual: bool) {
             continue;
         }
         let Some(limit) = remaining() else { break };
-        let measured = measure_within(&path, Repositories::Ignore, limit).await;
+        let measured = measure_within(&path, Repositories::Ignore, &[], limit).await;
         // A slow or failed refresh moves to the end too, so it cannot starve the next orphan.
         sizes.retain(|(known, _)| *known != path);
         sizes.push((path, measured.and_then(|m| m.bytes).or(bytes)));

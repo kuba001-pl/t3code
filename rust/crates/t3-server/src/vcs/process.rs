@@ -25,7 +25,7 @@ const SERVER_GIT_CONFIG: [(&str, &str); 3] = [
     ("gc.auto", "0"),
 ];
 
-const REPOSITORY_SELECTORS: [&str; 6] = [
+pub const REPOSITORY_SELECTORS: [&str; 6] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_COMMON_DIR",
@@ -52,7 +52,7 @@ pub struct Run<'a> {
     pub cwd: &'a str,
     pub stdin: Option<String>,
     pub env: Vec<(String, String)>,
-    /// Inherited variables this git process must not see.
+    /// Inherited variables this process must not see.
     pub unset_env: &'static [&'static str],
     pub allow_non_zero_exit: bool,
     pub timeout_ms: Option<u64>,
@@ -408,9 +408,6 @@ async fn run_unbounded(input: &Run<'_>) -> Result<Output, VcsError> {
         .kill_on_drop(true);
     if input.command == "git" {
         apply_git_env(&mut command, &input.env, input.host_language);
-        for name in input.unset_env {
-            command.env_remove(name);
-        }
     } else {
         for (key, value) in &input.env {
             command.env(key, value);
@@ -418,6 +415,9 @@ async fn run_unbounded(input: &Run<'_>) -> Result<Output, VcsError> {
         for (key, value) in server_git_config_env(&input.env) {
             command.env(key, value);
         }
+    }
+    for name in input.unset_env {
+        command.env_remove(name);
     }
     let mut child = command.spawn().map_err(|error| {
         let mut fields = base(input);

@@ -1187,8 +1187,12 @@ impl Manager {
                 state.status = "exited";
                 state.cwd = cwd.to_owned();
                 state.env = env;
-                state.cols = input["cols"].as_u64().map_or(state.cols, |cols| cols as u16);
-                state.rows = input["rows"].as_u64().map_or(state.rows, |rows| rows as u16);
+                state.cols = input["cols"]
+                    .as_u64()
+                    .map_or(state.cols, |cols| cols as u16);
+                state.rows = input["rows"]
+                    .as_u64()
+                    .map_or(state.rows, |rows| rows as u16);
                 state.history = History::new("");
                 state.pending_sequence.clear();
                 state.deltas.clear();

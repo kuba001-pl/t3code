@@ -13,6 +13,7 @@ pub mod lease;
 pub mod paths;
 pub mod projects;
 pub mod search;
+pub mod task_folders;
 pub mod thread_workspace;
 pub mod wire;
 pub mod worktree_restore;

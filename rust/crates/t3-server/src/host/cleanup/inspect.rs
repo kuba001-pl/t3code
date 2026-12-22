@@ -293,8 +293,13 @@ async fn hidden_tracked_change(cwd: &str) -> Result<Option<String>, Fault> {
     Ok(None)
 }
 
-/// `localChangesReason`.
-pub async fn local_changes(cwd: &str, rules: &Rules) -> Result<Option<String>, Fault> {
+/// `localChangesReason`. `nested`: checkouts inspected on their own, whose gitlink may differ on
+/// disk.
+pub async fn local_changes(
+    cwd: &str,
+    rules: &Rules,
+    nested: &[String],
+) -> Result<Option<String>, Fault> {
     let status = driver::exec(
         "StorageCleanup.localChanges",
         cwd,
@@ -321,6 +326,12 @@ pub async fn local_changes(cwd: &str, rules: &Rules) -> Result<Option<String>, F
         .filter(|record| !record.is_empty());
     let mut count = 0;
     while let Some(record) = records.next() {
+        if record.starts_with(' ')
+            && let Some(path) = record.get(3..)
+            && nested.iter().any(|checkout| checkout == path)
+        {
+            continue;
+        }
         count += 1;
         // A rename or copy is followed by the path it came from.
         if record
@@ -386,6 +397,35 @@ pub async fn local_changes(cwd: &str, rules: &Rules) -> Result<Option<String>, F
         },
     };
     Ok(found.map(|file| format!("has ignored files ({file})")))
+}
+
+/// `nestedGitlinksOnly`: Git removes a worktree whose nested checkout's gitlink is gone only with
+/// force. Force only then: status cannot see files inside any other gitlink directory.
+pub async fn nested_gitlinks_only(cwd: &str, nested: &[String]) -> Result<bool, Fault> {
+    if nested.is_empty() {
+        return Ok(false);
+    }
+    let index = driver::exec(
+        "StorageCleanup.nestedGitlinks",
+        cwd,
+        &["ls-files", "--stage", "-z"],
+        marked(16 * 1024 * 1024),
+    )
+    .await?;
+    if index.stdout_truncated {
+        return Ok(false);
+    }
+    let mut found = false;
+    let links = index.stdout.split('\0');
+    for entry in links.filter(|entry| entry.starts_with("160000 ")) {
+        let file = entry.split_once('\t').map_or(entry, |(_, file)| file);
+        if nested.iter().any(|checkout| checkout == file) {
+            found = true;
+        } else if exists(&paths::join(&[cwd, file]))? {
+            return Ok(false);
+        }
+    }
+    Ok(found)
 }
 
 /// Whether removing the worktree needs force, or why its submodules keep it.
@@ -488,7 +528,7 @@ async fn read_submodules(cwd: &str, rules: &Rules) -> Result<Submodules, Fault> 
     }
     // Check files after walking stored history to shorten the gap before forced removal.
     for submodule in &submodules {
-        if let Some(changes) = Box::pin(local_changes(submodule, rules)).await? {
+        if let Some(changes) = Box::pin(local_changes(submodule, rules, &[])).await? {
             return Ok(Submodules::Keep(format!("submodule {changes}")));
         }
     }

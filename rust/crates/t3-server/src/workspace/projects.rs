@@ -586,20 +586,67 @@ pub fn scan_folders(workspace_root: &str, limit: usize) -> Result<Value, Value> 
 
 fn t3_project_file(root: &str) -> Option<Value> {
     let text = std::fs::read_to_string(paths::join(&[root, "t3.json"])).ok()?;
-    serde_json::from_str(&text).ok()
+    crate::host::settings_file::parse_lenient(&text).ok()
+}
+
+pub struct WorktreeLayout {
+    pub create: String,
+    pub remove: Option<String>,
+}
+
+/// The commands a project lays its own thread folders out with (`worktreeLayout` in `t3.json`).
+pub fn worktree_layout(root: &str) -> Option<WorktreeLayout> {
+    const COMMAND_MAX_LENGTH: usize = 4096;
+    let layout = t3_project_file(root)?["worktreeLayout"].take();
+    // A command the schema refuses voids the file.
+    let command = |kind: &str| {
+        let text = layout[kind].as_str()?.trim();
+        (!text.is_empty() && driver::js_len(text) <= COMMAND_MAX_LENGTH).then(|| text.to_owned())
+    };
+    let remove = command("remove");
+    if remove.is_none() && !layout["remove"].is_null() {
+        return None;
+    }
+    Some(WorktreeLayout {
+        create: command("create")?,
+        remove,
+    })
+}
+
+/// Whether someone approved exactly this text: one changed character asks again.
+pub fn layout_command_approved(
+    connection: &rusqlite::Connection,
+    project_id: &str,
+    kind: &str,
+    command: &str,
+) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let stored: Option<String> = connection
+        .query_row(
+            "SELECT command_hash FROM layout_command_approvals WHERE project_id = ?1 AND kind = ?2",
+            [project_id, kind],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored.is_some_and(|hash| hash == command_hash(command)))
+}
+
+/// The folders a project's `t3.json` leaves out.
+pub fn ignored_repositories(root: &str) -> Vec<String> {
+    t3_project_file(root)
+        .and_then(|file| file["ignoreRepositories"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|entry| paths::resolve(&[root, entry]))
+        .collect()
 }
 
 /// `discoverFolders`: the repositories inside a project folder now, less those its `t3.json`
 /// leaves out. A link to one elsewhere is not inside it, whatever its name says.
 fn discover_folders(workspace_root: &str) -> Vec<Value> {
     let root = paths::resolve(&[&paths::expand_home(workspace_root.trim())]);
-    let ignored: Vec<String> = t3_project_file(&root)
-        .and_then(|f| f["ignoreRepositories"].as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(Value::as_str)
-        .map(|e| paths::resolve(&[&root, e]))
-        .collect();
+    let ignored = ignored_repositories(&root);
     let left_out = |path: &str| {
         ignored
             .iter()
@@ -723,9 +770,9 @@ pub fn find_task_folder(
         out
     };
     let mut candidates = ancestors(&named);
-    if let Ok(real) = std::fs::canonicalize(&named) {
-        candidates.extend(ancestors(&real.to_string_lossy()));
-    }
+    candidates.extend(ancestors(&paths::real_location(&named)));
+    // The deepest folder first, whichever spelling found it.
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.len()));
     let mut statement = connection.prepare(
                 "SELECT root, project_id, project_root, anchor, project_path, project_is_worktree, repositories_json FROM task_folders WHERE root = ?1 OR real_root = ?1",
             )?;
@@ -759,30 +806,22 @@ pub async fn layout_commands(state: &SharedState, project_id: &str) -> Result<Va
         .await
         .ok_or_else(|| task_folder_error("read", format!("Project {project_id} was not found.")))?;
     let root = paths::resolve(&[project["workspaceRoot"].as_str().unwrap_or_default()]);
-    let layout = t3_project_file(&root)
-        .map(|f| f["worktreeLayout"].clone())
-        .unwrap_or(Value::Null);
+    let layout = worktree_layout(&root);
+    let declared =
+        layout.map(|layout| [("create", Some(layout.create)), ("remove", layout.remove)]);
     let mut commands = Vec::new();
-    for kind in ["create", "remove"] {
-        let Some(command) = layout[kind]
-            .as_str()
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        let (id, kind_owned) = (project_id.to_owned(), kind.to_owned());
-        let stored = state
-            .read(move |connection| {
-                connection
-                    .query_row("SELECT command_hash FROM layout_command_approvals WHERE project_id = ?1 AND kind = ?2", [id, kind_owned], |row| row.get::<_, String>(0))
-                    .map(Some)
-                    .or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(e) })
-            })
+    for (kind, command) in declared.into_iter().flatten() {
+        let Some(command) = command else { continue };
+        let (id, wanted) = (project_id.to_owned(), command.clone());
+        let approved = state
+            .read(move |connection| layout_command_approved(connection, &id, kind, &wanted))
             .await
-            .map_err(|_| task_folder_error("approve", "Could not read the worktree layout command approvals.".into()))?;
-        let approved = stored.is_some_and(|h| h == command_hash(&command));
+            .map_err(|_| {
+                task_folder_error(
+                    "approve",
+                    "Could not read the worktree layout command approvals.".into(),
+                )
+            })?;
         commands.push(json!({"kind": kind, "command": command, "approved": approved}));
     }
     Ok(json!({"commands": commands}))

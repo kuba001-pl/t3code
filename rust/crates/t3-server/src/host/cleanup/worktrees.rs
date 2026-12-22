@@ -16,7 +16,8 @@ use crate::vcs::driver::{self, Opts};
 use crate::vcs::status_pr::{self, CommitLookupError, Lookups};
 use crate::vcs::worktree::{resolve_commit, resolve_primary_remote_name};
 use crate::vcs::worktree_removal::is_linked_worktree;
-use crate::workspace::{known, lease, paths, projects};
+use crate::workspace::task_folders::{self, Checkout, Phase, TaskFolder, Verdict};
+use crate::workspace::{known, lease, paths};
 
 /// Give settle scripts time to open terminals that protect the worktree.
 const SETTLE_SCRIPT_GRACE_MS: i64 = 60_000;
@@ -40,6 +41,12 @@ enum Outcome {
     Removed {
         reason: String,
         bytes: Option<u64>,
+    },
+    /// A folder of several checkouts, each reported on its own.
+    TaskFolder {
+        reason: String,
+        removal: task_folders::Removal,
+        bytes: HashMap<String, Option<u64>>,
     },
 }
 
@@ -737,13 +744,13 @@ impl<'a> Sweep<'a> {
         if let Some(kept) = blocked().await? {
             return Ok(kept);
         }
-        let inspection = measure_bounded(folder, Repositories::PlainFolder).await;
+        let inspection = measure_bounded(folder, Repositories::PlainFolder, &[]).await;
         if let Some(reason) = inspection.reason {
             return Ok(keep(reason));
         }
         let _lease = lease::exclusive(folder).await;
         // Walked again under the lease: a repository deleted with the folder is gone for good.
-        let last = measure_bounded(folder, Repositories::PlainFolder).await;
+        let last = measure_bounded(folder, Repositories::PlainFolder, &[]).await;
         if let Some(reason) = last.reason {
             return Ok(keep(reason));
         }
@@ -779,7 +786,7 @@ impl<'a> Sweep<'a> {
         let worktree = candidate.path.as_str();
         let rules = &candidate.rules;
         // A full status walks the whole checkout, so only a removable worktree pays for it.
-        if let Some(changes) = inspect::local_changes(worktree, rules).await? {
+        if let Some(changes) = inspect::local_changes(worktree, rules, &[]).await? {
             return Ok(keep(changes));
         }
         if let Some(kept) = self.blocked_since_check(candidate, guarded, chain).await? {
@@ -804,7 +811,7 @@ impl<'a> Sweep<'a> {
         if resolve_commit(worktree, "HEAD").await? != head {
             return Ok(keep("commit changed since check"));
         }
-        if let Some(changes) = inspect::local_changes(worktree, rules).await? {
+        if let Some(changes) = inspect::local_changes(worktree, rules, &[]).await? {
             return Ok(keep(changes));
         }
         if self.settings_changed(candidate) {
@@ -814,7 +821,7 @@ impl<'a> Sweep<'a> {
             Submodules::Keep(reason) => return Ok(keep(reason)),
             Submodules::Remove { force } => force,
         };
-        if force && let Some(changes) = inspect::local_changes(worktree, rules).await? {
+        if force && let Some(changes) = inspect::local_changes(worktree, rules, &[]).await? {
             return Ok(keep(changes));
         }
         let repository = inspect::worktree_repository(worktree).await?;
@@ -842,6 +849,63 @@ impl<'a> Sweep<'a> {
         })
     }
 
+    /// `removeTaskFolder`. `passed` is unset when age, settling or deletion lets the folder go
+    /// whatever its commits.
+    async fn remove_task_folder(
+        &self,
+        candidate: &Candidate<'a>,
+        folder: &TaskFolder,
+        guarded: &[String],
+        chain: &[&'a Value],
+        passed: Option<PassedHead<'_>>,
+        reason: String,
+    ) -> Result<Outcome, Fault> {
+        if let Some(kept) = self.blocked_since_check(candidate, guarded, chain).await? {
+            return Ok(kept);
+        }
+        let _lease = lease::exclusive(&candidate.path).await;
+        if let Some(kept) = self.blocked_since_check(candidate, guarded, chain).await? {
+            return Ok(kept);
+        }
+        if self.settings_changed(candidate) {
+            return Ok(keep("settings changed since check"));
+        }
+        let state = self.input.state;
+        let engine = &state.orchestrator.engine;
+        let inspection = FolderInspection {
+            sweep: self,
+            candidate,
+            folder,
+            passed,
+            seen: Mutex::default(),
+        };
+        let fenced = crate::mcp::tools::access::is_fenced(&candidate.thread["linkOrigin"]);
+        let removal =
+            task_folders::remove(engine, folder, candidate.deleted, fenced, &inspection).await?;
+        let seen = inspection
+            .seen
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (path, _) in &removal.kept {
+            if let Some(admin_dir) = seen.get(path).and_then(|seen| seen.admin_dir.as_ref()) {
+                let mut entry = report_entry(candidate, "kept", "");
+                entry["path"] = json!(path);
+                leftovers::note(&state.config, admin_dir, &entry);
+            }
+        }
+        if let Some(root) = &candidate.project_root {
+            status_pr::bump_epoch(root);
+        }
+        Ok(Outcome::TaskFolder {
+            reason,
+            removal,
+            bytes: seen
+                .into_iter()
+                .map(|(path, seen)| (path, seen.bytes))
+                .collect(),
+        })
+    }
+
     async fn clean(
         &self,
         candidate: &Candidate<'a>,
@@ -850,15 +914,12 @@ impl<'a> Sweep<'a> {
         let Sweep { input, limits, .. } = self;
         let now = input.now;
         let (thread, group, rules) = (candidate.thread, &candidate.group, &candidate.rules);
-        let worktree = candidate.path.clone();
-        let task_folder = input
-            .state
-            .read(move |connection| projects::find_task_folder(connection, &worktree))
-            .await?;
+        let task_folder =
+            task_folders::find(&input.state.orchestrator.engine, &candidate.path).await?;
         // Terminals, sessions and project folders anywhere in a task folder protect all of it.
-        let guarded = match task_folder.as_ref().and_then(|f| f["root"].as_str()) {
+        let guarded = match &task_folder {
             None => vec![candidate.path.clone(), candidate.key.clone()],
-            Some(root) => vec![root.to_owned(), self.canonical(root)],
+            Some(folder) => vec![folder.root.clone(), self.canonical(&folder.root)],
         };
         match std::path::Path::new(&guarded[0]).try_exists() {
             Ok(true) => {}
@@ -971,12 +1032,16 @@ impl<'a> Sweep<'a> {
         if due.is_none() && !unchanged_applies && !rules.on_merge {
             return Ok(keep(not_due));
         }
-        let task_folder_kept = || Ok(keep("task folders are not cleaned up by this server"));
         if let Some(folder) = &task_folder {
-            if due.is_some() {
-                return task_folder_kept();
+            if let Some(reason) = due {
+                let passed = None;
+                return Box::pin(
+                    self.remove_task_folder(candidate, folder, &guarded, &chain, passed, reason),
+                )
+                .await;
             }
-            if folder["projectIsWorktree"] != true {
+            // The merge and unchanged rules read the thread's branch in the project checkout.
+            if !folder.project_is_worktree {
                 return Ok(keep(not_due));
             }
             // Only the task folder's root was checked above; its checkout may already be gone.
@@ -1028,11 +1093,169 @@ impl<'a> Sweep<'a> {
                 }
             }
         };
-        if task_folder.is_some() {
-            return task_folder_kept();
-        }
         let merged_head = detached.then_some(head.as_str());
+        if let Some(folder) = &task_folder {
+            let passed = Some(PassedHead {
+                head: &head,
+                merged: merged_head,
+            });
+            return Box::pin(
+                self.remove_task_folder(candidate, folder, &guarded, &chain, passed, reason),
+            )
+            .await;
+        }
         Box::pin(self.remove(candidate, &guarded, &chain, &head, merged_head, reason)).await
+    }
+}
+
+/// The project checkout's commit the merge or unchanged rule passed.
+#[derive(Clone, Copy)]
+struct PassedHead<'a> {
+    head: &'a str,
+    /// Set when the commit is on no branch and a merged pull request holds it.
+    merged: Option<&'a str>,
+}
+
+/// `unshippedReason`: the project checkout passed the rule at `head`; any other checkout's commits
+/// must be on a remote or on its repository's own branch, or removing it loses them.
+async fn unshipped(
+    checkout: &Checkout,
+    head: &str,
+    is_project: bool,
+) -> Result<Option<&'static str>, Fault> {
+    let commit = resolve_commit(&checkout.worktree, "HEAD").await?;
+    if is_project {
+        return Ok((commit != head).then_some("commit changed since check"));
+    }
+    let pushed = driver::exec(
+        "StorageCleanup.checkoutPushed",
+        &checkout.worktree,
+        &[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "--contains",
+            &commit,
+            "refs/remotes",
+        ],
+        Opts::default(),
+    )
+    .await?;
+    let operation = "StorageCleanup.checkoutMerged";
+    let shipped = !pushed.stdout.trim().is_empty()
+        || inspect::is_ancestor(operation, &checkout.repository, &commit, "HEAD").await?;
+    Ok((!shipped).then_some("has commits that are not merged or pushed"))
+}
+
+#[derive(Default)]
+struct Seen {
+    bytes: Option<u64>,
+    admin_dir: Option<String>,
+}
+
+struct FolderInspection<'s, 'a> {
+    sweep: &'s Sweep<'a>,
+    candidate: &'s Candidate<'a>,
+    folder: &'s TaskFolder,
+    passed: Option<PassedHead<'s>>,
+    seen: Mutex<HashMap<String, Seen>>,
+}
+
+impl FolderInspection<'_, '_> {
+    /// `inspectCheckout`: the checks a single worktree passes before removal, for one checkout of a
+    /// task folder. `nested` are the checkouts inside it, which have checks of their own.
+    async fn check(
+        &self,
+        checkout: &Checkout,
+        phase: Phase,
+        nested: &[String],
+        bytes: &mut Option<u64>,
+    ) -> Result<Verdict, Fault> {
+        let stay = |reason: String| {
+            Ok(Verdict {
+                keep: Some(reason),
+                force: false,
+            })
+        };
+        let Self {
+            sweep,
+            candidate,
+            passed,
+            ..
+        } = *self;
+        let (worktree, rules) = (checkout.worktree.as_str(), &candidate.rules);
+        let is_project = worktree == self.folder.project_path;
+        if let Some(reason) = sweep.path_reason(worktree)? {
+            return stay(reason.into());
+        }
+        let merged = passed
+            .and_then(|passed| passed.merged)
+            .filter(|_| is_project);
+        if inspect::branch_changed(worktree, None, merged).await? != Branch::Same {
+            return stay("repository or branch changed".into());
+        }
+        if let Some(changes) = inspect::local_changes(worktree, rules, nested).await? {
+            return stay(changes);
+        }
+        if let Some(passed) = passed
+            && let Some(reason) = unshipped(checkout, passed.head, is_project).await?
+        {
+            return stay(reason.into());
+        }
+        let skipped = match phase {
+            Phase::Teardown => nested,
+            Phase::Remove => &[],
+        };
+        let measured = measure_bounded(worktree, Repositories::Checkout, skipped).await;
+        *bytes = measured.bytes;
+        if let Some(reason) = measured.reason {
+            return stay(reason.into());
+        }
+        // Measuring takes time, and what follows deletes ignored files under these rules.
+        if sweep.settings_changed(candidate) {
+            return stay("settings changed since check".into());
+        }
+        // Before anything is deleted: a submodule may be the reason this checkout stays whole.
+        let force = match inspect::submodule_removal(worktree, rules).await {
+            Submodules::Keep(reason) => return stay(reason),
+            Submodules::Remove { force } => {
+                force || inspect::nested_gitlinks_only(worktree, nested).await?
+            }
+        };
+        if phase == Phase::Remove && rules.keep_when == KeepWhen::TrackedChanges && !force {
+            inspect::clean_untracked(worktree).await?;
+        }
+        let keep = if force {
+            inspect::local_changes(worktree, rules, nested).await?
+        } else {
+            None
+        };
+        Ok(Verdict { keep, force })
+    }
+}
+
+impl task_folders::Inspect for FolderInspection<'_, '_> {
+    async fn inspect(&self, checkout: &Checkout, phase: Phase) -> Verdict {
+        let admin_dir = inspect::worktree_admin_dir(&checkout.worktree).await.ok();
+        // Removed before the checkout holding them, which then sees their gitlinks gone.
+        let nested: Vec<String> = self
+            .folder
+            .repositories()
+            .iter()
+            .filter(|other| inside(&checkout.worktree, &other.worktree))
+            .map(|other| paths::relative(&checkout.worktree, &other.worktree))
+            .collect();
+        let mut bytes = None;
+        let verdict = self
+            .check(checkout, phase, &nested, &mut bytes)
+            .await
+            .unwrap_or_else(|error| Verdict {
+                keep: Some(error.0),
+                force: false,
+            });
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.insert(checkout.worktree.clone(), Seen { bytes, admin_dir });
+        verdict
     }
 }
 
@@ -1220,6 +1443,26 @@ pub async fn clean(
                 let mut entry = report_entry(candidate, "removed", &sentence(&reason));
                 entry["bytes"] = json!(bytes);
                 entries.push(entry);
+            }
+            Ok(Outcome::TaskFolder {
+                reason,
+                removal,
+                bytes,
+            }) => {
+                if deletion && !removal.kept.is_empty() {
+                    kept.push(candidate.path.clone());
+                }
+                for path in &removal.removed {
+                    let mut entry = report_entry(candidate, "removed", &sentence(&reason));
+                    entry["path"] = json!(path);
+                    entry["bytes"] = json!(bytes.get(path).copied().flatten());
+                    entries.push(entry);
+                }
+                for (path, reason) in &removal.kept {
+                    let mut entry = report_entry(candidate, "kept", &sentence(reason));
+                    entry["path"] = json!(path);
+                    entries.push(entry);
+                }
             }
             Err(error) => {
                 eprintln!(
