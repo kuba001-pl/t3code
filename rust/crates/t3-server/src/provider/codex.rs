@@ -1622,7 +1622,7 @@ pub(crate) async fn start_turn(
         .await
         .map_err(|error| failed(error.to_string()))?;
     // History goes in natively (`thread/inject_items`); an app-server without it takes it inline.
-    let mut prompt = start.text.clone();
+    let mut prompt = handoffs.framed(&start.text);
     let mut inline = false;
     if let Some(items) = handoffs.injected_items() {
         write(handoffs.marked(&start, run_id, "pending")).await?;

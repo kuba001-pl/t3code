@@ -596,6 +596,8 @@ pub(super) struct Turn {
     pub prior_wake: Option<Signal>,
     pub interrupted: bool,
     pub finalized: bool,
+    /// Its own prompt is still unanswered.
+    starting: bool,
     overflow: Option<Value>,
 }
 
@@ -660,6 +662,8 @@ pub(super) struct Ending {
     status: &'static str,
     failure: Option<Value>,
     broken: bool,
+    /// OpenCode never took the turn's prompt, so its run ends as one that could not start.
+    refused: bool,
     last_error: Option<String>,
     completed_at: String,
     /// The model whose context window the turn's usage names.
@@ -1038,6 +1042,7 @@ impl State {
             prior_wake: None,
             interrupted: false,
             finalized: false,
+            starting: !begin.continuation,
             overflow: None,
         };
         turn.usage.prompts.extend(begin.message_id);
@@ -1631,7 +1636,7 @@ impl State {
             return;
         };
         let oc = &mut turn.oc;
-        let plan_id = oc.todo_plan();
+        let plan_id = oc.plan_id();
         let native_id = format!("{}:todo:{}", turn.session_id, oc.provider_turn_id());
         let steps = adapter::todo_steps(&native_id, todos);
         let done = todos.as_array().is_some_and(|todos| !todos.is_empty())
@@ -1659,6 +1664,7 @@ impl State {
         let plan = json!({"id": plan_id, "threadId": oc.ctx.thread_id, "runId": oc.ctx.run_id,
             "nodeId": node_id, "kind": "todo_list",
             "status": if done { "completed" } else { "active" }, "steps": steps});
+        let plan = oc.timed_plan(&plan);
         let events = vec![
             node,
             oc.event("plan.updated", &node_id, plan),
@@ -1821,11 +1827,19 @@ impl State {
             status,
             failure: failed_with,
             broken,
+            refused: false,
             last_error,
             completed_at,
             model,
             reads_window,
         })
+    }
+
+    /// Ends a turn whose request failed.
+    pub fn end_failed(&mut self, id: u64, failure: Value) -> Option<Ending> {
+        let mut ending = self.end_turn(id, "failed", Some(failure), false)?;
+        ending.refused = self.turns.get(&id).is_some_and(|turn| turn.starting);
+        Some(ending)
     }
 
     /// The rest of `finalizeTurn`. Whether a root turn hit a usage limit.
@@ -1843,25 +1857,29 @@ impl State {
         let head = turn.user_message_id.clone();
         // OpenCode can save a submitted prompt after acknowledging Stop.
         let dropped = ending.status == "interrupted" && turn.unsent.is_some();
-        self.emit_provider_turn(
-            id,
-            ending.status,
-            Some(&ending.completed_at),
-            window,
-            dropped,
-        );
-        self.touch_thread(&session_id, |record| {
-            record["status"] = json!(if root {
-                "active"
-            } else if ending.broken {
-                "error"
-            } else {
-                "idle"
+        if !ending.refused {
+            self.emit_provider_turn(
+                id,
+                ending.status,
+                Some(&ending.completed_at),
+                window,
+                dropped,
+            );
+        }
+        if !ending.refused {
+            self.touch_thread(&session_id, |record| {
+                record["status"] = json!(if root {
+                    "active"
+                } else if ending.broken {
+                    "error"
+                } else {
+                    "idle"
+                });
+                if let Some(head) = head {
+                    record["nativeConversationHeadRef"] = native_ref(&head, "weak");
+                }
             });
-            if let Some(head) = head {
-                record["nativeConversationHeadRef"] = native_ref(&head, "weak");
-            }
-        });
+        }
         if let Some(thread) = self.thread_mut(&session_id) {
             thread.active = None;
         }
@@ -1897,17 +1915,27 @@ impl State {
                 )
             });
             limited = failure["class"] == "usage_limit";
-            if let Some(turn) = self.turns.get_mut(&id) {
+            if !ending.refused
+                && let Some(turn) = self.turns.get_mut(&id)
+            {
                 let item = turn.oc.failure_item(&failure);
                 self.push(id, vec![item]);
             }
         }
         let _ = self.flush(engine);
-        let record = self
-            .thread(&session_id)
-            .map(|thread| canonical_provider_thread(thread.record.clone()));
+        let record = self.thread(&session_id).map(|thread| {
+            let mut record = canonical_provider_thread(thread.record.clone());
+            if ending.broken {
+                record["status"] = json!("error");
+            }
+            record
+        });
         if let Some(run) = self.runs.get_mut(&id) {
-            run.settle(engine, ending.status, record);
+            if ending.refused {
+                run.refuse(engine);
+            } else {
+                run.settle(engine, ending.status, record);
+            }
         }
         self.collect();
         limited
@@ -2237,6 +2265,7 @@ impl State {
                 prior_wake: None,
                 interrupted: false,
                 finalized: false,
+                starting: false,
                 overflow: None,
             },
         );
@@ -2679,6 +2708,13 @@ impl State {
     pub fn set_uncertain(&mut self, id: u64) {
         if let Some(turn) = self.turns.get_mut(&id) {
             turn.admission.uncertain = true;
+        }
+    }
+
+    /// The turn's own prompt was answered: a later failure no longer means it never started.
+    pub fn started(&mut self, id: u64) {
+        if let Some(turn) = self.turns.get_mut(&id) {
+            turn.starting = false;
         }
     }
 

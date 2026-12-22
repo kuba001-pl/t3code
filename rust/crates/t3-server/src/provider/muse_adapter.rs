@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
+use super::acp_adapter::with_plan_step_durations;
 use super::muse_subagents::{Shared, child_item_status};
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
@@ -412,6 +413,8 @@ pub struct MuseTurn {
     settled_requests: HashSet<String>,
     retries: Vec<RetryRow>,
     todo_plan_id: Option<String>,
+    /// The plan as last stored, which times the next one's steps.
+    todo_plan: Option<Value>,
     pub flush_at: Option<tokio::time::Instant>,
     pub interrupt_requested: bool,
     pub compact: bool,
@@ -442,6 +445,7 @@ impl MuseTurn {
             settled_requests: HashSet::new(),
             retries: Vec::new(),
             todo_plan_id: None,
+            todo_plan: None,
             flush_at: None,
             interrupt_requested: false,
             compact,
@@ -960,6 +964,20 @@ impl MuseTurn {
             .clone();
         let node_id = base["nodeId"].as_str().unwrap_or_default().to_owned();
         let all_done = steps.iter().all(|step| step["status"] == "completed");
+        let plan = with_plan_step_durations(
+            &json!({
+                "id": plan_id,
+                "threadId": self.ctx.thread_id,
+                "runId": self.ctx.run_id,
+                "nodeId": node_id,
+                "kind": "todo_list",
+                "status": if all_done { "completed" } else { "active" },
+                "steps": steps,
+            }),
+            self.todo_plan.as_ref(),
+            &time,
+        );
+        self.todo_plan = Some(plan.clone());
         let mut item = base.clone();
         item.insert("nativeItemRef".into(), Value::Null);
         item.insert("type".into(), json!("todo_list"));
@@ -969,19 +987,7 @@ impl MuseTurn {
         item.insert("planId".into(), json!(plan_id));
         item.insert("steps".into(), json!(steps));
         vec![
-            self.event(
-                "plan.updated",
-                Some(&node_id),
-                json!({
-                    "id": plan_id,
-                    "threadId": self.ctx.thread_id,
-                    "runId": self.ctx.run_id,
-                    "nodeId": node_id,
-                    "kind": "todo_list",
-                    "status": if all_done { "completed" } else { "active" },
-                    "steps": steps,
-                }),
-            ),
+            self.event("plan.updated", Some(&node_id), plan),
             self.event(
                 "node.updated",
                 Some(&node_id),

@@ -4,7 +4,7 @@
 //! between the steps, and runs a thread's turns.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -106,8 +106,6 @@ pub struct Session {
     own_thread_id: Mutex<Option<String>>,
     lease: Mutex<Option<super::mcp::McpLease>>,
     turns: AtomicU64,
-    /// The event stream is lost: the next turn opens another session.
-    gone: AtomicBool,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
@@ -183,11 +181,7 @@ impl Sessions {
             .clone();
         let _gate = gate.lock().await;
         if let Some(live) = self.get(id).await {
-            if !live.gone.load(Ordering::SeqCst) {
-                return Ok((live, false));
-            }
-            self.by_id.lock().await.remove(id);
-            live.close().await;
+            return Ok((live, false));
         }
         let session = Session::open(providers, launch, opening, id)
             .await
@@ -409,7 +403,6 @@ impl Session {
             own_thread_id: Mutex::default(),
             lease: Mutex::default(),
             turns: AtomicU64::new(0),
-            gone: AtomicBool::new(false),
             tasks: Mutex::default(),
         });
         session.keep(tokio::spawn(follow(session.me.clone(), events)));
@@ -772,7 +765,12 @@ impl Session {
             return;
         };
         let ending = lock(&self.state).end_turn(turn, status, failure, broken);
-        let Some(ending) = ending else { return };
+        if let Some(ending) = ending {
+            self.end(&providers, &ending).await;
+        }
+    }
+
+    async fn end(&self, providers: &Arc<Providers>, ending: &state::Ending) {
         self.publish().await;
         // Prompts read the catalog only for variants; a completed turn needs its context window.
         if ending.reads_window {
@@ -781,7 +779,7 @@ impl Session {
         let window = lock(&self.models)
             .get(ending.model.trim())
             .and_then(|model| model.as_ref()?.window);
-        let limited = lock(&self.state).finish_turn(providers.engine(), &ending, window);
+        let limited = lock(&self.state).finish_turn(providers.engine(), ending, window);
         self.publish().await;
         if limited {
             let (status, instance_id) = (providers.status.clone(), self.instance_id.clone());
@@ -828,7 +826,30 @@ impl Session {
             lock(&self.state).settle_launched(&session_id, Some("failed"));
             self.publish().await;
         }
-        self.gone.store(true, Ordering::SeqCst);
+        self.release().await;
+    }
+
+    /// `ProviderSessionManager` ends a session whose stream ended; the next turn opens another.
+    async fn release(&self) {
+        let (Some(providers), Some(session)) = (self.providers.upgrade(), self.me.upgrade()) else {
+            return;
+        };
+        self.record_status(&providers, "error", Some(super::failure::STREAM_CLOSED))
+            .await;
+        lock(&self.state).closing = true;
+        // The next session prepares a credential of its own.
+        lock(&self.lease).take();
+        {
+            let mut sessions = providers.opencode.v1.by_id.lock().await;
+            if sessions
+                .get(&self.id)
+                .is_some_and(|live| Arc::ptr_eq(live, &session))
+            {
+                sessions.remove(&self.id);
+            }
+        }
+        // Closing aborts the task this runs in.
+        tokio::spawn(async move { session.close().await });
     }
 
     async fn server_exited(&self, code: i32) {
@@ -1276,10 +1297,19 @@ impl Session {
         Err(CallError::timed_out("session.command"))
     }
 
-    /// `makeProviderFailure({ cause })`: none of the client's errors carry curated text.
+    /// A request of the turn failed. `makeProviderFailure({ cause })`: none of the client's errors
+    /// carry curated text.
     async fn fail_turn(&self, turn: u64) {
+        let Some(providers) = self.providers.upgrade() else {
+            return;
+        };
         let failure = failure("", "provider_error", None);
-        self.finish(turn, "failed", Some(failure), false).await;
+        let ending = lock(&self.state).end_failed(turn, failure);
+        if let Some(ending) = ending {
+            // The next start loads the thread again, as after any failed start.
+            lock(&self.loaded_key).take();
+            self.end(&providers, &ending).await;
+        }
     }
 
     /// Sends a root turn's prompt, or its `/compact`.
@@ -1327,7 +1357,11 @@ impl Session {
             eprintln!("opencode: a prompt was not accepted: {error}");
             self.fail_turn(turn).await;
         }
-        lock(&self.state).admission_settled(turn, &abort, &settled);
+        {
+            let mut state = lock(&self.state);
+            state.admission_settled(turn, &abort, &settled);
+            state.started(turn);
+        }
         let reconcile = (sent.is_ok() || abort.fired()) && lock(&self.state).accepted(turn);
         if reconcile {
             self.reconcile(turn);
@@ -1352,19 +1386,21 @@ impl Session {
         if let Some(Err(error)) = answer {
             eprintln!("opencode: compaction {} failed: {error}", prompt.message_id);
         }
-        let status = {
+        let interrupted = {
             let mut state = lock(&self.state);
             if done {
                 state.compacted(turn);
             }
-            match state.turns.get(&turn) {
-                Some(turn) if turn.interrupted => "interrupted",
-                _ if done => "completed",
-                _ => "failed",
-            }
+            state.turns.get(&turn).is_some_and(|turn| turn.interrupted)
         };
-        let cause = (!done).then(|| failure("", "provider_error", None));
-        self.finish(turn, status, cause, false).await;
+        if interrupted {
+            let cause = (!done).then(|| failure("", "provider_error", None));
+            self.finish(turn, "interrupted", cause, false).await;
+        } else if done {
+            self.finish(turn, "completed", None, false).await;
+        } else {
+            self.fail_turn(turn).await;
+        }
     }
 
     /// `steerTurn`.
@@ -1375,11 +1411,14 @@ impl Session {
     ) -> Result<(), String> {
         let inactive = || protocol(format!("OpenCode turn {provider_turn_id} is not active"));
         let providers = self.providers.upgrade().ok_or_else(inactive)?;
-        let turn = lock(&self.state)
-            .root_turn(provider_turn_id)
-            .map(|(_, turn)| turn)
-            .filter(|turn| lock(&self.state).is_live(*turn))
-            .ok_or_else(inactive)?;
+        let turn = {
+            let state = lock(&self.state);
+            state
+                .root_turn(provider_turn_id)
+                .map(|(_, turn)| turn)
+                .filter(|turn| state.is_live(*turn))
+                .ok_or_else(inactive)?
+        };
         let parts = prompt_parts(&providers, &message.text, &message.attachments);
         if parts.is_empty() {
             return Err(protocol("OpenCode steering requires text or an attachment"));
@@ -1759,8 +1798,8 @@ pub(super) async fn start_turn(
             .map_err(|error| failed(error.to_string()))?;
     }
     let mut forked = None;
-    if start.provider_thread["nativeThreadRef"]["nativeId"].is_null()
-        && let Some(fork) = start.native_fork.clone()
+    let fresh = start.provider_thread["nativeThreadRef"]["nativeId"].is_null();
+    if fresh && let Some(fork) = start.native_fork.clone()
     {
         let mut reason = None;
         if fork.eligible {
@@ -1796,15 +1835,21 @@ pub(super) async fn start_turn(
             .await
             .map_err(|error| start.load_failure(error))?,
     };
+    if fresh {
+        start.provider_thread["nativeConversationHeadRef"] = Value::Null;
+    }
     *lock(&session.loaded_key) = Some(load_key(&start, &session_id));
     let own_thread_id = lock(&session.own_thread_id).clone();
 
     let handoffs = providers
         .prepare_handoffs(&start, &session_id, true, false)
         .await?;
-    let record = lock(&session.state).session_record();
+    // A start shows the session as it was opened, whatever its last turn left.
+    let mut record = lock(&session.state).session_record();
+    record["status"] = json!("ready");
+    record["lastError"] = Value::Null;
     let mut events = session_events(&start.thread_id, DRIVER, &instance_id, &record, false);
-    let (started, mut begun) = begin_run(
+    let (mut started, mut begun) = begin_run(
         &start,
         run_id,
         DRIVER,
@@ -1831,6 +1876,8 @@ pub(super) async fn start_turn(
     }
     write(handoffs.marked(&start, run_id, "inline")).await?;
 
+    // The adapter's own record carries no context usage; only the run start's write does.
+    started.provider_thread["contextUsage"] = Value::Null;
     let text = handoffs.prompt(&start.text);
     let begun = session
         .begin_turn(&start, started.clone(), &session_id, own_thread_id, text)

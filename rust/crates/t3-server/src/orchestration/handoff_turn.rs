@@ -14,7 +14,7 @@ use super::{ids, parse_payload, str_field};
 /// The turn items a handoff can carry (`HANDOFF_HISTORY_ITEM_TYPES`).
 pub const HISTORY_TYPES: &str = "('user_message','assistant_message','command_execution','error','run_interrupt_result','file_change','proposed_plan')";
 
-fn payloads(
+pub(super) fn payloads(
     connection: &Connection,
     sql: &str,
     params: impl rusqlite::Params,

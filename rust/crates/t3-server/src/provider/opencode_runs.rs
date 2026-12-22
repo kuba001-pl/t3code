@@ -7,7 +7,10 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Engine, Started, Writer, checkpoint_effects, finalize, run_settled, superseded};
+use super::{
+    Engine, Started, Writer, checkpoint_effects, failed_start_terminal, finalize, run_settled,
+    superseded,
+};
 use crate::orchestration::sink::Event;
 
 enum Late {
@@ -64,21 +67,30 @@ impl RunOutput {
 
     /// Settles the run with the turn's `status`; `thread` is its provider thread as last published.
     pub fn settle(&mut self, engine: &Arc<Engine>, status: &str, thread: Option<Value>) {
+        if let Some(thread) = thread
+            && thread["id"] == self.started.provider_thread["id"]
+        {
+            self.started.provider_thread = thread;
+        }
+        self.end(engine, Some(status.to_owned()));
+    }
+
+    /// Settles the run as one the provider could not start.
+    pub fn refuse(&mut self, engine: &Arc<Engine>) {
+        self.end(engine, None);
+    }
+
+    fn end(&mut self, engine: &Arc<Engine>, status: Option<String>) {
         self.settled = true;
         let Some(writer) = self.writer.take() else {
             return;
         };
-        let mut started = self.started.clone();
-        if let Some(thread) = thread
-            && thread["id"] == started.provider_thread["id"]
-        {
-            started.provider_thread = thread;
-        }
+        let started = self.started.clone();
         let (late, events) = mpsc::unbounded_channel();
         self.late = Some(late);
         let ending = Ending {
             started,
-            status: status.to_owned(),
+            status,
             stop_seen: self.stop_seen,
             writer,
         };
@@ -88,7 +100,8 @@ impl RunOutput {
 
 struct Ending {
     started: Started,
-    status: String,
+    /// `None` for a turn the provider refused.
+    status: Option<String>,
     stop_seen: bool,
     writer: Writer,
 }
@@ -107,7 +120,10 @@ async fn settle_run(engine: Arc<Engine>, ending: Ending, mut late: mpsc::Unbound
     {
         writer.finish(Vec::new(), Vec::new()).await;
     } else {
-        let terminal = finalize(&engine, &started, &status, Vec::new()).await;
+        let terminal = match status {
+            Some(status) => finalize(&engine, &started, &status, Vec::new()).await,
+            None => failed_start_terminal(&engine, &started).await,
+        };
         writer.finish(terminal, checkpoint_effects(&started)).await;
     }
     let mut writer: Option<Writer> = None;

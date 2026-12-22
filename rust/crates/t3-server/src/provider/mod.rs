@@ -116,6 +116,7 @@ use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::commands::{self, canonical_provider_thread, checkpoint_capture_effect};
 use crate::orchestration::engine::{Engine, Published};
 use crate::orchestration::sink::{Effect, Event, read_payload};
+use crate::orchestration::start_note;
 use crate::orchestration::{ids, or_null, parse_payload, str_field};
 use crate::server_config::read_settings;
 use crate::time::now_iso;
@@ -142,6 +143,9 @@ pub enum ProviderError {
     /// fresh one that gets the conversation so far.
     #[error("{0}")]
     ResumeLost(String),
+    /// The turn an earlier run left running could not be stopped (`provider-turn-recovery-failure`).
+    #[error("{0}")]
+    TurnRecovery(String),
     /// An interrupt cancelled the start before it reached the running transition.
     #[error("The run was interrupted before its provider start.")]
     StartCancelled,
@@ -927,6 +931,7 @@ impl Providers {
         self.mcp.touch(&start.thread_id);
         // The baseline lands before the prompt, so the turn's own edits are what it diffs.
         crate::orchestration::checkpoints::capture_run_baseline(&self.engine, run_id).await;
+        self.end_abandoned_turns(&start).await?;
         let recovery = start.clone();
         match self.start_with(&driver, start, run_id).await {
             Err(ProviderError::ResumeLost(reason)) => {
@@ -937,6 +942,50 @@ impl Providers {
             }
             result => result,
         }
+    }
+
+    /// A failed start or an ignored Stop leaves its provider turn running: it is stopped before
+    /// the thread's native conversation is used again.
+    async fn end_abandoned_turns(&self, start: &RunStartContext) -> Result<(), ProviderError> {
+        let (thread_id, run) = (start.thread_id.clone(), start.run.clone());
+        let turns = self
+            .engine
+            .read(move |connection| {
+                let records =
+                    crate::orchestration::handoff_turn::Records::load(connection, &thread_id)?;
+                Ok(start_note::abandoned_turns(&records, &run))
+            })
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        let Some((last, _)) = turns.last() else {
+            return Ok(());
+        };
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        self.interrupt(
+            &text(&start.provider_thread["providerSessionId"]),
+            &text(&start.provider_thread["id"]),
+            &text(&last["id"]),
+        )
+        .await
+        .map_err(|error| ProviderError::TurnRecovery(error.to_string()))?;
+        let now = now_iso();
+        let events = turns
+            .into_iter()
+            .map(|(mut turn, run_id)| {
+                turn["status"] = json!("interrupted");
+                turn["completedAt"] = json!(now);
+                let node_id = str_field(&turn, "nodeId").map(str::to_owned);
+                Event::new(&start.thread_id, "provider-turn.updated", &now, turn)
+                    .run(Some(&run_id))
+                    .node(node_id.as_deref())
+                    .instance(Some(start.instance_id()))
+            })
+            .collect();
+        self.engine
+            .write(events, Vec::new())
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        Ok(())
     }
 
     /// `loadProviderThread` after a failed resume: a fresh native session takes over the thread.
@@ -3968,7 +4017,10 @@ pub(crate) async fn finalize(
         root,
     )));
     let mut idle = started.provider_thread.clone();
-    idle["status"] = json!("idle");
+    // `finalProviderThreadStatus`: a turn whose agent broke leaves its thread in error.
+    if idle["status"] != "error" {
+        idle["status"] = json!("idle");
+    }
     idle["updatedAt"] = json!(settled_at);
     events.push(
         Event::new(

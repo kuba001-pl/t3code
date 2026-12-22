@@ -977,6 +977,7 @@ async fn start_run(
             match error {
                 crate::provider::ProviderError::SessionOpen(_) => StartFailure::SessionOpen,
                 crate::provider::ProviderError::ThreadLoad(_) => StartFailure::ThreadLoad,
+                crate::provider::ProviderError::TurnRecovery(_) => StartFailure::TurnRecovery,
                 _ => StartFailure::Other,
             },
         ),
@@ -1591,6 +1592,8 @@ enum StartFailure {
     SessionOpen,
     /// `provider-thread-load-failure`: "Provider turn failed to start".
     ThreadLoad,
+    /// `provider-turn-recovery-failure`: "Provider turn recovery failed".
+    TurnRecovery,
     /// `SessionOpen`, for a session whose folder is gone.
     SessionWorkspaceMissing,
     /// "Couldn't recreate thread workspace".
@@ -1674,6 +1677,10 @@ async fn fail_run(
             StartFailure::Setup => (
                 "worktree-setup-failure",
                 "Couldn't set up restored workspace",
+            ),
+            StartFailure::TurnRecovery => (
+                "provider-turn-recovery-failure",
+                "Provider turn recovery failed",
             ),
             StartFailure::ThreadLoad | StartFailure::Other => (
                 "provider-thread-load-failure",

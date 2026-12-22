@@ -26,7 +26,7 @@ const CONTINUE_PROMPT: &str = "Continue where you left off. Your last turn was c
 
 const MAX_CONTINUATION_CHAIN: i64 = 3;
 const CONTINUATION_LOOP_WINDOW_MS: i64 = 5 * 60 * 1_000;
-const MAX_NOTE_ENTRIES: usize = 10;
+pub(super) const MAX_NOTE_ENTRIES: usize = 10;
 
 /// The records of one thread the continuation rules read (`ProjectionRuntimeRecoveryState`).
 pub struct Records {
@@ -190,7 +190,7 @@ fn is_awaited_work(work: &Value) -> bool {
     work["awaited"] == json!(true) || !matches!(str_field(work, "kind"), Some("shell" | "monitor"))
 }
 
-fn lost_work(run: &Value) -> Vec<Value> {
+pub(super) fn lost_work(run: &Value) -> Vec<Value> {
     run["restartCancelledBackgroundWork"]
         .as_array()
         .cloned()
@@ -533,7 +533,7 @@ pub fn prepare_for_shutdown(
 }
 
 /// `restartCancelledBackgroundWorkNote`: bounded entries to protect the context budget.
-fn background_work_note(work: &[Value], provider_exit: bool) -> String {
+pub(super) fn background_work_note(work: &[Value], provider_exit: bool) -> String {
     let mut lines = vec![format!(
         "Note: {}, and this background work was cancelled before it finished. It will not report back on its own, so resume or restart what you still need and wait for its result:",
         if provider_exit {
@@ -557,16 +557,21 @@ fn background_work_note(work: &[Value], provider_exit: bool) -> String {
 
 /// `restartContinuationNote`: the lost work of the source and the continuations it continues,
 /// until a completed turn proves an earlier note was delivered.
-fn continuation_note(source: &Value, records: &Records) -> (Vec<Value>, bool) {
+pub(super) fn continuation_note(
+    source: &Value,
+    runs: &[Value],
+    attempts: &[Value],
+    provider_turns: &[Value],
+) -> (Vec<Value>, bool) {
     let mut runs_by_id: HashMap<&str, &Value> = HashMap::new();
-    for run in &records.runs {
+    for run in runs {
         if let Some(id) = str_field(run, "id") {
             runs_by_id.entry(id).or_insert(run);
         }
     }
     let mut completed_attempts = HashSet::new();
     let mut cancelled_attempts = HashSet::new();
-    for turn in &records.provider_turns {
+    for turn in provider_turns {
         let attempt = str_field(turn, "runAttemptId");
         match str_field(turn, "status") {
             Some("completed") => {
@@ -578,8 +583,7 @@ fn continuation_note(source: &Value, records: &Records) -> (Vec<Value>, bool) {
             _ => {}
         }
     }
-    let completed_runs: HashSet<&str> = records
-        .attempts
+    let completed_runs: HashSet<&str> = attempts
         .iter()
         .filter(|attempt| completed_attempts.contains(&str_field(attempt, "id")))
         .filter_map(|attempt| str_field(attempt, "runId"))
@@ -765,7 +769,12 @@ fn decide_continuation(
     {
         return Ok(None);
     }
-    let (work, settled) = continuation_note(source, &records);
+    let (work, settled) = continuation_note(
+        source,
+        &records.runs,
+        &records.attempts,
+        &records.provider_turns,
+    );
     let note = (!work.is_empty()).then(|| background_work_note(&work, provider_exit));
     let text = match note {
         None => CONTINUE_PROMPT.to_owned(),

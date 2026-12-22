@@ -47,6 +47,7 @@ pub mod setup_script;
 pub mod shell;
 pub mod shell_trim;
 pub mod sink;
+pub mod start_note;
 pub mod steer;
 pub mod stop_tasks;
 pub mod switch;

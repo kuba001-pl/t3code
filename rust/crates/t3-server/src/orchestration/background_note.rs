@@ -10,10 +10,10 @@ use super::delivery::ran_after;
 use super::sink::{Effect, Event};
 use super::str_field;
 
-const MAX_LABEL_LENGTH: usize = 160;
+pub(super) const MAX_LABEL_LENGTH: usize = 160;
 
 /// `compactLabel`: whitespace collapsed, bounded in UTF-16 units like the TS string it mirrors.
-fn compact_label(value: &Value, max: usize) -> Option<String> {
+pub(super) fn compact_label(value: &Value, max: usize) -> Option<String> {
     let text = value
         .as_str()?
         .split_whitespace()
@@ -41,7 +41,7 @@ fn utf16_len(text: &str) -> usize {
 }
 
 /// `labelWithId`: a bounded label that keeps its id suffix whole whenever it fits.
-fn label_with_id(name: &Value, fallback: &str, suffix: &str) -> String {
+pub(super) fn label_with_id(name: &Value, fallback: &str, suffix: &str) -> String {
     let budget = MAX_LABEL_LENGTH.saturating_sub(utf16_len(suffix));
     if budget < 2 {
         return compact_label(&json!(format!("{fallback}{suffix}")), MAX_LABEL_LENGTH)

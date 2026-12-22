@@ -6,6 +6,8 @@
 //! `OrchestrationEventStore.append`, `EffectOutbox.enqueue`), so either server can open the
 //! database the other left behind.
 
+use std::collections::HashSet;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
@@ -236,7 +238,15 @@ pub fn commit(
             return Ok(Outcome::Replayed(sequence));
         }
     }
-    let events = normalize_ordinals(connection, follow_subagents(connection, events)?)?;
+    let events = if command.is_none() {
+        keep_answered_questions(connection, events)?
+    } else {
+        events
+    };
+    let mut events = normalize_ordinals(connection, follow_subagents(connection, events)?)?;
+    for event in &mut events {
+        keep_recorded_answer(connection, event)?;
+    }
     let mut stored = Vec::with_capacity(events.len());
     for event in events {
         let sequence = append(connection, &event, command.map(|c| c.command_id))?;
@@ -275,6 +285,92 @@ pub fn commit(
         }
     }
     Ok(Outcome::Committed(stored))
+}
+
+/// `guardUserInputCancellations`: a question answered since the provider read it as pending is not
+/// cancelled by that provider's cleanup.
+fn keep_answered_questions(
+    connection: &Connection,
+    events: Vec<Event>,
+) -> rusqlite::Result<Vec<Event>> {
+    let mut requests = HashSet::new();
+    let mut nodes = HashSet::new();
+    for event in &events {
+        let request = &event.payload;
+        if event.kind != "runtime-request.updated"
+            || request["kind"] != "user_input"
+            || request["status"] != "cancelled"
+        {
+            continue;
+        }
+        let current = read_payload(
+            connection,
+            "orchestration_v2_projection_runtime_requests",
+            "runtime_request_id",
+            str_field(request, "id").unwrap_or_default(),
+        )?;
+        // One batch can open and cancel a question, which is then not stored yet.
+        let open = current.is_none_or(|current| {
+            current["status"] == "pending"
+                && current["kind"] == "user_input"
+                && current["providerTurnId"] == request["providerTurnId"]
+                && current["responseCapability"]["type"] != "message"
+        });
+        if !open {
+            requests.insert(request["id"].to_string());
+            nodes.insert(request["nodeId"].to_string());
+        }
+    }
+    if requests.is_empty() {
+        return Ok(events);
+    }
+    let stale = |event: &Event| {
+        let payload = &event.payload;
+        payload["status"] == "cancelled"
+            && match event.kind {
+                "runtime-request.updated" => requests.contains(&payload["id"].to_string()),
+                "node.updated" => nodes.contains(&payload["id"].to_string()),
+                "turn-item.updated" => {
+                    payload["type"] == "user_input_request"
+                        && requests.contains(&payload["requestId"].to_string())
+                }
+                _ => false,
+            }
+    };
+    Ok(events.into_iter().filter(|event| !stale(event)).collect())
+}
+
+/// `keepRecordedAnswer`: an adapter reports a resolved question from its own copy, which never
+/// carries the user's answer.
+fn keep_recorded_answer(connection: &Connection, event: &mut Event) -> rusqlite::Result<()> {
+    let payload = &mut event.payload;
+    let (table, column, key) = match event.kind {
+        "runtime-request.updated" if payload["kind"] == "user_input" => (
+            "orchestration_v2_projection_runtime_requests",
+            "runtime_request_id",
+            "answers",
+        ),
+        "turn-item.updated" if payload["type"] == "user_input_request" => (
+            "orchestration_v2_projection_turn_items",
+            "turn_item_id",
+            "questionAnswer",
+        ),
+        _ => return Ok(()),
+    };
+    if payload.get(key).is_some() {
+        return Ok(());
+    }
+    let id = str_field(payload, "id").unwrap_or_default();
+    let stored = read_payload(connection, table, column, id)?
+        .and_then(|mut stored| stored.get_mut(key).map(Value::take))
+        .filter(|answer| {
+            !answer.is_null()
+                && (key == "answers" || answer["requestId"] == payload["requestId"])
+        });
+    if let Some(answer) = stored {
+        payload[key] = answer;
+    }
+    Ok(())
 }
 
 pub fn latest_thread_sequence(connection: &Connection, thread_id: &str) -> rusqlite::Result<i64> {

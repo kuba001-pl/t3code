@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
+use super::acp_adapter::with_plan_step_durations;
 use super::cursor_adapter::{failure, read_tool_label, search_tool_label, stable_json};
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
@@ -691,7 +692,9 @@ pub struct OcTurn {
     pub unsent: bool,
     pub window: Option<i64>,
     stored_nodes: HashMap<String, Value>,
-    pub todo_plan_id: Option<String>,
+    todo_plan_id: Option<String>,
+    /// The plan as last stored, which times the next one's steps.
+    todo_plan: Option<Value>,
     todo_started: Option<String>,
     /// The last assistant text this turn completed.
     pub answer: Option<String>,
@@ -749,6 +752,7 @@ impl OcTurn {
             window,
             stored_nodes: HashMap::new(),
             todo_plan_id: None,
+            todo_plan: None,
             todo_started: None,
             answer: None,
             closing: None,
@@ -998,8 +1002,7 @@ impl OcTurn {
         self.tools.iter().position(|(tool, _)| tool == id)
     }
 
-    /// The turn's todo list plan.
-    pub fn todo_plan(&mut self) -> String {
+    pub fn plan_id(&mut self) -> String {
         self.todo_plan_id
             .get_or_insert_with(|| {
                 let run = self.ctx.run_id.as_deref().unwrap_or_default();
@@ -1008,9 +1011,15 @@ impl OcTurn {
             .clone()
     }
 
+    pub fn timed_plan(&mut self, plan: &Value) -> Value {
+        let timed = with_plan_step_durations(plan, self.todo_plan.as_ref(), &now_iso());
+        self.todo_plan = Some(timed.clone());
+        timed
+    }
+
     /// `emitTodo`.
     fn emit_todo(&mut self, todos: &Value) -> Vec<Event> {
-        let plan_id = self.todo_plan();
+        let plan_id = self.plan_id();
         let native_id = format!("{}:todo:{}", self.ctx.session_id, self.provider_turn_id());
         let now = now_iso();
         let started_at = self.todo_started.get_or_insert_with(|| now.clone()).clone();
@@ -1025,13 +1034,12 @@ impl OcTurn {
             Some(&now),
         )];
         let all_done = steps.iter().all(|step| step["status"] == "completed");
-        events.push(self.event(
-            "plan.updated",
-            &node_id,
-            json!({"id": plan_id, "threadId": self.ctx.thread_id, "runId": self.ctx.run_id,
+        let plan = self.timed_plan(
+            &json!({"id": plan_id, "threadId": self.ctx.thread_id, "runId": self.ctx.run_id,
                 "nodeId": node_id, "kind": "todo_list",
                 "status": if all_done { "completed" } else { "active" }, "steps": steps}),
-        ));
+        );
+        events.push(self.event("plan.updated", &node_id, plan));
         item.insert("type".into(), json!("todo_list"));
         item.insert("title".into(), json!("Todo list"));
         item.insert("planId".into(), json!(plan_id));
