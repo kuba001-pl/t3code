@@ -317,6 +317,7 @@ impl Providers {
         // The fresh session starts on the agent's defaults; the next turn sets it up.
         *lock(&session.delivered) = (None, None);
         *session.configured.lock().await = None;
+        *session.idle_thread.lock().await = None;
         let mut snapshot = provider_thread.clone();
         snapshot["nativeThreadRef"] =
             json!({"driver": driver, "nativeId": native_id, "strength": "strong"});

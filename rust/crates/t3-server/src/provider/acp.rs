@@ -50,6 +50,8 @@ pub enum Inbound {
     },
     /// The agent's output ended.
     Exited,
+    /// Everything read before it was handled ([`AcpClient::caught_up`]).
+    CaughtUp(oneshot::Sender<()>),
 }
 
 enum Waiter {
@@ -91,6 +93,7 @@ pub struct AcpClient {
     pub config: Arc<std::sync::Mutex<ConfigState>>,
     /// How the process ended, once its output closed (`processExitStatus`).
     exit: Arc<std::sync::Mutex<Option<String>>>,
+    inbound: mpsc::WeakUnboundedSender<Inbound>,
 }
 
 impl AcpClient {
@@ -139,6 +142,7 @@ impl AcpClient {
         }
         let pending: Pending = Arc::default();
         let (tx, rx) = mpsc::unbounded_channel();
+        let inbound = tx.downgrade();
         let reader_pending = pending.clone();
         let child = Arc::new(Mutex::new(child));
         let exit: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
@@ -227,6 +231,7 @@ impl AcpClient {
                 child,
                 config,
                 exit,
+                inbound,
             }),
             rx,
         ))
@@ -302,6 +307,16 @@ impl AcpClient {
             );
         self.write(self.request_frame(id, method, params)).await?;
         rx.await.map_err(|_| AcpError::Closed)?
+    }
+
+    /// Returns once every message read so far went through the inbound channel's consumer.
+    pub async fn caught_up(&self) {
+        let (reached, wait) = oneshot::channel();
+        if let Some(tx) = self.inbound.upgrade()
+            && tx.send(Inbound::CaughtUp(reached)).is_ok()
+        {
+            let _ = wait.await;
+        }
     }
 
     /// Sends a request whose answer arrives as [`Inbound::Response`] on the inbound channel,

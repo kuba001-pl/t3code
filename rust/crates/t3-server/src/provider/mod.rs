@@ -64,6 +64,7 @@ pub mod mcp_bridge;
 pub mod muse;
 pub mod muse_adapter;
 pub(crate) mod muse_rpc;
+mod muse_subagents;
 mod native_fork;
 pub(crate) mod notification;
 pub mod opencode;
@@ -217,6 +218,12 @@ impl Configured {
     }
 }
 
+struct IdleThread {
+    record: Value,
+    /// What the agent reported about the session (`nativeMetadataBySessionId`).
+    metadata: Option<Map<String, Value>>,
+}
+
 struct Session {
     client: Arc<AcpClient>,
     /// Replaced when a rewind moves the thread to a fresh native session.
@@ -227,6 +234,9 @@ struct Session {
     /// T3's and the user's MCP servers, for a session that replaces this one.
     mcp_servers: Value,
     active: Mutex<Option<Arc<ActiveTurn>>>,
+    /// The thread's record while no turn runs, for updates the agent sends then. Held while a
+    /// turn settles or opens, so those updates wait for its records.
+    idle_thread: tokio::sync::Mutex<Option<IdleThread>>,
     /// The `provider-session` record as last committed.
     payload: Mutex<Value>,
     /// Bumped by every turn start, so an idle stop knows the session stayed idle.
@@ -1106,6 +1116,17 @@ impl Providers {
         turn_thread["pendingBackgroundTasks"] = json!([]);
         turn_thread["goal"] = Value::Null;
         turn_thread["updatedAt"] = json!(turn_started);
+        // What the agent sent before it took the settings belongs to no turn.
+        session.client.caught_up().await;
+        let mut idle_thread = session.idle_thread.lock().await;
+        if let Some(idle) = idle_thread.take() {
+            if !idle.record["contextUsage"].is_null() {
+                turn_thread["contextUsage"] = idle.record["contextUsage"].clone();
+            }
+            for (key, value) in idle.metadata.into_iter().flatten() {
+                turn_thread["nativeMetadata"][key] = value;
+            }
+        }
         let turn_thread = canonical_provider_thread(turn_thread);
         events.push(
             started
@@ -1174,6 +1195,7 @@ impl Providers {
             exit_reported: tokio::sync::watch::channel(false).0,
         });
         *lock(&session.active) = Some(active.clone());
+        drop(idle_thread);
         let turn = TurnStart {
             ctx,
             started,
@@ -1239,6 +1261,42 @@ impl Providers {
         *lock(&session.native_id) = id.to_owned();
         *lock(&session.delivered) = (None, None);
         *session.configured.lock().await = None;
+        let driver = &session.flavor.driver;
+        let instance_id = start.instance_id();
+        let mut forked_from = json!({"providerThreadId": fork.source_provider_thread["id"]});
+        if let Some(turn) = &fork.provider_turn_id {
+            forked_from["providerTurnId"] = json!(turn);
+        }
+        let now = now_iso();
+        *session.idle_thread.lock().await = Some(IdleThread {
+            record: canonical_provider_thread(json!({
+                "id": format!(
+                    "provider-thread:provider:{}:provider-instance:{}:native-thread:{}",
+                    ids::enc(driver),
+                    ids::enc(instance_id),
+                    ids::enc(id)
+                ),
+                "driver": driver,
+                "providerInstanceId": instance_id,
+                "providerSessionId": lock(&session.payload)["id"],
+                "appThreadId": start.thread_id,
+                "ownerNodeId": null,
+                "nativeThreadRef": {"driver": driver, "nativeId": id, "strength": "strong"},
+                "nativeConversationHeadRef": null,
+                "status": "idle",
+                "firstRunOrdinal": null,
+                "lastRunOrdinal": null,
+                "handoffIds": [],
+                "forkedFrom": forked_from,
+                "pendingBackgroundTasks": [],
+                "contextUsage": null,
+                "nativeMetadata": {"itemIdentityVersion": 2},
+                "goal": null,
+                "createdAt": now,
+                "updatedAt": now,
+            })),
+            metadata: None,
+        });
         Ok(())
     }
 
@@ -1627,6 +1685,7 @@ impl Providers {
             configured: tokio::sync::Mutex::new(Some(Configured::of(start))),
             mcp_servers: servers,
             active: Mutex::new(None),
+            idle_thread: tokio::sync::Mutex::new(None),
             payload: Mutex::new(payload.clone()),
             turns: AtomicU64::new(0),
             flavor,
@@ -1657,6 +1716,13 @@ impl Providers {
             let mut frames =
                 (flavor_kind == acp_flavor::FlavorKind::Kiro).then(acp_kiro::Frames::default);
             while let Some(message) = inbound.recv().await {
+                let message = match message {
+                    Inbound::CaughtUp(reached) => {
+                        let _ = reached.send(());
+                        continue;
+                    }
+                    message => message,
+                };
                 let Some(session) = routed.upgrade() else {
                     break;
                 };
@@ -1667,18 +1733,38 @@ impl Providers {
                     },
                     None => message,
                 };
-                let active = lock(&session.active).clone();
-                match (active, message) {
-                    (Some(active), message) => {
+                // Sent under the lock: a turn that ends reads what it was given last.
+                let message = match &*lock(&session.active) {
+                    Some(active) => {
                         let _ = active.inbound.send(message);
+                        continue;
                     }
-                    (None, Inbound::Request { id, .. }) => {
+                    None => message,
+                };
+                match message {
+                    Inbound::Request { id, .. } => {
                         let _ = session
                             .client
                             .respond(id, json!({"outcome": {"outcome": "cancelled"}}))
                             .await;
                     }
-                    (None, _) => {}
+                    message => {
+                        let mut idle = session.idle_thread.lock().await;
+                        // A turn may have opened while this waited.
+                        if let Some(active) = lock(&session.active).clone() {
+                            let _ = active.inbound.send(message);
+                            continue;
+                        }
+                        let event = idle.as_mut().and_then(|idle| {
+                            idle_thread_update(idle, &session.native_id(), &message)
+                        });
+                        if let (Some(event), Some(providers)) = (event, providers.upgrade())
+                            && let Err(error) =
+                                providers.engine.write(vec![event], Vec::new()).await
+                        {
+                            eprintln!("provider: failed to record an idle agent's update: {error}");
+                        }
+                    }
                 }
             }
             // The agent exited on its own (`handleRuntimeTermination`): the session stays
@@ -2872,6 +2958,63 @@ fn thread_state_update(
     prompt_ids: bool,
     message: &Inbound,
 ) -> Option<Event> {
+    let metadata = start.turn_thread["nativeMetadata"].as_object();
+    let (field, value) = reported_thread_state(native_id, metadata, message)?;
+    if let Inbound::Notification { params, .. } = message {
+        let kiro = &params["update"]["_meta"]["kiro"];
+        if prompt_ids
+            && kiro["kind"] == "user_message_id_assigned"
+            && let Some(id) = kiro["userMessageId"].as_str()
+        {
+            start.native_prompt_id = Some(id.to_owned());
+        }
+    }
+    let now = now_iso();
+    for thread in [&mut start.turn_thread, &mut start.started.provider_thread] {
+        thread[field] = value.clone();
+    }
+    start.turn_thread["updatedAt"] = json!(now);
+    let started = &start.started;
+    Some(
+        started
+            .tag(Event::new(
+                &started.thread_id,
+                "provider-thread.updated",
+                &now,
+                start.turn_thread.clone(),
+            ))
+            .driver(Some(&started.driver)),
+    )
+}
+
+/// [`thread_state_update`] while no turn runs: no run owns the record.
+fn idle_thread_update(idle: &mut IdleThread, native_id: &str, message: &Inbound) -> Option<Event> {
+    let (field, value) = reported_thread_state(native_id, idle.metadata.as_ref(), message)?;
+    if field == "nativeMetadata" {
+        idle.metadata = value.as_object().cloned();
+    }
+    let now = now_iso();
+    idle.record[field] = value;
+    idle.record["updatedAt"] = json!(now);
+    let text = |key: &str| str_field(&idle.record, key);
+    Some(
+        Event::new(
+            text("appThreadId")?,
+            "provider-thread.updated",
+            &now,
+            idle.record.clone(),
+        )
+        .driver(text("driver"))
+        .instance(text("providerInstanceId")),
+    )
+}
+
+/// The provider thread field a session update changes, and its new value.
+fn reported_thread_state(
+    native_id: &str,
+    metadata: Option<&Map<String, Value>>,
+    message: &Inbound,
+) -> Option<(&'static str, Value)> {
     let Inbound::Notification { method, params } = message else {
         return None;
     };
@@ -2887,14 +3030,7 @@ fn thread_state_update(
     if kind == "usage_update" && !(update["used"].is_u64() && update["size"].is_u64()) {
         return None;
     }
-    let kiro = &update["_meta"]["kiro"];
-    if prompt_ids
-        && kiro["kind"] == "user_message_id_assigned"
-        && let Some(id) = kiro["userMessageId"].as_str()
-    {
-        start.native_prompt_id = Some(id.to_owned());
-    }
-    let field = if kind == "usage_update" {
+    Some(if kind == "usage_update" {
         let mut usage = Map::new();
         usage.insert("usedTokens".into(), update["used"].clone());
         if update["size"].as_f64().is_some_and(|size| size > 0.0) {
@@ -2911,10 +3047,7 @@ fn thread_state_update(
         }
         ("contextUsage", Value::Object(usage))
     } else {
-        let mut metadata = start.turn_thread["nativeMetadata"]
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
+        let mut metadata = metadata.cloned().unwrap_or_default();
         for (key, limit) in [("title", 1024), ("updatedAt", 128)] {
             match &update[key] {
                 Value::Null if update.get(key).is_some() => {
@@ -2930,23 +3063,7 @@ fn thread_state_update(
             }
         }
         ("nativeMetadata", Value::Object(metadata))
-    };
-    let now = now_iso();
-    for thread in [&mut start.turn_thread, &mut start.started.provider_thread] {
-        thread[field.0] = field.1.clone();
-    }
-    start.turn_thread["updatedAt"] = json!(now);
-    let started = &start.started;
-    Some(
-        started
-            .tag(Event::new(
-                &started.thread_id,
-                "provider-thread.updated",
-                &now,
-                start.turn_thread.clone(),
-            ))
-            .driver(Some(&started.driver)),
-    )
+    })
 }
 
 /// Kills an agent whose session setup failed (disarmed once the session is live).
@@ -3276,7 +3393,17 @@ async fn run_turn(
             .await;
         }
     }
+    let mut idle_thread = session.idle_thread.lock().await;
     *lock(&session.active) = None;
+    let mut record = start.turn_thread.clone();
+    record["status"] = json!("idle");
+    let metadata = record["nativeMetadata"].as_object().cloned();
+    let mut idle = IdleThread { record, metadata };
+    let mut late = Vec::new();
+    while let Ok(message) = inbound.try_recv() {
+        late.extend(idle_thread_update(&mut idle, &native_id, &message));
+    }
+    *idle_thread = Some(idle);
     // Cancelled, refused or failed prompts may have been dropped: their notes go out again.
     if let Ok(result) = &outcome
         && !matches!(
@@ -3311,6 +3438,12 @@ async fn run_turn(
         events.extend(finalize(&engine, started, status, terminal).await);
         writer.finish(events, checkpoint_effects(started)).await;
     }
+    if !late.is_empty()
+        && let Err(error) = engine.write(late, Vec::new()).await
+    {
+        eprintln!("provider: failed to record an idle agent's update: {error}");
+    }
+    drop(idle_thread);
     let _ = active.exit_reported.send(true);
     let _ = active.ended.send(true);
     let generation = session.turns.load(Ordering::Relaxed);
@@ -3405,7 +3538,7 @@ async fn handle_inbound(
                     .await;
             }
         },
-        Inbound::Response { .. } | Inbound::Exited => {}
+        Inbound::Response { .. } | Inbound::Exited | Inbound::CaughtUp(_) => {}
     }
 }
 

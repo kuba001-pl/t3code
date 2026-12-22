@@ -1525,10 +1525,11 @@ async fn run_turn(
             None => session.status_event("ready", None),
         }
     };
-    // A turn Stop ended as Pi exited finishes first, then the gone session stops (Node's exit
-    // handler finalizes the interrupted turn, then finds no turn running).
+    // A turn Stop ended as Pi exited leaves the session ready, then stopped twice: the adapter's
+    // exit handler reports it, and the release of a session whose events ended records it again.
     if exited && turn.interrupted && !stop_requested {
         finished.insert(at, session.status_event("ready", None));
+        finished.insert(at + 1, session.status_event("stopped", None));
         let stopped_at = finished
             .iter()
             .position(|event| event.kind == "provider-turn.updated")
@@ -1537,6 +1538,9 @@ async fn run_turn(
     } else {
         finished.insert(at, session_event);
     }
+    // The failure's row follows the idle thread.
+    let failure_row =
+        finished.pop_if(|event| status == "failed" && event.payload["type"] == "error");
     terminal.extend(finished);
     started.provider_thread["providerSessionId"] = json!(provider_session_id);
     started.provider_thread["nativeThreadRef"] = native_ref(&native_id, "strong");
@@ -1559,6 +1563,7 @@ async fn run_turn(
             ))
             .driver(Some(DRIVER)),
     );
+    terminal.extend(failure_row);
     if stop_seen || run_settled(&engine, &started.run_id).await {
         writer.finish(terminal, Vec::new()).await;
     } else {
@@ -1646,9 +1651,12 @@ async fn listen_idle(
             sessions.remove(provider_session_id);
         }
     }
-    let _ = engine
-        .write(vec![session.status_event("stopped", None)], Vec::new())
-        .await;
+    // Once by the adapter's exit handler, once by the release that follows it.
+    for _ in 0..2 {
+        let _ = engine
+            .write(vec![session.status_event("stopped", None)], Vec::new())
+            .await;
+    }
 }
 
 /// A notice an extension shows: `notify`, or a displayed `pi.sendMessage` record.

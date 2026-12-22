@@ -99,9 +99,18 @@ pub struct MuseSession {
     has_t3_mcp: bool,
     has_browser_tools: bool,
     active: Mutex<Option<Arc<ActiveTurn>>>,
+    /// Answers to a workflow child's approvals while no turn runs.
+    idle_commands: Mutex<Option<mpsc::UnboundedSender<Command>>>,
+    /// The last turn, parked with what it left running for the next one to take over.
+    parked: Mutex<Option<MuseTurn>>,
+    /// A turn is about to start: the idle listener parks and lets go of `inbound`.
+    wanted: tokio::sync::watch::Sender<bool>,
+    /// `hasPendingBackgroundWork`: idle release waits for it.
+    busy: AtomicBool,
     turns: AtomicU64,
     mcp: Mutex<Option<McpLease>>,
     gone: AtomicBool,
+    closing: AtomicBool,
 }
 
 #[derive(Default)]
@@ -128,12 +137,13 @@ impl Sessions {
         let Some(session) = self.get(provider_session_id).await else {
             return Ok(false);
         };
-        let active = lock(&session.active)
-            .clone()
+        let commands = lock(&session.active)
+            .as_ref()
+            .map(|active| active.commands.clone())
+            .or_else(|| lock(&session.idle_commands).clone())
             .ok_or_else(|| failed("This Muse request is no longer pending"))?;
         let (reply, answered) = oneshot::channel();
-        active
-            .commands
+        commands
             .send(Command::Respond {
                 request_id: request_id.to_owned(),
                 decision: decision.map(str::to_owned),
@@ -238,6 +248,7 @@ impl Sessions {
 
 impl MuseSession {
     async fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
         self.gone.store(true, Ordering::SeqCst);
         self.client.shutdown(Duration::from_secs(10)).await;
         lock(&self.mcp).take();
@@ -423,9 +434,14 @@ async fn open_session(
             .as_ref()
             .is_some_and(|(credential, _)| credential.capabilities.iter().any(|c| c == "preview")),
         active: Mutex::new(None),
+        idle_commands: Mutex::new(None),
+        parked: Mutex::new(None),
+        wanted: tokio::sync::watch::channel(false).0,
+        busy: AtomicBool::new(false),
         turns: AtomicU64::new(0),
         mcp: Mutex::new(lease),
         gone: AtomicBool::new(false),
+        closing: AtomicBool::new(false),
     });
     // Muse's required default fails runs if T3 tools are unreachable; make them optional.
     let config = prepared.as_ref().map(|(credential, _)| {
@@ -585,9 +601,10 @@ pub(crate) async fn start_turn(
         .await
         .map_err(|error| failed(error.to_string()))?;
     let catalog = catalog(providers, &instance_id);
-    let compact = start.text.trim().to_lowercase() == "/compact";
-    let effort = selection_effort(&start, &catalog);
-    let target_model = resolve_model(start.model(), &catalog);
+    let continuation = start.provider_continuation;
+    let compact = !continuation && start.text.trim().to_lowercase() == "/compact";
+    let effort = selection_effort(&start, &catalog).filter(|_| !continuation);
+    let target_model = resolve_model(start.model(), &catalog).filter(|_| !continuation);
     let mut opening = Vec::new();
     if let Some(model) = &target_model
         && lock(&session.payload)["model"] != model.as_str()
@@ -602,7 +619,36 @@ pub(crate) async fn start_turn(
             .map_err(failed)?;
         lock(&session.payload)["model"] = json!(model);
     }
-    let native_id = muse_rpc::mint();
+    let app_thread = {
+        let thread_id = start.thread_id.clone();
+        providers
+            .engine()
+            .read(move |connection| {
+                Ok(crate::orchestration::mutations::load_thread(connection, &thread_id).ok())
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(Value::Null)
+    };
+    session.wanted.send_replace(true);
+    let mut inbound = session.inbound.lock().await;
+    session.wanted.send_replace(false);
+    let mut previous = lock(&session.parked).take();
+    if previous.is_none() {
+        // Notifications Muse sent before its first turn belong to no run.
+        while inbound.try_recv().is_ok() {}
+    }
+    drop(inbound);
+    // Compaction cannot join a running wake, so the wake stays held for its continuation.
+    let held = previous
+        .as_mut()
+        .filter(|_| !compact)
+        .and_then(|turn| turn.shared.wake.take());
+    let native_id = held
+        .as_ref()
+        .filter(|_| continuation)
+        .map_or_else(muse_rpc::mint, |wake| wake.native_id.clone());
     let attempt_id = str_field(&started.attempt, "id")
         .unwrap_or_default()
         .to_owned();
@@ -628,6 +674,8 @@ pub(crate) async fn start_turn(
         provider_thread_id: started.provider_thread_id.clone(),
         provider_session_id: provider_session_id.clone(),
         instance_id: instance_id.clone(),
+        app_thread,
+        model_selection: started.run["modelSelection"].clone(),
     };
     let mut turn = MuseTurn::new(
         ctx,
@@ -636,8 +684,14 @@ pub(crate) async fn start_turn(
         started.provider_thread.clone(),
         compact,
     );
+    if let Some(previous) = previous {
+        turn.follow(previous);
+    }
+    if let Some(wake) = held.as_ref().filter(|_| !continuation) {
+        turn.joined.insert(wake.native_id.clone());
+    }
     let run_ordinal = started.run["ordinal"].clone();
-    let first = match &turn.thread["firstRunOrdinal"] {
+    let first = match &turn.shared.thread["firstRunOrdinal"] {
         Value::Null => run_ordinal.clone(),
         first => first.clone(),
     };
@@ -655,17 +709,16 @@ pub(crate) async fn start_turn(
         commands: commands_tx,
     });
     *lock(&session.active) = Some(active.clone());
-    // Notifications Muse sent while no turn ran belong to no run.
-    {
-        let mut inbound = session.inbound.lock().await;
-        while inbound.try_recv().is_ok() {}
-    }
     providers
         .engine()
         .write(vec![running], Vec::new())
         .await
         .map_err(|error| failed(error.to_string()))?;
-    let admitted = if compact {
+    // A wake's turn already runs in Muse; without one there is nothing left to show.
+    let mut opening_end = (continuation && held.is_none()).then_some(("completed", None));
+    let admitted = if continuation {
+        Ok(())
+    } else if compact {
         // The turn's terminal reports a declined compaction; only a broken host fails it.
         match session
             .request("session/compact", json!({}), Some(&native_id))
@@ -683,8 +736,15 @@ pub(crate) async fn start_turn(
             },
             // Only a broken host fails the compaction command itself.
             Err(error) if session.client.exited() || error.ends_with(muse_rpc::HOST_EOF) => {
-                return fail_start(providers, session, &started, &provider_session_id, &error)
-                    .await;
+                return fail_start(
+                    providers,
+                    session,
+                    turn,
+                    &started,
+                    &provider_session_id,
+                    &error,
+                )
+                .await;
             }
             Err(error) => Err(error),
         }
@@ -719,6 +779,7 @@ pub(crate) async fn start_turn(
                         return fail_start(
                             providers,
                             session,
+                            turn,
                             &started,
                             &provider_session_id,
                             "Muse admitted the turn under an unexpected identity",
@@ -729,6 +790,7 @@ pub(crate) async fn start_turn(
                         return fail_start(
                             providers,
                             session,
+                            turn,
                             &started,
                             &provider_session_id,
                             &error,
@@ -744,7 +806,9 @@ pub(crate) async fn start_turn(
         .write(opening, Vec::new())
         .await
         .map_err(|error| failed(error.to_string()))?;
-    let opening_failure = admitted.err();
+    if let Err(detail) = admitted {
+        opening_end = Some(("failed", Some(detail)));
+    }
     tokio::spawn(run_turn(
         providers.clone(),
         session,
@@ -754,7 +818,8 @@ pub(crate) async fn start_turn(
         started,
         provider_session_id,
         generation,
-        opening_failure,
+        opening_end,
+        held.map(|wake| wake.events).unwrap_or_default(),
     ));
     Ok(())
 }
@@ -765,11 +830,13 @@ pub(crate) async fn start_turn(
 async fn fail_start(
     providers: &Arc<Providers>,
     session: Arc<MuseSession>,
+    mut turn: MuseTurn,
     started: &Started,
     provider_session_id: &str,
     detail: &str,
 ) -> Result<(), ProviderError> {
     *lock(&session.active) = None;
+    turn.ended = true;
     let engine = providers.engine().clone();
     let dead = session.client.exited() || detail.ends_with(muse_rpc::HOST_EOF);
     let mut events = failed_start_terminal(&engine, started).await;
@@ -803,10 +870,12 @@ async fn fail_start(
         let generation = session.turns.load(Ordering::SeqCst);
         schedule_idle_stop(
             providers.clone(),
-            session,
+            session.clone(),
             provider_session_id.to_owned(),
             generation,
         );
+        let (providers, id) = (providers.clone(), provider_session_id.to_owned());
+        tokio::spawn(async move { listen_idle(&providers, &session, turn, &id).await });
     }
     Ok(())
 }
@@ -884,8 +953,10 @@ fn schedule_idle_stop(
             {
                 return;
             }
-            // Closing the session would kill a dev server its agent started.
-            if !has_agent_server_for_threads(vec![session.thread_id.clone()]).await {
+            // Closing the session would kill its children, or a dev server its agent started.
+            if !session.busy.load(Ordering::SeqCst)
+                && !has_agent_server_for_threads(vec![session.thread_id.clone()]).await
+            {
                 break;
             }
         }
@@ -917,7 +988,8 @@ async fn run_turn(
     mut started: Started,
     provider_session_id: String,
     generation: u64,
-    opening_failure: Option<String>,
+    opening_end: Option<(&'static str, Option<String>)>,
+    held: Vec<(String, Value)>,
 ) {
     let engine = providers.engine().clone();
     let writer = Writer::new(engine.clone(), started.streaming);
@@ -927,8 +999,19 @@ async fn run_turn(
     let mut stop_seen = false;
     let mut interrupt_deadline: Option<tokio::time::Instant> = None;
     let mut broken = false;
-    if let Some(detail) = opening_failure {
-        writer.emit(turn.finish("failed", Some(detail), false, None));
+    if let Some((status, detail)) = opening_end {
+        writer.emit(turn.finish(status, detail, false, None));
+    }
+    for (method, params) in held {
+        if turn.finished.is_some() {
+            break;
+        }
+        if let Err(detail) = handle(&session, &mut turn, &method, &params, &mut |events| {
+            writer.emit(events);
+        }) {
+            broken = true;
+            writer.emit(turn.finish("failed", Some(detail), true, None));
+        }
     }
     while turn.finished.is_none() {
         let wait = |at: Option<tokio::time::Instant>| async move {
@@ -940,20 +1023,18 @@ async fn run_turn(
         tokio::select! {
             message = inbound.recv() => match message {
                 Some(Inbound::Notification { method, params }) => {
-                    if let Err(detail) = handle(&session, &mut turn, &writer, &method, &params) {
+                    if let Err(detail) = handle(&session, &mut turn, &method, &params, &mut |events| {
+                        writer.emit(events);
+                    }) {
                         broken = true;
                         writer.emit(turn.finish("failed", Some(detail), true, None));
                     }
+                    answer_for_user(&session, &mut turn, &mut |events| writer.emit(events)).await;
                 }
                 Some(Inbound::Request { id, method, .. }) => {
-                    if method == "approval/request" || method == "userInput/request" {
-                        let _ = session.client.respond(id, json!({})).await;
-                    } else {
-                        let _ = session.client.respond_error(id, -32601,
-                            &format!("Unsupported Muse server request: {method}")).await;
-                    }
+                    answer_server(&session, id, &method).await;
                 }
-                Some(Inbound::Response { .. }) => {}
+                Some(Inbound::Response { .. } | Inbound::CaughtUp(_)) => {}
                 Some(Inbound::Exited) | None => {
                     broken = true;
                     writer.emit(turn.finish("failed",
@@ -1002,27 +1083,194 @@ async fn run_turn(
         if broken { "error" } else { "ready" },
         finished.detail.as_deref(),
     );
+    let children = if broken {
+        turn.settle_observed(if finished.status == "interrupted" {
+            "interrupted"
+        } else {
+            "failed"
+        })
+    } else {
+        Vec::new()
+    };
     let mut terminal = vec![session_event];
-    started.provider_thread = turn.thread.clone();
+    started.provider_thread = turn.shared.thread.clone();
     if stop_seen || run_settled(&engine, &started.run_id).await {
         writer.finish(terminal, Vec::new()).await;
     } else {
         terminal = finalize(&engine, &started, finished.status, terminal).await;
         writer.finish(terminal, checkpoint_effects(&started)).await;
     }
+    record(&providers, children).await;
     if broken {
-        {
-            let mut sessions = providers.muse.by_session.lock().await;
-            if sessions
-                .get(&provider_session_id)
-                .is_some_and(|live| Arc::ptr_eq(live, &session))
-            {
-                sessions.remove(&provider_session_id);
-            }
-        }
+        drop_session(&providers, &session, &provider_session_id).await;
         session.close().await;
     } else {
-        schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
+        schedule_idle_stop(
+            providers.clone(),
+            session.clone(),
+            provider_session_id.clone(),
+            generation,
+        );
+        listen_idle(&providers, &session, turn, &provider_session_id).await;
+    }
+}
+
+async fn drop_session(
+    providers: &Providers,
+    session: &Arc<MuseSession>,
+    provider_session_id: &str,
+) {
+    let mut sessions = providers.muse.by_session.lock().await;
+    if sessions
+        .get(provider_session_id)
+        .is_some_and(|live| Arc::ptr_eq(live, session))
+    {
+        sessions.remove(provider_session_id);
+    }
+}
+
+async fn record(providers: &Providers, events: Vec<Event>) {
+    if !events.is_empty()
+        && let Err(error) = super::codex::write_by_thread(providers.engine(), events).await
+    {
+        eprintln!("muse: failed to record what a finished turn left running: {error}");
+    }
+}
+
+/// Muse's children, and turns it starts by itself, keep reporting while no turn runs. Ends when
+/// the next turn starts, parking `turn` for it.
+async fn listen_idle(
+    providers: &Arc<Providers>,
+    session: &Arc<MuseSession>,
+    mut turn: MuseTurn,
+    provider_session_id: &str,
+) {
+    let mut wanted = session.wanted.subscribe();
+    let (commands_tx, mut commands) = mpsc::unbounded_channel();
+    let mut inbound = session.inbound.lock().await;
+    *lock(&session.idle_commands) = Some(commands_tx);
+    let failure = loop {
+        if let Some(command) = turn.shared.offer.take() {
+            providers.continuations.offer(command);
+        }
+        session.busy.store(turn.shared.busy(), Ordering::SeqCst);
+        tokio::select! {
+            biased;
+            message = inbound.recv() => match message {
+                Some(Inbound::Notification { method, params }) => {
+                    let mut events = Vec::new();
+                    let handled = handle(session, &mut turn, &method, &params, &mut |more| {
+                        events.extend(more);
+                    });
+                    record_owned(providers, &turn, events).await;
+                    if let Err(detail) = handled {
+                        break detail;
+                    }
+                    let mut events = Vec::new();
+                    answer_for_user(session, &mut turn, &mut |more| events.extend(more)).await;
+                    record(providers, events).await;
+                }
+                Some(Inbound::Request { id, method, .. }) => {
+                    answer_server(session, id, &method).await;
+                }
+                Some(Inbound::Response { .. } | Inbound::CaughtUp(_)) => {}
+                Some(Inbound::Exited) | None => {
+                    break "Muse connection closed unexpectedly".to_owned();
+                }
+            },
+            Some(command) = commands.recv() => {
+                if let Command::Respond { request_id, decision, answers, reply } = command {
+                    let _ = reply.send(respond(session, &mut turn, &request_id,
+                        decision.as_deref(), answers.as_ref()).await);
+                }
+            }
+            () = async { let _ = wanted.wait_for(|wanted| *wanted).await; } => {
+                *lock(&session.idle_commands) = None;
+                *lock(&session.parked) = Some(turn);
+                return;
+            }
+        }
+    };
+    drop(inbound);
+    *lock(&session.idle_commands) = None;
+    if session.closing.load(Ordering::SeqCst) {
+        return;
+    }
+    // `failHost` without a turn: the next one opens a new host.
+    drop_session(providers, session, provider_session_id).await;
+    let mut events = Vec::new();
+    if turn.shared.listening() {
+        events.push(turn.update_thread(json!({"status": "error"})));
+    }
+    events.push(session.status_event("error", Some(&failure)));
+    events.extend(turn.settle_observed("failed"));
+    record_owned(providers, &turn, events).await;
+    session.close().await;
+}
+
+/// Records what an ended turn's work reports. Its provider thread update is dropped once a later
+/// run took the thread over (`writeIfProviderThreadOwner`).
+async fn record_owned(providers: &Providers, turn: &MuseTurn, mut events: Vec<Event>) {
+    if events
+        .iter()
+        .any(|event| event.kind == "provider-thread.updated")
+    {
+        let id = turn.ctx.provider_thread_id.clone();
+        let stored = providers
+            .engine()
+            .read(move |connection| {
+                crate::orchestration::sink::read_payload(
+                    connection,
+                    "orchestration_v2_projection_provider_threads",
+                    "provider_thread_id",
+                    &id,
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+        let owned = stored
+            .is_some_and(|stored| stored["lastRunOrdinal"] == turn.shared.thread["lastRunOrdinal"]);
+        if !owned {
+            events.retain(|event| event.kind != "provider-thread.updated");
+        }
+    }
+    record(providers, events).await;
+}
+
+async fn answer_server(session: &MuseSession, id: Value, method: &str) {
+    let _ = if method == "approval/request" || method == "userInput/request" {
+        session.client.respond(id, json!({})).await
+    } else {
+        session
+            .client
+            .respond_error(
+                id,
+                -32601,
+                &format!("Unsupported Muse server request: {method}"),
+            )
+            .await
+    };
+}
+
+/// Muse does not propagate allow-all to workflow children, so T3 accepts for the user and asks
+/// them only when Muse refuses that.
+async fn answer_for_user(
+    session: &MuseSession,
+    turn: &mut MuseTurn,
+    emit: &mut (dyn FnMut(Vec<Event>) + Send),
+) {
+    for request_id in std::mem::take(&mut turn.shared.auto_approve) {
+        if respond(session, turn, &request_id, Some("accept"), None)
+            .await
+            .is_err()
+        {
+            let events = turn.show_request(&request_id);
+            if !events.is_empty() {
+                emit(events);
+                emit(vec![session.status_event("waiting", None)]);
+            }
+        }
     }
 }
 
@@ -1066,12 +1314,13 @@ async fn respond(
     answers: Option<&Map<String, Value>>,
 ) -> Result<(), String> {
     let index = turn
+        .shared
         .pending
         .iter()
         .position(|entry| entry.id() == request_id)
         .ok_or_else(|| "This Muse request is no longer pending".to_owned())?;
-    let native = turn.pending[index].native.clone();
-    if !turn.pending[index].question {
+    let native = turn.shared.pending[index].native.clone();
+    if !turn.shared.pending[index].question {
         let choice = decision.and_then(|decision| {
             muse_adapter::approval_choices(&native)
                 .into_iter()
@@ -1082,7 +1331,7 @@ async fn respond(
             return Err("Muse did not offer this approval decision".into());
         };
         // Recorded first: Muse can settle the approval before it acknowledges the command.
-        turn.pending[index].response = Some(json!({"decision": decision}));
+        turn.shared.pending[index].response = Some(json!({"decision": decision}));
         let result = session
             .request(
                 "approval/decide",
@@ -1094,6 +1343,7 @@ async fn respond(
             .await;
         if result.is_err()
             && let Some(entry) = turn
+                .shared
                 .pending
                 .iter_mut()
                 .find(|entry| entry.id() == request_id)
@@ -1167,7 +1417,7 @@ async fn respond(
         out.push(answer);
     }
     if let Some(answers) = answers {
-        turn.pending[index].response = Some(json!({"answers": answers}));
+        turn.shared.pending[index].response = Some(json!({"answers": answers}));
     }
     let result = session
         .request(
@@ -1178,6 +1428,7 @@ async fn respond(
         .await;
     if result.is_err()
         && let Some(entry) = turn
+            .shared
             .pending
             .iter_mut()
             .find(|entry| entry.id() == request_id)
@@ -1187,13 +1438,14 @@ async fn respond(
     result.map(|_| ())
 }
 
-/// `handleNotification` for the active turn. An error means the host must be failed.
+/// `handleNotification`, with the active turn or the one that ended last. An error means the host
+/// must be failed.
 fn handle(
     session: &MuseSession,
     turn: &mut MuseTurn,
-    writer: &Writer,
     method: &str,
     params: &Value,
+    emit: &mut (dyn FnMut(Vec<Event>) + Send),
 ) -> Result<(), String> {
     // usage/changed is account-wide and carries no session id.
     if method == "usage/changed" || params["sessionId"] != session.native_session_id.as_str() {
@@ -1203,16 +1455,49 @@ fn handle(
         return Err("Muse delivery gap requires session recovery".into());
     }
     if method == "session/contextUsage" {
-        writer.emit(turn.on_context_usage(params));
+        if !turn.ended || turn.shared.listening() {
+            emit(turn.on_context_usage(params));
+        }
+        return Ok(());
+    }
+    let item = matches!(method, "item/started" | "item/updated" | "item/completed")
+        .then(|| &params["item"]);
+    if let Some(events) = item.and_then(|item| turn.on_ended_owner_item(item)) {
+        emit(events);
+        return Ok(());
+    }
+    // Child approvals use their own run ids and can outlive turns; they bypass turn routing.
+    if params.get("subagentOrigin").is_some() && method.starts_with("approval/") {
+        on_request(session, turn, method, params, true, emit);
         return Ok(());
     }
     let turn_id = str_field(params, "turnId");
+    let held = |turn: &MuseTurn| turn.shared.wake.as_ref().map(|wake| wake.native_id.clone());
     if method == "turn/started"
         && let Some(turn_id) = turn_id
-        && turn_id != turn.native_id
-        && !turn.compact
+        && (turn.ended || turn_id != turn.native_id)
+        && held(turn).as_deref() != Some(turn_id)
     {
-        turn.joined.insert(turn_id.to_owned());
+        if turn.ended {
+            if turn.shared.wake.is_none() {
+                turn.hold_wake(turn_id);
+            }
+        } else if !turn.compact {
+            turn.joined.insert(turn_id.to_owned());
+        }
+    }
+    // Muse compacts the latest run, which can be the held wake; its compaction item ends this turn.
+    let compaction =
+        !turn.ended && turn.compact && item.is_some_and(|item| item["kind"] == "compaction");
+    if !compaction && let Some(wake) = turn.shared.wake.as_mut() {
+        let event_turn = turn_id.or_else(|| item.and_then(|item| str_field(item, "turnId")));
+        if event_turn == Some(wake.native_id.as_str()) {
+            wake.events.push((method.to_owned(), params.clone()));
+            return Ok(());
+        }
+    }
+    if turn.ended {
+        return Ok(());
     }
     if let Some(turn_id) = turn_id
         && !turn.owns(turn_id)
@@ -1223,9 +1508,9 @@ fn handle(
     match method {
         "item/started" | "item/updated" | "item/completed" => {
             let (events, ended) = turn.on_item(method, &params["item"]);
-            writer.emit(events);
+            emit(events);
             if let Some((status, detail)) = ended {
-                writer.emit(turn.finish(status, detail, false, None));
+                emit(turn.finish(status, detail, false, None));
             }
         }
         "item/delta" => turn.on_delta(params),
@@ -1234,39 +1519,53 @@ fn handle(
                 return Ok(());
             }
             let (status, detail, quota) = turn.on_completed(params);
-            writer.emit(turn.finish(status, detail, false, quota.as_ref()));
+            emit(turn.finish(status, detail, false, quota.as_ref()));
         }
-        "approval/requested" | "approval/updated" | "userInput/requested" => {
-            let question = method == "userInput/requested";
-            // Workflow children's approvals are runless; they need child-thread support.
-            if params.get("subagentOrigin").is_some() {
-                return Ok(());
-            }
-            if method == "approval/updated"
-                && !turn.pending.iter().any(|entry| {
-                    !entry.question && entry.native["approvalId"] == params["approvalId"]
-                })
-            {
-                return Ok(());
-            }
-            let events = turn.publish_request(question, params);
-            if !events.is_empty() {
-                writer.emit(events);
-                writer.emit(vec![session.status_event("waiting", None)]);
-            }
-        }
-        "approval/resolved" | "userInput/settled" => {
-            writer.emit(turn.on_request_settled(method, params));
-            if turn.pending.is_empty() {
-                writer.emit(vec![session.status_event("running", None)]);
-            }
-        }
-        "session/tokenUsage" => writer.emit(turn.on_token_usage(params)),
-        "session/todoListChanged" => writer.emit(turn.on_todo(params)),
+        "approval/requested"
+        | "approval/updated"
+        | "approval/resolved"
+        | "userInput/requested"
+        | "userInput/settled" => on_request(session, turn, method, params, false, emit),
+        "session/tokenUsage" => emit(turn.on_token_usage(params)),
+        "session/todoListChanged" => emit(turn.on_todo(params)),
         "turn/retryScheduled" | "turn/modelRetryScheduled" => {
-            writer.emit(turn.on_retry(method, params));
+            emit(turn.on_retry(method, params));
         }
         _ => {}
     }
     Ok(())
+}
+
+/// `handleRequestEvent`.
+fn on_request(
+    session: &MuseSession,
+    turn: &mut MuseTurn,
+    method: &str,
+    params: &Value,
+    child: bool,
+    emit: &mut (dyn FnMut(Vec<Event>) + Send),
+) {
+    if matches!(method, "approval/resolved" | "userInput/settled") {
+        emit(turn.on_request_settled(method, params, child));
+        if !turn.shared.pending.iter().any(|entry| entry.shown) {
+            let status = if turn.ended { "ready" } else { "running" };
+            emit(vec![session.status_event(status, None)]);
+        }
+        return;
+    }
+    if method == "approval/updated"
+        && !turn
+            .shared
+            .pending
+            .iter()
+            .any(|entry| !entry.question && entry.native["approvalId"] == params["approvalId"])
+    {
+        return;
+    }
+    let auto_approve = child && session.runtime_mode == "full-access";
+    let events = turn.publish_request(method == "userInput/requested", params, child, auto_approve);
+    if !events.is_empty() {
+        emit(events);
+        emit(vec![session.status_event("waiting", None)]);
+    }
 }

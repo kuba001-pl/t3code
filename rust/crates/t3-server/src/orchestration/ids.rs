@@ -105,6 +105,15 @@ pub fn runtime_request(driver: &str, provider_turn_id: &str, native_request_id: 
     )
 }
 
+/// A request no provider turn owns.
+pub fn runless_runtime_request(driver: &str, native_request_id: &str) -> String {
+    format!(
+        "runtime-request:provider:{driver}:native-request:{}:{}",
+        enc(native_request_id),
+        uuid()
+    )
+}
+
 pub fn approval_node(request_id: &str) -> String {
     format!("node:runtime-request:{}", enc(request_id))
 }

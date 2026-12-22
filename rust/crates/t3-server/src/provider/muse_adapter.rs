@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
+use super::muse_subagents::{Shared, child_item_status};
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
 use crate::time::now_iso;
@@ -23,7 +24,7 @@ pub fn native_ref(native_id: &str) -> Value {
     json!({"driver": DRIVER, "nativeId": native_id, "strength": "strong"})
 }
 
-fn text_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn text_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
@@ -349,6 +350,9 @@ pub struct MuseContext {
     pub provider_thread_id: String,
     pub provider_session_id: String,
     pub instance_id: String,
+    /// The app thread's record, for the child threads of native subagents.
+    pub app_thread: Value,
+    pub model_selection: Value,
 }
 
 struct RetryRow {
@@ -363,6 +367,10 @@ struct RetryRow {
 /// A live approval or question (`PendingRequest`).
 pub struct PendingRequest {
     pub question: bool,
+    /// Asked by a workflow child: no run owns it, and it outlives the turn.
+    pub child: bool,
+    /// T3 answers for the user until that fails.
+    pub shown: bool,
     pub native: Value,
     pub request: Value,
     pub node: Value,
@@ -393,8 +401,9 @@ pub struct MuseTurn {
     pub ctx: MuseContext,
     pub native_id: String,
     pub provider_turn: Value,
-    /// The provider thread record as the adapter last published it.
-    pub thread: Value,
+    pub shared: Shared,
+    /// No longer the active turn; its children may still report.
+    pub ended: bool,
     pub joined: HashSet<String>,
     items: HashMap<String, Value>,
     item_order: Vec<String>,
@@ -403,7 +412,6 @@ pub struct MuseTurn {
     settled_requests: HashSet<String>,
     retries: Vec<RetryRow>,
     todo_plan_id: Option<String>,
-    pub pending: Vec<PendingRequest>,
     pub flush_at: Option<tokio::time::Instant>,
     pub interrupt_requested: bool,
     pub compact: bool,
@@ -422,7 +430,8 @@ impl MuseTurn {
             ctx,
             native_id,
             provider_turn,
-            thread,
+            shared: Shared::new(thread),
+            ended: false,
             joined: HashSet::new(),
             items: HashMap::new(),
             item_order: Vec::new(),
@@ -431,7 +440,6 @@ impl MuseTurn {
             settled_requests: HashSet::new(),
             retries: Vec::new(),
             todo_plan_id: None,
-            pending: Vec::new(),
             flush_at: None,
             interrupt_requested: false,
             compact,
@@ -447,7 +455,7 @@ impl MuseTurn {
         turn_id == self.native_id || self.joined.contains(turn_id)
     }
 
-    fn event(&self, kind: &'static str, node_id: Option<&str>, payload: Value) -> Event {
+    pub(super) fn event(&self, kind: &'static str, node_id: Option<&str>, payload: Value) -> Event {
         Event::new(&self.ctx.thread_id, kind, &now_iso(), payload)
             .run(Some(&self.ctx.run_id))
             .node(node_id)
@@ -465,15 +473,24 @@ impl MuseTurn {
 
     /// `updateThread`.
     pub fn update_thread(&mut self, patch: Value) -> Event {
-        if let (Value::Object(thread), Value::Object(patch)) = (&mut self.thread, patch) {
+        if let (Value::Object(thread), Value::Object(patch)) = (&mut self.shared.thread, patch) {
             thread.extend(patch);
             thread.insert("updatedAt".into(), json!(now_iso()));
         }
-        self.event(
+        let (run_id, root_node_id) = match self.shared.publisher() {
+            Some((run_id, root_node_id)) => (run_id, root_node_id),
+            None => (&self.ctx.run_id, &self.ctx.root_node_id),
+        };
+        Event::new(
+            &self.ctx.thread_id,
             "provider-thread.updated",
-            Some(&self.ctx.root_node_id),
-            self.thread.clone(),
+            &now_iso(),
+            self.shared.thread.clone(),
         )
+        .run(Some(run_id))
+        .node(Some(root_node_id))
+        .driver(Some(DRIVER))
+        .instance(Some(&self.ctx.instance_id))
     }
 
     fn identity(&self, native_id: &str) -> String {
@@ -484,7 +501,7 @@ impl MuseTurn {
     }
 
     /// `baseItem`.
-    fn base_item(&mut self, native_id: &str, time: &str) -> Map<String, Value> {
+    pub(super) fn base_item(&mut self, native_id: &str, time: &str) -> Map<String, Value> {
         let started = self
             .started
             .entry(native_id.to_owned())
@@ -528,12 +545,16 @@ impl MuseTurn {
         {
             return Vec::new();
         }
-        // Native subagents need child threads, which this server does not project yet.
-        if kind == "subagent" {
-            return Vec::new();
-        }
         let time = now_iso();
-        let status = terminal.unwrap_or_else(|| item_status(item));
+        let status = terminal.unwrap_or_else(|| child_item_status(item));
+        let mut events = Vec::new();
+        if matches!(kind, "subagent" | "workflow") {
+            events.extend(self.track_child(item, status));
+        }
+        if kind == "subagent" {
+            events.extend(self.publish_subagent(item, status, &time));
+            return events;
+        }
         let streaming = status == "running";
         let native_id = text_of(item, "itemId").unwrap_or_default().to_owned();
         let mut base = self.base_item(&native_id, &time);
@@ -552,7 +573,6 @@ impl MuseTurn {
             .or_else(|| text_of(item, "fallbackText").map(str::to_owned))
             .unwrap_or_default();
         let node_id = base["nodeId"].as_str().unwrap_or_default().to_owned();
-        let mut events = Vec::new();
         let mut turn_item = base.clone();
         match kind {
             "agentMessage" => {
@@ -630,6 +650,9 @@ impl MuseTurn {
             Some(&node_id),
             Value::Object(turn_item),
         ));
+        if kind == "workflow" {
+            events.extend(self.publish_workflow_agents(item, &base, status));
+        }
         events
     }
 
@@ -842,7 +865,7 @@ impl MuseTurn {
         let cached = usage["cacheReadTokens"]
             .as_i64()
             .unwrap_or_else(|| int(usage, "cachedTokens"));
-        if let Some(context) = self.thread["contextUsage"].as_object() {
+        if let Some(context) = self.shared.thread["contextUsage"].as_object() {
             let mut token = self.provider_turn["tokenUsage"]
                 .as_object()
                 .cloned()
@@ -1027,8 +1050,16 @@ impl MuseTurn {
         vec![self.retry_event(at, "running")]
     }
 
-    /// `publishRequest` for a request the active turn owns.
-    pub fn publish_request(&mut self, question: bool, native: &Value) -> Vec<Event> {
+    /// `publishRequest`. A workflow child's approval is runless: the turn that started the
+    /// workflow may end long before the child asks. Muse does not propagate allow-all to those
+    /// children, so with `auto_approve` T3 answers for them.
+    pub fn publish_request(
+        &mut self,
+        question: bool,
+        native: &Value,
+        child: bool,
+        auto_approve: bool,
+    ) -> Vec<Event> {
         let native_id = if question {
             text_of(native, "userInputId")
         } else {
@@ -1040,23 +1071,33 @@ impl MuseTurn {
             "{}:{native_id}",
             if question { "question" } else { "approval" }
         );
-        if self.settled_requests.contains(&key) {
+        if !child && self.settled_requests.contains(&key) {
             return Vec::new();
         }
         let previous = self
+            .shared
             .pending
             .iter()
             .position(|entry| entry.question == question && entry.native_id() == native_id);
         let time = now_iso();
         let request_id = previous.map_or_else(
-            || ids::runtime_request(DRIVER, self.provider_turn_id(), &native_id),
-            |index| self.pending[index].id().to_owned(),
+            || {
+                if child {
+                    ids::runless_runtime_request(DRIVER, &native_id)
+                } else {
+                    ids::runtime_request(DRIVER, self.provider_turn_id(), &native_id)
+                }
+            },
+            |index| self.shared.pending[index].id().to_owned(),
         );
         let created_at = previous.map_or_else(
             || json!(time),
-            |index| self.pending[index].request["createdAt"].clone(),
+            |index| self.shared.pending[index].request["createdAt"].clone(),
         );
         let node_id = ids::approval_node(&request_id);
+        let owned = |value: &str| if child { Value::Null } else { json!(value) };
+        let provider_turn_id = owned(self.provider_turn_id());
+        let run_id = owned(&self.ctx.run_id);
         let subject = &native["subject"];
         let kind = if question {
             "user_input"
@@ -1071,7 +1112,7 @@ impl MuseTurn {
         let request = json!({
             "id": request_id,
             "nodeId": node_id,
-            "providerTurnId": self.provider_turn_id(),
+            "providerTurnId": provider_turn_id,
             "nativeRequestRef": native_ref(&native_id),
             "kind": kind,
             "status": "pending",
@@ -1082,14 +1123,14 @@ impl MuseTurn {
         let node = json!({
             "id": node_id,
             "threadId": self.ctx.thread_id,
-            "runId": self.ctx.run_id,
-            "parentNodeId": self.ctx.root_node_id,
-            "rootNodeId": self.ctx.root_node_id,
+            "runId": run_id,
+            "parentNodeId": owned(&self.ctx.root_node_id),
+            "rootNodeId": if child { &node_id } else { &self.ctx.root_node_id },
             "kind": if question { "user_input_request" } else { "approval_request" },
             "status": "waiting",
             "countsForRun": false,
             "providerThreadId": self.ctx.provider_thread_id,
-            "providerTurnId": self.provider_turn_id(),
+            "providerTurnId": provider_turn_id,
             "nativeItemRef": native_ref(&native_id),
             "runtimeRequestId": request_id,
             "checkpointScopeId": null,
@@ -1102,6 +1143,12 @@ impl MuseTurn {
         item.insert("status".into(), json!("waiting"));
         item.insert("title".into(), Value::Null);
         item.insert("completedAt".into(), Value::Null);
+        item.insert("runId".into(), run_id);
+        item.insert("providerTurnId".into(), provider_turn_id);
+        item.insert("nativeItemRef".into(), native_ref(&native_id));
+        if child {
+            item.insert("startedAt".into(), created_at.clone());
+        }
         if question {
             item.insert("type".into(), json!("user_input_request"));
             item.insert("requestId".into(), json!(request_id));
@@ -1147,27 +1194,70 @@ impl MuseTurn {
             item.insert("prompt".into(), json!(prompt));
             item.insert("options".into(), json!(approval_options(native)));
         }
+        let shown = !auto_approve || previous.is_some_and(|index| self.shared.pending[index].shown);
         let entry = PendingRequest {
             question,
+            child,
+            shown,
             native: native.clone(),
-            request: request.clone(),
-            node: node.clone(),
-            item: Value::Object(item.clone()),
+            request,
+            node,
+            item: Value::Object(item),
             response: None,
         };
-        match previous {
-            Some(index) => self.pending[index] = entry,
-            None => self.pending.push(entry),
+        let events = if shown {
+            self.request_events(&entry)
+        } else {
+            Vec::new()
+        };
+        if auto_approve {
+            self.shared.auto_approve.push(entry.id().to_owned());
         }
-        vec![
-            self.event("runtime-request.updated", Some(&node_id), request),
-            self.event("node.updated", Some(&node_id), node),
-            self.event("turn-item.updated", Some(&node_id), Value::Object(item)),
+        match previous {
+            Some(index) => self.shared.pending[index] = entry,
+            None => self.shared.pending.push(entry),
+        }
+        events
+    }
+
+    fn request_events(&self, entry: &PendingRequest) -> Vec<Event> {
+        let node_id = entry.node["id"].as_str().unwrap_or_default();
+        [
+            ("runtime-request.updated", &entry.request),
+            ("node.updated", &entry.node),
+            ("turn-item.updated", &entry.item),
         ]
+        .into_iter()
+        .map(|(kind, payload)| {
+            let event = Event::new(&self.ctx.thread_id, kind, &now_iso(), payload.clone())
+                .node(Some(node_id))
+                .driver(Some(DRIVER))
+                .instance(Some(&self.ctx.instance_id));
+            if entry.child {
+                event
+            } else {
+                event.run(Some(&self.ctx.run_id))
+            }
+        })
+        .collect()
+    }
+
+    /// A request T3 could not answer for the user is shown to them.
+    pub fn show_request(&mut self, request_id: &str) -> Vec<Event> {
+        let Some(index) = self
+            .shared
+            .pending
+            .iter()
+            .position(|entry| entry.id() == request_id)
+        else {
+            return Vec::new();
+        };
+        self.shared.pending[index].shown = true;
+        self.request_events(&self.shared.pending[index])
     }
 
     /// `approval/resolved` and `userInput/settled`.
-    pub fn on_request_settled(&mut self, method: &str, params: &Value) -> Vec<Event> {
+    pub fn on_request_settled(&mut self, method: &str, params: &Value, child: bool) -> Vec<Event> {
         let question = method == "userInput/settled";
         let id = if question {
             text_of(params, "userInputId")
@@ -1177,30 +1267,33 @@ impl MuseTurn {
         let Some(id) = id else {
             return Vec::new();
         };
-        self.settled_requests.insert(format!(
-            "{}:{id}",
-            if question { "question" } else { "approval" }
-        ));
+        if !child {
+            self.settled_requests.insert(format!(
+                "{}:{id}",
+                if question { "question" } else { "approval" }
+            ));
+        }
         let Some(index) = self
+            .shared
             .pending
             .iter()
             .position(|entry| entry.native_id() == id)
         else {
             return Vec::new();
         };
-        if self.pending[index].response.is_none()
+        if self.shared.pending[index].response.is_none()
             && !question
             && let Some(decision) =
                 text_of(params, "decision").and_then(|decision| approval_decision(decision, "once"))
         {
-            self.pending[index].response = Some(json!({"decision": decision}));
+            self.shared.pending[index].response = Some(json!({"decision": decision}));
         }
         self.resolve_pending(index, "resolved")
     }
 
     /// `resolvePending`.
     pub fn resolve_pending(&mut self, index: usize, status: &str) -> Vec<Event> {
-        let mut entry = self.pending.remove(index);
+        let mut entry = self.shared.pending.remove(index);
         let time = now_iso();
         if status == "resolved"
             && let Some(Value::Object(response)) = &entry.response
@@ -1223,12 +1316,7 @@ impl MuseTurn {
         entry.item["status"] = json!(settled);
         entry.item["completedAt"] = json!(time);
         entry.item["updatedAt"] = json!(time);
-        let node_id = entry.node["id"].as_str().unwrap_or_default().to_owned();
-        vec![
-            self.event("runtime-request.updated", Some(&node_id), entry.request),
-            self.event("node.updated", Some(&node_id), entry.node),
-            self.event("turn-item.updated", Some(&node_id), entry.item),
-        ]
+        self.request_events(&entry)
     }
 
     /// `turn/completed` for this turn's own native id: the terminal status, its detail and quota.
@@ -1313,8 +1401,8 @@ impl MuseTurn {
         } else {
             "interrupted"
         }));
-        while !self.pending.is_empty() {
-            events.extend(self.resolve_pending(0, "cancelled"));
+        while let Some(index) = self.shared.pending.iter().position(|entry| !entry.child) {
+            events.extend(self.resolve_pending(index, "cancelled"));
         }
         self.provider_turn["status"] = json!(status);
         self.provider_turn["completedAt"] = json!(completed_at);
@@ -1358,6 +1446,7 @@ impl MuseTurn {
             base.insert("failure".into(), failure);
             events.push(self.event("turn-item.updated", Some(&node_id), Value::Object(base)));
         }
+        self.ended = true;
         self.finished = Some(Finished {
             status,
             detail,

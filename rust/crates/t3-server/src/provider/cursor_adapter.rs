@@ -107,8 +107,8 @@ pub(crate) fn search_tool_label(input: &Value, pattern: Option<&str>) -> Option<
     match (query, glob, target) {
         (Some(query), _, Some(target)) => Some(format!("Searched {query} in {target}")),
         (None, Some(glob), Some(target)) => Some(format!("Searched files {glob} in {target}")),
-        (None, Some(glob), None) => Some(format!("Searched files {glob}")),
-        (Some(query), _, None) => Some(format!("Searched {query}")),
+        (_, Some(glob), None) => Some(format!("Searched files {glob}")),
+        (Some(query), None, None) => Some(format!("Searched {query}")),
         (None, None, Some(target)) => Some(format!("Searched in {target}")),
         (None, None, None) => None,
     }
@@ -341,7 +341,9 @@ fn tool_search_results(tool_call: &Value) -> Vec<Value> {
                         if let Some(line) = entry.get("lineNumber").filter(|line| !line.is_null()) {
                             found["line"] = line.clone();
                         }
-                        found["preview"] = entry["line"].clone();
+                        if let Some(line) = entry.get("line") {
+                            found["preview"] = line.clone();
+                        }
                         found
                     })
                     .collect(),
@@ -373,13 +375,21 @@ fn tool_search_results(tool_call: &Value) -> Vec<Value> {
                                 found["column"] = json!(character + 1);
                             }
                         }
-                        found["preview"] = diagnostic["message"].clone();
+                        if let Some(message) = diagnostic.get("message") {
+                            found["preview"] = message.clone();
+                        }
                         found
                     })
                     .collect::<Vec<_>>()
             })
             .collect(),
-        "semSearch" => vec![json!({"fileName": "semantic-search", "preview": value["results"]})],
+        "semSearch" => {
+            let mut found = json!({"fileName": "semantic-search"});
+            if let Some(results) = value.get("results") {
+                found["preview"] = results.clone();
+            }
+            vec![found]
+        }
         _ => Vec::new(),
     }
 }

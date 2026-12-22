@@ -970,7 +970,7 @@ pub(crate) async fn open_session(
                         .map(str::to_owned)
                 }
                 Inbound::Exited => None,
-                Inbound::Response { .. } => continue,
+                Inbound::Response { .. } | Inbound::CaughtUp(_) => continue,
             };
             if let Inbound::Notification { method, params } = &message
                 && method == "mcpServer/startupStatus/updated"
@@ -1857,7 +1857,7 @@ async fn run_turn(
                     }
                 }
                 Some(Inbound::Exited) | None => break ("failed", now_iso()),
-                Some(Inbound::Response { .. }) => {}
+                Some(Inbound::Response { .. } | Inbound::CaughtUp(_)) => {}
             },
             Some(update) = steer_updates.recv() => {
                 writer.flush().await;
@@ -2786,7 +2786,7 @@ async fn sample_prompt_suggestion(
 
 /// Commits events one thread at a time: a commit is published to one thread's subscribers, so
 /// the shared session's update for every attached thread must not go out as one batch.
-async fn write_by_thread(
+pub(super) async fn write_by_thread(
     engine: &super::Engine,
     events: Vec<Event>,
 ) -> Result<(), crate::orchestration::engine::CommitError> {
