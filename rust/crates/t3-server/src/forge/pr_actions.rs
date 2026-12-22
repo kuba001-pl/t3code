@@ -1,15 +1,13 @@
 //! `PullRequestService.runAction` over GitHub (`runActionAndInvalidate`,
 //! `GitHubPullRequestApi.runPullRequestAction`): the service's refusals and permission read,
 //! then the mutation the action names; the reply is the pull request's summary when asked.
-//!
-//! Gaps: `approve-workflows` answers that this server cannot run it yet, and a merge keeps agent
-//! credits in its message whatever `removeAgentCreditsOnMerge` says.
 
 use serde_json::{Map, Value, json};
 
 use super::github::documents as docs;
 use super::github::listing::{self, trimmed};
 use super::github::{self, GitHubError};
+use super::merge_message::remove_agent_credits;
 use super::pr_details::{
     github_project, operation_error, owner_name, read_viewer_access, viewer_permissions,
 };
@@ -17,6 +15,7 @@ use super::pr_reads::{Ref, github_failure};
 use super::pr_writes::{node_id, pinned_head};
 use super::pull_requests::ListProject;
 use crate::SharedState;
+use crate::orchestration::workspace::project_setting;
 
 const ACTIONS: [&str; 11] = [
     "merge",
@@ -269,6 +268,7 @@ async fn run(
     number: u64,
     payload: &Value,
     expected_head: Option<&str>,
+    remove_credits: bool,
 ) -> Result<Option<Value>, GitHubError> {
     let action = payload["action"].as_str().unwrap_or_default();
     let (owner, name) = owner_name(&project.repository);
@@ -465,6 +465,17 @@ async fn run(
             if let Some(head) = expected_head {
                 merge["expectedHeadOid"] = json!(head);
             }
+            if remove_credits
+                && !queue
+                && payload["mergeMethod"] != "rebase"
+                && let Some((body, head)) =
+                    cleaned_message(settings, project, number, payload).await?
+            {
+                merge["commitBody"] = json!(body);
+                if expected_head.is_none() {
+                    merge["expectedHeadOid"] = head;
+                }
+            }
             Ok(if auto {
                 let data = graphql(
                     settings,
@@ -488,6 +499,41 @@ async fn run(
             })
         }
     }
+}
+
+/// GitHub's own merge message without its agent credits, and the head it was written for; `None`
+/// when there is nothing to remove, or a merge queue will write the message itself.
+async fn cleaned_message(
+    settings: &Value,
+    project: &ListProject,
+    number: u64,
+    payload: &Value,
+) -> Result<Option<(String, Value)>, GitHubError> {
+    let (owner, name) = owner_name(&project.repository);
+    let op = "runPullRequestAction";
+    let method = if payload["mergeMethod"] == "squash" {
+        "SQUASH"
+    } else {
+        "MERGE"
+    };
+    let data = graphql(
+        settings,
+        project,
+        op,
+        docs::PULL_REQUEST_MERGE_MESSAGE,
+        json!({"owner": owner, "name": name, "number": number, "method": method}),
+    )
+    .await?;
+    let message = &data["repository"]["pullRequest"];
+    if !message.is_object() {
+        return Err(not_found(&project.host, op));
+    }
+    if message["isMergeQueueEnabled"] == json!(true) {
+        return Ok(None);
+    }
+    let text = message["viewerMergeBodyText"].as_str().unwrap_or_default();
+    let cleaned = remove_agent_credits(text);
+    Ok((cleaned != text).then(|| (cleaned, message["headRefOid"].clone())))
 }
 
 /// `runAction`'s refusals, then the action; a summary when the action answered with one.
@@ -587,15 +633,27 @@ async fn run_action(
             .map_err(|e| github_failure(operation, "runAction", &e));
     }
     if action == "approve-workflows" {
-        return Err(operation_error(
-            operation,
-            "This action is not supported by this server yet.",
-        ));
+        return super::pr_workflows::approve(&settings, project, number)
+            .await
+            .map(|()| None)
+            .map_err(|e| github_failure(operation, "runAction", &e));
     }
+    let remove_credits = matches!(action, "merge" | "enable-auto-merge")
+        && settings.as_object().is_some_and(|settings| {
+            project_setting(settings, &project.project_id, "removeAgentCreditsOnMerge")
+                == Some(json!(true))
+        });
     let observed_at = crate::time::now_ms();
-    let summary = run(&settings, project, number, payload, expected.as_deref())
-        .await
-        .map_err(|e| github_failure(operation, "runAction", &e))?;
+    let summary = run(
+        &settings,
+        project,
+        number,
+        payload,
+        expected.as_deref(),
+        remove_credits,
+    )
+    .await
+    .map_err(|e| github_failure(operation, "runAction", &e))?;
     Ok(summary.map(|raw| to_summary(project, &raw, observed_at)))
 }
 

@@ -18,6 +18,7 @@ use super::pr_details::{
     ViewerAccess, actor, can_write, github_project, next_cursor, owner_name, viewer_permissions,
 };
 use super::pr_reads::{Ref, github_failure};
+use super::pr_workflows::{Head, approval_runs, unfinished_runs};
 use super::pull_requests::ListProject;
 use crate::SharedState;
 
@@ -25,7 +26,6 @@ const DETAIL_TTL_MS: i64 = 60_000;
 const MERGED_DETAIL_TTL_MS: i64 = 10 * 60_000;
 const CHECKS_TTL_MS: i64 = 15_000;
 const CHECK_CONTEXT_PAGES: usize = 10;
-const WORKFLOW_APPROVAL_LIMIT: usize = 1_000;
 const UNSET_TIMESTAMP: &str = "0001-01-01T00:00:00Z";
 const STILL_RUNNING: &str = "9999-12-31T23:59:59Z";
 const IMMEDIATELY_MERGEABLE: [&str; 3] = ["CLEAN", "HAS_HOOKS", "UNSTABLE"];
@@ -312,8 +312,8 @@ pub(super) async fn viewer_permissions_with_branch(
 }
 
 /// The parts of `GitHubPullRequestCore` the detail reads past its row fields.
-struct Core {
-    pr: Value,
+pub(super) struct Core {
+    pub(super) pr: Value,
     checks: Vec<Value>,
     access: ViewerAccess,
     comparison: Option<(Value, bool)>,
@@ -445,7 +445,7 @@ fn not_found(host: &str, operation: &str) -> GitHubError {
 
 /// `getPullRequestDetail`: the core read, retried without reviewers when GitHub refuses a team
 /// the viewer cannot see, then every check context when the first hundred were cut.
-async fn read_core(
+pub(super) async fn read_core(
     settings: &Value,
     project: &ListProject,
     number: u64,
@@ -575,198 +575,11 @@ async fn read_core(
     })
 }
 
-struct Run {
-    id: u64,
-    name: String,
-    url: Option<String>,
-    pull_requests: Vec<u64>,
-}
-
-fn decode_run(run: &Value) -> Run {
-    let id = run["id"].as_u64().unwrap_or_default();
-    Run {
-        id,
-        name: trimmed(&run["name"]).unwrap_or_else(|| format!("Workflow run {id}")),
-        url: trimmed(&run["html_url"]),
-        pull_requests: run["pull_requests"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| p["number"].as_u64())
-            .collect(),
-    }
-}
-
 fn is_rate_limit(error: &GitHubError) -> bool {
     matches!(
         error,
         GitHubError::RateLimit { .. } | GitHubError::Paused { .. }
     )
-}
-
-fn encode(value: &str) -> String {
-    crate::forge::remote::encode_uri_component(value)
-}
-
-struct Head<'a> {
-    number: u64,
-    sha: &'a str,
-    branch: &'a str,
-    owner: &'a str,
-    cross_repository: bool,
-}
-
-async fn list_heads(
-    settings: &Value,
-    project: &ListProject,
-    branch: &str,
-) -> Result<(Vec<Value>, bool), GitHubError> {
-    let (owner, name) = owner_name(&project.repository);
-    let mut heads: Vec<Value> = Vec::new();
-    let mut after: Option<String> = None;
-    loop {
-        let mut vars = json!({"owner": owner, "name": name, "head": branch});
-        if let Some(after) = &after {
-            vars["after"] = json!(after);
-        }
-        let data = github::graphql(
-            settings,
-            &project.host,
-            "listWorkflowRunsRequiringApproval",
-            docs::PULL_REQUEST_HEADS,
-            vars,
-            false,
-        )
-        .await?;
-        let connection = &data["repository"]["pullRequests"];
-        heads.extend(nodes_of(connection).into_iter().cloned());
-        match next_cursor(&connection["pageInfo"]) {
-            Some(cursor) if after.as_deref() == Some(cursor.as_str()) => return Ok((heads, true)),
-            Some(_) if heads.len() > WORKFLOW_APPROVAL_LIMIT => return Ok((heads, true)),
-            Some(cursor) => after = Some(cursor),
-            None => return Ok((heads, false)),
-        }
-    }
-}
-
-async fn action_required_runs(
-    settings: &Value,
-    project: &ListProject,
-    head: &Head<'_>,
-) -> Result<Vec<Run>, GitHubError> {
-    let (owner, name) = owner_name(&project.repository);
-    let mut runs = Vec::new();
-    let mut page = 1;
-    while runs.len() <= WORKFLOW_APPROVAL_LIMIT {
-        let path = format!(
-            "repos/{owner}/{name}/actions/runs?head_sha={}&branch={}&event=pull_request&status=action_required&per_page=100&page={page}",
-            encode(head.sha),
-            encode(head.branch)
-        );
-        let body = github::rest_get(
-            settings,
-            &project.host,
-            "listWorkflowRunsRequiringApproval",
-            &path,
-            false,
-        )
-        .await?;
-        let listed = body["workflow_runs"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        runs.extend(listed.iter().map(decode_run));
-        if listed.len() < 100 {
-            break;
-        }
-        page += 1;
-    }
-    Ok(runs)
-}
-
-/// `listWorkflowRunsRequiringApproval`: approval-gated runs of exactly this pull request's head;
-/// `Ok(None)` when GitHub cannot say (a head shared by another pull request, a cut list).
-async fn approval_runs(
-    settings: &Value,
-    project: &ListProject,
-    head: &Head<'_>,
-) -> Result<Option<Vec<Run>>, GitHubError> {
-    let (heads, runs) = tokio::join!(
-        list_heads(settings, project, head.branch),
-        action_required_runs(settings, project, head)
-    );
-    let (heads, truncated) = match heads {
-        Ok(value) => value,
-        Err(error) if is_rate_limit(&error) => return Err(error),
-        Err(_) => return Ok(None),
-    };
-    let runs = match runs {
-        Ok(runs) => runs,
-        Err(error) if is_rate_limit(&error) => return Err(error),
-        Err(_) => return Ok(None),
-    };
-    let exact: Vec<&Value> = heads
-        .iter()
-        .filter(|h| {
-            h["headRefOid"] == head.sha
-                && h["isCrossRepository"] == json!(head.cross_repository)
-                && trimmed(&h["headRepositoryOwner"]["login"])
-                    .is_some_and(|o| o.eq_ignore_ascii_case(head.owner))
-        })
-        .collect();
-    if truncated
-        || heads.len() > WORKFLOW_APPROVAL_LIMIT
-        || exact.len() != 1
-        || exact[0]["number"].as_u64() != Some(head.number)
-        || runs.len() > WORKFLOW_APPROVAL_LIMIT
-        || (!head.cross_repository && runs.iter().any(|r| r.pull_requests.is_empty()))
-    {
-        return Ok(None);
-    }
-    Ok(Some(
-        runs.into_iter()
-            .filter(|r| {
-                if r.pull_requests.is_empty() {
-                    head.cross_repository
-                } else {
-                    r.pull_requests.contains(&head.number)
-                }
-            })
-            .collect(),
-    ))
-}
-
-/// `listUnfinishedWorkflowRuns`.
-async fn unfinished_runs(
-    settings: &Value,
-    project: &ListProject,
-    head_sha: &str,
-) -> Result<Vec<Run>, GitHubError> {
-    let (owner, name) = owner_name(&project.repository);
-    let path = format!(
-        "repos/{owner}/{name}/actions/runs?head_sha={}&per_page=100",
-        encode(head_sha)
-    );
-    let body = github::rest_get(
-        settings,
-        &project.host,
-        "listUnfinishedWorkflowRuns",
-        &path,
-        false,
-    )
-    .await?;
-    Ok(body["workflow_runs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|run| {
-            matches!(
-                run["status"].as_str(),
-                Some("requested" | "queued" | "pending" | "waiting" | "in_progress")
-            )
-        })
-        .map(decode_run)
-        .collect())
 }
 
 fn workflow_run_id(url: &Value) -> Option<u64> {
@@ -812,10 +625,11 @@ async fn read_checks(
             owner,
             cross_repository,
         };
-        Ok::<_, GitHubError>(match approval_runs(settings, project, &head).await? {
-            Some(runs) => (runs, false),
-            None => (Vec::new(), true),
-        })
+        match approval_runs(settings, project, &head, false).await {
+            Ok(runs) => Ok((runs, false)),
+            Err(error) if is_rate_limit(&error) => Err(error),
+            Err(_) => Ok((Vec::new(), true)),
+        }
     };
     let unfinished = async {
         match (&head_sha, open) {

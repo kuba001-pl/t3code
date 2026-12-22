@@ -245,7 +245,11 @@ fn read_inputs(
 }
 
 /// `resolveProjectSettings(...).settings[key]`: the project's override, else the server's.
-fn project_setting(settings: &Map<String, Value>, project_id: &str, key: &str) -> Option<Value> {
+pub(crate) fn project_setting(
+    settings: &Map<String, Value>,
+    project_id: &str,
+    key: &str,
+) -> Option<Value> {
     settings
         .get("projectSettingsOverrides")
         .and_then(|overrides| overrides.get(project_id))

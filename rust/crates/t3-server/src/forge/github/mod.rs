@@ -748,7 +748,7 @@ pub async fn send(settings: &Value, request: Request<'_>) -> Result<Answer, GitH
         let messages = match (&graphql_errors, request.graphql) {
             (_, false) => rest_error_messages(&body),
             (Some(errors), true) => Some(error_messages(errors)),
-            (None, true) => body["message"].as_str().map(|m| vec![m.to_owned()]),
+            (None, true) => None,
         };
         return Err(GitHubError::Response {
             host,
