@@ -62,7 +62,11 @@ fn element(tag: impl Into<String>, children: Vec<Node>) -> Node {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Style {
     User,
-    Reply { line_breaks: bool },
+    Reply {
+        line_breaks: bool,
+        /// Claude's insight blocks show as callouts.
+        has_insights: bool,
+    },
 }
 
 pub struct Document {
@@ -77,15 +81,33 @@ pub fn parse(source: &str, style: Style) -> Document {
     options.gfm_strikethrough_single_tilde = style != Style::User;
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let rewritten = match style {
-        Style::User => None,
-        Style::Reply { .. } => super::insights::as_quotes(source, &options),
+        Style::Reply {
+            has_insights: true, ..
+        } => super::insights::as_quotes(source, &options),
+        _ => None,
     };
     let source = rewritten.as_deref().unwrap_or(source);
     // Any text is markdown; only MDX, which is off, can fail to parse.
-    let tree = markdown::to_mdast(source, &options).ok();
+    let mut tree = markdown::to_mdast(source, &options).ok();
+    let escaped = tree
+        .as_ref()
+        .and_then(|tree| without_misreadings(tree, source));
+    if let Some(escaped) = &escaped {
+        tree = markdown::to_mdast(escaped, &options).ok();
+    }
+    let source = escaped.as_deref().unwrap_or(source);
+    if let Some(tree) = &mut tree {
+        super::blocks::arrange(tree);
+    }
     let mut converter = Converter {
         source,
-        line_breaks: style != Style::Reply { line_breaks: false },
+        line_breaks: !matches!(
+            style,
+            Style::Reply {
+                line_breaks: false,
+                ..
+            }
+        ),
         definitions: HashMap::new(),
         footnotes: HashMap::new(),
         calls: Vec::new(),
@@ -109,6 +131,48 @@ pub fn parse(source: &str, style: Style) -> Document {
         root,
         targets: converter.targets,
     }
+}
+
+/// The source with the characters escaped that the parser misreads, for a second parse, or none.
+/// It takes a list that does not start at 1 right after a paragraph for a list once another list
+/// has ended there, and `<truncated 12 bytes>` for HTML.
+fn without_misreadings(tree: &mdast::Node, source: &str) -> Option<String> {
+    static NOT_A_TAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^<([A-Za-z][A-Za-z0-9-]*)\s+[0-9]").expect("valid pattern"));
+    fn find(node: &mdast::Node, source: &str, found: &mut Vec<usize>) {
+        let children = node.children().map_or(&[][..], Vec::as_slice);
+        for pair in children.windows(2) {
+            if let [mdast::Node::Paragraph(before), mdast::Node::List(list)] = pair
+                && list.start.is_some_and(|start| start != 1)
+                && let (Some(before), Some(at)) = (&before.position, &list.position)
+                && at.start.line == before.end.line + 1
+                && let Some(digits) = source[at.start.offset..].find(['.', ')'])
+            {
+                found.push(at.start.offset + digits);
+            }
+        }
+        for child in children {
+            if let mdast::Node::Html(html) = child
+                && let Some(at) = &html.position
+                && let Some(tag) = NOT_A_TAG.captures(&html.value)
+                && !super::html::starts_block(&tag[1])
+            {
+                found.push(at.start.offset);
+            }
+            find(child, source, found);
+        }
+    }
+    let mut found = Vec::new();
+    find(tree, source, &mut found);
+    if found.is_empty() {
+        return None;
+    }
+    found.sort_unstable();
+    let mut escaped = source.to_owned();
+    for at in found.into_iter().rev() {
+        escaped.insert(at, '\\');
+    }
+    Some(escaped)
 }
 
 /// `state.wrap`: block children on lines of their own.

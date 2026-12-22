@@ -240,6 +240,12 @@ fn link_within(node: &mut Node, anchors: &Anchors, seen: &mut usize, is_literal:
     node.children = linked;
 }
 
+/// Whether a tag with this name starts an HTML block whatever its attributes.
+pub fn starts_block(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    CLOSES_PARAGRAPH.contains(&name.as_str()) || RAW_TEXT.contains(&name.as_str())
+}
+
 /// The tree with its HTML parsed and only what the chat allows left.
 pub fn render(mut root: Node) -> Node {
     if has_raw(&root) {
@@ -248,6 +254,7 @@ pub fn render(mut root: Node) -> Node {
             stack: vec![Node::default()],
             anchors,
             seen: 1,
+            in_script: false,
         };
         for child in root.children {
             parser.add(child);
@@ -270,6 +277,7 @@ struct Parser {
     stack: Vec<Node>,
     anchors: Anchors,
     seen: usize,
+    in_script: bool,
 }
 
 impl Parser {
@@ -328,6 +336,14 @@ impl Parser {
     fn add(&mut self, mut node: Node) {
         let index = self.seen;
         self.seen += 1;
+        if self.in_script {
+            // Inline, a script's content and end tag are nodes of their own.
+            self.in_script = !(node.is_raw && node.text.to_ascii_lowercase().contains("</script"));
+            for child in node.children {
+                self.add(child);
+            }
+            return;
+        }
         if node.is_raw {
             if self.anchors.bare.contains(&index) {
                 node.is_raw = false;
@@ -353,6 +369,8 @@ impl Parser {
     }
 
     fn add_html(&mut self, html: &str) {
+        let lower = html.to_ascii_lowercase();
+        self.in_script = lower.starts_with("<script") && !lower.contains("</script");
         for token in tokens(html) {
             match token {
                 Token::Text(text) => self.append(Node {

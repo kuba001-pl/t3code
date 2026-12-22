@@ -2,6 +2,7 @@
 //! (`apps/server/src/orchestration-v2/ThreadFind.ts`). Matches are counted in the text the chat
 //! renders, so clients can highlight by occurrence.
 
+mod blocks;
 mod codex;
 mod html;
 mod insights;

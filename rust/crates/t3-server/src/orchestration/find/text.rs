@@ -79,7 +79,10 @@ pub struct Context {
 pub fn of_plan(markdown: &str, context: &Context) -> Vec<String> {
     let title = plan::title(markdown).unwrap_or_else(|| "Proposed plan".into());
     let mut segments = vec![title];
-    let style = Style::Reply { line_breaks: false };
+    let style = Style::Reply {
+        line_breaks: false,
+        has_insights: false,
+    };
     segments.extend(segments_of(&plan::displayed(markdown), style, context, &[]));
     segments
 }
@@ -108,6 +111,7 @@ pub fn of_reply(text: &str, is_streaming: bool, context: &Context) -> Vec<String
     };
     let style = Style::Reply {
         line_breaks: insights::breaks_lines(text),
+        has_insights: true,
     };
     segments_of(shown, style, context, &context.skills)
 }
@@ -264,7 +268,7 @@ impl Reader<'_> {
         if node.is_hidden {
             return;
         }
-        if !self.is_user && node.tag == "p" && node.children.len() == 1 {
+        if node.tag == "p" && node.children.len() == 1 {
             let only = &node.children[0];
             if only.tag.is_empty()
                 && let Some(template) = codex::artifact_template(&only.text)
