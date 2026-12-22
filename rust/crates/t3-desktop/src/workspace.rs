@@ -472,6 +472,46 @@ impl Workspace {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &crate::session::rewind::AskRewind, window, cx| {
+                let rewind = |restore_files: bool| {
+                    let (session, target) = (event.session.clone(), event.target.clone());
+                    move |cx: &mut gpui_kit::App| {
+                        session.update(cx, |session, cx| {
+                            session.rewind(target.clone(), restore_files, cx);
+                        });
+                    }
+                };
+                let keep = rewind(false);
+                this.ask(
+                    PendingConfirmArgs {
+                        dialog: crate::dialog::Confirm {
+                            title: "Edit from here?".into(),
+                            description: Some(
+                                "Rewind chat to before this message. Your prompt and attachments return to the composer. “Revert files too” also undoes your own edits."
+                                    .into(),
+                            ),
+                            action: Some(crate::dialog::Action {
+                                label: "Revert and keep changes",
+                                destructive: false,
+                                small: false,
+                            }),
+                            other: Some(crate::dialog::Other {
+                                label: "Revert files too",
+                                disabled: !event.files,
+                                run: std::rc::Rc::new(rewind(true)),
+                            }),
+                        },
+                        on_confirm: Box::new(move |_, _, cx| keep(cx)),
+                    },
+                    window,
+                    cx,
+                );
+            },
+        )
+        .detach();
         let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
         let toasts = crate::toast::stack(cx);
         // `readInitialThreadSidebarWidth`: a stored width, at least 13rem.
@@ -819,6 +859,7 @@ impl Workspace {
                         destructive: false,
                         small: true,
                     }),
+                    ..Default::default()
                 };
                 let merge = merge.clone();
                 let on_confirm: Box<ConfirmAction> = Box::new(move |this, _, cx| {
@@ -866,6 +907,7 @@ impl Workspace {
                         destructive: true,
                         small: false,
                     }),
+                    ..Default::default()
                 };
                 let on_confirm: Box<ConfirmAction> = Box::new(move |this, _, cx| {
                     editor.update(cx, |_, cx| cx.emit(crate::dialog::Dismissed));

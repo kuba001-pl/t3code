@@ -11,7 +11,9 @@ use gpui_kit::{
 use t3_client::t3_protocol::thread::{ItemStatus, TurnItem, TurnItemBody};
 
 use crate::assets::MONO_FONT;
+use crate::reply::ReplyRequested;
 use crate::session::Session;
+use crate::session::rewind::Target;
 use crate::theme::{RADIUS, Theme};
 use crate::time;
 use crate::ui::{icon, theme, tip};
@@ -102,7 +104,15 @@ fn prompt_link(prompt: &str) -> Option<String> {
         .map(String::from)
 }
 
-pub fn user(item: &TurnItem, text: &str, theme: &Theme) -> gpui_kit::Div {
+/// `rewind` goes back to before the message, where the thread can.
+pub fn user(
+    item: &TurnItem,
+    text: &str,
+    rewind: Option<Target>,
+    session: &Entity<Session>,
+    theme: &Theme,
+    cx: &App,
+) -> gpui_kit::Div {
     let id = |name: &str| ElementId::Name(format!("{name}:{}", item.base.id).into());
     let text = crate::chips::with_labels(text);
     let link = prompt_link(&text);
@@ -118,6 +128,23 @@ pub fn user(item: &TurnItem, text: &str, theme: &Theme) -> gpui_kit::Div {
             div()
                 .flex()
                 .gap(px(2.))
+                .children(rewind.map(|target| {
+                    let state = session.read(cx);
+                    let busy = state.rewinding.is_some()
+                        || (state.thread.read(cx).detail.as_ref())
+                            .is_some_and(|detail| detail.activity_run().is_some());
+                    let session = session.clone();
+                    let edit = action(id("edit"), "pencil", theme).tooltip(tip("Edit from here"));
+                    if busy {
+                        edit.opacity(0.64).cursor_default()
+                    } else {
+                        edit.on_click(move |_, _, cx| {
+                            session.update(cx, |session, cx| {
+                                session.ask_rewind(target.clone(), cx);
+                            });
+                        })
+                    }
+                }))
                 .when(!text.trim().is_empty(), |actions| {
                     actions.child(CopyAction {
                         id: id("copy"),
@@ -177,6 +204,22 @@ pub fn assistant(
                     });
                 })
         }))
+        .when(
+            item.base.status != ItemStatus::Running && !text.trim().is_empty(),
+            |row| {
+                let (session, item) = (session.clone(), item.clone());
+                row.child(
+                    action(id("reply"), "reply", theme)
+                        .tooltip(tip("Reply to this response"))
+                        .on_click(move |_, _, cx| {
+                            let record = crate::reply::record(&item, session.read(cx), cx);
+                            if let Some(record) = record {
+                                session.update(cx, |_, cx| cx.emit(ReplyRequested(record)));
+                            }
+                        }),
+                )
+            },
+        )
         .child(sent_at(&item.base.updated_at, theme))
 }
 

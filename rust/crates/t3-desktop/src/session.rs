@@ -9,8 +9,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use gpui_kit::{
-    App, AppContext, Context, Entity, EventEmitter, FollowMode, ListAlignment, ListState,
-    SharedString, Task, px,
+    App, AppContext, Context, Entity, EventEmitter, FollowMode, ListAlignment, ListOffset,
+    ListState, SharedString, Task, px,
 };
 use serde_json::{Map, Value, json};
 use t3_client::store::{NeedsResync, RowsChange, ShellState, ThreadChange, ThreadDetail};
@@ -26,7 +26,7 @@ use t3_client::t3_protocol::config::{ServerConfigEvent, ServerProvider};
 use t3_client::t3_protocol::http::parse_pairing_url;
 use t3_client::t3_protocol::serde_util::Extra;
 use t3_client::t3_protocol::shell::{ShellStreamItem, ThreadShell};
-use t3_client::t3_protocol::thread::{ThreadSnapshot, ThreadStreamItem};
+use t3_client::t3_protocol::thread::{ThreadSnapshot, ThreadStreamItem, TurnItemBody};
 use t3_client::{
     CallError, Client, ConnectError, ConnectOptions, ConnectionStatus, ResumeCursor, StreamEvent,
     ThreadSubscribeOptions, http,
@@ -35,6 +35,7 @@ use tokio::sync::watch;
 use url::Url;
 
 mod hosted;
+pub mod rewind;
 pub mod side_chat;
 
 use crate::attachments::Attachment;
@@ -86,14 +87,22 @@ pub struct Outgoing {
     pub text: String,
     pub context: Option<Value>,
     pub attachments: Vec<Attachment>,
+    /// The record of the response it replies to, which `context` holds too.
+    pub reply: Option<Value>,
+    /// Starts a fresh provider session (`/clear`).
+    pub fresh: bool,
 }
 
 impl Outgoing {
     fn body(&self) -> String {
-        if self.text.is_empty() {
-            crate::attachments::BOOTSTRAP_PROMPT.into()
+        let text = if self.text.is_empty() {
+            crate::attachments::BOOTSTRAP_PROMPT
         } else {
-            self.text.clone()
+            &self.text
+        };
+        match &self.reply {
+            Some(record) => crate::reply::with_reference(text, record),
+            None => text.to_owned(),
         }
     }
 
@@ -187,6 +196,8 @@ pub struct Session {
     /// Approvals and questions answered (or being answered) this connection; their buttons are
     /// disabled so one click sends one response (`respondingRequestIds`).
     pub responding: HashSet<String>,
+    /// "Edit from here" on its way.
+    pub rewinding: Option<rewind::Rewinding>,
     /// The run Stop is stopping, so repeat presses send nothing until it ends or times out.
     interrupting: Option<(RunId, Task<()>)>,
     /// The socket has been reconnecting longer than the grace period.
@@ -309,6 +320,9 @@ impl Session {
     }
 
     fn disconnected(cx: &mut Context<Self>) -> Self {
+        let thread = cx.new(|_| ThreadModel::new());
+        cx.observe(&thread, |this, _, cx| this.follow_rewind(cx))
+            .detach();
         Self {
             connection: Connection::Pairing {
                 error: None,
@@ -341,11 +355,12 @@ impl Session {
             selection: Selection::None,
             draft_thread_id: new_id(),
             page: Page::Chat,
-            thread: cx.new(|_| ThreadModel::new()),
+            thread,
             picked_modes: HashMap::new(),
             draft_workspace: WorkspaceStrategy::Root { branch: None },
             notice: None,
             responding: HashSet::new(),
+            rewinding: None,
             interrupting: None,
             reconnect_warning: false,
             reconnect_timer: None,
@@ -787,6 +802,19 @@ impl Session {
         self.open_in_main_view(id, cx);
     }
 
+    /// Opens a thread at one of its messages (`openAssistantCitation`).
+    pub fn show_message(&mut self, thread: ThreadId, message: String, cx: &mut Context<Self>) {
+        if self.selection != Selection::Thread(thread.clone()) {
+            if let Some(host) = &self.host {
+                host.update(cx, |host, cx| host.show_message(thread, message, cx));
+                return;
+            }
+            self.open_in_main_view(thread, cx);
+        }
+        self.thread
+            .update(cx, |model, cx| model.show_message(message, cx));
+    }
+
     /// The thread a subagent leads back to, unless its panel is already beside it
     /// (`parentThreadLink`).
     pub fn subagent_parent(&self, thread: &ThreadShell, cx: &App) -> Option<ThreadId> {
@@ -1049,6 +1077,9 @@ impl Session {
                 ));
                 if let Some(context) = message.context.clone() {
                     dispatch.extra.insert("context".into(), context);
+                }
+                if message.fresh {
+                    dispatch.extra.insert("freshContext".into(), true.into());
                 }
                 let provider = dispatch.model_selection.as_ref();
                 let mode = self
@@ -2397,6 +2428,8 @@ pub struct ThreadModel {
     pub workspace_root: String,
     pub list: ListState,
     pub error: Option<SharedString>,
+    /// A message to scroll to once the thread is in.
+    wanted: Option<String>,
     /// A launch is in flight.
     pub busy: bool,
     client: Option<Client>,
@@ -2423,6 +2456,7 @@ impl ThreadModel {
             workspace_root: String::new(),
             list: new_list_state(0),
             error: None,
+            wanted: None,
             busy: false,
             client: None,
             pump: None,
@@ -2453,6 +2487,7 @@ impl ThreadModel {
         self.timeline = Timeline::default();
         self.expanded.clear();
         self.error = None;
+        self.wanted = None;
         self.list = new_list_state(0);
         cx.notify();
     }
@@ -2584,6 +2619,49 @@ impl ThreadModel {
             self.list.splice(old, new_len);
         }
         self.ensure_ticker(cx);
+        if let Some(message) = self.wanted.take() {
+            self.show_message(message, cx);
+        }
+    }
+
+    /// Scrolls to a row, a little under the top (`TIMELINE_MINIMAP_TARGET_OFFSET`).
+    pub fn scroll_to_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        self.list.scroll_to(ListOffset {
+            item_ix: row,
+            offset_in_item: px(0.),
+        });
+        self.list.scroll_by(px(-24.));
+        cx.notify();
+    }
+
+    /// Scrolls to a message, opening the fold it is in.
+    fn show_message(&mut self, message: String, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else {
+            self.wanted = Some(message);
+            return;
+        };
+        let Some(item) = detail.rows.iter().position(|row| match &row.item.body {
+            TurnItemBody::UserMessage { message_id, .. }
+            | TurnItemBody::AssistantMessage { message_id, .. } => *message_id == message,
+            _ => false,
+        }) else {
+            return;
+        };
+        let place = |rows: &[Row]| {
+            rows.iter()
+                .position(|row| matches!(row, Row::User(at) | Row::Assistant(at) if *at == item))
+        };
+        if place(self.rows()).is_none()
+            && let Some(run) = &detail.rows[item].item.base.run_id
+        {
+            let fold = format!("fold:{run}");
+            if !self.expanded.contains(&fold) {
+                self.toggle(fold, cx);
+            }
+        }
+        if let Some(row) = place(self.rows()) {
+            self.scroll_to_row(row, cx);
+        }
     }
 
     /// Opens or closes a fold or work group.

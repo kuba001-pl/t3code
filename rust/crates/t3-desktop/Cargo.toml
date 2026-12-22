@@ -27,6 +27,8 @@ sha2 = "0.10"
 unicode-segmentation = "1"
 # Inline code that names a file (`file_link.rs`).
 regex = "1"
+# The text a quoted response shows, from the parser the chat's text views use.
+markdown = "1"
 reqwest = { workspace = true, features = ["stream"] }
 serde.workspace = true
 # Results of workflow steps list their fields in the order the workflow wrote them.

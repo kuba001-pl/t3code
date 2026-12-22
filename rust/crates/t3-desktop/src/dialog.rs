@@ -20,6 +20,14 @@ pub struct Confirm {
     pub description: Option<SharedString>,
     /// The answer's own button instead of the destructive "Confirm".
     pub action: Option<Action>,
+    /// A `destructive-outline` answer between Cancel and that one.
+    pub other: Option<Other>,
+}
+
+pub struct Other {
+    pub label: &'static str,
+    pub disabled: bool,
+    pub run: Rc<dyn Fn(&mut App)>,
 }
 
 pub struct Action {
@@ -48,6 +56,7 @@ pub fn init(cx: &mut App) {
 /// The footer buttons' focus.
 pub struct ConfirmFocus {
     pub cancel: FocusHandle,
+    pub other: FocusHandle,
     pub confirm: FocusHandle,
 }
 
@@ -55,6 +64,7 @@ impl ConfirmFocus {
     pub fn new(cx: &mut App) -> Self {
         Self {
             cancel: cx.focus_handle(),
+            other: cx.focus_handle(),
             confirm: cx.focus_handle(),
         }
     }
@@ -407,6 +417,21 @@ pub fn render(
     let cancel_key = on_cancel.clone();
     let confirm_key = on_confirm.clone();
     let pressed_confirm = focus.confirm.clone();
+    let other = confirm.other.as_ref().map(|other| {
+        let (close, run) = (on_cancel.clone(), other.run.clone());
+        let answer = Rc::new(move |window: &mut Window, cx: &mut App| {
+            close(window, cx);
+            run(cx);
+        });
+        (other, answer)
+    });
+    let pressed_other = other
+        .as_ref()
+        .filter(|(other, _)| !other.disabled)
+        .map(|(_, answer)| (focus.other.clone(), answer.clone()));
+    let mut stops = vec![focus.cancel.clone()];
+    stops.extend(pressed_other.as_ref().map(|(handle, _)| handle.clone()));
+    stops.push(focus.confirm.clone());
     let root = div()
         .id("confirm-dialog")
         .absolute()
@@ -428,6 +453,11 @@ pub fn render(
                     cx.stop_propagation();
                     if pressed_confirm.is_focused(window) {
                         confirm_key(window, cx);
+                    } else if let Some((_, answer)) = pressed_other
+                        .as_ref()
+                        .filter(|(handle, _)| handle.is_focused(window))
+                    {
+                        answer(window, cx);
                     } else {
                         cancel_key(window, cx);
                     }
@@ -435,7 +465,7 @@ pub fn render(
                 _ => {}
             },
         );
-    trap_focus(root, vec![focus.cancel.clone(), focus.confirm.clone()])
+    trap_focus(root, stops)
         .child(
             card(theme)
                 .flex()
@@ -468,6 +498,23 @@ pub fn render(
                             cancel_button(small, &focus.cancel, theme)
                                 .on_click(move |_, window, cx| on_cancel(window, cx)),
                         )
+                        .children(other.map(|(other, answer)| {
+                            let button = footer_button(
+                                small,
+                                "confirm-other",
+                                other.label,
+                                crate::settings::widgets::outline_bg(theme),
+                                theme.input,
+                                theme.error_foreground,
+                                theme.destructive.opacity(0.04),
+                            );
+                            if other.disabled {
+                                button.opacity(0.64).cursor_default()
+                            } else {
+                                focusable(button, &focus.other, theme)
+                                    .on_click(move |_, window, cx| answer(window, cx))
+                            }
+                        }))
                         .child(
                             focusable(
                                 footer_button(small, "confirm-ok", label, fill, fill, ink, hover),

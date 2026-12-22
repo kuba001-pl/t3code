@@ -11,9 +11,9 @@ use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, Entity, ExternalPaths, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, StyleRefinement,
-    Styled, Window, div, list, px,
+    AnyElement, App, AppContext, Context, ElementId, Entity, ExternalPaths, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, StyleRefinement, Styled, Window, div, list, px,
 };
 use serde_json::Value;
 use t3_client::store::ThreadDetail;
@@ -24,6 +24,7 @@ use t3_client::t3_protocol::thread::{RuntimeRequestStatus, TurnItem, TurnItemBod
 use crate::assets::MONO_FONT;
 use crate::composer::Composer;
 use crate::project_icon::project_icon;
+use crate::session::rewind::Target;
 use crate::session::{Selection, Session, ThreadModel};
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, RADIUS_XL, TOPBAR_HEIGHT, Theme};
 use crate::timeline::{Row, answered_lines, entry_label, is_live};
@@ -59,6 +60,7 @@ pub struct ThreadView {
     pub composer_height: Rc<Cell<f32>>,
     /// The draft hero lane's last laid-out width (0 before the first layout).
     hero_width: Rc<Cell<f32>>,
+    minimap: Entity<crate::minimap::Minimap>,
     view: gpui_kit::WeakEntity<Self>,
 }
 
@@ -75,6 +77,7 @@ struct SessionView {
     project: Option<ProjectShell>,
     shell_title: Option<String>,
     responding: HashSet<String>,
+    rewinding: bool,
 }
 
 impl SessionView {
@@ -102,6 +105,7 @@ impl SessionView {
             }),
             shell_title,
             responding: session.responding.clone(),
+            rewinding: session.rewinding.is_some(),
         }
     }
 }
@@ -123,6 +127,7 @@ impl ThreadView {
         })
         .detach();
         let seen = SessionView::of(session.read(cx));
+        let minimap = cx.new(|cx| crate::minimap::Minimap::new(model.clone(), cx));
         Self {
             session,
             model,
@@ -132,6 +137,7 @@ impl ThreadView {
             insets: crate::device_float::ChatInsets::default(),
             composer_height: Rc::default(),
             hero_width: Rc::default(),
+            minimap,
             view: cx.entity().downgrade(),
             terminal_open: false,
             terminal_available: false,
@@ -707,6 +713,7 @@ impl ThreadView {
                 .size_full(),
             )
             .child(crate::ui::top_fade(theme(cx).background))
+            .children(crate::minimap::scroll_to_end(&self.model, theme(cx), cx))
             .into_any_element()
     }
 }
@@ -817,6 +824,7 @@ impl Render for ThreadView {
                 .find(|project| project.id == project_id)
         };
         let root = div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -861,6 +869,7 @@ impl Render for ThreadView {
                     root.child(self.header(title, Some(&detail.thread.project_id), cx))
                 })
                 .child(self.drop_target(self.canvas(body, cx), &theme))
+                .child(self.minimap.clone())
             }
             (Selection::Thread(id), None) => {
                 let shell = session.shell.threads.get(id);
@@ -933,10 +942,12 @@ fn render_row(
         Row::User(item) => (
             user_message(
                 &detail.rows[*item].item,
+                crate::session::rewind::turn_count(detail, *item),
                 &model_entity,
                 &model.expanded,
-                session.read(cx),
+                session,
                 &theme,
+                cx,
             ),
             px(16.),
         ),
@@ -1361,10 +1372,13 @@ fn status_line(
 
 fn user_message(
     item: &TurnItem,
+    // The turn "Edit from here" goes back to.
+    rewind: Option<u64>,
     model: &Entity<ThreadModel>,
     expanded: &HashSet<String>,
-    session: &Session,
+    session: &Entity<Session>,
     theme: &Theme,
+    cx: &App,
 ) -> AnyElement {
     let TurnItemBody::UserMessage {
         text,
@@ -1388,10 +1402,22 @@ fn user_message(
     } else {
         text
     };
+    let reply = crate::reply::split(text, extra.get("context"));
+    let sent = text;
+    let (record, text) = match &reply {
+        Some((record, rest)) if rest == crate::attachments::BOOTSTRAP_PROMPT => (Some(record), ""),
+        Some((record, rest)) => (Some(record), rest.as_str()),
+        None => (None, text),
+    };
+    let rewind = rewind.map(|turn_count| Target {
+        thread: item.base.thread_id.clone(),
+        item: item.base.id.clone(),
+        turn_count,
+    });
     let attached = crate::sent_attachments::SentAttachments::new(attachments);
     let inside = guest.is_some();
     let above = !inside && (attached.has_media() || attached.has_files());
-    let bubble = !above || !attached.stand_alone(text, extra.get("context"));
+    let bubble = !above || record.is_some() || !attached.stand_alone(text, extra.get("context"));
     let files_open = expanded.contains(&crate::sent_attachments::fold_key(&item.base.id));
     div()
         .group(crate::message_footer::GROUP)
@@ -1434,11 +1460,20 @@ fn user_message(
                     .line_height(BODY_LINE)
                     .text_color(theme.foreground)
                     .when(inside, |bubble| bubble.child(attached.inline(theme)))
+                    .children(record.map(|record| {
+                        crate::reply::card(
+                            format!("reply-{}", item.base.id).into(),
+                            record,
+                            text.is_empty(),
+                            session,
+                            theme,
+                        )
+                    }))
                     .when(!text.is_empty(), |bubble| {
                         bubble.child(
                             chat_markdown(
                                 ElementId::Name(format!("user-{}", item.base.id).into()),
-                                crate::chips::message_markdown(text, session),
+                                crate::chips::message_markdown(text, session.read(cx)),
                                 theme,
                             )
                             .markdown_extensions(crate::code_block::message_extensions()),
@@ -1446,7 +1481,9 @@ fn user_message(
                     }),
             )
         })
-        .child(crate::message_footer::user(item, text, theme))
+        .child(crate::message_footer::user(
+            item, sent, rewind, session, theme, cx,
+        ))
         .into_any_element()
 }
 

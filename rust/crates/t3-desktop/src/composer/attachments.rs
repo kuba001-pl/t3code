@@ -19,7 +19,7 @@ use super::Composer;
 use crate::attachment_view::AttachFile;
 use crate::attachments::{self, Attachment, Kind, Source, Upload};
 use crate::bridge::{self, Pump};
-use crate::session::{Connection, Selection, Session};
+use crate::session::{Connection, Outgoing, Selection, Session};
 use crate::theme::{RADIUS, Theme};
 use crate::toast::{self, Toast};
 use crate::ui::{icon, theme, tip};
@@ -33,6 +33,7 @@ const MAX_INPUT_CHARS: usize = 120_000;
 pub struct SavedDraft {
     pub(super) text: String,
     terminal_contexts: HashMap<String, Value>,
+    reply: Option<Value>,
     /// Files of it wait in its composer.
     attached: bool,
 }
@@ -135,6 +136,7 @@ impl SavedDrafts {
                 draft.attached
                     || !draft.text.trim().is_empty()
                     || !draft.terminal_contexts.is_empty()
+                    || draft.reply.is_some()
             })
     }
 
@@ -203,6 +205,7 @@ impl Composer {
             .and_then(|next| saved_drafts(cx).remove(&next.key))
             .unwrap_or_default();
         self.terminal_contexts = saved.terminal_contexts;
+        self.reply = saved.reply;
         self.set_text(&saved.text, window, cx);
     }
 
@@ -215,15 +218,17 @@ impl Composer {
             self.input.read(cx).value().to_string()
         };
         let terminal_contexts = std::mem::take(&mut self.terminal_contexts);
+        let reply = self.reply.take();
         if let Some(surface) = surface {
             let attached =
                 (self.attachments.lists.get(&surface.key)).is_some_and(|files| !files.is_empty());
-            if attached || !text.is_empty() {
+            if attached || !text.is_empty() || reply.is_some() {
                 saved_drafts(cx).insert(
                     surface.key,
                     SavedDraft {
                         text,
                         terminal_contexts,
+                        reply,
                         attached,
                     },
                 );
@@ -826,13 +831,12 @@ impl Composer {
         }
     }
 
-    /// A message that could not be sent comes back to its draft, ahead of anything typed since.
+    /// A message that could not be sent comes back to its draft, after anything typed since.
     /// The server may have claimed its uploads, so they are sent again.
     pub(super) fn restore(
         &mut self,
         selection: &Selection,
-        text: &str,
-        attachments: &[Attachment],
+        message: &Outgoing,
         contexts: HashMap<String, Value>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -842,15 +846,16 @@ impl Composer {
             Selection::Draft(project) => format!("draft:{project}"),
             Selection::None => return,
         };
+        let (text, attachments) = (&message.text, &message.attachments);
         let list = self.attachments.lists.entry(key.clone()).or_default();
-        list.splice(0..0, attachments.iter().cloned());
+        list.extend(attachments.iter().cloned());
         let merge = |current: &str| {
             if current.trim().is_empty() {
-                text.to_owned()
+                text.clone()
             } else if text.is_empty() {
                 current.to_owned()
             } else {
-                format!("{text}\n\n{current}")
+                format!("{current}\n\n{text}")
             }
         };
         if self.draft_key().as_ref() != Some(&key) {
@@ -858,12 +863,17 @@ impl Composer {
             saved.attached |= !attachments.is_empty();
             saved.text = merge(&saved.text);
             saved.terminal_contexts.extend(contexts);
-        } else if self.question_request.is_some() {
-            let stashed = self.stashed_prompt.take().unwrap_or_default();
-            self.stashed_prompt = Some(merge(&stashed));
+            saved.reply = saved.reply.take().or_else(|| message.reply.clone());
         } else {
-            let current = self.input.read(cx).value().to_string();
-            self.set_text(&merge(&current), window, cx);
+            self.terminal_contexts.extend(contexts);
+            self.reply = self.reply.take().or_else(|| message.reply.clone());
+            if self.question_request.is_some() {
+                let stashed = self.stashed_prompt.take().unwrap_or_default();
+                self.stashed_prompt = Some(merge(&stashed));
+            } else {
+                let current = self.input.read(cx).value().to_string();
+                self.set_text(&merge(&current), window, cx);
+            }
         }
         for attachment in attachments {
             self.start_upload(&attachment.id, window, cx);
@@ -1398,66 +1408,18 @@ fn file_row(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElem
 }
 
 /// `HeldComposerSendStatus`, in the banner's slots.
-pub(super) fn held_row(label: String, theme: &Theme, cx: &Context<Composer>) -> AnyElement {
-    let hover = theme.accent;
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .min_h(px(24.))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .w(px(24.))
-                .child(icon("loader-circle", px(12.), theme.muted_foreground)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .gap_1()
-                .whitespace_nowrap()
-                .line_height(px(24.))
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(theme.muted_foreground)
-                        .child("Edit or press Esc to cancel"),
-                ),
-        )
-        .child(
-            div()
-                .id("cancel-held")
-                .flex()
-                .flex_none()
-                .items_center()
-                .h(px(24.))
-                .px(px(7.))
-                .rounded(RADIUS)
-                .rounded_tr(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.foreground)
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover))
-                .child("Cancel")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.cancel_hold(cx);
-                })),
-        )
-        .into_any_element()
+pub(super) fn held_row(label: String, theme: &Theme, cx: &Context<Composer>) -> gpui_kit::Div {
+    super::notice_row(
+        "loader-circle",
+        label,
+        "Edit or press Esc to cancel",
+        super::notice_button("cancel-held", "Cancel", theme).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.cancel_hold(cx);
+            },
+        )),
+        theme,
+    )
 }
 
 /// The chip of a draft attachment (`FileContextChip`, `ImageContextChip`).
