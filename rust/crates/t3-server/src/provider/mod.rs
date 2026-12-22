@@ -565,12 +565,9 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         }
         _ => text,
     };
-    let provider_turn_ordinal: i64 = connection.query_row(
-        "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM orchestration_v2_projection_provider_turns
-         WHERE provider_thread_id = ?1",
-        [provider_thread_id],
-        |row| row.get(0),
-    )?;
+    let attempt_id = str_field(&attempt, "id").unwrap_or_default();
+    let provider_turn_ordinal =
+        next_provider_turn_ordinal(connection, &thread_id, provider_thread_id, attempt_id)?;
     let native_fork = native_fork::NativeFork::load(connection, &thread_id, &run)?;
     Ok(RunStartContext {
         thread_id,
@@ -610,6 +607,41 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
             && message["creationSource"] == "provider",
         recover: false,
     })
+}
+
+/// `nextProviderTurnOrdinal`: past the last stored turn, and past every attempt since that started
+/// without one being stored.
+fn next_provider_turn_ordinal(
+    connection: &rusqlite::Connection,
+    thread_id: &str,
+    provider_thread_id: &str,
+    attempt_id: &str,
+) -> rusqlite::Result<i64> {
+    let last: i64 = connection.query_row(
+        "SELECT COALESCE(MAX(ordinal), 0) FROM orchestration_v2_projection_provider_turns
+         WHERE provider_thread_id = ?1",
+        [provider_thread_id],
+        |row| row.get(0),
+    )?;
+    let mut statement = connection.prepare_cached(
+        "SELECT EXISTS (
+           SELECT 1 FROM orchestration_v2_projection_provider_turns t
+           WHERE t.run_attempt_id = a.attempt_id AND t.provider_thread_id = ?2)
+         FROM orchestration_v2_projection_run_attempts a
+         JOIN orchestration_v2_projection_runs r ON r.run_id = a.run_id
+         WHERE a.thread_id = ?1 AND a.provider_thread_id = ?2 AND a.attempt_id <> ?3
+           AND json_extract(a.payload_json, '$.startedAt') IS NOT NULL
+         ORDER BY r.ordinal DESC, a.attempt_ordinal DESC",
+    )?;
+    let mut unstored = 0;
+    let mut rows = statement.query(rusqlite::params![thread_id, provider_thread_id, attempt_id])?;
+    while let Some(row) = rows.next()? {
+        if row.get(0)? {
+            break;
+        }
+        unstored += 1;
+    }
+    Ok(last + 1 + unstored)
 }
 
 /// A run marked running: the snapshots finalization settles.
@@ -915,6 +947,10 @@ impl Providers {
                 .map_err(|error| failed(error.to_string()))?;
         }
         start.provider_thread["nativeThreadRef"] = Value::Null;
+        // Claude counts the attachments of one native conversation.
+        if let Some(metadata) = start.provider_thread["nativeMetadata"].as_object_mut() {
+            metadata.remove("claudeAttachmentBudget");
+        }
         start.recover = true;
         Box::pin(self.start_with(driver, start, run_id)).await
     }

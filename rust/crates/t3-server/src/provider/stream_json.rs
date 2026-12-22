@@ -78,7 +78,7 @@ const STDERR_TAIL: usize = 2_048;
 /// Claude Code's refusal of bypassPermissions as root, which it explains only on stderr.
 const ROOT_REFUSAL: &str =
     "--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons";
-const CONVERSATION_NOT_FOUND: &str = "Claude Code could not find this conversation to resume. Send the message again to continue in a new Claude session with this thread's history.";
+pub(super) const CONVERSATION_NOT_FOUND: &str = "Claude Code could not find this conversation to resume. Send the message again to continue in a new Claude session with this thread's history.";
 
 fn signal_name(signal: i32) -> &'static str {
     match signal {

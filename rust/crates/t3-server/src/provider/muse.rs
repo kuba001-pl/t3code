@@ -395,6 +395,11 @@ async fn open_session(
     )
     .await
     .map_err(|error| {
+        // A session that is already registered fails its thread load instead.
+        if lock(&providers.muse.failed_loads).contains(provider_session_id) {
+            eprintln!("provider: Muse SDK start failed: {error}");
+            return start.load_failure(super::open_failure_text(DRIVER, provider_session_id));
+        }
         let error = failed(format!("Muse SDK start failed: {error}"));
         super::open_failure(DRIVER, provider_session_id, error)
     })?;

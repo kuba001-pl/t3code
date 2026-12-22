@@ -660,6 +660,8 @@ fn release_session_events(
          LEFT JOIN orchestration_v2_projection_provider_session_bindings b
            ON b.provider_session_id = s.provider_session_id
          WHERE s.status IN ('starting', 'ready', 'running')
+           -- A Muse session whose thread did not load stays registered.
+           OR (s.status = 'error' AND json_extract(s.payload_json, '$.driver') = 'muse')
          ORDER BY s.provider_session_id, b.rowid",
     )?;
     let rows = statement.query_map([], |row| {

@@ -616,6 +616,10 @@ pub struct Sessions {
     ledgers: Mutex<HashMap<String, claude_adapter::Ledger>>,
     /// Native sessions already told Auto is unavailable (`announcedAutoFallbacks`).
     auto_fallbacks: Mutex<HashSet<String>>,
+    /// Native sessions Claude could not find (`missingNativeThreads`).
+    missing: Mutex<HashSet<String>>,
+    /// The records of sessions whose process never opened, for the next turn that opens one.
+    unopened: Mutex<HashMap<String, Value>>,
     /// Context windows Claude Code reported, per instance and model.
     windows: Mutex<HashMap<(String, String), i64>>,
     latest_plans: claude_adapter::LatestPlans,
@@ -1295,6 +1299,27 @@ pub(crate) async fn start_turn(
         .await
         .get(&provider_session_id)
         .cloned();
+    let gone = previous
+        .as_ref()
+        .is_none_or(|session| session.process_gone.load(Ordering::Relaxed));
+    if let Some(native) = start.provider_thread["nativeThreadRef"]["nativeId"]
+        .as_str()
+        .filter(|_| gone)
+    {
+        if lock(&providers.claude.missing).contains(native) {
+            return Err(ProviderError::ResumeLost(format!(
+                "Claude Code has no conversation {native} to resume."
+            )));
+        }
+        let env = launch_base(&instance_entry(&providers.engine().config, &instance_id)).env;
+        if super::claude_fork::config_dir(&env)
+            .is_some_and(|dir| super::claude_fork::transcript_is_empty(&dir, native))
+        {
+            return Err(ProviderError::ResumeLost(format!(
+                "Claude Code saved no messages in conversation {native}."
+            )));
+        }
+    }
     // A fork's first run forks the source's Claude session (`loadProviderThread`).
     let mut forked = None;
     if previous.is_none()
@@ -1353,7 +1378,7 @@ pub(crate) async fn start_turn(
     let head = conversation_head(&start);
     // A pinned head decides where a fresh process resumes.
     let live = previous.clone().filter(|session| {
-        !reset && head.is_none() && !session.process_gone.load(Ordering::Relaxed)
+        !start.recover && !reset && head.is_none() && !session.process_gone.load(Ordering::Relaxed)
     });
     if let Some(stale) = previous
         .as_ref()
@@ -1365,7 +1390,9 @@ pub(crate) async fn start_turn(
         // Stop may still be waiting for this CLI to exit.
         closing.close().await;
     }
-    let recorded = if reset {
+    let recorded = if start.recover {
+        None
+    } else if reset {
         thread_native.map(str::to_owned)
     } else {
         previous
@@ -1377,10 +1404,13 @@ pub(crate) async fn start_turn(
         && recorded.is_some()
         && (!reset || head.is_some() || start.provider_turn_ordinal > 1 || forked.is_some());
     let native_id = recorded.unwrap_or_else(ids::uuid);
-    let payload = previous.as_ref().map_or_else(
-        || session_payload(&start, &provider_session_id),
-        |session| session.payload.clone(),
-    );
+    let unopened = lock(&providers.claude.unopened).remove(&provider_session_id);
+    let known = previous.is_some() || unopened.is_some();
+    let payload = previous
+        .as_ref()
+        .map(|session| session.payload.clone())
+        .or(unopened)
+        .unwrap_or_else(|| session_payload(&start, &provider_session_id));
     // With no CLI running the record shows the next turn's `launch` (`nextTurnLaunches`).
     let mut shown = payload.clone();
     if live.is_none() {
@@ -1410,7 +1440,7 @@ pub(crate) async fn start_turn(
         "claudeAgent",
         &instance_id,
         &canonical_session(shown),
-        previous.is_none(),
+        !known,
     );
     let forked_thread = forked.is_some();
     let fresh = start.provider_thread["nativeThreadRef"]["nativeId"].is_null();
@@ -1471,8 +1501,8 @@ pub(crate) async fn start_turn(
             let session = open_session(
                 providers,
                 &start,
-                payload,
-                native_id,
+                payload.clone(),
+                native_id.clone(),
                 resume,
                 reported,
                 applied_title,
@@ -1487,6 +1517,12 @@ pub(crate) async fn start_turn(
                         ProviderError::Known(message) => message,
                         _ => super::START_FAILED,
                     };
+                    if message == super::stream_json::CONVERSATION_NOT_FOUND {
+                        lock(&providers.claude.missing).insert(native_id);
+                    }
+                    if previous.is_none() {
+                        lock(&providers.claude.unopened).insert(provider_session_id, payload);
+                    }
                     let events =
                         super::failed_start_terminal_with(providers.engine(), &started, message)
                             .await;
@@ -2055,7 +2091,11 @@ async fn run_turn(
                     if turn.interrupted {
                         break ("interrupted", None, None);
                     }
-                    failure = Some(client.exit_failure(session.answered.load(Ordering::Relaxed)).await);
+                    let ended = client.exit_failure(session.answered.load(Ordering::Relaxed)).await;
+                    if ended["message"] == super::stream_json::CONVERSATION_NOT_FOUND {
+                        lock(&providers.claude.missing).insert(session.native_id());
+                    }
+                    failure = Some(ended);
                     break ("failed", None, None);
                 }
                 Some((message, decided)) => {
