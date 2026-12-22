@@ -76,7 +76,7 @@ fn repository_name(identity: &Value) -> Option<&str> {
 }
 
 /// Where in its repository a project sits: empty at the root.
-fn path_in_repository(project: &ProjectShell) -> Option<&str> {
+pub fn path_in_repository(project: &ProjectShell) -> Option<&str> {
     let root = identity(project)?["rootPath"].as_str()?;
     let root = root.trim_end_matches('/');
     let rest = project.workspace_root.trim_end_matches('/');
@@ -85,6 +85,19 @@ fn path_in_repository(project: &ProjectShell) -> Option<&str> {
         Some(inside) => Some(inside),
         None => rest.is_empty().then_some(""),
     }
+}
+
+/// The remote a project was cloned from.
+pub fn remote(project: &ProjectShell) -> Option<&str> {
+    let identity = identity(project)?;
+    let locator = identity["locator"]["remoteUrl"].as_str()?;
+    Some(identity["origin"]["remoteUrl"].as_str().unwrap_or(locator))
+}
+
+/// The repository's name, else the project's.
+pub fn display_name(project: &ProjectShell) -> String {
+    let name = identity(project).and_then(|identity| identity["displayName"].as_str());
+    name.unwrap_or(&project.title).to_owned()
 }
 
 fn is_root(project: &ProjectShell) -> bool {

@@ -7568,6 +7568,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "gpui-kit",
+ "icu_normalizer",
  "image",
  "markdown",
  "mime_guess",

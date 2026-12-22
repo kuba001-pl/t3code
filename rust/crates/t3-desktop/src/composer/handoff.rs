@@ -2,9 +2,10 @@
 
 use gpui_kit::{App, Context, ParentElement, StatefulInteractiveElement, Styled, div};
 use serde_json::{Value, json};
+use t3_client::t3_protocol::shell::ServerKey;
 
 use super::{Composer, Tint, notice_button, notice_dismiss, notice_row};
-use crate::session::{RequestThreadHandoff, Selection};
+use crate::session::{RequestThreadHandoff, Selection, Session, clones};
 use crate::theme::Theme;
 use crate::toast::{Kind, Toast};
 
@@ -17,6 +18,9 @@ impl Composer {
     /// under way.
     pub(super) fn send_block(&self, cx: &App) -> Option<String> {
         let session = self.session.read(cx);
+        if let Some(reason) = session.clone_block() {
+            return Some(reason.into());
+        }
         let Selection::Thread(id) = &session.selection else {
             return None;
         };
@@ -27,6 +31,79 @@ impl Composer {
             "departed" => Some(format!("Continues on {machine}")),
             _ => None,
         }
+    }
+
+    /// `useProjectCloneBanner`: the open project is still being cloned, or its clone failed.
+    pub(super) fn clone_notice(
+        &self,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> Option<(gpui_kit::Div, Tint)> {
+        let session = self.session.read(cx);
+        if let Some((title, failures)) = session.failed_copy() {
+            let dismiss = notice_dismiss("dismiss-file-copy", "Dismiss", theme).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.session.update(cx, Session::dismiss_failed_copy);
+                }),
+            );
+            let (title, lines) = (title.to_owned(), failures.join("\n"));
+            let row = notice_row("download", title, lines, dismiss, theme);
+            return Some((row, Tint::of(theme.destructive, 0.32, theme)));
+        }
+        let clone = session.open_clone()?;
+        let project = clone["projectId"].as_str()?.to_owned();
+        let server = session.machine_of_project(&project).key;
+        let name = clones::name(clone);
+        let button =
+            |id, label, act: fn(&mut Session, ServerKey, String, &mut Context<Session>)| {
+                let project = project.clone();
+                notice_button(id, label, theme).on_click(cx.listener(move |this, _, _, cx| {
+                    let project = project.clone();
+                    this.session
+                        .update(cx, |session, cx| act(session, server, project, cx));
+                }))
+            };
+        let actions = div().flex().flex_none().gap_1();
+        let (tint, title, description, actions) = match clone["phase"].as_str()? {
+            "running" => (
+                Tint::none(theme),
+                format!("Cloning {name}"),
+                clones::progress(clone),
+                actions.child(button("cancel-clone", "Cancel", Session::cancel_clone)),
+            ),
+            phase => {
+                let actions = actions
+                    .child(button(
+                        "remove-cloned",
+                        "Remove project",
+                        Session::remove_cloned,
+                    ))
+                    .child(button("retry-clone", "Retry", Session::retry_clone));
+                let error = clone["error"].as_str().unwrap_or_default().to_owned();
+                if phase == "cancelled" {
+                    let description = "Retry to bring in the repository.".to_owned();
+                    let title = format!("Cancelled cloning {name}");
+                    (
+                        Tint::of(theme.warning, 0.28, theme),
+                        title,
+                        description,
+                        actions,
+                    )
+                } else {
+                    let title = format!("Failed to clone {name}");
+                    (
+                        Tint::of(theme.destructive, 0.32, theme),
+                        title,
+                        error,
+                        actions,
+                    )
+                }
+            }
+        };
+        Some((
+            notice_row("download", title, description, actions, theme),
+            tint,
+        ))
     }
 
     /// `threadHandoff.<action>` for the open thread, with a toast when it fails.

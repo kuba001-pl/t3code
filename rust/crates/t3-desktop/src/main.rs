@@ -2,6 +2,7 @@
 
 mod activity;
 mod add_project;
+mod add_to_machine;
 mod assets;
 mod attachment_view;
 mod attachments;
@@ -10,6 +11,7 @@ mod automation;
 mod branch_toolbar;
 mod bridge;
 mod chips;
+mod clone_url;
 mod code_block;
 mod composer;
 mod context_menu;

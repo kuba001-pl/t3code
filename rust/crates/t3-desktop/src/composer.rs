@@ -1714,6 +1714,9 @@ impl Composer {
         if let Some((row, tint)) = self.connection_banner(theme, cx) {
             attach(row, tint);
         }
+        if let Some((row, tint)) = self.clone_notice(theme, cx) {
+            attach(row, tint);
+        }
         let plain = Tint::none(theme);
         let answering = self.active_question(cx).is_some();
         if !answering && self.is_fresh(cx) {
@@ -2503,7 +2506,7 @@ impl Render for Composer {
         self.sync_question(window, cx);
         self.typed_answer(cx);
         let question = self.active_question(cx);
-        let mut dictation = !self.pending_approval(cx);
+        let mut dictation = !self.pending_approval(cx) && self.session.read(cx).is_connected();
         let placeholder = if let Some((request_id, questions, index)) = &question {
             let active = &questions[*index];
             let has_options = !active.options.is_empty();
@@ -2517,7 +2520,7 @@ impl Render for Composer {
                 .get("allowCustomAnswer")
                 .and_then(serde_json::Value::as_bool)
                 != Some(false);
-            dictation = typed_allowed && !self.session.read(cx).responding.contains(request_id);
+            dictation &= typed_allowed && !self.session.read(cx).responding.contains(request_id);
             match (has_options, chosen, typed_allowed) {
                 (false, _, _) => QUESTION_PLACEHOLDER,
                 (true, false, _) | (true, true, false) => CHOOSE_PLACEHOLDER,

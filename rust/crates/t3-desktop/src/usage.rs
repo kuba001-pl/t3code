@@ -1,16 +1,18 @@
 //! The Usage modal (`/usage`, `UsagePage.tsx`): token and cost totals from
 //! `server.getUsageSummary` for a day window, by model or by day, and the Limits view.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px, rgb,
 };
 use serde_json::{Value, json};
+use t3_client::t3_protocol::shell::ServerKey;
 
+use crate::menu;
 use crate::session::Session;
 use crate::settings::widgets::{fade, shadow_xs};
 use crate::theme::Theme;
@@ -34,8 +36,84 @@ pub struct UsageView {
     metric: Metric,
     window_days: u32,
     by_day: bool,
-    summary: Option<Result<Value, String>>,
-    loading: bool,
+    answers: HashMap<ServerKey, Result<Value, String>>,
+    /// The machines still to answer, and the count of requests sent, which dates an answer.
+    waiting: HashSet<ServerKey>,
+    asked: u32,
+    /// The machines counted; all of them without a pick.
+    picked: Option<HashSet<ServerKey>>,
+    hidden: HashSet<&'static str>,
+    filter: Option<Filter>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    Machines,
+    Providers,
+}
+
+/// `PROVIDER_ORDER`.
+const PROVIDERS: [&str; 8] = [
+    "codex",
+    "claude",
+    "grok",
+    "cursor",
+    "opencode",
+    "antigravity",
+    "pi",
+    "muse",
+];
+
+/// `USAGE_MERGE_COMPATIBLE_SINCE` to `USAGE_CONTRACT_VERSION`.
+const CONTRACT_VERSIONS: std::ops::RangeInclusive<u64> = 4..=6;
+
+/// What the summaries of several machines add up to: a provider's folder that two of them read
+/// counts once, from the better and then the newer reading (`mergeUsage`).
+fn merged(summaries: &[&Value], hidden: &HashSet<&'static str>) -> (Vec<Value>, i64) {
+    let mut ordered: Vec<&Value> = (summaries.iter().copied())
+        .filter(|summary| {
+            (summary["contractVersion"].as_u64())
+                .is_some_and(|version| CONTRACT_VERSIONS.contains(&version))
+        })
+        .collect();
+    ordered.sort_by(|a, b| b["readAt"].as_str().cmp(&a["readAt"].as_str()));
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut owned: Vec<HashSet<(String, String)>> = vec![HashSet::new(); ordered.len()];
+    let mut sessions = 0;
+    for status in ["ok", "partial", "failed"] {
+        for (summary, owned) in ordered.iter().zip(&mut owned) {
+            for source in list(&summary["sources"]) {
+                let print = &source["fingerprint"];
+                let text = |name: &str| print[name].as_str().unwrap_or_default().to_owned();
+                if source["status"] != status || hidden.contains(text("provider").as_str()) {
+                    continue;
+                }
+                let path = ["hostId", "provider", "resolvedHomePath", "volumeId"].map(text);
+                let mut keys = vec![path.join("\n")];
+                keys.extend(
+                    (print["physicalSourceId"].as_str())
+                        .map(|id| format!("{}\n{id}", text("provider"))),
+                );
+                if keys.iter().any(|key| seen.contains(key)) {
+                    continue;
+                }
+                seen.extend(keys);
+                owned.insert((text("provider"), text("resolvedHomePath")));
+                sessions += source["distinctSessions"].as_i64().unwrap_or(0);
+            }
+        }
+    }
+    let buckets = ordered.iter().zip(&owned).flat_map(|(summary, owned)| {
+        list(&summary["buckets"]).into_iter().filter(|bucket| {
+            let provider = bucket["provider"].as_str().unwrap_or_default();
+            match bucket["sourcePath"].as_str() {
+                Some(path) => owned.contains(&(provider.to_owned(), path.to_owned())),
+                None => owned.iter().any(|(owner, _)| owner == provider),
+            }
+        })
+    });
+    (buckets.collect(), sessions)
 }
 
 impl EventEmitter<UsageEvent> for UsageView {}
@@ -56,7 +134,7 @@ fn provider(kind: &str) -> (&'static str, Option<u32>) {
         "opencode" => ("OpenCode", None),
         "antigravity" => ("Antigravity", Some(0x3186ff)),
         "pi" => ("Pi", None),
-        "muse" => ("Muse", None),
+        "muse" => ("Muse Code", None),
         _ => ("Other", None),
     }
 }
@@ -184,8 +262,12 @@ impl UsageView {
             metric: Metric::Limits,
             window_days: 30,
             by_day: false,
-            summary: None,
-            loading: false,
+            answers: HashMap::new(),
+            waiting: HashSet::new(),
+            asked: 0,
+            picked: None,
+            hidden: HashSet::new(),
+            filter: None,
         };
         view.fetch(cx);
         view
@@ -207,39 +289,267 @@ impl UsageView {
             input["sinceTime"] = Value::from(crate::time::iso_from_ms(now - 86_400_000));
             input["untilTime"] = Value::from(crate::time::iso_from_ms(now));
         }
-        self.loading = true;
-        cx.notify();
+        self.asked += 1;
+        let asked = self.asked;
         let view = cx.entity().downgrade();
-        self.session.update(cx, |session, cx| {
-            session.rpc("server.getUsageSummary", input, cx, move |_, result, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.loading = false;
-                    view.summary = Some(result);
-                    cx.notify();
-                });
-            });
+        self.waiting = self.session.update(cx, |session, cx| {
+            let connected: Vec<ServerKey> = (session.machines.iter())
+                .filter(|machine| machine.is_connected())
+                .map(|machine| machine.key)
+                .collect();
+            for key in &connected {
+                let (key, view) = (*key, view.clone());
+                let done = move |_: &mut Session, result, cx: &mut Context<Session>| {
+                    let _ = view.update(cx, |view, cx| {
+                        if view.asked == asked {
+                            view.waiting.remove(&key);
+                            view.answers.insert(key, result);
+                            cx.notify();
+                        }
+                    });
+                };
+                session.rpc_on(key, "server.getUsageSummary", input.clone(), cx, done);
+            }
+            connected.into_iter().collect()
         });
+        self.answers.retain(|key, _| self.waiting.contains(key));
+        cx.notify();
+    }
+
+    fn counts(&self, key: ServerKey) -> bool {
+        self.picked
+            .as_ref()
+            .is_none_or(|picked| picked.contains(&key))
+    }
+
+    /// The path's "All environments" and "All providers", each opening its checklist.
+    fn filters(&self, theme: &Theme, cx: &mut Context<Self>) -> [gpui_kit::Div; 2] {
+        let machines: Vec<(ServerKey, String, bool)> = (self.session.read(cx).machines.iter())
+            .filter(|machine| machine.saved.enabled)
+            .map(|machine| {
+                let label = machine.saved.label.clone();
+                (machine.key, label, machine.is_connected())
+            })
+            .collect();
+        let counted: Vec<ServerKey> = (machines.iter().map(|(key, ..)| *key))
+            .filter(|key| self.counts(*key))
+            .collect();
+        let machine_label = match (&self.picked, &counted[..]) {
+            (None, _) => "All environments".to_owned(),
+            (_, [only]) => (machines.iter())
+                .find(|(key, ..)| key == only)
+                .map(|(_, label, _)| label.clone())
+                .unwrap_or_default(),
+            (_, several) => format!("{} environments", several.len()),
+        };
+        let shown: Vec<&str> = (PROVIDERS.into_iter())
+            .filter(|kind| !self.hidden.contains(kind))
+            .collect();
+        let provider_label = match shown[..] {
+            [] => "No providers".to_owned(),
+            [only] => provider(only).0.to_owned(),
+            _ if self.hidden.is_empty() => "All providers".to_owned(),
+            _ => format!("{} providers", shown.len()),
+        };
+        let machine_rows = (self.filter == Some(Filter::Machines)).then(|| {
+            let mut rows = vec![
+                menu::checkbox(
+                    "usage-all-machines",
+                    self.picked.is_none(),
+                    "All environments",
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.picked = match this.picked {
+                        None => Some(HashSet::new()),
+                        Some(_) => None,
+                    };
+                    cx.notify();
+                }))
+                .into_any_element(),
+                menu::separator(theme).into_any_element(),
+            ];
+            let total = machines.len();
+            for (index, (key, label, connected)) in machines.into_iter().enumerate() {
+                let answer = self.answers.get(&key);
+                let failed = matches!(answer, Some(Err(_)));
+                let outdated = answer
+                    .and_then(|answer| answer.as_ref().ok())
+                    .is_some_and(|it| {
+                        !(it["contractVersion"].as_u64())
+                            .is_some_and(|version| CONTRACT_VERSIONS.contains(&version))
+                    });
+                let status = match self.waiting.contains(&key) {
+                    _ if !connected => "Connecting…",
+                    true if answer.is_some() => "Refreshing…",
+                    true => "Scanning…",
+                    false if failed => "Unavailable",
+                    false if outdated => "Update required",
+                    false => "Ready",
+                };
+                let status = (self.metric != Metric::Limits).then(|| {
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(if failed {
+                            theme.destructive
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(status)
+                });
+                let content = div()
+                    .flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .children(status);
+                let mut next: HashSet<ServerKey> = counted.iter().copied().collect();
+                if !next.remove(&key) {
+                    next.insert(key);
+                }
+                let id = ("usage-machine", index);
+                rows.push(
+                    menu::checkbox(id, self.counts(key), content, theme)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.picked = (next.len() < total).then(|| next.clone());
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+            rows
+        });
+        let provider_rows = (self.filter == Some(Filter::Providers)).then(|| {
+            let all = menu::checkbox(
+                "usage-all-providers",
+                self.hidden.is_empty(),
+                "All providers",
+                theme,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.hidden = if this.hidden.is_empty() {
+                    PROVIDERS.into()
+                } else {
+                    HashSet::new()
+                };
+                cx.notify();
+            }));
+            let kinds = PROVIDERS.into_iter().enumerate().map(|(index, kind)| {
+                let driver = if kind == "claude" {
+                    "claudeAgent"
+                } else {
+                    kind
+                };
+                let content = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(crate::ui::driver_icon(driver, px(14.), theme))
+                    .child(provider(kind).0);
+                let id = ("usage-provider", index);
+                menu::checkbox(id, !self.hidden.contains(kind), content, theme)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.hidden.remove(kind) {
+                            this.hidden.insert(kind);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            });
+            [
+                all.into_any_element(),
+                menu::separator(theme).into_any_element(),
+            ]
+            .into_iter()
+            .chain(kinds)
+            .collect()
+        });
+        [
+            self.crumb(
+                "usage-machines",
+                machine_label,
+                Filter::Machines,
+                machine_rows,
+                theme,
+                cx,
+            ),
+            self.crumb(
+                "usage-providers",
+                provider_label,
+                Filter::Providers,
+                provider_rows,
+                theme,
+                cx,
+            ),
+        ]
+    }
+
+    fn crumb(
+        &self,
+        id: &'static str,
+        label: String,
+        filter: Filter,
+        rows: Option<Vec<AnyElement>>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let open = rows.is_some();
+        let popup = rows.map(|rows| {
+            deferred(
+                div().absolute().top(px(24.)).left_0().child(
+                    menu::surface(theme)
+                        .id((id, 1usize))
+                        .occlude()
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.filter = None;
+                            cx.notify();
+                        }))
+                        .children(rows),
+                ),
+            )
+            .with_priority(1)
+        });
+        div()
+            .relative()
+            .child(
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .text_color(theme.foreground)
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .child(label)
+                    .child(icon("chevron-down", px(14.), theme.muted_foreground))
+                    // On press, as the press also closes the open list from outside it.
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.filter = (!open).then_some(filter);
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .children(popup)
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" {
             cx.stop_propagation();
+            if self.filter.take().is_some() {
+                cx.notify();
+                return;
+            }
             cx.emit(UsageEvent::Close);
         }
     }
 
     fn header(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui_kit::Div {
         let muted = theme.muted_foreground;
-        let crumb = |label: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .text_color(theme.foreground)
-                .font_weight(FontWeight::MEDIUM)
-                .child(label)
-                .child(icon("chevron-down", px(14.), muted))
-        };
+        let [machines, providers] = self.filters(theme, cx);
         let windows = [
             (1, "Past 24h"),
             (7, "7 days"),
@@ -274,9 +584,9 @@ impl UsageView {
                             .child("Usage"),
                     )
                     .child(div().text_color(muted).child("/"))
-                    .child(crumb("All environments"))
+                    .child(machines)
                     .child(div().text_color(muted).child("/"))
-                    .child(crumb("All providers")),
+                    .child(providers),
             )
             .child(div().flex_1())
             .when(self.metric != Metric::Limits, |row| {
@@ -321,7 +631,7 @@ impl UsageView {
             ))
             .child(
                 icon_button("usage-refresh", "refresh-cw", 14., theme)
-                    .when(self.loading, |button| button.opacity(0.64))
+                    .when(!self.waiting.is_empty(), |button| button.opacity(0.64))
                     .on_click(cx.listener(|this, _, _, cx| this.fetch(cx))),
             )
             .child(
@@ -340,18 +650,20 @@ impl UsageView {
                 .child("No provider on the selected environments reports subscription limits.")
                 .into_any_element();
         }
-        let summary = match &self.summary {
-            Some(Ok(summary)) => summary.clone(),
-            Some(Err(error)) => {
-                return div()
-                    .text_sm()
-                    .text_color(theme.error_foreground)
-                    .child(error.clone())
-                    .into_any_element();
-            }
-            None => Value::Null,
-        };
-        let buckets: Vec<Value> = summary["buckets"].as_array().cloned().unwrap_or_default();
+        let answers: Vec<_> = (self.answers.iter())
+            .filter(|(key, _)| self.counts(**key))
+            .collect();
+        let summaries: Vec<&Value> = (answers.iter())
+            .filter_map(|(_, answer)| answer.as_ref().ok())
+            .collect();
+        if let (Some((_, Err(error))), true) = (answers.first(), summaries.is_empty()) {
+            return div()
+                .text_sm()
+                .text_color(theme.error_foreground)
+                .child(error.clone())
+                .into_any_element();
+        }
+        let (buckets, sessions) = merged(&summaries, &self.hidden);
         let mut totals = Totals::default();
         let mut models: BTreeMap<(String, String), Totals> = BTreeMap::new();
         let mut daily: BTreeMap<String, BTreeMap<String, Totals>> = BTreeMap::new();
@@ -368,12 +680,6 @@ impl UsageView {
                 .or_default()
                 .add(bucket);
         }
-        let sessions: i64 = summary["sources"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|source| source["distinctSessions"].as_i64())
-            .sum();
         let cost = self.metric == Metric::Cost;
         let value_of = |t: &Totals| if cost { t.cost } else { t.tokens };
         let headline = if cost {
@@ -702,7 +1008,7 @@ impl UsageView {
             .flex()
             .flex_col()
             .gap_6()
-            .when(self.loading && self.summary.is_none(), |body| {
+            .when(answers.is_empty() && !self.waiting.is_empty(), |body| {
                 body.opacity(0.5)
             })
             .child(
@@ -917,5 +1223,38 @@ impl Render for UsageView {
                             .child(div().px(px(71.)).pt(px(24.)).pb(px(40.)).child(body)),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_two_machines_read_counts_once() {
+        let summary = |read_at: &str, host: &str, status: &str, tokens: i64| {
+            json!({
+                "contractVersion": 6, "readAt": read_at,
+                "sources": [{
+                    "status": status, "distinctSessions": 2,
+                    "fingerprint": {
+                        "hostId": host, "provider": "codex",
+                        "resolvedHomePath": "/home/a/.codex", "volumeId": "1",
+                    },
+                }],
+                "buckets": [{
+                    "provider": "codex", "sourcePath": "/home/a/.codex",
+                    "totals": {"outputTokens": tokens},
+                }],
+            })
+        };
+        let older = summary("2026-01-01T00:00:00Z", "a", "ok", 5);
+        let newer = summary("2026-01-02T00:00:00Z", "a", "partial", 7);
+        let other = summary("2026-01-02T00:00:00Z", "b", "ok", 11);
+        let (buckets, sessions) = merged(&[&newer, &older, &other], &HashSet::new());
+        let mut tokens: Vec<f64> = buckets.iter().map(bucket_tokens).collect();
+        tokens.sort_by(f64::total_cmp);
+        assert_eq!((tokens, sessions), (vec![5., 11.], 4));
+        assert_eq!(merged(&[&other], &["codex"].into()), (Vec::new(), 0));
     }
 }

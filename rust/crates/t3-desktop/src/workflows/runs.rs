@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ThreadId;
+use t3_client::t3_protocol::shell::ServerKey;
 
 use super::model::{self, Ask, Choice, Detail, InboxRow, Node, Snapshot, Subject, Tone};
 use super::{WorkflowsEvent, WorkflowsView};
@@ -689,7 +690,15 @@ impl WorkflowsView {
     }
 
     /// Shows another run, such as the one a run was started by.
-    pub fn open_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+    pub fn open_run_on(&mut self, server: ServerKey, run_id: String, cx: &mut Context<Self>) {
+        self.asked = Some(server);
+        self.follow_machines(cx);
+        self.open_run(run_id, cx);
+        self.asked = Some(server);
+    }
+
+    pub(super) fn open_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        self.asked = self.server;
         self.runs.named = Some(run_id);
         self.runs.revealed.take();
         self.runs.linked = None;

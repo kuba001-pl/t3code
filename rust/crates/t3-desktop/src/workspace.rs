@@ -403,7 +403,9 @@ impl Workspace {
                     this.workflows = Some(this.make_workflows(window, cx));
                 }
                 if let Some(view) = &this.workflows {
-                    view.update(cx, |view, cx| view.open_run(event.0.clone(), cx));
+                    view.update(cx, |view, cx| {
+                        view.open_run_on(event.0, event.1.clone(), cx)
+                    });
                 }
             },
         )
@@ -453,6 +455,20 @@ impl Workspace {
                 let thread = event.0.clone();
                 this.show_thread_dialog(window, cx, |session, window, cx| {
                     crate::thread_move::HandoffDialog::new(session, thread, window, cx)
+                });
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, session, event: &crate::session::RequestAddToMachine, window, cx| {
+                let projects = &session.read(cx).shell.projects;
+                let Some(project) = projects.iter().find(|p| p.id == event.0).cloned() else {
+                    return;
+                };
+                this.show_thread_dialog(window, cx, |session, window, cx| {
+                    crate::add_to_machine::AddToMachineDialog::new(session, project, window, cx)
                 });
             },
         )

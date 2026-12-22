@@ -63,6 +63,10 @@ pub struct Toast {
     /// Zero keeps the toast until it is dismissed.
     pub timeout: Duration,
     pub action: Option<Action>,
+    /// An outline button before `action` (`secondaryActionProps`).
+    pub second_action: Option<Action>,
+    /// The buttons leave the toast up: what follows is shown in it.
+    pub stays: bool,
 }
 
 impl Toast {
@@ -74,7 +78,26 @@ impl Toast {
             description: None,
             timeout: DEFAULT_TIMEOUT,
             action: None,
+            second_action: None,
+            stays: false,
         }
+    }
+
+    pub fn second_action(
+        mut self,
+        label: impl Into<SharedString>,
+        run: impl Fn(&mut App) + 'static,
+    ) -> Self {
+        self.second_action = Some(Action {
+            label: label.into(),
+            run: std::rc::Rc::new(run),
+        });
+        self
+    }
+
+    pub fn stays(mut self) -> Self {
+        self.stays = true;
+        self
     }
 
     pub fn action(
@@ -155,6 +178,16 @@ pub fn dismiss(id: &str, cx: &mut App) {
             }
         });
     }
+}
+
+/// Whether the toast with this id is up.
+pub fn is_up(id: &str, cx: &App) -> bool {
+    cx.try_global::<ToastsGlobal>()
+        .and_then(|global| global.0.upgrade())
+        .is_some_and(|toasts| {
+            let mut live = toasts.read(cx).live.iter();
+            live.any(|live| !live.leaving && live.toast.id.as_deref() == Some(id))
+        })
 }
 
 impl Toasts {
@@ -406,6 +439,17 @@ fn card(
     let close_hover_fg = theme.foreground;
     // `copyErrorText`: an error with a description gets a copy button at the end.
     let action = toast.action.clone();
+    let stays = toast.stays;
+    let second = toast.second_action.clone().map(|action| {
+        (
+            "toast-second-action",
+            crate::ui::ButtonKind::Outline,
+            action,
+        )
+    });
+    let first =
+        (action.clone()).map(|action| ("toast-action", crate::ui::ButtonKind::Primary, action));
+    let buttons: Vec<_> = second.into_iter().chain(first).collect();
     // The web leaves the copy button out of the toasts that offer an action here.
     let copy_text = (toast.kind == Kind::Error && action.is_none())
         .then(|| toast.description.clone())
@@ -472,24 +516,26 @@ fn card(
                                 .child(description)
                         })),
                 )
-                .children(action.map(|action| {
-                    let run = action.run.clone();
-                    div().flex().justify_end().child(
-                        crate::ui::button(
-                            ("toast-action", key),
-                            action.label,
-                            crate::ui::ButtonKind::Primary,
-                            theme,
-                        )
-                        .h(px(24.))
-                        .px(px(8.))
-                        .text_xs()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            run(cx);
-                            this.close(key, cx);
-                        })),
-                    )
-                }))
+                .when(!buttons.is_empty(), |body| {
+                    body.child(div().flex().justify_end().gap_2().children(
+                        buttons.into_iter().map(|(id, kind, action)| {
+                            crate::ui::button((id, key), action.label, kind, theme)
+                                .h(px(24.))
+                                .px(px(8.))
+                                .text_xs()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if stays {
+                                        // It may raise a toast, which this stack then takes.
+                                        let run = action.run.clone();
+                                        cx.defer(move |cx| run(cx));
+                                    } else {
+                                        (action.run)(cx);
+                                        this.close(key, cx);
+                                    }
+                                }))
+                        }),
+                    ))
+                })
                 .children(copy_text.map(|text| {
                     div()
                         .id(("toast-copy", key))

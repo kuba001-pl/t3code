@@ -644,7 +644,8 @@ impl ThreadDetails {
         let draft = matches!(session.selection, Selection::Draft { .. });
         let machines = toolbar.machines(cx);
         let offers_workspaces = draft && toolbar.offers_workspaces(cx);
-        let locked = !offers_workspaces && machines.len() < 2;
+        let adds = toolbar.addable(cx);
+        let locked = !offers_workspaces && machines.len() < 2 && adds.is_none();
         let (workspace, workspace_label) = toolbar.workspace();
         let fresh = toolbar.is_new_worktree();
         let hint = (path.clone().filter(|_| !fresh)).unwrap_or_else(|| workspace_label.to_string());
@@ -707,7 +708,7 @@ impl ThreadDetails {
                             .update(cx, |toolbar, cx| toolbar.set_new_worktree(index == 1, cx));
                     }))
                 };
-                let picks = machines.len() > 1;
+                let picks = machines.len() > 1 || adds.is_some();
                 let run_on = picks.then(|| {
                     let rows = machines.into_iter().map(|(choice, glyph, label)| {
                         let key = choice.0;
@@ -725,9 +726,22 @@ impl ThreadDetails {
                                 .update(cx, |toolbar, cx| toolbar.run_on(choice, cx));
                         }))
                     });
+                    let add = adds.clone().map(|project| {
+                        let glyph = icon("plus", px(12.), theme.muted_foreground);
+                        let label = "Add to another machine";
+                        let glyph = Some(glyph.into_any_element());
+                        menu::radio("details-add-to-machine", glyph, label, false, theme).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.close_menu(cx);
+                                let request = crate::session::RequestAddToMachine(project.clone());
+                                this.session.update(cx, |_, cx| cx.emit(request));
+                            }),
+                        )
+                    });
                     div()
                         .child(menu::group_label("Run on", theme))
                         .children(rows)
+                        .children(add)
                 });
                 let workspaces = offers_workspaces.then(|| {
                     div()

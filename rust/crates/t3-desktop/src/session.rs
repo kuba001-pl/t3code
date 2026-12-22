@@ -35,6 +35,7 @@ use tokio::sync::watch;
 
 mod arrange;
 mod cache;
+pub mod clones;
 pub mod diagnosis;
 mod hosted;
 pub mod machine;
@@ -172,6 +173,11 @@ pub struct Session {
     issue_states: HashMap<String, Option<Value>>,
     /// Project favicons being fetched, by `project_icon::favicon_key`.
     favicon_loading: HashSet<String>,
+    /// The clones a toast was shown for, by project, and those the user is following in the
+    /// project's own composer.
+    told_clones: HashMap<ProjectId, clones::Told>,
+    quiet_clones: HashSet<ProjectId>,
+    copies: HashMap<ProjectId, clones::Copy>,
     /// The sidebar footer's undo notice (`useThreadUndoNotice`).
     pub undo: Option<UndoNotice>,
     /// mod+z undoes the notice even from a text field until another key is pressed.
@@ -204,6 +210,8 @@ pub struct Session {
     interrupting: Option<(RunId, Task<()>)>,
     /// The thread whose "opened" visit waits for its shell row, and the last visit sent.
     open_visit: Option<ThreadId>,
+    /// What was searched for when the palette opened a thread; the server ranks it by that.
+    pub picked_for: Option<String>,
     last_visit: Option<(ThreadId, String)>,
     side_chat: Option<side_chat::Starting>,
 }
@@ -256,7 +264,7 @@ pub struct OpenLinkedItems(pub ThreadId);
 impl EventEmitter<OpenLinkedItems> for Session {}
 
 /// A thread's "Open run": the workspace shows the workflow run the thread is a step of.
-pub struct OpenWorkflowRun(pub String);
+pub struct OpenWorkflowRun(pub ServerKey, pub String);
 
 impl EventEmitter<OpenWorkflowRun> for Session {}
 
@@ -279,6 +287,11 @@ impl EventEmitter<RequestThreadGroup> for Session {}
 pub struct RequestThreadMove(pub ThreadId);
 
 impl EventEmitter<RequestThreadMove> for Session {}
+
+/// Opens "Add to another machine" for a project (`openAddProjectToMachine`).
+pub struct RequestAddToMachine(pub ProjectId);
+
+impl EventEmitter<RequestAddToMachine> for Session {}
 
 /// Opens "Continue on another machine" (`openThreadHandoffDialog`).
 pub struct RequestThreadHandoff(pub ThreadId);
@@ -322,6 +335,8 @@ impl Session {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mut session = Self::disconnected(cx);
         session.load_machines(cx);
+        cx.subscribe_self::<SelectionChanged>(|this, _, cx| this.tell_clones(cx))
+            .detach();
         session
     }
 
@@ -338,6 +353,9 @@ impl Session {
             links: HashMap::new(),
             host: None,
             favicon_loading: HashSet::new(),
+            told_clones: HashMap::new(),
+            quiet_clones: HashSet::new(),
+            copies: HashMap::new(),
             observed_prs: HashMap::new(),
             issue_states: HashMap::new(),
             undo: None,
@@ -357,6 +375,7 @@ impl Session {
             triage_draft: false,
             interrupting: None,
             open_visit: None,
+            picked_for: None,
             last_visit: None,
             side_chat: None,
         }
@@ -541,7 +560,7 @@ impl Session {
             thread_id: id.clone(),
             visited_at: visited_at.clone(),
             opened: opened.then_some(true),
-            search_query: None,
+            search_query: opened.then(|| self.picked_for.take()).flatten(),
         };
         self.last_visit = Some((id.clone(), visited_at));
         self.open_visit = None;
@@ -553,7 +572,12 @@ impl Session {
     }
 
     /// A draft in a project just made on a machine, which may not be listed yet.
-    fn start_draft_on(&mut self, server: ServerKey, project: ProjectId, cx: &mut Context<Self>) {
+    pub fn start_draft_on(
+        &mut self,
+        server: ServerKey,
+        project: ProjectId,
+        cx: &mut Context<Self>,
+    ) {
         self.set_current(server);
         self.start_draft(project, cx);
     }
@@ -1687,7 +1711,7 @@ impl Session {
             host.update(cx, |host, cx| host.show_workflow_run(run_id, cx));
             return;
         }
-        cx.emit(OpenWorkflowRun(run_id));
+        cx.emit(OpenWorkflowRun(self.current, run_id));
         self.open_page(Page::Workflows, cx);
     }
 
@@ -1779,7 +1803,7 @@ impl Session {
         }
     }
 
-    fn send_request(
+    pub fn send_request(
         &self,
         server: ServerKey,
         method: &'static str,

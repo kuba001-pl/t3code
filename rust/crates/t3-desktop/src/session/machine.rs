@@ -59,6 +59,8 @@ pub struct Machine {
     pub reconnect_warning: bool,
     /// It has been away so long that switching it off is worth offering.
     pub long_away: bool,
+    /// The repositories it is cloning (`subscribeProjectClones`).
+    pub clones: Vec<Value>,
 }
 
 /// `EnvironmentMachineKind`, with `ENVIRONMENT_MACHINE_KIND_LABELS`.
@@ -104,6 +106,7 @@ impl Machine {
             add_project_base_directory: None,
             reconnect_warning: false,
             long_away: false,
+            clones: Vec::new(),
         }
     }
 
@@ -308,6 +311,7 @@ pub(super) struct Link {
     _open: watch::Sender<()>,
     shell: Option<(Pump, Task<()>)>,
     grace: Option<Task<()>>,
+    pub(super) clones: Option<(Pump, Task<()>)>,
     /// Waits to write down what the machine sent.
     pub(super) keep: Option<Task<()>>,
     _config: Option<(Pump, Task<()>)>,
@@ -404,6 +408,13 @@ impl Session {
         self.machines.iter().any(|machine| machine.thread_groups())
     }
 
+    /// `useWorkflowEnvironmentIds`: the connected machines with workflows on in Labs.
+    pub fn workflow_machines(&self) -> impl Iterator<Item = &Machine> {
+        (self.machines.iter().map(AsRef::as_ref)).filter(|machine: &&Machine| {
+            machine.is_connected() && machine.server_settings["workflowsEnabled"] == true
+        })
+    }
+
     pub fn has_several_machines(&self) -> bool {
         self.machines.len() > 1
     }
@@ -468,6 +479,7 @@ impl Session {
             _open: open,
             shell: None,
             grace: None,
+            clones: None,
             keep: None,
             _config: config,
             _status: watch,
@@ -496,9 +508,13 @@ impl Session {
 
     /// Moves off an open thread or draft whose machine went away.
     fn leave_missing(&mut self, key: ServerKey, cx: &mut Context<Self>) {
-        if self.current != key {
-            return;
+        if self.current == key {
+            self.close_open(cx);
         }
+    }
+
+    /// Closes the open thread or draft for the first draft of the app.
+    pub(super) fn close_open(&mut self, cx: &mut Context<Self>) {
         self.thread.update(cx, ThreadModel::close);
         self.responding.clear();
         self.interrupting = None;
@@ -592,6 +608,7 @@ impl Session {
                     changed |= self.machine_mut(key).apply(event.event);
                     if let Some((id, label)) = described {
                         self.learn(key, id, label, cx);
+                        self.follow_clones(key, cx);
                     }
                 }
                 Ok(StreamEvent::Resubscribed) => {}

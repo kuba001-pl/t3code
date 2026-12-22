@@ -11,7 +11,7 @@ use t3_client::t3_protocol::common::ProjectId;
 use t3_client::t3_protocol::shell::ServerKey;
 
 use super::BranchToolbar;
-use crate::session::Selection;
+use crate::session::{RequestAddToMachine, Selection};
 use crate::theme::Theme;
 use crate::ui::Tipped as _;
 use crate::ui::{icon, middle_truncate, popup};
@@ -23,6 +23,8 @@ type Choice = (ServerKey, Option<ProjectId>);
 pub struct RunOn {
     /// The machines listed while the menu is open: pinning one keeps the rows in place.
     open: Option<Vec<Choice>>,
+    /// Ends the menu with "Add to another machine".
+    adds: bool,
     highlight: Option<usize>,
 }
 
@@ -54,12 +56,24 @@ impl BranchToolbar {
             })
     }
 
+    /// The open draft's project, when it can be added to another machine.
+    pub fn addable(&self, cx: &App) -> Option<ProjectId> {
+        let session = self.session.read(cx);
+        let Selection::Draft { project, .. } = &session.selection else {
+            return None;
+        };
+        let mut projects = session.shell.projects.iter();
+        let project = projects.find(|candidate| candidate.id == *project)?;
+        let targets = crate::add_to_machine::targets(session, project, cx);
+        (!targets.is_empty()).then(|| project.id.clone())
+    }
+
     /// The machine's name in the strip, and whether another can be picked. A started thread, or
     /// a project on one machine, names it only when it is not this computer
     /// (`shouldShowEnvironmentIndicator`).
     pub(super) fn run_on_label(&self, cx: &App) -> Option<(SharedString, &'static str, bool)> {
         let session = self.session.read(cx);
-        let picks = self.machines(cx).len() > 1;
+        let picks = self.machines(cx).len() > 1 || self.addable(cx).is_some();
         let shown =
             picks || (session.has_several_machines() && session.key != session.primary().key);
         shown.then(|| (session.saved.label.clone().into(), session.icon(), picks))
@@ -71,9 +85,11 @@ impl BranchToolbar {
             self.run_on.close();
         } else {
             let choices = self.machines(cx);
-            if choices.len() < 2 {
+            let adds = self.addable(cx).is_some();
+            if choices.len() < 2 && !adds {
                 return;
             }
+            self.run_on.adds = adds;
             self.close_menus(cx);
             let current = self.session.read(cx).key;
             self.run_on.highlight = choices.iter().position(|(key, _)| *key == current);
@@ -88,6 +104,9 @@ impl BranchToolbar {
         cx.notify();
         if let Some(choice) = choices.into_iter().nth(index) {
             self.run_on(choice, cx);
+        } else if let Some(project) = self.addable(cx) {
+            self.session
+                .update(cx, |_, cx| cx.emit(RequestAddToMachine(project)));
         }
     }
 
@@ -100,7 +119,8 @@ impl BranchToolbar {
     }
 
     fn on_run_on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let count = self.run_on.open.as_ref().map_or(0, Vec::len);
+        let machines = self.run_on.open.as_ref().map_or(0, Vec::len);
+        let count = machines + usize::from(self.run_on.adds);
         let at = self.run_on.highlight.unwrap_or(0);
         match event.keystroke.key.as_str() {
             "down" => self.run_on.highlight = Some((at + 1) % count.max(1)),
@@ -194,6 +214,35 @@ impl BranchToolbar {
                 rows.push(crate::menu::separator(theme).into_any_element());
             }
             rows.push(self.machine_row(index, key, theme, cx).into_any_element());
+        }
+        if self.run_on.adds {
+            let index = pins.len();
+            let here = self.run_on.highlight == Some(index);
+            let ink = theme.foreground.opacity(if here { 1. } else { 0.55 });
+            rows.push(
+                div()
+                    .id("run-on-add")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(29.))
+                    .px_2()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(ink)
+                    .when(here, |row| row.bg(theme.accent))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.run_on.highlight = Some(index);
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_machine(index, cx)))
+                    .child(icon("plus", px(12.), ink))
+                    .child("Add to another machine")
+                    .into_any_element(),
+            );
         }
         popup(theme)
             .id("run-on-menu")
