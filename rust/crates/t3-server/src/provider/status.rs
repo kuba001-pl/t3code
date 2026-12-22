@@ -358,7 +358,8 @@ impl Shared {
 
     fn write(&self, instance_id: &str, snapshot: &Value) {
         if let Ok(text) = serde_json::to_string_pretty(snapshot) {
-            let _ = std::fs::write(self.caches.join(format!("{instance_id}.json")), text);
+            let path = self.caches.join(format!("{instance_id}.json"));
+            let _ = crate::ownership::write_atomically(&path, text.as_bytes());
         }
         self.round.send_modify(|round| *round += 1);
     }
