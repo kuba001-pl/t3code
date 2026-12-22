@@ -102,6 +102,42 @@ pub fn check_label(check: &Value) -> &'static str {
     }
 }
 
+/// `canPerformPullRequestAction`: the host offers it and the viewer may.
+pub fn can(detail: &Value, action: &str) -> bool {
+    let has = |list: &Value| {
+        list.as_array()
+            .is_some_and(|items| items.iter().any(|item| item == action))
+    };
+    has(&detail["capabilities"]["actions"]) && has(&detail["viewerPermissions"]["actions"])
+}
+
+/// `allowedPullRequestMergeMethods`: the host's methods the repository allows.
+pub fn merge_methods(detail: &Value) -> Vec<String> {
+    detail["capabilities"]["mergeMethods"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|method| detail["mergeCapabilities"][*method].as_bool() != Some(false))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `resolvePullRequestMergeMethod`.
+pub fn merge_method(
+    detail: &Value,
+    chosen: Option<&str>,
+    preferred: Option<&str>,
+) -> Option<String> {
+    let methods = merge_methods(detail);
+    [chosen, preferred]
+        .into_iter()
+        .flatten()
+        .find(|method| methods.iter().any(|allowed| allowed == method))
+        .map(str::to_owned)
+        .or_else(|| methods.first().cloned())
+}
+
 /// `resolvePullRequestPrimaryControl`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Primary {

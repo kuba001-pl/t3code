@@ -9,8 +9,8 @@
 //! the title/description/comments, label and reviewer pickers, the condensed header on scroll,
 //! and inline review comments on the diff.
 
-mod logic;
-mod render;
+pub mod logic;
+pub mod render;
 mod timeline;
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -19,6 +19,7 @@ use gpui_kit::{
     Window,
 };
 use serde_json::{Value, json};
+use t3_client::t3_protocol::shell::ThreadShell;
 
 use crate::bridge;
 use crate::session::Session;
@@ -86,6 +87,26 @@ impl PrRef {
             self.number
         )
     }
+}
+
+/// The thread's linked pull requests, without those dismissed with their stack.
+pub fn links(thread: &ThreadShell) -> impl Iterator<Item = &Value> {
+    thread
+        .extra
+        .get("pullRequests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|link| link["source"].as_str() != Some("stack-dismissed"))
+}
+
+/// `resolveThreadCurrentPullRequestLink`: the newest open link, else the last updated one.
+pub fn current_link(thread: &ThreadShell) -> Option<&Value> {
+    let text = |link: &Value, name: &str| link[name].as_str().unwrap_or_default().to_owned();
+    links(thread)
+        .filter(|link| matches!(link["snapshot"]["state"].as_str(), None | Some("open")))
+        .max_by_key(|link| text(link, "linkedAt"))
+        .or_else(|| links(thread).max_by_key(|link| text(&link["snapshot"], "updatedAt")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,41 +436,17 @@ impl PrDetail {
     }
 
     fn can(&self, action: &str) -> bool {
-        let Some(detail) = &self.detail else {
-            return false;
-        };
-        let has = |list: &Value| {
-            list.as_array()
-                .is_some_and(|items| items.iter().any(|item| item == action))
-        };
-        has(&detail["capabilities"]["actions"]) && has(&detail["viewerPermissions"]["actions"])
+        self.detail.as_ref().is_some_and(|detail| logic::can(detail, action))
     }
 
-    /// `allowedPullRequestMergeMethods`: the host's methods the repository allows.
     fn merge_methods(&self) -> Vec<String> {
-        let Some(detail) = &self.detail else {
-            return Vec::new();
-        };
-        detail["capabilities"]["mergeMethods"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|method| detail["mergeCapabilities"][*method].as_bool() != Some(false))
-            .map(str::to_owned)
-            .collect()
+        self.detail.as_ref().map(logic::merge_methods).unwrap_or_default()
     }
 
     fn selected_merge_method(&self, cx: &Context<Self>) -> Option<String> {
-        let methods = self.merge_methods();
-        let preferred = self.session.read(cx).server_settings["pullRequestMergeMethod"]
-            .as_str()
-            .map(str::to_owned);
-        self.merge_method
-            .clone()
-            .filter(|method| methods.contains(method))
-            .or_else(|| preferred.filter(|method| methods.contains(method)))
-            .or_else(|| methods.first().cloned())
+        let detail = self.detail.as_ref()?;
+        let preferred = &self.session.read(cx).server_settings["pullRequestMergeMethod"];
+        logic::merge_method(detail, self.merge_method.as_deref(), preferred.as_str())
     }
 
     /// `pullRequests.runAction`, then a fresh read.
@@ -947,7 +944,7 @@ impl PrDetail {
     }
 }
 
-fn action_failure(action: &str) -> &'static str {
+pub fn action_failure(action: &str) -> &'static str {
     match action {
         "merge" => "Could not merge this pull request",
         "close" => "Could not close this pull request",
@@ -958,7 +955,7 @@ fn action_failure(action: &str) -> &'static str {
     }
 }
 
-fn toast_error<T: 'static>(title: &str, detail: String, cx: &mut Context<T>) {
+pub fn toast_error<T: 'static>(title: &str, detail: String, cx: &mut Context<T>) {
     let mut toast = crate::toast::Toast::new(crate::toast::Kind::Error, title.to_owned());
     if !detail.is_empty() {
         toast = toast.description(detail);

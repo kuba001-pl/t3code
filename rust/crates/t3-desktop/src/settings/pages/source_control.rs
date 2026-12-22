@@ -15,7 +15,7 @@ use crate::settings::{Load, SettingsView, page_section, title};
 use crate::theme::Theme;
 
 /// An Effect `Option` as the wire sends it.
-fn option(value: &Value) -> Option<&str> {
+pub fn option(value: &Value) -> Option<&str> {
     if value["_tag"] == "Some" {
         value["value"].as_str()
     } else {

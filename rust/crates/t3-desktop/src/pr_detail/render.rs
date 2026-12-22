@@ -114,7 +114,7 @@ pub(super) fn xs_button(
 }
 
 /// `CHECK_STATUS_PRESENTATION`: the glyph and tone per check status.
-pub(super) fn check_glyph(status: &str, theme: &Theme) -> (&'static str, Hsla) {
+pub fn check_glyph(status: &str, theme: &Theme) -> (&'static str, Hsla) {
     let muted = theme.muted_foreground.opacity(0.7);
     match status {
         "pending" => ("loader-circle", amber(theme, false)),
@@ -128,12 +128,12 @@ pub(super) fn check_glyph(status: &str, theme: &Theme) -> (&'static str, Hsla) {
 }
 
 /// `text-emerald-600 dark:text-emerald-300/90`.
-pub(super) fn emerald(theme: &Theme) -> Hsla {
+pub fn emerald(theme: &Theme) -> Hsla {
     crate::branch_toolbar::pr_state_glyph("open", theme).1
 }
 
 /// `text-amber-600 dark:text-amber-400/90` (`text-amber-500` for a running check).
-pub(super) fn amber(theme: &Theme, deep: bool) -> Hsla {
+pub fn amber(theme: &Theme, deep: bool) -> Hsla {
     match (deep, theme.is_dark()) {
         (true, true) => gpui_kit::rgba(0xffb900e6).into(),
         (true, false) => gpui_kit::rgb(0xe17100).into(),

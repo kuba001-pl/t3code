@@ -14,9 +14,19 @@ use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::theme::{RADIUS, RADIUS_2XL, Theme};
 
+#[derive(Default)]
 pub struct Confirm {
     pub title: SharedString,
     pub description: Option<SharedString>,
+    /// The answer's own button instead of the destructive "Confirm".
+    pub action: Option<Action>,
+}
+
+pub struct Action {
+    pub label: &'static str,
+    pub destructive: bool,
+    /// `size="sm"`.
+    pub small: bool,
 }
 
 /// A dialog in [`Frame`] closed itself; the workspace drops it and restores the focus.
@@ -113,6 +123,14 @@ pub struct Frame {
     pub max_height: Option<f32>,
     /// Tab's order.
     pub stops: Vec<FocusHandle>,
+    /// A press outside leaves the dialog open (`disablePointerDismissal`).
+    pub keep_open: bool,
+    /// The footer is a [`bare_footer`].
+    pub bare_footer: bool,
+    /// Only a header and a footer.
+    pub no_panel: bool,
+    /// A `WizardPanel` in place of the body's own.
+    pub panel: Option<AnyElement>,
 }
 
 impl Frame {
@@ -127,6 +145,7 @@ impl Frame {
         let on_close = Rc::new(on_close);
         let (backdrop, escape) = (on_close.clone(), on_close.clone());
         let accent = theme.accent;
+        let padded = !self.no_panel && self.panel.is_none();
         let root = div()
             .id(self.id)
             .absolute()
@@ -137,8 +156,10 @@ impl Frame {
             .p_4()
             .bg(crate::ui::backdrop(theme))
             .occlude()
-            .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
-                backdrop(window, cx);
+            .when(!self.keep_open, |root| {
+                root.on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
+                    backdrop(window, cx);
+                })
             })
             .on_key_down(move |event, window, cx| {
                 if event.keystroke.key == "escape" {
@@ -163,7 +184,7 @@ impl Frame {
                         .flex_col()
                         .gap_2()
                         .p_6()
-                        .pb_3()
+                        .when(!self.no_panel, Styled::pb_3)
                         .child(
                             // `leading-snug` is 27.5px; the browser's fractional layout paints
                             // the card one row taller than 27.5 does here.
@@ -191,18 +212,21 @@ impl Frame {
                         }))
                         .children(self.header),
                 )
-                .child(
-                    div()
-                        .id("dialog-panel")
-                        .flex()
-                        .flex_col()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .px_6()
-                        .pt_1()
-                        .pb_6()
-                        .child(body),
-                )
+                .children(self.panel)
+                .when(padded, |card| {
+                    card.child(
+                        div()
+                            .id("dialog-panel")
+                            .flex()
+                            .flex_col()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_6()
+                            .pt_1()
+                            .pb(px(if self.bare_footer { 4. } else { 24. }))
+                            .child(body),
+                    )
+                })
                 .child(footer)
                 .child(
                     div()
@@ -224,8 +248,8 @@ impl Frame {
     }
 }
 
-/// `DialogFooter`.
-pub fn footer(theme: &Theme) -> Div {
+/// `DialogFooter variant="bare"`.
+pub fn bare_footer() -> Div {
     div()
         .flex()
         .flex_none()
@@ -234,6 +258,11 @@ pub fn footer(theme: &Theme) -> Div {
         .gap_2()
         .px_6()
         .py_4()
+}
+
+/// `DialogFooter`.
+pub fn footer(theme: &Theme) -> Div {
+    bare_footer()
         .border_t_1()
         .border_color(theme.border)
         .bg(theme.muted.opacity(0.72))
@@ -250,6 +279,17 @@ pub fn focusable(button: Stateful<Div>, focus: &FocusHandle, theme: &Theme) -> S
 
 /// The footer's `Button variant="outline"` that cancels.
 pub fn cancel_button(small: bool, focus: &FocusHandle, theme: &Theme) -> Stateful<Div> {
+    outline_button(small, "dialog-cancel", "Cancel", focus, theme)
+}
+
+/// Another `Button variant="outline"` in a footer.
+pub fn outline_button(
+    small: bool,
+    id: &'static str,
+    label: impl Into<SharedString>,
+    focus: &FocusHandle,
+    theme: &Theme,
+) -> Stateful<Div> {
     let hover = if theme.is_dark() {
         theme.input.opacity(0.64)
     } else {
@@ -258,8 +298,8 @@ pub fn cancel_button(small: bool, focus: &FocusHandle, theme: &Theme) -> Statefu
     focusable(
         footer_button(
             small,
-            "dialog-cancel",
-            "Cancel",
+            id,
+            label,
             crate::settings::widgets::outline_bg(theme),
             theme.input,
             theme.foreground,
@@ -353,6 +393,15 @@ pub fn render(
 ) -> AnyElement {
     let on_cancel = Rc::new(on_cancel);
     let backdrop = crate::ui::backdrop(theme);
+    let action = confirm.action.as_ref();
+    let small = action.is_some_and(|action| action.small);
+    let label = action.map_or("Confirm", |action| action.label);
+    let (fill, hover, ink) = if action.is_none_or(|action| action.destructive) {
+        let red = theme.destructive;
+        (red, red.opacity(0.9), gpui_kit::white())
+    } else {
+        (theme.primary, theme.primary_hover, theme.primary_foreground)
+    };
     let on_confirm = Rc::new(on_confirm);
     let cancel_backdrop = on_cancel.clone();
     let cancel_key = on_cancel.clone();
@@ -416,19 +465,19 @@ pub fn render(
                 .child(
                     footer(theme)
                         .child(
-                            cancel_button(false, &focus.cancel, theme)
+                            cancel_button(small, &focus.cancel, theme)
                                 .on_click(move |_, window, cx| on_cancel(window, cx)),
                         )
                         .child(
                             focusable(
                                 footer_button(
-                                    false,
+                                    small,
                                     "confirm-ok",
-                                    "Confirm",
-                                    theme.destructive,
-                                    theme.destructive,
-                                    gpui_kit::white(),
-                                    theme.destructive.opacity(0.9),
+                                    label,
+                                    fill,
+                                    fill,
+                                    ink,
+                                    hover,
                                 ),
                                 &focus.confirm,
                                 theme,

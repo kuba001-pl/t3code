@@ -414,3 +414,24 @@ async fn reconnects_and_resubscribes_open_streams() {
     ));
     assert_eq!(second.expect().await["_tag"], "Ack");
 }
+
+#[tokio::test]
+async fn a_lost_socket_never_repeats_a_streamed_command() {
+    let mut server = MockServer::start().await;
+    let client = Client::connect(server.options()).await.unwrap();
+    let mut first = server.accept().await;
+
+    let mut run = client
+        .stream_once::<Value>("git.runStackedAction", json!({"action": "commit"}))
+        .unwrap();
+    first.expect().await;
+    drop(first);
+    assert!(matches!(
+        run.next().await,
+        Some(Err(CallError::Disconnected))
+    ));
+
+    let mut second = server.accept().await;
+    let _probe = tokio::spawn(async move { client.probe().await });
+    assert_eq!(second.expect().await["tag"], "server.probe");
+}

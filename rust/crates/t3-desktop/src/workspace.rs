@@ -425,6 +425,7 @@ impl Workspace {
                                 "It is referenced in your text; removing it also removes every reference."
                                     .into(),
                             ),
+                            ..Default::default()
                         },
                         on_confirm: Box::new(move |_, window, cx| {
                             composer.update(cx, |composer, cx| {
@@ -800,6 +801,7 @@ impl Workspace {
                 dialog: crate::dialog::Confirm {
                     title: title.into(),
                     description: description.map(Into::into),
+                    ..Default::default()
                 },
                 on_confirm: Box::new(move |this, _, cx| run(this, cx)),
             },
@@ -859,6 +861,7 @@ impl Workspace {
                             dialog: crate::dialog::Confirm {
                                 title: title.clone(),
                                 description: Some(description.clone()),
+                                ..Default::default()
                             },
                             on_confirm: Box::new(move |this, _, cx| {
                                 if let Some(settings) = this.settings.clone() {
@@ -1341,6 +1344,7 @@ impl Workspace {
                             dialog: crate::dialog::Confirm {
                                 title: title.clone(),
                                 description: Some(description.clone()),
+                                ..Default::default()
                             },
                             on_confirm: Box::new(move |this, window, cx| {
                                 if let Some(view) = this.workflows.clone() {
@@ -1972,4 +1976,5 @@ fn terminal_close_dialog(labels: &[String]) -> crate::dialog::Confirm {
                 .into(),
         ),
     }
+    ..Default::default()
 }

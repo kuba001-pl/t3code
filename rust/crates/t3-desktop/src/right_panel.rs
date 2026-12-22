@@ -1047,28 +1047,8 @@ impl RightPanel {
             return None;
         };
         let thread = session.shell.threads.get(id)?;
-        let text = |link: &Value, name: &str| link[name].as_str().unwrap_or_default().to_owned();
-        let links: Vec<&Value> = thread
-            .extra
-            .get("pullRequests")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|link| link["source"].as_str() != Some("stack-dismissed"))
-            .collect();
-        let current = links
-            .iter()
-            .copied()
-            .filter(|link| matches!(link["snapshot"]["state"].as_str(), None | Some("open")))
-            .max_by_key(|link| text(link, "linkedAt"))
-            .or_else(|| {
-                links
-                    .iter()
-                    .copied()
-                    .max_by_key(|link| text(&link["snapshot"], "updatedAt"))
-            });
         let set = |name: &str| thread.extra.get(name).filter(|link| !link.is_null());
-        let link = current
+        let link = crate::pr_detail::current_link(thread)
             .or_else(|| set("linkedPullRequest"))
             .or_else(|| set("branchPullRequest"))?;
         PrRef::from_url(&thread.project_id, link["url"].as_str()?)

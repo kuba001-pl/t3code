@@ -148,7 +148,7 @@ pub struct VcsStatus {
 }
 
 impl VcsStatus {
-    fn apply(&mut self, event: &Value) {
+    pub fn apply(&mut self, event: &Value) {
         match event["_tag"].as_str() {
             Some("snapshot") => {
                 self.local = Some(event["local"].clone());
