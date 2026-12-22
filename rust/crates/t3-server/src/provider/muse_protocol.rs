@@ -46,7 +46,9 @@ fn positive(value: &Value) -> bool {
 }
 
 fn each(value: &Value, check: impl Fn(&Value) -> bool) -> bool {
-    value.as_array().is_some_and(|items| items.iter().all(check))
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(check))
 }
 
 fn usage(value: &Value) -> bool {
@@ -171,7 +173,9 @@ fn approval(value: &Value) -> bool {
             ("itemId", Value::is_string),
             ("toolName", Value::is_string),
             ("rawArgs", Value::is_string),
-            ("subagentOrigin", |origin| has(origin, &[("subagentId", name)])),
+            ("subagentOrigin", |origin| {
+                has(origin, &[("subagentId", name)])
+            }),
         ],
     )
 }
@@ -260,8 +264,12 @@ pub(super) fn readable(method: &str, params: &Value) -> bool {
                     ("attempt", positive),
                     ("nextAttempt", positive),
                     ("maxAttempts", positive),
-                    ("retryDelayMs", |delay| delay.as_f64().is_some_and(|ms| ms >= 0.0)),
-                    ("sourceRange", |range| has(range, &[("first", |first| has(first, &[("id", name)]))])),
+                    ("retryDelayMs", |delay| {
+                        delay.as_f64().is_some_and(|ms| ms >= 0.0)
+                    }),
+                    ("sourceRange", |range| {
+                        has(range, &[("first", |first| has(first, &[("id", name)]))])
+                    }),
                 ],
             ) && may_have(
                 params,

@@ -168,6 +168,8 @@ pub(crate) struct RequestError {
     pub missing_session: bool,
     /// Muse admitted nothing, so the same command may be sent again.
     pub retryable: bool,
+    /// Muse never answered, which fails its host.
+    pub timed_out: bool,
 }
 
 impl From<String> for RequestError {
@@ -176,6 +178,7 @@ impl From<String> for RequestError {
             message,
             missing_session: false,
             retryable: false,
+            timed_out: false,
         }
     }
 }

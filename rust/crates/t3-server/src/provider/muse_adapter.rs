@@ -392,7 +392,6 @@ impl PendingRequest {
 pub struct Finished {
     pub status: &'static str,
     pub detail: Option<String>,
-    pub broken: bool,
 }
 
 pub struct MuseTurn {
@@ -416,6 +415,7 @@ pub struct MuseTurn {
     pub interrupt_requested: bool,
     pub compact: bool,
     pub finished: Option<Finished>,
+    pub failure_rows: Vec<Event>,
     /// The nodes as last written: an unchanged node is not written again (`isNodeStored`).
     stored_nodes: HashMap<String, Value>,
 }
@@ -447,6 +447,7 @@ impl MuseTurn {
             interrupt_requested: false,
             compact,
             finished: None,
+            failure_rows: Vec::new(),
             stored_nodes: HashMap::new(),
         }
     }
@@ -1377,7 +1378,8 @@ impl MuseTurn {
         (status, detail, params["error"].get("quota").cloned())
     }
 
-    /// `finish`: open items settle, the provider turn ends and a failed turn gets its error row.
+    /// `finish`: open items settle and the provider turn ends. A failed turn leaves its error rows
+    /// in `failure_rows`, for the run's settlement.
     /// The session record and terminal bookkeeping are the driver's.
     pub fn finish(
         &mut self,
@@ -1455,15 +1457,36 @@ impl MuseTurn {
                 },
             );
             base.insert("completedAt".into(), json!(completed_at));
-            base.insert("failure".into(), failure);
-            events.push(self.event("turn-item.updated", Some(&node_id), Value::Object(base)));
+            base.insert("failure".into(), failure.clone());
+            let own = self.event("turn-item.updated", Some(&node_id), Value::Object(base));
+            let terminal_id = format!("terminal-failure:{}", self.provider_turn_id());
+            // Every failed turn gets the server's row too, beside the adapter's own.
+            let terminal = self.event(
+                "turn-item.updated",
+                Some(&self.ctx.root_node_id),
+                json!({
+                    "id": ids::provider_turn_item(DRIVER, &terminal_id),
+                    "threadId": self.ctx.thread_id,
+                    "runId": self.ctx.run_id,
+                    "nodeId": self.ctx.root_node_id,
+                    "providerThreadId": self.ctx.provider_thread_id,
+                    "providerTurnId": self.provider_turn_id(),
+                    "nativeItemRef": null,
+                    "parentItemId": null,
+                    "ordinal": 0,
+                    "status": "failed",
+                    "title": if usage_limited { "Usage limit reached" } else { "Provider error" },
+                    "startedAt": completed_at,
+                    "completedAt": completed_at,
+                    "updatedAt": completed_at,
+                    "type": "error",
+                    "failure": failure,
+                }),
+            );
+            self.failure_rows = vec![own, terminal];
         }
         self.ended = true;
-        self.finished = Some(Finished {
-            status,
-            detail,
-            broken,
-        });
+        self.finished = Some(Finished { status, detail });
         events
     }
 }

@@ -19,8 +19,8 @@ use super::muse_protocol;
 use super::muse_rpc::{self, MuseHost, RequestError};
 use super::{
     ProviderError, Providers, RunStartContext, Started, SteerMessage, Writer, begin_run,
-    canonical_session, checkpoint_captured, checkpoint_effects, failed, failed_start_terminal,
-    finalize, lock, run_settled, session_events,
+    canonical_session, checkpoint_effects, failed, failed_start_terminal, finalize, lock,
+    run_settled, session_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::sink::Event;
@@ -31,6 +31,15 @@ use crate::time::now_iso;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Effect's own message for a deadline that passed.
 const TIMED_OUT: &str = "Operation timed out after '30s'";
+
+const HOST_CLOSED: &str = "Muse connection closed unexpectedly";
+
+/// Node gives a Stop this long, and names the wait it cut off by the runtime's own words.
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
+const INTERRUPT_TIMED_OUT: &str = "All fibers interrupted without error";
+
+/// How soon a refused turn leaves no rows of its own.
+const REFUSED_AT_ONCE: Duration = Duration::from_millis(5);
 /// `MUSE_DEFAULT_MODEL`: the catalog's default model.
 const DEFAULT_MODEL: &str = "default";
 
@@ -83,6 +92,14 @@ enum Command {
         answers: Option<Map<String, Value>>,
         reply: oneshot::Sender<Result<(), String>>,
     },
+}
+
+enum Interrupted {
+    Already,
+    /// The turn ended with its host.
+    Ended(Vec<Event>),
+    /// Muse must end the turn by then.
+    By(tokio::time::Instant),
 }
 
 struct ActiveTurn {
@@ -353,9 +370,11 @@ impl MuseSession {
                 if let Some(listener) = listener {
                     let _ = listener.send(Command::Fail(TIMED_OUT.to_owned()));
                 }
-                Err(RequestError::from(format!(
-                    "Muse {method} timed out; its host was closed"
-                )))
+                let message = format!("Muse {method} timed out; its host was closed");
+                Err(RequestError {
+                    timed_out: true,
+                    ..RequestError::from(message)
+                })
             }
         }
     }
@@ -453,25 +472,23 @@ async fn open_session(
     let cwd = std::fs::canonicalize(&start.cwd)
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| start.cwd.clone());
-    let host = launch_host(providers, start, &cwd)
-        .await
-        .map_err(|error| {
-            let error = failed(format!("Muse SDK start failed: {error}"));
-            super::open_failure(DRIVER, provider_session_id, error)
-        })?;
+    let host = launch_host(providers, start, &cwd).await.map_err(|error| {
+        let error = failed(format!("Muse SDK start failed: {error}"));
+        super::open_failure(DRIVER, provider_session_id, error)
+    })?;
     let now = now_iso();
-    let record = json!({
-            "id": provider_session_id,
-            "driver": DRIVER,
-            "providerInstanceId": instance_id,
-            "status": "ready",
-            "cwd": cwd,
-            "model": start.model(),
-            "capabilities": capabilities(),
-            "createdAt": now,
-            "updatedAt": now,
-            "lastError": null,
-        });
+    let payload = json!({
+        "id": provider_session_id,
+        "driver": DRIVER,
+        "providerInstanceId": instance_id,
+        "status": "ready",
+        "cwd": cwd,
+        "model": start.model(),
+        "capabilities": capabilities(),
+        "createdAt": now,
+        "updatedAt": now,
+        "lastError": null,
+    });
     let session = Arc::new(MuseSession {
         client: Mutex::new(host.client),
         broken: AtomicBool::new(false),
@@ -481,8 +498,8 @@ async fn open_session(
         thread_id: start.thread_id.clone(),
         instance_id: instance_id.clone(),
         status: providers.status.clone(),
-        payload: Mutex::new(record.clone()),
-        opened: canonical_session(record),
+        payload: Mutex::new(payload.clone()),
+        opened: canonical_session(payload),
         runtime_mode: start.runtime_mode.clone(),
         workspace_root: cwd,
         active: Mutex::new(None),
@@ -514,13 +531,13 @@ async fn open_session(
 }
 
 /// `register`: binds the session's host to the thread's native session, on a new host when the
-/// last one failed between turns.
+/// last one failed between turns; the answer tells whether it did.
 async fn register(
     providers: &Arc<Providers>,
     session: &MuseSession,
     start: &RunStartContext,
     provider_session_id: &str,
-) -> Result<(), ProviderError> {
+) -> Result<bool, ProviderError> {
     let refused = |error: String| {
         eprintln!("provider: muse session failed to load its thread: {error}");
         start.load_failure(super::open_failure_text(DRIVER, provider_session_id))
@@ -532,7 +549,8 @@ async fn register(
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    if session.broken.load(Ordering::SeqCst) {
+    let relaunched = session.broken.load(Ordering::SeqCst);
+    if relaunched {
         eprintln!("provider: relaunching the Muse host after a failure");
         let host = launch_host(providers, start, &session.workspace_root)
             .await
@@ -549,7 +567,7 @@ async fn register(
         let mut binding = lock(&session.binding);
         if binding.registered {
             return if requested.is_none_or(|id| id == binding.native_id) {
-                Ok(())
+                Ok(false)
             } else {
                 Err(refused(
                     "Open a new host to attach another Muse session".into(),
@@ -561,7 +579,7 @@ async fn register(
     let error = match bind(providers, session, start, requested.is_some()).await {
         Ok(()) => {
             lock(&session.binding).registered = true;
-            return Ok(());
+            return Ok(relaunched);
         }
         Err(error) => error,
     };
@@ -639,7 +657,9 @@ async fn bind(
         session.request("session/start", params, None).await?
     };
     if result["session"]["sessionId"] != session.native_id().as_str() {
-        return Err("Muse returned a different session identity".to_owned().into());
+        return Err("Muse returned a different session identity"
+            .to_owned()
+            .into());
     }
     if result["history"]["noneReason"] == "projectionUnavailable" {
         return Err(
@@ -650,7 +670,11 @@ async fn bind(
     }
     if resumes {
         session
-            .request("session/setApprovalMode", json!({"mode": approval_mode}), None)
+            .request(
+                "session/setApprovalMode",
+                json!({"mode": approval_mode}),
+                None,
+            )
             .await?;
     }
     let mut binding = lock(&session.binding);
@@ -690,13 +714,19 @@ pub(crate) async fn start_turn(
         Some(session) => session,
         None => open_session(providers, &start, &provider_session_id).await?,
     };
-    register(providers, &session, &start, &provider_session_id).await?;
+    let relaunched = register(providers, &session, &start, &provider_session_id).await?;
     let generation = session.turns.fetch_add(1, Ordering::SeqCst) + 1;
     let native_session_id = session.native_id();
     let handoffs = providers
         .prepare_handoffs(&start, &native_session_id, true, false)
         .await?;
-    let mut events = session_events(&start.thread_id, DRIVER, &instance_id, &session.opened, false);
+    let mut events = session_events(
+        &start.thread_id,
+        DRIVER,
+        &instance_id,
+        &session.opened,
+        false,
+    );
     let (started, begun) = begin_run(
         &start,
         run_id,
@@ -832,9 +862,18 @@ pub(crate) async fn start_turn(
         Value::Null => run_ordinal.clone(),
         first => first.clone(),
     };
-    // The turn's own events reach the run only once Muse admits the turn: a failed `startTurn`
-    // leaves the run to `startRootRun`'s failed terminal.
     let running = session.status_event("running", None);
+    if relaunched {
+        let mut thread = started.provider_thread.clone();
+        thread["status"] = json!("idle");
+        let event = Event::new(
+            &start.thread_id,
+            "provider-thread.updated",
+            &now_iso(),
+            thread,
+        );
+        record(providers, vec![started.tag(event)]).await;
+    }
     opening.push(turn.turn_event());
     opening.push(turn.update_thread(json!({"status": "active",
         "firstRunOrdinal": first, "lastRunOrdinal": run_ordinal})));
@@ -857,10 +896,8 @@ pub(crate) async fn start_turn(
         Ok(())
     } else if compact {
         // The turn's terminal reports a declined compaction; only a broken host fails it.
-        match session
-            .request("session/compact", json!({}), Some(&native_id))
-            .await
-        {
+        let request = session.request("session/compact", json!({}), Some(&native_id));
+        match tell_unless_refused(providers, &mut opening, request).await {
             Ok(result) => match str_field(&result, "status") {
                 Some("accepted") => Ok(()),
                 Some("noop") => Err(str_field(&result, "reason")
@@ -871,15 +908,15 @@ pub(crate) async fn start_turn(
                     status.unwrap_or("undefined")
                 )),
             },
-            // Only a broken host fails the compaction command itself.
-            Err(error) if session.client().exited() || error.message.ends_with(muse_rpc::HOST_EOF) => {
+            // Only a host that stopped answering fails the compaction command itself.
+            Err(error) if error.timed_out => {
                 return fail_start(
                     providers,
                     session,
                     turn,
                     &started,
                     &provider_session_id,
-                    &error.message,
+                    error,
                 )
                 .await;
             }
@@ -907,10 +944,8 @@ pub(crate) async fn start_turn(
                 if let Some(effort) = &effort {
                     params["reasoningEffort"] = json!(effort);
                 }
-                match session
-                    .request("turn/start", params, Some(&native_id))
-                    .await
-                {
+                let request = session.request("turn/start", params, Some(&native_id));
+                match tell_unless_refused(providers, &mut opening, request).await {
                     Ok(result) if result["turnId"] == native_id.as_str() => Ok(()),
                     Ok(_) => {
                         return fail_start(
@@ -919,7 +954,9 @@ pub(crate) async fn start_turn(
                             turn,
                             &started,
                             &provider_session_id,
-                            "Muse admitted the turn under an unexpected identity",
+                            "Muse admitted the turn under an unexpected identity"
+                                .to_owned()
+                                .into(),
                         )
                         .await;
                     }
@@ -930,7 +967,7 @@ pub(crate) async fn start_turn(
                             turn,
                             &started,
                             &provider_session_id,
-                            &error.message,
+                            error,
                         )
                         .await;
                     }
@@ -961,56 +998,75 @@ pub(crate) async fn start_turn(
     Ok(())
 }
 
+/// Waits for Muse to admit the turn. Its own rows are told first, unless Muse refuses at once:
+/// the run then counts as never delivered, and the next one hands its text over.
+async fn tell_unless_refused<T>(
+    providers: &Providers,
+    opening: &mut Vec<Event>,
+    request: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(request);
+    tokio::select! {
+        biased;
+        answer = &mut request => answer,
+        () = tokio::time::sleep(REFUSED_AT_ONCE) => {
+            record(providers, std::mem::take(opening)).await;
+            request.await
+        }
+    }
+}
+
 /// A turn Muse did not admit (`startTurn` failed after the run started): the run settles with
-/// `startRootRun`'s failed terminal and the session keeps the failure as its last error. A host
-/// that died under the request is failed (`failHost`) and released once the checkpoint is in.
+/// `startRootRun`'s failed terminal and the session keeps the failure as its last error.
 async fn fail_start(
     providers: &Arc<Providers>,
     session: Arc<MuseSession>,
     mut turn: MuseTurn,
     started: &Started,
     provider_session_id: &str,
-    detail: &str,
+    error: RequestError,
 ) -> Result<(), ProviderError> {
     *lock(&session.active) = None;
     turn.ended = true;
-    let engine = providers.engine().clone();
-    let dead = session.client().exited() || detail.ends_with(muse_rpc::HOST_EOF);
-    let mut events = failed_start_terminal(&engine, started).await;
-    events.push(session.status_event("ready", Some(detail)));
-    if dead {
-        events.push(session.status_event("error", Some("Muse connection closed unexpectedly")));
-        let mut sessions = providers.muse.by_session.lock().await;
-        if sessions
-            .get(provider_session_id)
-            .is_some_and(|live| Arc::ptr_eq(live, &session))
-        {
-            sessions.remove(provider_session_id);
+    let engine = providers.engine();
+    let dead = session.client().exited() || error.message.ends_with(muse_rpc::HOST_EOF);
+    let mut events = failed_start_terminal(engine, started).await;
+    if !error.timed_out {
+        events.push(session.status_event("ready", Some(&error.message)));
+        if dead {
+            events.push(session.status_event("error", Some(HOST_CLOSED)));
         }
     }
-    let checkpointed = checkpoint_captured(&engine, &started.run_id);
     engine
         .write(events, checkpoint_effects(started))
         .await
         .map_err(|error| failed(error.to_string()))?;
+    if error.timed_out {
+        fail_host(
+            providers,
+            &session,
+            provider_session_id,
+            &mut turn,
+            "failed",
+            Some(TIMED_OUT),
+            None,
+        )
+        .await;
+        session.close().await;
+        return Ok(());
+    }
+    schedule_idle_stop(
+        providers.clone(),
+        session.clone(),
+        provider_session_id.to_owned(),
+        session.turns.load(Ordering::SeqCst),
+    );
     if dead {
-        // The capture waits for this start to let go of the thread.
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(10), checkpointed).await;
-            session.close().await;
-            let event = session.status_event("stopped", None);
-            if let Err(error) = engine.write(vec![event], Vec::new()).await {
-                eprintln!("muse: failed to record the released host: {error}");
-            }
-        });
+        // The next turn starts another host for this session.
+        *lock(&session.parked) = Some(turn);
+        session.broken.store(true, Ordering::SeqCst);
+        session.client().shutdown(Duration::from_secs(10)).await;
     } else {
-        let generation = session.turns.load(Ordering::SeqCst);
-        schedule_idle_stop(
-            providers.clone(),
-            session.clone(),
-            provider_session_id.to_owned(),
-            generation,
-        );
         let providers = providers.clone();
         tokio::spawn(async move { listen_idle(&providers, &session, turn).await });
     }
@@ -1135,7 +1191,8 @@ async fn run_turn(
     tokio::pin!(stopped);
     let mut stop_seen = false;
     let mut interrupt_deadline: Option<tokio::time::Instant> = None;
-    let mut broken = false;
+    // What a turn that broke its host leaves, written once its lost work is known.
+    let mut broken: Option<Vec<Event>> = None;
     if let Some((status, detail)) = opening_end {
         writer.emit(turn.finish(status, detail, false, None));
     }
@@ -1146,8 +1203,7 @@ async fn run_turn(
         if let Err(detail) = handle(&session, &mut turn, &method, &params, &mut |events| {
             writer.emit(events);
         }) {
-            broken = true;
-            writer.emit(turn.finish("failed", Some(detail), true, None));
+            broken = Some(turn.finish("failed", Some(detail), true, None));
         }
     }
     while turn.finished.is_none() {
@@ -1163,8 +1219,7 @@ async fn run_turn(
                     if let Err(detail) = handle(&session, &mut turn, &method, &params, &mut |events| {
                         writer.emit(events);
                     }) {
-                        broken = true;
-                        writer.emit(turn.finish("failed", Some(detail), true, None));
+                        broken = Some(turn.finish("failed", Some(detail), true, None));
                     }
                     answer_for_user(&session, &mut turn, &mut |events| writer.emit(events)).await;
                 }
@@ -1173,24 +1228,18 @@ async fn run_turn(
                 }
                 Some(Inbound::Response { .. } | Inbound::CaughtUp(_)) => {}
                 Some(Inbound::Exited) | None => {
-                    broken = true;
-                    writer.emit(turn.finish("failed",
-                        Some("Muse connection closed unexpectedly".into()), true, None));
+                    broken = Some(turn.finish("failed", Some(HOST_CLOSED.into()), true, None));
                 }
             },
             Some(command) = commands.recv() => match command {
                 Command::Fail(detail) => {
-                    broken = true;
-                    writer.emit(turn.finish("failed", Some(detail), true, None));
+                    broken = Some(turn.finish("failed", Some(detail), true, None));
                 }
-                Command::Interrupt => {
-                    if let Some(deadline) = interrupt(&session, &mut turn, &writer).await {
-                        interrupt_deadline = Some(deadline);
-                    }
-                    if turn.finished.is_some() {
-                        broken = true;
-                    }
-                }
+                Command::Interrupt => match interrupt(&session, &mut turn).await {
+                    Interrupted::Ended(events) => broken = Some(events),
+                    Interrupted::By(deadline) => interrupt_deadline = Some(deadline),
+                    Interrupted::Already => {}
+                },
                 Command::Respond { request_id, decision, answers, reply } => {
                     let _ = reply.send(respond(&session, &mut turn, &request_id,
                         decision.as_deref(), answers.as_ref()).await);
@@ -1198,18 +1247,16 @@ async fn run_turn(
             },
             () = &mut stopped, if !stop_seen => {
                 stop_seen = true;
-                if let Some(deadline) = interrupt(&session, &mut turn, &writer).await {
-                    interrupt_deadline = Some(deadline);
-                }
-                if turn.finished.is_some() {
-                    broken = true;
+                match interrupt(&session, &mut turn).await {
+                    Interrupted::Ended(events) => broken = Some(events),
+                    Interrupted::By(deadline) => interrupt_deadline = Some(deadline),
+                    Interrupted::Already => {}
                 }
             }
             () = wait(turn.flush_at) => writer.emit(turn.flush()),
             () = wait(interrupt_deadline) => {
-                broken = true;
-                writer.emit(turn.finish("failed",
-                    Some("Muse did not confirm interruption".into()), true, None));
+                broken = Some(turn.finish("failed",
+                    Some(INTERRUPT_TIMED_OUT.into()), true, None));
             }
         }
     }
@@ -1219,21 +1266,24 @@ async fn run_turn(
         .finished
         .take()
         .expect("the loop ends on a finished turn");
-    let broken = broken || finished.broken;
-    let session_event = session.status_event(
-        if broken { "error" } else { "ready" },
-        finished.detail.as_deref(),
-    );
-    let children = if broken {
-        turn.settle_observed(if finished.status == "interrupted" {
-            "interrupted"
-        } else {
-            "failed"
-        })
+    let failure_rows = std::mem::take(&mut turn.failure_rows);
+    let is_broken = broken.is_some();
+    let mut terminal = Vec::new();
+    if let Some(rows) = broken {
+        fail_host(
+            &providers,
+            &session,
+            &provider_session_id,
+            &mut turn,
+            finished.status,
+            finished.detail.as_deref(),
+            Some((&writer, rows)),
+        )
+        .await;
     } else {
-        Vec::new()
-    };
-    let mut terminal = vec![session_event];
+        terminal.push(session.status_event("ready", finished.detail.as_deref()));
+    }
+    terminal.extend(failure_rows);
     started.provider_thread = turn.shared.thread.clone();
     if stop_seen || run_settled(&engine, &started.run_id).await {
         writer.finish(terminal, Vec::new()).await;
@@ -1241,9 +1291,7 @@ async fn run_turn(
         terminal = finalize(&engine, &started, finished.status, terminal).await;
         writer.finish(terminal, checkpoint_effects(&started)).await;
     }
-    record(&providers, children).await;
-    if broken {
-        drop_session(&providers, &session, &provider_session_id).await;
+    if is_broken {
         session.close().await;
     } else {
         schedule_idle_stop(
@@ -1254,6 +1302,46 @@ async fn run_turn(
         );
         listen_idle(&providers, &session, turn).await;
     }
+}
+
+/// `failHost` under a turn, or a compaction Stop ended: the host's session is released, with what
+/// it still ran.
+async fn fail_host(
+    providers: &Arc<Providers>,
+    session: &Arc<MuseSession>,
+    provider_session_id: &str,
+    turn: &mut MuseTurn,
+    status: &str,
+    detail: Option<&str>,
+    rows: Option<(&Writer, Vec<Event>)>,
+) {
+    let engine = providers.engine();
+    let stopped = status == "interrupted";
+    let threads = vec![session.thread_id.clone()];
+    let released_at = now_iso();
+    let released =
+        super::released_work(engine, threads.clone(), provider_session_id, !stopped).await;
+    record(providers, vec![session.status_event("error", detail)]).await;
+    if let Some((writer, rows)) = rows {
+        writer.emit(rows);
+        writer.flush().await;
+    }
+    record(
+        providers,
+        turn.settle_observed(if stopped { "interrupted" } else { "failed" }),
+    )
+    .await;
+    drop_session(providers, session, provider_session_id).await;
+    if stopped {
+        // The adapter tells its end, then the release that follows.
+        for _ in 0..2 {
+            record(providers, vec![session.status_event("stopped", None)]).await;
+        }
+    } else {
+        let closed = vec![session.status_event("error", Some(super::failure::DEFAULT_MESSAGE))];
+        super::record_exit(engine, closed, threads, provider_session_id, DRIVER).await;
+    }
+    super::end_released(engine, released, released_at).await;
 }
 
 async fn drop_session(
@@ -1280,11 +1368,7 @@ async fn record(providers: &Providers, events: Vec<Event>) {
 
 /// Muse's children, and turns it starts by itself, keep reporting while no turn runs. Ends when
 /// the next turn starts, parking `turn` for it.
-async fn listen_idle(
-    providers: &Arc<Providers>,
-    session: &Arc<MuseSession>,
-    mut turn: MuseTurn,
-) {
+async fn listen_idle(providers: &Arc<Providers>, session: &Arc<MuseSession>, mut turn: MuseTurn) {
     let mut wanted = session.wanted.subscribe();
     let (commands_tx, mut commands) = mpsc::unbounded_channel();
     let mut inbound = session.inbound.lock().await;
@@ -1315,7 +1399,7 @@ async fn listen_idle(
                 }
                 Some(Inbound::Response { .. } | Inbound::CaughtUp(_)) => {}
                 Some(Inbound::Exited) | None => {
-                    break "Muse connection closed unexpectedly".to_owned();
+                    break HOST_CLOSED.to_owned();
                 }
             },
             Some(command) = commands.recv() => match command {
@@ -1340,10 +1424,11 @@ async fn listen_idle(
     }
     // `failHost` without a turn: the next one starts another host for this session.
     turn.shared.wake = None;
-    let mut events = vec![
-        turn.update_thread(json!({"status": "error"})),
-        session.status_event("error", Some(&failure)),
-    ];
+    let mut events = vec![session.status_event("error", Some(&failure))];
+    // A run that failed stopped hearing its provider.
+    if turn.shared.busy() || turn.provider_turn["status"] == "completed" {
+        events.push(turn.update_thread(json!({"status": "error"})));
+    }
     events.extend(turn.settle_observed("failed"));
     record_owned(providers, &turn, events).await;
     session.busy.store(false, Ordering::SeqCst);
@@ -1422,32 +1507,26 @@ async fn answer_for_user(
 /// `interruptTurn`: Muse interrupts a joined turn first, then this one; the turn ends when
 /// `turn/completed` arrives (a deadline later, the host is failed). A compaction cannot be
 /// interrupted: its host closes.
-async fn interrupt(
-    session: &MuseSession,
-    turn: &mut MuseTurn,
-    writer: &Writer,
-) -> Option<tokio::time::Instant> {
+async fn interrupt(session: &MuseSession, turn: &mut MuseTurn) -> Interrupted {
     if turn.interrupt_requested {
-        return None;
+        return Interrupted::Already;
     }
     turn.interrupt_requested = true;
     if turn.compact {
         session.client().shutdown(Duration::from_secs(10)).await;
-        writer.emit(turn.finish("interrupted", None, true, None));
-        return None;
+        return Interrupted::Ended(turn.finish("interrupted", None, true, None));
     }
-    for joined in turn.joined.clone() {
-        let _ = session
-            .request("turn/interrupt", json!({"turnId": joined}), None)
-            .await;
-    }
-    if let Err(error) = session
-        .request("turn/interrupt", json!({"turnId": turn.native_id}), None)
-        .await
-    {
-        eprintln!("muse: {}", error.message);
-    }
-    Some(tokio::time::Instant::now() + REQUEST_TIMEOUT)
+    let deadline = tokio::time::Instant::now() + INTERRUPT_TIMEOUT;
+    let asked = async {
+        for joined in turn.joined.iter().chain([&turn.native_id]) {
+            let params = json!({"turnId": joined});
+            if let Err(error) = session.request("turn/interrupt", params, None).await {
+                eprintln!("muse: {}", error.message);
+            }
+        }
+    };
+    let _ = tokio::time::timeout_at(deadline, asked).await;
+    Interrupted::By(deadline)
 }
 
 /// `respondToRuntimeRequest`.

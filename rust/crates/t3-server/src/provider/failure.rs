@@ -9,7 +9,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_MESSAGE: usize = 4_096;
 const MAX_CODE: usize = 128;
-const DEFAULT_MESSAGE: &str = "Provider turn failed.";
+pub const DEFAULT_MESSAGE: &str = "Provider turn failed.";
 const REQUEST_TOO_LARGE: &str = "This thread's request is too large for the provider (HTTP 413), so retrying fails the same way. Start a fresh session with /clear, or continue in a new thread.";
 
 /// ACP's reserved `auth_required` (-32000); the agent's own text is not shown.

@@ -2765,6 +2765,73 @@ pub fn decide_respond(
     })
 }
 
+/// `runtime-request.delivery.fail`: the answer stays recorded and the timeline says it may not have
+/// arrived, instead of a run spinning with no question.
+pub fn decide_delivery_fail(
+    connection: &Connection,
+    thread_id: &str,
+    request_id: &str,
+) -> Result<Plan, Refusal> {
+    let thread = super::mutations::load_thread(connection, thread_id)?;
+    let request = read_payload(
+        connection,
+        "orchestration_v2_projection_runtime_requests",
+        "runtime_request_id",
+        request_id,
+    )
+    .map_err(sql)?;
+    let node = request
+        .as_ref()
+        .and_then(|request| str_field(request, "nodeId"))
+        .map(|id| {
+            read_payload(
+                connection,
+                "orchestration_v2_projection_nodes",
+                "node_id",
+                id,
+            )
+        })
+        .transpose()
+        .map_err(sql)?
+        .flatten();
+    let Some(node) = node.filter(|_| thread["deletedAt"].is_null()) else {
+        return Ok(Plan::default());
+    };
+    let now = crate::time::now_iso();
+    let item = json!({
+        "id": format!("turn-item:runtime-request-delivery-failure:{request_id}"),
+        "threadId": thread_id,
+        "runId": node["runId"],
+        "nodeId": node["id"],
+        "providerThreadId": node["providerThreadId"],
+        "providerTurnId": node["providerTurnId"],
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": next_turn_item_ordinal(connection, thread_id)?,
+        "status": "failed",
+        "title": "Answer delivery not confirmed",
+        "startedAt": now,
+        "completedAt": now,
+        "updatedAt": now,
+        "type": "error",
+        "failure": {
+            "class": "transport_error",
+            "message": "T3 Code could not confirm that your answer reached the agent. If the run stays stuck, stop it and try again.",
+            "code": null,
+            "retryable": null,
+        },
+    });
+    Ok(Plan {
+        events: vec![
+            Event::new(thread_id, "turn-item.updated", &now, item)
+                .run(str_field(&node, "runId"))
+                .node(str_field(&node, "id"))
+                .instance(str_field(&thread, "providerInstanceId")),
+        ],
+        effects: Vec::new(),
+    })
+}
+
 fn request_turn_item(
     connection: &Connection,
     thread_id: &str,

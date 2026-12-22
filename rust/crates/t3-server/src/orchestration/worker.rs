@@ -1233,17 +1233,43 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         "provider-runtime.continue" => {
             super::restart::continue_restarted_run(&orchestrator, &effect.thread_id, payload).await
         }
-        "runtime-request.respond" => orchestrator
-            .providers
-            .respond(
-                str_field(payload, "providerSessionId").unwrap_or_default(),
-                str_field(payload, "requestId").unwrap_or_default(),
-                str_field(payload, "decision"),
-                str_field(payload, "feedback"),
-                payload.get("answers").and_then(Value::as_object),
-            )
-            .await
-            .map_err(|error| error.to_string()),
+        "runtime-request.respond" => {
+            let request_id = str_field(payload, "requestId").unwrap_or_default();
+            let answered = orchestrator
+                .providers
+                .respond(
+                    str_field(payload, "providerSessionId").unwrap_or_default(),
+                    request_id,
+                    str_field(payload, "decision"),
+                    str_field(payload, "feedback"),
+                    payload.get("answers").and_then(Value::as_object),
+                )
+                .await;
+            if answered.is_err() && !will_retry {
+                let (thread_id, request_id) = (effect.thread_id.clone(), request_id.to_owned());
+                let noted = orchestrator
+                    .engine
+                    .command(
+                        OwnedCommand {
+                            command_id: format!("{}:delivery-failed", effect.command_id),
+                            command_type: "runtime-request.delivery.fail".into(),
+                            thread_id: thread_id.clone(),
+                        },
+                        move |connection| {
+                            super::commands::decide_delivery_fail(
+                                connection,
+                                &thread_id,
+                                &request_id,
+                            )
+                        },
+                    )
+                    .await;
+                if let Err(error) = noted {
+                    eprintln!("orchestration: answer delivery failure not recorded: {error}");
+                }
+            }
+            answered.map_err(|error| error.to_string())
+        }
         "provider-turn.interrupt" => execute_interrupt(&orchestrator, &effect).await,
         "checkpoint.capture" => {
             super::checkpoints::execute_capture(
