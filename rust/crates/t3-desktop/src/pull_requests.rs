@@ -1768,9 +1768,7 @@ impl PullRequestsView {
         let projects: Vec<(String, String)> = self
             .session
             .read(cx)
-            .shell
-            .projects
-            .iter()
+            .own_projects()
             .map(|project| (project.id.clone(), project.title.clone()))
             .collect();
         let current = self

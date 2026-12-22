@@ -3331,7 +3331,9 @@ impl menu::HasSubmenus for IssuesView {
         let placeholder = match key {
             "labels" => "Search labels",
             "assignee" => "Search people",
-            "projects" if self.session.read(cx).shell.projects.len() > PROJECT_SEARCH_THRESHOLD => {
+            "projects"
+                if self.session.read(cx).own_projects().count() > PROJECT_SEARCH_THRESHOLD =>
+            {
                 "Search projects"
             }
             _ => return,
@@ -3365,11 +3367,8 @@ impl IssuesView {
 
     fn every_project_hidden(&self, cx: &App) -> bool {
         let hidden = self.hidden_here(cx);
-        let projects = &self.session.read(cx).shell.projects;
-        !projects.is_empty()
-            && projects
-                .iter()
-                .all(|project| hidden.contains(&project.id.clone()))
+        let mut projects = self.session.read(cx).own_projects().peekable();
+        projects.peek().is_some() && projects.all(|project| hidden.contains(&project.id.clone()))
     }
 
     fn toggle_hidden(&mut self, id: String, cx: &mut Context<Self>) {
@@ -4112,7 +4111,7 @@ impl IssuesView {
                 },
             ),
         ];
-        if !self.session.read(cx).shell.projects.is_empty() || !self.hidden.is_empty() {
+        if self.session.read(cx).own_projects().next().is_some() || !self.hidden.is_empty() {
             rows.push(self.projects_submenu(theme, focused, cx));
         }
         rows.push(menu::separator(theme).into_any_element());
@@ -4139,14 +4138,14 @@ impl IssuesView {
             |cx| {
                 let hidden = self.hidden_here(cx);
                 let session = self.session.read(cx);
-                let projects = &session.shell.projects;
-                let searchable = projects.len() > PROJECT_SEARCH_THRESHOLD;
+                let projects = session.own_projects();
+                let searchable = projects.clone().count() > PROJECT_SEARCH_THRESHOLD;
                 let needle = if searchable {
                     self.facet_query.read(cx).value().trim().to_lowercase()
                 } else {
                     String::new()
                 };
-                let every: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
+                let every: Vec<String> = projects.clone().map(|p| p.id.clone()).collect();
                 let mut rows = Vec::new();
                 if searchable {
                     rows.push(menu::search_field(&self.facet_query, focused, theme));
@@ -4186,7 +4185,6 @@ impl IssuesView {
                 );
                 rows.push(menu::separator(theme).into_any_element());
                 let visible: Vec<_> = projects
-                    .iter()
                     .filter(|project| project.title.to_lowercase().contains(&needle))
                     .collect();
                 if visible.is_empty() {

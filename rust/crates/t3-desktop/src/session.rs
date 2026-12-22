@@ -24,6 +24,7 @@ use t3_client::t3_protocol::common::{
     ApprovalDecision, ChatAttachment, CreationSource, InteractionMode, ModelSelection, ProjectId,
     RunId, RuntimeMode, ThreadId, new_id,
 };
+use t3_client::t3_protocol::errors::RpcError;
 use t3_client::t3_protocol::serde_util::Extra;
 use t3_client::t3_protocol::shell::{ServerKey, ThreadShell};
 use t3_client::t3_protocol::thread::{ThreadSnapshot, ThreadStreamItem, TurnItemBody};
@@ -203,6 +204,12 @@ pub struct Session {
 
 /// An empty state's Add project button: the workspace opens the palette's Add project view.
 pub struct OpenAddProject;
+
+/// Why a unary call failed, with the server's own error when it sent one.
+pub struct CallFailure {
+    pub message: String,
+    pub error: Option<RpcError>,
+}
 
 /// Opens settings on a page path (`/settings/...`), from the sidebar footer and the palette.
 pub struct OpenSettings(pub &'static str);
@@ -538,6 +545,56 @@ impl Session {
 
     pub fn start_draft(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
         self.begin_draft(project_id, None, cx);
+    }
+
+    /// A draft in a project just made on a machine, which may not be listed yet.
+    fn start_draft_on(&mut self, server: ServerKey, project: ProjectId, cx: &mut Context<Self>) {
+        self.set_current(server);
+        self.start_draft(project, cx);
+    }
+
+    /// Moves the open draft to a project, with all that is typed in it (`moveDraftToProject`).
+    pub fn move_draft(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+        if let Some((id, home)) = self.open_draft_home() {
+            self.open_draft(id, DraftHome { project, ..home }, cx);
+        }
+    }
+
+    /// The draft's machine picked by hand. "No project" may first have to be opened there.
+    pub fn move_draft_to(
+        &mut self,
+        server: ServerKey,
+        project: Option<ProjectId>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(project) = project {
+            self.move_draft(project, cx);
+            return;
+        }
+        let Some((draft, _)) = self.open_draft_home() else {
+            return;
+        };
+        let request = json!({});
+        self.rpc_on(
+            server,
+            "projects.ensureScratch",
+            request,
+            cx,
+            move |this, result, cx| match result {
+                Ok(value) => {
+                    let still = this.open_draft_home().is_some_and(|(id, _)| id == draft);
+                    if let Some(project) = value["projectId"].as_str().filter(|_| still) {
+                        this.set_current(server);
+                        this.move_draft(project.to_owned(), cx);
+                    }
+                }
+                Err(error) => crate::toast::show(
+                    crate::toast::Toast::new(crate::toast::Kind::Error, "Could not switch machine")
+                        .description(error),
+                    cx,
+                ),
+            },
+        );
     }
 
     /// A draft with something in it stays in the sidebar and a new one opens; an empty one of the
@@ -1201,7 +1258,7 @@ impl Session {
         if !leaving.contains(thread_id) {
             return;
         }
-        let grouped = self.thread_groups();
+        let grouped = self.lists_groups();
         let shelves =
             crate::thread_list::Shelves::of(&self.shell, "", crate::time::now_ms(), grouped);
         let toggled = grouped.then(|| crate::thread_groups::toggled(cx));
@@ -1665,22 +1722,48 @@ impl Session {
         self.host.is_some()
     }
 
+    /// A unary call to one machine, with the server's typed error when it answered with one.
+    pub fn call_on(
+        &self,
+        server: ServerKey,
+        method: &'static str,
+        payload: Value,
+    ) -> impl Future<Output = Result<Value, CallFailure>> + use<> {
+        let request = self.machine(server).client().cloned().map(|client| {
+            bridge::spawn(async move { client.call::<Value>(method, payload).await })
+        });
+        async move {
+            let message = match request {
+                None => "Not connected.".to_owned(),
+                Some(request) => match request.await {
+                    Some(Ok(value)) => return Ok(value),
+                    Some(Err(error)) => {
+                        return Err(CallFailure {
+                            message: error.to_string(),
+                            error: match error {
+                                CallError::Failed(error) => Some(*error),
+                                _ => None,
+                            },
+                        });
+                    }
+                    None => "The request was cancelled.".to_owned(),
+                },
+            };
+            Err(CallFailure {
+                message,
+                error: None,
+            })
+        }
+    }
+
     fn send_request(
         &self,
         server: ServerKey,
         method: &'static str,
         payload: Value,
     ) -> impl Future<Output = Result<Value, String>> + use<> {
-        let request = self.machine(server).client().cloned().map(|client| {
-            bridge::spawn(async move { client.call::<Value>(method, payload).await })
-        });
-        async move {
-            match request.ok_or("Not connected.")?.await {
-                Some(Ok(value)) => Ok(value),
-                Some(Err(error)) => Err(error.to_string()),
-                None => Err("The request was cancelled.".into()),
-            }
-        }
+        let answer = self.call_on(server, method, payload);
+        async move { answer.await.map_err(|failure| failure.message) }
     }
 
     /// A unary call to the current machine, whose answer comes back on the session.
@@ -1801,12 +1884,14 @@ impl Session {
 
     /// `addProjectForEnvironment`: a folder that is already a project opens it; else
     /// `project.create` (making the folder when it is missing) and a new thread in it.
-    pub fn add_project(&mut self, path: String, cx: &mut Context<Self>) {
+    pub fn add_project(&mut self, server: ServerKey, path: String, cx: &mut Context<Self>) {
         let existing = self
             .shell
             .projects
             .iter()
-            .find(|project| project.workspace_root.trim_end_matches('/') == path)
+            .find(|project| {
+                project.server == server && project.workspace_root.trim_end_matches('/') == path
+            })
             .map(|project| project.id.clone());
         if let Some(project) = existing {
             self.open_project(project, cx);
@@ -1822,12 +1907,13 @@ impl Session {
             "createWorkspaceRootIfMissing": true,
             "defaultModelSelection": null,
         });
-        self.rpc(
+        self.rpc_on(
+            server,
             "projects.mutate",
             payload,
             cx,
             move |this, result, cx| match result {
-                Ok(_) => this.start_draft(ProjectId::from(project_id), cx),
+                Ok(_) => this.start_draft_on(server, project_id, cx),
                 Err(error) => crate::toast::show(
                     crate::toast::Toast::new(crate::toast::Kind::Error, "Failed to add project")
                         .description(error),
@@ -1992,7 +2078,12 @@ impl Session {
         self.shell
             .projects
             .iter()
-            .filter(|project| !self.machine(project.server).is_scratch_project(project))
+            .filter(|project| !self.is_scratch(project))
+    }
+
+    /// The "No project" project of its machine.
+    pub fn is_scratch(&self, project: &t3_client::t3_protocol::shell::ProjectShell) -> bool {
+        self.machine(project.server).is_scratch_project(project)
     }
 
     /// `useScratchProject`: `projects.ensureScratch` finds or creates the "No project" project,
@@ -2024,12 +2115,14 @@ impl Session {
     /// commit; then a new thread opens in it.
     pub fn create_new_project(
         &mut self,
+        server: ServerKey,
         name: String,
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
     ) {
         let payload = json!({ "name": name });
-        self.rpc(
+        self.rpc_on(
+            server,
             "projects.createNew",
             payload,
             cx,
@@ -2067,7 +2160,7 @@ impl Session {
                 };
                 crate::toast::show(toast, cx);
                 if let Some(project) = value["projectId"].as_str() {
-                    this.start_draft(ProjectId::from(project.to_owned()), cx);
+                    this.start_draft_on(server, project.to_owned(), cx);
                 }
                 on_done(this, true, cx);
             },

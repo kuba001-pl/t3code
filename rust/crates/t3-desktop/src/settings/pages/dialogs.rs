@@ -34,6 +34,7 @@ pub fn render(
             Some(super::scheduled_deliveries::render(view, theme, window, cx))
         }
         "add-environment" => Some(super::environments::add_dialog(view, theme, window, cx)),
+        "link-environments" => super::links::dialog(view, theme, window, cx),
         "rename-environment" => Some(super::environments::rename_dialog(view, theme, window, cx)),
         _ => None,
     }

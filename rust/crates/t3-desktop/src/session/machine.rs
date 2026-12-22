@@ -224,6 +224,12 @@ impl Machine {
             == Some(&Value::Bool(true))
     }
 
+    /// `offersLinkedEnvironments`.
+    pub fn offers_linked_environments(&self) -> bool {
+        let policy = &self.server_config["managedPolicy"]["limits"]["linkedEnvironments"];
+        self.supports("peerLinks") && *policy != Value::Bool(false)
+    }
+
     /// The server's Thread groups setting (Settings → Labs).
     pub fn thread_groups(&self) -> bool {
         self.server_settings["threadGroupsEnabled"] == Value::Bool(true)
@@ -350,7 +356,7 @@ impl Session {
     }
 
     /// The projects on the current machine.
-    pub fn machine_projects(&self) -> impl Iterator<Item = &ProjectShell> {
+    pub fn own_projects(&self) -> impl Iterator<Item = &ProjectShell> + Clone {
         let projects = self.shell.projects.iter();
         projects.filter(|project| project.server == self.current)
     }
@@ -369,6 +375,11 @@ impl Session {
         let mut machines: Vec<&Machine> = self.machines.iter().map(Rc::as_ref).collect();
         machines.sort_by_key(|machine| !machine.saved.pinned);
         machines
+    }
+
+    /// Whether any machine has Thread groups on, so the lists show the groups of its threads.
+    pub fn lists_groups(&self) -> bool {
+        self.machines.iter().any(|machine| machine.thread_groups())
     }
 
     pub fn has_several_machines(&self) -> bool {
@@ -697,12 +708,29 @@ impl Session {
             Selection::Draft { project, .. } => self.server_of_project(project),
             Selection::None => None,
         };
-        if let Some(key) = key
-            && key != self.current
-        {
+        if let Some(key) = key {
+            self.set_current(key);
+        }
+    }
+
+    pub(super) fn set_current(&mut self, key: ServerKey) {
+        if key != self.current {
             self.current = key;
             self.config_version += 1;
         }
+    }
+
+    /// The machines a project can be added on, pinned ones first, then this computer
+    /// (`addProjectEnvironmentOptions`).
+    pub fn connected_machines(&self) -> Vec<&Machine> {
+        let primary = self.primary().key;
+        let mut machines = self.listed_machines();
+        machines.retain(|machine| machine.is_connected());
+        machines.sort_by_cached_key(|machine| {
+            let label = machine.saved.label.to_lowercase();
+            (!machine.saved.pinned, machine.key != primary, label)
+        });
+        machines
     }
 
     fn server_of_thread(&self, id: &ThreadId) -> Option<ServerKey> {

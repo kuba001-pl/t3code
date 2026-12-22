@@ -305,7 +305,7 @@ pub fn sidebar_items(
         .detail(shortcut("thread.regenerateTitle", "")),
     );
     let mut organize = Vec::new();
-    if session.thread_groups() {
+    if session.machine(thread.server).thread_groups() {
         let grouped = crate::thread_list::group(thread).is_some();
         organize.push(Item::new(
             act("group", Entry::Act(ThreadAct::Group)),

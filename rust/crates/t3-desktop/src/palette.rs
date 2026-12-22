@@ -13,12 +13,13 @@ use gpui_kit::{
 };
 use serde_json::Value;
 use t3_client::t3_protocol::common::{ProjectId, ThreadId};
-use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
+use t3_client::t3_protocol::shell::{ServerKey, ThreadShell, ThreadStatus};
 
 use crate::add_project::{self, Entry};
 use crate::copy_reference::CopyTarget;
 use crate::project_icon::project_icon;
 use crate::right_panel::Surface;
+use crate::session::machine::Machine;
 use crate::session::{OpenProjectSettings, OpenUsage, Page, Selection, Session};
 use crate::theme::{AppearanceMode, RADIUS, RADIUS_2XL, Theme};
 use crate::thread_menu::ThreadAct;
@@ -34,7 +35,15 @@ const SECONDARY_LIMIT: usize = 3;
 const DIALOG_MAX_HEIGHT: f32 = 420.;
 /// The environment's `projectEnvironmentLocationById` label: this client's one connection is
 /// its primary environment.
-const LOCATION: &str = "Local";
+/// Where a machine is, as the palette says it (`projectEnvironmentLocationById`): this computer
+/// has no icon.
+fn location(session: &Session, server: ServerKey) -> (Option<&'static str>, String) {
+    if server == session.primary().key {
+        return (None, "Local".into());
+    }
+    let machine = session.machine(server);
+    (Some(machine.icon()), machine.saved.label.clone())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -46,6 +55,8 @@ enum View {
     AutoSettle,
     Copy,
     Group,
+    /// Which machine a project is added on, asked when there are several.
+    AddMachine,
     /// Add project: its sources, the new-project name, and folder browsing.
     AddProject,
     NewProject,
@@ -67,6 +78,10 @@ enum Act {
     ProjectSettings(ProjectId),
     /// An action on the open thread (`useCommandPaletteThreadActions`).
     OnThread(ThreadId, ThreadAct),
+    /// Adds a project, once its machine is known.
+    AddProject,
+    /// The machine a project is added on.
+    On(ServerKey),
     /// Local folder: browse from `addProjectBaseDirectory`.
     BrowseLocal,
     BrowseUp,
@@ -96,6 +111,7 @@ enum Detail {
     Thread {
         project: Option<ProjectId>,
         project_title: Option<String>,
+        server: ServerKey,
         branch: Option<String>,
         worktree: bool,
         provider: String,
@@ -104,8 +120,11 @@ enum Detail {
     /// `ProjectLocationDescription`, below the title.
     Location {
         current: bool,
+        server: ServerKey,
         root: String,
     },
+    /// The machines of a project on several, below the title.
+    Machines(String),
     /// `Current` at the row's end (the appearance in use).
     Current,
     /// A muted description after the title (`item.description` shown inline), or below it
@@ -169,6 +188,8 @@ pub struct Palette {
     /// The views under this one and their queries, given back on Back.
     stack: Vec<(View, String)>,
     browse: BrowseState,
+    /// The machine picked for a project to add.
+    on: Option<ServerKey>,
     /// What Copy thread copies, as the workspace was when the palette opened.
     copy: Option<CopyTarget>,
     /// A new project is being created; Enter waits for it.
@@ -223,6 +244,7 @@ impl Palette {
             view: View::Root,
             stack: Vec::new(),
             browse: BrowseState::default(),
+            on: None,
             creating: false,
             highlight: None,
             highlight_cleared: false,
@@ -312,7 +334,9 @@ impl Palette {
         {
             return;
         }
-        let Some(client) = self.session.read(cx).client().cloned() else {
+        let session = self.session.read(cx);
+        let machine = session.machine(self.adding_on(session));
+        let Some(client) = machine.client().cloned() else {
             return;
         };
         self.browse.pending = Some(directory.clone());
@@ -410,8 +434,9 @@ impl Palette {
             .as_ref()
             .map(|(directory, absolute, _)| (directory.as_str(), absolute.as_str()));
         let path = add_project::resolve(&query, listed);
+        let server = self.adding_on(self.session.read(cx));
         self.session
-            .update(cx, |session, cx| session.add_project(path, cx));
+            .update(cx, |session, cx| session.add_project(server, path, cx));
         cx.emit(PaletteEvent::Close {
             focus_composer: true,
         });
@@ -426,8 +451,9 @@ impl Palette {
         self.creating = true;
         cx.notify();
         let palette = cx.entity().downgrade();
+        let server = self.adding_on(self.session.read(cx));
         self.session.update(cx, |session, cx| {
-            session.create_new_project(name, cx, move |_, created, cx| {
+            session.create_new_project(server, name, cx, move |_, created, cx| {
                 let _ = palette.update(cx, |palette, cx| {
                     palette.creating = false;
                     if created {
@@ -453,11 +479,60 @@ impl Palette {
 
     /// Opens on the Add project sources (the empty states' Add project buttons).
     pub fn open_add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view != View::AddProject {
+        if !matches!(self.view, View::AddProject | View::AddMachine) {
             self.stack.clear();
             self.show(View::Root, String::new(), window, cx);
-            self.set_view(View::AddProject, window, cx);
+            self.add_project(window, cx);
         }
+    }
+
+    /// `resolveAddProjectEntry`: asks for the machine when there are several.
+    fn add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on = None;
+        match self.session.read(cx).connected_machines().len() {
+            0 => cx.emit(PaletteEvent::OpenSettings("/settings/connections")),
+            1 => self.set_view(View::AddProject, window, cx),
+            _ => self.set_view(View::AddMachine, window, cx),
+        }
+    }
+
+    /// The machine a project is added on: the one picked, else this computer.
+    fn adding_on(&self, session: &Session) -> ServerKey {
+        let machines = session.connected_machines();
+        let primary = session.primary().key;
+        self.on
+            .or_else(|| (machines.iter()).find_map(|m| (m.key == primary).then_some(primary)))
+            .or_else(|| machines.first().map(|machine| machine.key))
+            .unwrap_or(session.key)
+    }
+
+    fn machine_items(&self, session: &Session, prefix: &str) -> Vec<Item> {
+        let primary = session.primary().key;
+        let machines = session.connected_machines().into_iter();
+        let machines = machines
+            .filter(|machine| prefix != "new-project" || machine.new_projects_root.is_some());
+        machines
+            .map(|machine| {
+                let label = machine.saved.label.as_str();
+                let about = if machine.key == primary {
+                    "This device"
+                } else {
+                    machine.environment_id().unwrap_or_default()
+                };
+                let mut item = plain_item(
+                    &format!("{prefix}:environment:{}", machine.key),
+                    machine.icon(),
+                    label,
+                    &[label, about],
+                    Some(about),
+                    Act::On(machine.key),
+                );
+                if prefix == "new-project" && machine.key == self.adding_on(session) {
+                    item.detail = Detail::Checked;
+                }
+                item
+            })
+            .collect()
     }
 
     /// Automation: types into the search field.
@@ -473,9 +548,10 @@ impl Palette {
 
     /// The Add project sources (`buildAddProjectSourceGroups`). Git URL and the source-control
     /// hosts need `sourceControl.cloneRepository`, which the Rust server doesn't have.
-    fn source_items(session: &Session) -> Vec<Item> {
+    fn source_items(&self, session: &Session) -> Vec<Item> {
         let mut items = Vec::new();
-        if session.new_projects_root.is_some() {
+        let machine = session.machine(self.adding_on(session));
+        if machine.new_projects_root.is_some() {
             items.push(plain_item(
                 "add-project:new",
                 "folder-git-2",
@@ -532,35 +608,52 @@ impl Palette {
         session: &Session,
         prefix: &str,
         current: Option<&ProjectId>,
+        cx: &App,
     ) -> Vec<Item> {
-        session
-            .shell
-            .projects
+        let open = current.and_then(|id| session.shell.projects.iter().find(|p| p.id == *id));
+        crate::project_groups::groups(session, cx)
             .iter()
-            .map(|project| Item {
-                key: format!("{prefix}:{}", project.id),
-                icon: ItemIcon::Project(project.id.clone()),
-                title: project.title.clone().into(),
-                bold: None,
-                terms: vec![
-                    project.title.clone(),
-                    project.workspace_root.clone(),
-                    LOCATION.to_owned(),
-                ],
-                detail: Detail::Location {
-                    current: current == Some(&project.id),
-                    root: project.workspace_root.clone(),
-                },
-                timestamp: None,
-                shortcut: None,
-                submenu: false,
-                secondary: false,
-                disabled: false,
-                act: if prefix == "project" {
-                    Act::Project(project.id.clone())
+            .map(|group| {
+                let project = group.target(open);
+                let label = |server| location(session, server).1;
+                let mut places: Vec<String> = Vec::new();
+                for member in &group.members {
+                    let place = label(member.server);
+                    if !places.contains(&place) {
+                        places.push(place);
+                    }
+                }
+                let paths = group.members.iter().flat_map(|member| {
+                    let place = label(member.server);
+                    [member.title.clone(), member.workspace_root.clone(), place]
+                });
+                let detail = if prefix == "project" && group.members.len() > 1 {
+                    Detail::Machines(places.join(" · "))
                 } else {
-                    Act::NewThread(project.id.clone())
-                },
+                    Detail::Location {
+                        current: current.is_some_and(|id| group.contains(id)),
+                        server: project.server,
+                        root: project.workspace_root.clone(),
+                    }
+                };
+                Item {
+                    key: format!("{prefix}:{}", project.id),
+                    icon: ItemIcon::Project(project.id.clone()),
+                    title: group.label.clone().into(),
+                    bold: None,
+                    terms: paths.collect(),
+                    detail,
+                    timestamp: None,
+                    shortcut: None,
+                    submenu: false,
+                    secondary: false,
+                    disabled: false,
+                    act: if prefix == "project" {
+                        Act::Project(project.id.clone())
+                    } else {
+                        Act::NewThread(project.id.clone())
+                    },
+                }
             })
             .collect()
     }
@@ -574,14 +667,14 @@ impl Palette {
         cx: &App,
     ) -> Vec<Item> {
         let mut items: Vec<Item> = self
-            .project_items(session, "new-thread-in", current)
+            .project_items(session, "new-thread-in", current, cx)
             .into_iter()
             .filter(|item| match &item.act {
                 Act::NewThread(id) => !session
                     .shell
                     .projects
                     .iter()
-                    .any(|project| &project.id == id && session.is_scratch_project(project)),
+                    .any(|project| &project.id == id && session.is_scratch(project)),
                 _ => true,
             })
             .collect();
@@ -591,7 +684,7 @@ impl Palette {
                     .shell
                     .projects
                     .iter()
-                    .any(|project| &project.id == id && session.is_scratch_project(project))
+                    .any(|project| &project.id == id && session.is_scratch(project))
             });
             let at = if scratch_current {
                 0
@@ -732,7 +825,8 @@ impl Palette {
             ));
         }
         items.extend(self.thread_action_items(session, cx));
-        if session.new_projects_root.is_some() {
+        let makes_projects = |machine: &&Machine| machine.new_projects_root.is_some();
+        if session.connected_machines().iter().any(makes_projects) {
             items.push(plain_item(
                 "action:new-project",
                 "folder-git-2",
@@ -767,7 +861,7 @@ impl Palette {
                 "environment",
             ],
             None,
-            Act::Open(View::AddProject),
+            Act::AddProject,
         ));
         items.push(Item {
             key: "action:change-appearance".into(),
@@ -1068,7 +1162,7 @@ impl Palette {
                 ..item("snooze", "clock", "Snooze".into(), ThreadAct::Wake)
             });
         }
-        if session.thread_groups() {
+        if session.machine(thread.server).thread_groups() {
             items.push(if joinable_groups(session, thread).is_empty() {
                 Item {
                     title: format!("{}…", group_label(thread)).into(),
@@ -1384,6 +1478,7 @@ impl Palette {
                     detail: Detail::Thread {
                         project: project.map(|project| project.id.clone()),
                         project_title: project.map(|project| project.title.clone()),
+                        server: thread.server,
                         branch: thread.branch.clone(),
                         worktree: thread
                             .worktree_path
@@ -1428,21 +1523,29 @@ impl Palette {
         }
         match self.view {
             View::NewProject => {
+                let machines = self.machine_items(session, "new-project");
+                let several = (machines.len() > 1).then_some(Group {
+                    label: "Environments",
+                    items: machines,
+                });
                 return (
-                    vec![Group {
-                        label: "",
-                        items: vec![Item {
-                            submenu: true,
-                            ..plain_item(
-                                "new-project:existing",
-                                "folder-plus",
-                                "Add existing project",
-                                &[],
-                                Some("Open a folder or clone a repository"),
-                                Act::ExistingProject,
-                            )
-                        }],
-                    }],
+                    several
+                        .into_iter()
+                        .chain([Group {
+                            label: "",
+                            items: vec![Item {
+                                submenu: true,
+                                ..plain_item(
+                                    "new-project:existing",
+                                    "folder-plus",
+                                    "Add existing project",
+                                    &[],
+                                    Some("Open a folder or clone a repository"),
+                                    Act::ExistingProject,
+                                )
+                            }],
+                        }])
+                        .collect(),
                     false,
                 );
             }
@@ -1450,7 +1553,7 @@ impl Palette {
                 return (
                     vec![Group {
                         label: "Sources",
-                        items: Self::source_items(session),
+                        items: self.source_items(session),
                     }],
                     false,
                 );
@@ -1512,9 +1615,13 @@ impl Palette {
                 label: group_title,
                 items: self.thread_submenu_items(View::Group, session, cx),
             }],
+            View::AddMachine => vec![Group {
+                label: "Environments",
+                items: self.machine_items(session, "add-project"),
+            }],
             View::AddProject => vec![Group {
                 label: "Sources",
-                items: Self::source_items(session),
+                items: self.source_items(session),
             }],
             View::NewProject | View::Browse => Vec::new(),
         };
@@ -1537,7 +1644,7 @@ impl Palette {
             for (parent, children) in [
                 (
                     "New thread in...",
-                    self.project_items(session, "new-thread-in", None),
+                    self.project_items(session, "new-thread-in", None, cx),
                 ),
                 ("Change appearance", Self::appearance_items(cx)),
                 (
@@ -1588,7 +1695,7 @@ impl Palette {
             });
             searchable.push(Group {
                 label: "Projects",
-                items: self.project_items(session, "project", None),
+                items: self.project_items(session, "project", None, cx),
             });
             // `useCommandPaletteSettingsItems`: every setting, under "Settings".
             searchable.push(Group {
@@ -1671,8 +1778,22 @@ impl Palette {
                 self.set_view(view, window, cx);
                 return;
             }
+            Act::AddProject => {
+                self.add_project(window, cx);
+                return;
+            }
+            Act::On(server) => {
+                self.on = Some(server);
+                if self.view == View::AddMachine {
+                    self.set_view(View::AddProject, window, cx);
+                }
+                cx.notify();
+                return;
+            }
             Act::BrowseLocal => {
-                let base = self.session.read(cx).add_project_base_directory.clone();
+                let session = self.session.read(cx);
+                let machine = session.machine(self.adding_on(session));
+                let base = machine.add_project_base_directory.clone();
                 self.push_view(
                     View::Browse,
                     add_project::initial_query(base.as_deref()),
@@ -1698,7 +1819,7 @@ impl Palette {
             Act::ExistingProject => {
                 self.back(window, cx);
                 if self.view != View::AddProject {
-                    self.set_view(View::AddProject, window, cx);
+                    self.add_project(window, cx);
                 }
                 return;
             }
@@ -2137,6 +2258,7 @@ impl Palette {
             Detail::Thread {
                 project,
                 project_title,
+                server,
                 branch,
                 worktree,
                 provider,
@@ -2162,7 +2284,7 @@ impl Palette {
                                 .child(div().min_w_0().truncate().child(title))
                                 .child(meta_dot(theme))
                         })
-                        .child(div().flex_none().child(LOCATION))
+                        .child(div().flex_none().child(location(session, *server).1))
                         .into_any_element(),
                 );
                 if let Some(branch) = branch.clone() {
@@ -2264,8 +2386,20 @@ impl Palette {
                 .into_any_element(),
             None => item.title.clone().into_any_element(),
         };
+        let place = match &item.detail {
+            Detail::Location { server, .. } => location(self.session.read(cx), *server),
+            _ => Default::default(),
+        };
         let below = match &item.detail {
-            Detail::Location { current, root } => Some(
+            Detail::Machines(places) => Some(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .line_height(px(16.))
+                    .text_color(meta)
+                    .child(places.clone()),
+            ),
+            Detail::Location { current, root, .. } => Some(
                 div()
                     .flex()
                     .min_w_0()
@@ -2278,7 +2412,8 @@ impl Palette {
                         row.child(div().flex_none().child("Current"))
                             .child(meta_dot(theme))
                     })
-                    .child(div().flex_none().child(LOCATION))
+                    .children(place.0.map(|name| icon(name, px(12.), meta)))
+                    .child(div().flex_none().child(place.1))
                     .child(meta_dot(theme))
                     .child(div().flex_1().min_w_0().truncate().child(root.clone())),
             ),
@@ -2650,17 +2785,24 @@ impl Render for Palette {
         // `NewProjectSummary`.
         let summary = (self.view == View::NewProject).then(|| {
             let session = self.session.read(cx);
-            let root = session.new_projects_root.clone().unwrap_or_default();
+            let machine = session.machine(self.adding_on(session));
+            let root = machine.new_projects_root.clone().unwrap_or_default();
+            let several = self.machine_items(session, "new-project").len() > 1;
+            let on = if several {
+                format!(" on {}", machine.saved.label)
+            } else {
+                String::new()
+            };
             let name = self.query(cx).trim().to_owned();
             let (title, description) = if name.is_empty() {
-                ("New project".to_owned(), format!("Goes in {root}"))
+                ("New project".to_owned(), format!("Goes in {root}{on}"))
             } else {
                 let path = format!(
                     "{}/{}",
                     root.trim_end_matches('/'),
                     add_project::folder_name(&name)
                 );
-                (name, format!("Creates {path}"))
+                (name, format!("Creates {path}{on}"))
             };
             div().flex_none().p_2().pb_0().child(
                 div()

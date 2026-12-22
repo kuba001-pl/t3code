@@ -1041,7 +1041,7 @@ impl Workspace {
     /// Opens settings on `path` (or moves the open modal there).
     pub fn open_settings(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         use crate::settings::{Page, SettingsEvent, SettingsView};
-        if self.session.read(cx).client().is_none() {
+        if self.session.read(cx).machines.is_empty() {
             return;
         }
         let page = Page::from_path(path).unwrap_or(Page::General);
@@ -1165,7 +1165,7 @@ impl Workspace {
             self.close_palette(false, window, cx);
             return;
         }
-        if self.session.read(cx).client().is_none() {
+        if self.session.read(cx).machines.is_empty() {
             return;
         }
         self.palette_return = window.focused(cx);
@@ -1444,8 +1444,12 @@ impl Workspace {
             .shell
             .projects
             .iter()
-            .any(|project| session.is_scratch_project(project));
-        let groups = session.pickable_projects().count() + usize::from(has_scratch);
+            .any(|project| session.is_scratch(project));
+        let groups = crate::project_groups::groups(session, cx);
+        let groups = (groups.iter())
+            .filter(|group| !session.is_scratch(group.representative))
+            .count()
+            + usize::from(has_scratch);
         if shift || groups <= 1 {
             if session.current_project(cx).is_some() {
                 self.new_local_thread(window, cx);

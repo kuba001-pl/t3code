@@ -2,6 +2,8 @@
 //! `BranchToolbarBranchSelector.tsx`, `BranchPicker.tsx`): where the thread runs (the current
 //! checkout or a new worktree), the ref picker, and the permission mode.
 
+mod run_on;
+
 use std::future::Future;
 
 use gpui_kit::component::Sizable as _;
@@ -18,6 +20,7 @@ use t3_client::StreamEvent;
 use t3_client::t3_protocol::commands::WorkspaceStrategy;
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::serde_util::Extra;
+use t3_client::t3_protocol::shell::ServerKey;
 
 use crate::bridge::{self, Pump};
 use crate::composer::Composer;
@@ -188,6 +191,9 @@ const CONTROL_CHROME: f32 = 2. + 14. + 12. + 6.;
 
 pub struct BranchToolbar {
     session: Entity<Session>,
+    /// The machine the open thread or draft is on.
+    server: ServerKey,
+    run_on: run_on::RunOn,
     /// The strip's last laid-out width: `@xl/composer-surface` (36rem) pushes the branch right.
     strip_width: std::rc::Rc<std::cell::Cell<f32>>,
     /// The labels are hidden (`data-compact`), kept for the expand hysteresis.
@@ -261,6 +267,8 @@ impl BranchToolbar {
             }),
         ];
         let mut this = Self {
+            server: session.read(cx).key,
+            run_on: run_on::RunOn::default(),
             session,
             strip_width: std::rc::Rc::new(std::cell::Cell::new(f32::MAX)),
             compact: false,
@@ -310,11 +318,19 @@ impl BranchToolbar {
             _ => (None, None),
         };
         let surface = session.surface_thread_id();
-        if cwd == self.cwd && thread == self.thread && surface == self.surface {
+        let server = session.key;
+        if server == self.server
+            && cwd == self.cwd
+            && thread == self.thread
+            && surface == self.surface
+        {
             self.take_seed(cx);
             self.follow_thread(cx);
             return;
         }
+        // A draft moved to another project or machine still starts the kind of checkout picked.
+        let moved = thread.is_none() && surface.is_some() && surface == self.surface;
+        self.server = server;
         self.cwd = cwd;
         self.thread = thread;
         self.surface = surface;
@@ -322,16 +338,18 @@ impl BranchToolbar {
         self.status_cwd = None;
         self.status_stream = None;
         self.picked = None;
-        self.new_worktree = false;
+        self.new_worktree &= moved;
         self.chosen = None;
         self.worktree_path = None;
-        self.start_from_origin = false;
+        self.start_from_origin &= moved;
         self.switching = None;
         self.refs = RefList::default();
         self.refs_task = None;
-        self.menu_open = false;
-        self.picker_open = false;
-        self.close_permissions(cx);
+        self.run_on.close();
+        self.close_menus(cx);
+        if self.new_worktree {
+            self.load_refs(cx);
+        }
         self.take_seed(cx);
         self.follow_thread(cx);
         self.follow_status(cx);
@@ -662,7 +680,15 @@ impl BranchToolbar {
         cx.notify();
     }
 
+    /// Closes every menu but the machine one, which opens instead.
+    fn close_menus(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        self.picker_open = false;
+        self.close_permissions(cx);
+    }
+
     pub fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_on.close();
         self.menu_open = !self.menu_open;
         self.picker_open = false;
         self.close_permissions(cx);
@@ -675,6 +701,7 @@ impl BranchToolbar {
 
     pub fn toggle_picker(&mut self, in_card: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.menu_open = false;
+        self.run_on.close();
         self.picker_in_card = in_card;
         self.close_permissions(cx);
         self.picker_open = !self.picker_open;
@@ -690,8 +717,8 @@ impl BranchToolbar {
     }
 
     pub fn toggle_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu_open = false;
-        self.picker_open = false;
+        self.close_menus(cx);
+        self.run_on.close();
         let provider = self.provider(cx);
         self.permissions
             .update(cx, |menu, cx| menu.toggle(provider, window, cx));
@@ -1614,6 +1641,9 @@ impl Render for BranchToolbar {
         // and comes back only with 16px to spare.
         let label_width = |label: &str| f32::from(crate::ui::text_width(label, px(12.), window));
         let mut needed = Vec::new();
+        if let Some((label, ..)) = self.run_on_label(cx) {
+            needed.push(label_width(&label));
+        }
         if offers_workspaces {
             needed.push(label_width(workspace_label));
         }
@@ -1718,6 +1748,10 @@ impl Render for BranchToolbar {
                 )
                 .with_priority(1)
             }));
+        let run_on = self.run_on_control(compact, &theme, cx);
+        // `Separator`: `h-3.5 mx-0.5`.
+        let divider = (run_on.is_some() && offers_workspaces)
+            .then(|| div().mx(px(2.)).h(px(14.)).w(px(1.)).bg(theme.border));
         let wide = self.strip_width.get() >= XL_SURFACE;
         let measured = self.strip_width.clone();
         let toolbar = cx.entity().downgrade();
@@ -1746,6 +1780,8 @@ impl Render for BranchToolbar {
                 .absolute()
                 .size_full(),
             )
+            .children(run_on)
+            .children(divider)
             .when(offers_workspaces, |strip| strip.child(workspace))
             .when(wide, |strip| strip.child(div().flex_1()))
             .children(pr_badge)

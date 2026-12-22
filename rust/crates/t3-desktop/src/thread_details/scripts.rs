@@ -477,8 +477,10 @@ impl Session {
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
     ) {
-        let patch = if self.supports("projectSettingsOverrides") {
-            let mut own = self.server_settings["projectSettingsOverrides"][project].clone();
+        let server = self.machine_of_project(project).key;
+        let machine = self.machine(server);
+        let patch = if machine.supports("projectSettingsOverrides") {
+            let mut own = machine.server_settings["projectSettingsOverrides"][project].clone();
             if !own.is_object() {
                 own = json!({});
             }
@@ -487,7 +489,8 @@ impl Session {
         } else {
             json!({"projectScriptOverrides": {project: scripts}})
         };
-        self.rpc(
+        self.rpc_on(
+            server,
             "server.updateSettings",
             json!({ "patch": patch }),
             cx,
@@ -495,7 +498,7 @@ impl Session {
                 let result = result.map(|settings| {
                     // The reply is the whole settings; the config stream repeats it.
                     if settings.is_object() {
-                        session.server_settings = settings;
+                        session.machine_mut(server).server_settings = settings;
                     }
                 });
                 on_done(session, result, cx);

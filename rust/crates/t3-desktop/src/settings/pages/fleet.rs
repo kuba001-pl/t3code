@@ -68,7 +68,9 @@ pub enum NodeKind {
         mintable: bool,
     },
     /// Seen only as another machine's link target; `address` is where the first one reaches it.
-    Target { address: Option<String> },
+    Target {
+        address: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -300,9 +302,7 @@ impl Graph {
         }
         match target {
             None => Some(LinkAction::Single(None)),
-            Some(target) => {
-                (self.offer(source, target)).map(|_| LinkAction::Single(Some(target)))
-            }
+            Some(target) => (self.offer(source, target)).map(|_| LinkAction::Single(Some(target))),
         }
     }
 
@@ -315,6 +315,12 @@ impl Graph {
     }
 
     /// Whether the edge's line is drawn as the other half of its two-way link.
+    /// The id of the edge the map draws for a link: a two-way pair is one line.
+    pub fn drawn(&self, edge: usize) -> &str {
+        let back = self.reverse.get(&edge).copied();
+        &self.edges[back.map_or(edge, |back| back.min(edge))].id
+    }
+
     pub fn is_drawn_by_reverse(&self, edge: usize) -> bool {
         (self.reverse.get(&edge)).is_some_and(|back| *back < edge)
     }
@@ -342,8 +348,7 @@ impl Graph {
     /// `fleetNeighborhood`: what the focused nodes or edge touch, one hop only, and the routes to
     /// the machines that hold those links.
     pub fn neighborhood(&self, focus: &str) -> (HashSet<usize>, HashSet<usize>) {
-        let (mut nodes, mut edges, mut sources) =
-            (HashSet::new(), HashSet::new(), HashSet::new());
+        let (mut nodes, mut edges, mut sources) = (HashSet::new(), HashSet::new(), HashSet::new());
         let node = self.node(focus);
         let edge = self.edges.iter().position(|edge| edge.id == focus);
         for (index, item) in self.edges.iter().enumerate() {
@@ -512,7 +517,10 @@ pub struct Badge {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Wire {
-    Route { path: Path, pill: Rect },
+    Route {
+        path: Path,
+        pill: Rect,
+    },
     /// Arrowheads point right, with their tips here; a two-way link has one at each end.
     Link {
         path: Path,
@@ -828,9 +836,8 @@ impl Layout {
         let mut between_lanes: Vec<Vec<usize>> = Vec::new();
         let lane_of: HashMap<usize, usize> = (between.iter())
             .map(|link| {
-                let clash = |a: &usize, b: &usize| {
-                    span(*a).0.max(span(*b).0) < span(*a).1.min(span(*b).1)
-                };
+                let clash =
+                    |a: &usize, b: &usize| span(*a).0.max(span(*b).0) < span(*a).1.min(span(*b).1);
                 (*link, first_free(&mut between_lanes, *link, clash))
             })
             .collect();
@@ -894,8 +901,14 @@ impl Layout {
             let total = |heights: Vec<f32>, gap: f32| {
                 heights.iter().map(|height| height + gap).sum::<f32>() - gap
             };
-            let cards = total(row_hosts.iter().map(|host| place(*host)).collect(), GROUP_GAP);
-            let bay = total(row_items.iter().map(|item| item_height(item)).collect(), BAY_GAP);
+            let cards = total(
+                row_hosts.iter().map(|host| place(*host)).collect(),
+                GROUP_GAP,
+            );
+            let bay = total(
+                row_items.iter().map(|item| item_height(item)).collect(),
+                BAY_GAP,
+            );
             let height = cards.max(bay);
             let mut card_y = y + (height - cards) / 2.;
             for host in row_hosts {
@@ -963,9 +976,14 @@ impl Layout {
             }
         }
         // What `inner` nearer the cards costs in crossings: of two lanes the cheaper goes inside.
-        let passes = |lane: &Lane, at: f32| at > lane.from.min(lane.to) && at < lane.from.max(lane.to);
+        let passes =
+            |lane: &Lane, at: f32| at > lane.from.min(lane.to) && at < lane.from.max(lane.to);
         let crossings = |inner: &Lane, outer: &Lane| {
-            let turns = inner.branches.iter().filter(|at| passes(outer, **at)).count();
+            let turns = inner
+                .branches
+                .iter()
+                .filter(|at| passes(outer, **at))
+                .count();
             turns + usize::from(passes(inner, outer.from))
         };
         // Inserted one by one: which of two is cheaper need not be transitive, as sorting asks.
@@ -1078,7 +1096,11 @@ impl Layout {
 
         let port_y = |link: usize, host: usize| {
             let edge = &graph.edges[link];
-            let other = if edge.from == host { edge.to } else { edge.from };
+            let other = if edge.from == host {
+                edge.to
+            } else {
+                edge.from
+            };
             let down = other > host;
             let into = arrivals.get(&(host, down)).map_or(&[][..], Vec::as_slice);
             let out = usize::from(leaves.contains(&(host, down)));
@@ -1149,7 +1171,11 @@ impl Layout {
             if let Some(badge) = clear {
                 badges.push(badge.rect);
             }
-            let start = if two_way(*link) { card_x - ARROW } else { card_x };
+            let start = if two_way(*link) {
+                card_x - ARROW
+            } else {
+                card_x
+            };
             wires[*link] = Some(Wire::Link {
                 path: elbow((start, *from), *x, (card_x - ARROW, *to)),
                 tip: (card_x, *to),

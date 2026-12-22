@@ -14,6 +14,7 @@ use t3_client::{ConnectionStatus, FailureReason};
 use super::{dialogs, wizard};
 use crate::environments::{self, route_label};
 use crate::menu::{self, HasSubmenus, Submenus};
+use crate::session::Session;
 use crate::session::diagnosis::{Diagnosis, Hop};
 use crate::session::machine::{MACHINE_KINDS, Machine, kind_icon};
 use crate::settings::widgets;
@@ -42,14 +43,15 @@ impl HasSubmenus for SettingsView {
 pub fn render(
     view: &mut SettingsView,
     theme: &Theme,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
+    super::links::follow(view, cx);
     let list = view.unfolded.contains("environments-list");
     let mut content = if list {
         rows(view, theme, cx)
     } else {
-        super::environments_map::render(view, theme, cx)
+        super::environments_map::render(view, theme, window, cx)
     };
     if list && content.is_empty() {
         let description = "Click “Add environment” to pair another environment.";
@@ -64,15 +66,18 @@ pub fn render(
             .into_any_element(),
         );
     }
-    vec![
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(header(list, theme, cx))
-            .child(widgets::group(content, theme))
-            .into_any_element(),
-    ]
+    let machines = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(header(list, theme, cx))
+        .child(widgets::group(content, theme))
+        .into_any_element();
+    let mut sections = vec![machines];
+    if list {
+        sections.extend(super::links::sections(view, theme, cx));
+    }
+    sections
 }
 
 fn header(list: bool, theme: &Theme, cx: &Context<SettingsView>) -> Div {
@@ -157,13 +162,56 @@ fn muted_button(button: Stateful<Div>, theme: &Theme) -> Stateful<Div> {
 }
 
 /// Every machine but this computer's, which is listed only when it needs attention.
+pub(super) fn is_listed(host: &Session, key: ServerKey) -> bool {
+    let machine = host.machine(key);
+    key != host.primary().key || !machine.saved.is_loopback() || machine.diagnosis().is_some()
+}
+
+/// `EnvironmentRow`: a machine the list leaves out, as the map's details show it.
+pub(super) fn plain_row(machine: &Machine, theme: &Theme) -> AnyElement {
+    let (status, _) = status(machine);
+    let mut parts = vec![transport(machine), status];
+    parts.extend(
+        machine
+            .server_version()
+            .map(|version| format!("v{version}")),
+    );
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py(px(10.))
+        .child(icon(machine.icon(), px(16.), theme.muted_foreground))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .truncate()
+                        .text_sm()
+                        .line_height(px(20.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(machine.saved.label.clone()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .line_height(px(16.))
+                        .text_color(theme.muted_foreground)
+                        .child(parts.join(" · ")),
+                ),
+        )
+        .into_any_element()
+}
+
 fn rows(view: &mut SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> Vec<AnyElement> {
     let host = view.host.read(cx);
-    let local = host.primary().key;
     let listed: Vec<(ServerKey, bool)> = (host.listed_machines().into_iter())
-        .filter(|machine| {
-            machine.key != local || !machine.saved.is_loopback() || machine.diagnosis().is_some()
-        })
+        .filter(|machine| is_listed(host, machine.key))
         .map(|machine| (machine.key, machine.saved.pinned))
         .collect();
     let heading = |text: &'static str| {
@@ -192,7 +240,7 @@ fn rows(view: &mut SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) 
 }
 
 /// `savedBackendStatus`: the word after the address, and whether it is an error.
-fn status(machine: &Machine) -> (String, bool) {
+pub(super) fn status(machine: &Machine) -> (String, bool) {
     if !machine.saved.enabled {
         return ("Off".into(), false);
     }
@@ -1014,6 +1062,18 @@ pub(super) fn open_add(
         dialogs::put(view, ABOUT, key);
     }
     wizard::open(view, "add-environment", cx);
+}
+
+/// The same dialog for a machine known only by its address.
+pub(super) fn open_add_at(
+    view: &mut SettingsView,
+    address: Option<&str>,
+    cx: &mut Context<SettingsView>,
+) {
+    open_add(view, None, cx);
+    if let Some(address) = address {
+        dialogs::put(view, HOST, address);
+    }
 }
 
 fn about(view: &SettingsView) -> Option<ServerKey> {

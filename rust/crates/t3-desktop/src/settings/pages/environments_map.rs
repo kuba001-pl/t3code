@@ -151,7 +151,7 @@ pub(super) fn graph(view: &SettingsView, cx: &gpui_kit::App) -> Graph {
         let manages_access = links::manages_access(view, machine, cx);
         let linking = if !machine.is_connected() {
             Linking::Disconnected
-        } else if !links::offered(machine) {
+        } else if !machine.offers_linked_environments() {
             Linking::Off
         } else if manages_access {
             Linking::Ready
@@ -515,9 +515,8 @@ pub(super) fn render(
 ) -> Vec<AnyElement> {
     let graph = graph(view, cx);
     // A machine or link that left the map leaves the selection with it.
-    let known = |id: &String| {
-        graph.node(id).is_some() || graph.edges.iter().any(|edge| edge.id == *id)
-    };
+    let known =
+        |id: &String| graph.node(id).is_some() || graph.edges.iter().any(|edge| edge.id == *id);
     view.map.selection = view.map.selection.take().filter(known);
     view.map.ticked.retain(|id| graph.node(id).is_some());
     let query = (view.inputs.get(FIND))
@@ -525,7 +524,14 @@ pub(super) fn render(
         .unwrap_or_default();
     let found = graph.search(&query);
     let searching = !query.trim().is_empty();
-    let toolbar = toolbar(view, &graph, searching.then_some(found.len()), theme, window, cx);
+    let toolbar = toolbar(
+        view,
+        &graph,
+        searching.then_some(found.len()),
+        theme,
+        window,
+        cx,
+    );
     let notice = dropped_notice(view, &graph, theme, cx);
     let matches = searching.then(|| found.into_iter().collect());
     let canvas = canvas(view, &graph, matches, theme, window, cx);
@@ -718,12 +724,7 @@ fn popup(rows: Vec<Stateful<Div>>, theme: &Theme, cx: &mut Context<SettingsView>
     .into_any_element()
 }
 
-fn help(
-    view: &SettingsView,
-    graph: &Graph,
-    theme: &Theme,
-    cx: &mut Context<SettingsView>,
-) -> Div {
+fn help(view: &SettingsView, graph: &Graph, theme: &Theme, cx: &mut Context<SettingsView>) -> Div {
     let button = widgets::ghost_button(HELP, None, None, 24., theme)
         .child(icon(
             "circle-question-mark",
@@ -833,18 +834,12 @@ fn dropped_notice(
                     .children(popup),
             )
             .child(
-                widgets::ghost_button(
-                    "environments-map-dismiss",
-                    Some("x"),
-                    None,
-                    24.,
-                    theme,
-                )
-                .tooltip(tip("Dismiss"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.map.dropped = None;
-                    cx.notify();
-                })),
+                widgets::ghost_button("environments-map-dismiss", Some("x"), None, 24., theme)
+                    .tooltip(tip("Dismiss"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.map.dropped = None;
+                        cx.notify();
+                    })),
             ),
     )
 }
@@ -1107,8 +1102,8 @@ fn drop_drag(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
     match drag.gesture {
         Gesture::Pan(_) if drag.moved => {}
         Gesture::Pan(_) => {
-            let edge = (view.map.hover.clone())
-                .filter(|id| graph.edges.iter().any(|edge| edge.id == *id));
+            let edge =
+                (view.map.hover.clone()).filter(|id| graph.edges.iter().any(|edge| edge.id == *id));
             match edge {
                 Some(edge) => toggle_selected(view, &edge, cx),
                 None => select(view, None, cx),
@@ -1135,9 +1130,8 @@ fn drop_drag(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                 let target = graph.nodes[target].id.clone();
                 let from = graph.node(&source);
                 let to = graph.node(&target);
-                let action = from.and_then(|from| {
-                    graph.link_action(&view.map.ticked, from, Some(to?))
-                });
+                let action =
+                    from.and_then(|from| graph.link_action(&view.map.ticked, from, Some(to?)));
                 if action.is_some() {
                     request_link(view, &source, Some(&target), cx);
                 }
@@ -1147,11 +1141,7 @@ fn drop_drag(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
     }
 }
 
-fn on_key(
-    view: &mut SettingsView,
-    event: &KeyDownEvent,
-    cx: &mut Context<SettingsView>,
-) -> bool {
+fn on_key(view: &mut SettingsView, event: &KeyDownEvent, cx: &mut Context<SettingsView>) -> bool {
     let keys = &event.keystroke;
     if keys.modifiers.control || keys.modifiers.platform || keys.modifiers.alt {
         return false;
@@ -1231,9 +1221,8 @@ fn canvas(
         }) => graph.node(source).map(|source| {
             let at = shown.to_scene(local(*at));
             let over = (layout.nodes.iter()).rposition(|rect| rect.contains(at));
-            let over = over.filter(|over| {
-                (graph.link_action(&state.ticked, source, Some(*over))).is_some()
-            });
+            let over = over
+                .filter(|over| (graph.link_action(&state.ticked, source, Some(*over))).is_some());
             (source, over, at)
         }),
         _ => None,
@@ -1714,7 +1703,10 @@ fn card(
                 .child(name(FontWeight::SEMIBOLD).truncate()),
             scene.n(22.),
         ),
-        NodeKind::Target { .. } => (target_card(scene, node, frame.rounded(radius), name), radius),
+        NodeKind::Target { .. } => (
+            target_card(scene, node, frame.rounded(radius), name),
+            radius,
+        ),
         NodeKind::Machine { outgoing, .. } => {
             let Some(machine) = machine_of(view, &id, cx) else {
                 return div().into_any_element();
@@ -2066,12 +2058,17 @@ fn footer(
                         .on_click(cx.listener(|this, _, _, cx| zoom(this, 1.25, None, cx))),
                 )
                 .child(
-                    control("environments-map-fit", "maximize", "Fit the map to view", held)
-                        .when(held, |button| {
-                            button.on_click(cx.listener(|this, _, _, cx| {
-                                move_view(this, true, cx, |_, _, _| None);
-                            }))
-                        }),
+                    control(
+                        "environments-map-fit",
+                        "maximize",
+                        "Fit the map to view",
+                        held,
+                    )
+                    .when(held, |button| {
+                        button.on_click(cx.listener(|this, _, _, cx| {
+                            move_view(this, true, cx, |_, _, _| None);
+                        }))
+                    }),
                 ),
         )
         .into_any_element()

@@ -473,7 +473,7 @@ impl Saves {
 }
 
 /// A deferred settings action, such as a confirmed step or a menu item.
-pub type Action = std::rc::Rc<dyn Fn(&mut SettingsView, &mut Context<SettingsView>)>;
+pub type Action = Rc<dyn Fn(&mut SettingsView, &mut Context<SettingsView>)>;
 
 /// What a confirmed `SettingsEvent::Confirm` runs.
 #[derive(Clone)]
@@ -519,6 +519,9 @@ pub struct SettingsView {
     pub scratch: HashMap<String, Value>,
     /// Scroll handles for nested scroll areas, by element id.
     pub nested_scrolls: HashMap<&'static str, ScrollHandle>,
+    /// The Environments map: where it is looked at from, and what is picked on it.
+    pub map: pages::environments_map::State,
+    pub links: pages::links::State,
     pub leaving: bool,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -551,6 +554,11 @@ impl SettingsView {
                 this.follow_scope(cx);
                 cx.notify();
             }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() && this.page == Page::Connections {
+                    pages::links::window_shown(this, cx);
+                }
+            }),
         ];
         let shown = shown_machine(host.read(cx), None);
         let session = cx.new(|cx| Session::of_machine(host.clone(), shown, cx));
@@ -575,6 +583,8 @@ impl SettingsView {
             field_subscriptions: Vec::new(),
             scratch: HashMap::new(),
             nested_scrolls: HashMap::new(),
+            map: pages::environments_map::State::default(),
+            links: pages::links::State::default(),
             leaving: false,
             focus,
             _subscriptions: subscriptions,

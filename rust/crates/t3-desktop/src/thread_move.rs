@@ -15,6 +15,7 @@ use t3_client::t3_protocol::shell::ThreadShell;
 use crate::composer::radio;
 use crate::dialog::{self, Dismissed};
 use crate::session::Session;
+use crate::session::machine::Machine;
 use crate::settings::widgets::{field, focus_ring, select_trigger};
 use crate::theme::{RADIUS, Theme};
 use crate::toast::{Kind, Toast};
@@ -30,31 +31,31 @@ fn can_leave(thread: &ThreadShell) -> bool {
 
 /// "Move to project…" is offered (`canMoveThreadWorkspace`).
 pub fn can_move(session: &Session, thread: &ThreadShell) -> bool {
-    session.supports("threadWorkspaceMoves")
+    session
+        .machine(thread.server)
+        .supports("threadWorkspaceMoves")
         && thread.lineage.relationship_to_parent.as_deref() != Some("subagent")
         && can_leave(thread)
 }
 
 /// "Continue on another machine…" is offered (`readCanMoveThreads`).
 pub fn can_continue_elsewhere(session: &Session, thread: &ThreadShell) -> bool {
-    session.supports("peerLinks")
-        && session.server_config["managedPolicy"]["limits"]["linkedEnvironments"]
-            != Value::Bool(false)
-        && can_leave(thread)
+    session.machine(thread.server).offers_linked_environments() && can_leave(thread)
 }
 
 /// "Turn into project" is offered: a No project thread with its own folder
 /// (`canTurnThreadIntoProject`).
 pub fn can_become_project(session: &Session, thread: &ThreadShell) -> bool {
-    session.supports("threadProjectFromScratch")
+    let machine = session.machine(thread.server);
+    machine.supports("threadProjectFromScratch")
         && thread.worktree_path.as_ref().is_some_and(|p| !p.is_empty())
         && session
             .project_root(&thread.project_id)
-            .is_some_and(|root| is_scratch(session, &root))
+            .is_some_and(|root| is_scratch(machine, &root))
 }
 
-fn is_scratch(session: &Session, root: &str) -> bool {
-    session
+fn is_scratch(machine: &Machine, root: &str) -> bool {
+    machine
         .scratch_root()
         .is_some_and(|scratch| scratch.trim_end_matches('/') == root.trim_end_matches('/'))
 }
@@ -67,7 +68,9 @@ pub fn turn_into_project(session: &mut Session, thread: &ThreadId, cx: &mut Cont
         .get(thread)
         .map(|thread| thread.title.clone())
         .unwrap_or_default();
-    session.rpc(
+    let server = session.machine_of_thread(thread).key;
+    session.rpc_on(
+        server,
         "projects.createFromThread",
         json!({"threadId": thread}),
         cx,
@@ -145,6 +148,7 @@ impl MoveDialog {
         let Some(thread) = session.shell.threads.get(&self.thread) else {
             return (None, Vec::new());
         };
+        let machine = session.machine(thread.server);
         let query = self.search.read(cx).value().trim().to_lowercase();
         let root = session.project_root(&thread.project_id);
         let mut targets: Vec<_> = session
@@ -152,8 +156,9 @@ impl MoveDialog {
             .projects
             .iter()
             .filter(|project| {
-                project.extra.get("archivedAt").is_none_or(Value::is_null)
-                    && !is_scratch(session, &project.workspace_root)
+                project.server == thread.server
+                    && project.extra.get("archivedAt").is_none_or(Value::is_null)
+                    && !is_scratch(machine, &project.workspace_root)
                     && (project.id != thread.project_id || thread.worktree_path.is_some())
                     && (project.title.to_lowercase().contains(&query)
                         || project.workspace_root.to_lowercase().contains(&query))
@@ -166,7 +171,7 @@ impl MoveDialog {
                 )
             })
             .collect();
-        if query.is_empty() && !root.as_ref().is_some_and(|root| is_scratch(session, root)) {
+        if query.is_empty() && !root.as_ref().is_some_and(|root| is_scratch(machine, root)) {
             targets.push((Target::Scratch, "No project".into(), None));
         }
         (thread.worktree_path.clone().or(root), targets)
@@ -190,24 +195,32 @@ impl MoveDialog {
             Target::Scratch => json!({"type": "scratch"}),
         };
         let input = json!({"threadId": self.thread, "target": target});
+        let thread = self.thread.clone();
         let this = cx.weak_entity();
         self.session.update(cx, |session, cx| {
-            session.rpc("threads.moveWorkspace", input, cx, move |_, result, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.pending = false;
-                    match result {
-                        Ok(_) => {
-                            crate::toast::show(
-                                Toast::new(Kind::Success, "Thread workspace updated"),
-                                cx,
-                            );
-                            cx.emit(Dismissed);
+            let server = session.machine_of_thread(&thread).key;
+            session.rpc_on(
+                server,
+                "threads.moveWorkspace",
+                input,
+                cx,
+                move |_, result, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.pending = false;
+                        match result {
+                            Ok(_) => {
+                                crate::toast::show(
+                                    Toast::new(Kind::Success, "Thread workspace updated"),
+                                    cx,
+                                );
+                                cx.emit(Dismissed);
+                            }
+                            Err(error) => this.error = Some(error),
                         }
-                        Err(error) => this.error = Some(error),
-                    }
-                    cx.notify();
-                });
-            });
+                        cx.notify();
+                    });
+                },
+            );
         });
     }
 }
@@ -409,17 +422,24 @@ impl HandoffDialog {
         let stops = [cx.focus_handle(), cx.focus_handle()];
         window.focus(&stops[0], cx);
         let input = json!({"threadId": thread});
+        let asked = thread.clone();
         let this = cx.weak_entity();
         session.update(cx, |session, cx| {
-            session.rpc("threadHandoff.options", input, cx, move |_, result, cx| {
-                let _ = this.update(cx, |this: &mut Self, cx| {
-                    this.options =
-                        Some(result.map(|answer| {
+            let server = session.machine_of_thread(&asked).key;
+            session.rpc_on(
+                server,
+                "threadHandoff.options",
+                input,
+                cx,
+                move |_, result, cx| {
+                    let _ = this.update(cx, |this: &mut Self, cx| {
+                        this.options = Some(result.map(|answer| {
                             answer["options"].as_array().cloned().unwrap_or_default()
                         }));
-                    cx.notify();
-                });
-            });
+                        cx.notify();
+                    });
+                },
+            );
         });
         Self {
             session,
@@ -461,12 +481,20 @@ impl HandoffDialog {
             "Could not move the thread to {}",
             chosen["label"].as_str().unwrap_or_default()
         );
+        let thread = self.thread.clone();
         self.session.update(cx, |session, cx| {
-            session.rpc("threadHandoff.start", input, cx, move |_, result, cx| {
-                if let Err(error) = result {
-                    crate::toast::show(Toast::new(Kind::Error, failure).description(error), cx);
-                }
-            });
+            let server = session.machine_of_thread(&thread).key;
+            session.rpc_on(
+                server,
+                "threadHandoff.start",
+                input,
+                cx,
+                move |_, result, cx| {
+                    if let Err(error) = result {
+                        crate::toast::show(Toast::new(Kind::Error, failure).description(error), cx);
+                    }
+                },
+            );
         });
         cx.emit(Dismissed);
     }

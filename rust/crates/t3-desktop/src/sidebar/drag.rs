@@ -606,7 +606,7 @@ impl Sidebar {
     fn items(&self, cx: &mut gpui_kit::App) -> Vec<Item> {
         let toggled = crate::thread_groups::toggled(cx);
         let session = self.session.read(cx);
-        let grouped = session.thread_groups();
+        let grouped = session.lists_groups();
         let rows = |items: &mut Vec<Item>, ids: &[ThreadId], section: Section, open: bool| {
             let mut last = None;
             for thread in ids.iter().filter_map(|id| session.shell.threads.get(id)) {
@@ -701,7 +701,7 @@ impl Sidebar {
         let natural = heights.iter().flatten().sum::<f32>();
         let total = normal.max(natural);
         let (pinned_keys, active_keys) =
-            thread_list::drop_keys(shell, &self.shelves.active, session.thread_groups());
+            thread_list::drop_keys(shell, &self.shelves.active, session.lists_groups());
         let list = List {
             rects: rects(&items, &heights, total),
             items,
@@ -997,7 +997,7 @@ impl Sidebar {
             if let Key::Thread(id) = &key
                 && target.group != own
                 && matches!(listed, Section::Pinned | Section::Active)
-                && session.thread_groups()
+                && session.machine_of_thread(id).thread_groups()
             {
                 let groups = thread_list::groups(&session.shell);
                 let to = target

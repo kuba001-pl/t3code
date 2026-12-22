@@ -219,6 +219,26 @@ fn locale_uses_12_hour(locale: &str) -> bool {
     }
 }
 
+pub const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// `dateStyle: "medium", timeStyle: "short"` in local time: "Dec 22, 2026, 5:04 PM", or
+/// "22 Dec 2026, 17:04" where the day comes first.
+pub fn date_time(iso: &str) -> String {
+    let Some(at) = parse_iso(iso) else {
+        return String::new();
+    };
+    let (year, month, day) = civil_from_days((at + local_offset()).div_euclid(86_400));
+    let month = MONTHS[(month - 1) as usize];
+    let time = clock(iso);
+    if hour12() {
+        format!("{month} {day}, {year}, {time}")
+    } else {
+        format!("{day} {month} {year}, {time}")
+    }
+}
+
 /// "4:49 PM" or "16:49": the web app's `hour: numeric, minute: 2-digit` in local time.
 pub fn clock(iso: &str) -> String {
     let Some(at) = parse_iso(iso) else {

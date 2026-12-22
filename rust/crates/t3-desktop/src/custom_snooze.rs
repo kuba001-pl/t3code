@@ -136,7 +136,7 @@ fn resolve_duration(amount: &str, unit: Unit, now_ms: i64) -> Option<String> {
 }
 
 fn date_label((year, month, day): (i64, i64, i64)) -> String {
-    format!("{} {day}, {year}", &MONTHS[(month - 1) as usize][..3])
+    format!("{} {day}, {year}", time::MONTHS[(month - 1) as usize])
 }
 
 impl CustomSnooze {

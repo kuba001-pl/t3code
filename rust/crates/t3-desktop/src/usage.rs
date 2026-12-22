@@ -136,16 +136,12 @@ fn day_key((year, month, day): (i64, i64, i64)) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
 /// `formatDayShort`: "Dec 4".
 fn day_label(key: &str) -> String {
     let mut parts = key.split('-').filter_map(|part| part.parse::<usize>().ok());
     let (_, month, day) = (parts.next(), parts.next(), parts.next());
     match (month, day) {
-        (Some(month @ 1..=12), Some(day)) => format!("{} {day}", MONTHS[month - 1]),
+        (Some(month @ 1..=12), Some(day)) => format!("{} {day}", crate::time::MONTHS[month - 1]),
         _ => key.to_owned(),
     }
 }

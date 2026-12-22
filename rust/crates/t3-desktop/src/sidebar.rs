@@ -1451,7 +1451,7 @@ impl Sidebar {
         if self.shelves_for.as_ref() == Some(&key) {
             return;
         }
-        let grouped = session.thread_groups();
+        let grouped = session.lists_groups();
         self.shelves = Shelves::of(&session.shell, &key.2, time::now_ms(), grouped);
         self.shelves_for = Some(key);
         let Some(wake) = self.shelves.next_wake_ms else {
@@ -1532,7 +1532,7 @@ impl Render for Sidebar {
         self.refresh_shelves(query.clone(), cx);
         let toggled = crate::thread_groups::toggled(cx);
         let session = self.session.read(cx);
-        let issues = session.supports("issues");
+        let issues = (session.machines.iter()).any(|machine| machine.supports("issues"));
         let now = time::now();
         let searching = !query.is_empty();
         let threads = |ids: &[ThreadId]| -> Vec<&ThreadShell> {

@@ -1,0 +1,275 @@
+//! Projects that are one repository, on one machine or several (`state/projectGrouping.ts`).
+
+use gpui_kit::App;
+use serde_json::Value;
+use t3_client::t3_protocol::common::ProjectId;
+use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
+
+use crate::session::Session;
+use crate::settings::store::ClientSettings;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Grouping {
+    Repository,
+    /// A folder inside a repository is its own project.
+    RepositoryPath,
+    Separate,
+}
+
+impl Grouping {
+    pub fn current(cx: &App) -> Self {
+        let settings = cx.try_global::<ClientSettings>();
+        let mode = settings.and_then(|settings| settings.values.get("sidebarProjectGroupingMode"));
+        match mode.and_then(Value::as_str) {
+            Some("separate") => Self::Separate,
+            Some("repository_path") => Self::RepositoryPath,
+            _ => Self::Repository,
+        }
+    }
+}
+
+/// The projects of one repository, as one entry.
+pub struct Group<'a> {
+    pub label: String,
+    /// The checkout a new thread starts in unless one is asked for.
+    pub representative: &'a ProjectShell,
+    pub members: Vec<&'a ProjectShell>,
+}
+
+impl Group<'_> {
+    pub fn contains(&self, id: &ProjectId) -> bool {
+        self.members.iter().any(|member| member.id == *id)
+    }
+
+    /// `getSidebarProjectPickerEntries`: the checkout picking this entry stands for, on the
+    /// machine of the project now open when it has one.
+    pub fn target(&self, current: Option<&ProjectShell>) -> &ProjectShell {
+        let Some(current) = current else {
+            return self.representative;
+        };
+        let mut here = self.members.iter().filter(|m| m.server == current.server);
+        let same = here.clone().find(|member| member.id == current.id);
+        let root = here.clone().find(|member| is_root(member));
+        same.or(root)
+            .or_else(|| here.next())
+            .map_or(self.representative, |member| member)
+    }
+}
+
+fn identity(project: &ProjectShell) -> Option<&Value> {
+    let identity = project.extra.get("repositoryIdentity")?;
+    identity.is_object().then_some(identity)
+}
+
+fn repository_key(identity: &Value) -> Option<&str> {
+    let origin = identity["origin"]["canonicalKey"].as_str();
+    origin.or_else(|| identity["canonicalKey"].as_str())
+}
+
+fn repository_name(identity: &Value) -> Option<&str> {
+    let origin = &identity["origin"];
+    if origin.is_object() {
+        let name = origin["displayName"].as_str();
+        return name.or_else(|| origin["canonicalKey"].as_str());
+    }
+    identity["displayName"].as_str()
+}
+
+/// Where in its repository a project sits: empty at the root.
+fn path_in_repository(project: &ProjectShell) -> Option<&str> {
+    let root = identity(project)?["rootPath"].as_str()?;
+    let root = root.trim_end_matches('/');
+    let rest = project.workspace_root.trim_end_matches('/');
+    let rest = rest.strip_prefix(root)?;
+    match rest.strip_prefix('/') {
+        Some(inside) => Some(inside),
+        None => rest.is_empty().then_some(""),
+    }
+}
+
+fn is_root(project: &ProjectShell) -> bool {
+    path_in_repository(project) == Some("")
+}
+
+fn custom_title(project: &ProjectShell) -> bool {
+    project.extra.get("hasCustomTitle") == Some(&Value::Bool(true))
+}
+
+/// `deriveLogicalProjectKey`: equal for projects that are the same one.
+fn key(project: &ProjectShell, grouping: Grouping) -> String {
+    let repository = identity(project)
+        .and_then(repository_key)
+        .filter(|_| grouping != Grouping::Separate);
+    match (repository, path_in_repository(project)) {
+        (Some(key), Some(path)) if grouping == Grouping::RepositoryPath && !path.is_empty() => {
+            format!("{key}::{path}")
+        }
+        (Some(key), _) => key.to_owned(),
+        (None, _) => {
+            let path = project.workspace_root.trim_end_matches('/');
+            format!("\0{}:{path}", project.server)
+        }
+    }
+}
+
+/// The value every member has, when they agree on one.
+fn shared<'a>(values: impl Iterator<Item = Option<&'a str>>) -> Option<&'a str> {
+    let mut values = values.flatten();
+    let first = values.next()?;
+    values.all(|value| value == first).then_some(first)
+}
+
+/// `deriveProjectGroupLabel`.
+fn label(key: &str, representative: &ProjectShell, members: &[&ProjectShell]) -> String {
+    if members.len() < 2 {
+        return representative.title.clone();
+    }
+    let names_a_folder = |member: &ProjectShell| {
+        identity(member).and_then(repository_key) == Some(key)
+            && path_in_repository(member).is_some_and(|path| !path.is_empty())
+    };
+    let renamed = (members.iter())
+        .filter(|member| custom_title(member) && !names_a_folder(member))
+        .map(|member| Some(member.title.as_str()));
+    let name = |member: &&ProjectShell| identity(member)?["name"].as_str().map(str::to_owned);
+    let names: Vec<Option<String>> = members.iter().map(name).collect();
+    let displayed = |member: &&ProjectShell| {
+        let identity = identity(member)?;
+        repository_name(identity).map(str::to_owned)
+    };
+    let displays: Vec<Option<String>> = members.iter().map(displayed).collect();
+    let title = shared(members.iter().map(|member| Some(member.title.as_str())));
+    let known = |title: &str| {
+        let mut all = names.iter().chain(&displays);
+        all.any(|name| name.as_deref() == Some(title))
+    };
+    let chosen = shared(renamed)
+        .or_else(|| title.filter(|title| members.iter().any(|m| custom_title(m)) || !known(title)))
+        .or_else(|| shared(displays.iter().map(Option::as_deref)))
+        .or_else(|| shared(names.iter().map(Option::as_deref)));
+    if let Some(chosen) = chosen {
+        return chosen.to_owned();
+    }
+    let whole = identity(representative)
+        .filter(|identity| repository_key(identity) == Some(key))
+        .and_then(|identity| repository_name(identity).or(identity["name"].as_str()));
+    whole.unwrap_or(&representative.title).to_owned()
+}
+
+/// Every project, grouped, in the shell's order. "No project" stands alone on each machine.
+pub fn groups<'a>(session: &'a Session, cx: &App) -> Vec<Group<'a>> {
+    let grouping = Grouping::current(cx);
+    let mut found: Vec<(String, Vec<&ProjectShell>)> = Vec::new();
+    for project in &session.shell.projects {
+        let key = key(project, grouping);
+        match found.iter_mut().find(|(known, _)| *known == key) {
+            Some((_, members)) => members.push(project),
+            None => found.push((key, vec![project])),
+        }
+    }
+    let primary = session.primary().key;
+    let default = |members: &[&ProjectShell], here: bool| {
+        let mut members = (0..members.len())
+            .filter(|index| !here || members[*index].server == primary)
+            .map(|index| (index, is_root(members[index])));
+        let first = members.next()?;
+        if first.1 {
+            return Some(first.0);
+        }
+        Some(members.find(|(_, root)| *root).unwrap_or(first).0)
+    };
+    (found.into_iter())
+        .map(|(key, members)| {
+            let at = default(&members, true).or_else(|| default(&members, false));
+            let representative = members[at.unwrap_or(0)];
+            Group {
+                label: label(&key, representative, &members),
+                representative,
+                members,
+            }
+        })
+        .collect()
+}
+
+/// `useLogicalProjectEnvironments`: the project a new thread could start in on each machine that
+/// has this one, pinned machines first, then this computer. "No project" is on every machine that
+/// offers it, with no project until one is opened there.
+pub fn on_machines(
+    session: &Session,
+    project: &ProjectShell,
+    cx: &App,
+) -> Vec<(ServerKey, Option<ProjectId>)> {
+    let mut found: Vec<(ServerKey, Option<ProjectId>)> = Vec::new();
+    if session.machine(project.server).is_scratch_project(project) {
+        for machine in &session.machines {
+            let offered = machine.is_connected() && machine.scratch_root().is_some();
+            if machine.key == project.server {
+                found.push((machine.key, Some(project.id.clone())));
+            } else if offered {
+                let mut projects = session.shell.projects.iter();
+                let scratch = projects.find(|project| {
+                    project.server == machine.key && machine.is_scratch_project(project)
+                });
+                found.push((machine.key, scratch.map(|project| project.id.clone())));
+            }
+        }
+    } else {
+        let grouping = Grouping::current(cx);
+        let wanted = key(project, grouping);
+        for other in &session.shell.projects {
+            let seen = found.iter().any(|(machine, _)| *machine == other.server);
+            if !seen && key(other, grouping) == wanted {
+                found.push((other.server, Some(other.id.clone())));
+            }
+        }
+    }
+    let primary = session.primary().key;
+    found.sort_by_cached_key(|(key, _)| {
+        let machine = session.machine(*key);
+        let label = machine.saved.label.to_lowercase();
+        (!machine.saved.pinned, *key != primary, label)
+    });
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn project(server: ServerKey, root: &str, title: &str, identity: Value) -> ProjectShell {
+        let mut project: ProjectShell = serde_json::from_value(json!({
+            "id": format!("{server}{root}"), "title": title, "workspaceRoot": root,
+            "defaultModelSelection": null, "createdAt": "", "updatedAt": "",
+            "repositoryIdentity": identity,
+        }))
+        .unwrap();
+        project.server = server;
+        project
+    }
+
+    #[test]
+    fn one_repository_is_one_project_across_machines() {
+        let repository = |root: &str| {
+            json!({ "canonicalKey": "github.com/a/app", "rootPath": root,
+                "displayName": "a/app", "name": "app" })
+        };
+        let here = project(1, "/src/app", "app", repository("/src/app"));
+        let there = project(
+            2,
+            "/home/app-copy",
+            "app-copy",
+            repository("/home/app-copy"),
+        );
+        let nested = project(1, "/src/app/web", "web", repository("/src/app"));
+        let plain = project(1, "/src/app", "app", Value::Null);
+        let same = |a, b, grouping| key(a, grouping) == key(b, grouping);
+        assert!(same(&here, &there, Grouping::Repository));
+        assert!(same(&here, &nested, Grouping::Repository));
+        assert!(!same(&here, &nested, Grouping::RepositoryPath));
+        assert!(!same(&here, &there, Grouping::Separate));
+        assert!(!same(&here, &plain, Grouping::Repository));
+        assert_eq!(label("github.com/a/app", &here, &[&here, &there]), "a/app");
+        assert_eq!(label("github.com/a/app", &here, &[&here]), "app");
+    }
+}

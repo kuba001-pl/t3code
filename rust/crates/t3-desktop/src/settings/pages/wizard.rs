@@ -22,6 +22,10 @@ pub fn open(view: &mut SettingsView, kind: &str, cx: &mut Context<SettingsView>)
 
 /// Closes the dialog and drops its draft state (`dialog*` keys and `dialog-` inputs).
 pub fn close(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
+    if view.links.is_busy() {
+        return;
+    }
+    view.links.close();
     view.scratch.retain(|key, _| !key.starts_with("dialog"));
     view.inputs.retain(|key, _| !key.starts_with("dialog-"));
     cx.notify();
