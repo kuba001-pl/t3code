@@ -345,7 +345,7 @@ fn template_tile(
                     24.,
                     theme,
                 )
-                .child(icon("arrow-right", px(14.), theme.foreground))
+                .child(icon("arrow-right", px(14.), theme.muted_foreground))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     super::scheduled_editor::open(this, None, Some(index), cx);
                 })),

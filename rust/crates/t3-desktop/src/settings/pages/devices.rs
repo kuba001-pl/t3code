@@ -162,7 +162,7 @@ pub fn render(
         "Local simulators",
         None,
         "Simulators and emulators installed on this environment's machine.",
-        None,
+        platform_icons(&state, theme),
         theme,
     )];
     let ssh_hosts = view
@@ -259,7 +259,7 @@ fn add_source_button(id: SharedString, theme: &Theme) -> gpui_kit::Stateful<gpui
     let glyph = |name| {
         div()
             .mx(px(-2.))
-            .child(icon(name, px(14.), theme.foreground))
+            .child(icon(name, px(14.), theme.muted_foreground))
     };
     div()
         .id(id)
@@ -272,7 +272,7 @@ fn add_source_button(id: SharedString, theme: &Theme) -> gpui_kit::Stateful<gpui
         .rounded(crate::theme::RADIUS)
         .border_1()
         .border_color(theme.input)
-        .bg(widgets::field_bg(theme))
+        .bg(widgets::outline_bg(theme))
         .shadow(widgets::shadow_xs(theme))
         .text_sm()
         .line_height(px(20.))
@@ -283,6 +283,42 @@ fn add_source_button(id: SharedString, theme: &Theme) -> gpui_kit::Stateful<gpui
         .child(glyph("plus"))
         .child("Add source")
         .child(glyph("chevron-down"))
+}
+
+/// `PlatformIcon`: the platforms this machine's simulators offer, faded where they cannot run.
+fn platform_icons(state: &Value, theme: &Theme) -> Option<AnyElement> {
+    let local = state["hosts"]
+        .as_array()?
+        .iter()
+        .find(|host| host["kind"] == "local")?;
+    let platforms = local["platforms"].as_array()?;
+    let icons = [("ios", "apple"), ("android", "android")]
+        .into_iter()
+        .filter_map(|(platform, glyph)| {
+            let entry = platforms
+                .iter()
+                .find(|entry| entry["platform"] == platform)?;
+            let ink = if entry["available"] == Value::Bool(true) {
+                theme.foreground
+            } else {
+                theme.muted_foreground.opacity(0.45)
+            };
+            let glyph = icon(glyph, px(14.), ink);
+            Some(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .child(
+                        div()
+                            .when(platform == "ios", |lift| lift.mt(px(-2.)))
+                            .child(glyph),
+                    ),
+            )
+        });
+    Some(div().flex().flex_none().children(icons).into_any_element())
 }
 
 /// `easSessionLimits`.

@@ -137,14 +137,16 @@ pub fn environments(
             .flex()
             .items_center()
             .h(px(24.))
-            .px_2()
+            .px(px(10.))
             .rounded(px(6.))
             .text_sm()
+            .line_height(px(20.))
             .font_weight(FontWeight::MEDIUM)
             .cursor_pointer()
             .when(active, |toggle| {
                 toggle
-                    .bg(theme.foreground.opacity(0.078))
+                    .bg(crate::diff::header::segmented_active(theme))
+                    .shadow(widgets::shadow_xs(theme))
                     .text_color(theme.foreground)
             })
             .when(!active, |toggle| toggle.text_color(theme.muted_foreground))
@@ -171,9 +173,10 @@ pub fn environments(
                 .child(
                     div()
                         .flex()
+                        .gap(px(2.))
                         .p(px(2.))
                         .rounded(px(8.))
-                        .bg(theme.foreground.opacity(0.043))
+                        .bg(widgets::fade(theme.input, 0.4))
                         .child(
                             toggle("environments-map", "Map", !list).on_click(cx.listener(
                                 |this, _, _, cx| {

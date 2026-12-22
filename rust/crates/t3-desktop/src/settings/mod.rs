@@ -1232,11 +1232,10 @@ impl SettingsView {
                     cx: &mut Context<Self>| {
             let menu_id = SharedString::from(id);
             let open = this.open_menu.as_ref() == Some(&menu_id);
-            // `[&_svg]:-mx-0.5` on a `size-3.5` icon, 6px before the label.
+            // `[&_svg]:-mx-0.5` on a `size-3.5` icon.
             let leading = leading.map(|name| {
-                icon(name, px(14.), theme.foreground)
+                icon(name, px(14.), theme.muted_foreground)
                     .ml(px(-2.))
-                    .mr(px(-2.))
                     .into_any_element()
             });
             let trigger =
