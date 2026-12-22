@@ -450,11 +450,32 @@ fn card(
     let first =
         (action.clone()).map(|action| ("toast-action", crate::ui::ButtonKind::Primary, action));
     let buttons: Vec<_> = second.into_iter().chain(first).collect();
-    // The web leaves the copy button out of the toasts that offer an action here.
-    let copy_text = (toast.kind == Kind::Error && action.is_none())
-        .then(|| toast.description.clone())
-        .flatten();
-    let trailing = copy_text.is_some();
+    // The web leaves the copy button out of the toasts that offer one action here.
+    let copies = toast.kind == Kind::Error && buttons.len() != 1;
+    let copy = (toast.description.clone().filter(|_| copies)).map(|text| {
+        div()
+            .id(("toast-copy", key))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(20.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .tip(if copied { "Copied error" } else { "Copy error" })
+            .on_click(cx.listener(move |this, _, _, cx| this.copy(key, text.clone(), cx)))
+            .child(if copied {
+                icon("check", px(12.), theme.success_foreground)
+            } else {
+                icon("copy", px(12.), theme.muted_foreground.opacity(0.8))
+            })
+    });
+    let (copy, inline_copy) = if buttons.is_empty() {
+        (copy, None)
+    } else {
+        (None, copy)
+    };
+    let trailing = copy.is_some();
     div()
         .id(("toast", key))
         .rounded(RADIUS)
@@ -517,45 +538,37 @@ fn card(
                         })),
                 )
                 .when(!buttons.is_empty(), |body| {
-                    body.child(div().flex().justify_end().gap_2().children(
-                        buttons.into_iter().map(|(id, kind, action)| {
-                            crate::ui::button((id, key), action.label, kind, theme)
-                                .h(px(24.))
-                                .px(px(8.))
-                                .text_xs()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if stays {
-                                        // It may raise a toast, which this stack then takes.
-                                        let run = action.run.clone();
-                                        cx.defer(move |cx| run(cx));
+                    body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .children(inline_copy)
+                            .children(buttons.into_iter().map(|(id, kind, action)| {
+                                crate::ui::button((id, key), action.label, kind, theme)
+                                    .h(px(24.))
+                                    // The outline's border is outside its padding.
+                                    .px(px(if kind == crate::ui::ButtonKind::Outline {
+                                        7.
                                     } else {
-                                        (action.run)(cx);
-                                        this.close(key, cx);
-                                    }
-                                }))
-                        }),
-                    ))
+                                        8.
+                                    }))
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if stays {
+                                            // It may raise a toast, which this stack then takes.
+                                            let run = action.run.clone();
+                                            cx.defer(move |cx| run(cx));
+                                        } else {
+                                            (action.run)(cx);
+                                            this.close(key, cx);
+                                        }
+                                    }))
+                            })),
+                    )
                 })
-                .children(copy_text.map(|text| {
-                    div()
-                        .id(("toast-copy", key))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .size(px(20.))
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .tip(if copied { "Copied error" } else { "Copy error" })
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.copy(key, text.clone(), cx)),
-                        )
-                        .child(if copied {
-                            icon("check", px(12.), theme.success_foreground)
-                        } else {
-                            icon("copy", px(12.), theme.muted_foreground.opacity(0.8))
-                        })
-                })),
+                .children(copy),
         )
         // The corner dismiss orb (`toastCornerOrbClass`).
         .child(

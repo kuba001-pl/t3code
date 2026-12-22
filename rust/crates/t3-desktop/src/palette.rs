@@ -9,11 +9,13 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, ClipboardItem,
-    Context, Entity, EventEmitter, FontWeight, HighlightStyle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, StyledText, Subscription, Task, Window, div, point, px, relative,
+    Context, Entity, EventEmitter, FontWeight, HighlightStyle, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, StyledText, Subscription, Task, Window, div, point, px,
+    relative,
 };
 use serde_json::Value;
+use t3_client::ConnectionStatus;
 use t3_client::t3_protocol::common::{ProjectId, ThreadId};
 use t3_client::t3_protocol::shell::{ServerKey, ThreadShell, ThreadStatus};
 
@@ -37,8 +39,6 @@ const THREAD_LIMIT: usize = 20;
 const SECONDARY_LIMIT: usize = 3;
 /// `max-h-105`.
 const DIALOG_MAX_HEIGHT: f32 = 420.;
-/// The environment's `projectEnvironmentLocationById` label: this client's one connection is
-/// its primary environment.
 /// Where a machine is, as the palette says it (`projectEnvironmentLocationById`): this computer
 /// has no icon.
 fn location(session: &Session, server: ServerKey) -> (Option<&'static str>, String) {
@@ -147,6 +147,8 @@ enum Detail {
         worktree: bool,
         provider: String,
         current: bool,
+        /// The search names one of its pull requests, so its number shows.
+        names_pr: bool,
         /// Why a search lists it when its title does not show it.
         hint: Option<search::Hint>,
     },
@@ -177,6 +179,19 @@ enum Detail {
     Checked,
 }
 
+/// A row that can be pinned: a machine, or a project on each of its machines.
+#[derive(Clone)]
+struct Pin {
+    pinned: bool,
+    target: Pinned,
+}
+
+#[derive(Clone)]
+enum Pinned {
+    Machine(ServerKey),
+    Project(Vec<(ServerKey, ProjectId)>),
+}
+
 #[derive(Clone)]
 struct Item {
     key: String,
@@ -194,6 +209,7 @@ struct Item {
     secondary: bool,
     /// Shown at 64% and skipped by the highlight (`DisabledCommandPaletteResultRow`).
     disabled: bool,
+    pin: Option<Pin>,
     act: Act,
 }
 
@@ -254,6 +270,9 @@ pub struct Palette {
     scroll: ScrollHandle,
     /// Set while the close transition plays; the workspace drops the palette after `MOTION`.
     leaving: bool,
+    /// What was pinned when the palette opened: pinning keeps the rows in place until it closes.
+    pinned_machines: Vec<ServerKey>,
+    pinned_projects: Vec<ProjectId>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -292,6 +311,14 @@ impl Palette {
                 }),
             ];
         let shown = theme(cx).appearance;
+        let shell = session.read(cx);
+        let machines = shell.machines.iter().filter(|machine| machine.saved.pinned);
+        let pinned_machines = machines.map(|machine| machine.key).collect();
+        let projects = shell.shell.projects.iter();
+        let pinned_projects = projects
+            .filter(|project| crate::project_groups::is_pinned(project))
+            .map(|project| project.id.clone())
+            .collect();
         Self {
             copy,
             prompt_link,
@@ -311,6 +338,8 @@ impl Palette {
             highlight_cleared: false,
             scroll: ScrollHandle::new(),
             leaving: false,
+            pinned_machines,
+            pinned_projects,
             _subscriptions: subscriptions,
         }
     }
@@ -799,12 +828,45 @@ impl Palette {
             .unwrap_or(session.key)
     }
 
+    fn was_pinned(&self, group: &crate::project_groups::Group) -> bool {
+        (group.members.iter()).any(|member| self.pinned_projects.contains(&member.id))
+    }
+
+    fn toggle_pin(&mut self, pin: &Pin, cx: &mut Context<Self>) {
+        let pinned = !pin.pinned;
+        match &pin.target {
+            Pinned::Machine(key) => self.session.update(cx, |session, cx| {
+                session.edit_machine(*key, cx, |saved| saved.pinned = pinned);
+            }),
+            Pinned::Project(members) => {
+                crate::project_groups::set_pinned(&self.session, members.clone(), pinned, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Pins the highlighted row; false when it has no pin.
+    pub fn pin_highlighted(&mut self, cx: &mut Context<Self>) -> bool {
+        let items = self.items(cx);
+        let at = (self.highlighted_index(&items))
+            .or_else(|| items.iter().position(|item| !item.disabled));
+        let pin = at.and_then(|at| items[at].pin.clone());
+        if let Some(pin) = &pin {
+            self.toggle_pin(pin, cx);
+        }
+        pin.is_some()
+    }
+
     fn machine_items(&self, session: &Session, prefix: &str) -> Vec<Item> {
         let primary = session.primary().key;
-        let machines = session.connected_machines().into_iter();
-        let machines = machines
-            .filter(|machine| prefix != "new-project" || machine.new_projects_root.is_some());
-        machines
+        let mut machines = session.connected_machines();
+        machines.retain(|machine| prefix != "new-project" || machine.new_projects_root.is_some());
+        machines.sort_by_cached_key(|machine| {
+            let label = machine.saved.label.to_lowercase();
+            let pinned = self.pinned_machines.contains(&machine.key);
+            (!pinned, machine.key != primary, label)
+        });
+        (machines.into_iter())
             .map(|machine| {
                 let label = machine.saved.label.as_str();
                 let about = if machine.key == primary {
@@ -823,6 +885,10 @@ impl Palette {
                 if prefix == "new-project" && machine.key == self.adding_on(session) {
                     item.detail = Detail::Checked;
                 }
+                item.pin = Some(Pin {
+                    pinned: machine.saved.pinned,
+                    target: Pinned::Machine(machine.key),
+                });
                 item
             })
             .collect()
@@ -929,8 +995,15 @@ impl Palette {
         cx: &App,
     ) -> Vec<Item> {
         let open = current.and_then(|id| session.shell.projects.iter().find(|p| p.id == *id));
-        crate::project_groups::groups(session, cx)
-            .iter()
+        let mut groups = crate::project_groups::groups(session, cx);
+        groups.retain(|group| !group.is_archived());
+        // The current project leads, even ahead of pinned projects.
+        crate::project_groups::sort(&mut groups, session, cx);
+        groups.sort_by_key(|group| {
+            let leads = current.is_some_and(|id| group.contains(id));
+            (!leads, !self.was_pinned(group))
+        });
+        (groups.iter())
             .map(|group| {
                 let project = group.target(open);
                 let label = |server| location(session, server).1;
@@ -954,6 +1027,15 @@ impl Palette {
                         root: project.workspace_root.clone(),
                     }
                 };
+                let members = group.members.iter();
+                let pin = group.can_pin(session).then(|| Pin {
+                    pinned: group.is_pinned(),
+                    target: Pinned::Project(
+                        members
+                            .map(|member| (member.server, member.id.clone()))
+                            .collect(),
+                    ),
+                });
                 Item {
                     key: format!("{prefix}:{}", project.id),
                     icon: ItemIcon::Project(project.id.clone()),
@@ -966,6 +1048,7 @@ impl Palette {
                     submenu: false,
                     secondary: false,
                     disabled: false,
+                    pin,
                     act: if prefix == "project" {
                         Act::Project(project.id.clone())
                     } else {
@@ -1007,7 +1090,11 @@ impl Palette {
             let at = if scratch_current {
                 0
             } else {
-                items.len().min(1)
+                let pinned = (crate::project_groups::groups(session, cx).iter())
+                    .filter(|group| !group.is_archived() && self.was_pinned(group))
+                    .filter(|group| !session.is_scratch(group.representative))
+                    .count();
+                items.len().min(pinned + 1)
             };
             let mut scratch = plain_item(
                 "new-thread-in:no-project",
@@ -1067,6 +1154,7 @@ impl Palette {
                 submenu: false,
                 secondary: false,
                 disabled: false,
+                pin: None,
                 act: Act::Appearance(mode),
             })
             .collect()
@@ -1107,6 +1195,7 @@ impl Palette {
                     submenu: false,
                     secondary: false,
                     disabled: false,
+                    pin: None,
                     act: Act::NewThread(project.id.clone()),
                 });
             }
@@ -1131,6 +1220,7 @@ impl Palette {
                 submenu: true,
                 secondary: false,
                 disabled: false,
+                pin: None,
                 act: Act::Open(View::NewThreadIn),
             });
         }
@@ -1247,6 +1337,7 @@ impl Palette {
             submenu: true,
             secondary: false,
             disabled: false,
+            pin: None,
             act: Act::Open(View::Appearance),
         });
         items.push(plain_item(
@@ -1387,6 +1478,7 @@ impl Palette {
             submenu: false,
             secondary: false,
             disabled: false,
+            pin: None,
             act: Act::OnThread(id.clone(), act),
         };
         let shortcut = |command: &str, default: &'static str| {
@@ -1528,6 +1620,7 @@ impl Palette {
                 key: "thread-action:snooze".into(),
                 submenu: true,
                 disabled: !crate::snooze::can_snooze(thread),
+                pin: None,
                 act: Act::Open(View::Snooze),
                 ..item("snooze", "clock", "Snooze".into(), ThreadAct::Wake)
             });
@@ -1678,6 +1771,7 @@ impl Palette {
             submenu: false,
             secondary: false,
             disabled: false,
+            pin: None,
             act: Act::OnThread(id.clone(), act),
         };
         match view {
@@ -1849,6 +1943,7 @@ impl Palette {
                             .is_some_and(|path| !path.trim().is_empty()),
                         provider: thread.provider_instance_id.clone(),
                         current: is_current,
+                        names_pr: false,
                         hint: None,
                     },
                     timestamp: Some(crate::time::relative_ago(stamp, now)),
@@ -1856,6 +1951,7 @@ impl Palette {
                     submenu: false,
                     secondary: is_current,
                     disabled: false,
+                    pin: None,
                     act: Act::Thread(thread.id.clone()),
                 }
             })
@@ -2089,6 +2185,7 @@ impl Palette {
                             submenu: false,
                             secondary: setting.secondary,
                             disabled: false,
+                            pin: None,
                             act: Act::Settings(page.path()),
                         }
                     })
@@ -2456,6 +2553,67 @@ fn group_label(thread: &ThreadShell) -> &'static str {
 }
 
 /// A row with an icon, title, search terms and an optional inline description.
+/// `resolveThreadStatusPill`: a thread's status, its colour and its dot's.
+fn status_pill(
+    session: &Session,
+    thread: &ThreadShell,
+    theme: &Theme,
+) -> Option<(&'static str, Hsla, Hsla)> {
+    use t3_client::store::ThreadIndicator;
+    let tone = |light: u32, dot: u32, dark: u32, alpha: f32| {
+        let hex = |hex: u32| Hsla::from(gpui_kit::rgb(hex));
+        if theme.is_dark() {
+            (hex(dark).opacity(alpha), hex(dark).opacity(alpha))
+        } else {
+            (hex(light), hex(dot))
+        }
+    };
+    let muted = theme.sidebar_muted_foreground;
+    let working = || tone(0x00_84_d1, 0x00_a6_f4, 0x74_d4_ff, 0.8);
+    let flag = |name: &str| thread.extra.get(name) == Some(&Value::Bool(true));
+    let indicator = ThreadIndicator::of(thread);
+    let active = matches!(
+        indicator,
+        ThreadIndicator::Working | ThreadIndicator::Preparing
+    );
+    let away = match session.machine(thread.server).status {
+        _ if !active => None,
+        ConnectionStatus::Connected { .. } => None,
+        ConnectionStatus::Connecting => Some("Connecting"),
+        ConnectionStatus::Reconnecting { .. } => Some("Reconnecting"),
+        _ => Some("Offline"),
+    };
+    let plan_ready = flag("hasActionableProposedPlan")
+        && thread.extra.get("interactionMode").and_then(Value::as_str) == Some("plan");
+    let (label, (ink, dot)) = match indicator {
+        ThreadIndicator::Approval => (
+            "Pending Approval",
+            tone(0xe1_71_00, 0xfe_9a_00, 0xff_d2_30, 0.9),
+        ),
+        ThreadIndicator::Input => (
+            "Awaiting Input",
+            tone(0x4f_39_f6, 0x61_5f_ff, 0xa3_b3_ff, 0.9),
+        ),
+        ThreadIndicator::Request => {
+            let ink = crate::guest_share::ink(theme);
+            ("Guest Request", (ink, ink))
+        }
+        _ if away.is_some() => (away.unwrap_or_default(), (muted, muted)),
+        ThreadIndicator::Working if flag("blockedOnThreadWait") => ("Waiting", (muted, muted)),
+        ThreadIndicator::Working
+            if !matches!(thread.status, ThreadStatus::Queued | ThreadStatus::Starting) =>
+        {
+            ("Working", working())
+        }
+        ThreadIndicator::Working | ThreadIndicator::Preparing => ("Connecting", working()),
+        ThreadIndicator::Failed => ("Failed", tone(0xe7_00_0b, 0xfb_2c_36, 0xff_a2_a2, 0.9)),
+        _ if plan_ready => ("Plan Ready", tone(0x7f_22_fe, 0x8e_51_ff, 0xc4_b4_ff, 0.9)),
+        ThreadIndicator::Done => ("Completed", tone(0x00_99_66, 0x00_bc_7d, 0x5e_e9_b5, 0.9)),
+        ThreadIndicator::Idle => return None,
+    };
+    Some((label, ink, dot))
+}
+
 fn plain_item(
     key: &str,
     icon_name: &'static str,
@@ -2478,6 +2636,7 @@ fn plain_item(
         submenu: false,
         secondary: false,
         disabled: false,
+        pin: None,
         act,
     }
 }
@@ -2518,7 +2677,7 @@ fn rank(
     query: &Query,
     limit: impl Fn(&str, bool) -> usize,
 ) -> Vec<Group> {
-    let now = crate::time::now();
+    let now = crate::time::now_ms();
     let several = session.has_several_machines();
     let (labels, items): (Vec<&'static str>, Vec<Vec<Item>>) = groups
         .into_iter()
@@ -2536,8 +2695,8 @@ fn rank(
                     .find(|shell| Some(&shell.id) == project.as_ref())
                     .filter(|project| !machine.is_scratch_project(project))
                     .map(|project| project.title.as_str());
-                let place = several.then_some(machine.saved.label.as_str());
-                search::score_thread(query, thread, project, place, now, typos)
+                let place = several.then(|| location(session, thread.server).1);
+                search::score_thread(query, thread, project, place.as_deref(), now, typos)
             }
             _ => search::score_terms(query, &item.terms, typos),
         };
@@ -2553,8 +2712,12 @@ fn rank(
                 label,
                 items: items
                     .map(|(mut item, found)| {
-                        if let Detail::Thread { hint, .. } = &mut item.detail {
+                        if let Detail::Thread { hint, names_pr, .. } = &mut item.detail
+                            && let Act::Thread(id) = &item.act
+                        {
                             *hint = found.hint;
+                            *names_pr = (session.shell.threads.get(id))
+                                .is_some_and(|thread| search::names_pull_request(query, thread));
                         }
                         item
                     })
@@ -2584,11 +2747,7 @@ fn shortcut_keys(spec: &str) -> Vec<String> {
 }
 
 /// `Kbd`: a 20px key cap.
-fn kbd(
-    content: impl IntoElement,
-    background: gpui_kit::Hsla,
-    color: gpui_kit::Hsla,
-) -> gpui_kit::Div {
+fn kbd(content: impl IntoElement, background: Hsla, color: Hsla) -> gpui_kit::Div {
     div()
         .flex()
         .flex_none()
@@ -2626,12 +2785,13 @@ impl Palette {
                 provider,
                 current,
                 hint,
+                ..
             } => {
                 let session = self.session.read(cx);
                 if let Some(hint) = hint {
                     // `ThreadRowContext`: where it is, unless the line below says so.
-                    let place = (session.has_several_machines())
-                        .then(|| session.machine(*server).saved.label.clone());
+                    let place =
+                        (session.has_several_machines()).then(|| location(session, *server).1);
                     let context: Vec<String> = [project_title.clone(), place]
                         .into_iter()
                         .flatten()
@@ -2683,7 +2843,7 @@ impl Palette {
                                 px(12.),
                                 meta,
                             ))
-                            .child(div().min_w_0().truncate().child(branch))
+                            .child(crate::ui::middle_truncate(branch))
                             .into_any_element(),
                     );
                 }
@@ -2721,6 +2881,140 @@ impl Palette {
             }
             _ => None,
         }
+    }
+
+    /// `ThreadRowLeadingStatus` before a thread's title and `ThreadRowTrailingStatus` after it.
+    fn thread_marks(
+        &self,
+        id: &ThreadId,
+        detail: &Detail,
+        theme: &Theme,
+        cx: &App,
+    ) -> (Option<AnyElement>, Option<AnyElement>) {
+        let session = self.session.read(cx);
+        let Some(thread) = session.shell.threads.get(id) else {
+            return (None, None);
+        };
+        let marks = || div().flex().flex_none().items_center().gap(px(6.));
+        let pr = session.current_pr_mark(thread, theme);
+        let status = status_pill(session, thread, theme);
+        let leading = (pr.is_some() || status.is_some()).then(|| {
+            marks()
+                .children(pr.map(|(glyph, tone)| icon(glyph, px(12.), tone)))
+                .children(status.map(|(label, ink, dot)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(10.))
+                        .text_color(ink)
+                        .child(div().size(px(6.)).rounded_full().bg(dot))
+                        .child(label)
+                }))
+                .into_any_element()
+        });
+        let names_pr = matches!(detail, Detail::Thread { names_pr: true, .. });
+        let number = (names_pr
+            .then(|| session.pr_badge(thread, true, theme))
+            .flatten())
+        .map(|pr| {
+            let settled = thread.settled_override.as_deref() == Some("settled");
+            let tone = if settled {
+                theme.secondary_label
+            } else {
+                pr.tone
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .text_xs()
+                .text_color(tone)
+                .child(icon(pr.glyph, px(12.), tone))
+                .child(pr.text)
+        });
+        let machine = (thread.server != session.primary().key).then(|| {
+            let machine = session.machine(thread.server);
+            div()
+                .id(SharedString::from(format!("palette-machine-{id}")))
+                .child(icon(
+                    machine.icon(),
+                    px(12.),
+                    theme.muted_foreground.opacity(0.6),
+                ))
+                .tip(machine.saved.label.clone())
+        });
+        let trailing = (number.is_some() || machine.is_some()).then(|| {
+            marks()
+                .children(number)
+                .children(machine)
+                .into_any_element()
+        });
+        (leading, trailing)
+    }
+
+    /// `ProjectPinButton`: a pinned row always shows its pin, another only while highlighted.
+    fn pin_button(
+        &self,
+        item: &Item,
+        pin: &Pin,
+        index: usize,
+        active: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let verb = if pin.pinned { "Unpin" } else { "Pin" };
+        let shortcut = crate::keybindings::shortcut("thread.pin", "mod+shift+p", cx)
+            .map(|spec| format!(" ({})", crate::keybindings::label(&spec)));
+        let ink = theme.foreground;
+        let accent = theme.accent;
+        let glyph = |name| icon(name, px(14.), theme.muted_foreground);
+        let toggle = pin.clone();
+        div()
+            .id(("palette-pin", index))
+            .group("palette-pin")
+            .flex()
+            .flex_none()
+            .ml_auto()
+            .size(px(24.))
+            .items_center()
+            .justify_center()
+            .rounded(RADIUS)
+            .when(!pin.pinned && !active, |button| {
+                button
+                    .opacity(0.)
+                    .group_hover("palette-item", |style| style.opacity(1.))
+            })
+            .hover(move |style| style.bg(accent))
+            .child(if pin.pinned {
+                div()
+                    .relative()
+                    .child(glyph("pin").group_hover("palette-pin", |style| style.opacity(0.)))
+                    .child(
+                        glyph("pin-off")
+                            .absolute()
+                            .inset_0()
+                            .opacity(0.)
+                            .group_hover("palette-pin", move |style| {
+                                style.opacity(1.).text_color(ink)
+                            }),
+                    )
+                    .into_any_element()
+            } else {
+                glyph("pin")
+                    .group_hover("palette-pin", move |style| style.text_color(ink))
+                    .into_any_element()
+            })
+            .tip(format!(
+                "{verb} {}{}",
+                item.title,
+                shortcut.unwrap_or_default()
+            ))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_pin(&toggle, cx);
+            }))
+            .into_any_element()
     }
 
     fn row(
@@ -2858,10 +3152,15 @@ impl Palette {
             ),
             _ => None,
         };
+        let (leading, trailing) = match &item.act {
+            Act::Thread(id) => self.thread_marks(id, &item.detail, theme, cx),
+            _ => (None, None),
+        };
         let key = item.key.clone();
         let run = item.clone();
         div()
             .id(("palette-item", index))
+            .group("palette-item")
             .flex()
             .flex_none()
             .items_center()
@@ -2918,6 +3217,7 @@ impl Palette {
                                     .h(px(20.))
                                     .text_sm()
                                     .text_color(theme.foreground)
+                                    .children(leading)
                                     .child(div().min_w_0().truncate().child(title))
                                     .children(inline)
                                     .children(self.detail(item, theme, cx)),
@@ -2999,6 +3299,10 @@ impl Palette {
                         .child("Current"),
                 )
             })
+            .children(trailing)
+            .children(
+                (item.pin.as_ref()).map(|pin| self.pin_button(item, pin, index, active, theme, cx)),
+            )
             .when_some(item.timestamp.clone(), |row, stamp| {
                 row.child(
                     div()

@@ -2049,19 +2049,7 @@ impl Session {
             let branch = thread.extra.get("branchPullRequest");
             links.extend(branch.filter(|pr| seen(pr).is_some()));
         }
-        // An answer seen this session wins over the link's snapshot.
-        let state = |link: &Value| {
-            let (seen, snapshot) = (seen(link), &link["snapshot"]);
-            let state = seen.map(|seen| seen.state.clone());
-            let state = state.or_else(|| snapshot["state"].as_str().map(str::to_owned))?;
-            let draft = seen.and_then(|seen| seen.is_draft);
-            let draft = draft.or_else(|| snapshot["isDraft"].as_bool()) == Some(true);
-            Some(if draft && state == "open" {
-                "draft".to_owned()
-            } else {
-                state
-            })
-        };
+        let state = |link: &Value| self.pr_state(link, live);
         let first = *links.first()?;
         if links.len() == 1 {
             let (glyph, tone) = match state(first) {
@@ -2102,6 +2090,41 @@ impl Session {
                 format!("+{}", links.len())
             },
             url: None,
+        })
+    }
+
+    /// `ThreadRowLeadingStatus`: the current pull request's state, muted until it is known.
+    pub fn current_pr_mark(
+        &self,
+        thread: &ThreadShell,
+        theme: &crate::theme::Theme,
+    ) -> Option<(&'static str, gpui_kit::Hsla)> {
+        let Some(link) = crate::pr_detail::current_link(thread) else {
+            return self
+                .pr_badge(thread, true, theme)
+                .map(|pr| (pr.glyph, pr.tone));
+        };
+        let state = self.pr_state(link, true);
+        Some(match state {
+            Some(state) => crate::branch_toolbar::pr_state_glyph(&state, theme),
+            None => ("git-pull-request", theme.muted_foreground),
+        })
+    }
+
+    /// A linked pull request's state; an answer seen this session (`live`) wins over the
+    /// link's snapshot.
+    fn pr_state(&self, link: &Value, live: bool) -> Option<String> {
+        let seen = link["url"].as_str().filter(|_| live);
+        let seen = seen.and_then(|url| self.observed_prs.get(url));
+        let snapshot = &link["snapshot"];
+        let state = seen.map(|seen| seen.state.clone());
+        let state = state.or_else(|| snapshot["state"].as_str().map(str::to_owned))?;
+        let draft = seen.and_then(|seen| seen.is_draft);
+        let draft = draft.or_else(|| snapshot["isDraft"].as_bool()) == Some(true);
+        Some(if draft && state == "open" {
+            "draft".to_owned()
+        } else {
+            state
         })
     }
 

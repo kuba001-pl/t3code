@@ -1698,10 +1698,16 @@ impl Composer {
         cx.notify();
     }
 
-    /// The notices attached to the card (`ComposerBannerStack`), joined edge to edge.
-    fn notices(&self, theme: &Theme, cx: &Context<Self>) -> Vec<gpui_kit::Div> {
+    /// The notices on the card (`ComposerBannerStack`): attached they join edge to edge over
+    /// it, `detached` each is a card of its own.
+    fn notices(&self, detached: bool, theme: &Theme, cx: &Context<Self>) -> Vec<gpui_kit::Div> {
         let mut notices = Vec::new();
         let mut attach = |row: gpui_kit::Div, tint: Tint| {
+            if detached {
+                let card = banner(tint.edge, tint.surface).mx_0().mb_0().pb(px(5.));
+                notices.push(card.rounded(px(16.)).child(row));
+                return;
+            }
             notices.push(
                 banner(tint.edge, tint.surface)
                     .when(!notices.is_empty(), |joined| {
@@ -2920,7 +2926,10 @@ impl Render for Composer {
                     .flex_col()
                     .w_full()
                     .max_w(CONTENT_MAX_WIDTH)
-                    .children(self.notices(&theme, cx))
+                    .relative()
+                    .when(!is_draft, |column| {
+                        column.children(self.notices(false, &theme, cx))
+                    })
                     .children(notice.map(|notice| {
                         div()
                             .mb_2()
@@ -2968,7 +2977,18 @@ impl Render for Composer {
                             .child(card),
                     )
                     .when(is_draft, |column| {
-                        column.children(self.context_strip.clone())
+                        // Out of flow, so a notice never moves the centred composer.
+                        let notices = div()
+                            .absolute()
+                            .top_full()
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .pt_4()
+                            .children(self.notices(true, &theme, cx));
+                        column.children(self.context_strip.clone()).child(notices)
                     }),
             )
             .into_any_element()

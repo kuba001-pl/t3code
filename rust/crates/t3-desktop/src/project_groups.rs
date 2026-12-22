@@ -1,8 +1,10 @@
 //! Projects that are one repository, on one machine or several (`state/projectGrouping.ts`).
 
-use gpui_kit::App;
+use std::collections::HashMap;
+
+use gpui_kit::{App, Entity};
 use serde_json::Value;
-use t3_client::t3_protocol::common::ProjectId;
+use t3_client::t3_protocol::common::{ProjectId, new_id};
 use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 
 use crate::session::Session;
@@ -41,6 +43,24 @@ impl Group<'_> {
         self.members.iter().any(|member| member.id == *id)
     }
 
+    /// Pinning writes every checkout, so any pinned one stands for the group.
+    pub fn is_pinned(&self) -> bool {
+        self.members.iter().any(|member| is_pinned(member))
+    }
+
+    pub fn is_archived(&self) -> bool {
+        (self.members.iter()).all(|member| has_stamp(member, "archivedAt"))
+    }
+
+    /// `canPinProjectGroup`: older servers drop the pin.
+    pub fn can_pin(&self, session: &Session) -> bool {
+        (self.members.iter()).all(|member| {
+            session
+                .machine(member.server)
+                .supports("projectOrganization")
+        })
+    }
+
     /// `getSidebarProjectPickerEntries`: the checkout picking this entry stands for, on the
     /// machine of the project now open when it has one.
     pub fn target(&self, current: Option<&ProjectShell>) -> &ProjectShell {
@@ -54,6 +74,66 @@ impl Group<'_> {
             .or_else(|| here.next())
             .map_or(self.representative, |member| member)
     }
+}
+
+fn has_stamp(project: &ProjectShell, name: &str) -> bool {
+    project.extra.get(name).is_some_and(Value::is_string)
+}
+
+pub fn is_pinned(project: &ProjectShell) -> bool {
+    has_stamp(project, "pinnedAt")
+}
+
+/// `setProjectGroupPinned`: writes each checkout in turn, once every machine is connected, and
+/// reports the first failure.
+pub fn set_pinned(
+    session: &Entity<Session>,
+    members: Vec<(ServerKey, ProjectId)>,
+    pinned: bool,
+    cx: &mut App,
+) {
+    let failure = if pinned {
+        "Failed to pin project"
+    } else {
+        "Failed to unpin project"
+    };
+    let report = move |title: String, detail: String, cx: &mut App| {
+        let toast = crate::toast::Toast::new(crate::toast::Kind::Error, title);
+        crate::toast::show(toast.description(detail), cx);
+    };
+    let state = session.read(cx);
+    let several = members.len() > 1;
+    let mut machines = members.iter().map(|(server, _)| state.machine(*server));
+    if let Some(away) = machines.find(|machine| !machine.is_connected()) {
+        let detail = format!("Connect {} and try again.", away.saved.label);
+        report(failure.into(), detail, cx);
+        return;
+    }
+    let session = session.downgrade();
+    cx.spawn(async move |cx| {
+        for (server, id) in members {
+            let Ok((label, answer)) = session.read_with(cx, |session, _| {
+                let payload = serde_json::json!({
+                    "type": "project.update", "commandId": new_id(),
+                    "projectId": id, "pinned": pinned,
+                });
+                let label = session.machine(server).saved.label.clone();
+                (label, session.call_on(server, "projects.mutate", payload))
+            }) else {
+                return;
+            };
+            if let Err(error) = answer.await {
+                let title = if several {
+                    format!("{failure} on {label}")
+                } else {
+                    failure.to_owned()
+                };
+                cx.update(|cx| report(title, error.message, cx));
+                return;
+            }
+        }
+    })
+    .detach();
 }
 
 fn identity(project: &ProjectShell) -> Option<&Value> {
@@ -202,6 +282,49 @@ pub fn groups<'a>(session: &'a Session, cx: &App) -> Vec<Group<'a>> {
             }
         })
         .collect()
+}
+
+/// `sortLogicalProjectsForSidebar`: by the "Project order" setting, over the threads listed.
+pub fn sort(groups: &mut [Group], session: &Session, cx: &App) {
+    let settings = cx.try_global::<ClientSettings>();
+    let order = settings.and_then(|settings| settings.values.get("sidebarProjectSortOrder"));
+    let created = match order.and_then(Value::as_str) {
+        Some("manual") => return,
+        order => order == Some("created_at"),
+    };
+    let time = |stamp: &str| crate::time::parse_iso_ms(stamp).unwrap_or(i64::MIN);
+    let mut latest: HashMap<&ProjectId, i64> = HashMap::new();
+    for thread in session.shell.threads.values() {
+        if thread.archived_at.is_some() || !thread.is_listed() {
+            continue;
+        }
+        let used = thread
+            .extra
+            .get("latestUserMessageAt")
+            .and_then(Value::as_str);
+        let at = time(if created {
+            &thread.created_at
+        } else {
+            used.unwrap_or(&thread.updated_at)
+        });
+        let known = latest.entry(&thread.project_id).or_insert(at);
+        *known = at.max(*known);
+    }
+    groups.sort_by_cached_key(|group| {
+        let threads = group
+            .members
+            .iter()
+            .filter_map(|member| latest.get(&member.id));
+        let own = &group.representative;
+        let at = threads.max().copied().unwrap_or_else(|| {
+            time(if created {
+                &own.created_at
+            } else {
+                &own.updated_at
+            })
+        });
+        (std::cmp::Reverse(at), group.label.to_lowercase())
+    });
 }
 
 /// `useLogicalProjectEnvironments`: the project a new thread could start in on each machine that

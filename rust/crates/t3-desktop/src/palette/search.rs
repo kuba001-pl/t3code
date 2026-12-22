@@ -690,6 +690,23 @@ fn linked(thread: &ThreadShell) -> Vec<Linked> {
     all
 }
 
+/// `pullRequestMatchesSearchQuery`: every word is in the thread's pull requests.
+pub(super) fn names_pull_request(query: &Query, thread: &ThreadShell) -> bool {
+    let mut terms = String::new();
+    for link in linked(thread).into_iter().filter(|link| !link.issue) {
+        for term in [link.name]
+            .into_iter()
+            .chain(link.references)
+            .chain(link.title)
+        {
+            terms.push_str(&term.to_lowercase());
+            terms.push(' ');
+        }
+    }
+    let mut words = query.text.split(' ');
+    !terms.is_empty() && words.all(|word| terms.contains(word))
+}
+
 /// The link without its scheme and anything past the pull request or issue.
 fn canonical_link(link: &str) -> String {
     let link = link.to_lowercase();

@@ -208,6 +208,8 @@ pub struct BranchToolbar {
     /// `subscribeVcsStatus` on the checkout the thread runs in (`branchCwd`).
     pub status: VcsStatus,
     status_cwd: Option<String>,
+    /// How far cloning the project was when `status_cwd` was asked about.
+    status_clone: Option<String>,
     status_stream: Option<(Pump, Task<()>)>,
     /// The draft's own branch (`draftThread.branch`), set by a pick on the checkout; the branch's
     /// pull request shows only while it names the checked-out branch.
@@ -300,6 +302,7 @@ impl BranchToolbar {
             surface: None,
             status: VcsStatus::default(),
             status_cwd: None,
+            status_clone: None,
             status_stream: None,
             picked: None,
             new_worktree: false,
@@ -409,9 +412,12 @@ impl BranchToolbar {
     /// tree's files as the branch selector does.
     fn follow_status(&mut self, cx: &mut Context<Self>) {
         let cwd = self.branch_cwd();
-        if cwd == self.status_cwd && self.status_stream.is_some() {
+        let clone = self.session.read(cx).open_clone();
+        let clone = clone.and_then(|clone| clone["phase"].as_str().map(str::to_owned));
+        if cwd == self.status_cwd && clone == self.status_clone && self.status_stream.is_some() {
             return;
         }
+        self.status_clone = clone;
         self.status_cwd = cwd.clone();
         self.status = VcsStatus::default();
         self.status_stream = None;

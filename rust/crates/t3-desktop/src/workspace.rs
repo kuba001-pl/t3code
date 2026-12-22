@@ -2100,6 +2100,11 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &PinThread, _, cx| {
+                if let Some(palette) = this.palette.clone()
+                    && palette.update(cx, |palette, cx| palette.pin_highlighted(cx))
+                {
+                    return;
+                }
                 this.session.update(cx, |session, cx| {
                     if let Selection::Thread(id) = session.selection.clone() {
                         let thread = session.shell.threads.get(&id);
