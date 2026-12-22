@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::SharedState;
-use crate::auth::{self, MCP_CLIENT_SUBJECT, SessionMethod};
+use crate::auth::{self, MCP_CLIENT_SUBJECT, NewSession, SessionMethod};
 use crate::secrets::SecretStore;
 
 const SIGNING_SECRET_NAME: &str = "mcp-oauth-signing-key";
@@ -163,10 +163,10 @@ struct Urls {
     resource: String,
 }
 
-/// `requestUrls`: the origin the request reached, honouring `X-Forwarded-Proto: https`.
-fn request_urls(headers: &HeaderMap) -> Urls {
+/// The origin the request reached, honouring `X-Forwarded-Proto: https`.
+pub fn request_origin(headers: &HeaderMap) -> String {
     let https = auth::header(headers, "x-forwarded-proto") == Some("https");
-    let origin = auth::header(headers, "host")
+    auth::header(headers, "host")
         .and_then(|host| {
             url::Url::parse(&format!(
                 "{}://{host}/",
@@ -177,7 +177,11 @@ fn request_urls(headers: &HeaderMap) -> Urls {
         .map_or_else(
             || "http://localhost".to_owned(),
             |url| url.origin().ascii_serialization(),
-        );
+        )
+}
+
+fn request_urls(headers: &HeaderMap) -> Urls {
+    let origin = request_origin(headers);
     Urls {
         resource: format!("{origin}/mcp"),
         issuer: origin,
@@ -853,10 +857,11 @@ async fn approving_session(
     if !(session.has_scope("access:write") && session.has_scope("orchestration:read")) {
         return None;
     }
-    // No DPoP-bound sessions here, so the holder is always the session itself.
-    let token = state
-        .mcp_oauth
-        .csrf_token(&session.session_id, authorization);
+    let holder = match &session.proof_key {
+        Some(key) => format!("dpop:{key}"),
+        None => session.session_id.clone(),
+    };
+    let token = state.mcp_oauth.csrf_token(&holder, authorization);
     Some((token, session.scopes))
 }
 
@@ -1327,14 +1332,18 @@ async fn exchange_code(
             }
             inner
                 .auth
-                .issue_session_claims(
+                .issue(
                     connection,
-                    MCP_CLIENT_SUBJECT,
-                    &issued_scopes,
-                    SessionMethod::Bearer,
-                    &client,
-                    (pending.access != "read-only").then_some(pending.access.as_str()),
-                    pending.peer_link,
+                    &NewSession {
+                        subject: MCP_CLIENT_SUBJECT,
+                        scopes: &issued_scopes,
+                        method: SessionMethod::Bearer,
+                        client: &client,
+                        runtime_mode_ceiling: (pending.access != "read-only")
+                            .then_some(pending.access.as_str()),
+                        peer_link: pending.peer_link,
+                        proof_key: None,
+                    },
                 )
                 .map(Some)
         })

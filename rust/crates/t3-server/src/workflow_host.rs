@@ -137,6 +137,7 @@ async fn rpc(state: &SharedState, args: &Value) -> Answer {
         settings_client: Default::default(),
         rpc_client_id: 0,
         upload_route: Default::default(),
+        proof_key: None,
     };
     let Reply::Exit(exit) = Box::pin(crate::rpc::dispatch(
         state,

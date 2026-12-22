@@ -155,6 +155,7 @@ async fn client_pairing(
                 None,
                 Some(&format!("Link · via {via}")),
                 auth::PAIRING_TTL_MS,
+                None,
             ),
             None => {
                 let label: String = request
@@ -168,6 +169,7 @@ async fn client_pairing(
                     "one-time-token",
                     Some(&format!("{label} · via {via}")),
                     CLIENT_PAIRING_TTL_MS,
+                    None,
                 )
             }
         })

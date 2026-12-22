@@ -9,6 +9,7 @@
 pub mod auth;
 pub mod config;
 pub mod device;
+mod dpop;
 pub mod environment;
 pub mod feedback;
 pub mod forge;

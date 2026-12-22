@@ -300,7 +300,13 @@ impl McpState {
 }
 
 pub fn routes() -> Router<SharedState> {
-    Router::new().route(MCP_PATH, post(handle).get(no_stream).delete(end_session))
+    Router::new().route(
+        MCP_PATH,
+        post(handle)
+            .get(no_stream)
+            .delete(end_session)
+            .fallback(no_stream),
+    )
 }
 
 /// No standalone server-initiated stream is offered: requests to the client ride on the stream
@@ -350,17 +356,25 @@ const UNKNOWN_SESSION: &str = "Unknown or expired MCP-Session-Id; send initializ
 const SESSION_REQUIRED: &str =
     "MCP-Session-Id header is required; send initialize to start a session";
 
-fn unauthorized(presented: bool) -> Response {
-    let challenge = if presented {
-        "Bearer error=\"invalid_token\""
-    } else {
-        "Bearer"
-    };
+/// The challenge tells a client where to sign in. Launched agents (`offer_oauth` off) cannot open
+/// a browser for that, and it would mint them a credential that outlives their session.
+fn unauthorized(headers: &HeaderMap, presented: bool, offer_oauth: bool) -> Response {
+    let mut challenge = Vec::new();
+    if offer_oauth {
+        challenge.push(format!(
+            "resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
+            crate::mcp_oauth::request_origin(headers)
+        ));
+    }
+    if presented {
+        challenge.push("error=\"invalid_token\"".to_owned());
+    }
+    let challenge = format!("Bearer {}", challenge.join(", "));
     (
         StatusCode::UNAUTHORIZED,
         [
             (header::CACHE_CONTROL, "no-store"),
-            (header::WWW_AUTHENTICATE, challenge),
+            (header::WWW_AUTHENTICATE, challenge.trim_end()),
         ],
         axum::Json(json!({
             "error": "invalid_mcp_credential",
@@ -384,7 +398,7 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
 /// A thread credential, or an outside client's session; app sessions never reach `/mcp`.
 async fn authenticate(state: &SharedState, headers: &HeaderMap) -> Result<Caller, Response> {
     let Some(token) = bearer_token(headers) else {
-        return Err(unauthorized(false));
+        return Err(unauthorized(headers, false, true));
     };
     if let Some(credential) = state.auth.thread_credentials.resolve(&token) {
         return Ok(Caller::thread(credential));
@@ -398,11 +412,12 @@ async fn authenticate(state: &SharedState, headers: &HeaderMap) -> Result<Caller
         {
             return Ok(Caller::thread(credential));
         }
-        return Err(unauthorized(true));
+        return Err(unauthorized(headers, true, false));
     }
     match authenticate_client(state, headers).await {
         Ok(client) => Ok(Caller::client(client)),
-        Err(_) => Err(unauthorized(true)),
+        // A signed token names an outside client's session; anything else came from an agent.
+        Err(_) => Err(unauthorized(headers, true, token.contains('.'))),
     }
 }
 
@@ -600,7 +615,7 @@ async fn with_request_flags(state: &SharedState, headers: &HeaderMap, caller: &m
         .filter(|mode| matches!(*mode, "deferred" | "deferred-proxy"))
         .map(str::to_owned);
     caller.direct_tools = read_header(headers, DIRECT_TOOLS_HEADER).map(str::trim) == Some("1");
-    caller.origin = read_header(headers, "host").map(|host| format!("http://{host}"));
+    caller.origin = Some(crate::mcp_oauth::request_origin(headers));
     if let Some(thread) = &caller.thread {
         let id = thread.thread_id.clone();
         caller.flags.fenced = state

@@ -155,6 +155,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     let serving = state.clone();
     state.host.settings.sweep_orphaned_project_overrides().await;
     crate::host::telemetry::start(&state);
+    crate::dpop::start_marker_sweep(config.secrets_dir());
     crate::host::cleanup::start(&state);
     crate::host::usage_sources::start(&state);
     crate::forge::pr_linked::start(&state);
@@ -211,6 +212,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
                 "administrative-bootstrap",
                 None,
                 ttl,
+                None,
             )
         })
         .await?;

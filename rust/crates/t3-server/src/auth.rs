@@ -4,8 +4,7 @@
 //! Tokens are `base64url(claims JSON).base64url(HMAC-SHA256(key, <that base64url string>))`,
 //! unpadded, keyed by `secrets/server-signing-key.bin`. Sessions live in `auth_sessions`, one-time
 //! pairing credentials in `auth_pairing_links`. A token issued by either server verifies on the
-//! other. DPoP-bound tokens are refused (this server issues bearer and cookie sessions only and
-//! does not advertise `accessTokenRenewal`).
+//! other. A DPoP-bound token (`jkt`) only counts with a proof from its key ([`crate::dpop`]).
 
 use std::collections::HashMap;
 
@@ -18,10 +17,16 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::{Mode, ServerConfig};
+use crate::dpop::{self, DpopFailure, Proof};
+use crate::secrets::SecretStore;
 use crate::settings_redaction::SettingsClient;
 use crate::time;
 
 pub const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// `RENEWABLE_ACCESS_TOKEN_TTL`: a stolen key-bound token is short-lived, and its session renews.
+const DPOP_TOKEN_TTL_MS: i64 = 60 * 60 * 1000;
+/// `PAIRING_LINK_SUBJECT`.
+pub const PAIRING_LINK_SUBJECT: &str = "one-time-token";
 pub const WEBSOCKET_TICKET_TTL_MS: i64 = 5 * 60 * 1000;
 pub const PAIRING_TTL_MS: i64 = 5 * 60 * 1000;
 pub const DEV_STARTUP_PAIRING_TTL_MS: i64 = 24 * 60 * 60 * 1000;
@@ -128,8 +133,6 @@ pub fn scope_response(scopes: &[String]) -> (Vec<String>, Vec<String>) {
 pub enum SessionMethod {
     BrowserCookie,
     Bearer,
-    /// Listed like `EnvironmentAuthPolicy` does; clients only bind DPoP keys on hosts that
-    /// advertise `accessTokenRenewal`, which this server does not.
     Dpop,
 }
 
@@ -176,6 +179,8 @@ pub struct Session {
     pub rpc_client_id: u64,
     /// How the socket reached this server; set by `/ws`.
     pub upload_route: UploadRoute,
+    /// The thumbprint of the DPoP key the credential is bound to.
+    pub proof_key: Option<String>,
 }
 
 impl Session {
@@ -191,6 +196,9 @@ pub enum CredentialFailure {
     Invalid,
     Expired,
     Revoked,
+    Dpop(DpopFailure),
+    /// The credential could not be checked, which says nothing about it.
+    Unavailable,
 }
 
 impl CredentialFailure {
@@ -208,6 +216,7 @@ impl CredentialFailure {
         match self {
             Self::Expired => body["credentialFailureReason"] = json!("session_expired"),
             Self::Revoked => body["credentialFailureReason"] = json!("session_revoked"),
+            Self::Dpop(reason) => body["dpopFailureReason"] = json!(reason.as_str()),
             _ => {}
         }
         body["traceId"] = json!(trace_id());
@@ -254,6 +263,17 @@ pub enum ConsumeFailure {
     ScopeNotGranted,
 }
 
+/// What [`Auth::issue`] puts in a session.
+pub struct NewSession<'a> {
+    pub subject: &'a str,
+    pub scopes: &'a [String],
+    pub method: SessionMethod,
+    pub client: &'a ClientMetadata,
+    pub runtime_mode_ceiling: Option<&'a str>,
+    pub peer_link: bool,
+    pub proof_key: Option<&'a str>,
+}
+
 pub struct Auth {
     key: Vec<u8>,
     pub cookie_name: String,
@@ -264,6 +284,10 @@ pub struct Auth {
     pub thread_credentials: std::sync::Arc<crate::mcp::registry::Registry>,
     /// Bumped when pairing links or sessions change, for `subscribeAuthAccess`.
     pub access_changes: tokio::sync::watch::Sender<u64>,
+    secrets: SecretStore,
+    /// `latestSessionByProofKey`: the newest session per DPoP key, which a live socket moves to
+    /// when its own session runs out.
+    latest_by_proof_key: std::sync::Mutex<HashMap<String, String>>,
 }
 
 type HmacSha256 = Hmac<Sha256>;
@@ -325,6 +349,8 @@ impl Auth {
             trusted_origins,
             thread_credentials: std::sync::Arc::default(),
             access_changes: tokio::sync::watch::Sender::new(0),
+            secrets: SecretStore::new(config.secrets_dir()),
+            latest_by_proof_key: std::sync::Mutex::default(),
         }
     }
 
@@ -426,32 +452,47 @@ impl Auth {
         client: &ClientMetadata,
         runtime_mode_ceiling: Option<&str>,
     ) -> rusqlite::Result<IssuedSession> {
-        self.issue_session_claims(
+        self.issue(
             connection,
+            &NewSession {
+                subject,
+                scopes,
+                method,
+                client,
+                runtime_mode_ceiling,
+                peer_link: false,
+                proof_key: None,
+            },
+        )
+    }
+
+    /// `SessionStore.issue`, claims in its order: `jkt`, `rtc`, `plk` and `rnw` before `iat`.
+    pub fn issue(
+        &self,
+        connection: &Connection,
+        session: &NewSession<'_>,
+    ) -> rusqlite::Result<IssuedSession> {
+        let NewSession {
             subject,
             scopes,
             method,
             client,
-            runtime_mode_ceiling,
-            false,
-        )
-    }
-
-    /// `SessionStore.issue`, claims in its order: `rtc` and a peer link's `plk` before `iat`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn issue_session_claims(
-        &self,
-        connection: &Connection,
-        subject: &str,
-        scopes: &[String],
-        method: SessionMethod,
-        client: &ClientMetadata,
-        runtime_mode_ceiling: Option<&str>,
-        peer_link: bool,
-    ) -> rusqlite::Result<IssuedSession> {
+            ..
+        } = session;
         let session_id = uuid::Uuid::new_v4().to_string();
         let issued_at = time::now_ms();
-        let expires_at = issued_at + SESSION_TTL_MS;
+        let token_ttl = match session.proof_key {
+            Some(_) => DPOP_TOKEN_TTL_MS,
+            None => SESSION_TTL_MS,
+        };
+        let expires_at = issued_at + token_ttl;
+        // Only a plain pairing link's session renews: its row outlives the token.
+        let renewable = session.proof_key.is_some() && *subject == PAIRING_LINK_SUBJECT;
+        let row_expires_at = if renewable {
+            issued_at + SESSION_TTL_MS
+        } else {
+            expires_at
+        };
         let mut claims = json!({
             "v": 1,
             "kind": "session",
@@ -460,11 +501,17 @@ impl Auth {
             "scopes": scopes,
             "method": method.as_str(),
         });
-        if let Some(ceiling) = runtime_mode_ceiling {
+        if let Some(key) = session.proof_key {
+            claims["jkt"] = json!(key);
+        }
+        if let Some(ceiling) = session.runtime_mode_ceiling {
             claims["rtc"] = json!(ceiling);
         }
-        if peer_link {
+        if session.peer_link {
             claims["plk"] = json!(1);
+        }
+        if renewable {
+            claims["rnw"] = json!(1);
         }
         claims["iat"] = json!(issued_at);
         claims["exp"] = json!(expires_at);
@@ -472,7 +519,7 @@ impl Auth {
             "INSERT INTO auth_sessions (session_id, subject, scopes, method, client_label,
                client_ip_address, client_user_agent, client_device_type, client_os, client_browser,
                issued_at, expires_at, revoked_at, proof_key_thumbprint)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13)",
             params![
                 session_id,
                 subject,
@@ -485,9 +532,16 @@ impl Auth {
                 client.os,
                 client.browser,
                 time::format_iso(issued_at),
-                time::format_iso(expires_at),
+                time::format_iso(row_expires_at),
+                session.proof_key,
             ],
         )?;
+        if let Some(key) = session.proof_key {
+            self.latest_by_proof_key
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key.to_owned(), session_id.clone());
+        }
         self.notify_access_changed();
         Ok(IssuedSession {
             token: self.encode_token(&claims),
@@ -496,7 +550,76 @@ impl Auth {
         })
     }
 
-    /// Verifies a session token against its signature and its `auth_sessions` row.
+    /// `SessionStore.renew`: a fresh token for the session `token` belongs to, even one that ran
+    /// out, while its row lasts. The proof is spent once nothing else can refuse the renewal.
+    pub fn renew(
+        &self,
+        connection: &Connection,
+        token: &str,
+        proof: &Proof,
+    ) -> rusqlite::Result<Result<(IssuedSession, Vec<String>), CredentialFailure>> {
+        const INVALID: CredentialFailure = CredentialFailure::Invalid;
+        let Some(mut claims) = self
+            .decode_token(token)
+            .filter(|claims| claims["kind"] == "session")
+        else {
+            return Ok(Err(INVALID));
+        };
+        if claims["rnw"] != 1 || claims["jkt"] != proof.thumbprint {
+            return Ok(Err(INVALID));
+        }
+        let Some(session_id) = claims["sid"].as_str().map(str::to_owned) else {
+            return Ok(Err(INVALID));
+        };
+        let row = match self.session_row(connection, &session_id) {
+            Ok(row) => row,
+            Err(failure) => return Ok(Err(failure)),
+        };
+        if let Err(failure) = proof.consume(&self.secrets) {
+            return Ok(Err(failure));
+        }
+        let now = time::now_ms();
+        let expires_at = now + DPOP_TOKEN_TTL_MS;
+        let extended = connection.execute(
+            "UPDATE auth_sessions SET expires_at = ?1
+             WHERE session_id = ?2 AND revoked_at IS NULL AND expires_at > ?3",
+            params![
+                time::format_iso(now + SESSION_TTL_MS),
+                session_id,
+                time::format_iso(now),
+            ],
+        )?;
+        if extended == 0 {
+            return Ok(Err(INVALID));
+        }
+        claims["iat"] = json!(now);
+        claims["exp"] = json!(expires_at);
+        self.notify_access_changed();
+        Ok(Ok((
+            IssuedSession {
+                token: self.encode_token(&claims),
+                session_id,
+                expires_at_ms: expires_at,
+            },
+            row.scopes,
+        )))
+    }
+
+    /// Spends the proof a new renewable session is bound with; other bound sessions leave theirs.
+    pub fn spend_binding_proof(
+        &self,
+        subject: &str,
+        proof: &Proof,
+    ) -> Result<(), CredentialFailure> {
+        if subject == PAIRING_LINK_SUBJECT {
+            proof.consume(&self.secrets)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Verifies a session token against its signature and its `auth_sessions` row. A token bound
+    /// to a key ([`Session::proof_key`]) still needs its proof checked.
     pub fn verify_session_token(
         &self,
         connection: &Connection,
@@ -505,10 +628,6 @@ impl Auth {
         let claims = self.decode_token(token).ok_or(CredentialFailure::Invalid)?;
         let version = claims.get("v").and_then(Value::as_i64);
         if !matches!(version, Some(1 | 2)) || claims.get("kind") != Some(&json!("session")) {
-            return Err(CredentialFailure::Invalid);
-        }
-        // DPoP-bound tokens need a proof this server does not verify.
-        if claims.get("jkt").is_some() {
             return Err(CredentialFailure::Invalid);
         }
         let session_id = claims
@@ -542,6 +661,7 @@ impl Auth {
             settings_client: SettingsClient::default(),
             rpc_client_id: 0,
             upload_route: UploadRoute::default(),
+            proof_key: claims["jkt"].as_str().map(str::to_owned),
         })
     }
 
@@ -583,15 +703,62 @@ impl Auth {
         })
     }
 
-    /// Whether a session is still neither revoked nor expired; sockets check this while open.
-    pub fn session_is_live(&self, connection: &Connection, session: &Session) -> bool {
-        session.expires_at_ms > time::now_ms()
-            && self.session_row(connection, &session.session_id).is_ok()
+    /// `awaitInvalidation`: whether a socket opened with `session` may stay open. `chain` holds
+    /// the sessions it has used, oldest first. Revoking any of them ends it; when the last runs
+    /// out it moves to the newest session of the same key, if that grants no less.
+    pub fn socket_is_live(
+        &self,
+        connection: &Connection,
+        session: &Session,
+        chain: &mut Vec<String>,
+    ) -> bool {
+        let mut last = Err(CredentialFailure::Invalid);
+        for id in chain.iter() {
+            last = self.session_row(connection, id);
+            if matches!(&last, Err(failure) if *failure != CredentialFailure::Expired) {
+                return false;
+            }
+        }
+        while last.is_err() {
+            let key = session.proof_key.clone().or_else(|| {
+                connection
+                    .query_row(
+                        "SELECT proof_key_thumbprint FROM auth_sessions WHERE session_id = ?1",
+                        [&session.session_id],
+                        |row| row.get(0),
+                    )
+                    .ok()
+                    .flatten()
+            });
+            let newest = key.and_then(|key| {
+                self.latest_by_proof_key
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&key)
+                    .cloned()
+            });
+            let Some(newest) = newest.filter(|id| !chain.contains(id)) else {
+                return false;
+            };
+            last = self.session_row(connection, &newest);
+            let grants_no_less = last.as_ref().is_ok_and(|row| {
+                row.subject == session.subject
+                    && session
+                        .scopes
+                        .iter()
+                        .all(|scope| row.scopes.contains(scope))
+            });
+            if !grants_no_less {
+                return false;
+            }
+            chain.push(newest);
+        }
+        true
     }
 
     pub fn issue_websocket_ticket(
         &self,
-        session_id: &str,
+        session: &Session,
         audience: Option<&str>,
     ) -> (String, i64) {
         let issued_at = time::now_ms();
@@ -599,26 +766,45 @@ impl Auth {
         let mut claims = serde_json::Map::new();
         claims.insert("v".into(), json!(1));
         claims.insert("kind".into(), json!("websocket"));
-        claims.insert("sid".into(), json!(session_id));
+        claims.insert("sid".into(), json!(session.session_id));
         if let Some(audience) = audience {
             claims.insert("aud".into(), json!(audience));
+        }
+        // Media routes share one ticket across images and streams, which carry no proofs.
+        if let Some(key) = session
+            .proof_key
+            .as_ref()
+            .filter(|_| audience == Some("rpc"))
+        {
+            claims.insert("jkt".into(), json!(key));
         }
         claims.insert("iat".into(), json!(issued_at));
         claims.insert("exp".into(), json!(expires_at));
         (self.encode_token(&Value::Object(claims)), expires_at)
     }
 
-    /// Verifies a `wsTicket` for the RPC socket: its audience must be `rpc` or unset.
-    pub fn verify_websocket_ticket(
+    /// `authenticateWebSocketUpgrade`: a request that may carry its credential as a `wsTicket`
+    /// for `audience`, or for any route, and a key-bound ticket's proof as `dpop`.
+    pub fn authenticate_upgrade(
         &self,
         connection: &Connection,
-        ticket: &str,
+        headers: &HeaderMap,
+        query: &HashMap<String, String>,
+        audience: &str,
     ) -> Result<Session, CredentialFailure> {
-        self.verify_ticket_for(connection, ticket, "rpc")
+        let Some(ticket) = query.get("wsTicket").filter(|t| !t.trim().is_empty()) else {
+            return self.authenticate(connection, headers);
+        };
+        let session = self.verify_ticket(connection, ticket, audience)?;
+        if let Some(key) = &session.proof_key {
+            let sent = query.get("dpop").map(String::as_str);
+            let proof = sent.filter(|_| !headers.contains_key("dpop"));
+            dpop::check_request(headers, proof, Some(key), Some(ticket))?.consume(&self.secrets)?;
+        }
+        Ok(session)
     }
 
-    /// Verifies a `wsTicket` whose audience is `audience` or unset.
-    pub fn verify_ticket_for(
+    fn verify_ticket(
         &self,
         connection: &Connection,
         ticket: &str,
@@ -627,24 +813,26 @@ impl Auth {
         let claims = self
             .decode_token(ticket)
             .ok_or(CredentialFailure::Invalid)?;
-        if claims.get("kind") != Some(&json!("websocket")) || claims.get("jkt").is_some() {
-            return Err(CredentialFailure::Invalid);
-        }
-        if claims.get("aud").is_some_and(|aud| aud != audience) {
+        if claims.get("kind") != Some(&json!("websocket")) {
             return Err(CredentialFailure::Invalid);
         }
         let exp = claims
             .get("exp")
             .and_then(Value::as_i64)
             .ok_or(CredentialFailure::Invalid)?;
+        // The ticket ran out, not the session: its client only needs another.
         if exp <= time::now_ms() {
-            return Err(CredentialFailure::Expired);
+            return Err(CredentialFailure::Invalid);
         }
         let session_id = claims
             .get("sid")
             .and_then(Value::as_str)
             .ok_or(CredentialFailure::Invalid)?;
         let row = self.session_row(connection, session_id)?;
+        if row.subject == MCP_CLIENT_SUBJECT || claims.get("aud").is_some_and(|aud| aud != audience)
+        {
+            return Err(CredentialFailure::Invalid);
+        }
         Ok(Session {
             session_id: session_id.to_owned(),
             subject: row.subject,
@@ -654,46 +842,50 @@ impl Auth {
             settings_client: SettingsClient::default(),
             rpc_client_id: 0,
             upload_route: UploadRoute::default(),
+            proof_key: claims["jkt"].as_str().map(str::to_owned),
         })
     }
 
     /// The credential a request presents, in `selectRequestCredential` order: the session cookie,
-    /// `Authorization: Bearer`, `Authorization: DPoP` (refused), then the legacy cookie. Cookie
-    /// credentials also pass the Origin check.
+    /// `Authorization: Bearer`, `Authorization: DPoP`, then the legacy cookie. Cookie credentials
+    /// also pass the Origin check, and a key-bound token needs the request's DPoP proof.
     pub fn authenticate(
         &self,
         connection: &Connection,
         headers: &HeaderMap,
     ) -> Result<Session, CredentialFailure> {
+        const UNBOUND: CredentialFailure = CredentialFailure::Dpop(DpopFailure::InvalidProof);
+        let token = self.request_token(headers)?;
+        let session = self.verify_session_token(connection, &token)?;
         // `rejectMcpClientAudience`: MCP and peer-link sessions only work on the MCP endpoint.
-        self.authenticate_any(connection, headers)
-            .and_then(|session| {
-                if session.subject == MCP_CLIENT_SUBJECT {
-                    Err(CredentialFailure::Invalid)
-                } else {
-                    Ok(session)
-                }
-            })
+        if session.subject == MCP_CLIENT_SUBJECT {
+            return Err(CredentialFailure::Invalid);
+        }
+        let shown = header(headers, "authorization")
+            .map(str::trim)
+            .and_then(|value| strip_scheme(value, "dpop"));
+        match (&session.proof_key, shown) {
+            (None, None) => {}
+            (Some(key), Some(shown)) if shown == token => {
+                dpop::check_request(headers, None, Some(key), Some(&token))?
+                    .consume(&self.secrets)?;
+            }
+            _ => return Err(UNBOUND),
+        }
+        Ok(session)
     }
 
-    fn authenticate_any(
-        &self,
-        connection: &Connection,
-        headers: &HeaderMap,
-    ) -> Result<Session, CredentialFailure> {
+    fn request_token(&self, headers: &HeaderMap) -> Result<String, CredentialFailure> {
         let cookies = parse_cookies(headers);
         let authorization = header(headers, "authorization").map(str::trim);
         let bearer = authorization.and_then(|value| strip_scheme(value, "bearer"));
         let dpop = authorization.and_then(|value| strip_scheme(value, "dpop"));
         if let Some(token) = cookies.get(&self.cookie_name).filter(|t| !t.is_empty()) {
             self.check_cookie_origin(headers)?;
-            return self.verify_session_token(connection, token);
+            return Ok(token.clone());
         }
-        if let Some(token) = bearer {
-            return self.verify_session_token(connection, token);
-        }
-        if dpop.is_some() {
-            return Err(CredentialFailure::Invalid);
+        if let Some(token) = bearer.or(dpop) {
+            return Ok(token.to_owned());
         }
         if let Some(token) = self
             .legacy_cookie_name
@@ -701,7 +893,7 @@ impl Auth {
             .filter(|t| !t.is_empty())
         {
             self.check_cookie_origin(headers)?;
-            return self.verify_session_token(connection, token);
+            return Ok(token.clone());
         }
         Err(CredentialFailure::Missing)
     }
@@ -735,8 +927,10 @@ impl Auth {
         subject: &str,
         label: Option<&str>,
         ttl_ms: i64,
+        proof_key: Option<&str>,
     ) -> rusqlite::Result<PairingLink> {
-        let link = create_pairing_link(connection, scopes, subject, label, ttl_ms)?;
+        let link =
+            insert_pairing_link(connection, scopes, subject, label, ttl_ms, None, proof_key)?;
         self.notify_access_changed();
         Ok(link)
     }
@@ -745,12 +939,14 @@ impl Auth {
         self.access_changes.send_modify(|revision| *revision += 1);
     }
 
-    /// Consumes a one-time pairing credential (`PairingGrantStore.consume`).
+    /// Consumes a one-time pairing credential (`PairingGrantStore.consume`). One bound to a key
+    /// needs `proof_key` to be it.
     pub fn consume_pairing_credential(
         &self,
         connection: &Connection,
         credential: &str,
         requested_scopes: Option<&[String]>,
+        proof_key: Option<&str>,
     ) -> Result<PairingGrant, ConsumeFailure> {
         let normalized: String = credential
             .chars()
@@ -773,13 +969,13 @@ impl Auth {
                  WHERE credential = ?2 AND revoked_at IS NULL AND consumed_at IS NULL
                    AND expires_at > ?1
                    AND subject NOT LIKE 'mcp-approval:%'
-                   AND proof_key_thumbprint IS NULL
+                   AND (proof_key_thumbprint IS NULL OR proof_key_thumbprint = ?4)
                    AND requires_connect_approval = 0
                    AND (?3 IS NULL OR EXISTS (
                      SELECT 1 FROM json_each(?3) AS requested
                      WHERE requested.value IN (SELECT value FROM json_each(auth_pairing_links.scopes))))
                  RETURNING scopes, subject, label",
-                params![now, lookup, requested_json],
+                params![now, lookup, requested_json, proof_key],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -791,7 +987,26 @@ impl Auth {
             .optional()
             .map_err(|_| ConsumeFailure::Invalid)?;
         let Some((scopes, subject, label)) = row else {
-            return Err(ConsumeFailure::Invalid);
+            // A code that is good for other scopes stays unspent, and its client is told so.
+            let usable = connection
+                .query_row(
+                    "SELECT 1 FROM auth_pairing_links
+                     WHERE credential = ?1 AND revoked_at IS NULL AND consumed_at IS NULL
+                       AND expires_at > ?2
+                       AND (proof_key_thumbprint IS NULL OR proof_key_thumbprint = ?3)
+                       AND ?4 IS NOT NULL AND NOT EXISTS (
+                         SELECT 1 FROM json_each(?4) AS requested
+                         WHERE requested.value IN
+                           (SELECT value FROM json_each(auth_pairing_links.scopes)))",
+                    params![lookup, now, proof_key, requested_json],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(|_| ConsumeFailure::Invalid)?;
+            return Err(match usable {
+                Some(()) => ConsumeFailure::ScopeNotGranted,
+                None => ConsumeFailure::Invalid,
+            });
         };
         self.notify_access_changed();
         let grant_scopes: Vec<String> =
@@ -845,7 +1060,7 @@ pub fn create_pairing_link(
     label: Option<&str>,
     ttl_ms: i64,
 ) -> rusqlite::Result<PairingLink> {
-    insert_pairing_link(connection, scopes, subject, label, ttl_ms, None)
+    insert_pairing_link(connection, scopes, subject, label, ttl_ms, None, None)
 }
 
 /// `revokePairedClientsThePolicyDisallows`: ends sessions and unused codes whose way of pairing a
@@ -889,12 +1104,15 @@ pub fn create_mcp_approval_code(
     prefix: Option<&str>,
     label: Option<&str>,
     ttl_ms: i64,
+    proof_key: Option<&str>,
 ) -> rusqlite::Result<PairingLink> {
     let subject = match prefix {
         Some(_) => format!("mcp-approval:{access}"),
         None => format!("mcp-approval:peer-link:{access}"),
     };
-    insert_pairing_link(connection, scopes, &subject, label, ttl_ms, prefix)
+    insert_pairing_link(
+        connection, scopes, &subject, label, ttl_ms, prefix, proof_key,
+    )
 }
 
 fn insert_pairing_link(
@@ -904,6 +1122,7 @@ fn insert_pairing_link(
     label: Option<&str>,
     ttl_ms: i64,
     approval_prefix: Option<&str>,
+    proof_key: Option<&str>,
 ) -> rusqlite::Result<PairingLink> {
     let id = uuid::Uuid::new_v4().to_string();
     let code = generate_pairing_code();
@@ -916,7 +1135,7 @@ fn insert_pairing_link(
     connection.execute(
         "INSERT INTO auth_pairing_links (id, credential, method, scopes, subject, label,
            proof_key_thumbprint, requires_connect_approval, created_at, expires_at, consumed_at, revoked_at)
-         VALUES (?1, ?2, 'one-time-token', ?3, ?4, ?5, NULL, 0, ?6, ?7, NULL, NULL)",
+         VALUES (?1, ?2, 'one-time-token', ?3, ?4, ?5, ?8, 0, ?6, ?7, NULL, NULL)",
         params![
             id,
             credential,
@@ -925,6 +1144,7 @@ fn insert_pairing_link(
             label,
             time::format_iso(created_at),
             time::format_iso(expires_at),
+            proof_key,
         ],
     )?;
     Ok(PairingLink {

@@ -49,7 +49,7 @@ use t3_devices::Button;
 use super::input::{Gesture, Phase};
 use super::{DeviceError, HOST_ID, HUB_BASE_PATH, video};
 use crate::SharedState;
-use crate::auth::{CredentialFailure, MCP_CLIENT_SUBJECT, Session};
+use crate::auth::{CredentialFailure, Session};
 
 const READ: &str = "orchestration:read";
 const OPERATE: &str = "orchestration:operate";
@@ -131,31 +131,15 @@ async fn authenticate(
     query: &HashMap<String, String>,
     scope: &str,
 ) -> Result<Session, Response> {
-    let ticket = query
-        .get("wsTicket")
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty());
-    let (inner, headers) = (state.clone(), headers.clone());
+    let (inner, headers, query) = (state.clone(), headers.clone(), query.clone());
     let session = state
         .read(move |connection| {
-            Ok(match ticket {
-                // `authenticate` refuses MCP and peer-link sessions; a ticket minted for one is
-                // refused the same way.
-                Some(ticket) => inner
-                    .auth
-                    .verify_ticket_for(connection, &ticket, "media")
-                    .and_then(|session| {
-                        if session.subject == MCP_CLIENT_SUBJECT {
-                            Err(CredentialFailure::Invalid)
-                        } else {
-                            Ok(session)
-                        }
-                    }),
-                None => inner.auth.authenticate(connection, &headers),
-            })
+            Ok(inner
+                .auth
+                .authenticate_upgrade(connection, &headers, &query, "media"))
         })
         .await
-        .unwrap_or(Err(CredentialFailure::Invalid))
+        .unwrap_or(Err(CredentialFailure::Unavailable))
         .map_err(crate::http::auth_failure)?;
     if !session.has_scope(scope) {
         return Err((

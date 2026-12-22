@@ -23,7 +23,7 @@ use t3_protocol::rpc::{CauseReason, ClientMessage, Exit, RequestId, ServerMessag
 use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 
-use crate::auth::{CredentialFailure, MCP_CLIENT_SUBJECT, Session};
+use crate::auth::{CredentialFailure, Session};
 use crate::rpc::{self, Reply};
 use crate::settings_redaction::SettingsClient;
 use crate::{SharedState, time};
@@ -71,29 +71,19 @@ pub async fn upgrade(
         )
             .into_response();
     }
-    let ticket = query
-        .get("wsTicket")
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty());
     let inner = state.clone();
     let upload_route = crate::host::assets::serve::upload_route(&headers, peer);
     let session = state
-        .read(move |connection| {
-            Ok(match ticket {
-                Some(ticket) => inner.auth.verify_websocket_ticket(connection, &ticket),
-                None => inner.auth.authenticate(connection, &headers),
-            })
+        .read({
+            let query = query.clone();
+            move |connection| {
+                Ok(inner
+                    .auth
+                    .authenticate_upgrade(connection, &headers, &query, "rpc"))
+            }
         })
         .await
-        .unwrap_or(Err(CredentialFailure::Invalid))
-        .and_then(|session| {
-            // MCP sessions never get the app socket.
-            if session.subject == MCP_CLIENT_SUBJECT {
-                Err(CredentialFailure::Invalid)
-            } else {
-                Ok(session)
-            }
-        });
+        .unwrap_or(Err(CredentialFailure::Unavailable));
     let mut session = match session {
         Ok(session) => session,
         Err(failure) => return crate::http::auth_failure(failure),
@@ -272,6 +262,7 @@ async fn connection(
 
     let tasks: Tasks = Arc::default();
     let mut next_fiber_id: u64 = 1;
+    let mut session_chain = vec![session.session_id.clone()];
     let mut recheck = tokio::time::interval(SESSION_RECHECK);
     recheck.tick().await;
     loop {
@@ -280,14 +271,16 @@ async fn connection(
             () = tx.overflow.notified() => break,
             _ = recheck.tick() => {
                 let (inner, current) = (state.clone(), session.clone());
+                let mut chain = std::mem::take(&mut session_chain);
                 let live = state
-                    .read(move |connection| Ok(inner.auth.session_is_live(connection, &current)))
-                    .await
-                    .unwrap_or(false);
-                if live {
-                    continue;
-                }
-                break;
+                    .read(move |connection| {
+                        let live = inner.auth.socket_is_live(connection, &current, &mut chain);
+                        Ok(live.then_some(chain))
+                    })
+                    .await;
+                let Ok(Some(chain)) = live else { break };
+                session_chain = chain;
+                continue;
             }
         };
         let Some(Ok(message)) = message else {

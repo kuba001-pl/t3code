@@ -161,8 +161,7 @@ fn machine_kind() -> Option<&'static str> {
 }
 
 /// Capabilities this server implements, in Node's order. Keep this list honest: each one changes
-/// client behavior. Left out because the feature is missing: accessTokenRenewal and
-/// sessionKeyPairing (no DPoP), hostPressure off Linux, providerWorkspaceSnapshotsOnDemand,
+/// client behavior. Left out because the feature is missing: hostPressure off Linux, providerWorkspaceSnapshotsOnDemand,
 /// modelCatalogRefresh, previewTunnelSetting, serverBrowser, environmentName (read only at
 /// startup), voice, mcpHostedApproval.
 fn capabilities() -> Value {
@@ -171,6 +170,8 @@ fn capabilities() -> Value {
         "repositoryIdentity",
         "connectionProbe",
         "attachmentUploads",
+        "accessTokenRenewal",
+        "sessionKeyPairing",
         "questionAttachments",
     ] {
         capabilities.insert(name.into(), json!(true));
