@@ -1220,7 +1220,7 @@ impl FilesPanel {
                     .iter()
                     .find(|action| Some(&action["editor:".len()..]) == editor.as_str())?;
                 Some(Item::new(
-                    action,
+                    *action,
                     view::editor_label(&action["editor:".len()..]),
                 ))
             })
@@ -1263,7 +1263,7 @@ impl FilesPanel {
             return false;
         };
         match menu.key(key) {
-            KeyOutcome::Pick(id) => self.run_row_menu(id, window, cx),
+            KeyOutcome::Pick(id) => self.run_row_menu(&id, window, cx),
             KeyOutcome::Dismiss => self.row_menu = None,
             KeyOutcome::Moved | KeyOutcome::Ignored => {}
         }
@@ -1400,10 +1400,10 @@ impl FilesPanel {
                         .iter()
                         .flat_map(|item| std::iter::once(item).chain(&item.children))
                         .find(|item| item.id == id)
-                        .map(|item| item.id)
+                        .map(|item| item.id.clone())
                 });
                 if let Some(id) = picked {
-                    self.run_row_menu(id, window, cx);
+                    self.run_row_menu(&id, window, cx);
                 }
             }
             _ => return Err(format!("unknown files verb {verb}")),

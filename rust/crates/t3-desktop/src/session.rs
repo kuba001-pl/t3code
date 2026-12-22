@@ -37,6 +37,7 @@ use url::Url;
 use crate::attachments::Attachment;
 use crate::bridge::{self, Batch, Pump};
 use crate::credentials::{self, SavedServer};
+use crate::thread_list::Group;
 use crate::timeline::{self, Row, Timeline};
 
 /// The web app waits this long before it calls a dropped socket "reconnecting".
@@ -157,6 +158,8 @@ pub struct Session {
     pub undo_claims_shortcut: bool,
     /// The worktree (if any) and branch the next draft starts on, taken by the branch toolbar.
     pub draft_seed: Option<(Option<String>, String)>,
+    /// The thread group the open draft's thread joins ("New thread in group").
+    pub draft_group: Option<Group>,
     pub shell: ShellState,
     /// Bumped whenever `shell` changes, so views can skip unrelated notifications.
     pub shell_version: u64,
@@ -226,8 +229,8 @@ pub struct OpenPullRequest {
 
 impl EventEmitter<OpenPullRequest> for Session {}
 
-/// A snooze menu's "Custom…": the workspace opens the custom snooze dialog for this thread.
-pub struct RequestCustomSnooze(pub ThreadId);
+/// A snooze menu's "Custom…": the workspace opens the custom snooze dialog for these threads.
+pub struct RequestCustomSnooze(pub Vec<ThreadId>);
 
 impl EventEmitter<RequestCustomSnooze> for Session {}
 
@@ -235,6 +238,29 @@ impl EventEmitter<RequestCustomSnooze> for Session {}
 pub struct RequestGuestShare(pub ThreadId);
 
 impl EventEmitter<RequestGuestShare> for Session {}
+
+/// Opens the dialog that adds a thread to a group, or edits a group.
+pub struct RequestThreadGroup(pub crate::thread_groups::Request);
+
+impl EventEmitter<RequestThreadGroup> for Session {}
+
+/// Opens "Move thread to project" (`openThreadWorkspaceDialog`).
+pub struct RequestThreadMove(pub ThreadId);
+
+impl EventEmitter<RequestThreadMove> for Session {}
+
+/// Opens "Continue on another machine" (`openThreadHandoffDialog`).
+pub struct RequestThreadHandoff(pub ThreadId);
+
+impl EventEmitter<RequestThreadHandoff> for Session {}
+
+/// Unpins a group's threads, after asking when `confirmThreadUnpin` is on.
+pub struct RequestGroupUnpin {
+    pub name: String,
+    pub threads: Vec<ThreadId>,
+}
+
+impl EventEmitter<RequestGroupUnpin> for Session {}
 
 /// Asks before a thread is deleted (`confirmThreadDelete` defaults on).
 pub struct RequestDeleteThread(pub ThreadId);
@@ -274,6 +300,7 @@ impl Session {
             undo: None,
             undo_claims_shortcut: false,
             draft_seed: None,
+            draft_group: None,
             shell: ShellState::default(),
             shell_version: 0,
             config_version: 0,
@@ -768,10 +795,72 @@ impl Session {
             self.draft_thread_id = new_id();
         }
         self.selection = Selection::Draft(project_id);
+        self.draft_group = None;
         self.notice = None;
         self.thread.update(cx, ThreadModel::close);
         cx.emit(SelectionChanged);
         cx.notify();
+    }
+
+    pub fn start_draft_in_group(
+        &mut self,
+        project_id: ProjectId,
+        group: Group,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_draft(project_id, cx);
+        self.draft_group = Some(group);
+    }
+
+    /// The server's Thread groups setting (Settings → Labs).
+    pub fn thread_groups(&self) -> bool {
+        self.server_settings["threadGroupsEnabled"] == Value::Bool(true)
+    }
+
+    /// A capability the server advertises.
+    pub fn supports(&self, capability: &str) -> bool {
+        self.capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.extra.get(capability))
+            == Some(&Value::Bool(true))
+    }
+
+    /// Moves threads into a group, or out of theirs (`useSetThreadGroups`). A thread that changed
+    /// group since keeps its newer one.
+    pub fn set_group(
+        &mut self,
+        threads: Vec<ThreadId>,
+        group: Option<Group>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = group.as_ref().map_or(Value::Null, Group::wire);
+        for id in threads {
+            let Some(thread) = self.shell.threads.get(&id) else {
+                continue;
+            };
+            let expected = crate::thread_list::group(thread);
+            if expected == group {
+                continue;
+            }
+            let fields = json!({
+                "group": target,
+                "expectedGroup": expected.as_ref().map_or(Value::Null, Group::wire),
+            });
+            self.thread_command("thread.group.set", &id, fields, cx, |_, error, cx| {
+                if let Some(error) = error {
+                    // One toast however many threads failed.
+                    crate::toast::show(
+                        crate::toast::Toast::new(
+                            crate::toast::Kind::Error,
+                            "Some threads could not be updated",
+                        )
+                        .id("thread-group-failed")
+                        .description(error),
+                        cx,
+                    );
+                }
+            });
+        }
     }
 
     /// The open thread, or the thread the open draft will become.
@@ -929,7 +1018,13 @@ impl Session {
                 attachments: message.wire(),
                 extra: message_extra,
             }),
-            extra: Extra::new(),
+            extra: self
+                .draft_group
+                .as_ref()
+                .filter(|_| self.thread_groups())
+                .map(|group| ("group".to_owned(), group.wire()))
+                .into_iter()
+                .collect(),
         };
         self.thread
             .update(cx, |thread, cx| thread.set_busy(true, cx));
@@ -1203,13 +1298,29 @@ impl Session {
         true
     }
 
-    /// Moves the open thread off a thread that is leaving the list (`planForwardNavigation`).
-    fn leave_if_open(&mut self, thread_id: &ThreadId, cx: &mut Context<Self>) {
-        if self.selection != Selection::Thread(thread_id.clone()) {
+    /// Moves off the open thread when it is among those leaving the list
+    /// (`planForwardNavigation`).
+    fn leave_if_open(&mut self, leaving: &[ThreadId], cx: &mut Context<Self>) {
+        let Selection::Thread(thread_id) = &self.selection else {
+            return;
+        };
+        if !leaving.contains(thread_id) {
             return;
         }
-        let shelves = crate::thread_list::Shelves::of(&self.shell, "", crate::time::now_ms());
-        match shelves.neighbour(thread_id) {
+        let grouped = self.thread_groups();
+        let shelves =
+            crate::thread_list::Shelves::of(&self.shell, "", crate::time::now_ms(), grouped);
+        let toggled = grouped.then(|| crate::thread_groups::toggled(cx));
+        let hidden = |id: &ThreadId| {
+            toggled.as_ref().is_some_and(|toggled| {
+                self.shell
+                    .threads
+                    .get(id)
+                    .and_then(crate::thread_list::group)
+                    .is_some_and(|group| toggled.contains(&group.id))
+            })
+        };
+        match shelves.neighbour(thread_id, leaving, hidden) {
             Some(next) => self.select_thread(next, cx),
             None => {
                 if let Some(project) = self
@@ -1221,6 +1332,13 @@ impl Session {
                     self.start_draft(project, cx);
                 }
             }
+        }
+    }
+
+    pub fn settle_all(&mut self, threads: Vec<ThreadId>, cx: &mut Context<Self>) {
+        self.leave_if_open(&threads, cx);
+        for id in threads {
+            self.settle(id, cx);
         }
     }
 
@@ -1236,7 +1354,7 @@ impl Session {
             .get("unsettledAt")
             .cloned()
             .unwrap_or(Value::Null);
-        self.leave_if_open(&thread_id, cx);
+        self.leave_if_open(std::slice::from_ref(&thread_id), cx);
         let undo = UndoAction::Settled {
             thread_id: thread_id.clone(),
             unsettled_at,
@@ -1262,8 +1380,15 @@ impl Session {
         );
     }
 
+    pub fn snooze_all(&mut self, threads: Vec<ThreadId>, until: &str, cx: &mut Context<Self>) {
+        self.leave_if_open(&threads, cx);
+        for id in threads {
+            self.snooze(id, until.to_owned(), cx);
+        }
+    }
+
     pub fn snooze(&mut self, thread_id: ThreadId, until: String, cx: &mut Context<Self>) {
-        self.leave_if_open(&thread_id, cx);
+        self.leave_if_open(std::slice::from_ref(&thread_id), cx);
         let undo = UndoAction::Snoozed {
             thread_id: thread_id.clone(),
         };
@@ -1289,7 +1414,7 @@ impl Session {
     }
 
     pub fn archive(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
-        self.leave_if_open(&thread_id, cx);
+        self.leave_if_open(std::slice::from_ref(&thread_id), cx);
         self.thread_action(
             "thread.archive",
             thread_id,
@@ -1301,7 +1426,7 @@ impl Session {
     }
 
     pub fn delete(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
-        self.leave_if_open(&thread_id, cx);
+        self.leave_if_open(std::slice::from_ref(&thread_id), cx);
         self.thread_action(
             "thread.delete",
             thread_id,

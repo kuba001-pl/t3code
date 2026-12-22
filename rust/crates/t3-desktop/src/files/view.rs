@@ -276,13 +276,8 @@ pub(crate) fn source_preview(
             list(state, move |index, _, _| {
                 let line = text.lines.get(index).map(String::as_str).unwrap_or("");
                 let names = text.names.get(index).map_or(&[][..], Vec::as_slice);
-                let content = crate::diff::view::highlighted(
-                    line,
-                    names,
-                    &[],
-                    colors.bg,
-                    palette.as_ref(),
-                );
+                let content =
+                    crate::diff::view::highlighted(line, names, &[], colors.bg, palette.as_ref());
                 let is_active = index + 1 == active;
                 let (on_line, on_scroll_x) = (on_line.clone(), on_scroll_x.clone());
                 div()
@@ -761,13 +756,12 @@ impl FilesPanel {
             )
             .child(self.open_in(&path, is_folder, theme, cx))
             .when(raw, |row| {
-                row.child(
-                    wrap_action("files-wrap", wrap, theme)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                row.child(wrap_action("files-wrap", wrap, theme).on_click(cx.listener(
+                    move |this, _, _, cx| {
                         this.wrap_override = Some(!wrap);
                         cx.notify();
-                    })),
-                )
+                    },
+                )))
             })
             .when(markdown && text.is_some(), |row| {
                 let rendered = render_markdown(cx);

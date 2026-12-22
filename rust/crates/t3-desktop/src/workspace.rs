@@ -82,6 +82,8 @@ pub struct Workspace {
     pub workflows: Option<Entity<crate::workflows::WorkflowsView>>,
     pub theme_editor: Option<Entity<crate::theme_editor::ThemeEditor>>,
     pub guest_share: Option<Entity<crate::guest_share::GuestShareDialog>>,
+    /// The thread group, move or hand-off dialog.
+    thread_dialog: Option<AnyView>,
     pub lightbox: Option<Entity<Lightbox>>,
     /// A draft file's preview dialog.
     pub attachment_preview: Option<Entity<FilePreview>>,
@@ -328,6 +330,47 @@ impl Workspace {
         cx.subscribe_in(
             &session,
             window,
+            |this, _, event: &crate::session::RequestThreadGroup, window, cx| {
+                let request = event.0.clone();
+                this.show_thread_dialog(window, cx, |session, window, cx| {
+                    crate::thread_groups::GroupDialog::new(session, request, window, cx)
+                });
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &crate::session::RequestThreadMove, window, cx| {
+                let thread = event.0.clone();
+                this.show_thread_dialog(window, cx, |session, window, cx| {
+                    crate::thread_move::MoveDialog::new(session, thread, window, cx)
+                });
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &crate::session::RequestThreadHandoff, window, cx| {
+                let thread = event.0.clone();
+                this.show_thread_dialog(window, cx, |session, window, cx| {
+                    crate::thread_move::HandoffDialog::new(session, thread, window, cx)
+                });
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &crate::session::RequestGroupUnpin, window, cx| {
+                this.unpin_group(event, window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
             |this, _, event: &crate::session::RequestDeleteThread, window, cx| {
                 this.confirm_delete_thread(event.0.clone(), window, cx);
             },
@@ -421,6 +464,7 @@ impl Workspace {
             custom_snooze_return: None,
             _custom_snooze_events: None,
             guest_share: None,
+            thread_dialog: None,
             lightbox: None,
             attachment_preview: None,
             theme_add: None,
@@ -439,7 +483,7 @@ impl Workspace {
     /// Opens the custom snooze dialog (`requestCustomSnooze`) for a thread.
     pub fn open_custom_snooze(
         &mut self,
-        thread_id: String,
+        threads: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -450,17 +494,17 @@ impl Workspace {
         if self.custom_snooze.is_none() {
             self.custom_snooze_return = window.focused(cx);
         }
-        let dialog = cx.new(|cx| CustomSnooze::new(thread_id, window, cx));
+        let dialog = cx.new(|cx| CustomSnooze::new(threads, window, cx));
         self._custom_snooze_events = Some(cx.subscribe_in(
             &dialog,
             window,
             |this, _, event: &CustomSnoozeEvent, window, cx| match event {
                 CustomSnoozeEvent::Close => this.close_custom_snooze(window, cx),
-                CustomSnoozeEvent::Snooze(thread_id, until) => {
-                    let (thread_id, until) = (thread_id.clone(), until.clone());
+                CustomSnoozeEvent::Snooze(threads, until) => {
+                    let (threads, until) = (threads.clone(), until.clone());
                     this.close_custom_snooze(window, cx);
                     this.session
-                        .update(cx, |session, cx| session.snooze(thread_id, until, cx));
+                        .update(cx, |session, cx| session.snooze_all(threads, &until, cx));
                 }
                 CustomSnoozeEvent::EditOptions => {
                     this.close_custom_snooze(window, cx);
@@ -655,7 +699,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::guest_share::{GuestShareDialog, GuestShareEvent};
+        use crate::guest_share::GuestShareDialog;
         if self.palette.is_some() {
             self.close_palette(false, window, cx);
         }
@@ -665,7 +709,7 @@ impl Workspace {
         cx.subscribe_in(
             &dialog,
             window,
-            move |this, _, GuestShareEvent::Close, window, cx| {
+            move |this, _, crate::dialog::Dismissed, window, cx| {
                 this.guest_share = None;
                 if let Some(handle) = &restore {
                     window.focus(handle, cx);
@@ -676,6 +720,68 @@ impl Workspace {
         .detach();
         self.guest_share = Some(dialog);
         cx.notify();
+    }
+
+    fn show_thread_dialog<D: Render + gpui_kit::EventEmitter<crate::dialog::Dismissed>>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        build: impl FnOnce(Entity<Session>, &mut Window, &mut Context<D>) -> D,
+    ) {
+        if self.palette.is_some() {
+            self.close_palette(false, window, cx);
+        }
+        let restore = window.focused(cx);
+        let session = self.session.clone();
+        let dialog = cx.new(|cx| build(session, window, cx));
+        cx.subscribe_in(
+            &dialog,
+            window,
+            move |this, _, crate::dialog::Dismissed, window, cx| {
+                this.thread_dialog = None;
+                if let Some(handle) = &restore {
+                    window.focus(handle, cx);
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        self.thread_dialog = Some(dialog.into());
+        cx.notify();
+    }
+
+    /// Unpin group: asks first when unpinning asks (`confirmThreadUnpin`).
+    fn unpin_group(
+        &mut self,
+        event: &crate::session::RequestGroupUnpin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let threads = event.threads.clone();
+        let unpin = move |this: &mut Self, cx: &mut Context<Self>| {
+            this.session.update(cx, |session, cx| {
+                for thread in threads.clone() {
+                    session.set_pinned(thread, false, cx);
+                }
+            });
+        };
+        if crate::settings::store::client_value("confirmThreadUnpin", cx) != true {
+            unpin(self, cx);
+            return;
+        }
+        self.ask(
+            PendingConfirmArgs {
+                dialog: crate::dialog::Confirm {
+                    title: format!("Unpin group \"{}\"?", event.name).into(),
+                    description: Some(
+                        "This will move the group's threads out of your pinned section.".into(),
+                    ),
+                },
+                on_confirm: Box::new(move |this, _, cx| unpin(this, cx)),
+            },
+            window,
+            cx,
+        );
     }
 
     pub fn close_custom_snooze(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1724,6 +1830,7 @@ impl Render for Workspace {
         .children(self.palette.clone())
         .children(self.custom_snooze.clone())
         .children(self.guest_share.clone())
+        .children(self.thread_dialog.clone())
         .children(self.lightbox.clone())
         .children(
             self.attachment_preview

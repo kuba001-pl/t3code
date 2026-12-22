@@ -606,7 +606,7 @@ fn run(
         }
         "settings-close" => workspace.close_settings(window, cx),
         // `custom-snooze <thread-id>`: the "Custom…" snooze dialog.
-        "custom-snooze" => workspace.open_custom_snooze(rest.to_owned(), window, cx),
+        "custom-snooze" => workspace.open_custom_snooze(vec![rest.to_owned()], window, cx),
         // `drag <x0> <y0> <x1> <y1>`: press, move in 10 steps, release (map panning).
         "drag" => {
             let points: Vec<f32> = rest

@@ -459,6 +459,29 @@ impl ThreadView {
                     }),
             )
         });
+        let session = self.session.read(cx);
+        let group = session
+            .draft_group
+            .as_ref()
+            .filter(|_| session.thread_groups())
+            .map(|group| {
+                div()
+                    .mt_2()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .text_sm()
+                    .line_height(px(20.))
+                    .text_color(theme.muted_foreground)
+                    .child(icon("list-tree", px(16.), theme.muted_foreground))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("In group {}", group.name)),
+                    )
+            });
         let measured = self.hero_width.clone();
         let view = self.view.clone();
         let hero = content_lane(
@@ -467,7 +490,8 @@ impl ThreadView {
                 .flex_col()
                 .pb(px(16.))
                 .child(headline)
-                .children(subline),
+                .children(subline)
+                .children(group),
         );
         // The chat column's width (a right panel narrows it); only a change in the fit repaints.
         let probe = gpui_kit::canvas(

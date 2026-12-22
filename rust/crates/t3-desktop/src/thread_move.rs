@@ -1,0 +1,677 @@
+//! The dialogs that take a thread elsewhere: "Move thread to project"
+//! (`ThreadWorkspaceDialog.tsx`) and "Continue on another machine" (`ThreadHandoffDialog.tsx`).
+
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, deferred, div, px,
+};
+use serde_json::{Value, json};
+use t3_client::t3_protocol::common::ThreadId;
+use t3_client::t3_protocol::shell::ThreadShell;
+
+use crate::composer::radio;
+use crate::dialog::{self, Dismissed};
+use crate::session::Session;
+use crate::settings::widgets::{field, focus_ring, select_trigger};
+use crate::theme::{RADIUS, Theme};
+use crate::toast::{Kind, Toast};
+use crate::ui::{icon, theme};
+
+/// `threadCanStartHandoff`: no move under way or done.
+fn can_leave(thread: &ThreadShell) -> bool {
+    match thread.extra.get("handoff") {
+        None | Some(Value::Null) => true,
+        Some(handoff) => handoff["state"] == "failed",
+    }
+}
+
+/// "Move to project…" is offered (`canMoveThreadWorkspace`).
+pub fn can_move(session: &Session, thread: &ThreadShell) -> bool {
+    session.supports("threadWorkspaceMoves")
+        && thread.lineage.relationship_to_parent.as_deref() != Some("subagent")
+        && can_leave(thread)
+}
+
+/// "Continue on another machine…" is offered (`readCanMoveThreads`).
+pub fn can_continue_elsewhere(session: &Session, thread: &ThreadShell) -> bool {
+    session.supports("peerLinks")
+        && session.server_config["managedPolicy"]["limits"]["linkedEnvironments"]
+            != Value::Bool(false)
+        && can_leave(thread)
+}
+
+/// "Turn into project" is offered: a No project thread with its own folder
+/// (`canTurnThreadIntoProject`).
+pub fn can_become_project(session: &Session, thread: &ThreadShell) -> bool {
+    session.supports("threadProjectFromScratch")
+        && thread.worktree_path.as_ref().is_some_and(|p| !p.is_empty())
+        && session
+            .project_root(&thread.project_id)
+            .is_some_and(|root| is_scratch(session, &root))
+}
+
+fn is_scratch(session: &Session, root: &str) -> bool {
+    session
+        .scratch_root()
+        .is_some_and(|scratch| scratch.trim_end_matches('/') == root.trim_end_matches('/'))
+}
+
+/// `turnThreadIntoProject`.
+pub fn turn_into_project(session: &mut Session, thread: &ThreadId, cx: &mut Context<Session>) {
+    let title = session
+        .shell
+        .threads
+        .get(thread)
+        .map(|thread| thread.title.clone())
+        .unwrap_or_default();
+    session.rpc(
+        "projects.createFromThread",
+        json!({"threadId": thread}),
+        cx,
+        |_, result, cx| {
+            let toast = match result {
+                Ok(_) => Toast::new(Kind::Success, "Project created").description(title),
+                Err(error) => Toast::new(Kind::Error, "Could not turn thread into a project")
+                    .description(error),
+            };
+            crate::toast::show(toast, cx);
+        },
+    );
+}
+
+fn notice(text: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
+    div()
+        .text_sm()
+        .line_height(px(20.))
+        .text_color(theme.muted_foreground)
+        .child(text.into())
+}
+
+#[derive(Clone, PartialEq)]
+enum Target {
+    Project(String),
+    Scratch,
+}
+
+pub struct MoveDialog {
+    session: Entity<Session>,
+    thread: ThreadId,
+    search: Entity<InputState>,
+    picked: Option<Target>,
+    pending: bool,
+    error: Option<String>,
+    /// Cancel and the primary button.
+    stops: [FocusHandle; 2],
+    _events: Subscription,
+}
+
+impl EventEmitter<Dismissed> for MoveDialog {}
+
+impl MoveDialog {
+    pub fn new(
+        session: Entity<Session>,
+        thread: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search projects"));
+        search.update(cx, |search, cx| search.focus(window, cx));
+        let events = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        Self {
+            session,
+            thread,
+            search,
+            picked: None,
+            pending: false,
+            error: None,
+            stops: [cx.focus_handle(), cx.focus_handle()],
+            _events: events,
+        }
+    }
+
+    /// The thread's folder, and what it can move to that the search matches.
+    fn targets(&self, cx: &App) -> (Option<String>, Vec<(Target, String, Option<String>)>) {
+        let session = self.session.read(cx);
+        let Some(thread) = session.shell.threads.get(&self.thread) else {
+            return (None, Vec::new());
+        };
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let root = session.project_root(&thread.project_id);
+        let mut targets: Vec<_> = session
+            .shell
+            .projects
+            .iter()
+            .filter(|project| {
+                project.extra.get("archivedAt").is_none_or(Value::is_null)
+                    && !is_scratch(session, &project.workspace_root)
+                    && (project.id != thread.project_id || thread.worktree_path.is_some())
+                    && (project.title.to_lowercase().contains(&query)
+                        || project.workspace_root.to_lowercase().contains(&query))
+            })
+            .map(|project| {
+                (
+                    Target::Project(project.id.clone()),
+                    project.title.clone(),
+                    Some(project.workspace_root.clone()),
+                )
+            })
+            .collect();
+        if query.is_empty() && !root.as_ref().is_some_and(|root| is_scratch(session, root)) {
+            targets.push((Target::Scratch, "No project".into(), None));
+        }
+        (thread.worktree_path.clone().or(root), targets)
+    }
+
+    fn close(&self, cx: &mut Context<Self>) {
+        if !self.pending {
+            cx.emit(Dismissed);
+        }
+    }
+
+    fn submit(&mut self, target: Target, cx: &mut Context<Self>) {
+        if self.pending {
+            return;
+        }
+        self.pending = true;
+        self.error = None;
+        cx.notify();
+        let target = match target {
+            Target::Project(id) => json!({"type": "project", "projectId": id}),
+            Target::Scratch => json!({"type": "scratch"}),
+        };
+        let input = json!({"threadId": self.thread, "target": target});
+        let this = cx.weak_entity();
+        self.session.update(cx, |session, cx| {
+            session.rpc("threads.moveWorkspace", input, cx, move |_, result, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.pending = false;
+                    match result {
+                        Ok(_) => {
+                            crate::toast::show(
+                                Toast::new(Kind::Success, "Thread workspace updated"),
+                                cx,
+                            );
+                            cx.emit(Dismissed);
+                        }
+                        Err(error) => this.error = Some(error),
+                    }
+                    cx.notify();
+                });
+            });
+        });
+    }
+}
+
+impl Render for MoveDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme(cx).clone();
+        let (source, targets) = self.targets(cx);
+        let target = self
+            .picked
+            .clone()
+            .filter(|picked| targets.iter().any(|(target, ..)| target == picked));
+        let search_focus = gpui_kit::Focusable::focus_handle(self.search.read(cx), cx);
+        let search = field(&theme, None)
+            .h(px(32.))
+            .w_full()
+            .px(px(11.))
+            .gap_2()
+            .when(search_focus.is_focused(window), |frame| {
+                focus_ring(frame, &theme)
+            })
+            .child(icon("search", px(16.), theme.muted_foreground.opacity(0.8)).mx(px(-2.)))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.search)
+                        .appearance(false)
+                        .disabled(self.pending)
+                        .px_0()
+                        .h(px(30.)),
+                ),
+            )
+            // Escape clears a search before it closes the dialog.
+            .capture_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && !this.search.read(cx).value().is_empty() {
+                        cx.stop_propagation();
+                        this.search
+                            .update(cx, |search, cx| search.set_value("", window, cx));
+                        cx.notify();
+                    }
+                }),
+            );
+        let empty = targets.is_empty();
+        let cards = targets
+            .into_iter()
+            .enumerate()
+            .map(|(index, (value, title, root))| {
+                let checked = target.as_ref() == Some(&value);
+                div()
+                    .id(("move-target", index))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p(px(12.))
+                    .rounded(RADIUS)
+                    .border_1()
+                    .border_color(theme.border)
+                    .cursor_pointer()
+                    .child(radio(checked, false, &theme))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .line_height(px(20.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(title),
+                            )
+                            .children(root.map(|root| {
+                                div()
+                                    .font_family(crate::assets::MONO_FONT)
+                                    .text_xs()
+                                    .line_height(px(16.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(root)
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.pending {
+                            this.picked = Some(value.clone());
+                            cx.notify();
+                        }
+                    }))
+            });
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .text_color(theme.foreground)
+            .children(source.map(|source| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_sm()
+                    .line_height(px(20.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Current folder"),
+                    )
+                    .child(
+                        div()
+                            .font_family(crate::assets::MONO_FONT)
+                            .text_xs()
+                            .line_height(px(16.))
+                            .text_color(theme.muted_foreground)
+                            .child(source),
+                    )
+            }))
+            .when(!empty, |body| {
+                body.child(div().flex().flex_col().gap_3().children(cards))
+            })
+            .when(empty, |body| {
+                body.child(notice("No matching projects.", &theme))
+            })
+            .children(
+                self.error
+                    .clone()
+                    .map(|error| notice(error, &theme).text_color(theme.destructive)),
+            );
+        let [cancel, submit] = &self.stops;
+        let disabled = self.pending || target.is_none();
+        let footer = dialog::footer(&theme)
+            .child(
+                dialog::cancel_button(false, cancel, &theme)
+                    .when(self.pending, |button| button.opacity(0.64))
+                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+            )
+            .child(
+                dialog::submit_button(
+                    false,
+                    if self.pending {
+                        "Saving…"
+                    } else {
+                        "Move thread"
+                    },
+                    disabled,
+                    submit,
+                    &theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(target) = target.clone() {
+                        this.submit(target, cx);
+                    }
+                })),
+            );
+        let mut stops = vec![search_focus, cancel.clone()];
+        if !disabled {
+            stops.push(submit.clone());
+        }
+        let close = cx.weak_entity();
+        dialog::Frame {
+            id: "thread-move-dialog",
+            width: 512.,
+            title: "Move thread to project".into(),
+            description: Some(
+                "The conversation stays with the thread. Files stay in their current folder."
+                    .into(),
+            ),
+            header: Some(search.into_any_element()),
+            max_height: Some((f32::from(window.viewport_size().height) * 0.8).min(576.)),
+            stops,
+            ..Default::default()
+        }
+        .render(body, footer, &theme, move |_, cx| {
+            let _ = close.update(cx, |this, cx| this.close(cx));
+        })
+    }
+}
+
+pub struct HandoffDialog {
+    session: Entity<Session>,
+    thread: ThreadId,
+    /// `threadHandoff.options`, while it is asked for or once it answered.
+    options: Option<Result<Vec<Value>, String>>,
+    machine: Option<String>,
+    project: Option<String>,
+    project_open: bool,
+    /// Cancel and the primary button.
+    stops: [FocusHandle; 2],
+}
+
+impl EventEmitter<Dismissed> for HandoffDialog {}
+
+/// The machine can take the thread, perhaps after a project is chosen on it.
+fn movable(option: &Value) -> bool {
+    option["reason"].is_null() || option["projectSelectionRequired"] == true
+}
+
+impl HandoffDialog {
+    pub fn new(
+        session: Entity<Session>,
+        thread: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let stops = [cx.focus_handle(), cx.focus_handle()];
+        window.focus(&stops[0], cx);
+        let input = json!({"threadId": thread});
+        let this = cx.weak_entity();
+        session.update(cx, |session, cx| {
+            session.rpc("threadHandoff.options", input, cx, move |_, result, cx| {
+                let _ = this.update(cx, |this: &mut Self, cx| {
+                    this.options =
+                        Some(result.map(|answer| {
+                            answer["options"].as_array().cloned().unwrap_or_default()
+                        }));
+                    cx.notify();
+                });
+            });
+        });
+        Self {
+            session,
+            thread,
+            options: None,
+            machine: None,
+            project: None,
+            project_open: false,
+            stops,
+        }
+    }
+
+    /// `defaultHandoffTarget`: the picked machine, else the only one that can take the thread.
+    fn chosen(&self) -> Option<&Value> {
+        let options = self.options.as_ref()?.as_ref().ok()?;
+        let mut able = options.iter().filter(|option| movable(option));
+        match &self.machine {
+            Some(machine) => able.find(|o| o["environmentId"].as_str() == Some(machine)),
+            None => able.next().filter(|_| able.next().is_none()),
+        }
+    }
+
+    /// The move outlasts the dialog: the thread's own notice shows how it goes.
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let Some(chosen) = self.chosen() else {
+            return;
+        };
+        let mut input = json!({
+            "threadId": self.thread,
+            "environmentId": chosen["environmentId"],
+        });
+        if chosen["projectSelectionRequired"] == true {
+            let Some(project) = &self.project else {
+                return;
+            };
+            input["projectId"] = json!(project);
+        }
+        let failure = format!(
+            "Could not move the thread to {}",
+            chosen["label"].as_str().unwrap_or_default()
+        );
+        self.session.update(cx, |session, cx| {
+            session.rpc("threadHandoff.start", input, cx, move |_, result, cx| {
+                if let Err(error) = result {
+                    crate::toast::show(Toast::new(Kind::Error, failure).description(error), cx);
+                }
+            });
+        });
+        cx.emit(Dismissed);
+    }
+
+    fn machines(&self, options: &[Value], theme: &Theme, cx: &Context<Self>) -> AnyElement {
+        let chosen = self.chosen().map(|option| &option["environmentId"]);
+        let rows = options.iter().enumerate().map(|(index, option)| {
+            let able = movable(option);
+            let ink = if able {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            };
+            let id = option["environmentId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            div()
+                .id(("handoff-machine", index))
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .text_sm()
+                .line_height(px(20.))
+                .text_color(ink)
+                .child(
+                    radio(chosen == Some(&option["environmentId"]), false, theme)
+                        .mt(px(2.))
+                        .when(!able, |radio| radio.opacity(0.64)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(icon("server", px(14.), ink))
+                                .child(div().truncate().child(
+                                    option["label"].as_str().unwrap_or_default().to_owned(),
+                                )),
+                        )
+                        .children(option["reason"].as_str().map(|reason| {
+                            div()
+                                .text_xs()
+                                .line_height(px(16.))
+                                .text_color(theme.muted_foreground)
+                                .child(reason.to_owned())
+                        })),
+                )
+                .when(able, |row| {
+                    row.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.machine = Some(id.clone());
+                            this.project = None;
+                            cx.notify();
+                        }))
+                })
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// The project on the chosen machine, when the move needs one named.
+    fn project_picker(&self, theme: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+        let chosen = self.chosen()?;
+        if chosen["projectSelectionRequired"] != true {
+            return None;
+        }
+        let choices = chosen["projectChoices"].as_array()?;
+        let picked = choices
+            .iter()
+            .find(|choice| choice["id"].as_str() == self.project.as_deref());
+        let label = picked
+            .and_then(|choice| choice["title"].as_str())
+            .unwrap_or("Choose a project")
+            .to_owned();
+        let rows = choices.iter().enumerate().map(|(index, choice)| {
+            let id = choice["id"].as_str().unwrap_or_default().to_owned();
+            crate::menu::radio(
+                ("handoff-project", index),
+                None,
+                format!(
+                    "{} · {}",
+                    choice["title"].as_str().unwrap_or_default(),
+                    choice["workspaceRoot"].as_str().unwrap_or_default()
+                ),
+                self.project.as_deref() == Some(id.as_str()),
+                theme,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.project = Some(id.clone());
+                this.project_open = false;
+                cx.notify();
+            }))
+        });
+        let popup = self.project_open.then(|| {
+            deferred(
+                div().absolute().top(px(32.)).left_0().w_full().child(
+                    crate::menu::surface(theme)
+                        .id("handoff-projects")
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.project_open = false;
+                            cx.notify();
+                        }))
+                        .children(rows),
+                ),
+            )
+            .with_priority(1)
+        });
+        Some(
+            div()
+                .relative()
+                .child(
+                    select_trigger("handoff-project-trigger", None, label, 462., theme).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.project_open = !this.project_open;
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .children(popup)
+                .into_any_element(),
+        )
+    }
+}
+
+impl Render for HandoffDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme(cx).clone();
+        let state = match &self.options {
+            None => notice("", &theme)
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(icon("loader-circle", px(14.), theme.muted_foreground))
+                .child("Asking linked machines…")
+                .into_any_element(),
+            Some(Err(error)) => notice(error.clone(), &theme)
+                .text_color(theme.destructive)
+                .into_any_element(),
+            Some(Ok(options)) if options.is_empty() => notice("", &theme)
+                .flex()
+                .gap_1()
+                .child("This machine has no linked machines.")
+                .child(
+                    div()
+                        .id("handoff-link-machine")
+                        .underline()
+                        .cursor_pointer()
+                        .child("Link one in Settings")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.emit(Dismissed);
+                            this.session.update(cx, |_, cx| {
+                                cx.emit(crate::session::OpenSettings("/settings/connections"));
+                            });
+                        })),
+                )
+                .into_any_element(),
+            Some(Ok(options)) => self.machines(options, &theme, cx),
+        };
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(state)
+            .children(self.project_picker(&theme, cx));
+        let chosen = self.chosen();
+        let label = chosen.map_or("Move thread".to_owned(), |chosen| {
+            format!("Move to {}", chosen["label"].as_str().unwrap_or_default())
+        });
+        let disabled = chosen.is_none_or(|chosen| {
+            chosen["projectSelectionRequired"] == true && self.project.is_none()
+        });
+        let [cancel, submit] = &self.stops;
+        let footer = dialog::footer(&theme)
+            .child(
+                dialog::cancel_button(true, cancel, &theme)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Dismissed))),
+            )
+            .child(
+                dialog::submit_button(true, label, disabled, submit, &theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
+            );
+        let mut stops = vec![cancel.clone()];
+        if !disabled {
+            stops.push(submit.clone());
+        }
+        let close = cx.weak_entity();
+        dialog::Frame {
+            id: "thread-handoff-dialog",
+            width: 512.,
+            title: "Continue on another machine".into(),
+            description: Some("The thread moves with its conversation and its code, including commits you have not pushed and uncommitted changes. This copy becomes read-only.".into()),
+            stops,
+            ..Default::default()
+        }
+        .render(body, footer, &theme, move |_, cx| {
+            let _ = close.update(cx, |_, cx| cx.emit(Dismissed));
+        })
+    }
+}

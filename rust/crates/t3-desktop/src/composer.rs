@@ -1234,7 +1234,7 @@ impl Composer {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.choose(value.clone(), window, cx);
                     }))
-                    .child(radio(selected, multi, theme))
+                    .child(radio(selected, multi, theme).mt(px(2.)))
                     .child(
                         div()
                             .flex()
@@ -1776,13 +1776,12 @@ fn chosen_effort(selection: &ModelSelection) -> Option<String> {
 }
 
 /// A radio dot, or a checkbox for a multi-select question.
-fn radio(selected: bool, multi: bool, theme: &Theme) -> AnyElement {
+pub fn radio(selected: bool, multi: bool, theme: &Theme) -> gpui_kit::Div {
     div()
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .mt(px(2.))
         .size(px(16.))
         .when_else(multi, |mark| mark.rounded(px(4.)), Styled::rounded_full)
         .border_1()
@@ -1803,7 +1802,6 @@ fn radio(selected: bool, multi: bool, theme: &Theme) -> AnyElement {
                     .into_any_element()
             }
         }))
-        .into_any_element()
 }
 
 /// `color-mix(in srgb, a <amount>, b)`.
@@ -2027,9 +2025,7 @@ impl Render for Composer {
                     } else {
                         (theme.foreground.opacity(0.12), theme.muted_foreground)
                     };
-                    button
-                        .bg(bg)
-                        .child(icon("composer-send", px(14.), ink))
+                    button.bg(bg).child(icon("composer-send", px(14.), ink))
                 })
                 .when(has_text && can_send, |button| {
                     button.cursor_pointer().hover(move |style| style.bg(hover))

@@ -18,7 +18,7 @@ use crate::attachments::{self, Attachment, Sent, Source};
 use crate::bridge;
 use crate::files::{Text, view as files_view};
 use crate::settings::widgets::outline_button;
-use crate::theme::{RADIUS, RADIUS_2XL, Theme};
+use crate::theme::{RADIUS, Theme};
 use crate::ui::{icon, theme};
 
 const MAX_ZOOM: f32 = 8.;
@@ -1039,11 +1039,6 @@ pub fn dialog(
 ) -> AnyElement {
     let close = preview.downgrade();
     let escape = preview.downgrade();
-    let border = if theme.is_dark() {
-        gpui_kit::white().opacity(0.08)
-    } else {
-        theme.foreground.opacity(0.1)
-    };
     let height = (f32::from(window.viewport_size().height) * 0.85).min(832.);
     div()
         .id("attachment-dialog")
@@ -1065,23 +1060,10 @@ pub fn dialog(
             }
         })
         .child(
-            div()
-                .w_full()
+            crate::dialog::card(theme)
                 .max_w(px(896.))
                 .h(px(height))
-                .rounded(RADIUS_2XL)
-                .border_1()
-                .border_color(border)
-                .bg(theme.background)
                 .overflow_hidden()
-                .shadow(vec![BoxShadow {
-                    color: gpui_kit::black().opacity(0.65),
-                    offset: point(px(0.), px(24.)),
-                    blur_radius: px(64.),
-                    spread_radius: px(-24.),
-                    inset: false,
-                }])
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(preview.clone()),
         )
         .into_any_element()

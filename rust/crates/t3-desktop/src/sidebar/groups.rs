@@ -1,0 +1,682 @@
+//! Thread groups in the sidebar (`SidebarThreadGroup.tsx` and the row's "outline" variant): a
+//! heading that folds the group and holds its menu, and its rows on a rail under it.
+
+use std::collections::HashSet;
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    Anchor, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, point,
+    px,
+};
+use t3_client::store::{ThreadIndicator, unseen_completion};
+use t3_client::t3_protocol::common::ThreadId;
+use t3_client::t3_protocol::shell::ThreadShell;
+
+use super::{Pick, ROW_RADIUS, Section, Sidebar, is_open, snooze_label};
+use crate::context_menu::{Item, MenuState};
+use crate::project_icon::{ICON_SIZE, project_icon_with};
+use crate::session::Session;
+use crate::theme::Theme;
+use crate::thread_groups::{self, Request};
+use crate::thread_list::{Group, group, is_pinned};
+use crate::thread_menu::ThreadSnooze;
+use crate::ui::{icon, indicator_style};
+use crate::{snooze, time};
+
+/// What every row of one frame reads.
+pub(super) struct Rows<'a> {
+    pub session: &'a Session,
+    pub toggled: &'a HashSet<String>,
+    pub now: i64,
+    pub theme: &'a Theme,
+}
+
+/// One group's block in one section.
+#[derive(Clone)]
+struct Outline {
+    id: SharedString,
+    group: Group,
+    section: Section,
+    members: Vec<ThreadId>,
+    fold_key: String,
+    folded: bool,
+    /// The open thread is in it.
+    active: bool,
+    /// `sharedWakeAt`: one wake time stands on the heading instead of on every row.
+    wake: Option<String>,
+}
+
+/// Snoozed and Settled hold threads set aside, so their groups start folded and keep their own
+/// fold keys; Pinned, Active and Working share the bare group id.
+fn fold_key(section: Section, group: &Group) -> (String, bool) {
+    match section {
+        Section::Snoozed => (format!("snoozed:{}", group.id), true),
+        Section::Settled => (format!("settled:{}", group.id), true),
+        _ => (group.id.clone(), false),
+    }
+}
+
+/// `resolveProjectFolderDot`: what a folded group has to say.
+fn dot(threads: &[&ThreadShell], theme: &Theme) -> Option<gpui_kit::Hsla> {
+    let indicators: Vec<_> = threads.iter().map(|t| ThreadIndicator::of(t)).collect();
+    let any = |test: fn(&ThreadIndicator) -> bool| indicators.iter().any(test);
+    if any(|indicator| indicator.needs_attention()) {
+        Some(theme.warning)
+    } else if any(|indicator| *indicator == ThreadIndicator::Failed) {
+        Some(theme.destructive)
+    } else if threads.iter().any(|thread| unseen_completion(thread)) {
+        Some(gpui_kit::rgb(0x00_bc_7d).into())
+    } else if any(|i| matches!(i, ThreadIndicator::Working | ThreadIndicator::Preparing)) {
+        Some(gpui_kit::rgb(0x2b_7f_ff).into())
+    } else {
+        None
+    }
+}
+
+fn has_pull_request(thread: &ThreadShell) -> bool {
+    let set = |name: &str| thread.extra.get(name).is_some_and(|link| !link.is_null());
+    let linked = thread
+        .extra
+        .get("pullRequests")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|links| {
+            links
+                .iter()
+                .any(|link| link["source"].as_str() != Some("stack-dismissed"))
+        });
+    linked || set("linkedPullRequest") || set("branchPullRequest")
+}
+
+impl Sidebar {
+    /// A section's rows, each group's under its heading. The threads list a group's members
+    /// together (`thread_list.rs`).
+    pub(super) fn section(
+        &self,
+        threads: &[&ThreadShell],
+        section: Section,
+        rows: &Rows,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let grouped = rows.session.thread_groups();
+        let of = |thread: &ThreadShell| grouped.then(|| group(thread)).flatten();
+        threads
+            .chunk_by(|a, b| match (of(a), of(b)) {
+                (Some(a), Some(b)) => a.id == b.id,
+                _ => false,
+            })
+            .flat_map(|block| match of(block[0]) {
+                Some(group) => self.group(group, block, section, rows, cx),
+                None => vec![self.row(block[0], section, rows, cx)],
+            })
+            .collect()
+    }
+
+    /// An ungrouped row.
+    pub(super) fn row(
+        &self,
+        thread: &ThreadShell,
+        section: Section,
+        rows: &Rows,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        if section == Section::Settled {
+            self.settled_row(rows.session, thread, rows.now, rows.theme, cx)
+        } else {
+            self.card(rows.session, thread, section, rows.now, rows.theme, cx)
+        }
+    }
+
+    fn group(
+        &self,
+        group: Group,
+        members: &[&ThreadShell],
+        section: Section,
+        rows: &Rows,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let (fold_key, starts_folded) = fold_key(section, &group);
+        let wake = (section == Section::Snoozed)
+            .then(|| snooze::snoozed_until(members[0]))
+            .flatten()
+            .filter(|wake| {
+                members
+                    .iter()
+                    .all(|thread| snooze::snoozed_until(thread) == Some(wake))
+            });
+        let outline = Outline {
+            id: format!("group-{}-{}", section as u8, group.id).into(),
+            section,
+            members: members.iter().map(|thread| thread.id.clone()).collect(),
+            folded: rows.toggled.contains(&fold_key) != starts_folded,
+            fold_key,
+            active: members.iter().any(|thread| is_open(rows.session, thread)),
+            wake: wake.map(str::to_owned),
+            group,
+        };
+        let shown: Vec<&&ThreadShell> = members
+            .iter()
+            .filter(|thread| !outline.folded || is_open(rows.session, thread))
+            .collect();
+        let last = shown.len().saturating_sub(1);
+        let mut list = vec![self.heading(&outline, members, rows, cx)];
+        list.extend(
+            shown
+                .into_iter()
+                .enumerate()
+                .map(|(index, thread)| self.outline_row(thread, &outline, index == last, rows, cx)),
+        );
+        list
+    }
+
+    fn heading(
+        &self,
+        outline: &Outline,
+        members: &[&ThreadShell],
+        rows: &Rows,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = rows.theme;
+        let id = outline.id.clone();
+        let menu_open = self
+            .row_menu
+            .as_ref()
+            .is_some_and(|menu| menu.group.as_ref() == Some(&id));
+        let pull_requests = members.iter().filter(|t| has_pull_request(t)).count();
+        let (hover, lit) = (theme.sidebar_row_hover, theme.sidebar_foreground);
+        let accent = theme.accent;
+        let count = div()
+            .min_w(px(12.))
+            .text_center()
+            .text_xs()
+            .font_weight(FontWeight::NORMAL)
+            .text_color(theme.secondary_label)
+            .when(menu_open, |count| count.opacity(0.))
+            .group_hover(id.clone(), |count| count.opacity(0.))
+            .child(members.len().to_string());
+        let button = div()
+            .id("group-fold")
+            .flex()
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .pl(px(6.))
+            .pr(px(10.))
+            .rounded(ROW_RADIUS)
+            .cursor_pointer()
+            .text_sm()
+            .line_height(px(20.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if outline.active {
+                lit
+            } else {
+                lit.opacity(0.75)
+            })
+            .hover(move |style| style.bg(hover).text_color(lit))
+            .child(icon(
+                if outline.folded {
+                    "chevron-right"
+                } else {
+                    "chevron-down"
+                },
+                px(12.),
+                theme.icon_muted,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(outline.group.name.clone()),
+            )
+            .children(
+                outline
+                    .folded
+                    .then(|| dot(members, theme))
+                    .flatten()
+                    .map(|color| div().flex_none().size(px(6.)).rounded_full().bg(color)),
+            )
+            .children(outline.wake.as_deref().map(|wake| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(theme.info_foreground)
+                    .child(icon("clock", px(12.), theme.info_foreground))
+                    .child(snooze::wake_label(wake, time::now_ms()))
+            }))
+            .when(pull_requests > 0, |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(2.))
+                        .text_xs()
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(theme.secondary_label)
+                        .child(icon("git-pull-request", px(12.), theme.secondary_label))
+                        .child(pull_requests.to_string()),
+                )
+            })
+            .child(count)
+            .on_click(cx.listener({
+                let key = outline.fold_key.clone();
+                move |_, _, _, cx| {
+                    thread_groups::toggle(key.clone(), cx);
+                    cx.notify();
+                }
+            }));
+        let bounds = self.group_buttons.clone();
+        let pressed = outline.clone();
+        let actions = div()
+            .absolute()
+            .top_1()
+            .right_1()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .when(!menu_open, |slot| slot.opacity(0.))
+            .group_hover(id.clone(), |slot| slot.opacity(1.))
+            .child(
+                div()
+                    .id("group-actions")
+                    .flex()
+                    .size(px(24.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(ROW_RADIUS)
+                    .cursor_pointer()
+                    .when(menu_open, |button| button.bg(accent))
+                    .hover(move |style| style.bg(accent))
+                    .child(icon("ellipsis", px(14.), theme.muted_foreground))
+                    .child(
+                        canvas(
+                            {
+                                let id = id.clone();
+                                move |button, _, _| {
+                                    bounds.borrow_mut().insert(id, button);
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        // `side="bottom" align="end"`, 4px under the button.
+                        let button = this.group_buttons.borrow().get(&pressed.id).copied();
+                        if let Some(button) = button {
+                            let at = point(button.right(), button.bottom() + px(4.));
+                            this.open_group_menu(&pressed, at, Anchor::TopRight, window, cx);
+                        }
+                    })),
+            );
+        let pressed = outline.clone();
+        div()
+            .id(id.clone())
+            .group(id)
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(36.))
+            .pt_1()
+            .mb(px(1.))
+            .child(button)
+            .child(actions)
+            .on_mouse_down(
+                gpui_kit::MouseButton::Right,
+                cx.listener(move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    // Keeps an ancestor from taking the focus the menu asks for.
+                    window.prevent_default();
+                    this.open_group_menu(&pressed, event.position, Anchor::TopLeft, window, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// A row under a heading: the title line, then the machine with the pull request and the
+    /// provider at the end.
+    fn outline_row(
+        &self,
+        thread: &ThreadShell,
+        outline: &Outline,
+        last: bool,
+        rows: &Rows,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let (session, theme, section) = (rows.session, rows.theme, outline.section);
+        let look = self.look(session, thread, theme);
+        let settled = section == Section::Settled;
+        let menu_open = self.snooze_menu.as_ref() == Some(&thread.id);
+        let hovered = self.hovered.as_ref() == Some(&thread.id);
+        let trailing = if hovered || menu_open {
+            Some(self.row_controls(thread, section, menu_open, true, theme, cx))
+        } else if section == Section::Snoozed {
+            snooze::snoozed_until(thread)
+                .filter(|_| outline.wake.is_none())
+                .map(|until| snooze_label(until, theme))
+        } else {
+            indicator_style(ThreadIndicator::of(thread), theme)
+                .map(|(_, glyph, color)| icon(glyph, px(12.), color).into_any_element())
+        };
+        let title = match self.rename_input(thread, theme, cx) {
+            Some(input) => input.mx(px(-4.)),
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .line_height(px(20.))
+                .font_weight(look.weight)
+                .text_color(look.color)
+                .child(look.title),
+        };
+        // The rail and its elbow share pixels, so they are drawn in one opaque mix.
+        let line = theme
+            .sidebar
+            .blend(
+                theme
+                    .sidebar_foreground
+                    .opacity(if outline.active { 0.4 } else { 0.2 }),
+            );
+        let rail = div()
+            .absolute()
+            .left(px(12.))
+            .top(px(-1.))
+            .bottom_0()
+            .w(px(8.))
+            .when(!last, |rail| {
+                rail.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(1.))
+                        .bg(line),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .h(px(19.))
+                    .w_full()
+                    .rounded_bl(px(4.))
+                    .border_l_1()
+                    .border_b_1()
+                    .border_color(line),
+            );
+        self.row_shell(thread, cx)
+            .relative()
+            .pl(px(20.))
+            .mb(px(1.))
+            .child(rail)
+            .child(
+                self.surface(look.active, menu_open, theme)
+                    .flex()
+                    .flex_col()
+                    .pl(px(12.))
+                    .pr(px(10.))
+                    .py(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .h(px(24.))
+                            .items_center()
+                            .gap(px(10.))
+                            .child(project_icon_with(
+                                look.project,
+                                look.project_title,
+                                ICON_SIZE,
+                                theme,
+                                settled && !hovered,
+                            ))
+                            .child(title)
+                            .when(is_pinned(thread), |line| {
+                                line.child(icon(
+                                    "pin",
+                                    px(12.),
+                                    theme.muted_foreground.opacity(0.65),
+                                ))
+                            })
+                            .children(trailing.map(|trailing| {
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .h_full()
+                                    .items_center()
+                                    .child(trailing)
+                            })),
+                    )
+                    .child(self.meta_line(session, thread, theme)),
+            )
+            .into_any_element()
+    }
+
+    fn open_group_menu(
+        &mut self,
+        outline: &Outline,
+        position: Point<Pixels>,
+        corner: Anchor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.session.read(cx);
+        let members: Vec<&ThreadShell> = outline
+            .members
+            .iter()
+            .filter_map(|id| session.shell.threads.get(id))
+            .collect();
+        // Every listed member's project, wherever that member lists.
+        let mut projects: Vec<(String, String)> = Vec::new();
+        let mut pinned = Vec::new();
+        for thread in session.shell.threads.values() {
+            if thread.archived_at.is_some()
+                || group(thread).is_none_or(|group| group.id != outline.group.id)
+            {
+                continue;
+            }
+            // Any pinned member would bring the group back to Pinned.
+            if is_pinned(thread) {
+                pinned.push(thread.id.clone());
+            }
+            if projects.iter().all(|(id, _)| *id != thread.project_id)
+                && let Some(project) = session
+                    .shell
+                    .projects
+                    .iter()
+                    .find(|project| project.id == thread.project_id)
+                && project
+                    .extra
+                    .get("archivedAt")
+                    .is_none_or(serde_json::Value::is_null)
+            {
+                projects.push((project.id.clone(), project.title.clone()));
+            }
+        }
+        projects.sort_by(|a, b| a.1.cmp(&b.1));
+
+        let mut entries: Vec<(SharedString, Pick)> = Vec::new();
+        let mut act = |id: SharedString, pick: Pick| {
+            entries.push((id.clone(), pick));
+            id
+        };
+        let new_thread = |project: &str| -> Pick {
+            let (project, group) = (project.to_owned(), outline.group.clone());
+            Box::new(move |this, _, cx| {
+                this.session.update(cx, |session, cx| {
+                    session.start_draft_in_group(project, group, cx);
+                });
+            })
+        };
+        let mut items = vec![
+            match projects.as_slice() {
+                [(project, _)] => Item::new(
+                    act("new-thread".into(), new_thread(project)),
+                    "New thread in group",
+                ),
+                projects => Item::new("new-thread", "New thread in group")
+                    .disabled(projects.is_empty())
+                    .submenu(
+                        projects
+                            .iter()
+                            .map(|(project, title)| {
+                                let id = format!("new-thread:{project}").into();
+                                Item::new(act(id, new_thread(project)), title.clone())
+                            })
+                            .collect(),
+                    ),
+            }
+            .icon("square-pen"),
+        ];
+        let threads = outline.members.clone();
+        match outline.section {
+            Section::Pinned => {
+                let name = outline.group.name.clone();
+                items.push(
+                    Item::new(
+                        act(
+                            "unpin".into(),
+                            Box::new(move |this, _, cx| {
+                                this.session.update(cx, |_, cx| {
+                                    cx.emit(crate::session::RequestGroupUnpin {
+                                        name,
+                                        threads: pinned,
+                                    });
+                                });
+                            }),
+                        ),
+                        "Unpin group",
+                    )
+                    .icon("pin-off"),
+                );
+            }
+            Section::Active | Section::Working => {
+                let threads = threads.clone();
+                items.push(
+                    Item::new(
+                        act(
+                            "pin".into(),
+                            Box::new(move |this, _, cx| {
+                                this.session.update(cx, |session, cx| {
+                                    // Each pin goes to the top of Pinned, so the last goes first.
+                                    for thread in threads.into_iter().rev() {
+                                        session.set_pinned(thread, true, cx);
+                                    }
+                                });
+                            }),
+                        ),
+                        "Pin group",
+                    )
+                    .icon("pin"),
+                );
+            }
+            Section::Snoozed | Section::Settled => {}
+        }
+        let settled = outline.section == Section::Settled;
+        let settling = threads.clone();
+        items.push(
+            Item::new(
+                act(
+                    "settle".into(),
+                    Box::new(move |this, _, cx| {
+                        this.session.update(cx, |session, cx| {
+                            if settled {
+                                for thread in settling {
+                                    session.unsettle(thread, cx);
+                                }
+                            } else {
+                                session.settle_all(settling, cx);
+                            }
+                        });
+                    }),
+                ),
+                if settled {
+                    "Reopen group"
+                } else {
+                    "Settle group"
+                },
+            )
+            .icon(if settled { "undo-2" } else { "circle-check" }),
+        );
+        if outline.section == Section::Snoozed {
+            items.push(
+                Item::new(
+                    act(
+                        "wake".into(),
+                        Box::new(move |this, _, cx| {
+                            this.session.update(cx, |session, cx| {
+                                for thread in threads {
+                                    session.unsnooze(thread, cx);
+                                }
+                            });
+                        }),
+                    ),
+                    "Wake group",
+                )
+                .icon("alarm-clock-off"),
+            );
+        } else {
+            let presets = crate::thread_menu::snooze_items(session, |id, snooze| {
+                let threads = threads.clone();
+                act(
+                    id,
+                    Box::new(move |this, _, cx| {
+                        this.session.update(cx, |session, cx| match snooze {
+                            ThreadSnooze::Until(until) => session.snooze_all(threads, &until, cx),
+                            ThreadSnooze::Custom => {
+                                cx.emit(crate::session::RequestCustomSnooze(threads));
+                            }
+                        });
+                    }),
+                );
+            });
+            items.push(
+                Item::new("snooze", "Snooze group")
+                    .icon("clock")
+                    .disabled(!members.iter().all(|thread| snooze::can_snooze(thread)))
+                    .submenu(presets),
+            );
+        }
+        items[1].separator_before = true;
+        let mut edit = |id: &'static str, request: Request| {
+            act(
+                id.into(),
+                Box::new(move |this, _, cx| {
+                    this.session.update(cx, |_, cx| {
+                        cx.emit(crate::session::RequestThreadGroup(request));
+                    });
+                }),
+            )
+        };
+        items.push(
+            Item::new(
+                edit("rename", Request::Rename(outline.group.clone())),
+                "Rename group",
+            )
+            .icon("pencil")
+            .separated(),
+        );
+        items.push(
+            Item::new(
+                edit("dissolve", Request::Dissolve(outline.group.clone())),
+                "Ungroup threads",
+            )
+            .icon("ungroup"),
+        );
+        let mut menu = MenuState::new(items, position);
+        menu.corner = corner;
+        menu.app_menu = true;
+        self.show_menu(Some(outline.id.clone()), menu, entries, window, cx);
+    }
+}
