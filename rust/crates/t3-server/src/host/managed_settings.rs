@@ -166,7 +166,7 @@ fn decode<'a>(tree: &Value, heads: impl Iterator<Item = &'a str>) -> Option<Valu
     let mut decoded = tree.clone();
     for head in heads {
         if let Some(value) = tree.get(head) {
-            let value = settings_schema::decode_field(settings_schema::field(head)?, value)?;
+            let value = settings_schema::decode_field(settings_schema::field(head)?, value).ok()?;
             set(&mut decoded, &[head.to_owned()], value);
         }
     }

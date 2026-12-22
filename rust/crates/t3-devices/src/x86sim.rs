@@ -9,8 +9,8 @@ use serde_json::Value;
 use crate::ax::{AxNode, Rect, Snapshot, non_empty};
 use crate::process::{self, command, failure, output_any, stdout};
 use crate::{
-    Button, Check, Device, DeviceBackend, Error, Frame, Input, Level, LiveFrames, Platform,
-    Readiness, Result, Setting, Settings, Swipe, Target, live, text_size_from_ios,
+    Action, ActionError, Button, Check, Device, DeviceBackend, Error, Frame, Input, Level,
+    LiveFrames, Platform, Ran, Readiness, Result, Setting, Settings, Swipe, Target, live, panel,
 };
 
 const SHORT: Duration = Duration::from_secs(60);
@@ -521,24 +521,49 @@ impl DeviceBackend for X86SimBackend {
         self.on(id, &args, SHORT).await.map(drop)
     }
 
-    async fn read_settings(&self, id: &str) -> Result<Settings> {
-        let read = |what: &'static str| async move {
-            self.on(id, &["ui", what], SHORT)
-                .await
-                .map(|out| out.trim().to_lowercase())
-                .ok()
-        };
-        let (appearance, size) = tokio::join!(read("appearance"), read("content_size"));
-        Ok(Settings {
-            appearance: match appearance.as_deref() {
-                Some("light") => Some("light"),
-                Some("dark") => Some("dark"),
-                _ => None,
-            },
-            text_size: size
-                .filter(|s| !s.is_empty())
-                .map(|s| text_size_from_ios(&s)),
+    async fn read_settings(&self, id: &str) -> Settings {
+        let read =
+            |option: &'static str| async move { self.on(id, &["ui", option], SHORT).await.ok() };
+        let (appearance, size, contrast, motion, transparency) = tokio::join!(
+            read("appearance"),
+            read("content_size"),
+            read("increase_contrast"),
+            read("reduce_motion"),
+            read("reduce_transparency"),
+        );
+        panel::apple_settings(|option| match option {
+            "appearance" => appearance.clone(),
+            "content_size" => size.clone(),
+            "increase_contrast" => contrast.clone(),
+            "reduce_motion" => motion.clone(),
+            _ => transparency.clone(),
         })
+    }
+
+    async fn perform(&self, id: &str, action: &Action) -> Result<(), ActionError> {
+        action.require_support(Platform::Ios)?;
+        let call = panel::simctl(action, true)?;
+        let not_run = |error: Error| ActionError::Failed {
+            operation: call.operation,
+            ran: Ran {
+                stdout: String::new(),
+                stderr: error.to_string(),
+                code: 127,
+            },
+        };
+        let mut words = vec!["--phone", phone(id).map_err(not_run)?, call.verb];
+        words.extend(call.rest.iter().map(String::as_str));
+        let mut payload = None;
+        if let Some(text) = &call.stdin {
+            let file = tempfile::NamedTempFile::new().map_err(|error| not_run(error.into()))?;
+            std::fs::write(file.path(), text).map_err(|error| not_run(error.into()))?;
+            words.pop();
+            payload = Some(file);
+        }
+        let path = payload.as_ref().map(|file| file.path().to_string_lossy());
+        words.extend(path.as_deref());
+        let output = self.exec(&words, SHORT).await.map_err(not_run)?;
+        panel::succeeded(call.operation, output.into()).map(drop)
     }
 
     async fn record_start(&self, id: &str, out: &Path) -> Result<()> {

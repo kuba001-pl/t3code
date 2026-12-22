@@ -11,8 +11,8 @@ use crate::android::find_sdk;
 use crate::ax::{AxNode, Rect, Snapshot, non_empty};
 use crate::process::{self, command, failure, output_any, stdout};
 use crate::{
-    Button, Check, Device, DeviceBackend, Error, Frame, Input, Level, Platform, Readiness, Result,
-    Swipe, Target,
+    Action, ActionError, Button, Check, Device, DeviceBackend, Error, Frame, Input, Level,
+    Platform, Readiness, Result, Settings, Swipe, Target, panel,
 };
 
 /// The version T3 Code pins (`apps/server/src/device/deviceToolVersions.json`).
@@ -148,6 +148,36 @@ impl DeviceBackend for AgentDeviceBackend {
             .and_then(Value::as_array)
             .ok_or_else(|| Error::parse("agent-device devices", "no devices"))?;
         Ok(devices.iter().filter_map(parse_device).collect())
+    }
+
+    async fn read_settings(&self, id: &str) -> Settings {
+        if !is_udid(id) {
+            return Settings::default();
+        }
+        let read = |option: &'static str| async move {
+            let ran = panel::run(simctl(id, "ui", &[option.to_owned()]), None).await;
+            panel::succeeded(option, ran).ok()
+        };
+        let (appearance, size, contrast) = tokio::join!(
+            read("appearance"),
+            read("content_size"),
+            read("increase_contrast"),
+        );
+        panel::apple_settings(|option| match option {
+            "appearance" => appearance.clone(),
+            "content_size" => size.clone(),
+            "increase_contrast" => contrast.clone(),
+            _ => None,
+        })
+    }
+
+    async fn perform(&self, id: &str, action: &Action) -> Result<(), ActionError> {
+        // Android devices belong to the adb backend.
+        action.require_support(Platform::Ios)?;
+        let call = panel::simctl(action, false)?;
+        let command = simctl(id, call.verb, &call.rest);
+        let ran = panel::run(command, call.stdin.as_deref()).await;
+        panel::succeeded(call.operation, ran).map(drop)
     }
 
     async fn boot(&self, id: &str) -> Result<Device> {
@@ -309,6 +339,13 @@ fn select(id: &str) -> [&str; 4] {
     } else {
         ["--platform", "android", "--serial", id]
     }
+}
+
+/// Xcode's own `simctl`, for what agent-device has no command for.
+fn simctl(udid: &str, verb: &str, rest: &[String]) -> Command {
+    let mut cmd = command("xcrun");
+    cmd.args(["simctl", verb, udid]).args(rest);
+    cmd
 }
 
 fn is_udid(id: &str) -> bool {

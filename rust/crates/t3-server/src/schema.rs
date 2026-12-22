@@ -4,7 +4,16 @@
 use serde_json::{Map, Value, json};
 
 pub type Decoded = Result<Value, String>;
-pub type Field<'a> = (&'a str, bool, &'a dyn Fn(&Value) -> Decoded);
+pub type Field<'a> = (&'a str, Presence, &'a dyn Fn(&Value) -> Decoded);
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Presence {
+    Required,
+    /// `Schema.optional`. The wire has no `undefined`; clients send null for it.
+    Optional,
+    /// `Schema.optionalKey`: left out or a value, never null.
+    OptionalKey,
+}
 
 /// Prefixes an issue's path with one more step.
 pub fn under(step: &str, issue: String) -> String {
@@ -14,21 +23,43 @@ pub fn under(step: &str, issue: String) -> String {
     }
 }
 
-/// A struct with the given `(key, required, schema)` fields.
+/// Whether an issue is about the value's type, which an optional field then also names null for.
+fn is_other_type(issue: &str, value: &Value) -> bool {
+    let Some(expected) = issue
+        .strip_prefix("Expected ")
+        .filter(|expected| !expected.contains("\n  at "))
+    else {
+        return false;
+    };
+    match expected.as_bytes().first() {
+        Some(b'"') => !value.is_string(),
+        Some(b'{') => !value.is_object(),
+        Some(b'0'..=b'9') => !value.is_number(),
+        _ => !expected.starts_with("a ") && !expected.starts_with("an "),
+    }
+}
+
+/// A struct with the given `(key, presence, schema)` fields.
 pub fn object(value: &Value, expected: &str, fields: &[Field<'_>]) -> Decoded {
     let Some(source) = value.as_object() else {
         return Err(format!("Expected {expected}"));
     };
     let mut decoded = Map::new();
-    for (key, required, decode) in fields {
+    for (key, presence, decode) in fields {
         let step = format!("[\"{key}\"]");
         match source.get(*key) {
-            None if *required => return Err(under(&step, "Missing key".into())),
-            // The wire has no `undefined`; clients send null for it.
+            None if *presence == Presence::Required => {
+                return Err(under(&step, "Missing key".into()));
+            }
             None => {}
-            Some(Value::Null) if !*required => {}
+            Some(Value::Null) if *presence == Presence::Optional => {}
             Some(field) => {
-                let field = decode(field).map_err(|issue| under(&step, issue))?;
+                let field = decode(field).map_err(|mut issue| {
+                    if *presence == Presence::Optional && is_other_type(&issue, field) {
+                        issue.push_str(" | null");
+                    }
+                    under(&step, issue)
+                })?;
                 decoded.insert((*key).to_owned(), field);
             }
         }

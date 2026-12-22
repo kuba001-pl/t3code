@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use base64::Engine;
 use serde_json::{Map, Value, json};
 
+use crate::secrets::SecretStore;
 use crate::settings_redaction::{
     EAS_DEVICE_HOST_SECRET_FIELDS, SECRET_REDACTED, SIMLOCK_DEVICE_HOST_SECRET_FIELDS,
     TEXT_GENERATOR_SECRET_FIELDS, USAGE_LIMIT_SECRET_FIELDS, VOICE_SECRET_FIELDS,
@@ -610,6 +611,41 @@ fn value_of(variable: &Map<String, Value>) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+
+/// `moveInlineSettingsSecrets`: credentials typed into the file move to the store. An MCP server's
+/// variable that claims a secret the store does not hold, as after renaming the server by hand,
+/// shows as empty. Returns whether anything changed.
+pub fn move_inline(settings: &mut Map<String, Value>, secrets: &SecretStore) -> bool {
+    let mut changed = false;
+    map_secrets(settings, &mut |slot| {
+        let typed = slot.field && !slot.redacted && !slot.value.is_empty();
+        let moved = typed && secrets.set(&slot.name, slot.value.as_bytes()).is_ok();
+        changed |= moved;
+        if typed && !moved {
+            eprintln!("failed to move a settings secret into the secret store");
+        }
+        SlotValue {
+            value: if moved {
+                String::new()
+            } else {
+                slot.value.clone()
+            },
+            redacted: slot.redacted || moved,
+        }
+    });
+    map_mcp_variables(settings, &mut |site, variable| {
+        let claimed = is_sensitive(variable)
+            && variable.get("valueRedacted") == Some(&json!(true))
+            && value_of(variable).is_empty();
+        let mut variable = variable.clone();
+        if claimed && matches!(secrets.get(&site_secret_name(site)), Ok(None)) {
+            variable.shift_remove("valueRedacted");
+            changed = true;
+        }
+        variable
+    });
+    changed
 }
 
 /// `planMcpServerSecrets`.

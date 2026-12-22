@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use super::mcp_apps::read_reference;
 use super::mcp_tools::resolve_t3_tool;
 use super::str_field;
 
@@ -442,40 +443,6 @@ fn read_html_render(value: Option<&Value>) -> Option<Value> {
     Some(Value::Object(reference))
 }
 
-/// `readMcpAppReference`, keeping `csp`/`permissions` as given (the TS reader also bounds them).
-fn read_mcp_app(value: Option<&Value>) -> Option<Value> {
-    let object = value?.as_object()?;
-    let bounded = |key: &str| {
-        object
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty() && utf16_len(text) <= 256)
-    };
-    let (attachment_id, server, tool) = (
-        bounded("attachmentId")?,
-        bounded("server")?,
-        bounded("tool")?,
-    );
-    let resource_uri = object
-        .get("resourceUri")
-        .and_then(Value::as_str)
-        .filter(|uri| utf16_len(uri) <= 4096 && uri.starts_with("ui://"))?;
-    let mut reference = Map::new();
-    reference.insert("attachmentId".into(), json!(attachment_id));
-    reference.insert("server".into(), json!(server));
-    reference.insert("tool".into(), json!(tool));
-    reference.insert("resourceUri".into(), json!(resource_uri));
-    for key in ["csp", "permissions"] {
-        if let Some(value) = object.get(key).filter(|v| v.is_object()) {
-            reference.insert(key.into(), value.clone());
-        }
-    }
-    if let Some(prefers) = object.get("prefersBorder").filter(|v| v.is_boolean()) {
-        reference.insert("prefersBorder".into(), prefers.clone());
-    }
-    Some(Value::Object(reference))
-}
-
 /// `compactDynamicToolOutput`: the few result fields clients render inline.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn compact_dynamic_tool_output(
@@ -555,7 +522,7 @@ pub(crate) fn compact_dynamic_tool_output(
         if let Some(html) = read_html_render(data.get("htmlRender")) {
             output.insert("htmlRender".into(), html);
         }
-        if let Some(app) = read_mcp_app(data.get("t3McpApp")) {
+        if let Some(app) = data.get("t3McpApp").and_then(read_reference) {
             output.insert("t3McpApp".into(), app);
         }
         let thread = data.get("thread").filter(|t| t.is_object());
@@ -764,7 +731,10 @@ fn bound_tool_result(output: &Value) -> Value {
 /// `boundToolOutput`: an MCP app receives its result with its image data unless that is too large
 /// to send.
 fn bound_tool_output(output: &Value) -> Value {
-    match (output.get("result"), read_mcp_app(output.get("t3McpApp"))) {
+    match (
+        output.get("result"),
+        output.get("t3McpApp").and_then(read_reference),
+    ) {
         (Some(result), Some(app)) => {
             let fits = bound_dynamic_value(result) == *result;
             json!({

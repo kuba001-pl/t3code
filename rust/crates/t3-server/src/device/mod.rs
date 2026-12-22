@@ -6,6 +6,7 @@
 //! device boots only when it is opened. The live screen runs only while someone watches it.
 
 mod emu;
+mod events;
 pub mod http;
 mod input;
 mod live;
@@ -261,6 +262,8 @@ pub struct DeviceService {
     changed: watch::Sender<u64>,
     live: Mutex<HashMap<String, Weak<LiveHub>>>,
     inputs: Mutex<HashMap<String, Weak<input::InputQueue>>>,
+    /// What was done to simulators through their input sockets.
+    pub events: events::EventLog,
     /// The orientation each device was last turned to through its input socket.
     turned: Mutex<HashMap<String, String>>,
     /// Where bound `t3-device` launchers for agents are written.
@@ -348,6 +351,7 @@ impl DeviceService {
             changed,
             live: Mutex::default(),
             inputs: Mutex::default(),
+            events: events::EventLog::default(),
             turned: Mutex::default(),
             targets_dir: state_dir.join("device").join("targets"),
             unknown_relist: Mutex::default(),
@@ -1087,6 +1091,13 @@ pub(crate) mod fake {
         }
         async fn record(&self, _: &str, _: &Path, _: u32) -> t3_devices::Result<()> {
             unsupported()
+        }
+        async fn perform(
+            &self,
+            _: &str,
+            _: &t3_devices::Action,
+        ) -> Result<(), t3_devices::ActionError> {
+            Ok(())
         }
     }
 

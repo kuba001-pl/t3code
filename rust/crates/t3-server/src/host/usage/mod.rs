@@ -456,7 +456,7 @@ fn revision(input: &Input, buckets: &[Value]) -> String {
 }
 
 /// `JSON.stringify` of a value: JS number formatting, otherwise the compact JSON form.
-fn js_json(value: &Value) -> String {
+pub fn js_json(value: &Value) -> String {
     match value {
         Value::Number(number) => match number.as_f64() {
             Some(float) if number.is_f64() => js_number(float),

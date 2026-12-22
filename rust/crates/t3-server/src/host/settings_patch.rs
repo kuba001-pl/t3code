@@ -42,40 +42,6 @@ fn merge_entries(current: Option<&Value>, patch: &Map<String, Value>) -> Value {
     Value::Object(next)
 }
 
-/// `ProjectSettingsOverrides.fields`.
-const PROJECT_OVERRIDE_KEYS: &[&str] = &[
-    "worktreeCleanup",
-    "defaultModelSelection",
-    "defaultRuntimeMode",
-    "defaultThreadEnvMode",
-    "newWorktreesStartFromOrigin",
-    "worktreeSubmodules",
-    "defaultAutoPull",
-    "defaultProjectScripts",
-    "enableAgentBrowserAccess",
-    "enableAgentDeviceAccess",
-    "textGenerationModelSelection",
-    "threadTitleInstructions",
-    "sourceControlWriterModelSelection",
-    "reviewGuideModelSelection",
-    "reviewGuideInstructions",
-    "sourceControlWritingStyle",
-    "removeAgentCreditsOnMerge",
-    "branchNamingMode",
-    "branchNamePrefix",
-    "branchNameInstructions",
-    "pullRequestMergeMethod",
-    "sidebarAutoSettleOnMerge",
-    "sidebarAutoSettleAfterDays",
-    "sidebarAutoSettleKeepPullRequests",
-    "continueThreadsAfterServerUpdate",
-    "responseStreamingMode",
-    "speechProjectCustomWords",
-    "providerInstances",
-    "mcpServers",
-    "disabledSkills",
-];
-
 /// `pickOverrideKeys`: the entry's known keys, or (for storage written by a newer build) its
 /// unknown ones.
 fn pick_override_keys(entry: Option<&Value>, known: bool) -> Map<String, Value> {
@@ -84,7 +50,7 @@ fn pick_override_keys(entry: Option<&Value>, known: bool) -> Map<String, Value> 
     };
     entry
         .iter()
-        .filter(|(key, _)| PROJECT_OVERRIDE_KEYS.contains(&key.as_str()) == known)
+        .filter(|(key, _)| super::settings_schema::is_project_key(key) == known)
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
@@ -110,14 +76,6 @@ fn merge_project_overrides(current: Option<&Value>, patch: &Map<String, Value>) 
         next.insert(project_id.clone(), Value::Object(merged));
     }
     next.retain(|_, entry| entry.as_object().is_some_and(|e| !e.is_empty()));
-    // Encoding writes the schema's fields in declaration order, then unknown keys.
-    for entry in next.values_mut() {
-        let fields: Vec<(&str, Option<Value>)> = PROJECT_OVERRIDE_KEYS
-            .iter()
-            .map(|key| (*key, None))
-            .collect();
-        decode_struct(entry, &fields);
-    }
     Value::Object(next)
 }
 
@@ -221,6 +179,12 @@ fn global_idle_compaction(settings: &Map<String, Value>) -> Value {
         Some(Value::Bool(true)) => json!("beforeCacheExpires"),
         _ => json!("onReturn"),
     }
+}
+
+/// The mode a file from before `idleCompaction` holds in the key it replaced moves to it.
+pub fn normalize_idle_compaction(settings: &mut Map<String, Value>) {
+    let mode = global_idle_compaction(settings);
+    with_idle_compaction(settings, mode);
 }
 
 /// `withIdleCompaction`: the mode, and the legacy switch shipped clients still read.
@@ -927,39 +891,6 @@ pub fn apply_patch(
 
 /// `normalizeProviderInstances`: a config's `enabled` flag moves to the instance; conflicting
 /// flags resolve to false.
-/// `ProviderInstanceConfig` field order, which decoding an instance yields.
-const PROVIDER_INSTANCE_FIELDS: &[&str] = &[
-    "driver",
-    "displayName",
-    "accentColor",
-    "environment",
-    "enabled",
-    "usageAccess",
-    "config",
-];
-
-/// Rebuilds the named provider instances (all when `only` is `None`) in schema field order.
-pub fn order_provider_instances(settings: &mut Map<String, Value>, only: Option<&[String]>) {
-    let Some(Value::Object(instances)) = settings.get_mut("providerInstances") else {
-        return;
-    };
-    for (id, instance) in instances.iter_mut() {
-        if only.is_some_and(|ids| !ids.contains(id)) {
-            continue;
-        }
-        let Some(object) = instance.as_object_mut() else {
-            continue;
-        };
-        let mut rest = std::mem::take(object);
-        for key in PROVIDER_INSTANCE_FIELDS {
-            if let Some(value) = rest.shift_remove(*key) {
-                object.insert((*key).to_owned(), value);
-            }
-        }
-        object.extend(rest);
-    }
-}
-
 pub fn normalize_provider_instances(settings: &mut Map<String, Value>) {
     let Some(Value::Object(instances)) = settings.get_mut("providerInstances") else {
         return;
@@ -988,27 +919,6 @@ pub fn normalize_provider_instances(settings: &mut Map<String, Value>) {
     }
 }
 
-/// Rebuilds `object` in schema field order, filling decoding defaults for absent fields.
-fn decode_struct(value: &mut Value, fields: &[(&str, Option<Value>)]) {
-    let Some(object) = value.as_object_mut() else {
-        return;
-    };
-    let mut rest = std::mem::take(object);
-    for (key, default) in fields {
-        match rest.shift_remove(*key) {
-            Some(value) => {
-                object.insert((*key).to_owned(), value);
-            }
-            None => {
-                if let Some(default) = default {
-                    object.insert((*key).to_owned(), default.clone());
-                }
-            }
-        }
-    }
-    object.extend(rest);
-}
-
 /// `McpServerName` (`agentTools.ts`)'s checks on the trimmed name, in order: every one it fails
 /// (a tool's parameters report them all; the settings patch, only the first).
 pub fn mcp_server_name_issues(raw: &str) -> Vec<String> {
@@ -1030,277 +940,6 @@ pub fn mcp_server_name_issues(raw: &str) -> Vec<String> {
         issues.push(format!("\"{name}\" is reserved for T3 Code."));
     }
     issues
-}
-
-/// `McpServerName`: the trimmed name, or the first check it fails.
-fn decode_mcp_server_name(raw: &str) -> Result<&str, String> {
-    match mcp_server_name_issues(raw).into_iter().next() {
-        Some(issue) => Err(issue),
-        None => Ok(raw.trim()),
-    }
-}
-
-/// The patch's server names as `ServerSettingsPatch` decodes them: `mcpServers` keys are trimmed
-/// and a bad one fails the whole patch (the defect text Effect gives); a project's `mcpServers`
-/// (`ForwardCompatibleOptional`) with a bad name is dropped and otherwise kept as sent.
-pub fn decode_mcp_server_names(patch: &mut Map<String, Value>) -> Result<(), String> {
-    if let Some(Value::Object(servers)) = patch.get_mut("mcpServers") {
-        let mut decoded = Map::new();
-        for (key, value) in std::mem::take(servers) {
-            match decode_mcp_server_name(&key) {
-                Ok(name) => {
-                    decoded.insert(name.to_owned(), value);
-                }
-                Err(why) => {
-                    let at = serde_json::to_string(&key).unwrap_or_default();
-                    return Err(format!("{why}\n  at [\"patch\"][\"mcpServers\"][{at}]"));
-                }
-            }
-        }
-        *servers = decoded;
-    }
-    if let Some(Value::Object(projects)) = patch.get_mut("projectSettingsOverrides") {
-        for entry in projects.values_mut().filter_map(Value::as_object_mut) {
-            let readable = match entry.get("mcpServers") {
-                None => continue,
-                Some(Value::Object(servers)) => servers
-                    .iter()
-                    .all(|(key, value)| decode_mcp_server_name(key).is_ok() && value.is_object()),
-                Some(_) => false,
-            };
-            if !readable {
-                entry.remove("mcpServers");
-            }
-        }
-    }
-    Ok(())
-}
-
-fn decode_mcp_server(server: &mut Value) {
-    decode_struct(
-        server,
-        &[("enabled", Some(json!(true))), ("transport", None)],
-    );
-    let Some(transport) = server.get_mut("transport") else {
-        return;
-    };
-    let variable = |v: &mut Value| {
-        decode_struct(
-            v,
-            &[
-                ("name", None),
-                ("value", Some(json!(""))),
-                ("sensitive", Some(json!(false))),
-                ("valueRedacted", None),
-                ("storedAs", None),
-            ],
-        );
-    };
-    if transport["type"] == "http" {
-        decode_struct(
-            transport,
-            &[
-                ("type", None),
-                ("url", None),
-                ("headers", Some(json!([]))),
-                ("oauth", None),
-            ],
-        );
-        if let Some(Value::Array(headers)) = transport.get_mut("headers") {
-            headers.iter_mut().for_each(variable);
-        }
-        if let Some(secret) = transport.pointer_mut("/oauth/clientSecret") {
-            decode_struct(
-                secret,
-                &[
-                    ("value", Some(json!(""))),
-                    ("sensitive", Some(json!(false))),
-                    ("valueRedacted", None),
-                    ("storedAs", None),
-                ],
-            );
-        }
-    } else {
-        decode_struct(
-            transport,
-            &[
-                ("type", None),
-                ("command", None),
-                ("args", Some(json!([]))),
-                ("env", Some(json!([]))),
-            ],
-        );
-        if let Some(Value::Array(env)) = transport.get_mut("env") {
-            env.iter_mut().for_each(variable);
-        }
-    }
-}
-
-/// `EnvironmentName` in a patch: a trimmed string of at most 64 characters.
-pub fn decode_environment_name(patch: &mut Map<String, Value>) -> Result<(), String> {
-    let Some(name) = patch.get_mut("environmentName") else {
-        return Ok(());
-    };
-    let why = match name.as_str().map(super::telemetry::js_trim) {
-        Some(text) if text.encode_utf16().count() <= 64 => {
-            *name = json!(text);
-            return Ok(());
-        }
-        Some(_) => "Expected a value with a length of at most 64",
-        None => "Expected string",
-    };
-    Err(format!("{why}\n  at [\"patch\"][\"environmentName\"]"))
-}
-
-/// `UsageLimitSourceConfig` in a patch: the first field a client got wrong.
-/// An optional one sent as null counts as left out.
-pub fn check_usage_limit_sources(patch: &mut Map<String, Value>) -> Result<(), String> {
-    let at = |path: &str, why: &str| {
-        Err(format!(
-            "{why}\n  at [\"patch\"][\"usageLimitSources\"]{path}"
-        ))
-    };
-    let Some(sources) = patch.get_mut("usageLimitSources") else {
-        return Ok(());
-    };
-    let Some(sources) = sources.as_object_mut() else {
-        return at("", "Expected object");
-    };
-    for (id, source) in sources.iter_mut().filter(|(_, source)| !source.is_null()) {
-        let id = json!(id);
-        if let Some(fields) = source.as_object_mut() {
-            fields.retain(|key, value| {
-                !(value.is_null() && matches!(key.as_str(), "label" | "managementKey" | "enabled"))
-            });
-        }
-        let Some(fields) = source.as_object() else {
-            return at(&format!("[{id}]"), "Expected object | null");
-        };
-        let blank = |key: &str, optional: bool| match fields.get(key) {
-            None if optional => None,
-            None => Some("Missing key"),
-            Some(Value::String(text)) if text.trim().is_empty() => {
-                Some("Expected a non-blank string")
-            }
-            Some(Value::String(_)) => None,
-            Some(_) if optional => Some("Expected string | null"),
-            Some(_) => Some("Expected string"),
-        };
-        let kind = match fields.get("kind") {
-            None => Some("Missing key"),
-            Some(kind) if kind == "cliproxy" || kind == "http" => None,
-            Some(_) => Some("Expected \"cliproxy\" | \"http\""),
-        };
-        let key = match fields.get("managementKey") {
-            None | Some(Value::String(_)) => None,
-            Some(Value::Object(_)) => None,
-            Some(_) => Some("Expected string | object | null"),
-        };
-        if let Some(reference) = fields.get("managementKey").and_then(Value::as_object) {
-            for part in ["provider", "reference"] {
-                let why = match reference.get(part) {
-                    None => "Missing key",
-                    Some(Value::String(text)) if text.trim().is_empty() => {
-                        "Expected a non-blank string"
-                    }
-                    Some(Value::String(_)) => continue,
-                    Some(_) => "Expected string",
-                };
-                if kind.is_none() && blank("label", true).is_none() && blank("url", false).is_none()
-                {
-                    return at(&format!("[{id}][\"managementKey\"][\"{part}\"]"), why);
-                }
-            }
-        }
-        let enabled = match fields.get("enabled") {
-            None | Some(Value::Bool(_)) => None,
-            Some(_) => Some("Expected boolean | null"),
-        };
-        for (key, problem) in [
-            ("kind", kind),
-            ("label", blank("label", true)),
-            ("url", blank("url", false)),
-            ("managementKey", key),
-            ("enabled", enabled),
-        ] {
-            if let Some(why) = problem {
-                return at(&format!("[{id}][\"{key}\"]"), why);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The decoding defaults of record entries (`withDecodingDefault` inside entry structs), which
-/// the top-level defaults merge cannot supply.
-pub fn apply_entry_defaults(settings: &mut Map<String, Value>) {
-    if let Some(Value::Object(servers)) = settings.get_mut("mcpServers") {
-        servers.values_mut().for_each(decode_mcp_server);
-    }
-    if let Some(Value::Object(projects)) = settings.get_mut("projectSettingsOverrides") {
-        for project in projects.values_mut() {
-            if let Some(Value::Object(servers)) = project.get_mut("mcpServers") {
-                servers.values_mut().for_each(decode_mcp_server);
-            }
-        }
-    }
-    if let Some(Value::Object(generators)) = settings.get_mut("textGenerators") {
-        for generator in generators.values_mut() {
-            decode_struct(
-                generator,
-                &[
-                    ("kind", None),
-                    ("label", None),
-                    ("baseUrl", None),
-                    ("apiKey", Some(json!(""))),
-                    ("enabled", Some(json!(true))),
-                ],
-            );
-        }
-    }
-    for (map, keys) in [
-        ("usageLimitSources", ["label", "url"].as_slice()),
-        ("textGenerators", &["label", "baseUrl"]),
-        ("secretProviders", &["label"]),
-    ] {
-        for entry in settings
-            .get_mut(map)
-            .and_then(Value::as_object_mut)
-            .into_iter()
-            .flat_map(|entries| entries.values_mut())
-        {
-            for key in keys {
-                if let Some(text) = entry.get(*key).and_then(Value::as_str)
-                    && text.trim().len() != text.len()
-                {
-                    entry[*key] = json!(text.trim());
-                }
-            }
-        }
-    }
-    if let Some(Value::Object(sources)) = settings.get_mut("usageLimitSources") {
-        for source in sources.values_mut() {
-            decode_struct(
-                source,
-                &[
-                    ("kind", None),
-                    ("label", None),
-                    ("url", None),
-                    ("managementKey", Some(json!(""))),
-                    ("enabled", Some(json!(true))),
-                ],
-            );
-        }
-    }
-}
-
-/// `normalizeServerSettings` after decode: provider flags, idle compaction, legacy maps.
-pub fn normalize(settings: &mut Map<String, Value>) {
-    apply_entry_defaults(settings);
-    normalize_provider_instances(settings);
-    let mode = global_idle_compaction(settings);
-    with_idle_compaction(settings, mode);
-    derive_legacy_project_overrides(settings);
 }
 
 /// `applyProviderInstanceMutation`.

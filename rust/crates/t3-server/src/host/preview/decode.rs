@@ -3,7 +3,9 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::schema::{Decoded, Field, array, flag, integer, literal, object, text, trimmed};
+use crate::schema::{
+    Decoded, Field, Presence::*, array, flag, integer, literal, object, text, trimmed,
+};
 
 const URL_MAX: usize = 2_048;
 const TITLE_MAX: usize = 512;
@@ -76,7 +78,7 @@ fn tag_of<'a>(value: &'a Value, tags: &[&str]) -> Result<&'a str, String> {
         _ => {
             let members: Vec<String> = tags
                 .iter()
-                .map(|tag| format!("{{ readonly _tag: {tag:?}, ... }}"))
+                .map(|tag| format!("{{ readonly \"_tag\": {tag:?}, ... }}"))
                 .collect();
             Err(format!("Expected {}", members.join(" | ")))
         }
@@ -97,11 +99,14 @@ fn viewport(value: &Value) -> Decoded {
     let preset = literal(PRESETS);
     let fields: &[Field<'_>] = match tag {
         "fill" => &[],
-        "freeform" => &[("width", true, &dimension), ("height", true, &dimension)],
+        "freeform" => &[
+            ("width", Required, &dimension),
+            ("height", Required, &dimension),
+        ],
         _ => &[
-            ("width", true, &dimension),
-            ("height", true, &dimension),
-            ("presetId", true, &preset),
+            ("width", Required, &dimension),
+            ("height", Required, &dimension),
+            ("presetId", Required, &preset),
         ],
     };
     let decoded = tagged(tag, object(value, "object", fields)?);
@@ -120,19 +125,22 @@ fn nav_status(value: &Value) -> Decoded {
         object(
             value,
             "{ readonly id: string; readonly fileName: string }",
-            &[("id", true, &any_text), ("fileName", true, &any_text)],
+            &[
+                ("id", Required, &any_text),
+                ("fileName", Required, &any_text),
+            ],
         )
     };
     let fields: &[Field<'_>] = match tag {
         "Idle" => &[],
         "LoadFailed" => &[
-            ("url", true, &url),
-            ("title", true, &title),
-            ("code", true, &integer),
-            ("description", true, &any_text),
-            ("download", false, &download),
+            ("url", Required, &url),
+            ("title", Required, &title),
+            ("code", Required, &integer),
+            ("description", Required, &any_text),
+            ("download", Optional, &download),
         ],
-        _ => &[("url", true, &url), ("title", true, &title)],
+        _ => &[("url", Required, &url), ("title", Required, &title)],
     };
     Ok(tagged(tag, object(value, "object", fields)?))
 }
@@ -142,14 +150,18 @@ pub fn open(payload: &Value) -> Decoded {
         payload,
         "object",
         &[
-            ("threadId", true, &trimmed(usize::MAX)),
-            ("url", false, &trimmed(URL_MAX)),
-            ("viewport", false, &viewport),
-            ("profileId", false, &profile_id),
-            ("runtime", false, &literal(&["desktop", "server"])),
-            ("colorScheme", false, &literal(&["system", "light", "dark"])),
-            ("zoomFactor", false, &zoom),
-            ("reveal", false, &flag),
+            ("threadId", Required, &trimmed(usize::MAX)),
+            ("url", Optional, &trimmed(URL_MAX)),
+            ("viewport", Optional, &viewport),
+            ("profileId", Optional, &profile_id),
+            ("runtime", Optional, &literal(&["desktop", "server"])),
+            (
+                "colorScheme",
+                Optional,
+                &literal(&["system", "light", "dark"]),
+            ),
+            ("zoomFactor", Optional, &zoom),
+            ("reveal", Optional, &flag),
         ],
     )
 }
@@ -159,9 +171,9 @@ pub fn resize(payload: &Value) -> Decoded {
         payload,
         "object",
         &[
-            ("threadId", true, &trimmed(usize::MAX)),
-            ("tabId", true, &trimmed(128)),
-            ("viewport", true, &viewport),
+            ("threadId", Required, &trimmed(usize::MAX)),
+            ("tabId", Required, &trimmed(128)),
+            ("viewport", Required, &viewport),
         ],
     )
 }
@@ -171,12 +183,16 @@ pub fn adjust(payload: &Value) -> Decoded {
         payload,
         "object",
         &[
-            ("threadId", true, &trimmed(usize::MAX)),
-            ("tabId", true, &trimmed(128)),
-            ("colorScheme", false, &literal(&["system", "light", "dark"])),
-            ("zoomFactor", false, &zoom),
-            ("hardReload", false, &flag),
-            ("clear", false, &literal(&["cookies", "cache"])),
+            ("threadId", Required, &trimmed(usize::MAX)),
+            ("tabId", Required, &trimmed(128)),
+            (
+                "colorScheme",
+                Optional,
+                &literal(&["system", "light", "dark"]),
+            ),
+            ("zoomFactor", Optional, &zoom),
+            ("hardReload", Optional, &flag),
+            ("clear", Optional, &literal(&["cookies", "cache"])),
         ],
     )
 }
@@ -186,11 +202,11 @@ pub fn report_status(payload: &Value) -> Decoded {
         payload,
         "object",
         &[
-            ("threadId", true, &trimmed(usize::MAX)),
-            ("tabId", true, &trimmed(128)),
-            ("navStatus", true, &nav_status),
-            ("canGoBack", true, &flag),
-            ("canGoForward", true, &flag),
+            ("threadId", Required, &trimmed(usize::MAX)),
+            ("tabId", Required, &trimmed(128)),
+            ("navStatus", Required, &nav_status),
+            ("canGoBack", Required, &flag),
+            ("canGoForward", Required, &flag),
         ],
     )
 }
@@ -200,8 +216,8 @@ pub fn close(payload: &Value) -> Decoded {
         payload,
         "object",
         &[
-            ("threadId", true, &trimmed(usize::MAX)),
-            ("tabId", false, &trimmed(128)),
+            ("threadId", Required, &trimmed(usize::MAX)),
+            ("tabId", Optional, &trimmed(128)),
         ],
     )
 }
@@ -210,12 +226,12 @@ pub fn list(payload: &Value) -> Decoded {
     object(
         payload,
         "object",
-        &[("threadId", true, &trimmed(usize::MAX))],
+        &[("threadId", Required, &trimmed(usize::MAX))],
     )
 }
 
 pub fn clear_profile(payload: &Value) -> Decoded {
-    object(payload, "object", &[("profileId", true, &profile_id)])
+    object(payload, "object", &[("profileId", Required, &profile_id)])
 }
 
 pub fn report_profiles(payload: &Value) -> Decoded {
@@ -224,9 +240,9 @@ pub fn report_profiles(payload: &Value) -> Decoded {
             value,
             "object",
             &[
-                ("id", true, &profile_id),
-                ("name", true, &trimmed(48)),
-                ("kind", true, &literal(&["persistent", "incognito"])),
+                ("id", Required, &profile_id),
+                ("name", Required, &trimmed(48)),
+                ("kind", Required, &literal(&["persistent", "incognito"])),
             ],
         )
     };
@@ -239,9 +255,9 @@ pub fn report_profiles(payload: &Value) -> Decoded {
         payload,
         "object",
         &[
-            ("profiles", true, &profiles),
-            ("defaultProfileId", true, &profile_id),
-            ("recordingFrameRate", false, &frame_rate),
+            ("profiles", Required, &profiles),
+            ("defaultProfileId", Required, &profile_id),
+            ("recordingFrameRate", Optional, &frame_rate),
         ],
     )
 }

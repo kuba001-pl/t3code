@@ -72,13 +72,10 @@ fn display_name(driver: &str) -> &str {
 /// `settings.json`: the sparse (non-default) settings the Node server persists.
 /// A managed policy is laid over it, as Node's `getSettings` does.
 pub fn read_settings(path: &Path) -> Map<String, Value> {
-    let mut settings = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.as_object().cloned())
+    let mut settings = crate::host::settings_file::load(path)
+        .map(|file| file.sparse.clone())
         .unwrap_or_default();
-    if let Some(policy) = managed_policy::current() {
-        policy.fill_defaults(&mut settings);
+    if managed_policy::current().is_some() {
         managed_policy::apply_to(&mut settings);
         crate::host::settings::resolve_text_generation(&mut settings);
     }

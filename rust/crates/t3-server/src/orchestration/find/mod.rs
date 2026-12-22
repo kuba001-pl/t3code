@@ -27,7 +27,9 @@ use crate::SharedState;
 use t3_protocol::rpc::{CauseReason, Exit};
 
 use crate::rpc::Reply;
-use crate::schema::{Decoded, array, integer, literal, object, text as string, trimmed};
+use crate::schema::{
+    Decoded, Presence::*, array, integer, literal, object, text as string, trimmed,
+};
 use matches::Query;
 use text::{Context, Skill};
 
@@ -95,8 +97,8 @@ fn decode(payload: &Value) -> Result<Input, String> {
             value,
             "object",
             &[
-                ("name", true, &string(200)),
-                ("displayName", false, &string(200)),
+                ("name", Required, &string(200)),
+                ("displayName", Optional, &string(200)),
             ],
         )
     };
@@ -105,8 +107,8 @@ fn decode(payload: &Value) -> Result<Input, String> {
             value,
             "object",
             &[
-                ("before", true, &string(256)),
-                ("after", true, &string(256)),
+                ("before", Required, &string(256)),
+                ("after", Required, &string(256)),
             ],
         )
     };
@@ -115,9 +117,9 @@ fn decode(payload: &Value) -> Result<Input, String> {
             value,
             "object",
             &[
-                ("entryId", true, &id),
-                ("occurrence", true, &natural),
-                ("near", false, &near),
+                ("entryId", Required, &id),
+                ("occurrence", Required, &natural),
+                ("near", OptionalKey, &near),
             ],
         )
     };
@@ -125,16 +127,16 @@ fn decode(payload: &Value) -> Result<Input, String> {
         payload,
         "object",
         &[
-            ("threadId", true, &id),
-            ("theme", false, &literal(&["dark", "light"])),
-            ("providerInstanceId", false, &id),
-            ("skills", false, &|value: &Value| {
+            ("threadId", Required, &id),
+            ("theme", OptionalKey, &literal(&["dark", "light"])),
+            ("providerInstanceId", OptionalKey, &id),
+            ("skills", OptionalKey, &|value: &Value| {
                 array(value, 1_000, &skill)
             }),
-            ("query", true, &trimmed(200)),
-            ("index", false, &natural),
-            ("offset", false, &integer),
-            ("start", false, &start),
+            ("query", Required, &trimmed(200)),
+            ("index", OptionalKey, &natural),
+            ("offset", OptionalKey, &integer),
+            ("start", OptionalKey, &start),
         ],
     )?;
     let owned = |value: &Value| value.as_str().unwrap_or_default().to_owned();
@@ -189,6 +191,7 @@ pub async fn search(state: &SharedState, payload: &Value, is_stream: bool) -> Re
     let (exit, ended) = oneshot::channel();
     let finder = state.finder.clone();
     let state = state.clone();
+    let thread_id = input.thread_id.clone();
     tokio::spawn(async move {
         let used = finder.clone();
         let sender = is_stream.then_some(frames);
@@ -197,8 +200,8 @@ pub async fn search(state: &SharedState, payload: &Value, is_stream: bool) -> Re
             .await;
         let answer = match result {
             Ok(Ok(value)) => Exit::Success { value },
-            Ok(Err(error)) => failed(&error),
-            Err(error) => failed(&ThreadReadError::Sqlite(error)),
+            Ok(Err(error)) => failed(&thread_id, &error),
+            Err(error) => failed(&thread_id, &ThreadReadError::Sqlite(error)),
         };
         drop(exit.send(answer));
         used.forget_when_idle().await;
@@ -213,18 +216,16 @@ pub async fn search(state: &SharedState, payload: &Value, is_stream: bool) -> Re
     )
 }
 
-fn failed(error: &ThreadReadError) -> Exit {
-    let cause = match error {
-        ThreadReadError::NotFound(thread_id) => json!({
-            "_tag": "ProjectionStoreThreadNotFoundError",
-            "threadId": thread_id,
-            "message": error.to_string(),
-        }),
-        ThreadReadError::Sqlite(cause) => json!({
-            "_tag": "ProjectionStoreReadError",
-            "message": cause.to_string(),
-        }),
+fn failed(thread_id: &str, error: &ThreadReadError) -> Exit {
+    let name = match error {
+        ThreadReadError::NotFound(_) => "ProjectionStoreThreadNotFoundError",
+        ThreadReadError::Sqlite(_) => "ProjectionStoreReadError",
     };
+    let cause = json!({
+        "name": "OrchestratorProjectionError",
+        "message": format!("Failed to load orchestration projection for thread {thread_id}."),
+        "cause": {"name": name, "message": error.to_string()},
+    });
     Exit::Failure {
         cause: vec![CauseReason::Fail {
             error: json!({"_tag": "OrchestrationV2SearchThreadError", "cause": cause}),
@@ -286,27 +287,7 @@ fn shows_result(item: &Value) -> bool {
     {
         return true;
     }
-    let app = &output["t3McpApp"];
-    let (Some(server), Some(tool)) = (app["server"].as_str(), app["tool"].as_str()) else {
-        return false;
-    };
-    let part = |name: &str| -> String {
-        name.chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect()
-    };
-    let mut prefix = part(server);
-    if server.starts_with("claude.ai ") {
-        let words: Vec<&str> = prefix.split('_').filter(|word| !word.is_empty()).collect();
-        prefix = words.join("_");
-    }
-    name == format!("{server}.{tool}") || name == format!("mcp__{prefix}__{}", part(tool))
+    super::mcp_apps::of_tool(name, &output).is_some()
 }
 
 fn render(projection: &Value, context: &Context) -> Vec<Document> {
@@ -410,8 +391,7 @@ impl Finder {
         providers: &[Value],
     ) -> Result<Arc<Rendered>, ThreadReadError> {
         // Every read below sees one state of the database.
-        let transaction = connection.unchecked_transaction()?;
-        let (cwd, instance) = transaction
+        let (cwd, instance) = connection
             .query_row(
                 "SELECT COALESCE(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root),
                    json_extract(t.payload_json, '$.providerInstanceId')
@@ -445,11 +425,11 @@ impl Finder {
         let key = json!([input.thread_id, context.cwd, context.is_dark, skills]).to_string();
         let last = self.kept().rendered.clone().filter(|last| last.key == key);
         if let Some(last) = last
-            && last.sequence == revision(&transaction, &last.sources)?
+            && last.sequence == revision(connection, &last.sources)?
         {
             return Ok(last);
         }
-        let projection = read_thread_projection(&transaction, &input.thread_id)?;
+        let projection = read_thread_projection(connection, &input.thread_id)?;
         let mut sources = vec![input.thread_id.clone()];
         for row in projection["visibleTurnItems"]
             .as_array()
@@ -462,8 +442,7 @@ impl Finder {
                 sources.push(source.to_owned());
             }
         }
-        let sequence = revision(&transaction, &sources)?;
-        drop(transaction);
+        let sequence = revision(connection, &sources)?;
         let rendered = Arc::new(Rendered {
             key,
             sequence,

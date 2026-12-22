@@ -13,7 +13,7 @@ use crate::orchestration::thread::{
     ThreadReadError, read_thread_projection_slice, read_thread_snapshot,
 };
 use crate::orchestration::{live, shell, shell_trim};
-use crate::schema::{object, trimmed};
+use crate::schema::{Presence::*, object, trimmed};
 use crate::server_config;
 use crate::workspace::wire::non_blank;
 
@@ -78,7 +78,9 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "orchestration.getWorkflowScript"
         | "orchestration.getNativeChildWork"
         | "orchestration.searchThread"
-        | "orchestration.searchThreads" => (READ, Kind::Unary),
+        | "orchestration.searchThreads"
+        | "mcpApps.toolInfo"
+        | "mcpApps.readResource" => (READ, Kind::Unary),
         "orchestration.subscribeShell"
         | "orchestration.subscribeThread"
         | "orchestration.subscribePromptSuggestion"
@@ -88,6 +90,8 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "orchestration.launchThread"
         | "orchestration.forceStopThread"
         | "orchestration.stopWorkflow"
+        | "mcpApps.callTool"
+        | "mcpApps.updateModelContext"
         | "projects.mutate" => ("orchestration:operate", Kind::Unary),
         "server.updateProvider" => ("providers:manage", Kind::Unary),
         "server.searchAcpRegistry"
@@ -566,6 +570,12 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         }
         "orchestration.getWorkflowScript" => workflow_script(&payload).await,
         "orchestration.getNativeChildWork" => native_child_work(state, &payload).await,
+        "mcpApps.callTool"
+        | "mcpApps.toolInfo"
+        | "mcpApps.readResource"
+        | "mcpApps.updateModelContext" => {
+            crate::orchestration::mcp_apps::call(state, tag, &payload).await
+        }
         _ => Reply::Exit(die(format!("Unknown request tag: {tag}"))),
     }
 }
@@ -678,7 +688,7 @@ async fn workflow_script(payload: &Value) -> Reply {
     let input = object(
         payload,
         "object",
-        &[("threadId", true, &id), ("scriptPath", true, &id)],
+        &[("threadId", Required, &id), ("scriptPath", Required, &id)],
     );
     let path = match input {
         Ok(input) => input["scriptPath"].as_str().unwrap_or_default().to_owned(),
@@ -698,7 +708,7 @@ async fn native_child_work(state: &SharedState, payload: &Value) -> Reply {
     let input = object(
         payload,
         "object",
-        &[("threadId", true, &trimmed(usize::MAX))],
+        &[("threadId", Required, &trimmed(usize::MAX))],
     );
     let thread_id = match input {
         Ok(input) => input["threadId"].as_str().unwrap_or_default().to_owned(),
@@ -713,18 +723,18 @@ async fn native_child_work(state: &SharedState, payload: &Value) -> Reply {
     match result {
         Ok(value) => success(value),
         Err(error) => {
-            let cause = match error {
-                ReadError::NotFound => json!({
-                    "_tag": "ProjectionStoreThreadNotFoundError",
-                    "threadId": thread_id,
-                    "message": format!("No orchestration projection exists for thread {thread_id}."),
-                }),
-                ReadError::Database(error) => json!({
-                    "_tag": "ProjectionStoreReadError",
-                    "threadId": thread_id,
-                    "message": error,
-                }),
+            let (name, message) = match error {
+                ReadError::NotFound => (
+                    "ProjectionStoreThreadNotFoundError",
+                    format!("No orchestration projection exists for thread {thread_id}."),
+                ),
+                ReadError::Database(message) => ("ProjectionStoreReadError", message),
             };
+            let cause = json!({
+                "name": "OrchestratorProjectionError",
+                "message": format!("Failed to load orchestration projection for thread {thread_id}."),
+                "cause": {"name": name, "message": message},
+            });
             Reply::Exit(fail(json!({
                 "_tag": "OrchestrationV2GetNativeChildWorkError",
                 "threadId": thread_id,

@@ -28,6 +28,8 @@ pub mod preview_tunnel;
 pub mod relay_client;
 pub mod server_icons;
 pub mod settings;
+pub mod settings_file;
+mod settings_migration;
 pub mod settings_patch;
 mod settings_schema;
 pub mod settings_secrets;
@@ -296,19 +298,15 @@ async fn handle(
             session.settings_client,
         )),
         "server.updateSettings" => {
-            let Some(patch) = payload.get("patch").and_then(Value::as_object) else {
-                return Err(die("Missing key\n  at [\"patch\"]"));
-            };
-            let mut patch = patch.clone();
-            settings_patch::decode_mcp_server_names(&mut patch).map_err(die)?;
-            settings_patch::check_usage_limit_sources(&mut patch).map_err(die)?;
-            settings_patch::decode_environment_name(&mut patch).map_err(die)?;
-            let mutation = payload.get("providerInstanceMutation");
+            let input = settings_schema::decode_update(payload)
+                .map_err(|issues| die(issues.to_string()))?;
+            let patch = input["patch"].as_object().cloned().unwrap_or_default();
+            let mutation = input.get("providerInstanceMutation");
             match host.settings.update(&patch, mutation).await {
                 Ok(next) => success(settings::update_result(
                     &next,
                     session.settings_client,
-                    payload,
+                    &input,
                 )),
                 Err(error) => fail(error.to_wire(&host.settings.path())),
             }
