@@ -108,6 +108,7 @@ pub mod opencode_server;
 mod opencode_text;
 pub mod pi;
 pub mod pi_adapter;
+pub(crate) mod pi_compaction;
 mod pi_dialogs;
 mod pi_history;
 pub mod pi_launch;
@@ -1084,8 +1085,49 @@ pub(crate) fn hydrate_settings(
     };
     for instance in instances.values_mut() {
         secret_references::resolve(settings, instance);
+        expand_home_paths(instance);
     }
     settings.insert("providerInstances".into(), Value::Object(instances));
+}
+
+/// `expandHomePath` for the drivers that take a `~/` binary, and `expandHomeVariable`: a spawned
+/// process has no shell to do it.
+fn expand_home_paths(instance: &mut Value) {
+    let expand = |value: &mut Value| {
+        if let Some(path) = value.as_str() {
+            *value = json!(codex::expand_home(path));
+        }
+    };
+    if matches!(
+        instance["driver"].as_str(),
+        Some("claudeAgent" | "codex" | "fx" | "kiro" | "muse" | "opencode")
+    ) && let Some(binary) = instance.pointer_mut("/config/binaryPath")
+    {
+        expand(binary);
+    }
+    let homes = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "GROK_HOME"];
+    match instance.get_mut("environment") {
+        Some(Value::Object(variables)) => {
+            for (_, value) in variables
+                .iter_mut()
+                .filter(|(name, _)| homes.contains(&name.as_str()))
+            {
+                expand(value);
+            }
+        }
+        Some(Value::Array(variables)) => {
+            for variable in variables {
+                if variable["name"]
+                    .as_str()
+                    .is_some_and(|name| homes.contains(&name))
+                    && let Some(value) = variable.get_mut("value")
+                {
+                    expand(value);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A provider instance's entry in `settings.json`, with its saved credentials read back.

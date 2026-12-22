@@ -345,16 +345,21 @@ impl ClaudeSession {
         if self.requested_mode != mode || self.cwd != start.cwd {
             return false;
         }
-        let selection = &start.run["modelSelection"];
-        let model = start.model();
+        self.switches_to(&start.run["modelSelection"]).await
+    }
+
+    /// `canApplyClaudeSelectionLive`, and a model Claude may only change in the mode it opened in.
+    async fn switches_to(&self, selection: &Value) -> bool {
+        let model = selection["model"].as_str().unwrap_or_default();
         let wanted = super::claude_catalog::api_model(model, &selection["options"]);
         let settings = super::claude_catalog::selection_settings(model, &selection["options"]);
         let live = self.selection.lock().await;
         let opened = lock(&self.opened_mode).clone();
         self.thinking == settings.get("alwaysThinkingEnabled").cloned()
+            && self.pinned_alias == pinned_alias(selection)
             && (live.1.get("effortLevel").is_none()
                 || !flag_settings(selection)["effortLevel"].is_null())
-            && (live.0 == wanted || opened.is_none_or(|opened| opened == mode))
+            && (live.0 == wanted || opened.is_none_or(|opened| opened == self.requested_mode))
     }
 
     /// A denied `ExitPlanMode` leaves Claude in plan mode; the next turn puts back the mode it
@@ -412,6 +417,15 @@ impl ClaudeSession {
 /// The id Claude Code is given for the selected model (`compileClaudeModelSelection().apiModelId`).
 fn api_model(start: &RunStartContext) -> String {
     super::claude_catalog::api_model(start.model(), &start.run["modelSelection"]["options"])
+}
+
+/// `pinnedAlias`: a custom model named like one of Claude Code's aliases.
+fn pinned_alias(selection: &Value) -> Option<String> {
+    let model = selection["model"].as_str().unwrap_or_default();
+    let api_model = super::claude_catalog::api_model(model, &selection["options"]);
+    (matches!(api_model.as_str(), "opus" | "sonnet" | "haiku" | "fable")
+        && super::claude_subagents::canonical_model(model) == api_model)
+        .then_some(api_model)
 }
 
 /// The SDK's argv for this session (`ProcessTransport`'s flag order).
@@ -491,10 +505,7 @@ fn session_args(
     settings.extend(selection);
     let mut env = Map::new();
     // Claude Code would expand a custom model named like one of its aliases to its own model.
-    let model = api_model(start);
-    if matches!(model.as_str(), "opus" | "sonnet" | "haiku" | "fable")
-        && super::claude_subagents::canonical_model(start.model()) == model
-    {
+    if let Some(model) = pinned_alias(&start.run["modelSelection"]) {
         let name = format!("ANTHROPIC_DEFAULT_{}_MODEL", model.to_uppercase());
         env.insert(name, json!(model));
     }
@@ -548,6 +559,7 @@ pub struct ClaudeSession {
     selection: tokio::sync::Mutex<(String, Value)>,
     /// `alwaysThinkingEnabled` as launched; only a new process changes it.
     thinking: Option<Value>,
+    pinned_alias: Option<String>,
     payload: Value,
     inbound: tokio::sync::Mutex<super::stream_json::Inbound>,
     active: Mutex<Option<Arc<ActiveTurn>>>,
@@ -810,6 +822,7 @@ impl ClaudeSession {
 }
 
 struct ActiveTurn {
+    model_selection: Value,
     provider_turn_id: String,
     interrupt: mpsc::UnboundedSender<()>,
     pending: Mutex<HashMap<String, Pending>>,
@@ -1005,9 +1018,17 @@ impl Sessions {
                 thread["nativeMetadata"][DELIVERED_NOTES].clone(),
             )
         };
+        // A selection sent with the steer applies when the running process can switch to it.
+        let live_selection = match &message.model_selection {
+            Some(selection) if session.switches_to(selection).await => Some(selection),
+            _ => None,
+        };
         let user_content = match super::claude_attachments::user_content(
             &providers.engine().config.attachments_dir(),
-            &message.text,
+            &super::claude_catalog::prompt_text(
+                live_selection.unwrap_or(&active.model_selection),
+                &message.text,
+            ),
             &message.attachments,
             used_bytes,
             used_pages,
@@ -1061,24 +1082,11 @@ impl Sessions {
         if let Err(error) = providers.engine().write(vec![event], Vec::new()).await {
             eprintln!("claude steer budget: {error}");
         }
-        // A selection sent with the steer applies to the running turn when the live process can
-        // switch to it (`canApplyClaudeSelectionLive`: an effort is kept unless the new one has
-        // its own).
-        if let Some(selection) = &message.model_selection {
-            let live_effort = session
-                .selection
-                .lock()
-                .await
-                .1
-                .get("effortLevel")
-                .is_some();
-            let next_effort = flag_settings(selection).get("effortLevel").is_some();
-            if (next_effort || !live_effort)
-                && let Err(error) = session.apply_selection(selection).await
-            {
-                lock(&active.steers).retain(|steer| steer.uuid != uuid);
-                return Some(Err(error.to_string()));
-            }
+        if let Some(selection) = live_selection
+            && let Err(error) = session.apply_selection(selection).await
+        {
+            lock(&active.steers).retain(|steer| steer.uuid != uuid);
+            return Some(Err(error.to_string()));
         }
         if offers.is_some() {
             *lock(&active.app_notes) = offers;
@@ -1475,6 +1483,7 @@ async fn open_session(
         )
         .get("alwaysThinkingEnabled")
         .cloned(),
+        pinned_alias: pinned_alias(&start.run["modelSelection"]),
         payload,
         inbound: tokio::sync::Mutex::new(inbound),
         active: Mutex::new(None),
@@ -1750,7 +1759,10 @@ pub(crate) async fn start_turn(
     let handoffs = providers
         .prepare_handoffs(&start, &native_id, true, false)
         .await?;
-    let prompt = handoffs.prompt(&start.text);
+    let prompt = super::claude_catalog::prompt_text(
+        &start.run["modelSelection"],
+        &handoffs.prompt(&start.text),
+    );
     // The prompt's encoded size (and any images or PDFs) counts against Claude's attachment budget.
     let used = &start.provider_thread["nativeMetadata"]["claudeAttachmentBudget"];
     let (used_bytes, used_pages) = (
@@ -2063,6 +2075,7 @@ pub(crate) async fn start_turn(
         .map_err(|error| failed(error.to_string()))?;
     let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
     let active = Arc::new(ActiveTurn {
+        model_selection: start.run["modelSelection"].clone(),
         provider_turn_id: turn.ctx.provider_turn_id(),
         interrupt: interrupt_tx,
         pending: Mutex::new(HashMap::new()),

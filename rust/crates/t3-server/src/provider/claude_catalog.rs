@@ -601,6 +601,30 @@ pub(super) fn effort(model: &str, options: &Value) -> Option<String> {
     }
 }
 
+/// `applyClaudePromptEffortPrefix`: an effort Claude Code only knows as a word in the prompt.
+pub(super) fn prompt_text(selection: &Value, prompt: &str) -> String {
+    let trimmed = super::opencode::trim_message_text(prompt);
+    let effort = selected(&selection["options"], "effort")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let injected = effort == Some("ultrathink")
+        && entry(text(&selection["model"])).is_some_and(|entry| {
+            let descriptors = entry.capabilities["optionDescriptors"].as_array();
+            descriptors.into_iter().flatten().any(|descriptor| {
+                let values = descriptor["promptInjectedValues"].as_array();
+                values.is_some_and(|values| values.iter().any(|value| value == "ultrathink"))
+            })
+        });
+    if !injected
+        || trimmed.is_empty()
+        || super::opencode::starts_with_command(&trimmed)
+        || trimmed.trim_start().starts_with("Ultrathink:")
+    {
+        return trimmed;
+    }
+    format!("Ultrathink:\n{trimmed}")
+}
+
 /// `compileClaudeModelSelection(...).settings`: the selection's switches as Claude settings.
 pub(super) fn selection_settings(model: &str, options: &Value) -> Map<String, Value> {
     let entry = entry(model);

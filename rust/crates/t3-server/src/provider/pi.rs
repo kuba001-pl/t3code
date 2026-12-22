@@ -152,7 +152,8 @@ pub struct PiSession {
     pub(super) client: Arc<PiClient>,
     pub(super) control: mpsc::UnboundedSender<Control>,
     pub(super) thread_id: String,
-    cwd: String,
+    pub(super) cwd: String,
+    pub(super) compaction: super::pi_compaction::Bridge,
     pub(super) payload: Mutex<Value>,
     selection: tokio::sync::Mutex<Selection>,
     /// The session file Pi has open (`nativeThreadRef`).
@@ -267,6 +268,15 @@ impl Sessions {
             session.wait_ended().await;
         }
         (!session.gone.load(Ordering::SeqCst)).then_some(session)
+    }
+
+    pub(super) async fn of_provider_thread(&self, id: &str) -> Option<Arc<PiSession>> {
+        self.by_session
+            .lock()
+            .await
+            .values()
+            .find(|session| lock(&session.provider_thread_id).as_deref() == Some(id))
+            .cloned()
     }
 
     /// Sessions whose process is still up (`providerSessions.get`).
@@ -863,6 +873,7 @@ async fn open_session(
         control,
         thread_id: start.thread_id.clone(),
         cwd: start.cwd.clone(),
+        compaction: Default::default(),
         payload: Mutex::new(json!({
             "id": provider_session_id,
             "driver": DRIVER,
@@ -959,6 +970,7 @@ async fn register_thread(
     start: &RunStartContext,
     resume_id: Option<String>,
 ) -> Result<(), String> {
+    session.compaction.forget_point();
     let mut state = if resume_id.is_some() {
         Some(
             session
@@ -1190,6 +1202,7 @@ pub(crate) async fn start_turn(
             return Ok(());
         }
     };
+    session.sync_compaction(providers, continuation).await;
     let mut opening = Vec::new();
     if model_changed {
         let model = {

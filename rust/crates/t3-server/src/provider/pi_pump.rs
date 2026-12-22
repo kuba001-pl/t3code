@@ -14,6 +14,7 @@ use tokio::time::Instant;
 
 use super::pi::{PROCESS_EXITED, PiSession, REQUEST_TIMEOUT, SHORT_TIMEOUT, schedule_idle_stop};
 use super::pi_adapter::{self, DRIVER, PiTurn, TreeRefs, native_ref};
+use super::pi_compaction;
 use super::pi_dialogs::{Dialog, Dialogs, Opened, Owner, Place, Refused};
 use super::pi_subagents::AsyncRuns;
 use super::{
@@ -29,7 +30,6 @@ const SETTLE_PROBE_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// Pi refuses every prompt while it compacts.
 const COMPACTING_REJECTION: &str = "Cannot submit a prompt while compaction is in progress";
 /// Reported by T3's extension for the background compaction scheduler, never shown.
-const COMPACTION_POINT_STATUS: &str = "t3-compaction-point";
 
 pub(super) type Reply<T> = oneshot::Sender<Result<T, String>>;
 
@@ -602,9 +602,16 @@ impl Pump {
     /// A record as Pi sent it, which a wake's replay does not repeat.
     async fn observe(&mut self, record: Value) {
         match record["type"].as_str() {
-            Some("compaction_start") => self.compacting = true,
+            Some("compaction_start") => {
+                self.compacting = true;
+                self.session.compaction.compaction_started();
+            }
             Some("compaction_end") => {
                 self.compacting = false;
+                if self.session.compaction.compaction_ended() {
+                    let session = self.session.clone();
+                    tokio::spawn(async move { session.clear_compaction().await });
+                }
                 self.rejected_held = 0;
                 // Sent before the end is handled, so a probe finds the prompt there.
                 for prompt in std::mem::take(&mut self.held) {
@@ -642,9 +649,9 @@ impl Pump {
         let kind = record["type"].as_str().unwrap_or_default();
         let method = record["method"].as_str().unwrap_or_default();
         if kind == "extension_ui_request" && method == "setStatus" {
-            if record["statusKey"] != COMPACTION_POINT_STATUS
-                && let Some(event) = self.session.extension_status(&record)
-            {
+            if record["statusKey"] == pi_compaction::POINT_STATUS {
+                self.session.compaction.point_reported(&record);
+            } else if let Some(event) = self.session.extension_status(&record) {
                 self.emit(vec![event]).await;
             }
             return;
@@ -913,6 +920,11 @@ impl Pump {
             }
             "message_end" if record["message"]["role"] == "assistant" => {
                 live.writer.emit(turn.on_assistant_end(&record["message"]));
+                // Some providers report usage only here, and a background compaction starts on it.
+                if pi_compaction::enabled(&self.providers) {
+                    live.writer
+                        .emit(turn.live_usage(&record["message"]["usage"]));
+                }
             }
             "compaction_start" => {
                 live.probe_generation += 1;

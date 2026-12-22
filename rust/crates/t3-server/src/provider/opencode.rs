@@ -338,13 +338,18 @@ pub(super) fn prompt_files(conn: &Conn, attachments: &[Value], dir: &Path) -> Ve
         .collect()
 }
 
+/// `SLASH_COMMAND_PATTERN`.
+pub(super) fn starts_with_command(text: &str) -> bool {
+    let slash = regex::Regex::new(r"^/[^\s/]+(?:\s|$)").expect("slash command");
+    slash.is_match(text)
+}
+
 /// `trimMessageText`.
 pub(super) fn trim_message_text(text: &str) -> String {
     let leading = regex::Regex::new(r"^\s*\n").expect("leading blank lines");
     let trimmed = leading.replace(text, "").trim_end().to_owned();
     let body = trimmed.trim_start().to_owned();
-    let slash = regex::Regex::new(r"^/[^\s/]+(?:\s|$)").expect("slash command");
-    if trimmed.contains('\n') && !slash.is_match(&body) {
+    if trimmed.contains('\n') && !starts_with_command(&body) {
         trimmed
     } else {
         body
