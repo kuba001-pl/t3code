@@ -214,7 +214,17 @@ impl MuseTurn {
             return Some(Vec::new());
         }
         let owner = seen.owner.clone();
-        Some(self.on_owner(&owner, |turn| turn.publish_item(item, None)))
+        let mut events = self.on_owner(&owner, |turn| turn.publish_item(item, None));
+        // An ended run stops recording once the last work it waited for has its own row.
+        if item["kind"] == "workflow"
+            && !self.shared.listening()
+            && let Some(row) = events
+                .iter()
+                .position(|event| event.kind == "turn-item.updated")
+        {
+            events.truncate(row + 1);
+        }
+        Some(events)
     }
 
     /// `settleObservedChildren`: the host is gone, and its children with it.

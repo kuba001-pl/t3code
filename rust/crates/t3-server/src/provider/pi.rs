@@ -145,6 +145,9 @@ pub struct PiSession {
     leaf: Mutex<(Option<String>, bool)>,
     /// A rewind moved Pi to another file, so the next turn binds the thread again.
     rebind: AtomicBool,
+    /// The provider thread id a native fork registered, which names its turns until the thread
+    /// is bound again.
+    fork_thread_id: Mutex<Option<String>>,
     pub(super) active: Mutex<Option<Arc<ActiveTurn>>>,
     turns: AtomicU64,
     /// Extension errors reported while no turn ran.
@@ -891,6 +894,7 @@ async fn open_session(
         native_thread_id: Mutex::new(String::new()),
         leaf: Mutex::new((None, false)),
         rebind: AtomicBool::new(false),
+        fork_thread_id: Mutex::new(None),
         active: Mutex::new(None),
         turns: AtomicU64::new(0),
         extension_errors: Mutex::new(Vec::new()),
@@ -1051,6 +1055,7 @@ pub(crate) async fn start_turn(
     let session = match live {
         Some(session) => {
             if session.rebind.swap(false, Ordering::SeqCst) {
+                lock(&session.fork_thread_id).take();
                 let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
                     .as_str()
                     .map(str::to_owned);
@@ -1205,7 +1210,13 @@ pub(crate) async fn start_turn(
     let attempt_id = str_field(&started.attempt, "id")
         .unwrap_or_default()
         .to_owned();
-    let synthetic = format!("{}:attempt:{attempt_id}", started.provider_thread_id);
+    if forked.is_some() {
+        *lock(&session.fork_thread_id) = Some(ids::provider_thread(DRIVER, &native_id));
+    }
+    let owner_id = lock(&session.fork_thread_id)
+        .clone()
+        .unwrap_or_else(|| started.provider_thread_id.clone());
+    let synthetic = format!("{owner_id}:attempt:{attempt_id}");
     let provider_turn = json!({
         "id": ids::provider_turn(DRIVER, &synthetic),
         "providerThreadId": started.provider_thread_id,

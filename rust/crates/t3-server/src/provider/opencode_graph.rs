@@ -1193,13 +1193,23 @@ impl Graph {
         let session_status = session.set_status(&app_thread_id, self.idle_status());
         self.first
             .extend(session_status.into_iter().map(|event| (turn_id, event)));
-        self.touch_thread(session_id, |thread| {
-            thread["status"] = json!(if disposition == "broken" {
-                "error"
-            } else {
-                "idle"
-            });
+        let thread_status = json!(if disposition == "broken" {
+            "error"
+        } else {
+            "idle"
         });
+        // A restarted run's thread belongs to its new attempt (`writeIfProviderThreadOwner`).
+        let restarted = match self.roots.get(&turn_id) {
+            Some(root) => superseded(&providers.engine, &root.started).await,
+            None => false,
+        };
+        if restarted {
+            if let Some(node) = self.node_mut(session_id) {
+                node.thread["status"] = thread_status;
+            }
+        } else {
+            self.touch_thread(session_id, |thread| thread["status"] = thread_status);
+        }
         if let Some(failure) = &failure
             && let Some(turn) = self.turns.get_mut(&turn_id)
         {
