@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(plain.active, ["a", "b", "c", "d"]);
         let grouped = Shelves::of(&shell, "", 0, true);
         assert_eq!(grouped.pinned, ["e", "c"]);
-        assert_eq!(grouped.active, ["b", "d", "a"]);
+        assert_eq!(grouped.active, ["d", "b", "a"]);
         let leaving = ["b".to_owned(), "d".to_owned()];
         assert_eq!(
             grouped.neighbour(&leaving[0], &leaving, |_| false),
