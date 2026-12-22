@@ -540,3 +540,96 @@ impl Sections<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(id: &str, section: Section, group: Option<&str>) -> Item {
+        Item::Thread {
+            id: id.into(),
+            section,
+            group: group.map(str::to_owned),
+            hidden: false,
+        }
+    }
+
+    /// Pinned `p`; a group `g` of `a` and `b`, then `c` and `d` in Active; nothing settled.
+    fn list() -> Vec<Item> {
+        vec![
+            Item::Marker(Marker::PinnedLabel),
+            thread("p", Section::Pinned, None),
+            Item::Marker(Marker::ActiveLabel),
+            Item::Group {
+                group: "g".into(),
+                section: Section::Active,
+                folded: false,
+            },
+            thread("a", Section::Active, Some("g")),
+            thread("b", Section::Active, Some("g")),
+            thread("c", Section::Active, None),
+            thread("d", Section::Active, None),
+            Item::Marker(Marker::Shelf(Section::Settled)),
+            Item::Marker(Marker::SettledHint),
+        ]
+    }
+
+    fn drop(active: usize, over: usize) -> Option<(Target, Option<Plan>)> {
+        let items = list();
+        let keys = |rows: &[(&str, &str)]| -> Keys {
+            let row = |(id, key): &(&str, &str)| (ThreadId::from(*id), Some((*key).to_owned()));
+            rows.iter().map(row).collect()
+        };
+        let pinned = keys(&[("p", "n")]);
+        let active_keys = keys(&[("a", "b"), ("b", "d"), ("c", "f"), ("d", "h")]);
+        let target = target(&items, active, over)?;
+        let sections = Sections {
+            items: &items,
+            pinned: &pinned,
+            active: &active_keys,
+        };
+        let plan = sections.move_thread(active, &target, active == 1);
+        Some((target, plan))
+    }
+
+    #[test]
+    fn a_reorder_writes_one_key_between_its_neighbours() {
+        let (target, plan) = drop(7, 6).unwrap();
+        assert_eq!((target.section, target.group), (Section::Active, None));
+        let Some(Plan::MoveActive { keys, unpin, .. }) = plan else {
+            panic!("{plan:?}");
+        };
+        assert!(!unpin);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].0, "d".into());
+        assert!(keys[0].1.as_str() < "f", "{keys:?}");
+    }
+
+    #[test]
+    fn a_drop_between_members_joins_and_one_across_the_groups_is_refused() {
+        let (target, plan) = drop(7, 5).unwrap();
+        assert_eq!(target.group.as_deref(), Some("g"));
+        let Some(Plan::MoveActive { keys, .. }) = plan else {
+            panic!("{plan:?}");
+        };
+        assert!(("b".."d").contains(&keys[0].1.as_str()), "{keys:?}");
+        assert!(drop(7, 3).is_none(), "ungrouped rows list below groups");
+    }
+
+    #[test]
+    fn a_drop_in_another_section_pins_unpins_or_settles() {
+        let (target, plan) = drop(7, 1).unwrap();
+        assert_eq!(target.section, Section::Pinned);
+        assert!(matches!(plan, Some(Plan::Pin { key: Some(key), .. }) if key.as_str() < "n"));
+        let (_, plan) = drop(1, 6).unwrap();
+        assert!(matches!(plan, Some(Plan::MoveActive { unpin: true, .. })));
+        assert_eq!(drop(6, 9).unwrap().1, Some(Plan::Settle));
+        assert_eq!(drop(6, 6).unwrap().1, None);
+    }
+
+    #[test]
+    fn a_heading_takes_its_members_and_stays_in_its_section() {
+        assert_eq!(block_len(&list(), 3), 3);
+        assert!(drop(3, 1).is_none());
+    }
+}

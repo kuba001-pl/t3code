@@ -10,14 +10,15 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, DispatchPhase, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, StyledText, TextRun, WeakEntity, Window, deferred, div, img, list, px, rgb,
-    uniform_list,
+    AnyElement, App, AppContext, Context, DispatchPhase, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement, Render, ScrollEvent, SharedString, StatefulInteractiveElement,
+    Styled, StyledImage, StyledText, TextRun, WeakEntity, Window, deferred, div, img, list, px,
+    rgb, uniform_list,
 };
 
 use super::model::{Row, breadcrumbs, name_of};
+use super::table::{TablePreview, delimiter};
 use super::{FileState, FilesPanel, Picture, Text};
 use crate::assets::MONO_FONT;
 use crate::theme::Theme;
@@ -699,9 +700,10 @@ impl FilesPanel {
             matches!(file.map(|f| &f.state), Some(FileState::Folder)) || self.target.path.is_none();
         let previewing = !is_folder;
         let wrap = self.word_wrap(cx);
-        let markdown = name_of(&path).to_ascii_lowercase().ends_with(".md");
+        let mode = Rendered::of(name_of(&path), None).filter(|_| text.is_some());
+        let rendered = mode.is_some_and(|mode| mode.preferred(cx));
         // `showsRawText`: word wrap only applies to the source view.
-        let raw = text.is_some() && !(markdown && render_markdown(cx));
+        let raw = text.is_some() && !rendered;
         let copyable = text
             .as_ref()
             .is_some_and(|text| !text.contents.is_empty() && !text.truncated);
@@ -734,29 +736,16 @@ impl FilesPanel {
                     },
                 )))
             })
-            .when(markdown && text.is_some(), |row| {
-                let rendered = render_markdown(cx);
-                row.child(
-                    action(
-                        "files-render",
-                        if rendered { "code-xml" } else { "eye" },
-                        if rendered {
-                            "Show markdown source"
-                        } else {
-                            "Show rendered markdown"
-                        },
-                        Some(rendered),
-                        theme,
-                    )
+            .children(mode.map(|mode| {
+                mode.toggle("files-render", rendered, theme)
                     .on_click(cx.listener(move |_, _, _, cx| {
                         crate::settings::store::set_client(
-                            vec![("renderMarkdown".into(), serde_json::Value::from(!rendered))],
+                            vec![(mode.setting().into(), serde_json::Value::from(!rendered))],
                             cx,
                         );
                         cx.notify();
-                    })),
-                )
-            })
+                    }))
+            }))
             .when(copyable, |row| {
                 row.child(
                     action(
@@ -1256,14 +1245,23 @@ impl FilesPanel {
             }
         });
         let _ = window;
-        let markdown = self
+        let mode = self
             .target
             .path
             .as_deref()
-            .is_some_and(|path| name_of(path).to_ascii_lowercase().ends_with(".md"));
+            .and_then(|path| Rendered::of(name_of(path), None))
+            .filter(|mode| mode.preferred(cx));
         match state {
-            Some(Body::Text(text)) if markdown && render_markdown(cx) => {
+            Some(Body::Text(text)) if mode == Some(Rendered::Markdown) => {
                 rendered_markdown(&text, 6., &theme)
+            }
+            Some(Body::Text(text)) if let Some(Rendered::Table(delimiter)) = mode => {
+                let shown = self.table.take().filter(|(of, _)| Arc::ptr_eq(of, &text));
+                let (_, table) = self.table.insert(shown.unwrap_or_else(|| {
+                    let table = cx.new(|cx| TablePreview::new(text.clone(), delimiter, cx));
+                    (text, table)
+                }));
+                table.clone().into_any_element()
             }
             Some(Body::Text(text)) => self.code(&text, &theme, window, cx),
             Some(Body::Image(picture)) => self.image(&picture, &theme, cx),
@@ -1414,11 +1412,57 @@ struct RowState {
     solid: Option<usize>,
 }
 
-/// `t3code.renderMarkdown`: markdown files open rendered instead of as source.
-fn render_markdown(cx: &mut App) -> bool {
-    crate::settings::store::client_value("renderMarkdown", cx)
-        .as_bool()
-        .unwrap_or(false)
+/// What a text file can show instead of its source.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Rendered {
+    Markdown,
+    /// Cells split by the character.
+    Table(char),
+}
+
+impl Rendered {
+    pub fn of(name: &str, mime: Option<&str>) -> Option<Self> {
+        let extension = name.rsplit_once('.').map(|(_, of)| of.to_ascii_lowercase());
+        let markdown = matches!(mime, Some("text/markdown" | "text/x-markdown"))
+            || matches!(
+                extension.as_deref(),
+                Some("md" | "mdx" | "markdown" | "mdown" | "mkd")
+            );
+        if markdown {
+            return Some(Self::Markdown);
+        }
+        delimiter(name, mime).map(Self::Table)
+    }
+
+    /// The `t3code.` storage key that keeps the choice.
+    fn setting(self) -> &'static str {
+        match self {
+            Self::Markdown => "renderMarkdown",
+            Self::Table(_) => "renderTable",
+        }
+    }
+
+    fn preferred(self, cx: &mut App) -> bool {
+        crate::settings::store::client_value(self.setting(), cx)
+            .as_bool()
+            .unwrap_or(self != Self::Markdown)
+    }
+
+    pub fn toggle(
+        self,
+        id: &'static str,
+        rendered: bool,
+        theme: &Theme,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let label = match (self, rendered) {
+            (Self::Markdown, true) => "Show markdown source",
+            (Self::Markdown, false) => "Show rendered markdown",
+            (Self::Table(_), true) => "Show source",
+            (Self::Table(_), false) => "Show table",
+        };
+        let glyph = if rendered { "code-xml" } else { "eye" };
+        action(id, glyph, label, Some(rendered), theme)
+    }
 }
 
 /// `ChunkedMarkdown`: the chat's markdown in a `max-w-4xl px-6` column, 6px gutters each side.

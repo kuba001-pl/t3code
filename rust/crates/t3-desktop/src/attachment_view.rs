@@ -6,17 +6,19 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, BoxShadow, ClipboardItem, Context, EventEmitter, FocusHandle,
-    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    Render, RenderImage, ScrollEvent, StatefulInteractiveElement, Styled, StyledImage, Task,
-    Window, div, img, point, px,
+    AnyElement, App, AppContext, BoxShadow, ClipboardItem, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent, StatefulInteractiveElement,
+    Styled, StyledImage, Task, Window, div, img, point, px,
 };
 use serde_json::json;
 
 use crate::attachments::{self, Attachment, Sent, Source};
 use crate::bridge;
-use crate::files::{Text, view as files_view};
+use crate::files::Text;
+use crate::files::table::TablePreview;
+use crate::files::view::{self as files_view, Rendered};
 use crate::settings::widgets::outline_button;
 use crate::theme::{RADIUS, Theme};
 use crate::ui::{icon, theme};
@@ -642,7 +644,9 @@ pub enum PreviewEvent {
 pub struct FilePreview {
     pub item: Item,
     contents: Contents,
+    mode: Option<Rendered>,
     rendered: bool,
+    table: Option<Entity<TablePreview>>,
     /// The preview's own word wrap, over the setting.
     wrap: Option<bool>,
     scroll_x: f32,
@@ -659,14 +663,6 @@ impl Focusable for FilePreview {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
-}
-
-fn is_markdown(name: &str, mime: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    matches!(mime, "text/markdown" | "text/x-markdown")
-        || [".md", ".mdx", ".markdown"]
-            .iter()
-            .any(|extension| name.ends_with(extension))
 }
 
 fn contents(name: &str, mime: &str, bytes: &[u8]) -> Contents {
@@ -702,7 +698,7 @@ impl FilePreview {
     pub fn new(item: Item, cx: &mut Context<Self>) -> Self {
         let read = item.read(cx);
         let (name, mime) = (item.name.clone(), item.mime.clone());
-        let rendered = is_markdown(&name, &mime);
+        let mode = Rendered::of(&name, Some(&mime));
         cx.on_release(|this, cx| {
             if let Contents::Image(image) = std::mem::replace(&mut this.contents, Contents::Loading)
             {
@@ -720,6 +716,10 @@ impl FilePreview {
             let _ = this.update(cx, |this, cx| {
                 if let Contents::Text(text) = &contents {
                     this.lines.reset(text.lines.len());
+                    if let Some(Rendered::Table(delimiter)) = this.mode {
+                        let text = text.clone();
+                        this.table = Some(cx.new(|cx| TablePreview::new(text, delimiter, cx)));
+                    }
                 }
                 this.contents = contents;
                 cx.notify();
@@ -728,7 +728,9 @@ impl FilePreview {
         Self {
             item,
             contents: Contents::Loading,
-            rendered,
+            mode,
+            rendered: mode.is_some(),
+            table: None,
             wrap: None,
             scroll_x: 0.,
             copied: false,
@@ -767,7 +769,6 @@ impl FilePreview {
             Origin::Draft(id, _) => Some(id.clone()),
             Origin::Sent(_) => None,
         };
-        let markdown = is_markdown(&item.name, &item.mime);
         // `in-data-[preview-panel-mode=inline]`: sent files show in the right panel.
         let inline = draft.is_none();
         let text = match &self.contents {
@@ -832,7 +833,7 @@ impl FilePreview {
                             .child(attachments::size_label(item.size)),
                     ),
             )
-            .when(text.is_some() && !(markdown && self.rendered), |row| {
+            .when(text.is_some() && !self.rendered, |row| {
                 row.child(
                     files_view::wrap_action("preview-wrap", wrap, theme).on_click(cx.listener(
                         move |this, _, _, cx| {
@@ -842,25 +843,13 @@ impl FilePreview {
                     )),
                 )
             })
-            .when(markdown && text.is_some(), |row| {
-                row.child(
-                    files_view::action(
-                        "preview-rendered",
-                        if self.rendered { "code-xml" } else { "eye" },
-                        if self.rendered {
-                            "Show markdown source"
-                        } else {
-                            "Show rendered markdown"
-                        },
-                        Some(self.rendered),
-                        theme,
-                    )
+            .children(self.mode.filter(|_| text.is_some()).map(|mode| {
+                mode.toggle("preview-rendered", self.rendered, theme)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.rendered = !this.rendered;
                         cx.notify();
-                    })),
-                )
-            })
+                    }))
+            }))
             .children(text.map(|text| {
                 files_view::action(
                     "preview-copy",
@@ -956,11 +945,10 @@ impl Render for FilePreview {
                 .justify_center()
                 .child(icon("loader-circle", px(24.), theme.muted_foreground))
                 .into_any_element(),
-            Contents::Text(text)
-                if self.rendered && is_markdown(&self.item.name, &self.item.mime) =>
-            {
-                files_view::rendered_markdown(text, 0., &theme)
-            }
+            Contents::Text(text) if self.rendered => match &self.table {
+                Some(table) => table.clone().into_any_element(),
+                None => files_view::rendered_markdown(text, 0., &theme),
+            },
             Contents::Text(text) => {
                 let view = cx.entity().downgrade();
                 files_view::source_preview(

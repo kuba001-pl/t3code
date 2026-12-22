@@ -7,6 +7,7 @@
 //! a file reads when it is shown.
 
 pub mod model;
+pub mod table;
 pub(crate) mod view;
 
 pub use view::{CODE_SIZE, CodeGutter, LINE_HEIGHT};
@@ -167,6 +168,8 @@ pub struct FilesPanel {
     /// The code's sideways scroll when it does not wrap.
     pub scroll_x: f32,
     pub wrap_override: Option<bool>,
+    /// The shown text as a table, for the text it was made from.
+    pub table: Option<(Arc<Text>, Entity<table::TablePreview>)>,
     /// The editor's caret line (1-based), drawn as the current line.
     pub active_line: usize,
     pub code: ListState,
@@ -250,6 +253,7 @@ impl FilesPanel {
             image_viewport: Rc::default(),
             scroll_x: 0.,
             wrap_override: None,
+            table: None,
             active_line: 1,
             code: ListState::new(0, ListAlignment::Top, px(800.)),
             tree_scroll: UniformListScrollHandle::new(),
