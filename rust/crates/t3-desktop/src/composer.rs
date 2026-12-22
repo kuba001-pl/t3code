@@ -3,7 +3,7 @@
 //! the attachments, and the pending question's options above it.
 
 mod attachments;
-pub use attachments::ConfirmRemoveImage;
+pub use attachments::{ConfirmRemoveImage, SavedDraft, SavedDrafts};
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, deferred, div, px,
+    Subscription, Window, deferred, div, px, relative,
 };
 use t3_client::store::{
     DraftAnswer, build_answers, is_option_selected, set_custom_answer, toggle_option,
@@ -26,12 +26,12 @@ use t3_client::t3_protocol::common::{ModelSelection, OptionValue, RuntimeMode};
 use t3_client::t3_protocol::config::{
     ProviderOptionDescriptor, ServerProvider, ServerProviderModel,
 };
-use t3_client::t3_protocol::thread::{TurnItemBody, UserInputQuestion};
+use t3_client::t3_protocol::thread::{ResponseCapability, TurnItemBody, UserInputQuestion};
 
 use crate::mentions::{self, Mentions};
 use crate::session::{Connection, DraftRestored, Outgoing, Selection, SelectionChanged, Session};
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, Theme};
-use crate::ui::{icon, provider_icon, theme};
+use crate::ui::{icon, provider_icon, theme, tip};
 
 /// `text-sm leading-relaxed`.
 const BODY_LINE: gpui_kit::Pixels = px(22.75);
@@ -67,6 +67,8 @@ pub struct Composer {
     /// banner shows. The text box is that question's typed answer.
     question_request: Option<String>,
     drafts: HashMap<String, DraftAnswer>,
+    /// The question whose card is folded to its header.
+    folded_question: Option<String>,
     question_index: usize,
     /// The prompt typed before a question took the text box; it comes back after.
     stashed_prompt: Option<String>,
@@ -160,6 +162,7 @@ impl Composer {
             picker_provider: None,
             question_request: None,
             drafts: HashMap::new(),
+            folded_question: None,
             question_index: 0,
             stashed_prompt: None,
             terminal_contexts: HashMap::new(),
@@ -1055,6 +1058,17 @@ impl Composer {
         }
     }
 
+    /// A question answered by a message, not on a live session, can be put away unanswered.
+    fn question_dismissible(&self, cx: &App) -> bool {
+        let model = self.session.read(cx).thread.read(cx);
+        let pending = (model.detail.as_ref()).and_then(|detail| detail.pending_question());
+        pending.is_some_and(|(request, item)| {
+            matches!(request.response_capability, ResponseCapability::Message(_))
+                || matches!(&item.body, TurnItemBody::UserInputRequest { extra, .. }
+                    if extra.get("responseMode").and_then(serde_json::Value::as_str) == Some("message"))
+        })
+    }
+
     fn pending_approval(&self, cx: &App) -> bool {
         let model = self.session.read(cx).thread.read(cx);
         model.detail.as_ref().is_some_and(|detail| {
@@ -1236,6 +1250,7 @@ impl Composer {
 
     fn question_banner(
         &self,
+        request_id: &str,
         questions: &[UserInputQuestion],
         index: usize,
         theme: &Theme,
@@ -1244,45 +1259,110 @@ impl Composer {
         let question = &questions[index];
         let draft = self.drafts.get(&question.id);
         let multi = question.multi_select == Some(true);
-        let banner = div()
+        let folded = self.folded_question.as_ref() == Some(&question.id);
+        let id = question.id.clone();
+        let row_hover = theme.foreground.opacity(0.05);
+        let dismiss = self.question_dismissible(cx).then(|| {
+            let request_id = request_id.to_owned();
+            let hover = theme.accent;
+            div()
+                .id("dismiss-question")
+                .flex()
+                .size(px(24.))
+                .items_center()
+                .justify_center()
+                .rounded(RADIUS)
+                .hover(move |style| style.bg(hover))
+                .tooltip(tip("Dismiss question without answering"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.session.update(cx, |session, cx| {
+                        session.dismiss_question(request_id.clone(), cx);
+                    });
+                }))
+                .child(icon("x", px(14.), theme.muted_foreground))
+        });
+        let banner = banner(theme.border, theme.card)
             .flex()
             .flex_col()
-            // `--chat-composer-drawer-inset` (1.375rem) in from the card's sides.
-            .mx(px(22.))
-            .pb(px(16.))
-            .rounded_t(RADIUS_2XL)
-            .border_1()
-            .border_b_0()
-            .border_color(theme.border)
-            .bg(theme.card)
+            .px(px(3.))
+            .pt(px(3.))
+            .pb(px(20.))
             .child(
                 div()
+                    .id("question-header")
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .h(px(40.))
-                    .pl(px(26.))
-                    .pr(px(20.))
-                    .text_xs()
+                    .h(px(36.))
+                    .pl(px(22.))
+                    .pr_4()
+                    .rounded(px(12.))
                     .text_color(theme.muted_foreground)
-                    .child(div().flex_1().child(question.header.clone()))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(row_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.folded_question = (!folded).then(|| id.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .when(folded, |header| header.max_w(relative(0.5)).truncate())
+                                    .child(question.header.clone()),
+                            )
+                            .when(folded, |line| {
+                                line.child(
+                                    div()
+                                        .mx_1()
+                                        .text_color(theme.muted_foreground.opacity(0.4))
+                                        .child("·"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme.secondary_label)
+                                        .child(question.question.clone()),
+                                )
+                            }),
+                    )
                     .when(questions.len() > 1, |row| {
                         row.child(format!("{}/{}", index + 1, questions.len()))
                     })
-                    .child(icon("chevron-down", px(14.), theme.muted_foreground)),
-            )
-            .child(
-                div()
-                    .pl(px(26.))
-                    .pr_4()
-                    .pt(px(2.))
-                    .pb_1()
-                    .text_sm()
-                    .line_height(px(22.75))
-                    .text_color(theme.foreground.opacity(0.85))
-                    .child(question.question.clone()),
+                    .child(
+                        div()
+                            .flex()
+                            .size(px(24.))
+                            .items_center()
+                            .justify_center()
+                            .child(icon(
+                                if folded { "chevron-up" } else { "chevron-down" },
+                                px(14.),
+                                theme.muted_foreground,
+                            )),
+                    )
+                    .children(dismiss),
             );
-        let mut options = div().flex().flex_col().pl(px(16.)).pr_4();
+        if folded {
+            return banner.into_any_element();
+        }
+        let banner = banner.child(
+            div()
+                .pl(px(22.))
+                .pr_4()
+                .pt(px(2.))
+                .pb(px(6.))
+                .text_sm()
+                .line_height(px(22.75))
+                .text_color(theme.foreground.opacity(0.85))
+                .child(question.question.clone()),
+        );
+        let mut options = div().flex().flex_col().pl_4().pr_4().pb_1();
         for (number, option) in question.options.iter().enumerate() {
             let value = option.value.clone().unwrap_or_else(|| option.label.clone());
             let selected = is_option_selected(question, draft, &value);
@@ -1298,8 +1378,7 @@ impl Composer {
                     .gap(px(10.))
                     .rounded(px(6.))
                     .py(px(6.))
-                    .pl_2()
-                    .pr_2()
+                    .pl(px(6.))
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .text_color(if selected {
@@ -1951,14 +2030,14 @@ fn ghost_icon_button(
 }
 
 /// Stop; inert while the stop it already sent lands (`stopPhase` "pending").
-fn stop_button(theme: &Theme, stopping: bool, cx: &Context<Composer>) -> AnyElement {
+fn stop_button(theme: &Theme, size: f32, stopping: bool, cx: &Context<Composer>) -> AnyElement {
     let destructive = theme.destructive;
     div()
         .id("stop")
         .flex()
         .items_center()
         .justify_center()
-        .size(px(32.))
+        .size(px(size))
         .rounded_full()
         .bg(destructive.opacity(0.9))
         .when_else(
@@ -2087,7 +2166,7 @@ impl Render for Composer {
                 .child(label)
                 .into_any_element()
         } else if running && !has_text {
-            stop_button(&theme, stopping, cx)
+            stop_button(&theme, 32., stopping, cx)
         } else {
             let hover = theme.primary_hover;
             div()
@@ -2113,7 +2192,7 @@ impl Render for Composer {
                 .into_any_element()
         };
         // A question keeps the stop button beside its submit pill, and Previous before it.
-        let stop = (question.is_some() && running).then(|| stop_button(&theme, stopping, cx));
+        let stop = (question.is_some() && running).then(|| stop_button(&theme, 28., stopping, cx));
         let previous = question
             .as_ref()
             .is_some_and(|(_, _, index)| *index > 0)
@@ -2251,6 +2330,7 @@ impl Render for Composer {
                         .items_center()
                         .px_2()
                         .pb_2()
+                        .when(question.is_some(), |footer| footer.pt_2())
                         .children(self.attach_button(&theme, cx))
                         .child(div().flex_1())
                         .child(div().relative().child(picker_trigger).children(
@@ -2325,8 +2405,8 @@ impl Render for Composer {
                             .text_color(theme.error_foreground)
                             .child(notice)
                     }))
-                    .children(question.as_ref().map(|(_, questions, index)| {
-                        self.question_banner(questions, *index, &theme, cx)
+                    .children(question.as_ref().map(|(request, questions, index)| {
+                        self.question_banner(request, questions, *index, &theme, cx)
                     }))
                     .child(
                         div()

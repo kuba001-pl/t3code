@@ -1,7 +1,7 @@
 //! The composer's attachments (`useComposerAttachmentIntake.ts`, `ComposerAttachmentStrip.tsx`,
 //! `ComposerAttachButton`) and the prompt each thread keeps while another one is open.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -30,9 +30,11 @@ const MAX_INPUT_CHARS: usize = 120_000;
 
 /// A draft's own prompt, kept while another thread is in the composer.
 #[derive(Default)]
-pub(super) struct SavedDraft {
-    pub text: String,
+pub struct SavedDraft {
+    pub(super) text: String,
     terminal_contexts: HashMap<String, Value>,
+    /// Files of it wait in its composer.
+    attached: bool,
 }
 
 /// The thread or draft the composer is writing to: its key, and the thread a draft becomes.
@@ -112,12 +114,46 @@ impl Incoming {
 
 /// The text put away for each thread and draft, shared by the composers of one window.
 #[derive(Default)]
-struct SavedDrafts(HashMap<String, SavedDraft>);
+pub struct SavedDrafts {
+    drafts: HashMap<String, SavedDraft>,
+    /// Discarded from the sidebar: their files go once a composer next shows the thread.
+    discarded: HashSet<String>,
+}
 
 impl gpui_kit::Global for SavedDrafts {}
 
 fn saved_drafts(cx: &mut App) -> &mut HashMap<String, SavedDraft> {
-    &mut cx.default_global::<SavedDrafts>().0
+    &mut cx.default_global::<SavedDrafts>().drafts
+}
+
+impl SavedDrafts {
+    /// `composerDraftHasUserContent`, for a thread the composer is not on.
+    pub fn has(thread: &str, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .and_then(|saved| saved.drafts.get(thread))
+            .is_some_and(|draft| {
+                draft.attached
+                    || !draft.text.trim().is_empty()
+                    || !draft.terminal_contexts.is_empty()
+            })
+    }
+
+    pub fn discard(thread: &str, cx: &mut App) -> Option<SavedDraft> {
+        let saved = cx.default_global::<Self>();
+        let draft = saved.drafts.remove(thread)?;
+        saved.discarded.insert(thread.to_owned());
+        Some(draft)
+    }
+
+    /// Takes a discard back, unless the thread has a new draft by now.
+    pub fn restore(thread: &str, draft: SavedDraft, cx: &mut App) -> bool {
+        let saved = cx.default_global::<Self>();
+        if saved.drafts.contains_key(thread) || !saved.discarded.remove(thread) {
+            return false;
+        }
+        saved.drafts.insert(thread.to_owned(), draft);
+        true
+    }
 }
 
 fn surface(session: &Session) -> Option<Surface> {
@@ -153,6 +189,16 @@ impl Composer {
         self.attachments.held = false;
         self.attachments.menu = false;
         self.save_draft(previous, cx);
+        if let Some(next) = &next
+            && cx
+                .default_global::<SavedDrafts>()
+                .discarded
+                .remove(&next.key)
+        {
+            for file in self.attachments.lists.remove(&next.key).unwrap_or_default() {
+                self.discard(&file, cx);
+            }
+        }
         let saved = next
             .and_then(|next| saved_drafts(cx).remove(&next.key))
             .unwrap_or_default();
@@ -169,16 +215,19 @@ impl Composer {
             self.input.read(cx).value().to_string()
         };
         let terminal_contexts = std::mem::take(&mut self.terminal_contexts);
-        if let Some(surface) = surface
-            && !text.is_empty()
-        {
-            saved_drafts(cx).insert(
-                surface.key,
-                SavedDraft {
-                    text,
-                    terminal_contexts,
-                },
-            );
+        if let Some(surface) = surface {
+            let attached =
+                (self.attachments.lists.get(&surface.key)).is_some_and(|files| !files.is_empty());
+            if attached || !text.is_empty() {
+                saved_drafts(cx).insert(
+                    surface.key,
+                    SavedDraft {
+                        text,
+                        terminal_contexts,
+                        attached,
+                    },
+                );
+            }
         }
     }
 
@@ -806,6 +855,7 @@ impl Composer {
         };
         if self.draft_key().as_ref() != Some(&key) {
             let saved = saved_drafts(cx).entry(key).or_default();
+            saved.attached |= !attachments.is_empty();
             saved.text = merge(&saved.text);
             saved.terminal_contexts.extend(contexts);
         } else if self.question_request.is_some() {

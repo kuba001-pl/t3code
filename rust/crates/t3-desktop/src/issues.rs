@@ -520,8 +520,7 @@ impl IssuesView {
                             issue["host"] = detail["host"].clone();
                         }
                         let about = json!({"subject": detail["url"], "issue": issue});
-                        this.runs_about
-                            .update(cx, |runs, cx| runs.show(about, cx));
+                        this.runs_about.update(cx, |runs, cx| runs.show(about, cx));
                         this.detail = Some(detail);
                         this.detail_error = None;
                         this.linked_threads = threads

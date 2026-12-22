@@ -319,13 +319,11 @@ pub fn tip(
 /// CSS mask's curve, as two straight pieces.
 pub fn top_fade(background: Hsla) -> gpui_kit::Div {
     let piece = |from: f32, to: f32, height: f32| {
-        div()
-            .h(px(height))
-            .bg(gpui_kit::linear_gradient(
-                180.,
-                gpui_kit::linear_color_stop(background.opacity(from), 0.),
-                gpui_kit::linear_color_stop(background.opacity(to), 1.),
-            ))
+        div().h(px(height)).bg(gpui_kit::linear_gradient(
+            180.,
+            gpui_kit::linear_color_stop(background.opacity(from), 0.),
+            gpui_kit::linear_color_stop(background.opacity(to), 1.),
+        ))
     };
     div()
         .absolute()

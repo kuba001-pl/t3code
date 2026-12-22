@@ -13,7 +13,7 @@ use t3_client::store::{ThreadIndicator, unseen_completion};
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
-use super::{Pick, ROW_RADIUS, Section, Sidebar, is_open, snooze_label};
+use super::{Pick, ROW_RADIUS, Section, Sidebar, draft_mark, is_open, snooze_label};
 use crate::context_menu::{Item, MenuState};
 use crate::project_icon::{ICON_SIZE, project_icon_with};
 use crate::session::Session;
@@ -353,7 +353,7 @@ impl Sidebar {
         cx: &Context<Self>,
     ) -> AnyElement {
         let (session, theme, section) = (rows.session, rows.theme, outline.section);
-        let look = self.look(session, thread, theme);
+        let look = self.look(session, thread, theme, cx);
         let settled = section == Section::Settled;
         let menu_open = self.snooze_menu.as_ref() == Some(&thread.id);
         let hovered = self.hovered.as_ref() == Some(&thread.id);
@@ -422,7 +422,7 @@ impl Sidebar {
             .mb(px(1.))
             .child(rail)
             .child(
-                self.surface(look.active, menu_open, theme)
+                self.surface(look.active, look.draft, menu_open, theme)
                     .flex()
                     .flex_col()
                     .pl(px(12.))
@@ -441,6 +441,7 @@ impl Sidebar {
                                 theme,
                                 settled && !hovered,
                             ))
+                            .children(look.draft.then(|| draft_mark(theme)))
                             .child(title)
                             .when(is_pinned(thread), |line| {
                                 line.child(icon(

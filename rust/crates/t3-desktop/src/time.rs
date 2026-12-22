@@ -255,7 +255,10 @@ fn numeric_date(locale: &str, year: Option<i64>, month: i64, day: i64) -> String
     let tag = locale.split(['.', '@']).next().unwrap_or_default();
     let (first, second, separator) = match tag {
         "" | "C" | "POSIX" | "en" | "en_US" | "en-US" => (month, day, '/'),
-        tag if ["en", "fr", "es", "it", "pt"].iter().any(|l| tag.starts_with(l)) => {
+        tag if ["en", "fr", "es", "it", "pt"]
+            .iter()
+            .any(|l| tag.starts_with(l)) =>
+        {
             (day, month, '/')
         }
         _ => (day, month, '.'),

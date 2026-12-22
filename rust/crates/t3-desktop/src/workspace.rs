@@ -1718,8 +1718,14 @@ impl Render for Workspace {
                     this.set_sidebar_open(!this.sidebar_open, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| {
+            .on_action(cx.listener(|this, _: &ToggleRightPanel, window, cx| {
                 this.toggle_right_panel(cx);
+                if window.focused(cx).is_none() {
+                    window.focus(
+                        &gpui_kit::Focusable::focus_handle(this.right_panel.read(cx), cx),
+                        cx,
+                    );
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenFavoriteEditor, _, cx| {
                 this.open_favorite_editor(cx);

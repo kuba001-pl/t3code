@@ -13,15 +13,16 @@ use std::rc::Rc;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Task, Window, deferred, div, px, svg,
+    AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, deferred, div, px, svg,
 };
 use serde_json::Value;
 use t3_client::store::ThreadIndicator;
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
+use crate::composer::SavedDrafts;
 use crate::context_menu::{KeyOutcome, MenuState};
 use crate::project_icon::{ICON_SIZE, project_icon, project_icon_with};
 use crate::session::{Selection, Session};
@@ -112,6 +113,7 @@ impl Sidebar {
                     cx.notify();
                 }
             }),
+            cx.observe_global::<SavedDrafts>(|_, cx| cx.notify()),
         ];
         let seen = session_key(session.read(cx));
         Self {
@@ -525,7 +527,7 @@ impl Sidebar {
         theme: &Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let look = self.look(session, thread, theme);
+        let look = self.look(session, thread, theme, cx);
         let status = indicator_style(ThreadIndicator::of(thread), theme);
         let label = match status {
             Some((label, icon_name, color)) => div()
@@ -565,7 +567,7 @@ impl Sidebar {
             .py(px(2.))
             .mb(px(1.))
             .child(
-                self.surface(look.active, menu_open, theme)
+                self.surface(look.active, look.draft, menu_open, theme)
                     .flex()
                     .flex_col()
                     .h(px(78.))
@@ -577,6 +579,7 @@ impl Sidebar {
                             .items_center()
                             .gap(px(6.))
                             .h(px(20.))
+                            .children(look.draft.then(|| draft_mark(theme)))
                             .child(project_icon(
                                 look.project,
                                 look.project_title,
@@ -669,25 +672,42 @@ impl Sidebar {
     }
 
     /// `rowSurfaceClassName`.
-    fn surface(&self, active: bool, menu_open: bool, theme: &Theme) -> gpui_kit::Div {
-        let hover = theme.sidebar_row_hover;
+    fn surface(&self, active: bool, draft: bool, menu_open: bool, theme: &Theme) -> gpui_kit::Div {
+        let (rest, hover) = if draft {
+            (theme.warning.opacity(0.04), theme.warning.opacity(0.08))
+        } else {
+            (gpui_kit::transparent_black(), theme.sidebar_row_hover)
+        };
         div().rounded(ROW_RADIUS).cursor_pointer().when_else(
             active,
             |row| {
                 row.bg(theme.sidebar_row_active)
+                    // An inset ring, which takes no room as a border would.
                     .when(!theme.is_dark(), |row| {
-                        row.border_1()
-                            .border_color(theme.sidebar_border.opacity(0.7))
+                        row.relative().child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(ROW_RADIUS)
+                                .border_1()
+                                .border_color(theme.sidebar_border.opacity(0.7)),
+                        )
                     })
             },
             |row| {
-                row.when(menu_open, |row| row.bg(hover))
+                row.bg(if menu_open { hover } else { rest })
                     .hover(move |style| style.bg(hover))
             },
         )
     }
 
-    fn look<'a>(&self, session: &'a Session, thread: &ThreadShell, theme: &Theme) -> Look<'a> {
+    fn look<'a>(
+        &self,
+        session: &'a Session,
+        thread: &ThreadShell,
+        theme: &Theme,
+        cx: &App,
+    ) -> Look<'a> {
         let active = is_open(session, thread);
         // `shouldRecedeThreadListRow`: busy rows, and read rows with nothing new (an approval
         // the user has seen included), step back.
@@ -706,6 +726,7 @@ impl Sidebar {
             .find(|project| project.id == thread.project_id);
         Look {
             active,
+            draft: !active && SavedDrafts::has(&thread.id, cx),
             title: if thread.title.trim().is_empty() {
                 "New thread".to_owned()
             } else {
@@ -804,20 +825,16 @@ impl Sidebar {
                 .child(time::relative(settled_at, now))
                 .into_any_element()
         };
-        let hover = theme.sidebar_row_hover;
+        let draft = !active && SavedDrafts::has(&thread.id, cx);
         self.row_shell(thread, cx)
             .mb(px(1.))
             .child(
-                div()
+                self.surface(active, draft, false, theme)
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .h(px(36.))
                     .px(px(10.))
-                    .rounded(ROW_RADIUS)
-                    .cursor_pointer()
-                    .when(active, |row| row.bg(theme.sidebar_row_active))
-                    .when(!active, |row| row.hover(move |style| style.bg(hover)))
                     .child(project_icon_with(
                         project,
                         project_title,
@@ -825,6 +842,7 @@ impl Sidebar {
                         theme,
                         !hovered && (section == Section::Settled || !active),
                     ))
+                    .children(draft.then(|| draft_mark(theme)))
                     .child(match self.rename_input(thread, theme, cx) {
                         Some(input) => input.mx(px(-4.)),
                         None => div()
@@ -945,9 +963,22 @@ impl Sidebar {
                 buttons
             }
         };
+        let card = !compact && !matches!(section, Section::Snoozed | Section::Settled);
+        let discard = (card && SavedDrafts::has(&thread.id, cx)).then(|| {
+            let (session, thread_id) = (self.session.clone(), thread.id.clone());
+            control("discard-draft", "x", 14.)
+                .tooltip(tip("Discard draft"))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    session.update(cx, |session, cx| {
+                        session.discard_draft(thread_id.clone(), cx);
+                    });
+                })
+        });
         div()
             .flex()
             .items_stretch()
+            .children(discard)
             .children(buttons)
             .into_any_element()
     }
@@ -1422,6 +1453,7 @@ impl Sidebar {
 /// How a row shows its thread's title and project.
 struct Look<'a> {
     active: bool,
+    draft: bool,
     title: String,
     weight: FontWeight,
     color: gpui_kit::Hsla,
@@ -1430,6 +1462,15 @@ struct Look<'a> {
 }
 
 /// When a snoozed thread wakes.
+/// `draftIndicator`: the thread has text its composer has not sent.
+fn draft_mark(theme: &Theme) -> impl IntoElement {
+    div()
+        .id("draft-mark")
+        .flex_none()
+        .tooltip(tip("Unsent draft"))
+        .child(icon("square-pen", px(12.), theme.warning_foreground))
+}
+
 fn snooze_label(until: &str, theme: &Theme) -> AnyElement {
     div()
         .flex()

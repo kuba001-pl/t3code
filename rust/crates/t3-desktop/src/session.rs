@@ -1233,6 +1233,25 @@ impl Session {
         cx.notify();
     }
 
+    /// `thread.user-input.dismiss`: puts a question away without an answer.
+    pub fn dismiss_question(&mut self, request_id: String, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.open_thread_id(cx) else {
+            return;
+        };
+        if !self.responding.insert(request_id.clone()) {
+            return;
+        }
+        let command = Command::ThreadUserInputDismiss {
+            command_id: new_id(),
+            thread_id,
+            request_id: request_id.clone(),
+        };
+        self.dispatch(command, cx, move |this, _| {
+            this.responding.remove(&request_id);
+        });
+        cx.notify();
+    }
+
     fn open_thread_id(&self, cx: &App) -> Option<ThreadId> {
         self.thread.read(cx).thread_id.clone()
     }
@@ -1316,6 +1335,13 @@ impl Session {
         cx.notify();
     }
 
+    /// `discardComposerDraft`, from the thread's sidebar row.
+    pub fn discard_draft(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        if let Some(draft) = crate::composer::SavedDrafts::discard(&thread_id, cx) {
+            self.show_undo(UndoAction::Discarded { thread_id, draft }, cx);
+        }
+    }
+
     /// `undoLatestThreadAction`.
     pub fn undo_thread_action(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(notice) = self.undo.take() else {
@@ -1346,6 +1372,19 @@ impl Session {
                 ),
                 UndoAction::Unpinned { thread_id, key } => {
                     self.pin_at(thread_id, key, "Failed to undo unpin", cx);
+                    continue;
+                }
+                UndoAction::Discarded { thread_id, draft } => {
+                    if !crate::composer::SavedDrafts::restore(&thread_id, draft, cx) {
+                        crate::toast::show(
+                            crate::toast::Toast::new(
+                                crate::toast::Kind::Error,
+                                "Failed to restore draft",
+                            )
+                            .description("The draft has new content."),
+                            cx,
+                        );
+                    }
                     continue;
                 }
             };
@@ -2594,6 +2633,10 @@ pub enum UndoAction {
         thread_id: ThreadId,
         key: Option<String>,
     },
+    Discarded {
+        thread_id: ThreadId,
+        draft: crate::composer::SavedDraft,
+    },
 }
 
 impl UndoAction {
@@ -2603,6 +2646,7 @@ impl UndoAction {
             Self::Snoozed { .. } => "Snoozed",
             Self::Archived { .. } => "Archived",
             Self::Unpinned { .. } => "Unpinned",
+            Self::Discarded { .. } => "Discarded",
         }
     }
 }

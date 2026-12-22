@@ -135,7 +135,12 @@ pub fn user(item: &TurnItem, text: &str, theme: &Theme) -> gpui_kit::Div {
         )
 }
 
-pub fn assistant(item: &TurnItem, session: &Entity<Session>, theme: &Theme, cx: &App) -> gpui_kit::Div {
+pub fn assistant(
+    item: &TurnItem,
+    session: &Entity<Session>,
+    theme: &Theme,
+    cx: &App,
+) -> gpui_kit::Div {
     let TurnItemBody::AssistantMessage { text, .. } = &item.body else {
         return div();
     };

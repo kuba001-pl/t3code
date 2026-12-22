@@ -31,7 +31,11 @@ pub(super) struct HoverCard {
 impl Sidebar {
     pub(super) fn rest_on_row(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
         let card = &mut self.hover_card;
-        if card.thread.is_some() || card.closed_at.is_some_and(|at| at.elapsed() < REOPEN_WINDOW) {
+        if card.thread.is_some()
+            || card
+                .closed_at
+                .is_some_and(|at| at.elapsed() < REOPEN_WINDOW)
+        {
             card.thread = Some(thread.clone());
             return;
         }
@@ -66,9 +70,7 @@ impl Sidebar {
                 .left(relative(1.))
                 .ml(px(-4.))
                 .child(deferred(
-                    anchored()
-                        .snap_to_window_with_margin(px(4.))
-                        .child(card),
+                    anchored().snap_to_window_with_margin(px(4.)).child(card),
                 ))
                 .into_any_element(),
         )
@@ -82,7 +84,13 @@ fn line(mark: impl IntoElement, text: impl Into<gpui_kit::SharedString>, ink: Hs
         .items_center()
         .gap_2()
         .child(mark)
-        .child(div().min_w_0().truncate().text_color(ink).child(text.into()))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(ink)
+                .child(text.into()),
+        )
         .into_any_element()
 }
 
@@ -119,13 +127,17 @@ fn card(session: &Session, thread: &ThreadShell, theme: &Theme) -> AnyElement {
                 .unwrap_or_else(|| id.to_owned())
         })
         .collect();
-    let error = thread.extra.get("lastError").is_some_and(Value::is_string).then(|| {
-        if thread.extra.get("lastErrorClass").and_then(Value::as_str) == Some("usage_limit") {
-            ("Usage limit reached", theme.warning)
-        } else {
-            ("Error occurred", theme.destructive)
-        }
-    });
+    let error = thread
+        .extra
+        .get("lastError")
+        .is_some_and(Value::is_string)
+        .then(|| {
+            if thread.extra.get("lastErrorClass").and_then(Value::as_str) == Some("usage_limit") {
+                ("Usage limit reached", theme.warning)
+            } else {
+                ("Error occurred", theme.destructive)
+            }
+        });
     let title = if thread.title.trim().is_empty() {
         "New thread".to_owned()
     } else {

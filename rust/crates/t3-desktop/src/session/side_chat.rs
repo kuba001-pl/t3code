@@ -178,12 +178,7 @@ impl Session {
             None => cx.emit(OpenSideChat { parent, chat }),
             Some(error) => {
                 this.discard_side_chat(&chat, cx);
-                this.side_chat_failed(
-                    starting,
-                    "Could not send the side chat message.",
-                    error,
-                    cx,
-                );
+                this.side_chat_failed(starting, "Could not send the side chat message.", error, cx);
             }
         });
     }
@@ -251,7 +246,10 @@ mod tests {
 
     #[test]
     fn only_a_whole_side_command_starts_a_side_chat() {
-        assert_eq!(parse_command(" /side why?\nmore ").as_deref(), Some("why?\nmore"));
+        assert_eq!(
+            parse_command(" /side why?\nmore ").as_deref(),
+            Some("why?\nmore")
+        );
         assert_eq!(parse_command("/BTW").as_deref(), Some(""));
         assert_eq!(parse_command("/sideways"), None);
         assert_eq!(parse_command("see /side x"), None);

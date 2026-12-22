@@ -3,8 +3,8 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FontWeight, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    AppContext as _, Context, Entity, EventEmitter, FontWeight, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use t3_client::t3_protocol::common::ThreadId;
 
@@ -128,7 +128,9 @@ impl Render for SideChatPane {
                 .text_xs()
                 .line_height(px(16.))
                 .text_color(theme.muted_foreground)
-                .when(synchronized, |note| note.child("This side chat was deleted."))
+                .when(synchronized, |note| {
+                    note.child("This side chat was deleted.")
+                })
                 .into_any_element()
         };
         div()

@@ -303,8 +303,11 @@ impl ThreadView {
                                 .id("toggle-right-panel")
                                 .cursor_pointer()
                                 .hover(move |style| style.bg(hover))
+                                .tooltip(crate::ui::tip(crate::right_panel::toggle_label(cx)))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(ToggleRightPanel), cx);
+                                    // Off the composer, so the launcher's keys work.
+                                    window.blur(cx);
                                 }),
                         )
                     }),
@@ -815,7 +818,12 @@ impl Render for ThreadView {
                     SharedString::from(detail.thread.title.clone())
                 };
                 let body = if model.rows().is_empty() {
-                    self.no_messages(cx)
+                    match origin_divider(&detail.thread, &self.session, &theme, cx) {
+                        Some(origin) => content_lane(div().pt_2().child(origin))
+                            .flex_1()
+                            .into_any_element(),
+                        None => self.no_messages(cx),
+                    }
                 } else {
                     self.timeline(model, cx)
                 };
@@ -1195,17 +1203,18 @@ fn origin_divider(
             let detail = format!("{} · {}", run["workflow"].as_str()?, run["step"].as_str()?);
             let open: OpenOrigin =
                 Box::new(move |session, cx| session.show_workflow_run(run_id.clone(), cx));
-            ("Step of the workflow run", "bot", detail, "Open run", Some(open))
+            (
+                "Step of the workflow run",
+                "bot",
+                detail,
+                "Open run",
+                Some(open),
+            )
         }
     };
     let session = session.clone();
     let (hover, ink) = (theme.accent, theme.foreground);
-    let rule = || {
-        div()
-            .flex_1()
-            .h(px(1.))
-            .bg(theme.border.opacity(0.7))
-    };
+    let rule = || div().flex_1().h(px(1.)).bg(theme.border.opacity(0.7));
     Some(
         div()
             .flex()
@@ -1224,14 +1233,15 @@ fn origin_divider(
                     .min_w_0()
                     .items_center()
                     .gap(px(6.))
-                    .px(px(10.))
+                    .px_2()
                     .py_1()
                     .rounded_full()
-                    .border_1()
-                    .border_color(theme.border.opacity(0.7))
-                    .bg(theme.background)
                     .when_some(open, |pill, open| {
-                        pill.cursor_pointer()
+                        pill.px(px(10.))
+                            .border_1()
+                            .border_color(theme.border.opacity(0.7))
+                            .bg(theme.background)
+                            .cursor_pointer()
                             .hover(move |style| style.bg(hover).text_color(ink))
                             .tooltip(crate::ui::tip(action))
                             .on_click(move |_, _, cx| {

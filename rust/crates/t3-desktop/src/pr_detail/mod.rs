@@ -374,8 +374,7 @@ impl PrDetail {
                                 "subject": detail["url"],
                                 "pullRequest": this.reference.input(),
                             });
-                            this.runs_about
-                                .update(cx, |runs, cx| runs.show(about, cx));
+                            this.runs_about.update(cx, |runs, cx| runs.show(about, cx));
                             this.detail = Some(detail);
                             this.detail_error = None;
                         }

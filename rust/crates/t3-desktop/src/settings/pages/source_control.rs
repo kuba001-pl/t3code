@@ -205,12 +205,15 @@ fn discovery_row(
                                     .h(px(16.))
                                     .px_1()
                                     .rounded(px(4.))
-                                    .bg(gpui_kit::Hsla::from(gpui_kit::rgb(0xff_9b_00))
-                                        .opacity(0.161))
+                                    .bg(theme.warning.opacity(if theme.is_dark() {
+                                        0.16
+                                    } else {
+                                        0.08
+                                    }))
                                     .text_size(px(10.))
                                     .line_height(px(16.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(gpui_kit::rgb(0xff_b9_00))
+                                    .text_color(theme.warning_foreground)
                                     .child("Coming Soon"),
                             )
                         })

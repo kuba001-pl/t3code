@@ -162,6 +162,7 @@ enum Launch {
     Diff,
     Device,
     Terminal,
+    PullRequest,
     SideChat,
 }
 
@@ -220,7 +221,7 @@ const ACTIONS: [Action; 9] = [
         label: "Pull request",
         icon: "git-pull-request",
         shortcut: "P",
-        surface: None,
+        surface: Some(Launch::PullRequest),
         reason: "No pull request on this branch yet.",
     },
     Action {
@@ -294,6 +295,13 @@ fn encode_component(text: &str) -> String {
         }
     }
     out
+}
+
+pub fn toggle_label(cx: &App) -> String {
+    match crate::keybindings::shortcut("rightPanel.toggle", "mod+alt+b", cx) {
+        Some(spec) => format!("Toggle right panel ({})", crate::keybindings::label(&spec)),
+        None => "Toggle right panel".to_owned(),
+    }
 }
 
 impl Focusable for RightPanel {
@@ -464,12 +472,15 @@ impl RightPanel {
             let id = thread.clone();
             let pane = cx.new(|cx| SideChatPane::new(session, id, window, cx));
             let surface = Surface::thread(&thread);
-            cx.subscribe(&pane, move |this, _, event: &SideChatEvent, cx| match event {
-                SideChatEvent::AddToChat(reference) => {
-                    cx.emit(RightPanelEvent::AddToChat(reference.clone()));
-                }
-                SideChatEvent::Close => this.close_surface(surface.clone(), cx),
-            })
+            cx.subscribe(
+                &pane,
+                move |this, _, event: &SideChatEvent, cx| match event {
+                    SideChatEvent::AddToChat(reference) => {
+                        cx.emit(RightPanelEvent::AddToChat(reference.clone()));
+                    }
+                    SideChatEvent::Close => this.close_surface(surface.clone(), cx),
+                },
+            )
             .detach();
             self.side_chat = Some((thread, pane.clone()));
             pane
@@ -652,7 +663,10 @@ impl RightPanel {
         }
         self.diff
             .update(cx, |panel, cx| panel.set_visible(diff, cx));
-        let side_chat = active.as_ref().filter(|_| open).and_then(Surface::thread_id);
+        let side_chat = active
+            .as_ref()
+            .filter(|_| open)
+            .and_then(Surface::thread_id);
         self.side_chat
             .take_if(|(thread, _)| side_chat.as_ref() != Some(thread));
         let target = active.filter(|_| open).and_then(|active| {
@@ -846,6 +860,11 @@ impl RightPanel {
             Launch::Terminal => self
                 .terminal
                 .update(cx, |drawer, cx| drawer.open_panel_terminal(window, cx)),
+            Launch::PullRequest => {
+                if let Some(reference) = self.thread_pull_request(cx) {
+                    self.open_pull_request(&reference, cx);
+                }
+            }
             // Its tab opens once the fork is there.
             Launch::SideChat => {
                 self.add_menu_open = false;
@@ -996,10 +1015,10 @@ impl RightPanel {
                 }
             }
             key => {
-                if let Some(action) = ACTIONS
+                if let Some(action) = available
                     .iter()
+                    .map(|index| &ACTIONS[*index])
                     .find(|action| action.shortcut.eq_ignore_ascii_case(key))
-                    .filter(|action| self.available(action, cx))
                     && let Some(launch) = action.surface
                 {
                     self.launch(launch, window, cx);
@@ -1014,9 +1033,45 @@ impl RightPanel {
             Some(Launch::Diff) => true,
             Some(Launch::Files) => self.files.read(cx).workspace(cx).is_some(),
             Some(Launch::Terminal) => self.terminal.read(cx).available(cx),
+            Some(Launch::PullRequest) => self.thread_pull_request(cx).is_some(),
             Some(Launch::SideChat) => self.session.read(cx).side_chat_blocked(cx).is_none(),
             None => false,
         }
+    }
+
+    /// `threadPullRequestPanelTarget`: the newest open linked pull request, else the last
+    /// updated one, else the branch's.
+    fn thread_pull_request(&self, cx: &App) -> Option<PrRef> {
+        let session = self.session.read(cx);
+        let Selection::Thread(id) = &session.selection else {
+            return None;
+        };
+        let thread = session.shell.threads.get(id)?;
+        let text = |link: &Value, name: &str| link[name].as_str().unwrap_or_default().to_owned();
+        let links: Vec<&Value> = thread
+            .extra
+            .get("pullRequests")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|link| link["source"].as_str() != Some("stack-dismissed"))
+            .collect();
+        let current = links
+            .iter()
+            .copied()
+            .filter(|link| matches!(link["snapshot"]["state"].as_str(), None | Some("open")))
+            .max_by_key(|link| text(link, "linkedAt"))
+            .or_else(|| {
+                links
+                    .iter()
+                    .copied()
+                    .max_by_key(|link| text(&link["snapshot"], "updatedAt"))
+            });
+        let set = |name: &str| thread.extra.get(name).filter(|link| !link.is_null());
+        let link = current
+            .or_else(|| set("linkedPullRequest"))
+            .or_else(|| set("branchPullRequest"))?;
+        PrRef::from_url(&thread.project_id, link["url"].as_str()?)
     }
 
     /// The tab of one surface (`RightPanelTab`): `h-6 rounded-md pl-1.5 pr-2 text-xs`, its icon
@@ -1053,7 +1108,9 @@ impl RightPanel {
                 let chat = surface.thread_id().and_then(|id| threads.get(&id));
                 // `sideChatTabState`; what waits on the user is `--info`.
                 dot = chat.and_then(|chat| match ThreadIndicator::of(chat) {
-                    ThreadIndicator::Approval | ThreadIndicator::Input => Some(gpui_kit::rgb(0x2b_7f_ff).into()),
+                    ThreadIndicator::Approval | ThreadIndicator::Input => {
+                        Some(gpui_kit::rgb(0x2b_7f_ff).into())
+                    }
                     ThreadIndicator::Preparing | ThreadIndicator::Working => {
                         Some(theme.muted_foreground)
                     }
@@ -1382,10 +1439,7 @@ impl RightPanel {
         } else {
             "Terminal drawer is unavailable".to_owned()
         };
-        let panel_tip = match crate::keybindings::shortcut("rightPanel.toggle", "mod+alt+b", cx) {
-            Some(spec) => format!("Toggle right panel ({})", crate::keybindings::label(&spec)),
-            None => "Toggle right panel".to_owned(),
-        };
+        let panel_tip = toggle_label(cx);
         let available = self.terminal_available;
         div()
             .absolute()
