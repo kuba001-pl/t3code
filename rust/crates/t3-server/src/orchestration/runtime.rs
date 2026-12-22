@@ -1296,6 +1296,20 @@ impl Orchestrator {
                         // interrupt, stops delegated tasks.
                         let stop_tasks = take_delegated_stop(&mut plan);
                         if hold_queue == Some(true) {
+                            // Stop still commits when a child cannot be read.
+                            let mut events = plan.events.clone();
+                            match super::stop_tasks::cancel_idle_orphans(
+                                connection,
+                                &thread_id,
+                                &now_iso(),
+                                &mut events,
+                            ) {
+                                Ok(()) => plan.events = events,
+                                Err(error) => eprintln!(
+                                    "Stop could not cancel orphaned delegated follow-ups on {thread_id}: {}",
+                                    error.0
+                                ),
+                            }
                             plan.effects.extend(stop_tasks);
                         }
                         Ok(plan)

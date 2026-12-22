@@ -3480,6 +3480,7 @@ pub fn decide_thread_stop(
     {
         plan.effects
             .retain(|effect| effect.request["type"] != json!("delegated-tasks.stop"));
+        super::stop_tasks::cancel_idle_orphans(connection, thread_id, &now, &mut plan.events)?;
         plan.effects.extend(stop_tasks);
         return Ok(plan);
     }
@@ -3496,7 +3497,11 @@ pub fn decide_thread_stop(
         let ended = str_field(run, "id") != target_id;
         mark_stopped_run(connection, thread_id, run, reason, ended, &now, &mut events)?;
     }
+    if target.is_none() {
+        super::force_stop::end_stale_subagents(connection, thread_id, &mut events, &now)?;
+    }
     super::mutations::hold_stopped_thread(connection, thread_id, None, &now, &mut events)?;
+    super::stop_tasks::cancel_idle_orphans(connection, thread_id, &now, &mut events)?;
     Ok(Plan {
         events,
         effects: stop_tasks.into_iter().collect(),

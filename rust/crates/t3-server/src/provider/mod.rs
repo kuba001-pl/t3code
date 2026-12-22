@@ -51,7 +51,14 @@ mod claude_workflows;
 pub mod codex;
 pub mod codex_adapter;
 mod codex_auth;
+mod codex_failure;
+mod codex_goals;
+mod codex_items;
+mod codex_outcome;
 mod codex_rewind;
+mod codex_run;
+mod codex_session;
+mod codex_start;
 mod codex_subagents;
 pub(crate) mod continuations;
 pub mod cursor;
@@ -153,6 +160,9 @@ pub enum ProviderError {
     /// The turn an earlier run left running could not be stopped (`provider-turn-recovery-failure`).
     #[error("{0}")]
     TurnRecovery(String),
+    /// `ProviderAdapterInterruptTimeoutError`: the agent may still be running.
+    #[error("{0}")]
+    Unresponsive(String),
     /// An interrupt cancelled the start before it reached the running transition.
     #[error("The run was interrupted before its provider start.")]
     StartCancelled,
@@ -337,6 +347,8 @@ impl Session {
 
 /// `ProviderSessionManager` stops a resumable session after this long without a turn.
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long an agent has to stop before the user is offered Force stop.
+const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a restart waits for the interrupted turn to end.
 const INTERRUPT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -1033,7 +1045,7 @@ impl Providers {
         run_id: &str,
     ) -> Result<(), ProviderError> {
         match driver {
-            "codex" => codex::start_turn(self, start, run_id).await,
+            "codex" => codex_start::start_turn(self, start, run_id).await,
             "claudeAgent" => claude::start_turn(self, start, run_id).await,
             "pi" => pi::start_turn(self, start, run_id).await,
             "muse" => muse::start_turn(self, start, run_id).await,
@@ -2116,7 +2128,7 @@ impl Providers {
             .interrupt(provider_session_id, provider_turn_id)
             .await
         {
-            return result.map_err(failed);
+            return result;
         }
         let Some(session) = self.sessions.lock().await.get(provider_session_id).cloned() else {
             return Ok(());
@@ -2137,6 +2149,30 @@ impl Providers {
         session.gone.store(true, Ordering::SeqCst);
         session.close().await;
         Ok(())
+    }
+
+    /// The Stop button's interrupt: waits for the turn to end, and fails as unresponsive when the
+    /// agent goes on.
+    pub async fn stop_turn(
+        &self,
+        provider_session_id: &str,
+        provider_thread_id: &str,
+        provider_turn_id: &str,
+    ) -> Result<(), ProviderError> {
+        let deadline = tokio::time::Instant::now() + STOP_CONFIRM_TIMEOUT;
+        self.interrupt(provider_session_id, provider_thread_id, provider_turn_id)
+            .await?;
+        if !self
+            .live_session_ids()
+            .await
+            .iter()
+            .any(|id| id == provider_session_id)
+        {
+            return Ok(());
+        }
+        self.await_turn_settled(provider_turn_id, None, deadline)
+            .await
+            .map_err(ProviderError::Unresponsive)
     }
 
     /// A run's start gave up (`settleStartFailure`): a session whose thread never loaded is
@@ -2318,7 +2354,10 @@ impl Providers {
             self.interrupt(provider_session_id, provider_thread_id, provider_turn_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            return self.await_turn_settled(provider_turn_id, attempt_id).await;
+            let deadline = tokio::time::Instant::now() + INTERRUPT_CONFIRMATION_TIMEOUT;
+            return self
+                .await_turn_settled(provider_turn_id, Some(attempt_id), deadline)
+                .await;
         };
         let Some(active) = lock(&session.active).clone() else {
             return Ok(());
@@ -2336,11 +2375,12 @@ impl Providers {
     async fn await_turn_settled(
         &self,
         provider_turn_id: &str,
-        attempt_id: &str,
+        attempt_id: Option<&str>,
+        deadline: tokio::time::Instant,
     ) -> Result<(), String> {
-        let deadline = tokio::time::Instant::now() + INTERRUPT_CONFIRMATION_TIMEOUT;
         loop {
-            let (turn_id, attempt) = (provider_turn_id.to_owned(), attempt_id.to_owned());
+            let turn_id = provider_turn_id.to_owned();
+            let attempt = attempt_id.unwrap_or_default().to_owned();
             let settled = self
                 .engine
                 .read(move |connection| {
@@ -2628,6 +2668,16 @@ impl Providers {
         if revoke_mcp {
             self.mcp.clear(thread_id, None);
         }
+    }
+
+    /// A person stops the command an agent runs under this name (`watchAgentCommandStops`).
+    pub async fn note_command_stop(&self, command: &str) {
+        self.codex.note_command_stop(command).await;
+    }
+
+    /// The signal never reached that command.
+    pub async fn abandon_command_stop(&self, command: &str) {
+        self.codex.abandon_command_stop(command).await;
     }
 
     /// `releaseUnlessBusy` for a sign-in that must reopen the session (`manual_shutdown`): its

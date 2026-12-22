@@ -175,6 +175,7 @@ pub struct CallError {
     pub status: Option<u16>,
     /// The connection failed before the request was sent.
     unsent: bool,
+    pub timed_out: bool,
     detail: String,
 }
 
@@ -194,6 +195,7 @@ impl CallError {
         Self {
             status: None,
             unsent: false,
+            timed_out: true,
             detail: format!("OpenCode {operation} timed out."),
         }
     }
@@ -268,6 +270,7 @@ impl Client {
         let broken = |error: reqwest::Error| CallError {
             status: None,
             unsent: error.is_connect(),
+            timed_out: false,
             detail: error.to_string(),
         };
         let response = request.send().await.map_err(broken)?;
@@ -283,6 +286,7 @@ impl Client {
             return Err(CallError {
                 status: (!status.is_success()).then(|| status.as_u16()),
                 unsent: false,
+                timed_out: false,
                 detail: format!(
                     "status={} body={}",
                     status.as_u16(),
@@ -296,6 +300,7 @@ impl Client {
         serde_json::from_slice(&bytes).map_err(|error| CallError {
             status: None,
             unsent: false,
+            timed_out: false,
             detail: error.to_string(),
         })
     }

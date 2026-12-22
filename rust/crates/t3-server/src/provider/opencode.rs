@@ -1280,7 +1280,7 @@ impl Sessions {
         &self,
         provider_session_id: &str,
         provider_turn_id: &str,
-    ) -> Option<Result<(), String>> {
+    ) -> Option<Result<(), ProviderError>> {
         if let Some(result) = self
             .v1
             .interrupt(provider_session_id, provider_turn_id)
@@ -2726,7 +2726,7 @@ impl OcSession {
     }
 
     /// `interruptTurn`. A user's Stop also ends the thread's background work.
-    async fn interrupt_turn(&self, provider_turn_id: &str) -> Result<(), String> {
+    async fn interrupt_turn(&self, provider_turn_id: &str) -> Result<(), ProviderError> {
         let Some(providers) = self.providers.upgrade() else {
             return Ok(());
         };
@@ -2751,16 +2751,16 @@ impl OcSession {
                 if self.graph.lock().await.active_turn(&session_id) != Some(turn_id) {
                     return Ok(());
                 }
-                return Err(format!(
+                return Err(ProviderError::Unresponsive(format!(
                     "OpenCode did not confirm the interrupt of turn {provider_turn_id} in time."
-                ));
+                )));
             }
             Some(Err(error)) => {
                 self.graph
                     .lock()
                     .await
                     .set_interrupted(&session_id, turn_id, false);
-                return Err(error.message());
+                return Err(failed(error.message()));
             }
             Some(Ok(reply)) => reply,
         };
@@ -2789,9 +2789,9 @@ impl OcSession {
                 }
                 Ok(())
             }
-            Interrupted::Idle => Err(format!(
+            Interrupted::Idle => Err(failed(format!(
                 "OpenCode session {session_id} had nothing running to stop"
-            )),
+            ))),
         }
     }
 

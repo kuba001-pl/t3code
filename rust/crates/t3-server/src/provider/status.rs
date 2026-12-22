@@ -385,6 +385,19 @@ impl Status {
         self.shared.write(instance_id, &snapshot);
     }
 
+    /// `applyUsageLimits`: usage windows an agent reported during a turn.
+    pub fn apply_usage(&self, instance_id: &str, windows: Vec<Value>) {
+        let state = self.shared.instance(instance_id);
+        let _snapshot = super::lock(&state.enrichment);
+        let Some(mut snapshot) = cached_snapshot(&self.config.caches_dir(), instance_id) else {
+            return;
+        };
+        if let Some(usage) = usage_update(&snapshot["usageLimits"], windows) {
+            snapshot["usageLimits"] = usage;
+            self.shared.write(instance_id, &snapshot);
+        }
+    }
+
     /// Republishes the provider list (an update state changed).
     pub fn publish(&self) {
         self.shared.round.send_modify(|round| *round += 1);
@@ -1055,24 +1068,73 @@ fn codex_plan_label(plan: Option<&str>) -> Option<&'static str> {
     })
 }
 
-fn codex_usage_window(id: &str, window: &Value) -> Option<Value> {
-    if !window.is_object() {
+/// `applyUsageLimitsUpdate`: reported windows over the known ones; `None` when nothing changed.
+fn usage_update(previous: &Value, windows: Vec<Value>) -> Option<Value> {
+    if previous["unavailable"]["reason"] == "unsupported" {
         return None;
     }
-    let (kind, label) = if id == "primary" {
-        ("session", "Session")
-    } else {
-        ("weekly", "Weekly")
+    let mut merged = previous["windows"].as_array().cloned().unwrap_or_default();
+    let mut changed = previous.is_null();
+    for mut window in windows {
+        let known = merged.iter_mut().find(|known| known["id"] == window["id"]);
+        let Some(known) = known else {
+            merged.push(window);
+            changed = true;
+            continue;
+        };
+        for key in ["resetsAt", "windowDurationMins"] {
+            if window.get(key).is_none()
+                && let Some(value) = known.get(key)
+            {
+                window[key] = value.clone();
+            }
+        }
+        if *known != window {
+            *known = window;
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut usage = previous.clone();
+    if usage.is_null() {
+        usage = json!({"unavailable": {"reason": "probeFailed"}});
+    }
+    usage["checkedAt"] = json!(now_iso());
+    usage["windows"] = Value::Array(sorted_windows(merged));
+    Some(usage)
+}
+
+/// `sortWindows`.
+fn sorted_windows(mut windows: Vec<Value>) -> Vec<Value> {
+    let rank = |window: &Value| match window["kind"].as_str() {
+        Some("session") => 0,
+        Some("weekly") => 1,
+        Some("monthly") => 2,
+        _ => 3,
     };
-    let mut entry =
-        json!({"id": id, "kind": kind, "label": label, "usedPercent": window["usedPercent"]});
-    if !window["windowDurationMins"].is_null() {
-        entry["windowDurationMins"] = window["windowDurationMins"].clone();
+    windows.sort_by(|left, right| {
+        (rank(left), left["id"].as_str()).cmp(&(rank(right), right["id"].as_str()))
+    });
+    windows
+}
+
+/// `codexResetCreditsToContract`.
+fn codex_reset_credits(summary: &Value) -> Option<Value> {
+    let count = summary["availableCount"].as_i64()?;
+    let next = summary["credits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|credit| credit["status"] == "available")
+        .filter_map(|credit| credit["expiresAt"].as_i64())
+        .min();
+    let mut credits = json!({"availableCount": count.max(0)});
+    if let Some(next) = next.filter(|next| *next > 0) {
+        credits["nextExpiresAt"] = json!(crate::time::format_iso(next * 1000));
     }
-    if let Some(resets) = window["resetsAt"].as_i64() {
-        entry["resetsAt"] = json!(crate::time::format_iso(resets * 1000));
-    }
-    Some(entry)
+    Some(credits)
 }
 
 async fn probe_codex(instance: &Value, cwd: &Path) -> Value {
@@ -1312,19 +1374,18 @@ async fn probe_codex_client(client: &AcpClient, cwd: &Path) -> Value {
     fields.insert("slashCommands".into(), codex_slash_commands());
     fields.insert("skills".into(), json!(skill_entries.unwrap_or_default()));
     if let Some(limits) = rate_limits {
-        let snapshot = &limits["rateLimits"];
-        let windows: Vec<Value> = ["primary", "secondary"]
-            .iter()
-            .filter_map(|id| codex_usage_window(id, &snapshot[*id]))
-            .collect();
-        fields.insert(
-            "usageLimits".into(),
-            json!({
-                "checkedAt": now_iso(),
-                "windows": windows,
-                "resetCredits": {"availableCount": limits["rateLimitResetCredits"]["availableCount"].as_i64().unwrap_or(0)},
-            }),
-        );
+        let by_id = &limits["rateLimitsByLimitId"]["codex"];
+        let snapshot = if by_id.is_null() {
+            &limits["rateLimits"]
+        } else {
+            by_id
+        };
+        let windows = sorted_windows(super::codex_failure::usage_windows(snapshot));
+        let mut usage = json!({"checkedAt": now_iso(), "windows": windows});
+        if let Some(credits) = codex_reset_credits(&limits["rateLimitResetCredits"]) {
+            usage["resetCredits"] = credits;
+        }
+        fields.insert("usageLimits".into(), usage);
     }
     let required = update_required_models("codex", "codex", version.as_deref());
     if !required.is_empty() {

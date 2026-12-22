@@ -1014,6 +1014,74 @@ fn start_untouched(connection: &Connection, run_id: &str) -> rusqlite::Result<bo
         .map(|found| found.unwrap_or(false))
 }
 
+/// Stop: the turn ends, then what it left running is settled.
+async fn execute_interrupt(orchestrator: &Orchestrator, effect: &Claimed) -> Result<(), String> {
+    let provider_turn_id = str_field(&effect.payload, "providerTurnId")
+        .unwrap_or_default()
+        .to_owned();
+    let thread_id = effect.thread_id.clone();
+    let interrupted = orchestrator
+        .providers
+        .stop_turn(
+            str_field(&effect.payload, "providerSessionId").unwrap_or_default(),
+            str_field(&effect.payload, "providerThreadId").unwrap_or_default(),
+            &provider_turn_id,
+        )
+        .await;
+    // Settling here would end the run while the agent may still be running; the user
+    // decides with Force stop instead.
+    if let Err(crate::provider::ProviderError::Unresponsive(_)) = interrupted {
+        return orchestrator
+            .engine
+            .command(
+                OwnedCommand {
+                    command_id: format!("{}:unresponsive", effect.effect_id),
+                    command_type: "thread.interrupt.unresponsive".into(),
+                    thread_id: effect.thread_id.clone(),
+                },
+                move |connection| {
+                    super::force_stop::decide_interrupt_unresponsive(
+                        connection,
+                        &thread_id,
+                        &provider_turn_id,
+                    )
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+    }
+    let interrupted = interrupted.map_err(|error| error.to_string());
+    let live = orchestrator
+        .providers
+        .live_session_ids()
+        .await
+        .into_iter()
+        .collect();
+    let provider_thread_id = str_field(&effect.payload, "providerThreadId").map(str::to_owned);
+    let settled = orchestrator
+        .engine
+        .command(
+            OwnedCommand {
+                command_id: format!("{}:background-work-settled", effect.effect_id),
+                command_type: "thread.background-work.settle".into(),
+                thread_id: effect.thread_id.clone(),
+            },
+            // A turn still ending settles its run and work itself.
+            move |connection| {
+                super::force_stop::settle_after_interrupt(
+                    connection,
+                    &thread_id,
+                    provider_thread_id.as_deref(),
+                    &provider_turn_id,
+                    &live,
+                )
+            },
+        )
+        .await;
+    interrupted.and(settled.map(|_| ()).map_err(|error| error.to_string()))
+}
+
 async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
     let payload = &effect.payload;
     let will_retry = effect.attempt_count < MAX_ATTEMPTS;
@@ -1056,49 +1124,7 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
             )
             .await
             .map_err(|error| error.to_string()),
-        "provider-turn.interrupt" => {
-            let interrupted = orchestrator
-                .providers
-                .interrupt(
-                    str_field(payload, "providerSessionId").unwrap_or_default(),
-                    str_field(payload, "providerThreadId").unwrap_or_default(),
-                    str_field(payload, "providerTurnId").unwrap_or_default(),
-                )
-                .await
-                .map_err(|error| error.to_string());
-            let live = orchestrator
-                .providers
-                .live_session_ids()
-                .await
-                .into_iter()
-                .collect();
-            let thread_id = effect.thread_id.clone();
-            let provider_thread_id = str_field(payload, "providerThreadId").map(str::to_owned);
-            let provider_turn_id = str_field(payload, "providerTurnId")
-                .unwrap_or_default()
-                .to_owned();
-            let settled = orchestrator
-                .engine
-                .command(
-                    OwnedCommand {
-                        command_id: format!("{}:background-work-settled", effect.effect_id),
-                        command_type: "thread.background-work.settle".into(),
-                        thread_id: effect.thread_id.clone(),
-                    },
-                    // A turn still ending settles its run and work itself.
-                    move |connection| {
-                        super::force_stop::settle_after_interrupt(
-                            connection,
-                            &thread_id,
-                            provider_thread_id.as_deref(),
-                            &provider_turn_id,
-                            &live,
-                        )
-                    },
-                )
-                .await;
-            interrupted.and(settled.map(|_| ()).map_err(|error| error.to_string()))
-        }
+        "provider-turn.interrupt" => execute_interrupt(&orchestrator, &effect).await,
         "checkpoint.capture" => {
             super::checkpoints::execute_capture(
                 &orchestrator,

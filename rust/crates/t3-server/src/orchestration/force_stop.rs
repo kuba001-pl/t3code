@@ -554,6 +554,90 @@ fn end_native_subagents(
     Ok(())
 }
 
+/// Native subagents whose record lost its end: active, with no live item left.
+pub fn end_stale_subagents(
+    connection: &Connection,
+    thread_id: &str,
+    events: &mut Vec<Event>,
+    now: &str,
+) -> Result<(), Refusal> {
+    let shown: HashSet<String> = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items
+         WHERE thread_id = ?1 AND type = 'subagent' AND status IN ('pending', 'running', 'waiting')",
+        thread_id,
+    )?
+    .iter()
+    .filter_map(|item| str_field(item, "subagentId").map(str::to_owned))
+    .collect();
+    let stale = super::delegation::subagents(connection, thread_id)?
+        .iter()
+        .filter(|task| {
+            str_field(task, "origin") == Some("provider_native")
+                && !task["runId"].is_null()
+                && work_active(task)
+        })
+        .filter_map(|task| str_field(task, "id").map(str::to_owned))
+        .filter(|id| !shown.contains(id))
+        .collect();
+    end_native_subagents(connection, events, stale, now)
+}
+
+/// `thread.interrupt.unresponsive`: marks the Stop the agent did not follow.
+pub fn decide_interrupt_unresponsive(
+    connection: &Connection,
+    thread_id: &str,
+    provider_turn_id: &str,
+) -> Result<Plan, Refusal> {
+    let attempt = read_payload(
+        connection,
+        "orchestration_v2_projection_provider_turns",
+        "provider_turn_id",
+        provider_turn_id,
+    )
+    .map_err(sql)?
+    .and_then(|turn| str_field(&turn, "runAttemptId").map(str::to_owned));
+    let runs = super::mutations::runs(connection, thread_id)?;
+    let Some(run) = runs
+        .iter()
+        .find(|run| attempt.is_some() && str_field(run, "activeAttemptId") == attempt.as_deref())
+    else {
+        return Ok(Plan::default());
+    };
+    let run_id = str_field(run, "id").unwrap_or_default();
+    let signal = |kind: &str| {
+        read_payload(
+            connection,
+            "orchestration_v2_projection_turn_items",
+            "turn_item_id",
+            &ids::run_signal_item(run_id, kind),
+        )
+        .map_err(sql)
+    };
+    // An agent that stopped late already wrote the result; it needs no Force stop.
+    if signal("interrupt-result")?.is_some() {
+        return Ok(Plan::default());
+    }
+    let Some(mut request) =
+        signal("interrupt-request")?.filter(|request| request["unresponsiveAt"].is_null())
+    else {
+        return Ok(Plan::default());
+    };
+    let now = crate::time::now_iso();
+    request["unresponsiveAt"] = json!(now);
+    request["updatedAt"] = json!(now);
+    let node = str_field(&request, "nodeId").map(str::to_owned);
+    Ok(Plan {
+        events: vec![
+            Event::new(thread_id, "turn-item.updated", &now, request)
+                .run(Some(run_id))
+                .node(node.as_deref())
+                .instance(str_field(run, "providerInstanceId")),
+        ],
+        effects: Vec::new(),
+    })
+}
+
 /// `settleBackgroundWork`: background tool calls, subagents and rosters the stopped process held.
 #[allow(clippy::too_many_arguments)]
 fn settle_background_work(

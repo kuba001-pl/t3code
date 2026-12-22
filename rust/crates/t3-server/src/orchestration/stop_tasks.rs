@@ -1,6 +1,6 @@
 //! `stopDelegatedTasks`: Stop on a thread also stops the tasks it delegated, and theirs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -13,6 +13,7 @@ use super::mutations::{is_active_run, load_thread, runs};
 use super::remote_task::Completion;
 use super::runtime::Orchestrator;
 use super::shell::derive_pending_background_work;
+use super::sink::Event;
 use super::str_field;
 
 /// `isOrchestrationV2WorkActive`.
@@ -96,6 +97,153 @@ fn child_needs_stop(connection: &Connection, child_id: &str) -> Result<bool, Ref
         None,
     )
     .is_empty())
+}
+
+/// `isPendingRestartContinuation` for any of the child's runs.
+fn awaits_restart(connection: &Connection, child_runs: &[Value]) -> Result<bool, Refusal> {
+    for id in child_runs.iter().filter_map(|run| str_field(run, "id")) {
+        let pending: bool = connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox
+                   WHERE effect_id = ?1 AND status IN ('pending', 'running'))",
+                [format!("effect:restart-continuation:{id}")],
+                |row| row.get(0),
+            )
+            .map_err(|error| Refusal(error.to_string()))?;
+        if pending {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the child has nothing running, queued or waiting.
+fn child_is_idle(
+    connection: &Connection,
+    child_id: &str,
+    child_runs: &[Value],
+) -> Result<bool, Refusal> {
+    if child_runs
+        .iter()
+        .any(|run| run["status"] == "queued" || is_active_run(run))
+    {
+        return Ok(false);
+    }
+    let busy_thread = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE thread_id = ?1",
+        child_id,
+    )?
+    .iter()
+    .any(|thread| {
+        thread["status"] == "active"
+            || thread["pendingBackgroundTasks"]
+                .as_array()
+                .is_some_and(|tasks| !tasks.is_empty())
+    });
+    if busy_thread {
+        return Ok(false);
+    }
+    let open: bool = connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests
+                 WHERE thread_id = ?1 AND status = 'pending')
+               OR EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1 AND status IN ('pending', 'running', 'waiting')
+                   AND type IN ('command_execution', 'dynamic_tool', 'subagent'))",
+            [child_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| Refusal(error.to_string()))?;
+    Ok(!open && !awaits_restart(connection, child_runs)?)
+}
+
+/// `cancelIdleOrphans`: a follow-up task whose idle child thread never ran it has no run to report
+/// its end, so Stop ends it here.
+pub fn cancel_idle_orphans(
+    connection: &Connection,
+    thread_id: &str,
+    now: &str,
+    events: &mut Vec<Event>,
+) -> Result<(), Refusal> {
+    let mut idle: HashMap<String, bool> = HashMap::new();
+    for recorded in subagents(connection, thread_id)? {
+        let task = events
+            .iter()
+            .rfind(|event| {
+                event.kind == "subagent.updated" && event.payload["id"] == recorded["id"]
+            })
+            .map_or(recorded, |event| event.payload.clone());
+        let (Some(id), Some(child_id)) =
+            (str_field(&task, "id"), str_field(&task, "childThreadId"))
+        else {
+            continue;
+        };
+        if task["origin"] != "app_owned" || !work_active(str_field(&task, "status")) {
+            continue;
+        }
+        let Ok(child) = load_thread(connection, child_id) else {
+            continue;
+        };
+        let child_runs = runs(connection, child_id)?;
+        if child["lineage"]["parentThreadId"] != thread_id
+            || child["lineage"]["relationshipToParent"] != "subagent"
+            || (child["forkedFrom"]["type"] == "node" && child["forkedFrom"]["nodeId"] == id)
+            || child_runs.iter().any(|run| run["delegatedTaskId"] == id)
+        {
+            continue;
+        }
+        let is_idle = match idle.get(child_id) {
+            Some(known) => *known,
+            None => {
+                let found = child_is_idle(connection, child_id, &child_runs)?;
+                idle.insert(child_id.to_owned(), found);
+                found
+            }
+        };
+        if !is_idle {
+            continue;
+        }
+        let ends = |mut value: Value| {
+            value["status"] = json!("cancelled");
+            value["completedAt"] = json!(now);
+            value
+        };
+        let id = id.to_owned();
+        let mut cancelled = ends(task);
+        cancelled["updatedAt"] = json!(now);
+        cancelled["completionDelivery"] = json!({"state": "disposed", "observedByRunId": null});
+        let mut push = |kind: &'static str, payload: Value| {
+            events.push(
+                Event::new(thread_id, kind, now, payload)
+                    .node(Some(&id))
+                    .cleanup(),
+            );
+        };
+        push("subagent.updated", cancelled);
+        for node in payloads(
+            connection,
+            "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE node_id = ?1",
+            &id,
+        )? {
+            push("node.updated", ends(node));
+        }
+        for item in payloads(
+            connection,
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type = 'subagent' AND status IN ('pending', 'running', 'waiting')
+             ORDER BY ordinal",
+            thread_id,
+        )?
+        .into_iter()
+        .filter(|item| item["subagentId"] == id.as_str())
+        {
+            let mut item = ends(item);
+            item["updatedAt"] = json!(now);
+            push("turn-item.updated", item);
+        }
+    }
+    Ok(())
 }
 
 impl Orchestrator {

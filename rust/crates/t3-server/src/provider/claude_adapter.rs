@@ -598,7 +598,7 @@ fn message_id(native_id: &str) -> String {
 }
 
 /// `normalizeMcpText`.
-fn mcp_text(value: &Value, max: usize) -> Option<String> {
+pub(crate) fn mcp_text(value: &Value, max: usize) -> Option<String> {
     let text = value
         .as_str()?
         .split_whitespace()
@@ -608,7 +608,7 @@ fn mcp_text(value: &Value, max: usize) -> Option<String> {
 }
 
 /// `normalizeMcpHttpUrl`.
-fn mcp_http_url(value: &Value) -> Option<String> {
+pub(crate) fn mcp_http_url(value: &Value) -> Option<String> {
     let text = value.as_str().filter(|text| text.len() <= 4096)?;
     let url = url::Url::parse(text).ok()?;
     (matches!(url.scheme(), "http" | "https") && url.as_str().len() <= 4096)
@@ -625,13 +625,17 @@ pub(crate) fn mcp_tool_presentation(tool_name: Option<&str>, meta: &Value) -> Va
         let (server, tool) = rest.split_once("__")?;
         (!server.is_empty() && !tool.is_empty()).then_some((server, tool))
     });
-    let server = mcp_text(
-        &qualified.map_or(meta["server_display_name"].clone(), |(server, _)| {
-            json!(server)
-        }),
-        160,
-    );
-    let tool = mcp_text(&json!(qualified.map(|(_, tool)| tool).or(tool_name)), 160);
+    match qualified {
+        Some((server, tool)) => mcp_parts_presentation(&json!(server), &json!(tool), meta),
+        None => mcp_parts_presentation(&meta["server_display_name"], &json!(tool_name), meta),
+    }
+}
+
+/// `mcpToolPresentation` of a server and tool named apart; `meta` holds their display names and
+/// icons.
+pub(crate) fn mcp_parts_presentation(server: &Value, tool: &Value, meta: &Value) -> Value {
+    let server = mcp_text(server, 160);
+    let tool = mcp_text(tool, 160);
     // T3's own tools present themselves.
     let t3_server = server.as_deref().is_some_and(|server| {
         matches!(
@@ -656,8 +660,13 @@ pub(crate) fn mcp_tool_presentation(tool_name: Option<&str>, meta: &Value) -> Va
     let name = mcp_text(&meta["server_display_name"], 160)
         .or_else(|| mcp_text(&json!(server.replace(['_', '-'], " ")), 160))
         .unwrap_or_else(|| server.clone());
-    let icon =
-        mcp_http_url(&meta["icon_url"]).map(|url| json!({"_tag": "themed-logo", "logoUrl": url}));
+    let icon = mcp_http_url(&meta["icon_url"]).map(|url| {
+        let mut icon = json!({"_tag": "themed-logo", "logoUrl": url});
+        if let Some(dark) = mcp_http_url(&meta["icon_url_dark"]) {
+            icon["logoUrlDark"] = json!(dark);
+        }
+        icon
+    });
     let mut source = json!({"key": format!("mcp:{}", server.to_lowercase()), "name": name,
         "kind": "integration"});
     if let Some(icon) = &icon {

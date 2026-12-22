@@ -82,36 +82,38 @@ impl Handoffs {
     /// side chat's note is recorded only once its prompt is accepted.
     pub fn marked(&self, start: &RunStartContext, run_id: &str, status: &str) -> Vec<Event> {
         let now = now_iso();
-        let mut handoffs = self
+        let handoffs = self
             .delivery
             .as_ref()
             .map(|delivery| delivery.marked(status, Some(run_id), &now))
             .unwrap_or_default();
-        if status == "inline"
-            && let Some(side_chat) = self
-                .side_chat
-                .as_ref()
-                .filter(|_| !self.native_thread_id.is_empty())
-        {
-            let mut record = side_chat.clone();
-            record["toProviderThreadId"] = start.provider_thread["id"].clone();
-            record["delivery"] = serde_json::json!({
-                "nativeThreadId": self.native_thread_id,
-                "status": "inline",
-                "runId": run_id,
-                "itemIds": [],
-            });
-            record["updatedAt"] = serde_json::json!(now);
-            handoffs.push(handoff::canonical(record));
+        let mut events = handoff_events(start, run_id, &now, handoffs);
+        if status == "inline" {
+            events.extend(self.side_chat_told(start, run_id));
         }
-        handoffs
-            .into_iter()
-            .map(|handoff| {
-                Event::new(&start.thread_id, "context-handoff.updated", &now, handoff)
-                    .run(Some(run_id))
-                    .instance(Some(start.instance_id()))
-            })
-            .collect()
+        events
+    }
+
+    /// The side chat's note, once a prompt carried it.
+    pub fn side_chat_told(&self, start: &RunStartContext, run_id: &str) -> Vec<Event> {
+        let Some(side_chat) = self
+            .side_chat
+            .as_ref()
+            .filter(|_| !self.native_thread_id.is_empty())
+        else {
+            return Vec::new();
+        };
+        let now = now_iso();
+        let mut record = side_chat.clone();
+        record["toProviderThreadId"] = start.provider_thread["id"].clone();
+        record["delivery"] = serde_json::json!({
+            "nativeThreadId": self.native_thread_id,
+            "status": "inline",
+            "runId": run_id,
+            "itemIds": [],
+        });
+        record["updatedAt"] = serde_json::json!(now);
+        handoff_events(start, run_id, &now, vec![handoff::canonical(record)])
     }
 
     /// The history as Codex `thread/inject_items` takes it.
@@ -272,4 +274,20 @@ impl Providers {
             native_thread_id,
         })
     }
+}
+
+fn handoff_events(
+    start: &RunStartContext,
+    run_id: &str,
+    now: &str,
+    handoffs: Vec<Value>,
+) -> Vec<Event> {
+    handoffs
+        .into_iter()
+        .map(|handoff| {
+            Event::new(&start.thread_id, "context-handoff.updated", now, handoff)
+                .run(Some(run_id))
+                .instance(Some(start.instance_id()))
+        })
+        .collect()
 }

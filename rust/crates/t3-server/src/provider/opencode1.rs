@@ -197,7 +197,7 @@ impl Sessions {
         &self,
         provider_session_id: &str,
         provider_turn_id: &str,
-    ) -> Option<Result<(), String>> {
+    ) -> Option<Result<(), ProviderError>> {
         let session = self.get(provider_session_id).await?;
         Some(session.interrupt_turn(provider_turn_id).await)
     }
@@ -1094,7 +1094,7 @@ impl Session {
     }
 
     /// `interruptTurn`. Without a running turn, Stop ends what still runs in the background.
-    async fn interrupt_turn(&self, provider_turn_id: &str) -> Result<(), String> {
+    async fn interrupt_turn(&self, provider_turn_id: &str) -> Result<(), ProviderError> {
         let Some(root) = lock(&self.state).root_session() else {
             return Ok(());
         };
@@ -1112,12 +1112,12 @@ impl Session {
                 Some(wake) => self.cancel_wake(&root, wake).await,
                 None => self.stop_work(&root, async { Ok(()) }).await,
             };
-            return stopped.map_err(|error| error.to_string());
+            return stopped.map_err(|error| failed(error.to_string()));
         }
         let Some((_, turn)) = asked else {
-            return Err(protocol(format!(
+            return Err(failed(protocol(format!(
                 "OpenCode turn {provider_turn_id} is not active"
-            )));
+            ))));
         };
         self.abort_commands();
         let pending = lock(&self.state).interrupt(turn);
@@ -1130,9 +1130,13 @@ impl Session {
                 _ => Ok(()),
             }
         };
-        self.stop_work(&root, abort)
-            .await
-            .map_err(|error| error.to_string())
+        self.stop_work(&root, abort).await.map_err(|error| {
+            if error.timed_out {
+                ProviderError::Unresponsive(error.to_string())
+            } else {
+                failed(error.to_string())
+            }
+        })
     }
 
     /// `turnPromptOptions` and the prompt around them. OpenCode runs each step with the options of

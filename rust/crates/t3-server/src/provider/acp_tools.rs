@@ -1569,7 +1569,7 @@ fn mcp_output(raw_output: &Value) -> Value {
 }
 
 /// `mcpToolResultOutput`: the structured result wins, beside a content list that has images.
-fn mcp_result_output(result: &Value) -> Value {
+pub(crate) fn mcp_result_output(result: &Value) -> Value {
     let content = result.get("content").cloned().unwrap_or_default();
     let structured = result.get("structuredContent").filter(|value| match value {
         Value::Null => false,
