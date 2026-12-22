@@ -929,6 +929,8 @@ async fn test_session(
         log_label: "acp agent",
     })
     .map_err(|error| Failure::of(&error, Vec::new()))?;
+    // A newer check can end this one at any point.
+    let mut unfinished = super::KillOnDrop(Some(client.clone()));
     let (advertise, mut advertised) = watch::channel(Advertised::default());
     let probe = async {
         let setup = open(&client, &server.cwd, &mut advertised);
@@ -998,6 +1000,7 @@ async fn test_session(
         } => Err(Failure::new(NO_SESSION)),
     };
     client.kill().await;
+    unfinished.0 = None;
     result
 }
 

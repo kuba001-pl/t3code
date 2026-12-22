@@ -701,7 +701,7 @@ async fn configure_provider(
     )
     .await?;
     providers.status.forget_test(instance_id);
-    providers.status.refresh_only(Some(instance_id)).await;
+    super::auth::refresh(providers, Some(instance_id)).await;
     Ok(if disable {
         json!({"disabled": true})
     } else {
@@ -738,7 +738,7 @@ async fn logout(providers: &Arc<Providers>, input: &Value) -> Result<Value, Valu
     super::acp_sign_in::Confirmed::of(&caches, instance_id, &instance).set(false);
     super::status_acp::forget_learned(&caches, instance_id);
     providers.status.forget_test(instance_id);
-    providers.status.refresh_only(Some(instance_id)).await;
+    super::auth::refresh(providers, Some(instance_id)).await;
     Ok(json!({"loggedOut": true}))
 }
 

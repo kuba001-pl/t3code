@@ -259,6 +259,8 @@ struct Instance {
     done: watch::Sender<u64>,
     /// The last test session of an ACP agent that worked.
     tested: std::sync::Mutex<Option<Tested>>,
+    /// Moves when a running test session no longer counts.
+    superseded: watch::Sender<u64>,
     /// The last account-wide usage a running CLI reported; probes of that driver cannot fetch it.
     reported_usage: std::sync::Mutex<Option<UsageReport>>,
 }
@@ -270,17 +272,13 @@ struct Tested {
 }
 
 impl Tested {
-    fn agent(instance: &Value, version: &Value) -> String {
-        format!("{version} {instance}")
-    }
-
     /// `acpRegistryProbeTtlMs`: an agent that listed no models yet is asked again soon.
-    fn new(instance: &Value, snapshot: &Value) -> Option<Self> {
+    fn new(agent: String, snapshot: &Value) -> Option<Self> {
         let listed = snapshot["models"].as_array().into_iter().flatten();
         let few = listed.filter(|model| model["isCustom"] != true).count() <= 1;
         let kept = Duration::from_secs(if few { 30 } else { 15 * 60 });
         (snapshot["status"] == "ready").then(|| Self {
-            agent: Self::agent(instance, &snapshot["version"]),
+            agent,
             until: tokio::time::Instant::now() + kept,
         })
     }
@@ -660,7 +658,9 @@ impl Status {
 
     /// `invalidateEnrichmentCache`: the next check of this ACP agent opens a test session.
     pub(super) fn forget_test(&self, instance_id: &str) {
-        *super::lock(&self.shared.instance(instance_id).tested) = None;
+        let state = self.shared.instance(instance_id);
+        *super::lock(&state.tested) = None;
+        state.superseded.send_modify(|count| *count += 1);
     }
 
     /// A rebuilt instance's first check: published before its version lookup ends.
@@ -851,6 +851,11 @@ impl Status {
         let requested = how == Check::Requested;
         let caches = config.caches_dir();
         let state = shared.instance(&instance_id);
+        let is_acp = placeholder["driver"] == "acpRegistry" && placeholder["enabled"] == true;
+        if is_acp && requested {
+            state.superseded.send_modify(|count| *count += 1);
+        }
+        let mut superseded = state.superseded.subscribe();
         let generation = {
             let _probing = state.probing.lock().await;
             // The snapshot this probe updates: the last one written, else the pending one.
@@ -860,14 +865,14 @@ impl Status {
                         && cached["enabled"] == placeholder["enabled"]
                 })
                 .unwrap_or_else(|| placeholder.clone());
-            let is_acp = placeholder["driver"] == "acpRegistry" && placeholder["enabled"] == true;
+            let mut agent = None;
             if is_acp {
                 let fields = super::status_acp::readiness(&instance_id, &instance, &config).await;
                 let known = cached_snapshot(&caches, &instance_id);
+                let current = format!("{} {instance}", fields["version"]);
                 if fields["installed"] == true {
-                    let agent = Tested::agent(&instance, &fields["version"]);
                     let tested = super::lock(&state.tested).as_ref().is_some_and(|tested| {
-                        tested.agent == agent && tested.until > tokio::time::Instant::now()
+                        tested.agent == current && tested.until > tokio::time::Instant::now()
                     });
                     if let Some(mut known) = known.clone().filter(|_| tested) {
                         known["checkedAt"] = json!(now_iso());
@@ -882,6 +887,10 @@ impl Status {
                     if known.is_some() {
                         first["slashCommands"] = previous["slashCommands"].clone();
                         first["skills"] = previous["skills"].clone();
+                        // Only a test session tells the version of a local executable.
+                        if first["version"].is_null() {
+                            first["version"] = previous["version"].clone();
+                        }
                         first = super::status_merge::merge(Some(&previous), first);
                     }
                     shared.write(&instance_id, &first);
@@ -889,10 +898,14 @@ impl Status {
                 if testing {
                     return Progress::Testing;
                 }
+                agent = Some(current);
             }
-            let snapshot = probe_instance(placeholder, &instance, &config).await;
-            if is_acp {
-                *super::lock(&state.tested) = Tested::new(&instance, &snapshot);
+            let snapshot = tokio::select! {
+                snapshot = probe_instance(placeholder, &instance, &config) => snapshot,
+                Ok(()) = superseded.changed() => return Progress::Done,
+            };
+            if let Some(agent) = agent {
+                *super::lock(&state.tested) = Tested::new(agent, &snapshot);
             }
             // One failed periodic check over a ready provider is often transient, so it is
             // repeated before it shows.

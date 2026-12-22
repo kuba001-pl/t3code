@@ -423,7 +423,7 @@ pub async fn refresh_providers(state: &SharedState, payload: &Value) -> Vec<Valu
         if payload["reloadSecrets"] == true {
             super::reconfigure::reload_secrets(registry, instance_id).await;
         }
-        status.refresh_only(instance_id).await
+        super::auth::refresh(registry, instance_id).await
     };
     if payload["omitProviders"] == true && folder.is_none() {
         return Vec::new();

@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::auth_flow::{AuthFlow, FlowCtx, SetupError, StopSessions};
 use super::{Providers, lock};
+use crate::orchestration::str_field;
 
 /// A driver's sign-in.
 pub(crate) enum Backend {
@@ -233,6 +234,24 @@ pub(super) fn warm(providers: &Arc<Providers>) {
     for id in ids {
         let _ = lookup(providers, &id);
     }
+}
+
+/// `ProviderRegistry.refreshInstance` (of every instance for `None`): an ACP agent's sign-in
+/// methods are read again with its status.
+pub(super) async fn refresh(providers: &Arc<Providers>, only: Option<&str>) -> Vec<Value> {
+    let statuses = providers.status.refresh_only(only).await;
+    let methods = statuses
+        .iter()
+        .filter(|status| status["driver"] == "acpRegistry" && status["enabled"] == true)
+        .filter_map(|status| str_field(status, "instanceId"))
+        .filter(|id| only.is_none_or(|only| only == *id))
+        .filter_map(|id| match lookup(providers, id) {
+            Lookup::Controller(Controller::Flow(flow)) => Some(flow),
+            _ => None,
+        })
+        .map(|flow| async move { flow.refresh_methods().await });
+    futures_util::future::join_all(methods).await;
+    statuses
 }
 
 /// `getController`.
