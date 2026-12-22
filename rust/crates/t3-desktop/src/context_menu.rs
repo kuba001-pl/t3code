@@ -29,6 +29,10 @@ pub struct Item {
     pub icon: Option<&'static str>,
     /// A submenu (`item.children`); the item itself is then not picked.
     pub children: Vec<Item>,
+    /// Muted text at the row's end (`item.detail`): a shortcut or a time.
+    pub detail: Option<SharedString>,
+    pub separator_before: bool,
+    pub destructive: bool,
 }
 
 impl Item {
@@ -39,7 +43,25 @@ impl Item {
             disabled: false,
             icon: None,
             children: Vec::new(),
+            detail: None,
+            separator_before: false,
+            destructive: false,
         }
+    }
+
+    pub fn detail(mut self, detail: Option<impl Into<SharedString>>) -> Self {
+        self.detail = detail.map(Into::into);
+        self
+    }
+
+    pub fn separated(mut self) -> Self {
+        self.separator_before = true;
+        self
+    }
+
+    pub fn destructive(mut self) -> Self {
+        self.destructive = true;
+        self
     }
 
     pub fn submenu(mut self, children: Vec<Item>) -> Self {
@@ -253,11 +275,21 @@ fn row(
         .rounded(px(4.))
         .text_sm()
         .line_height(px(20.))
-        .text_color(theme.foreground)
+        .text_color(if item.destructive {
+            theme.error_foreground
+        } else {
+            theme.foreground
+        })
         .when(item.disabled, |row| {
             row.text_color(theme.muted_foreground).opacity(0.64)
         })
-        .when(highlighted, |row| row.bg(theme.accent))
+        .when(highlighted, |row| {
+            row.bg(if item.destructive {
+                theme.destructive.opacity(0.1)
+            } else {
+                theme.accent
+            })
+        })
         .children(
             item.icon
                 .map(|glyph| icon(glyph, px(16.), theme.muted_foreground)),
@@ -269,6 +301,20 @@ fn row(
                 .truncate()
                 .child(item.label.clone()),
         )
+        .children(item.detail.clone().map(|detail| {
+            div()
+                .ml_auto()
+                .flex_none()
+                .pl_4()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(detail)
+        }))
+}
+
+/// `mx-2 my-1 h-px bg-border` before an item that starts a group.
+fn separator(item: &Item, index: usize, theme: &Theme) -> Option<gpui_kit::Div> {
+    (item.separator_before && index > 0).then(|| div().h(px(1.)).mx_2().my_1().bg(theme.border))
 }
 
 /// The open menu, painted above everything. `on_pick` gets the item's id; `on_hover` the row
@@ -290,7 +336,7 @@ pub fn render(
         let id = item.id;
         let parent = !item.children.is_empty();
         let triggers = state.triggers.clone();
-        row(("context-menu-item", index), item, highlighted, theme)
+        let line = row(("context-menu-item", index), item, highlighted, theme)
             .when(!item.disabled, |row| {
                 row.on_hover(move |hovered, window, cx| {
                     if *hovered {
@@ -328,7 +374,8 @@ pub fn render(
                         .left_0()
                         .size_full(),
                     )
-            })
+            });
+        div().children(separator(item, index, theme)).child(line)
     });
     let opened = state
         .open
@@ -344,7 +391,7 @@ pub fn render(
                 let pick = on_pick.clone();
                 let hover = on_hover.clone();
                 let id = child.id;
-                row(("context-menu-child", index), child, highlighted, theme).when(
+                let line = row(("context-menu-child", index), child, highlighted, theme).when(
                     !child.disabled,
                     |row| {
                         row.on_hover(move |hovered, window, cx| {
@@ -354,7 +401,8 @@ pub fn render(
                         })
                         .on_click(move |_, window, cx| pick(id, window, cx))
                     },
-                )
+                );
+                div().children(separator(child, index, theme)).child(line)
             });
         // `openMenu(children, rect.right + 4, rect.top)`, beside the trigger.
         deferred(

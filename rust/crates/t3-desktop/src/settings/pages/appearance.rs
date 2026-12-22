@@ -10,8 +10,10 @@ use serde_json::Value;
 
 use super::{choices, font_previews};
 use crate::settings::widgets::{self, Row};
-use crate::settings::{SettingsView, page_section, store, title};
-use crate::theme::{AppearanceMode, Theme};
+use crate::settings::{ConfirmAction, SettingsEvent, SettingsView, page_section, store, title};
+use crate::theme::{Appearance, AppearanceMode, Theme};
+use crate::theme_editor::Session;
+use crate::theme_palette as palette;
 
 fn hex(value: u32) -> Hsla {
     rgb(value).into()
@@ -30,7 +32,7 @@ fn block(x: f32, y: f32, w: f32, h: f32, color: Hsla, radius: f32) -> Div {
 
 /// A theme half's `ThemeCardPreviewColors`: canvas, sidebar, surface, accent surface, message
 /// surface, message action. `None` is T3 Code's `STANDARD_THEME_PREVIEW_COLORS`.
-fn preview_colors(id: Option<&str>, dark: bool) -> [u32; 6] {
+fn preview_colors(id: Option<&str>, dark: bool, cx: &mut gpui_kit::App) -> [u32; 6] {
     let standard = if dark {
         [
             0x0a_0a_0a, 0x0f_0f_10, 0x12_12_12, 0x27_27_2a, 0x27_27_2a, 0x8b_9c_ff,
@@ -40,14 +42,15 @@ fn preview_colors(id: Option<&str>, dark: bool) -> [u32; 6] {
             0xfc_fc_fc, 0xfa_fa_fa, 0xff_ff_ff, 0xf4_f4_f5, 0xe4_e4_e7, 0x4f_46_e5,
         ]
     };
-    let Some(roles) = id.and_then(|id| {
-        crate::theme::THEMES["themes"]
-            .as_array()?
-            .iter()
-            .find(|theme| theme["id"] == id)?
-            .get("modes")?
-            .get(if dark { "dark" } else { "light" })
-    }) else {
+    let appearance = if dark {
+        Appearance::Dark
+    } else {
+        Appearance::Light
+    };
+    let Some(roles) = id
+        .and_then(|id| palette::definition(id, cx))
+        .and_then(|theme| palette::colors_for(&theme, appearance))
+    else {
         return standard;
     };
     let mut colors = standard;
@@ -60,9 +63,8 @@ fn preview_colors(id: Option<&str>, dark: bool) -> [u32; 6] {
         "messageAction",
     ];
     for (color, key) in colors.iter_mut().zip(keys) {
-        if let Some(value) = roles[key]
-            .as_str()
-            .and_then(|value| u32::from_str_radix(value.trim_start_matches('#'), 16).ok())
+        if let Some(value) = palette::to_hex(palette::color(&roles, key))
+            .and_then(|hex| u32::from_str_radix(&hex[1..7], 16).ok())
         {
             *color = value;
         }
@@ -114,11 +116,15 @@ fn mode_card(
 ) -> AnyElement {
     let selected = mode == current;
     let halves = [
-        crate::theme_half(crate::theme::Appearance::Light, cx),
-        crate::theme_half(crate::theme::Appearance::Dark, cx),
+        crate::theme_half(Appearance::Light, cx),
+        crate::theme_half(Appearance::Dark, cx),
     ];
-    let light = || preview(preview_colors(halves[0].as_deref(), false));
-    let dark = || preview(preview_colors(halves[1].as_deref(), true));
+    let colors = [
+        preview_colors(halves[0].as_deref(), false, cx),
+        preview_colors(halves[1].as_deref(), true, cx),
+    ];
+    let light = || preview(colors[0]);
+    let dark = || preview(colors[1]);
     let shot = match mode {
         AppearanceMode::Light => light(),
         AppearanceMode::Dark => dark(),
@@ -207,7 +213,7 @@ fn mode_card(
 
 /// `setThemeHalf` / `setTheme`: which built-in theme owns each appearance (`None` is T3 Code),
 /// applied to the window at once.
-fn set_halves(light: Option<String>, dark: Option<String>, cx: &mut gpui_kit::App) {
+pub fn set_halves(light: Option<String>, dark: Option<String>, cx: &mut gpui_kit::App) {
     let mut halves = serde_json::Map::new();
     for (key, owner) in [("light", light), ("dark", dark)] {
         if let Some(id) = owner {
@@ -219,85 +225,318 @@ fn set_halves(light: Option<String>, dark: Option<String>, cx: &mut gpui_kit::Ap
     crate::set_appearance(appearance, cx);
 }
 
-/// `ThemeLibraryCard` with `ThemePreviewCircles`: a light and a dark orb, ringed when that
-/// theme owns the appearance. The card uses the theme for both; an orb for one.
+/// `THEME_PREVIEW_RENDER_SPECS`, as centres of the accent and action glows, the accent's middle
+/// opacity and the colour the canvas is mixed with.
+type Glow = ((f32, f32), (f32, f32), f32, [f32; 3]);
+
+/// `ThemePreviewCircle` for a saved theme: its canvas with an accent and an action glow,
+/// blurred. The built-in themes ship as captures of the same drawing.
+pub(super) fn orb_image(
+    colors: &palette::Colors,
+    dark: bool,
+) -> std::sync::Arc<gpui_kit::RenderImage> {
+    type Cache = std::collections::HashMap<String, std::sync::Arc<gpui_kit::RenderImage>>;
+    thread_local! {
+        static ORBS: std::cell::RefCell<Cache> = std::cell::RefCell::default();
+    }
+    const SIDE: usize = 104;
+    let hex = |role: &str| palette::to_hex(palette::color(colors, role)).unwrap_or_default();
+    let (canvas, accent, action) = (hex("canvas"), hex("accent"), hex("messageAction"));
+    let key = format!("{dark}{canvas}{accent}{action}");
+    if let Some(image) = ORBS.with_borrow(|orbs| orbs.get(&key).cloned()) {
+        return image;
+    }
+    let lab = |hex: &str| palette::oklab(hex);
+    let (accent_at, action_at, middle, target): Glow = if dark {
+        ((0.28, 0.78), (0.82, 0.18), 0.62, lab("#09090b"))
+    } else {
+        ((0.72, 0.22), (0.18, 0.82), 0.72, lab("#ffffff"))
+    };
+    let mix = |a: [f32; 3], b: [f32; 3], t: f32| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t);
+    let base = mix(target, lab(&canvas), 0.8);
+    let (accent, action) = (lab(&accent), lab(&action));
+    // `circle at x y`: the radius reaches the farthest corner.
+    let reach = |(x, y): (f32, f32)| x.max(1. - x).hypot(y.max(1. - y));
+    let glow = |x: f32, y: f32| {
+        let away = |at: (f32, f32)| (x - at.0).hypot(y - at.1) / reach(at);
+        let near = away(action_at);
+        let color = mix(base, action, 0.45 * (1. - near / 0.55).max(0.));
+        let near = away(accent_at);
+        let strength = if near < 0.28 {
+            1. - (1. - middle) * near / 0.28
+        } else {
+            middle * (1. - (near - 0.28) / 0.3).max(0.)
+        };
+        mix(color, accent, strength)
+    };
+    // The 1.1 scale spreads the drawing past the clip; the blur softens its own round edge.
+    let mut pixels = vec![[0_f32; 4]; SIDE * SIDE];
+    for (index, pixel) in pixels.iter_mut().enumerate() {
+        let part = |at: usize| ((at as f32 + 0.5) / SIDE as f32 - 0.5) / 1.1 + 0.5;
+        let (x, y) = (part(index % SIDE), part(index / SIDE));
+        if (x - 0.5).hypot(y - 0.5) <= 0.5 {
+            let [r, g, b] = palette::oklab_to_srgb(glow(x, y));
+            *pixel = [r, g, b, 1.];
+        }
+    }
+    let sigma = 3.3 * SIDE as f32 / 52.;
+    let kernel: Vec<f32> = (-20..=20)
+        .map(|at: i32| (-(at as f32).powi(2) / (2. * sigma * sigma)).exp())
+        .collect();
+    let total: f32 = kernel.iter().sum();
+    for horizontal in [true, false] {
+        let from = pixels.clone();
+        for (index, pixel) in pixels.iter_mut().enumerate() {
+            let (x, y) = ((index % SIDE) as i32, (index / SIDE) as i32);
+            let mut sum = [0_f32; 4];
+            for (offset, weight) in (-20..=20).zip(&kernel) {
+                let (x, y) = if horizontal {
+                    (x + offset, y)
+                } else {
+                    (x, y + offset)
+                };
+                let side = SIDE as i32;
+                if (0..side).contains(&x) && (0..side).contains(&y) {
+                    let at = from[(y * side + x) as usize];
+                    for (sum, channel) in sum.iter_mut().zip(at) {
+                        *sum += channel * weight / total;
+                    }
+                }
+            }
+            *pixel = sum;
+        }
+    }
+    let bytes = pixels
+        .iter()
+        .flat_map(|[r, g, b, a]| {
+            let straight = |channel: f32| (channel / a.max(1e-3) * 255.).round().clamp(0., 255.);
+            [
+                straight(*b) as u8,
+                straight(*g) as u8,
+                straight(*r) as u8,
+                (a * 255.).round() as u8,
+            ]
+        })
+        .collect();
+    let buffer = image::RgbaImage::from_raw(SIDE as u32, SIDE as u32, bytes).unwrap_or_default();
+    let image = std::sync::Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(buffer)]));
+    ORBS.with_borrow_mut(|orbs| orbs.insert(key, image.clone()));
+    image
+}
+
+/// A card's theme: T3 Code (`None`), a built-in one or a saved one.
+#[derive(Clone)]
+pub(super) struct Card {
+    pub id: Option<String>,
+    pub label: String,
+    pub saved: Option<Value>,
+}
+
+fn use_theme(card: &Card, cx: &mut gpui_kit::App) {
+    let id = card.id.clone();
+    let modes = card.saved.as_ref().map(palette::modes).unwrap_or_default();
+    match modes[..] {
+        [only] => assign(id, only, cx),
+        _ => set_halves(id.clone(), id, cx),
+    }
+}
+
+/// `assignHalf`: one appearance's owner.
+pub(super) fn assign(id: Option<String>, mode: Appearance, cx: &mut gpui_kit::App) {
+    let mut light = crate::theme_half(Appearance::Light, cx);
+    let mut dark = crate::theme_half(Appearance::Dark, cx);
+    match mode {
+        Appearance::Light => light = id,
+        Appearance::Dark => dark = id,
+    }
+    set_halves(light, dark, cx);
+}
+
+/// A card's Duplicate and, for a saved theme, Edit, Export and Remove. `collection` is the id of
+/// a card that shows several themes.
+pub(super) fn card_actions(
+    card: &Card,
+    collection: Option<String>,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> Div {
+    let slug = card.id.clone().unwrap_or_else(|| "t3-code".into());
+    let action = |name: &str, glyph: &'static str, label: &'static str, ink: Hsla| {
+        let hover = theme.accent;
+        div()
+            .id(SharedString::from(format!("theme-{name}-{slug}")))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(24.))
+            .rounded(px(6.))
+            .hover(move |style| style.bg(hover))
+            .tooltip(crate::ui::tip(label))
+            .child(crate::ui::icon(glyph, px(14.), ink))
+    };
+    let duplicate = Session {
+        editing: None,
+        seed: card.id.clone(),
+        name: Some(format!("{} copy", card.label)),
+    };
+    let mut actions = div().flex().flex_none().items_center().gap_1().child(
+        action("copy", "copy", "Duplicate theme", theme.muted_foreground).on_click(cx.listener(
+            move |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.emit(SettingsEvent::EditTheme(duplicate.clone()));
+            },
+        )),
+    );
+    if let (Some(saved), Some(id)) = (card.saved.clone(), card.id.clone()) {
+        let edit = Session {
+            editing: Some(id.clone()),
+            ..Session::default()
+        };
+        let title = format!("Remove “{}”?", card.label);
+        actions = actions
+            .child(
+                action("edit", "pen-line", "Edit theme", theme.muted_foreground).on_click(
+                    cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(SettingsEvent::EditTheme(edit.clone()));
+                    }),
+                ),
+            )
+            .child(
+                action(
+                    "export",
+                    "upload",
+                    "Export theme file",
+                    theme.muted_foreground,
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    export(&saved, cx);
+                })),
+            )
+            .child(
+                action(
+                    "remove",
+                    "trash-2",
+                    if collection.is_some() {
+                        "Remove themes"
+                    } else {
+                        "Remove theme"
+                    },
+                    theme.muted_foreground,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(collection) = &collection {
+                        super::theme_collection::ask(this, collection, cx);
+                        return;
+                    }
+                    let id = id.clone();
+                    cx.emit(SettingsEvent::Confirm {
+                        title: title.clone().into(),
+                        description: "You can bring it back anytime by importing its JSON file."
+                            .into(),
+                        action: ConfirmAction::Run(std::rc::Rc::new(move |_, cx| {
+                            remove(&id, cx);
+                        })),
+                    });
+                })),
+            );
+    }
+    actions
+}
+
+/// `ThemeLibraryCard` with `ThemePreviewCircles`: an orb per appearance, ringed when that theme
+/// owns it. The card uses the theme for both; an orb for one.
 fn theme_card(
-    id: Option<&'static str>,
-    label: &'static str,
+    card: Card,
     owners: &[Option<String>; 2],
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
-    let slug = id.unwrap_or("t3-code");
-    let orb = |mode: usize, cx: &mut Context<SettingsView>| {
-        let (key, icon_name) = if mode == 0 {
-            ("light", "sun")
-        } else {
-            ("dark", "moon")
-        };
-        let picked = owners[mode].as_deref() == id;
-        let others = owners.clone();
-        div()
-            .id(SharedString::from(format!("theme-orb-{slug}-{key}")))
-            .relative()
-            .size(px(68.))
-            .flex_none()
-            .cursor_pointer()
-            .on_click(cx.listener(move |_, _, _, cx| {
-                cx.stop_propagation();
-                let mut next = others.clone();
-                next[mode] = id.map(str::to_owned);
-                let [light, dark] = next;
-                set_halves(light, dark, cx);
-            }))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(5.))
-                    .top(px(5.))
-                    .size(px(57.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(theme.background)
-                    .overflow_hidden()
-                    .child(
-                        gpui_kit::img(SharedString::from(format!(
-                            "images/theme-orb-{slug}-{key}.png"
-                        )))
-                        .size_full()
-                        .rounded_full(),
-                    ),
-            )
-            .when(picked, |orb| {
-                orb.child(
-                    div()
-                        .absolute()
-                        .left(px(1.))
-                        .top(px(1.))
-                        .size(px(65.))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(theme.ring),
-                )
+    let slug = card.id.clone().unwrap_or_else(|| "t3-code".into());
+    let modes = match &card.saved {
+        Some(saved) => palette::modes(saved),
+        None => vec![Appearance::Light, Appearance::Dark],
+    };
+    let orbs: Vec<_> = modes
+        .into_iter()
+        .map(|mode| {
+            let dark = mode == Appearance::Dark;
+            let (key, icon_name) = if dark {
+                ("dark", "moon")
+            } else {
+                ("light", "sun")
+            };
+            let picked = owners[usize::from(dark)] == card.id;
+            let id = card.id.clone();
+            let drawing = match &card.saved {
+                Some(saved) => gpui_kit::img(orb_image(
+                    &palette::colors_for(saved, mode).unwrap_or_default(),
+                    dark,
+                )),
+                None => gpui_kit::img(SharedString::from(format!(
+                    "images/theme-orb-{slug}-{key}.png"
+                ))),
+            };
+            div()
+                .id(SharedString::from(format!("theme-orb-{slug}-{key}")))
+                .relative()
+                .size(px(68.))
+                .flex_none()
+                .cursor_pointer()
+                .tooltip(crate::ui::tip(if dark {
+                    "Use for dark mode only"
+                } else {
+                    "Use for light mode only"
+                }))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    assign(id.clone(), mode, cx);
+                }))
                 .child(
                     div()
                         .absolute()
-                        .right(px(2.))
-                        .bottom(px(2.))
-                        .size(px(20.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
+                        .left(px(5.))
+                        .top(px(5.))
+                        .size(px(57.))
                         .rounded_full()
-                        .border_1()
-                        .border_color(widgets::fade(theme.border, 0.7))
-                        .bg(theme.background)
-                        .child(crate::ui::icon(icon_name, px(12.), theme.foreground)),
+                        .border_2()
+                        .border_color(theme.background)
+                        .overflow_hidden()
+                        .child(drawing.size_full().rounded_full()),
                 )
-            })
-    };
-    let light = orb(0, cx);
-    let dark = orb(1, cx);
+                .when(picked, |orb| {
+                    orb.child(
+                        div()
+                            .absolute()
+                            .left(px(1.))
+                            .top(px(1.))
+                            .size(px(65.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(theme.ring),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(2.))
+                            .bottom(px(2.))
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(widgets::fade(theme.border, 0.7))
+                            .bg(theme.background)
+                            .child(crate::ui::icon(icon_name, px(12.), theme.foreground)),
+                    )
+                })
+        })
+        .collect();
+    let actions = card_actions(&card, None, theme, cx);
+    let used = card.clone();
     div()
         .id(SharedString::from(format!("theme-card-{slug}")))
         .flex()
@@ -310,36 +549,68 @@ fn theme_card(
         .border_color(widgets::fade(theme.border, 0.7))
         .bg(theme.card.opacity(0.6))
         .cursor_pointer()
-        .on_click(cx.listener(move |_, _, _, cx| {
-            set_halves(id.map(str::to_owned), id.map(str::to_owned), cx);
-        }))
+        .on_click(cx.listener(move |_, _, _, cx| use_theme(&used, cx)))
         .child(
             div()
                 .flex()
                 .justify_center()
                 .gap(px(10.))
                 .pt(px(12.))
-                .child(light)
-                .child(dark),
+                .children(orbs),
         )
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .px(px(12.))
-                .pt(px(9.))
+                .gap_2()
+                .pl(px(12.))
+                .pr(px(7.))
+                .pt(px(7.))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_sm()
                         .line_height(px(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child(label),
+                        .child(card.label),
                 )
-                .child(crate::ui::icon("copy", px(14.), theme.foreground).opacity(0.64)),
+                .child(actions),
         )
         .into_any_element()
+}
+
+/// `downloadThemeFile`, through the system's Save dialog.
+fn export(theme: &Value, cx: &mut Context<SettingsView>) {
+    let name = format!("{}.json", theme["id"].as_str().unwrap_or("theme"));
+    let contents = palette::file(theme);
+    let downloads = std::env::var_os("HOME")
+        .map(|home| std::path::PathBuf::from(home).join("Downloads"))
+        .unwrap_or_default();
+    let chosen = cx.prompt_for_new_path(&downloads, Some(&name));
+    cx.spawn(async move |_, cx| {
+        if let Ok(Ok(Some(path))) = chosen.await {
+            let written = cx
+                .background_spawn(async move { std::fs::write(path, contents) })
+                .await;
+            if let Err(error) = written {
+                eprintln!("theme export failed: {error}");
+            }
+        }
+    })
+    .detach();
+}
+
+pub(super) fn remove(id: &str, cx: &mut Context<SettingsView>) {
+    let keep = |mode: Appearance, cx: &mut Context<SettingsView>| {
+        crate::theme_half(mode, cx).filter(|owner| owner != id)
+    };
+    let (light, dark) = (keep(Appearance::Light, cx), keep(Appearance::Dark, cx));
+    palette::remove(id, cx);
+    set_halves(light, dark, cx);
+    cx.notify();
 }
 
 /// The built-in themes after T3 Code, from `assets/settings/themes.json`.
@@ -572,7 +843,14 @@ pub fn render(
                                 true,
                                 theme,
                             )
-                            .opacity(0.64),
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                let shown = crate::ui::theme(cx).appearance;
+                                let seed = crate::theme_half(shown, cx);
+                                cx.emit(SettingsEvent::EditTheme(Session {
+                                    seed,
+                                    ..Session::default()
+                                }));
+                            })),
                         )
                         .child(
                             widgets::outline_button(
@@ -582,25 +860,67 @@ pub fn render(
                                 true,
                                 theme,
                             )
-                            .opacity(0.64),
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(SettingsEvent::AddTheme);
+                            })),
                         ),
                 ),
         )
         .child({
             let owners = [
-                crate::theme_half(crate::theme::Appearance::Light, cx),
-                crate::theme_half(crate::theme::Appearance::Dark, cx),
+                crate::theme_half(Appearance::Light, cx),
+                crate::theme_half(Appearance::Dark, cx),
             ];
-            let mut cards = vec![theme_card(None, "T3 Code", &owners, theme, cx)];
+            let named = |id: Option<&str>, label: &str, saved: Option<Value>| Card {
+                id: id.map(str::to_owned),
+                label: label.to_owned(),
+                saved,
+            };
+            let mut library = vec![named(None, "T3 Code", None)];
             for (id, label) in maintainer_themes() {
-                cards.push(theme_card(Some(id), label, &owners, theme, cx));
+                library.push(named(Some(id), label, None));
+            }
+            let mut collections: Vec<Vec<Card>> = Vec::new();
+            for saved in palette::custom(cx) {
+                let text = |key: &str| saved[key].as_str().unwrap_or_default().to_owned();
+                let card = named(Some(&text("id")), &text("label"), Some(saved.clone()));
+                let group = &saved["collection"]["id"];
+                let same = |themes: &&mut Vec<Card>| {
+                    group.is_string()
+                        && themes[0]
+                            .saved
+                            .as_ref()
+                            .is_some_and(|first| &first["collection"]["id"] == group)
+                };
+                match collections.iter_mut().find(same) {
+                    Some(themes) => themes.push(card),
+                    None => collections.push(vec![card]),
+                }
+            }
+            let mut cards: Vec<_> = library
+                .into_iter()
+                .map(|card| theme_card(card, &owners, theme, cx))
+                .collect();
+            for mut themes in collections {
+                cards.push(if themes.len() == 1 {
+                    theme_card(themes.remove(0), &owners, theme, cx)
+                } else {
+                    super::theme_collection::card(view, &themes, &owners, theme, cx)
+                });
             }
             // `repeat(auto-fit, minmax(16rem, 1fr))`: three to a row in the settings pane.
             let mut rows = div().flex().flex_col().gap_2();
             let mut cards = cards.into_iter().peekable();
             while cards.peek().is_some() {
                 let row: Vec<_> = cards.by_ref().take(3).collect();
-                rows = rows.child(div().flex().gap_2().children(row));
+                let blanks = 3 - row.len();
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .children(row)
+                        .children((0..blanks).map(|_| div().flex_1().min_w_0())),
+                );
             }
             rows
         })

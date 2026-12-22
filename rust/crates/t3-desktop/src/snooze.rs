@@ -37,6 +37,9 @@ pub fn effective(thread: &ThreadShell, now_ms: i64) -> bool {
             _ => return false,
         }
     }
+    if t3_client::store::guest_waiting(thread) {
+        return false;
+    }
     if matches!(thread.status, ThreadStatus::Failed) {
         let failed = field(thread, "latestRunCompletedAt")
             .and_then(time::parse_iso_ms)
@@ -58,10 +61,12 @@ pub fn can_snooze(thread: &ThreadShell) -> bool {
     {
         return false;
     }
-    !matches!(
-        thread.status,
-        ThreadStatus::Preparing | ThreadStatus::Queued | ThreadStatus::Starting
-    )
+    // A waiting guest message would wake it at once.
+    !t3_client::store::guest_waiting(thread)
+        && !matches!(
+            thread.status,
+            ThreadStatus::Preparing | ThreadStatus::Queued | ThreadStatus::Starting
+        )
 }
 
 /// `snoozeWakeLabel`: "∞", "now", "45m", "3h", "2d".

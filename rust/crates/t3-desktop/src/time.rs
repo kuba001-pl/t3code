@@ -116,7 +116,7 @@ pub fn format_duration(seconds: f64) -> String {
             format!("{tenths:.1}s")
         };
     }
-    if seconds < 60. {
+    if seconds < 59.5 {
         return format!("{}s", seconds.round() as i64);
     }
     let total = seconds.round() as i64;
@@ -128,7 +128,7 @@ pub fn format_duration(seconds: f64) -> String {
     if minutes > 0 {
         parts.push(format!("{minutes}m"));
     }
-    if secs > 0 {
+    if secs > 0 || minutes > 0 {
         parts.push(format!("{secs}s"));
     }
     parts.join(" ")

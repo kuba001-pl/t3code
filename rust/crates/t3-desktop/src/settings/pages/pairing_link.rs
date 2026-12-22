@@ -136,7 +136,7 @@ fn create(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
 }
 
 /// `Checkbox` (`size-4 rounded-[.25rem]`), checked with the primary fill.
-fn checkbox(checked: bool, disabled: bool, theme: &Theme) -> AnyElement {
+pub(super) fn checkbox(checked: bool, disabled: bool, theme: &Theme) -> AnyElement {
     let dark = theme.is_dark();
     div()
         .flex()

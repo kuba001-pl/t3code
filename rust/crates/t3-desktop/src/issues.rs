@@ -3649,15 +3649,20 @@ impl IssuesView {
                 .shadow(field_shadow(self.draft_focused, theme))
                 .text_sm()
                 .line_height(px(20.))
-                .child(
+                .child(crate::ui::resizable("issue-body-resize", (128., 254.), {
+                    let field = self.body_draft.clone();
                     // Small sizing pads the editor 8px by 2px; with 3px more it is the web's
                     // `px-[11px] py-[5px]`.
-                    Textarea::new(&self.body_draft)
-                        .appearance(false)
-                        .small()
-                        .px(px(3.))
-                        .py(px(3.)),
-                )
+                    move |height| {
+                        Textarea::new(&field)
+                            .appearance(false)
+                            .small()
+                            .px(px(3.))
+                            .py(px(3.))
+                            .when_some(height, Textarea::h)
+                            .into_any_element()
+                    }
+                }))
                 .into_any_element()
         };
         let cancel = {
@@ -4273,9 +4278,8 @@ impl IssuesView {
     }
 }
 
-/// `Empty` with an icon `EmptyMedia` (`ui/empty.tsx`): centred in the space left, a 36px tile
-/// with the issue glyph, a `text-xl` title, the description and the action. The tile's two tilted
-/// copies behind it are not drawn.
+/// `Empty` with an icon `EmptyMedia` (`ui/empty.tsx`): centred in the space left, the icon
+/// card, a `text-xl` title, the description and the action.
 fn page_empty(
     title: &'static str,
     description: Option<&'static str>,
@@ -4291,20 +4295,7 @@ fn page_empty(
         .gap_6()
         .p_12()
         .text_center()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .mb_6()
-                .size(px(36.))
-                .rounded(RADIUS)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.card)
-                .shadow(shadow_xs(theme))
-                .child(icon("circle-dot", px(18.), theme.foreground)),
-        )
+        .child(crate::ui::empty_media("circle-dot", theme))
         .child(
             div()
                 .flex()

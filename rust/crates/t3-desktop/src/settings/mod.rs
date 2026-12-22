@@ -1,7 +1,10 @@
 //! Settings (`routes/_chat.settings*.tsx`): the `AppRouteModal` over the app, its section
 //! navigation with search (`SettingsSidebarNav`), the breadcrumb header and the pages.
 
-mod pages;
+pub mod pages;
+pub use pages::appearance::set_halves;
+pub use pages::color_picker::{hex_to_hsv, hsv_to_hex};
+pub use pages::diagnostics::{bytes as bytes_text, tracked};
 pub use pages::scheduled_automation;
 pub mod store;
 pub mod widgets;
@@ -401,6 +404,9 @@ pub enum SettingsEvent {
         description: SharedString,
         action: ConfirmAction,
     },
+    /// Opens the theme editor over the app.
+    EditTheme(crate::theme_editor::Session),
+    AddTheme,
 }
 
 /// A deferred settings action, such as a confirmed step or a menu item.
@@ -1226,11 +1232,10 @@ impl SettingsView {
                     cx: &mut Context<Self>| {
             let menu_id = SharedString::from(id);
             let open = this.open_menu.as_ref() == Some(&menu_id);
-            // `[&_svg]:-mx-0.5` on a `size-3.5` icon, 6px before the label.
+            // `[&_svg]:-mx-0.5` on a `size-3.5` icon.
             let leading = leading.map(|name| {
-                icon(name, px(14.), theme.foreground)
+                icon(name, px(14.), theme.muted_foreground)
                     .ml(px(-2.))
-                    .mr(px(-2.))
                     .into_any_element()
             });
             let trigger =

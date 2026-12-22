@@ -2,6 +2,7 @@
   "appearance": "dark",
   "name": "t3-dark",
   "style": {
+    "editor.active_line.background": "#1a232e",
     "syntax": {
       "attribute": {
         "color": "#60d199"

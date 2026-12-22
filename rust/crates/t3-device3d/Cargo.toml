@@ -1,0 +1,20 @@
+[package]
+name = "t3-device3d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The Device panel's 3D phone (`phoneViewer.ts` and friends in client-runtime): GLB models, the
+# generated phone, the pose springs and a software renderer. GPUI has no 3D pipeline, so frames
+# are rasterized here and handed to the panel as images, only when something changed.
+
+[dependencies]
+# GLB textures are WebP (`EXT_texture_webp`).
+image = { version = "0.25", default-features = false, features = ["webp", "png"] }
+rayon = "1.12"
+serde_json.workspace = true
+
+[lints]
+workspace = true

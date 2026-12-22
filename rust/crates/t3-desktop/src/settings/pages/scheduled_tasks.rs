@@ -345,7 +345,7 @@ fn template_tile(
                     24.,
                     theme,
                 )
-                .child(icon("arrow-right", px(14.), theme.foreground))
+                .child(icon("arrow-right", px(14.), theme.muted_foreground))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     super::scheduled_editor::open(this, None, Some(index), cx);
                 })),
@@ -614,8 +614,8 @@ fn task_row(
         "Not scheduled".into()
     };
     let last = task["lastRunStatus"].as_str().unwrap_or("never");
-    let success: Hsla = rgb(0x10b981).into();
-    let info: Hsla = rgb(0x3b82f6).into();
+    let success: Hsla = rgb(0x00_bc_7d).into();
+    let info: Hsla = rgb(0x2b_7f_ff).into();
     let tint = if theme.is_dark() { 0.16 } else { 0.08 };
     let status_badge = match last {
         "failed" => Some((

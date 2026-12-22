@@ -19,6 +19,7 @@ use gpui_kit::{
 };
 use serde_json::{Map, Value, json};
 use t3_client::StreamEvent;
+use t3_client::t3_protocol::commands::WorkspaceStrategy;
 use t3_client::t3_protocol::common::ThreadId;
 
 use super::connection::{self, TerminalKey};
@@ -572,10 +573,7 @@ impl TerminalDrawer {
     }
 
     fn thread_id(&self, cx: &App) -> Option<ThreadId> {
-        match &self.session.read(cx).selection {
-            Selection::Thread(id) => Some(id.clone()),
-            _ => None,
-        }
+        self.session.read(cx).surface_thread_id()
     }
 
     pub fn is_open(&self, cx: &App) -> bool {
@@ -792,8 +790,20 @@ impl TerminalDrawer {
         let session = self.session.read(cx);
         let thread_id = self.thread_id(cx)?;
         let shell = session.shell.threads.get(&thread_id);
-        let worktree = shell.and_then(|thread| thread.worktree_path.clone());
-        let project_root = shell.and_then(|thread| session.project_root(&thread.project_id));
+        let (worktree, project) = match (shell, &session.selection) {
+            (Some(thread), _) => (thread.worktree_path.clone(), Some(&thread.project_id)),
+            (None, Selection::Draft(project)) => (
+                match &session.draft_workspace {
+                    WorkspaceStrategy::ExistingWorktree { worktree_path, .. } => {
+                        Some(worktree_path.clone())
+                    }
+                    _ => None,
+                },
+                Some(project),
+            ),
+            _ => (None, None),
+        };
+        let project_root = project.and_then(|project| session.project_root(project));
         let cwd = worktree.clone().or(project_root)?;
         Some((cwd, worktree))
     }

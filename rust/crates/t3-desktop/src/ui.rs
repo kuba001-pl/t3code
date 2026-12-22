@@ -25,6 +25,8 @@ pub fn icon(name: &str, size: Pixels, color: Hsla) -> Svg {
 pub enum ButtonKind {
     /// `bg-primary`.
     Primary,
+    /// `bg-primary` with `disabled:opacity-64`.
+    PrimaryDisabled,
     /// `variant="outline"`.
     Outline,
 }
@@ -36,6 +38,21 @@ pub fn button(
     kind: ButtonKind,
     theme: &Theme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    icon_button(id, None, label, kind, theme)
+}
+
+/// `button` with a 16px glyph before its label.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    glyph: Option<&'static str>,
+    label: impl Into<SharedString>,
+    kind: ButtonKind,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let ink = match kind {
+        ButtonKind::Primary | ButtonKind::PrimaryDisabled => theme.primary_foreground,
+        ButtonKind::Outline => theme.muted_foreground,
+    };
     let base = div()
         .id(id)
         .flex()
@@ -44,11 +61,12 @@ pub fn button(
         .justify_center()
         .gap_1p5()
         .h(px(28.))
-        .px(px(12.))
+        .px(px(if kind == ButtonKind::Outline { 9. } else { 10. }))
         .rounded(RADIUS)
         .text_sm()
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .cursor_pointer()
+        .children(glyph.map(|glyph| icon(glyph, px(16.), ink)))
         .child(label.into());
     match kind {
         ButtonKind::Primary => {
@@ -57,11 +75,25 @@ pub fn button(
                 .text_color(theme.primary_foreground)
                 .hover(move |style| style.bg(hover))
         }
+        // CSS `opacity-64` fades the button as one picture; GPUI's `opacity` fades fill and label
+        // apart, which leaves the label brighter, so the mix is explicit.
+        ButtonKind::PrimaryDisabled => base
+            .bg(theme.background.blend(theme.primary.opacity(0.64)))
+            .text_color(
+                theme
+                    .background
+                    .blend(theme.primary_foreground.opacity(0.64)),
+            )
+            .cursor_default(),
         ButtonKind::Outline => {
-            let hover = theme.accent;
+            let hover = if theme.is_dark() {
+                theme.input.opacity(0.64)
+            } else {
+                theme.accent
+            };
             base.border_1()
                 .border_color(theme.input)
-                .bg(theme.background)
+                .bg(crate::settings::widgets::outline_bg(theme))
                 .text_color(theme.foreground)
                 .hover(move |style| style.bg(hover))
         }
@@ -93,6 +125,7 @@ pub fn indicator_style(
             "message-circle-question",
             theme.question_foreground,
         ),
+        ThreadIndicator::Request => ("Request", "user-round", crate::guest_share::ink(theme)),
         ThreadIndicator::Preparing => ("Setting up", "circle-dashed", theme.info_foreground),
         ThreadIndicator::Working => ("Working", "circle-dashed", theme.info_foreground),
         ThreadIndicator::Failed => ("Failed", "circle-alert", theme.error_foreground),
@@ -468,4 +501,208 @@ mod middle_truncate_tests {
             ))
         );
     }
+}
+
+/// A textarea's height once its corner was dragged (`textarea { resize: vertical }`).
+#[derive(Default)]
+struct ResizeState {
+    height: Option<f32>,
+    /// The pointer's y and the field's height when the drag began.
+    drag: Option<(f32, f32)>,
+    measured: std::rc::Rc<std::cell::Cell<f32>>,
+}
+
+const GRIP: Pixels = px(15.);
+
+/// The web's `Textarea` placeholder: half the ink, over an empty field (the input component's own
+/// placeholder color is app-wide). Goes in a `relative` parent, `left`/`top` inside its border.
+pub fn textarea_hint(text: &'static str, left: f32, top: f32, theme: &Theme) -> gpui_kit::Div {
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .right(px(left))
+        .truncate()
+        .text_color(theme.foreground.opacity(0.5))
+        .child(text)
+}
+
+/// A textarea with the browser's resize grip. `field` lays the textarea out at the height it is
+/// given, or at its content's height until the grip is dragged.
+pub fn resizable(
+    id: &'static str,
+    limits: (f32, f32),
+    field: impl FnOnce(Option<Pixels>) -> gpui_kit::AnyElement + 'static,
+) -> Resizable {
+    Resizable {
+        id,
+        limits,
+        field: Box::new(field),
+    }
+}
+
+type SizedField = Box<dyn FnOnce(Option<Pixels>) -> gpui_kit::AnyElement>;
+
+#[derive(gpui_kit::IntoElement)]
+pub struct Resizable {
+    id: &'static str,
+    limits: (f32, f32),
+    field: SizedField,
+}
+
+impl gpui_kit::RenderOnce for Resizable {
+    fn render(self, window: &mut gpui_kit::Window, cx: &mut App) -> impl gpui_kit::IntoElement {
+        let Self {
+            id,
+            limits: (min, max),
+            field,
+        } = self;
+        use gpui_kit::{InteractiveElement as _, MouseButton, MouseMoveEvent, MouseUpEvent};
+        let state = window.use_keyed_state(id, cx, |_, _| ResizeState::default());
+        let (height, dragging, measured) = {
+            let state = state.read(cx);
+            (state.height, state.drag.is_some(), state.measured.clone())
+        };
+        let follow = state.clone();
+        div()
+            .relative()
+            .child(field(height.map(px)))
+            .child(
+                gpui_kit::canvas(
+                    move |bounds, _, _| measured.set(bounds.size.height.into()),
+                    move |_, (), window, _| {
+                        if !dragging {
+                            return;
+                        }
+                        let moved = follow.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase.capture() {
+                                moved.update(cx, |state, cx| {
+                                    if event.pressed_button != Some(MouseButton::Left) {
+                                        state.drag = None;
+                                    } else if let Some((from, start)) = state.drag {
+                                        let height = start + f32::from(event.position.y) - from;
+                                        state.height = Some(height.clamp(min, max));
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        });
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase.capture() {
+                                follow.update(cx, |state, cx| {
+                                    state.drag = None;
+                                    cx.notify();
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .size(GRIP)
+                    .cursor(gpui_kit::CursorStyle::ResizeUpDown)
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                        cx.stop_propagation();
+                        state.update(cx, |state, cx| {
+                            state.drag = Some((event.position.y.into(), state.measured.get()));
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        gpui_kit::canvas(
+                            |_, _, _| {},
+                            |bounds, (), window, _| {
+                                // Two diagonals, each with a light edge, as Chromium draws them.
+                                let at =
+                                    |x: f32, y: f32| bounds.origin + gpui_kit::point(px(x), px(y));
+                                for (color, shift) in
+                                    [(gpui_kit::black(), 0.), (gpui_kit::white(), 1.)]
+                                {
+                                    for start in [7.5, 11.25] {
+                                        let mut path = gpui_kit::PathBuilder::stroke(px(1.));
+                                        path.move_to(at(start + shift, 14.));
+                                        path.line_to(at(14., start + shift));
+                                        if let Ok(path) = path.build() {
+                                            window.paint_path(path, color.opacity(0.6));
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+    }
+}
+
+/// `EmptyMedia variant="icon"`: a 36px card with the glyph over two smaller tilted copies.
+pub fn empty_media(glyph: &str, theme: &Theme) -> gpui_kit::Div {
+    const SIZE: f32 = 36.;
+    const CORNER: f32 = 6.;
+    let (fill, line) = (theme.card, theme.border);
+    let copies = gpui_kit::canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            // `scale-84 ∓rotate-10 ∓translate-x-0.5` about the bottom corner, one pixel up.
+            for side in [-1_f32, 1.] {
+                let pivot = (if side < 0. { 0. } else { SIZE }, SIZE);
+                let (sin, cos) = (side * 10_f32).to_radians().sin_cos();
+                let at = |x: f32, y: f32| {
+                    let (x, y) = ((x - pivot.0) * 0.84, (y - pivot.1) * 0.84);
+                    bounds.origin
+                        + gpui_kit::point(
+                            px(pivot.0 + side * 2. + x * cos - y * sin),
+                            px(pivot.1 - 1. + x * sin + y * cos),
+                        )
+                };
+                let (near, far) = (0.5 + CORNER, SIZE - 0.5 - CORNER);
+                let mut outline = Vec::new();
+                for (cx, cy, from) in [
+                    (far, near, -90.),
+                    (far, far, 0.),
+                    (near, far, 90.),
+                    (near, near, 180.),
+                ] {
+                    for step in 0..=6_u8 {
+                        let angle = (from + f32::from(step) * 15_f32).to_radians();
+                        outline.push(at(cx + CORNER * angle.cos(), cy + CORNER * angle.sin()));
+                    }
+                }
+                for (builder, color) in [
+                    (gpui_kit::PathBuilder::fill(), fill),
+                    (gpui_kit::PathBuilder::stroke(px(0.84)), line),
+                ] {
+                    let mut path = builder;
+                    path.add_polygon(&outline, true);
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full();
+    div().relative().mb_6().size(px(SIZE)).child(copies).child(
+        div()
+            .relative()
+            .flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .rounded(px(CORNER + 2.))
+            .border_1()
+            .border_color(line)
+            .bg(fill)
+            .shadow(crate::settings::widgets::shadow_xs(theme))
+            .child(icon(glyph, px(18.), theme.foreground)),
+    )
 }

@@ -10,6 +10,7 @@ use gpui_kit::{
 
 use crate::assets::UI_FONT;
 use crate::composer::Composer;
+use crate::device_float::{DeviceFloat, InsetsChanged};
 use crate::palette::{Palette, PaletteEvent};
 use crate::right_panel::RightPanel;
 use crate::session::{Connection, Selection, Session};
@@ -42,6 +43,7 @@ pub struct Workspace {
     /// Below 768px the sidebar is a sheet over the page (`openMobile`), closed by navigation.
     sidebar_sheet: Option<SidebarSheet>,
     pub right_panel: Entity<RightPanel>,
+    device_float: Entity<DeviceFloat>,
     pub terminal: Entity<TerminalDrawer>,
     /// Driven by the debug automation hook.
     #[cfg_attr(not(automation), allow(dead_code))]
@@ -74,6 +76,13 @@ pub struct Workspace {
     pub issues: Option<Entity<crate::issues::IssuesView>>,
     /// The Pull requests page, likewise.
     pub pull_requests: Option<Entity<crate::pull_requests::PullRequestsView>>,
+    pub workflows: Option<Entity<crate::workflows::WorkflowsView>>,
+    pub theme_editor: Option<Entity<crate::theme_editor::ThemeEditor>>,
+    pub guest_share: Option<Entity<crate::guest_share::GuestShareDialog>>,
+    pub theme_add: Option<Entity<crate::theme_add::ThemeAdd>>,
+    pub device_setup: Option<Entity<crate::device_setup::DeviceSetup>>,
+    /// The sidebar was open when Workflows collapsed it.
+    sidebar_before_workflows: bool,
     /// The first-run Welcome page (`/welcome`), over the whole window while it shows.
     pub welcome: Entity<crate::welcome::WelcomeView>,
     pub welcome_open: bool,
@@ -116,6 +125,27 @@ impl Workspace {
             });
             cx.notify();
         })
+        .detach();
+        cx.subscribe_in(&right_panel, window, |this, _, event, window, cx| {
+            if matches!(event, crate::right_panel::RightPanelEvent::SetupDevices) {
+                this.open_device_setup(window, cx);
+            }
+        })
+        .detach();
+        let device_float = cx.new(|cx| DeviceFloat::new(session.clone(), right_panel.clone(), cx));
+        cx.subscribe(&device_float, |this, _, event: &InsetsChanged, cx| {
+            this.thread_view_entity
+                .update(cx, |view, cx| view.set_insets(event.0, cx));
+        })
+        .detach();
+        cx.subscribe(
+            &thread_view,
+            |this, view, _: &crate::thread_view::ComposerResized, cx| {
+                let height = view.read(cx).composer_height.get();
+                this.device_float
+                    .update(cx, |float, cx| float.set_composer_height(height, cx));
+            },
+        )
         .detach();
         let server_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:3773"));
@@ -281,6 +311,22 @@ impl Workspace {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &crate::session::RequestGuestShare, window, cx| {
+                this.open_guest_share(event.0.clone(), window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &crate::session::RequestDeleteThread, window, cx| {
+                this.confirm_delete_thread(event.0.clone(), window, cx);
+            },
+        )
+        .detach();
         let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
         let toasts = crate::toast::stack(cx);
         // `readInitialThreadSidebarWidth`: a stored width, at least 13rem.
@@ -305,6 +351,7 @@ impl Workspace {
             last_page: crate::session::Page::Chat,
             sidebar_sheet: None,
             right_panel,
+            device_float,
             terminal,
             branch_toolbar,
             confirm: None,
@@ -323,8 +370,14 @@ impl Workspace {
             custom_snooze: None,
             custom_snooze_return: None,
             _custom_snooze_events: None,
+            guest_share: None,
+            theme_add: None,
+            device_setup: None,
+            theme_editor: None,
             issues: None,
             pull_requests: None,
+            workflows: None,
+            sidebar_before_workflows: false,
             welcome,
             welcome_open: false,
             first_run_decided: false,
@@ -367,6 +420,160 @@ impl Workspace {
         cx.notify();
     }
 
+    /// `ThemeEditorHost`: the editor over the app, which wears its draft until it closes.
+    pub fn open_theme_editor(
+        &mut self,
+        session: crate::theme_editor::Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::theme_editor::{ThemeEditor, ThemeEditorEvent};
+        if self.theme_editor.is_some() {
+            crate::set_appearance_mode(crate::appearance_mode(cx), cx);
+        }
+        let restore = window.focused(cx);
+        let editor = cx.new(|cx| ThemeEditor::new(session, window, cx));
+        cx.subscribe_in(
+            &editor,
+            window,
+            move |this, _, event: &ThemeEditorEvent, window, cx| {
+                this.theme_editor = None;
+                if let ThemeEditorEvent::Saved { id, activate: true } = event {
+                    crate::settings::set_halves(Some(id.clone()), Some(id.clone()), cx);
+                }
+                crate::set_appearance_mode(crate::appearance_mode(cx), cx);
+                if let Some(handle) = &restore {
+                    window.focus(handle, cx);
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        self.theme_editor = Some(editor);
+        cx.notify();
+    }
+
+    /// Opens "Set up devices"; finishing it opens the Device panel.
+    pub fn open_device_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::device_setup::{DeviceSetup, DeviceSetupEvent};
+        use crate::right_panel::Surface;
+        if self.device_setup.is_some() {
+            return;
+        }
+        let restore = window.focused(cx);
+        let panel = self.right_panel.read(cx).device.clone();
+        let session = self.session.clone();
+        let dialog = cx.new(|cx| DeviceSetup::new(session, panel.clone(), window, cx));
+        cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| {
+            this.device_setup = None;
+            panel.update(cx, |panel, cx| panel.set_setup(false, cx));
+            this.right_panel.update(cx, |right, cx| match event {
+                DeviceSetupEvent::Complete => right.open(Surface::Device, cx),
+                // `onDismissSetup`: a surface that cannot show goes with the dialog.
+                DeviceSetupEvent::Close if right.device.read(cx).surface => {
+                    right.close_surface(Surface::Device, cx);
+                }
+                DeviceSetupEvent::Close => {}
+            });
+            if let Some(handle) = &restore {
+                window.focus(handle, cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        self.device_setup = Some(dialog);
+        cx.notify();
+    }
+
+    /// Opens "Add a theme".
+    pub fn open_theme_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::theme_add::{ThemeAdd, ThemeAddEvent};
+        let restore = window.focused(cx);
+        let dialog = cx.new(|cx| ThemeAdd::new(window, cx));
+        cx.subscribe_in(
+            &dialog,
+            window,
+            move |this, _, ThemeAddEvent::Close, window, cx| {
+                this.theme_add = None;
+                if let Some(handle) = &restore {
+                    window.focus(handle, cx);
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        self.theme_add = Some(dialog);
+        cx.notify();
+    }
+
+    fn confirm_delete_thread(
+        &mut self,
+        thread_id: t3_client::t3_protocol::common::ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self
+            .session
+            .read(cx)
+            .shell
+            .threads
+            .get(&thread_id)
+            .map(|thread| thread.title.clone())
+        else {
+            return;
+        };
+        if self.palette.is_some() {
+            self.close_palette(false, window, cx);
+        }
+        self.ask(
+            PendingConfirmArgs {
+                dialog: crate::dialog::Confirm {
+                    title: format!("Delete thread \"{title}\"?").into(),
+                    description: Some(
+                        "This permanently clears conversation history for this thread.".into(),
+                    ),
+                },
+                on_confirm: Box::new(move |this, _, cx| {
+                    let thread_id = thread_id.clone();
+                    this.session
+                        .update(cx, |session, cx| session.delete(thread_id, cx));
+                }),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Opens "Share with guest" for a thread.
+    pub fn open_guest_share(
+        &mut self,
+        thread_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::guest_share::{GuestShareDialog, GuestShareEvent};
+        if self.palette.is_some() {
+            self.close_palette(false, window, cx);
+        }
+        let restore = window.focused(cx);
+        let session = self.session.clone();
+        let dialog = cx.new(|cx| GuestShareDialog::new(session, thread_id, window, cx));
+        cx.subscribe_in(
+            &dialog,
+            window,
+            move |this, _, GuestShareEvent::Close, window, cx| {
+                this.guest_share = None;
+                if let Some(handle) = &restore {
+                    window.focus(handle, cx);
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        self.guest_share = Some(dialog);
+        cx.notify();
+    }
+
     pub fn close_custom_snooze(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._custom_snooze_events = None;
         if self.custom_snooze.take().is_some()
@@ -398,6 +605,10 @@ impl Workspace {
             window,
             |this, _, event: &SettingsEvent, window, cx| match event {
                 SettingsEvent::Close => this.close_settings(window, cx),
+                SettingsEvent::EditTheme(session) => {
+                    this.open_theme_editor(session.clone(), window, cx);
+                }
+                SettingsEvent::AddTheme => this.open_theme_add(window, cx),
                 SettingsEvent::OpenWelcome => {
                     this.close_settings(window, cx);
                     this.welcome_open = true;
@@ -514,28 +725,6 @@ impl Workspace {
                 PaletteEvent::OpenSettings(path) => {
                     this.close_palette(false, window, cx);
                     this.open_settings(path, window, cx);
-                }
-                PaletteEvent::ConfirmDelete { thread_id, title } => {
-                    this.close_palette(false, window, cx);
-                    let thread_id = thread_id.clone();
-                    this.ask(
-                        PendingConfirmArgs {
-                            dialog: crate::dialog::Confirm {
-                                title: format!("Delete thread \"{title}\"?").into(),
-                                description: Some(
-                                    "This permanently clears conversation history for this thread."
-                                        .into(),
-                                ),
-                            },
-                            on_confirm: Box::new(move |this, _, cx| {
-                                let thread_id = thread_id.clone();
-                                this.session
-                                    .update(cx, |session, cx| session.delete(thread_id, cx));
-                            }),
-                        },
-                        window,
-                        cx,
-                    );
                 }
             },
         ));
@@ -845,6 +1034,49 @@ impl Workspace {
     }
 
     /// Answers the pending confirmation: Confirm runs its action, Cancel just dismisses.
+    fn make_workflows(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::workflows::WorkflowsView> {
+        use crate::workflows::WorkflowsEvent;
+        let session = self.session.clone();
+        let view = cx.new(|cx| crate::workflows::WorkflowsView::new(session, cx));
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &WorkflowsEvent, window, cx| match event {
+                WorkflowsEvent::OpenSettings(path) => this.open_settings(path, window, cx),
+                WorkflowsEvent::Confirm {
+                    title,
+                    description,
+                    action,
+                } => {
+                    let action = action.clone();
+                    this.ask(
+                        PendingConfirmArgs {
+                            dialog: crate::dialog::Confirm {
+                                title: title.clone(),
+                                description: Some(description.clone()),
+                            },
+                            on_confirm: Box::new(move |this, window, cx| {
+                                if let Some(view) = this.workflows.clone() {
+                                    view.update(cx, |view, cx| {
+                                        view.confirmed(action.clone(), window, cx);
+                                    });
+                                }
+                            }),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            },
+        )
+        .detach();
+        view
+    }
+
     /// Opens a confirmation. Like `AlertDialog` with no `dialog-action` button, Cancel takes
     /// focus, so Enter cancels; Tab reaches Confirm.
     fn ask(&mut self, args: PendingConfirmArgs, window: &mut Window, cx: &mut Context<Self>) {
@@ -1107,7 +1339,21 @@ impl Render for Workspace {
             self.pull_requests =
                 Some(cx.new(|cx| crate::pull_requests::PullRequestsView::new(session, window, cx)));
         }
+        if page == crate::session::Page::Workflows && self.workflows.is_none() {
+            self.workflows = Some(self.make_workflows(window, cx));
+        }
         if page != self.last_page {
+            // Workflows takes the threads sidebar's width while it is open.
+            if page == crate::session::Page::Workflows {
+                self.sidebar_before_workflows = std::mem::take(&mut self.sidebar_open);
+                if let Some(view) = &self.workflows {
+                    view.update(cx, |view, _| view.opened());
+                }
+            } else if self.last_page == crate::session::Page::Workflows
+                && std::mem::take(&mut self.sidebar_before_workflows)
+            {
+                self.sidebar_open = true;
+            }
             self.last_page = page;
             self.close_sidebar_sheet(window, cx);
             if let (crate::session::Page::PullRequests, Some(view)) =
@@ -1129,9 +1375,20 @@ impl Render for Workspace {
                 });
             });
         }
+        if let Some(workflows) = self.workflows.clone()
+            && workflows.read(cx).sidebar_open != inline_sidebar
+        {
+            window.defer(cx, move |_, cx| {
+                workflows.update(cx, |view, cx| {
+                    view.sidebar_open = inline_sidebar;
+                    cx.notify();
+                });
+            });
+        }
         let issues: Option<AnyView> = match page {
             crate::session::Page::Issues => self.issues.clone().map(Into::into),
             crate::session::Page::PullRequests => self.pull_requests.clone().map(Into::into),
+            crate::session::Page::Workflows => self.workflows.clone().map(Into::into),
             crate::session::Page::Chat => None,
         };
         if window.focused(cx).is_none() {
@@ -1297,9 +1554,32 @@ impl Render for Workspace {
                                     .h_full()
                                     .min_w_0()
                                     .when(panel_open && panel_maximized, Styled::hidden)
-                                    .child(self.thread_view.clone().cached(
-                                        StyleRefinement::default().flex_1().min_h_0().w_full(),
-                                    ))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .child(
+                                                self.thread_view.clone().cached(
+                                                    StyleRefinement::default()
+                                                        .flex_1()
+                                                        .min_h_0()
+                                                        .w_full(),
+                                                ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top(crate::theme::TOPBAR_HEIGHT)
+                                                    .bottom_0()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .child(self.device_float.clone()),
+                                            ),
+                                    )
                                     .child(self.terminal.clone()),
                             )
                         })
@@ -1334,10 +1614,14 @@ impl Render for Workspace {
         }
         .children(self.settings_leaving.clone())
         .children(self.settings.clone())
+        .children(self.theme_editor.clone())
         .children(self.usage.clone())
         .children(self.palette_leaving.clone())
         .children(self.palette.clone())
         .children(self.custom_snooze.clone())
+        .children(self.guest_share.clone())
+        .children(self.theme_add.clone())
+        .children(self.device_setup.clone())
         .children(self.confirm_dialog(cx))
         .child(self.toasts.clone())
         // Painted last: closes the automation frame log's timing of this frame.

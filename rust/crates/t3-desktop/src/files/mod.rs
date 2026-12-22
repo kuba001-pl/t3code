@@ -9,6 +9,8 @@
 pub mod model;
 mod view;
 
+pub use view::{CODE_SIZE, CodeGutter, LINE_HEIGHT, parameter_color};
+
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;

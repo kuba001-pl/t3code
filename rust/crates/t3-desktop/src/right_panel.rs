@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 use serde_json::{Map, Value};
 
-use crate::device_panel::DevicePanel;
+use crate::device_panel::{Device, DevicePanel, DevicePanelEvent};
 use crate::diff::DiffPanel;
 use crate::files::{FilesEvent, FilesPanel, Target};
 use crate::pr_detail::{PrDetail, PrRef};
@@ -263,6 +263,35 @@ impl Focusable for RightPanel {
     }
 }
 
+/// What the panel asks of the chat beside it.
+pub enum RightPanelEvent {
+    /// Float a device over a thread's chat.
+    FloatDevice { thread: String, device: Device },
+    /// Open "Set up devices".
+    SetupDevices,
+}
+
+impl gpui_kit::EventEmitter<RightPanelEvent> for RightPanel {}
+
+impl PanelState {
+    /// Drops a tab; its neighbour becomes active, and the last one closes the panel
+    /// (`isOpen: surfaces.length > 0 && isOpen`).
+    fn remove(&mut self, surface: &Surface) {
+        let index = self.surfaces.iter().position(|s| s == surface);
+        self.surfaces.retain(|s| s != surface);
+        if self.active.as_ref() == Some(surface) {
+            self.active = index
+                .and_then(|index| {
+                    self.surfaces
+                        .get(index)
+                        .or_else(|| self.surfaces.get(index.saturating_sub(1)))
+                })
+                .cloned();
+        }
+        self.open = self.open && !self.surfaces.is_empty();
+    }
+}
+
 impl RightPanel {
     pub fn new(
         session: Entity<Session>,
@@ -283,24 +312,43 @@ impl RightPanel {
             FilesEvent::AddToChat(_) => {}
         })
         .detach();
-        // An agent opening a device in this thread shows its surface (`openDevice` automatic).
-        cx.observe(&device, |this, device, cx| {
-            let shown = this
-                .state(cx)
-                .is_some_and(|state| state.open && state.active == Some(Surface::Device));
-            if device.read(cx).surface
-                && !shown
-                && let Some(key) = this.thread_key(cx)
-            {
-                let state = this.threads.entry(key).or_default();
-                if !state.surfaces.contains(&Surface::Device) {
-                    state.surfaces.push(Surface::Device);
+        cx.subscribe(&device, |this, _, event: &DevicePanelEvent, cx| {
+            match event {
+                DevicePanelEvent::Float {
+                    thread,
+                    device,
+                    closes,
+                } => {
+                    cx.emit(RightPanelEvent::FloatDevice {
+                        thread: thread.clone(),
+                        device: device.clone(),
+                    });
+                    if !closes {
+                        return;
+                    }
+                    this.threads.entry(thread.clone()).or_default().open = false;
                 }
-                state.active = Some(Surface::Device);
-                state.open = true;
-                this.persist(cx);
-                this.sync(cx);
+                DevicePanelEvent::Reveal(thread) => {
+                    let state = this.threads.entry(thread.clone()).or_default();
+                    if !state.surfaces.contains(&Surface::Device) {
+                        state.surfaces.push(Surface::Device);
+                    }
+                    state.active = Some(Surface::Device);
+                    state.open = true;
+                }
+                DevicePanelEvent::NeedsSetup => {
+                    cx.emit(RightPanelEvent::SetupDevices);
+                    return;
+                }
+                DevicePanelEvent::Closed(thread) => {
+                    this.threads
+                        .entry(thread.clone())
+                        .or_default()
+                        .remove(&Surface::Device);
+                }
             }
+            this.persist(cx);
+            this.sync(cx);
         })
         .detach();
         cx.observe(&session, |this, _, cx| this.sync(cx)).detach();
@@ -352,10 +400,7 @@ impl RightPanel {
             return Some(panel.clone());
         }
         let reference = surface.pull_request_ref()?;
-        let thread_id = match &self.session.read(cx).selection {
-            Selection::Thread(id) => Some(id.clone()),
-            _ => None,
-        };
+        let thread_id = self.session.read(cx).surface_thread_id();
         let session = self.session.clone();
         let panel = cx.new(|cx| {
             let mut panel = PrDetail::new(session, reference, None, thread_id, window, cx);
@@ -441,13 +486,9 @@ impl RightPanel {
         }
     }
 
-    /// The thread whose panel shows: a thread, or a draft's project.
+    /// The thread whose panel shows: a thread, or the thread a draft becomes.
     fn thread_key(&self, cx: &App) -> Option<String> {
-        match &self.session.read(cx).selection {
-            Selection::Thread(id) => Some(id.clone()),
-            Selection::Draft(project) => Some(format!("draft:{project}")),
-            Selection::None => None,
-        }
+        self.session.read(cx).surface_thread_id()
     }
 
     fn state(&self, cx: &App) -> Option<&PanelState> {
@@ -511,12 +552,38 @@ impl RightPanel {
 
     /// `toggleVisibility`.
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
+        // `floatPanelSurfaceOnClose`: closing the panel on a device keeps it over the chat.
+        if self.showing_device(cx)
+            && crate::device_panel::auto_floats(cx)
+            && let Some((thread, device)) = self.device.read(cx).shown_device(cx)
+        {
+            cx.emit(RightPanelEvent::FloatDevice { thread, device });
+        }
         self.update_state(cx, |state| {
             state.open = !state.open;
             if state.open && state.active.is_none() {
                 state.active = state.surfaces.first().cloned();
             }
         });
+    }
+
+    fn showing_device(&self, cx: &App) -> bool {
+        self.state(cx)
+            .is_some_and(|state| state.open && state.active == Some(Surface::Device))
+    }
+
+    /// The device the open panel shows, which then does not float too.
+    pub fn docked_device(&self, cx: &App) -> Option<(String, String)> {
+        self.showing_device(cx)
+            .then(|| self.device.read(cx).shown_device(cx))
+            .flatten()
+            .map(|(thread, device)| (thread, device.id))
+    }
+
+    /// `openDevice`: a device's tab, brought forward.
+    pub fn open_device(&mut self, device: String, cx: &mut Context<Self>) {
+        self.device.update(cx, |panel, cx| panel.choose(device, cx));
+        self.open(Surface::Device, cx);
     }
 
     /// `rightPanel.toggleMaximized`.
@@ -654,6 +721,10 @@ impl RightPanel {
         match launch {
             Launch::Files => self.open(Surface::Files, cx),
             Launch::Diff => self.open(Surface::Diff, cx),
+            // `addDeviceSurface`.
+            Launch::Device if self.device.read(cx).needs_setup(cx) => {
+                cx.emit(RightPanelEvent::SetupDevices);
+            }
             Launch::Device => self.open(Surface::Device, cx),
             // `addTerminalSurface`: the drawer starts the shell and reports the new tab.
             Launch::Terminal => self
@@ -693,27 +764,11 @@ impl RightPanel {
         self.remove_surface(&surface, cx);
     }
 
-    /// Closing the last tab closes the panel (`isOpen: surfaces.length > 0 && isOpen`).
     fn remove_surface(&mut self, surface: &Surface, cx: &mut Context<Self>) {
         if let (Surface::PullRequest(id), Some(key)) = (surface, self.thread_key(cx)) {
             self.pull_requests.remove(&(key, id.clone()));
         }
-        let surface = surface.clone();
-        self.update_state(cx, |state| {
-            let index = state.surfaces.iter().position(|s| *s == surface);
-            state.surfaces.retain(|s| *s != surface);
-            if state.active.as_ref() == Some(&surface) {
-                state.active = index
-                    .and_then(|index| {
-                        state
-                            .surfaces
-                            .get(index)
-                            .or_else(|| state.surfaces.get(index.saturating_sub(1)))
-                    })
-                    .cloned();
-            }
-            state.open = state.open && !state.surfaces.is_empty();
-        });
+        self.update_state(cx, |state| state.remove(surface));
     }
 
     /// `rightPanel.close`: closes the active tab.
@@ -824,9 +879,7 @@ impl RightPanel {
 
     fn available(&self, action: &Action, cx: &App) -> bool {
         match action.surface {
-            Some(Launch::Device) => {
-                matches!(self.session.read(cx).selection, Selection::Thread(_))
-            }
+            Some(Launch::Device) => self.session.read(cx).surface_thread_id().is_some(),
             Some(Launch::Diff) => true,
             Some(Launch::Files) => self.files.read(cx).workspace(cx).is_some(),
             Some(Launch::Terminal) => self.terminal.read(cx).available(cx),
@@ -854,7 +907,7 @@ impl RightPanel {
                 (glyph, crate::files::model::name_of(path).to_owned().into())
             }
             Surface::Device => (
-                "smartphone",
+                self.device.read(cx).platform_icon(cx),
                 self.device
                     .read(cx)
                     .tab_title(cx)

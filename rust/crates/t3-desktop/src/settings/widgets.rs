@@ -352,6 +352,15 @@ pub fn field_bg(theme: &Theme) -> Hsla {
     }
 }
 
+/// An outline button's fill: `bg-popover`, or the field's tint in dark.
+pub fn outline_bg(theme: &Theme) -> Hsla {
+    if theme.is_dark() {
+        field_bg(theme)
+    } else {
+        theme.popover
+    }
+}
+
 /// `SelectTrigger size="sm"`: 28px, `px-2.5`, text-sm, a 14px chevron at 70% on the right.
 pub fn select_trigger(
     id: impl Into<ElementId>,
@@ -371,11 +380,11 @@ pub fn select_trigger(
         .flex_none()
         .items_center()
         .justify_between()
-        .gap_2()
+        .gap(px(4.))
         .w(px(width))
         .h(px(28.))
-        .pl(px(10.))
-        .pr(px(10.))
+        .pl(px(9.))
+        .pr(px(5.))
         .rounded(RADIUS)
         .border_1()
         .border_color(theme.input)
@@ -404,7 +413,7 @@ pub fn select_trigger(
                         .child(label.into()),
                 ),
         )
-        .child(icon("chevron-down", px(14.), fade(theme.foreground, 0.7)).flex_none())
+        .child(icon("chevron-down", px(14.), fade(theme.icon_muted, 0.7)).flex_none())
 }
 
 /// `Button variant="outline"` at a given size: `xs` 24px/12px text, `sm` 28px/14px.
@@ -418,7 +427,7 @@ pub fn outline_button(
     let icon_size = if small { 14. } else { 16. };
     outline_button_with(
         id,
-        icon_name.map(|name| icon(name, px(icon_size), theme.foreground).into_any_element()),
+        icon_name.map(|name| icon(name, px(icon_size), theme.muted_foreground).into_any_element()),
         label,
         small,
         theme,
@@ -438,7 +447,8 @@ pub fn outline_button_with(
     } else {
         theme.accent
     };
-    let (height, pad) = if small { (24., 8.) } else { (28., 10.) };
+    // The web's padding counts the border in: 8px and 10px to the edge.
+    let (height, pad) = if small { (24., 7.) } else { (28., 9.) };
     div()
         .id(id)
         .flex()
@@ -451,7 +461,7 @@ pub fn outline_button_with(
         .rounded(RADIUS)
         .border_1()
         .border_color(theme.input)
-        .bg(field_bg(theme))
+        .bg(outline_bg(theme))
         .shadow(shadow_xs(theme))
         .when(small, |button| button.text_xs().line_height(px(16.)))
         .when(!small, |button| button.text_sm().line_height(px(20.)))
@@ -494,7 +504,7 @@ pub fn ghost_button(
             icon(
                 name,
                 px(if square && height >= 28. { 16. } else { 14. }),
-                theme.foreground,
+                theme.muted_foreground,
             )
         }))
         .children(label)
@@ -665,6 +675,17 @@ pub fn field(theme: &Theme, width: Option<f32>) -> Div {
         .shadow(shadow_xs(theme))
         .text_sm()
         .text_color(theme.foreground)
+}
+
+/// `has-focus-visible:border-ring ring-[3px] ring-inset ring-ring/24` on a [`field`].
+pub fn focus_ring(field: Div, theme: &Theme) -> Div {
+    field.border_color(theme.ring).shadow(vec![BoxShadow {
+        color: theme.ring.opacity(0.24),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(4.),
+        inset: true,
+    }])
 }
 
 /// A scroll area inside the page scroller. GPUI scrolls every hovered scroll

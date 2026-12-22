@@ -39,8 +39,8 @@ pub fn render(
     let dark = theme.is_dark();
     let red = rgb(if dark { 0xfb_41_4a } else { 0xe7_00_0b }).into();
     let green = rgb(0x00_bc_7d).into();
-    let blue = rgb(if dark { 0x60_a5_fa } else { 0x25_63_eb }).into();
-    let orange = rgb(if dark { 0xfb_92_3c } else { 0xea_58_0c }).into();
+    let blue = rgb(if dark { 0x51_a2_ff } else { 0x15_5d_fc }).into();
+    let orange = rgb(if dark { 0xff_89_04 } else { 0xf5_49_00 }).into();
     let colors = Row::new(title("diff-color-scheme"))
         .description("Choose colors for additions and deletions, including change counts.")
         .reset(view.reset_for("diff-color-scheme", "diffColorScheme", theme, cx))
