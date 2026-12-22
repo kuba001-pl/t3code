@@ -1050,6 +1050,9 @@ pub(crate) async fn start_turn(
     if start.interaction_mode == "plan" {
         return Err(failed("Pi does not support dedicated Plan mode"));
     }
+    if start.recover {
+        start.provider_thread["nativeConversationHeadRef"] = Value::Null;
+    }
     let instance_id = start.instance_id().to_owned();
     let provider_session_id = str_field(&start.provider_thread, "providerSessionId")
         .map(str::to_owned)

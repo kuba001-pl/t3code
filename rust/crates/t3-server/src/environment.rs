@@ -161,8 +161,8 @@ fn machine_kind() -> Option<&'static str> {
 }
 
 /// Capabilities this server implements, in Node's order. Keep this list honest: each one changes
-/// client behavior. Left out because the feature is missing: hostPressure off Linux, providerWorkspaceSnapshotsOnDemand,
-/// modelCatalogRefresh, serverBrowser, voice, mcpHostedApproval.
+/// client behavior. Left out because the feature is missing: hostPressure off Linux, serverBrowser, voice,
+/// mcpHostedApproval.
 fn capabilities() -> Value {
     let mut capabilities = Map::new();
     for name in [
@@ -210,6 +210,8 @@ fn capabilities() -> Value {
         "threadForceStop",
         "environmentThemes",
         "usageLimitSources",
+        "providerWorkspaceSnapshotsOnDemand",
+        "modelCatalogRefresh",
         "usagePriceOverrides",
         "usageModelAliases",
         "threadPinning",

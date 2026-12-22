@@ -1595,6 +1595,16 @@ pub fn decide_message_dispatch(
         &scope_id,
     )
     .map_err(sql)?;
+    if let Some(scope) = scope.as_mut() {
+        // The thread may have moved since the scope was stored.
+        scope["cwd"] = match str_field(&thread, "worktreePath") {
+            Some(worktree) => json!(worktree),
+            None => json!(project_root(
+                connection,
+                str_field(&thread, "projectId").unwrap_or_default(),
+            )?),
+        };
+    }
     let mut fresh_detaches = (Vec::new(), Vec::new());
     if fresh {
         // `/clear`: a new native conversation on a new provider thread and session.

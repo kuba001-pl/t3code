@@ -12,6 +12,7 @@ use super::acp_adapter::AcpTurn;
 use super::acp_flavor::FlavorKind;
 use super::acp_tools::{self, Pace, ToolState};
 use super::codex_subagents::subagent_child_thread;
+use super::notification::Report;
 use crate::orchestration::delegation::subagent_thread_title;
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
@@ -237,6 +238,7 @@ pub fn update_of(flavor: FlavorKind, tool: &ToolState) -> Option<SubagentUpdate>
         FlavorKind::Fx => fx_update(tool),
         FlavorKind::Kiro => kiro_update(tool),
         FlavorKind::Devin => super::acp_devin::subagent_update(tool),
+        FlavorKind::Copilot => super::acp_copilot::subagent_update(tool),
         FlavorKind::Generic => None,
     }
 }
@@ -638,6 +640,48 @@ impl AcpTurn {
             }
         }
         events
+    }
+
+    /// Whether `session` is one of the turn's subagents.
+    pub fn runs_session(&self, session: &str) -> bool {
+        self.subagents.by_session.contains_key(session)
+    }
+
+    pub fn has_running_subagents(&self) -> bool {
+        let mut subagents = self.subagents.by_task.values();
+        subagents.any(|subagent| subagent.task["status"] == "running")
+    }
+
+    /// `finishSubagentFromNotice`: the agent says a subagent ended, apart from its tool call.
+    pub fn finish_subagent(
+        &mut self,
+        session: &str,
+        status: &'static str,
+        result: Option<String>,
+    ) -> Option<(Vec<Event>, Report)> {
+        let task_id = self.subagents.by_session.get(session)?.clone();
+        let subagent = self.subagents.by_task.get(&task_id)?;
+        if subagent.task["status"] != "running" {
+            return None;
+        }
+        let text = |key: &str| subagent.task[key].as_str().map(str::to_owned);
+        let report = Report {
+            kind: "subagent",
+            label: text("title").or_else(|| text("prompt")),
+            outcome: status,
+            child_thread_id: Some(subagent.child_thread_id.clone()),
+            exit_code: None,
+        };
+        let update = SubagentUpdate {
+            task_id,
+            child_session_id: Some(session.to_owned()),
+            prompt: text("prompt").unwrap_or_default(),
+            title: text("title"),
+            model: text("model"),
+            status,
+            result,
+        };
+        Some((self.emit_subagent(update, false), report))
     }
 
     pub fn has_subagents(&self) -> bool {

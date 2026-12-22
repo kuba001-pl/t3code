@@ -49,6 +49,14 @@ pub enum FlavorKind {
     Fx,
     Kiro,
     Devin,
+    Copilot,
+}
+
+impl FlavorKind {
+    /// The agents Node's registry adapter runs.
+    pub fn is_registry(self) -> bool {
+        matches!(self, Self::Generic | Self::Devin | Self::Copilot)
+    }
 }
 
 const COPILOT: &str = "github-copilot-cli";
@@ -72,6 +80,9 @@ fn registry_agent(config: &Value) -> String {
     match command_name(config).as_str() {
         "claude-agent-acp" => "claude-acp",
         "copilot" => COPILOT,
+        "omp" => "omp",
+        "opencode" | "opencode-v2" => "opencode",
+        "droid" | "factory-droid" => "factory-droid",
         "vibe" | "vibe-acp" | "mistral-vibe" | "mistral-vibe-acp" => "mistral-vibe",
         _ => "",
     }
@@ -184,15 +195,19 @@ impl Flavor {
                     )
                 })?;
                 let agent = registry_agent(config);
-                let devin = agent == "devin";
+                let kind = match agent.as_str() {
+                    "devin" => FlavorKind::Devin,
+                    COPILOT => FlavorKind::Copilot,
+                    _ => FlavorKind::Generic,
+                };
                 Ok(Flavor {
                     url_elicitation: true,
-                    client_capabilities_meta: devin.then(super::acp_devin::capabilities_meta),
-                    kind: if devin {
-                        FlavorKind::Devin
-                    } else {
-                        FlavorKind::Generic
+                    client_capabilities_meta: match kind {
+                        FlavorKind::Devin => Some(super::acp_devin::capabilities_meta()),
+                        FlavorKind::Copilot => Some(super::acp_copilot::capabilities_meta()),
+                        _ => None,
                     },
+                    kind,
                     tool_exposure: match agent.as_str() {
                         // Claude Code searches its tools itself; Copilot follows
                         // `tools/list_changed`.
@@ -883,8 +898,10 @@ impl Configurer<'_> {
         let applied = match flavor.kind {
             FlavorKind::Fx => self.apply_fx_model(flavor, model).await.map(|()| true),
             FlavorKind::Kiro => self.apply_kiro(selection).await.map(|()| true),
-            FlavorKind::Generic | FlavorKind::Devin if model.is_empty() => Ok(true),
-            FlavorKind::Generic | FlavorKind::Devin => {
+            FlavorKind::Generic | FlavorKind::Devin | FlavorKind::Copilot if model.is_empty() => {
+                Ok(true)
+            }
+            FlavorKind::Generic | FlavorKind::Devin | FlavorKind::Copilot => {
                 self.apply_catalog_model(flavor, model).await
             }
         };
@@ -923,7 +940,7 @@ impl Configurer<'_> {
                 &["mode"]
             }
             FlavorKind::Kiro => &["reasoningEffort", "mode"],
-            FlavorKind::Generic | FlavorKind::Devin => &[],
+            FlavorKind::Generic | FlavorKind::Devin | FlavorKind::Copilot => &[],
         };
         // The thread's other options the session offers (`configSelections`). No ported flavor
         // maps its native modes to runtime modes, so under an administrator's ceiling below

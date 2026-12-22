@@ -2,7 +2,7 @@
 //! streamed tool output, named plans, the agent's own compaction, notices, and the terminals an
 //! agent runs itself.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine;
 use serde_json::{Value, json};
@@ -26,6 +26,8 @@ const TERMINAL_TRIM_BYTES: usize = 256 * 1024;
 pub struct SessionWork {
     /// `nextElicitationOrdinal`.
     pub elicitations: usize,
+    /// The agent may report a finished compaction again (`completedCompactionIds`).
+    pub compacted: HashSet<String>,
     plans: HashMap<String, PlanState>,
     terminals: HashMap<String, AgentTerminal>,
     /// The terminals each tool call shows.

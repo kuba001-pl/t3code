@@ -93,7 +93,9 @@ fn update(update: &mut Value) {
 }
 
 fn is_notice(update: &Value) -> bool {
-    update["title"].as_str().is_some_and(|title| !title.is_empty())
+    update["title"]
+        .as_str()
+        .is_some_and(|title| !title.is_empty())
         && update["severity"].is_string()
         && matches!(
             update.get("description"),
@@ -351,12 +353,7 @@ impl Generation {
             let (prompt, accepted) = self
                 .prompts
                 .remove(params["sessionId"].as_str().unwrap_or_default())?;
-            let mut end = json!({"stopReason": "end_turn"});
-            for key in ["stopReason", "usage", "error", "_meta"] {
-                if let Some(value) = state.get(key).filter(|value| !value.is_null()) {
-                    end[key] = value.clone();
-                }
-            }
+            let end = end_of(state);
             if accepted {
                 return Some((prompt, end));
             }
@@ -368,6 +365,17 @@ impl Generation {
         }
         None
     }
+}
+
+/// The answer to a prompt whose work ended with this idle state.
+pub fn end_of(state: &Value) -> Value {
+    let mut end = json!({"stopReason": "end_turn"});
+    for key in ["stopReason", "usage", "error", "_meta"] {
+        if let Some(value) = state.get(key).filter(|value| !value.is_null()) {
+            end[key] = value.clone();
+        }
+    }
+    end
 }
 
 #[cfg(test)]

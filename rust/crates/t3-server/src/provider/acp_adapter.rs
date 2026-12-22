@@ -118,8 +118,16 @@ pub enum PendingKind {
     },
 }
 
+/// A model request the agent tries again.
+struct Retry {
+    failure: Value,
+    attempt: u32,
+    started_at: String,
+}
+
 pub struct AcpTurn {
     pub ctx: TurnContext,
+    retry: Option<Retry>,
     current: HashMap<TextKind, Segment>,
     next_segment: HashMap<TextKind, usize>,
     /// Named segments already closed, reopened when their message continues.
@@ -153,6 +161,7 @@ impl AcpTurn {
     pub fn new(ctx: TurnContext) -> Self {
         Self {
             ctx,
+            retry: None,
             current: HashMap::new(),
             next_segment: HashMap::new(),
             closed_named: HashMap::new(),
@@ -203,6 +212,20 @@ impl AcpTurn {
     pub fn on_update(&mut self, update: &Value) -> Vec<Event> {
         let kind = update["sessionUpdate"].as_str().unwrap_or_default();
         self.remember_terminals(update);
+        let recovered = !matches!(
+            kind,
+            "tool_call_update" | "plan" | "plan_update" | "plan_removed"
+        ) && super::acp_wake::has_output(update);
+        let mut events = if recovered {
+            self.end_retry("completed")
+        } else {
+            Vec::new()
+        };
+        events.extend(self.on_known_update(kind, update));
+        events
+    }
+
+    fn on_known_update(&mut self, kind: &str, update: &Value) -> Vec<Event> {
         match kind {
             "agent_message_chunk" | "agent_thought_chunk" => {
                 let kind = if kind == "agent_message_chunk" {
@@ -407,6 +430,12 @@ impl AcpTurn {
             .collect()
     }
 
+    pub fn reported_compaction(&self) -> bool {
+        self.tools
+            .keys()
+            .any(|id| id.starts_with(COMPACTION_PREFIX))
+    }
+
     /// The row of a compaction the user asked for with `/compact`.
     pub fn compaction_item(&self, started_at: &Value) -> Event {
         let ctx = &self.ctx;
@@ -471,36 +500,74 @@ impl AcpTurn {
 
     /// `makeProviderFailureTurnItem`: the failed turn's error row.
     pub fn failure_item(&self, failure: Value) -> Event {
+        self.failure_row(failure, "failed", self.retry.as_ref())
+    }
+
+    /// `reportProviderRetry`.
+    pub fn on_retry(&mut self, message: &str, class: &str) -> Vec<Event> {
+        if self.interrupted {
+            return Vec::new();
+        }
+        let previous = self.retry.take();
+        let retry = Retry {
+            failure: Failure {
+                class: Some(class),
+                message: Some(message),
+                retryable: Some(true),
+                ..Failure::default()
+            }
+            .build(),
+            attempt: previous.as_ref().map_or(0, |retry| retry.attempt) + 1,
+            started_at: previous.map_or_else(now_iso, |retry| retry.started_at),
+        };
+        let row = self.failure_row(retry.failure.clone(), "running", Some(&retry));
+        self.retry = Some(retry);
+        vec![row]
+    }
+
+    /// `emitProviderRetry`: the agent got through, or the turn ended.
+    pub fn end_retry(&mut self, status: &str) -> Vec<Event> {
+        let retry = self.retry.take();
+        retry
+            .map(|retry| self.failure_row(retry.failure.clone(), status, Some(&retry)))
+            .into_iter()
+            .collect()
+    }
+
+    fn failure_row(&self, failure: Value, status: &str, retry: Option<&Retry>) -> Event {
         let ctx = &self.ctx;
         let now = now_iso();
         let native_item_id = format!("terminal-failure:{}", ctx.provider_turn_id);
-        let title = if failure["class"] == "usage_limit" {
-            "Usage limit reached"
-        } else {
-            "Provider error"
+        let title = match status {
+            "completed" => "Provider recovered",
+            "interrupted" | "cancelled" => "Provider retry stopped",
+            "running" => "Provider retry",
+            _ if failure["class"] == "usage_limit" => "Usage limit reached",
+            _ => "Provider error",
         };
-        self.event(
-            "turn-item.updated",
-            Some(&ctx.root_node_id),
-            json!({
-                "id": ids::provider_turn_item(&ctx.driver, &native_item_id),
-                "threadId": ctx.thread_id,
-                "runId": ctx.run_id,
-                "nodeId": ctx.root_node_id,
-                "providerThreadId": ctx.provider_thread_id,
-                "providerTurnId": ctx.provider_turn_id,
-                "nativeItemRef": null,
-                "parentItemId": null,
-                "ordinal": 0,
-                "status": "failed",
-                "title": title,
-                "startedAt": now,
-                "completedAt": now,
-                "updatedAt": now,
-                "type": "error",
-                "failure": failure,
-            }),
-        )
+        let mut item = json!({
+            "id": ids::provider_turn_item(&ctx.driver, &native_item_id),
+            "threadId": ctx.thread_id,
+            "runId": ctx.run_id,
+            "nodeId": ctx.root_node_id,
+            "providerThreadId": ctx.provider_thread_id,
+            "providerTurnId": ctx.provider_turn_id,
+            "nativeItemRef": null,
+            "parentItemId": null,
+            "ordinal": 0,
+            "status": status,
+            "title": title,
+            "startedAt": retry.map_or(&now, |retry| &retry.started_at),
+            "completedAt": (status != "running").then_some(&now),
+            "updatedAt": now,
+            "type": "error",
+            "failure": failure,
+        });
+        if let Some(retry) = retry {
+            item["retry"] =
+                json!({"attempt": retry.attempt, "maxAttempts": null, "retryDelayMs": null});
+        }
+        self.event("turn-item.updated", Some(&ctx.root_node_id), item)
     }
 
     pub fn close_all_text(&mut self) -> Vec<Event> {
@@ -944,8 +1011,9 @@ impl AcpTurn {
         &mut self,
         transport_id: Value,
         params: &Value,
+        agent: &str,
     ) -> Option<(PendingRequest, Vec<Event>)> {
-        let form = Form::parse(params)?;
+        let form = Form::of(agent, params)?;
         let questions = form.questions.clone();
         let mut events = self.close_all_text();
         let ctx = self.ctx.clone();
@@ -1300,7 +1368,7 @@ pub fn prompt_failure(kind: FlavorKind, error: &AcpError, exit_reason: &str) -> 
 /// T3's own text, the sign-in hint for ACP's reserved `auth_required` (-32000).
 fn request_failure(kind: FlavorKind, code: i64, message: &str) -> Value {
     match kind {
-        FlavorKind::Kiro | FlavorKind::Generic | FlavorKind::Devin => {
+        FlavorKind::Kiro | FlavorKind::Generic | FlavorKind::Devin | FlavorKind::Copilot => {
             provider_failure(message, Some(code.to_string()))
         }
         FlavorKind::Fx if code == -32000 => provider_failure(super::failure::SIGN_IN, None),
@@ -1316,7 +1384,10 @@ pub fn stop_reason_failure(kind: FlavorKind, result: &Value) -> Option<Value> {
             let code = error["code"].as_i64();
             let message = error["message"].as_str();
             return Some(match kind {
-                FlavorKind::Kiro | FlavorKind::Generic | FlavorKind::Devin => request_failure(
+                FlavorKind::Kiro
+                | FlavorKind::Generic
+                | FlavorKind::Devin
+                | FlavorKind::Copilot => request_failure(
                     kind,
                     code.unwrap_or(-32603),
                     message.unwrap_or("Provider turn failed."),
