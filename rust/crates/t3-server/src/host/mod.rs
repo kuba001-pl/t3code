@@ -23,6 +23,7 @@ pub mod mcp_client_oauth;
 pub mod mcp_gateway;
 pub mod mcp_relay;
 pub mod pressure;
+pub mod preview_tunnel;
 pub mod relay_client;
 pub mod server_icons;
 pub mod settings;

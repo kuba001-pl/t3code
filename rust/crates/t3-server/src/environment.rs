@@ -162,7 +162,7 @@ fn machine_kind() -> Option<&'static str> {
 
 /// Capabilities this server implements, in Node's order. Keep this list honest: each one changes
 /// client behavior. Left out because the feature is missing: hostPressure off Linux, providerWorkspaceSnapshotsOnDemand,
-/// modelCatalogRefresh, previewTunnelSetting, serverBrowser, environmentName (read only at
+/// modelCatalogRefresh, serverBrowser, environmentName (read only at
 /// startup), voice, mcpHostedApproval.
 fn capabilities() -> Value {
     let mut capabilities = Map::new();
@@ -239,6 +239,7 @@ fn capabilities() -> Value {
         "scheduledTaskThreadModes",
         "scheduledTaskGateScripts",
         "npmReleaseLookup",
+        "previewTunnelSetting",
         "peerLinks",
         "threadGroups",
         "mcpModeLimitHeader",

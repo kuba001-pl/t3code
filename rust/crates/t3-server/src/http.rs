@@ -60,6 +60,7 @@ pub fn router(state: SharedState) -> Router {
         .merge(crate::peer::pairing::routes())
         .merge(crate::peer::serve::routes())
         .merge(crate::host::assets::routes())
+        .merge(crate::host::preview_tunnel::routes())
         .merge(crate::guest::http::routes())
         .fallback(crate::static_app::handle)
         .layer(middleware::from_fn_with_state(state.clone(), cors))
@@ -121,7 +122,7 @@ fn schema_error() -> Response {
     StatusCode::BAD_REQUEST.into_response()
 }
 
-fn scope_required(scope: &str) -> Response {
+pub(crate) fn scope_required(scope: &str) -> Response {
     json_response(
         StatusCode::FORBIDDEN,
         json!({
@@ -151,6 +152,51 @@ async fn authenticate(
         .read(move |connection| Ok(inner.auth.authenticate(connection, &headers)))
         .await
         .unwrap_or(Err(CredentialFailure::Unavailable))
+}
+
+/// `authenticateMediaRequest`: `<img>` and WebSockets cannot set headers, so media routes also
+/// take a short-lived `wsTicket`.
+pub(crate) async fn authenticate_media(
+    state: &SharedState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+    scope: &str,
+) -> Result<Session, Response> {
+    let (inner, headers, query) = (state.clone(), headers.clone(), query.clone());
+    let session = state
+        .read(move |connection| {
+            Ok(inner
+                .auth
+                .authenticate_upgrade(connection, &headers, &query, "media"))
+        })
+        .await
+        .unwrap_or(Err(CredentialFailure::Unavailable))
+        .map_err(auth_failure)?;
+    if session.has_scope(scope) {
+        Ok(session)
+    } else {
+        Err(scope_required(scope))
+    }
+}
+
+/// `awaitInvalidation`: completes once `session` may no longer hold a connection open. Changes
+/// made here wake it at once; the timer covers expiry and other processes, such as the CLI.
+pub(crate) async fn session_ended(state: SharedState, session: Session) {
+    const RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
+    let mut changes = state.auth.access_changes.subscribe();
+    let mut chain = vec![session.session_id.clone()];
+    loop {
+        let (inner, current) = (state.clone(), session.clone());
+        let live = state
+            .read(move |connection| {
+                let live = inner.auth.socket_is_live(connection, &current, &mut chain);
+                Ok(live.then_some(chain))
+            })
+            .await;
+        let Ok(Some(used)) = live else { return };
+        chain = used;
+        let _ = tokio::time::timeout(RECHECK, changes.changed()).await;
+    }
 }
 
 async fn environment(State(state): State<SharedState>) -> Response {

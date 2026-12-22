@@ -49,7 +49,7 @@ use t3_devices::Button;
 use super::input::{Gesture, Phase};
 use super::{DeviceError, HOST_ID, HUB_BASE_PATH, video};
 use crate::SharedState;
-use crate::auth::{CredentialFailure, Session};
+use crate::auth::Session;
 
 const READ: &str = "orchestration:read";
 const OPERATE: &str = "orchestration:operate";
@@ -110,47 +110,17 @@ pub fn routes() -> Router<SharedState> {
         })
 }
 
-/// [`authenticate`], then Node's answer while no hub runs.
+/// Checks the request's credential, then gives Node's answer while no hub runs.
 async fn admit(
     state: &SharedState,
     headers: &HeaderMap,
     query: &HashMap<String, String>,
     scope: &str,
 ) -> Result<Session, Response> {
-    let session = authenticate(state, headers, query, scope).await?;
+    let session = crate::http::authenticate_media(state, headers, query, scope).await?;
     let known_host = query.get("hostId").is_none_or(|host| host == HOST_ID);
     if !known_host || !state.devices.hub_running() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, super::HUB_OFF).into_response());
-    }
-    Ok(session)
-}
-
-async fn authenticate(
-    state: &SharedState,
-    headers: &HeaderMap,
-    query: &HashMap<String, String>,
-    scope: &str,
-) -> Result<Session, Response> {
-    let (inner, headers, query) = (state.clone(), headers.clone(), query.clone());
-    let session = state
-        .read(move |connection| {
-            Ok(inner
-                .auth
-                .authenticate_upgrade(connection, &headers, &query, "media"))
-        })
-        .await
-        .unwrap_or(Err(CredentialFailure::Unavailable))
-        .map_err(crate::http::auth_failure)?;
-    if !session.has_scope(scope) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            axum::Json(json!({
-                "_tag": "EnvironmentAuthorizationError",
-                "message": format!("The authenticated token is missing required scope: {scope}."),
-                "requiredPermission": scope,
-            })),
-        )
-            .into_response());
     }
     Ok(session)
 }
@@ -181,9 +151,10 @@ async fn avcc_stream(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = admit(&state, &headers, &query, READ).await {
-        return response;
-    }
+    let session = match admit(&state, &headers, &query, READ).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
     let hub = match state.devices.watch(&device).await {
         Ok(hub) => hub,
         Err(error) => return device_error(&error),
@@ -202,7 +173,7 @@ async fn avcc_stream(
         video::codec().await
     };
     let mut frames = hub.state();
-    let body = async_stream(state.devices.stopped(), move |tx| async move {
+    let body = async_stream(closing(&state, session), move |tx| async move {
         // The hub lives as long as this body: dropping the response stops the source.
         let _hub = hub;
         let mut sent: Option<Arc<super::LiveFrame>> = None;
@@ -282,15 +253,16 @@ async fn mjpeg_stream(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = admit(&state, &headers, &query, READ).await {
-        return response;
-    }
+    let session = match admit(&state, &headers, &query, READ).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
     let hub = match state.devices.watch(&device).await {
         Ok(hub) => hub,
         Err(error) => return device_error(&error),
     };
     let mut frames = hub.state();
-    let body = async_stream(state.devices.stopped(), move |tx| async move {
+    let body = async_stream(closing(&state, session), move |tx| async move {
         let _hub = hub;
         let mut sent: Option<Arc<super::LiveFrame>> = None;
         loop {
@@ -383,9 +355,10 @@ async fn local_frames(
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    if let Err(response) = admit(&state, &headers, &query, READ).await {
-        return response;
-    }
+    let session = match admit(&state, &headers, &query, READ).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
     let Some(device) = query.get("device") else {
         return (StatusCode::BAD_REQUEST, "device is required").into_response();
     };
@@ -427,7 +400,7 @@ async fn local_frames(
         return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
     }
     let first = format!("{}\n", json!({"proof": viewer.proof.to_string_lossy()}));
-    let body = async_stream(state.devices.stopped(), move |tx| async move {
+    let body = async_stream(closing(&state, session), move |tx| async move {
         let _viewer = viewer;
         if tx.send(Bytes::from(first)).await.is_err() {
             return;
@@ -517,7 +490,7 @@ async fn emu_socket(
     } else {
         None
     };
-    let stopped = state.devices.stopped();
+    let stopped = closing(&state, session);
     upgrade.on_upgrade(move |socket| async move {
         tokio::select! {
             () = super::emu::serve(socket, hub, input, video) => {}
@@ -526,8 +499,21 @@ async fn emu_socket(
     })
 }
 
+/// Completes when a viewer or an input socket must go: device support is turned off, or its
+/// session ends.
+fn closing(state: &SharedState, session: Session) -> impl Future<Output = ()> + Send + 'static {
+    let stopped = state.devices.stopped();
+    let ended = crate::http::session_ended(state.clone(), session);
+    async move {
+        tokio::select! {
+            () = stopped => {}
+            () = ended => {}
+        }
+    }
+}
+
 /// A body fed by `produce` through a small channel; the producer stops when the client goes, or
-/// when device support is turned off.
+/// when `stopped` completes.
 fn async_stream<F, Fut>(stopped: impl Future<Output = ()> + Send + 'static, produce: F) -> Body
 where
     F: FnOnce(tokio::sync::mpsc::Sender<Bytes>) -> Fut,
@@ -715,9 +701,10 @@ async fn input_socket(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    if let Err(response) = admit(&state, &headers, &query, OPERATE).await {
-        return response;
-    }
+    let session = match admit(&state, &headers, &query, OPERATE).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
     let Some(device) = query.get("device").cloned() else {
         return (StatusCode::BAD_REQUEST, "device is required").into_response();
     };
@@ -730,7 +717,7 @@ async fn input_socket(
         Err(error) => return device_error(&error),
     };
     let unavailable = state.devices.input_unavailable(summary.platform);
-    let stopped = state.devices.stopped();
+    let stopped = closing(&state, session);
     upgrade.on_upgrade(move |socket| async move {
         tokio::select! {
             () = input_connection(socket, state, summary.id, backend, queue, unavailable) => {}

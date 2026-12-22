@@ -29,8 +29,6 @@ use crate::settings_redaction::SettingsClient;
 use crate::{SharedState, time};
 
 const HEARTBEAT: Duration = Duration::from_secs(20);
-/// How often an open socket re-checks that its session was not revoked.
-const SESSION_RECHECK: Duration = Duration::from_secs(15);
 /// Frames queued for a client that is not reading; past this the socket is closed.
 const OUTBOX_FRAMES: usize = 1024;
 const MAX_IN_FLIGHT: usize = 512;
@@ -257,31 +255,18 @@ async fn connection(
                 break;
             }
         }
-        let _ = sink.close().await;
+        end(&mut sink).await;
     });
 
     let tasks: Tasks = Arc::default();
     let mut next_fiber_id: u64 = 1;
-    let mut session_chain = vec![session.session_id.clone()];
-    let mut recheck = tokio::time::interval(SESSION_RECHECK);
-    recheck.tick().await;
+    let ended = crate::http::session_ended(state.clone(), Session::clone(&session));
+    tokio::pin!(ended);
     loop {
         let message = tokio::select! {
             message = stream.next() => message,
             () = tx.overflow.notified() => break,
-            _ = recheck.tick() => {
-                let (inner, current) = (state.clone(), session.clone());
-                let mut chain = std::mem::take(&mut session_chain);
-                let live = state
-                    .read(move |connection| {
-                        let live = inner.auth.socket_is_live(connection, &current, &mut chain);
-                        Ok(live.then_some(chain))
-                    })
-                    .await;
-                let Ok(Some(chain)) = live else { break };
-                session_chain = chain;
-                continue;
-            }
+            () = &mut ended => break,
         };
         let Some(Ok(message)) = message else {
             break;
@@ -491,4 +476,15 @@ async fn run_request(
             stream.exit(&tasks, exit);
         }
     }
+}
+
+/// Closes a socket with code 1000, as Node does. When the client closed first, the send is refused
+/// and closing the sink is what still flushes the reply to its close frame.
+pub(crate) async fn end(sink: &mut futures_util::stream::SplitSink<WebSocket, Message>) {
+    let frame = axum::extract::ws::CloseFrame {
+        code: axum::extract::ws::close_code::NORMAL,
+        reason: axum::extract::ws::Utf8Bytes::from_static(""),
+    };
+    let _ = sink.send(Message::Close(Some(frame))).await;
+    let _ = sink.close().await;
 }
