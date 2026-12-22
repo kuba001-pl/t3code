@@ -361,6 +361,8 @@ pub struct ClaudeSession {
     resumed: bool,
     /// The CLI was closed (Stop closes the query); the next turn resumes in a new process.
     process_gone: std::sync::atomic::AtomicBool,
+    /// T3 closed the CLI, so its end is no crash (`ClaudeLiveQueryContext.stopping`).
+    stopping: std::sync::atomic::AtomicBool,
     /// The ledger this process's next result grows from.
     ledger: Mutex<Option<claude_adapter::Ledger>>,
     /// The process sent its first `init` (`receivedInit`).
@@ -476,7 +478,109 @@ fn apply_waits(session: &ClaudeSession, turn: &mut ClaudeTurn) -> Vec<Event> {
 }
 
 impl ClaudeSession {
-    /// Closes the CLI; the credential it held ends with it.
+    /// Ends the subagents a closed CLI ran, on the turn that last ran.
+    fn end_subagents(
+        &self,
+        interrupted: bool,
+    ) -> (Vec<Event>, Vec<crate::orchestration::sink::Effect>) {
+        let mut registry = lock(&self.subagents);
+        let mut stash = lock(&self.stash);
+        let mut settled = lock(&self.settled);
+        let Some(turn) = settled.as_mut() else {
+            return (Vec::new(), Vec::new());
+        };
+        turn.subagents = std::mem::take(&mut *registry);
+        let status = if interrupted { "cancelled" } else { "failed" };
+        let events = turn.end_subagents(status, stash.make_contiguous());
+        *registry = std::mem::take(&mut turn.subagents);
+        let closed = std::mem::take(&mut registry.newly_closed);
+        (events, self.release_checkpoints(closed))
+    }
+
+    /// The CLI ended by itself while no turn ran: the thread's agent hears what work it lost, and
+    /// the next turn resumes the session in a new process.
+    async fn exited_idle(&self, engine: &crate::orchestration::engine::Engine) {
+        *lock(&self.phase) = Some("launch");
+        let mut events = vec![phase_event(&self.thread_id, &self.payload, Some("launch"))];
+        let mut effects = Vec::new();
+        let context = lock(&self.settled).as_ref().map(|turn| turn.ctx.clone());
+        let lost: Vec<Value> = {
+            let mut registry = lock(&self.subagents);
+            let mut stash = lock(&self.stash);
+            let wakes = registry.wake.offered;
+            let reported: HashSet<String> = stash
+                .make_contiguous()
+                .iter()
+                .filter(|frame| wakes && frame["subtype"] == "task_notification")
+                .filter_map(|frame| frame["task_id"].as_str().map(str::to_owned))
+                .collect();
+            let tasks = registry.roster.published();
+            registry.roster.end_turn("", false);
+            tasks
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|task| {
+                    !task["taskId"]
+                        .as_str()
+                        .is_some_and(|id| reported.contains(id))
+                })
+                .cloned()
+                .collect()
+        };
+        if let Some(ctx) = context {
+            let thread_id = self.thread_id.clone();
+            let provider_thread_id = ctx.provider_thread_id.clone();
+            let recorded = engine
+                .read(move |connection| {
+                    let note = crate::orchestration::background_note::lost_work(
+                        connection,
+                        &thread_id,
+                        &provider_thread_id,
+                        &lost,
+                    )?;
+                    let thread = crate::orchestration::sink::read_payload(
+                        connection,
+                        "orchestration_v2_projection_provider_threads",
+                        "provider_thread_id",
+                        &provider_thread_id,
+                    )?;
+                    Ok::<_, rusqlite::Error>((note, thread))
+                })
+                .await;
+            match recorded {
+                Ok(((notes, continuations), thread)) => {
+                    events.extend(notes);
+                    effects.extend(continuations);
+                    if let Some(mut thread) = thread.filter(|thread| {
+                        thread["pendingBackgroundTasks"]
+                            .as_array()
+                            .is_some_and(|tasks| !tasks.is_empty())
+                    }) {
+                        let now = crate::time::now_iso();
+                        thread["status"] = json!("idle");
+                        thread["pendingBackgroundTasks"] = json!([]);
+                        thread["updatedAt"] = json!(now);
+                        events.push(
+                            Event::new(&self.thread_id, "provider-thread.updated", &now, thread)
+                                .run(Some(&ctx.run_id))
+                                .node(Some(&ctx.root_node_id))
+                                .instance(Some(&ctx.instance_id))
+                                .driver(Some("claudeAgent")),
+                        );
+                    }
+                }
+                Err(error) => eprintln!("claude: lost work not read: {error}"),
+            }
+        }
+        let (ended, checkpoints) = self.end_subagents(false);
+        events.extend(ended);
+        effects.extend(checkpoints);
+        if let Err(error) = engine.write(events, effects).await {
+            eprintln!("claude: failed to record the CLI's exit: {error}");
+        }
+    }
+
     /// The held checkpoints of runs whose last subagent just settled.
     fn release_checkpoints(&self, runs: Vec<String>) -> Vec<crate::orchestration::sink::Effect> {
         let mut held = lock(&self.held_checkpoints);
@@ -486,7 +590,9 @@ impl ClaudeSession {
             .collect()
     }
 
+    /// Closes the CLI; the credential it held ends with it.
     async fn close(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
         self.client.close().await;
         lock(&self.mcp).take();
     }
@@ -744,8 +850,14 @@ impl Sessions {
         if !session.process_gone.swap(true, Ordering::Relaxed) {
             session.close().await;
             *lock(&session.phase) = Some("launch");
-            let event = phase_event(&session.thread_id, &session.payload, Some("launch"));
-            if let Err(error) = engine.write(vec![event], Vec::new()).await {
+            let mut events = vec![phase_event(
+                &session.thread_id,
+                &session.payload,
+                Some("launch"),
+            )];
+            let (ended, checkpoints) = session.end_subagents(true);
+            events.extend(ended);
+            if let Err(error) = engine.write(events, checkpoints).await {
                 eprintln!("claude: failed to record the stop: {error}");
             }
         }
@@ -1064,6 +1176,7 @@ async fn open_session(
         turns: AtomicU64::new(0),
         resumed: resume,
         process_gone: std::sync::atomic::AtomicBool::new(false),
+        stopping: std::sync::atomic::AtomicBool::new(false),
         ledger: Mutex::new(ledger),
         received_init: std::sync::atomic::AtomicBool::new(false),
         answered: std::sync::atomic::AtomicBool::new(false),
@@ -2338,7 +2451,18 @@ async fn run_turn(
         };
         writer.finish(settled, effects).await;
     }
-    if result.is_none() && !session.process_gone.load(Ordering::Relaxed) {
+    turn.settled = true;
+    *lock(&session.settled) = Some(turn);
+    let exited = result.is_none() && !session.process_gone.load(Ordering::Relaxed);
+    if exited || session.process_gone.load(Ordering::Relaxed) {
+        let (events, effects) = session.end_subagents(status == "interrupted");
+        if !(events.is_empty() && effects.is_empty())
+            && let Err(error) = engine.write(events, effects).await
+        {
+            eprintln!("claude: failed to end the closed CLI's subagents: {error}");
+        }
+    }
+    if exited {
         // The CLI exited: the next turn resumes the session in a new process.
         lock(&session.mcp).take();
         providers
@@ -2348,8 +2472,6 @@ async fn run_turn(
             .await
             .remove(&provider_session_id);
     } else {
-        turn.settled = true;
-        *lock(&session.settled) = Some(turn);
         read_between_turns(
             providers.clone(),
             session.clone(),
@@ -2523,6 +2645,11 @@ fn read_between_turns(
                 }
             };
             let Some(message) = message else {
+                if !session.stopping.load(Ordering::Relaxed)
+                    && !session.process_gone.swap(true, Ordering::Relaxed)
+                {
+                    session.exited_idle(providers.engine()).await;
+                }
                 break;
             };
             let message = session.arrived(&providers, message);

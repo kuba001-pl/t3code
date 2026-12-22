@@ -1695,12 +1695,7 @@ impl Providers {
     ) -> Result<(), ProviderError> {
         if self
             .codex
-            .interrupt(
-                &self.engine,
-                provider_session_id,
-                provider_thread_id,
-                provider_turn_id,
-            )
+            .interrupt(provider_session_id, provider_thread_id, provider_turn_id)
             .await
             || self
                 .claude

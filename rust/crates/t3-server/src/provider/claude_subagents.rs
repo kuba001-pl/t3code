@@ -918,6 +918,54 @@ impl ClaudeTurn {
         }))
     }
 
+    /// `endSubagentsOfClosedQuery`: subagents die with the CLI, unless `buffered` holds the end one
+    /// reported before it.
+    pub(crate) fn end_subagents(&mut self, status: &'static str, buffered: &[Value]) -> Vec<Event> {
+        let mut running: Vec<(String, String)> = self
+            .subagents
+            .by_task
+            .iter()
+            .filter(|(_, subagent)| subagent.running())
+            .map(|(task, subagent)| {
+                let started = str_field(&subagent.task, "startedAt").unwrap_or_default();
+                (started.to_owned(), task.clone())
+            })
+            .collect();
+        running.sort();
+        let mut events = Vec::new();
+        for (_, task_id) in running {
+            let reported = buffered
+                .iter()
+                .rfind(|message| {
+                    message["type"] == "system"
+                        && message["task_id"] == task_id.as_str()
+                        && matches!(
+                            message["subtype"].as_str(),
+                            Some("task_started" | "task_notification")
+                        )
+                })
+                .filter(|message| message["subtype"] == "task_notification");
+            let (status, result) = match reported {
+                Some(message) => (
+                    match message["status"].as_str() {
+                        Some("completed") => "completed",
+                        Some("stopped") => "cancelled",
+                        _ => "failed",
+                    },
+                    str_field(message, "summary").map(str::to_owned),
+                ),
+                None => (status, None),
+            };
+            events.extend(self.update_subagent(Update {
+                task_id,
+                result,
+                status,
+                ..Update::default()
+            }));
+        }
+        events
+    }
+
     /// `updateClaudeSubagentNode`.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn update_subagent(&mut self, input: Update) -> Vec<Event> {

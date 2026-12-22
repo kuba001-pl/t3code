@@ -751,7 +751,6 @@ impl Sessions {
     /// `interruptTurn`. A Stop after the turn ended reaches the commands it left running.
     pub async fn interrupt(
         &self,
-        engine: &Arc<super::Engine>,
         provider_session_id: &str,
         provider_thread_id: &str,
         provider_turn_id: &str,
@@ -785,24 +784,20 @@ impl Sessions {
         for (native_turn, native_thread, terminals) in settled {
             interrupt_lineage(&session, &native_thread).await;
             end_terminals(&session, &native_thread, terminals).await;
-            let events = {
-                let mut turns = lock(&session.settled_turns);
-                let Some(settled) = turns.get_mut(&native_turn) else {
-                    continue;
-                };
+            // The settle that follows this Stop records how the commands ended.
+            let mut turns = lock(&session.settled_turns);
+            if let Some(settled) = turns.get_mut(&native_turn) {
                 let running: Vec<String> = settled
                     .turn
                     .running_commands()
                     .into_iter()
                     .map(|(id, _)| id)
                     .collect();
-                let events = settled.turn.close_commands(&running, "interrupted");
+                settled.turn.close_commands(&running, "interrupted");
                 if !settled.turn.has_background_work() && settled.unknown.is_empty() {
                     turns.remove(&native_turn);
                 }
-                events
-            };
-            let _ = write_by_thread(engine, events).await;
+            }
         }
         true
     }
