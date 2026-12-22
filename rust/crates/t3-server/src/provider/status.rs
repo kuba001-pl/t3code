@@ -1354,11 +1354,7 @@ pub(super) async fn scan_claude(instance: Value, cwd: &Path) -> Option<Found> {
 
 async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
     let launch = claude::launch_base(instance);
-    // `mergeClaudeProcessEnvironment`: every Claude process carries T3's entrypoint unless the
-    // user's Claude settings name another (already in `launch.env`, which wins).
-    let mut version_env = vec![("CLAUDE_CODE_ENTRYPOINT".to_owned(), "t3-code".to_owned())];
-    version_env.extend(launch.env.iter().cloned());
-    let version = match run_version(&launch.binary, cwd, &version_env).await {
+    let version = match run_version(&launch.binary, cwd, &launch.env).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return json!({"installed": false, "version": null, "status": "error",
                 "auth": {"status": "unknown"},

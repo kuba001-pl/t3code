@@ -356,6 +356,7 @@ async fn run_cli(
     args: &[String],
     cwd: &Path,
     env: &[(String, String)],
+    unset: &[&str],
     stdin: &str,
     timeout: Duration,
 ) -> Result<Option<(String, String, i32)>, std::io::Error> {
@@ -367,6 +368,9 @@ async fn run_cli(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for name in unset {
+        command.env_remove(name);
+    }
     for (key, value) in env {
         command.env(key, value);
     }
@@ -462,7 +466,7 @@ async fn run_codex(
     let mut list_args = codex_launch::mcp_list_args(&launch_args);
     list_args.extend(CODEX_NO_PLUGIN_ARGS.iter().map(|a| (*a).to_owned()));
     list_args.extend(["mcp", "list", "--json"].map(str::to_owned));
-    let listed = run_cli(&binary, &list_args, &cwd, &env, "", MCP_LIST_TIMEOUT)
+    let listed = run_cli(&binary, &list_args, &cwd, &env, &[], "", MCP_LIST_TIMEOUT)
         .await
         .map_err(|_| list_failed())?
         .ok_or_else(list_failed)?;
@@ -596,7 +600,7 @@ async fn run_codex(
         args.extend(["--image".to_owned(), image.display().to_string()]);
     }
     args.push("-".to_owned());
-    let (stdout, stderr, code) = run_cli(&binary, &args, &cwd, &env, &request.prompt, CLI_TIMEOUT)
+    let (stdout, stderr, code) = run_cli(&binary, &args, &cwd, &env, &[], &request.prompt, CLI_TIMEOUT)
         .await
         .map_err(|error| spawn_error("codex", &error, "Failed to spawn Codex CLI process"))?
         .ok_or_else(|| "Codex CLI request timed out.".to_owned())?;
@@ -723,11 +727,6 @@ async fn run_claude(
         args.extend(["--permission-mode", "dontAsk"].map(str::to_owned));
         args
     };
-    let mut env: Vec<(String, String)> = std::env::vars().collect();
-    for (key, value) in &base.env {
-        env.retain(|(known, _)| known != key);
-        env.push((key.clone(), value.clone()));
-    }
     let attempt = async |with_images: bool| {
         let stdin = if with_images {
             let mut content = vec![json!({"type": "text", "text": request.prompt})];
@@ -742,7 +741,8 @@ async fn run_claude(
                 &base.binary,
                 &args(persistence, with_images),
                 directory,
-                &env,
+                &base.env,
+                super::claude::HOST_SESSION_VARIABLES,
                 &stdin,
                 CLI_TIMEOUT,
             )

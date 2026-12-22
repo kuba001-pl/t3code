@@ -565,7 +565,7 @@ pub(super) async fn cursor(
     let config = &providers.engine().config;
     let key = cursor_auth::api_key(&config.secrets_dir(), instance_id, instance)
         .filter(|key| !key.is_empty())
-        .ok_or("Sign in with Grok Build or add CURSOR_API_KEY in provider settings.")?;
+        .ok_or("Cursor SDK text generation failed.")?;
     // The SDK takes this file's extra writable folders whatever T3 asks for.
     let sandbox = std::env::home_dir().map(|home| home.join(".cursor/sandbox.json"));
     if sandbox.is_some_and(|path| path.exists()) {

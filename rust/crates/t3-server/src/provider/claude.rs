@@ -80,13 +80,31 @@ pub struct Launch {
     auto_compact_window: String,
 }
 
+/// A Claude Code session that launched T3 exports these; a claude started with them acts as part of
+/// that session.
+pub(super) const HOST_SESSION_VARIABLES: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_HOST_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_DESKTOP_APP_VERSION",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+    "CLAUDE_AGENT_SDK_VERSION",
+];
+
 pub fn launch_base(instance: &Value) -> Launch {
     let config = &instance["config"];
     let binary = str_field(config, "binaryPath")
         .filter(|path| !path.trim().is_empty())
         .unwrap_or("claude")
         .to_owned();
-    let mut env = super::acp_flavor::instance_env(instance);
+    let mut env = vec![("CLAUDE_CODE_ENTRYPOINT".to_owned(), "t3-code".to_owned())];
+    env.extend(super::acp_flavor::instance_env(instance));
     if let Some(home) = str_field(config, "homePath").filter(|path| !path.trim().is_empty()) {
         env.push((
             "CLAUDE_CONFIG_DIR".to_owned(),

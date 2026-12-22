@@ -327,7 +327,12 @@ impl Configuration {
     }
 
     /// `modelsFromDiscovery` with the options learned for the other models.
-    fn provider_models(&self, config: &Value, learned: &Learned) -> Vec<Value> {
+    fn provider_models(
+        &self,
+        config: &Value,
+        learned: &Learned,
+        previous: &[Value],
+    ) -> Vec<Value> {
         let own = json!({"optionDescriptors": self.descriptors});
         let mut models: Vec<Value> = self
             .models
@@ -345,6 +350,23 @@ impl Configuration {
                     .filter(|descriptor| !self.is_model_option(descriptor))
                     .cloned()
                     .collect();
+                // What the model was known to offer stays, but for levels it now names itself.
+                let known = previous.iter().find(|known| known["slug"] == model.id.as_str());
+                let known = known.and_then(|known| {
+                    known["capabilities"]["optionDescriptors"].as_array()
+                });
+                let kept: Vec<Value> = known
+                    .into_iter()
+                    .flatten()
+                    .filter(|option| options.iter().all(|shared| shared["id"] != option["id"]))
+                    .filter(|option| {
+                        model.effort.is_none()
+                            || option["type"] != "select"
+                            || option["role"] != "reasoning"
+                    })
+                    .cloned()
+                    .collect();
+                options.extend(kept);
                 options.extend(model.effort.clone().flatten());
                 for option in learned.models.get(&model.id).into_iter().flatten() {
                     if options.iter().all(|known| known["id"] != option["id"]) {
@@ -597,7 +619,8 @@ pub(super) fn apply_configuration(
             return;
         }
     }
-    snapshot["models"] = json!(live.provider_models(config, &learned));
+    let previous = snapshot["models"].as_array().cloned().unwrap_or_default();
+    snapshot["models"] = json!(live.provider_models(config, &learned, &previous));
 }
 
 /// `normalizeAcpRegistryAuthMethods`, with the command a terminal sign-in runs.
@@ -720,7 +743,7 @@ impl Failure {
         let can_authenticate = config["source"] != "local" || !self.methods.is_empty();
         json!({"installed": true, "version": null, "status": "warning", "auth": auth,
             "setup": {"canInstall": false, "canAuthenticate": can_authenticate},
-            "models": Configuration::default().provider_models(config, &Learned::none()),
+            "models": Configuration::default().provider_models(config, &Learned::none(), &[]),
             "slashCommands": [], "skills": [], "message": message})
     }
 }
@@ -862,9 +885,11 @@ async fn discover(
     }
 }
 
-/// A test session of an ACP agent in the server's folder.
+/// A test session of an ACP agent in the server's folder. `own` is the instance's configuration as
+/// saved, `instance` with the command its agent is started by.
 async fn test_session(
     instance_id: &str,
+    own: &Value,
     instance: &Value,
     version: &Value,
     server: &ServerConfig,
@@ -921,9 +946,9 @@ async fn test_session(
         } else {
             version.clone()
         };
-        let mut learned = Learned::load(&server.caches_dir(), instance_id, config, &version);
+        let mut learned = Learned::load(&server.caches_dir(), instance_id, own, &version);
         let settings = Value::Object(crate::server_config::read_settings(&server.settings_path()));
-        let models = configuration.provider_models(config, &learned);
+        let models = configuration.provider_models(config, &learned, &[]);
         let missing = learned.missing(instance_id, &settings, &models);
         discover(
             &client,
@@ -946,7 +971,7 @@ async fn test_session(
             "status": "ready",
             "auth": {"status": "unknown", "canLogout": !agent["auth"]["logout"].is_null()},
             "setup": {"canInstall": false, "canAuthenticate": !methods.is_empty()},
-            "models": configuration.provider_models(config, &learned),
+            "models": configuration.provider_models(config, &learned, &[]),
             "nativeSessions": {
                 "canList": !sessions["list"].is_null(),
                 "canLoad": agent["loadSession"] == true,
@@ -999,7 +1024,7 @@ pub(super) fn forget_learned(caches: &Path, instance_id: &str) {
 /// The snapshot of an instance not checked yet, or turned off.
 pub(super) fn initial(provider: &mut Value, instance: &Value) {
     let config = &instance["config"];
-    provider["models"] = json!(Configuration::default().provider_models(config, &Learned::none()));
+    provider["models"] = json!(Configuration::default().provider_models(config, &Learned::none(), &[]));
     if provider["enabled"] == true {
         provider["message"] = json!("Checking ACP Registry agent readiness...");
     } else {
@@ -1023,7 +1048,7 @@ pub(super) async fn probe(instance_id: &str, instance: &Value, server: &ServerCo
     let mut icon = None;
     let mut snapshot = if found.ready {
         let tested = match registry::launchable(&server.base_dir, &caches, instance).await {
-            Ok(launched) => test_session(instance_id, &launched, &found.version, server).await,
+            Ok(launched) => test_session(instance_id, config, &launched, &found.version, server).await,
             Err(error) => Err(Failure::new(error["message"].as_str().unwrap_or_default())),
         };
         if tested.is_ok() {
@@ -1038,7 +1063,7 @@ pub(super) async fn probe(instance_id: &str, instance: &Value, server: &ServerCo
         json!({"installed": found.installed, "version": found.version, "status": found.status,
             "auth": {"status": "unknown", "canLogout": false},
             "setup": {"canInstall": false, "canAuthenticate": false},
-            "models": Configuration::default().provider_models(config, &Learned::none()),
+            "models": Configuration::default().provider_models(config, &Learned::none(), &[]),
             "slashCommands": [], "skills": [], "message": found.message})
     };
     if let Some(url) = found.documentation_url {

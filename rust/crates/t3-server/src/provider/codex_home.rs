@@ -165,10 +165,7 @@ fn materialize(shared: &Path, shadow: &Path) -> Result<(), String> {
         ));
     }
     let directories = SHARED_DIRECTORIES.iter().map(|name| shared.join(name));
-    for dir in [shared.to_owned(), shadow.to_owned()]
-        .into_iter()
-        .chain(directories)
-    {
+    for dir in directories.chain([shared.to_owned(), shadow.to_owned()]) {
         std::fs::create_dir_all(&dir).map_err(|_| failed("makeDirectory", &dir))?;
     }
     let mut entries: Vec<String> = SHARED_DIRECTORIES.map(str::to_owned).to_vec();
