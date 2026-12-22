@@ -46,7 +46,11 @@ impl AgentTerminal {
         self.output.extend_from_slice(&bytes);
         if self.output.len() > MAX_TERMINAL_BYTES {
             let mut start = self.output.len() - MAX_TERMINAL_BYTES + TERMINAL_TRIM_BYTES;
-            while self.output.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
+            while self
+                .output
+                .get(start)
+                .is_some_and(|byte| byte & 0xc0 == 0x80)
+            {
                 start += 1;
             }
             self.output.drain(..start.min(self.output.len()));
@@ -178,8 +182,10 @@ impl AcpTurn {
                     name = "unknown".into();
                 }
                 let id = format!("{}:unsupported:{name}", self.ctx.native_turn_id);
-                let state = call(json!({"toolCallId": id, "kind": "other", "status": "completed",
-                    "title": format!("Unsupported ACP update: {name}")}));
+                let state = call(
+                    json!({"toolCallId": id, "kind": "other", "status": "completed",
+                    "title": format!("Unsupported ACP update: {name}")}),
+                );
                 state.map_or_else(Vec::new, |state| self.emit_tool(state, update))
             }
             _ => Vec::new(),
@@ -289,7 +295,8 @@ impl AcpTurn {
         let id = format!("{}:requires-action", self.ctx.native_turn_id);
         let waiting = self.tool(&id).cloned();
         if update["state"] == "requires_action" {
-            let state = call(json!({"toolCallId": id, "kind": "other", "title": "Action required"}));
+            let state =
+                call(json!({"toolCallId": id, "kind": "other", "title": "Action required"}));
             return match state {
                 Some(mut state) => {
                     state.status = Some("requiresAction");
@@ -386,9 +393,7 @@ impl AcpTurn {
                 Some(state)
             });
             let Some(mut state) = seeded else { continue };
-            state.status = own_status
-                .filter(|_| linked)
-                .or(Some(terminal.status()));
+            state.status = own_status.filter(|_| linked).or(Some(terminal.status()));
             if terminal.command.is_some() {
                 state.command.clone_from(&terminal.command);
             }
@@ -461,7 +466,9 @@ impl AcpTurn {
             }
             Some(PlanContent::Steps(entries)) => {
                 let steps = plan_steps(entries);
-                let done = entries.as_array().is_some_and(|entries| !entries.is_empty())
+                let done = entries
+                    .as_array()
+                    .is_some_and(|entries| !entries.is_empty())
                     && steps.iter().all(|step| step["status"] == "completed");
                 let mut plan = base(if done { "completed" } else { "active" });
                 plan["kind"] = json!("todo_list");

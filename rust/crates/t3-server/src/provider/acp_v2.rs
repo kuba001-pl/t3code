@@ -31,15 +31,19 @@ fn known_tool_content(content: &Value) -> Value {
 
 /// Options keep their v1 names; kinds T3 cannot show are left out.
 fn known_options(options: &Value) -> Value {
-    let known = options.as_array().into_iter().flatten().filter_map(|option| {
-        if !matches!(option["type"].as_str(), Some("boolean" | "select")) {
-            return None;
-        }
-        let mut option = option.as_object()?.clone();
-        let id = option.shift_remove("configId")?;
-        option.insert("id".into(), id);
-        Some(Value::Object(option))
-    });
+    let known = options
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|option| {
+            if !matches!(option["type"].as_str(), Some("boolean" | "select")) {
+                return None;
+            }
+            let mut option = option.as_object()?.clone();
+            let id = option.shift_remove("configId")?;
+            option.insert("id".into(), id);
+            Some(Value::Object(option))
+        });
     Value::Array(known.collect())
 }
 
@@ -74,8 +78,14 @@ fn update(update: &mut Value) {
             }
             command
         }),
-        "state_update" | "terminal_update" | "terminal_output_chunk" | "plan_update"
-        | "plan_removed" | "session_info_update" | "usage_update" | "compaction_update"
+        "state_update"
+        | "terminal_update"
+        | "terminal_output_chunk"
+        | "plan_update"
+        | "plan_removed"
+        | "session_info_update"
+        | "usage_update"
+        | "compaction_update"
         | "compaction_summary_chunk" => {}
         "notice" if is_notice(update) => {}
         other => *update = json!({"sessionUpdate": UNKNOWN, "originalSessionUpdate": other}),
@@ -83,7 +93,7 @@ fn update(update: &mut Value) {
 }
 
 fn is_notice(update: &Value) -> bool {
-    update["title"].is_string()
+    update["title"].as_str().is_some_and(|title| !title.is_empty())
         && update["severity"].is_string()
         && matches!(
             update.get("description"),
@@ -111,10 +121,10 @@ fn permission(params: &mut Value, request_id: &Value) {
     } else {
         let command = subject["type"] == "command";
         let named = subject["toolCallId"].as_str().filter(|_| command);
-        let id = named.map_or_else(
-            || request_id.as_str().map_or_else(|| request_id.to_string(), str::to_owned),
-            str::to_owned,
-        );
+        // `acpRequestIdentity`: a numbered request is told from one named by the same digits.
+        let id = named
+            .or(request_id.as_str())
+            .map_or_else(|| format!("$t3:jsonrpc:number:{request_id}"), str::to_owned);
         json!({"toolCallId": id, "title": params["title"],
             "kind": if command { "execute" } else { "other" }})
     };
@@ -148,7 +158,11 @@ fn initialized(result: &Value) -> Value {
             "audio": present(&prompt["audio"]),
             "embeddedContext": present(&prompt["embeddedContext"]),
         },
-        "mcpCapabilities": {"http": present(&mcp["http"]), "sse": false, "acp": present(&mcp["acp"])},
+        "mcpCapabilities": {
+            "stdio": present(&mcp["stdio"]),
+            "http": present(&mcp["http"]),
+            "acp": present(&mcp["acp"]),
+        },
     });
     if present(session) {
         let mut supported = json!({"list": {}, "resume": {}, "close": {}});
@@ -376,7 +390,9 @@ mod tests {
         let end = json!({"stopReason": "end_turn"});
         let mut generation = v2();
         let prompt = json!({"sessionId": "s"});
-        generation.request(2, "session/prompt", prompt.clone()).unwrap();
+        generation
+            .request(2, "session/prompt", prompt.clone())
+            .unwrap();
         assert!(generation.answer(2, Ok(json!({}))).is_none());
         let ended = generation.incoming("session/update", &mut idle());
         assert_eq!(ended, Some((2, end.clone())));

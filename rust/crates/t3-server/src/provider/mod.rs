@@ -20,6 +20,8 @@ pub(crate) mod acp_registry_manage;
 mod acp_subagents;
 mod acp_terminals;
 pub(crate) mod acp_tools;
+mod acp_updates;
+mod acp_v2;
 pub mod attachments;
 pub(crate) mod auth;
 pub(crate) mod auth_flow;
@@ -331,7 +333,7 @@ struct Session {
     /// Kiro compacts through a request of its own (`compactSession`).
     compacts: bool,
     /// `nextElicitationOrdinal`.
-    elicitations: Arc<std::sync::atomic::AtomicUsize>,
+    work: Arc<Mutex<acp_updates::SessionWork>>,
     /// `acpSupportsImagePrompts`: the agent negotiated `promptCapabilities.image`.
     image_prompts: bool,
     /// `acceptsHttpMcpServers`: the agent advertised HTTP MCP servers.
@@ -2018,7 +2020,7 @@ impl Providers {
             mcp_over_acp,
             terminals,
             can_close: !initialize["agentCapabilities"]["sessionCapabilities"]["close"].is_null(),
-            elicitations: Arc::default(),
+            work: Arc::default(),
             image_prompts: initialize["agentCapabilities"]["promptCapabilities"]["image"] == true,
             accepts_http_mcp: initialize["agentCapabilities"]["mcpCapabilities"]["http"] == true,
             skipped_mcp_notice: Mutex::new(String::new()),
@@ -3838,8 +3840,20 @@ fn skipped_mcp_servers_notice(
     Some(turn.notice(
         "warning",
         &format!("MCP servers skipped: {}", names.join(", ")),
-        "This agent does not accept MCP servers that connect over HTTP, so T3 Code left them out of this session. Local command servers and signed-in servers routed through the Labs MCP gateway still work.",
+        Some("This agent does not accept MCP servers that connect over HTTP, so T3 Code left them out of this session. Local command servers and signed-in servers routed through the Labs MCP gateway still work."),
     ))
+}
+
+fn used_tokens(thread: &Value) -> Option<Value> {
+    let used = &thread["contextUsage"]["usedTokens"];
+    (!used.is_null()).then(|| used.clone())
+}
+
+/// `markSessionCompacted`: the conversation lost T3's notes, so the next prompt carries them again.
+fn forget_context(session: &Session, start: &mut TurnStart) {
+    start.turn_thread["contextUsage"] = Value::Null;
+    start.started.provider_thread["contextUsage"] = Value::Null;
+    *lock(&session.delivered) = (None, None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3856,7 +3870,9 @@ async fn run_turn(
     let engine = providers.engine.clone();
     let writer = Writer::new(engine.clone(), start.started.streaming);
     let emit = |events: Vec<Event>| writer.emit(events);
-    let mut turn = AcpTurn::new(start.ctx.clone()).with_elicitations(session.elicitations.clone());
+    let mut turn = AcpTurn::new(start.ctx.clone()).with_session(session.work.clone());
+    turn.context_used = used_tokens(&start.turn_thread);
+    turn.outgoing = prompt_parts.as_ref().map(|parts| json!(parts.blocks));
     let client = session.client.clone();
     let native_id = session.native_id();
     if let Some(notice) = skipped_mcp_servers_notice(&providers, &session, &turn) {
@@ -3918,8 +3934,12 @@ async fn run_turn(
                     }
                     if let Some(event) = thread_state_update(&mut start, &native_id, session.prompt_ids, &message) {
                         emit(vec![event]);
+                        turn.context_used = used_tokens(&start.turn_thread);
                     } else {
                         handle_inbound(&mut turn, &active, &client, &native_id, message, &emit).await;
+                        if std::mem::take(&mut turn.compacted) {
+                            forget_context(&session, &mut start);
+                        }
                     }
                 }
             },
@@ -4009,6 +4029,9 @@ async fn run_turn(
                 emit(vec![event]);
             } else {
                 handle_inbound(&mut turn, &active, &client, &native_id, message, &emit).await;
+                if std::mem::take(&mut turn.compacted) {
+                    forget_context(&session, &mut start);
+                }
             }
         }
     }
@@ -4064,10 +4087,7 @@ async fn run_turn(
     }
     events.extend(turn.flush_child_text());
     if compacting && status == "completed" {
-        start.turn_thread["contextUsage"] = Value::Null;
-        start.started.provider_thread["contextUsage"] = Value::Null;
-        // The compacted conversation lost T3's notes, so the next prompt carries them again.
-        *lock(&session.delivered) = (None, None);
+        forget_context(&session, &mut start);
         events.push(turn.compaction_item(&start.provider_turn["startedAt"]));
     }
     let mut events = turn.without_stored_nodes(events);

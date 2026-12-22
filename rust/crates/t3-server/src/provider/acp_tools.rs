@@ -179,6 +179,26 @@ fn bounded_content(content: &[Value]) -> (Option<String>, Vec<Value>) {
     (Some(format!("{TRUNCATION_MARKER}{tail}")), kept)
 }
 
+/// `sanitizeAcpToolCallContent`: what a stored entry keeps. Images and files are named, not kept.
+fn shown_content(entry: &Value) -> Value {
+    match entry["type"].as_str() {
+        Some("content") => text_entry(&display_text(&entry["content"]).unwrap_or_default()),
+        Some("diff") => {
+            let fields = if entry.get("changes").is_some() {
+                &["type", "changes", "patch"][..]
+            } else {
+                &["type", "path", "oldText", "newText"][..]
+            };
+            let kept = fields
+                .iter()
+                .filter_map(|field| Some(((*field).to_owned(), entry.get(*field)?.clone())));
+            Value::Object(kept.collect())
+        }
+        Some("terminal") => json!({"type": "terminal", "terminalId": entry["terminalId"]}),
+        _ => json!({"type": "_t3_unknown", "originalType": entry["originalType"], "raw": null}),
+    }
+}
+
 fn bound_raw_output(raw_output: &Value) -> Value {
     let mut bounded = raw_output.clone();
     if let Value::Object(record) = &mut bounded {
@@ -391,6 +411,7 @@ pub fn parse(call: &Value, fallback_status: Option<&'static str>) -> Option<Tool
         data.insert("rawOutput".into(), bound_raw_output(raw_output));
     }
     if let Some(content) = content {
+        let content = content.iter().map(shown_content).collect();
         data.insert("content".into(), Value::Array(content));
     }
     if let Some(locations) = locations(call) {
@@ -489,8 +510,51 @@ impl ToolState {
             Some("failed") if stopped => "interrupted",
             Some("failed") => "failed",
             Some("pending") => "pending",
+            Some("requiresAction") => "waiting",
             _ => "running",
         }
+    }
+
+    /// `setToolOutputText`.
+    #[must_use]
+    pub fn with_output(mut self, text: String) -> Self {
+        let output = json!({"type": "Text", "text": text});
+        self.data.insert("rawOutput".into(), output);
+        self
+    }
+
+    /// `appendToolOutputText`.
+    #[must_use]
+    pub fn with_more_output(self, text: &str) -> Self {
+        if text.is_empty() {
+            return self;
+        }
+        let output = self.data.get("rawOutput").unwrap_or(&Value::Null);
+        let shown = output
+            .as_str()
+            .or_else(|| output["text"].as_str())
+            .map(str::to_owned)
+            .or_else(|| text_from(output))
+            .unwrap_or_default();
+        self.with_output(format!("{shown}{text}"))
+    }
+
+    /// `appendToolContentText`: extends the last text entry.
+    #[must_use]
+    pub fn with_more_content(mut self, text: &str) -> Self {
+        let mut content = match self.data.get("content") {
+            Some(Value::Array(content)) => content.clone(),
+            _ => Vec::new(),
+        };
+        match content.last_mut() {
+            Some(last) if content_text(last).is_some() => {
+                let joined = format!("{}{text}", content_text(last).unwrap_or_default());
+                last["content"]["text"] = json!(joined);
+            }
+            _ => content.push(text_entry(text)),
+        }
+        self.data.insert("content".into(), Value::Array(content));
+        self
     }
 
     pub fn ended(&self) -> bool {
@@ -541,6 +605,25 @@ impl ToolState {
 
     pub fn path(&self) -> Option<String> {
         self.path_info().map(|(path, _)| path.trim().to_owned())
+    }
+}
+
+/// The row of a compaction the agent reports itself.
+pub fn compaction_item(item: &mut Value, tool: &ToolState, status: &str, used: Option<&Value>) {
+    let text = |key: &str| tool.data.get(key).and_then(text_from);
+    item["type"] = json!("compaction");
+    let error = (status == "failed")
+        .then(|| text("compactionError"))
+        .flatten();
+    let summary = error
+        .filter(|error| !error.is_empty())
+        .or_else(|| text("rawOutput"))
+        .or_else(|| text("content"));
+    if let Some(summary) = summary {
+        item["summary"] = json!(summary);
+    }
+    if let Some(used) = used {
+        item["beforeTokenCount"] = used.clone();
     }
 }
 
@@ -622,10 +705,13 @@ pub fn display_text(content: &Value) -> Option<String> {
             known_mime(&content["mimeType"]),
             String::new(),
         )),
-        kind => Some(format!(
-            "[Unsupported ACP content: {}]",
-            short(&json!(kind), 128)
-        )),
+        kind => {
+            let kind = content["originalType"].as_str().unwrap_or(kind);
+            Some(format!(
+                "[Unsupported ACP content: {}]",
+                short(&json!(kind), 128)
+            ))
+        }
     }
 }
 

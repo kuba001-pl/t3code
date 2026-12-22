@@ -949,9 +949,11 @@ impl AcpTurn {
         let questions = form.questions.clone();
         let mut events = self.close_all_text();
         let ctx = self.ctx.clone();
-        let ordinal = self
-            .elicitations
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ordinal = {
+            let mut work = super::lock(&self.work);
+            work.elicitations += 1;
+            work.elicitations - 1
+        };
         let native_item_id = format!("{}:elicitation:{ordinal}", ctx.native_turn_id);
         let key = self.key(&native_item_id);
         let request_id = ids::runtime_request(&ctx.driver, &ctx.provider_turn_id, &native_item_id);
