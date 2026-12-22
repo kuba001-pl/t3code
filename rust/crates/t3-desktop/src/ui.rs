@@ -125,7 +125,7 @@ pub fn indicator_style(
             "message-circle-question",
             theme.question_foreground,
         ),
-        ThreadIndicator::Request => ("Request", "user", crate::guest_share::ink(theme)),
+        ThreadIndicator::Request => ("Request", "user-round", crate::guest_share::ink(theme)),
         ThreadIndicator::Preparing => ("Setting up", "circle-dashed", theme.info_foreground),
         ThreadIndicator::Working => ("Working", "circle-dashed", theme.info_foreground),
         ThreadIndicator::Failed => ("Failed", "circle-alert", theme.error_foreground),

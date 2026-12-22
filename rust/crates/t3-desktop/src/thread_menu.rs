@@ -170,7 +170,8 @@ pub fn sidebar_items(
     let shortcut = |command: &str, default: &'static str| {
         open.then(|| crate::keybindings::shortcut(command, default, cx))
             .flatten()
-            .filter(|label| !label.is_empty())
+            .filter(|spec| !spec.is_empty())
+            .map(|spec| crate::keybindings::label(&spec))
     };
     let busy = matches!(
         thread.status,

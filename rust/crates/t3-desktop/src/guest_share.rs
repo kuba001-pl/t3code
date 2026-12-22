@@ -410,7 +410,7 @@ pub fn indicator(
         .text_xs()
         .font_weight(FontWeight::NORMAL)
         .text_color(theme.muted_foreground)
-        .child(icon("user", px(14.), theme.muted_foreground))
+        .child(icon("user-round", px(14.), theme.muted_foreground))
         .child(status)
         .child(
             quiet_button(id, "Stop sharing", theme).on_click(move |_, _, cx| {
