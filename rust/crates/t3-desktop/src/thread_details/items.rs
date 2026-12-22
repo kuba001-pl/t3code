@@ -148,6 +148,22 @@ fn set_item(id: &str, shown: bool, cx: &mut App) {
     );
 }
 
+/// Anything differs from the defaults.
+pub fn customized(cx: &mut App) -> bool {
+    !visibility(cx).0.is_empty() || order(cx) != BLOCKS
+}
+
+/// `RESET_THREAD_DETAILS_ITEMS`.
+pub fn reset(cx: &mut App) {
+    store::set_client(
+        vec![
+            ("threadDetailsItems".into(), json!({})),
+            ("threadDetailsOrder".into(), json!([])),
+        ],
+        cx,
+    );
+}
+
 /// The menu's rows, which the card's context menu and Settings share. `changed` runs after each
 /// choice.
 pub fn menu_rows<T: 'static>(
@@ -156,7 +172,7 @@ pub fn menu_rows<T: 'static>(
     changed: impl Fn(&mut T, bool, &mut Context<T>) + Clone + 'static,
 ) -> Div {
     let visible = visibility(cx);
-    let customized = visible != Visibility(Map::new()) || order(cx) != BLOCKS;
+    let customized = customized(cx);
     let checks = ITEMS.map(|(id, label)| {
         let shown = visible.has(id);
         let changed = changed.clone();
@@ -175,14 +191,7 @@ pub fn menu_rows<T: 'static>(
                 .when(!customized, |row| row.opacity(0.64).cursor_default())
                 .when(customized, |row| {
                     row.on_click(cx.listener(move |this, _, _, cx| {
-                        store::set_client(
-                            vec![
-                                ("threadDetailsItems".into(), json!({})),
-                                ("threadDetailsOrder".into(), json!([])),
-                                ("threadDetailsUsageEnabled".into(), Value::Bool(false)),
-                            ],
-                            cx,
-                        );
+                        reset(cx);
                         changed(this, true, cx);
                     }))
                 }),

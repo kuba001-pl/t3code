@@ -30,6 +30,7 @@ use crate::branch_toolbar::BranchToolbar;
 use crate::device_float::CardSpan;
 use crate::menu;
 use crate::pr_detail::PrRef;
+use crate::settings::store::ClientSettings;
 use crate::session::{Page, Selection, Session};
 use crate::theme::{RADIUS_2XL, Theme};
 use crate::ui::{icon, popup, theme, tip};
@@ -132,6 +133,8 @@ impl ThreadDetails {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&session, |this, _, cx| this.sync(cx)).detach();
+        cx.observe_global::<ClientSettings>(|_, cx| cx.notify())
+            .detach();
         cx.observe(&toolbar, |this, _, cx| {
             this.load_preview(cx);
             this.load_pulls(false, cx);

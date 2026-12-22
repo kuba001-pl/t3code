@@ -12,8 +12,53 @@ use super::{choices, font_previews};
 use crate::settings::widgets::{self, Row};
 use crate::settings::{ConfirmAction, SettingsEvent, SettingsView, page_section, store, title};
 use crate::theme::{Appearance, AppearanceMode, Theme};
+use crate::thread_details::items;
 use crate::theme_editor::Session;
 use crate::theme_palette as palette;
+
+/// `ThreadDetailsItemsRow`: the card's own item list in a menu.
+fn details_items(
+    view: &SettingsView,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let id = SharedString::from("thread-details-items-menu");
+    let open = view.open_menu.as_ref() == Some(&id);
+    let shown = items::visible_count(cx);
+    let count = format!("{shown} of {} on", items::ITEMS.len());
+    let popup = open.then(|| {
+        let rows = items::menu_rows(theme, cx, |this: &mut SettingsView, reset, cx| {
+            if reset {
+                this.open_menu = None;
+            }
+            cx.notify();
+        });
+        gpui_kit::deferred(
+            div().absolute().top(px(36.)).right_0().child(
+                crate::menu::surface(theme)
+                    .id("thread-details-items-popup")
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.open_menu = None;
+                        cx.notify();
+                    }))
+                    .child(rows),
+            ),
+        )
+        .with_priority(1)
+    });
+    div()
+        .relative()
+        .flex_none()
+        .child(
+            widgets::outline_button("thread-details-menu", None, count, false, theme)
+                .w(px(160.))
+                .justify_between()
+                .child(crate::ui::icon("chevron-down", px(16.), theme.foreground))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(id.clone(), cx))),
+        )
+        .children(popup)
+        .into_any_element()
+}
 
 fn hex(value: u32) -> Hsla {
     rgb(value).into()
@@ -1038,13 +1083,16 @@ pub fn render(
             .description(
                 "Choose what the thread details card shows. On the card, right-click for this list or drag an item to move it.",
             )
-            .control(
-                widgets::outline_button("thread-details-menu", None, "11 of 15 on", false, theme)
-                    .w(px(160.))
-                    .justify_between()
-                    .child(crate::ui::icon("chevron-down", px(16.), theme.foreground))
-                    .opacity(0.64),
-            )
+            .reset(items::customized(cx).then(|| {
+                widgets::reset_button("thread-details-items-reset", theme)
+                    .tooltip(crate::ui::tip("Reset to default"))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        items::reset(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }))
+            .control(details_items(view, theme, cx))
             .render(theme),
         Row::new(title("sidebar-row-layout"))
             .description("Choose what sidebar thread cards show, and where.")
