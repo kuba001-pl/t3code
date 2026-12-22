@@ -223,14 +223,21 @@ enum Asked {
     Prompt,
 }
 
+struct Prompt {
+    request: i64,
+    answered: bool,
+    /// The agent took the prompt up (`workAccepted`): an idle state before that is older than it.
+    working: bool,
+}
+
 /// One agent's protocol generation, and its prompts still running: a v2 agent answers a prompt
 /// when it accepts it and tells its end in a `state_update`.
 #[derive(Default)]
 pub struct Generation {
     v2: bool,
     asked: HashMap<i64, Asked>,
-    /// By session: the prompt's request, and whether the agent accepted it already.
-    prompts: HashMap<String, (i64, bool)>,
+    /// By session.
+    prompts: HashMap<String, Prompt>,
     /// Prompts that ended before the agent answered their request.
     ended: HashMap<i64, Value>,
 }
@@ -283,7 +290,14 @@ impl Generation {
                         data: Value::Null,
                     });
                 }
-                self.prompts.insert(session, (id, false));
+                self.prompts.insert(
+                    session,
+                    Prompt {
+                        request: id,
+                        answered: false,
+                        working: false,
+                    },
+                );
                 self.asked.insert(id, Asked::Prompt);
             }
             _ => {}
@@ -303,7 +317,7 @@ impl Generation {
         let mut answer = match result {
             Ok(answer) => answer,
             Err(error) => {
-                self.prompts.retain(|_, (prompt, _)| *prompt != id);
+                self.prompts.retain(|_, prompt| prompt.request != id);
                 self.ended.remove(&id);
                 return Some(Err(error));
             }
@@ -325,8 +339,8 @@ impl Generation {
                 if let Some(end) = self.ended.remove(&id) {
                     return Some(Ok(end));
                 }
-                for (prompt, accepted) in self.prompts.values_mut() {
-                    *accepted |= *prompt == id;
+                for prompt in self.prompts.values_mut() {
+                    prompt.answered |= prompt.request == id;
                 }
                 return None;
             }
@@ -347,17 +361,24 @@ impl Generation {
             }
             update(&mut params["update"]);
             let state = &params["update"];
+            let session = params["sessionId"].as_str().unwrap_or_default();
             if state["sessionUpdate"] != "state_update" || state["state"] != "idle" {
+                if takes_up_prompt(state)
+                    && let Some(prompt) = self.prompts.get_mut(session)
+                {
+                    prompt.working = true;
+                }
                 return None;
             }
-            let (prompt, accepted) = self
-                .prompts
-                .remove(params["sessionId"].as_str().unwrap_or_default())?;
-            let end = end_of(state);
-            if accepted {
-                return Some((prompt, end));
+            if !self.prompts.get(session)?.working {
+                return None;
             }
-            self.ended.insert(prompt, end);
+            let prompt = self.prompts.remove(session)?;
+            let end = end_of(state);
+            if prompt.answered {
+                return Some((prompt.request, end));
+            }
+            self.ended.insert(prompt.request, end);
             return None;
         };
         if self.v2 && method == "session/request_permission" {
@@ -365,6 +386,23 @@ impl Generation {
         }
         None
     }
+}
+
+fn takes_up_prompt(update: &Value) -> bool {
+    matches!(
+        update["sessionUpdate"].as_str(),
+        Some(
+            "state_update"
+                | "user_message"
+                | "user_message_chunk"
+                | "agent_message"
+                | "agent_message_chunk"
+                | "agent_thought"
+                | "agent_thought_chunk"
+                | "tool_call_update"
+                | "tool_call_content_chunk"
+        )
+    )
 }
 
 /// The answer to a prompt whose work ended with this idle state.
@@ -391,21 +429,26 @@ mod tests {
 
     #[test]
     fn a_v2_prompt_ends_when_the_agent_is_idle_and_was_answered() {
-        let idle = || {
+        let state = |state: &str| {
             json!({"method": "session/update", "params": {"sessionId": "s",
-                "update": {"sessionUpdate": "state_update", "state": "idle"}}})
+                "update": {"sessionUpdate": "state_update", "state": state}}})
         };
+        let (idle, running) = (|| state("idle"), || state("running"));
         let end = json!({"stopReason": "end_turn"});
         let mut generation = v2();
         let prompt = json!({"sessionId": "s"});
         generation
             .request(2, "session/prompt", prompt.clone())
             .unwrap();
+        // An idle state from before the prompt does not end it.
+        assert_eq!(generation.incoming("session/update", &mut idle()), None);
         assert!(generation.answer(2, Ok(json!({}))).is_none());
+        generation.incoming("session/update", &mut running());
         let ended = generation.incoming("session/update", &mut idle());
         assert_eq!(ended, Some((2, end.clone())));
         // The end can outrun the answer.
         generation.request(3, "session/prompt", prompt).unwrap();
+        generation.incoming("session/update", &mut running());
         assert_eq!(generation.incoming("session/update", &mut idle()), None);
         assert_eq!(generation.answer(3, Ok(json!({}))).unwrap().unwrap(), end);
     }

@@ -41,7 +41,7 @@ const INTERRUPT_TIMED_OUT: &str = "All fibers interrupted without error";
 /// How soon a refused turn leaves no rows of its own.
 const REFUSED_AT_ONCE: Duration = Duration::from_millis(5);
 /// `MUSE_DEFAULT_MODEL`: the catalog's default model.
-const DEFAULT_MODEL: &str = "default";
+pub(super) const DEFAULT_MODEL: &str = "default";
 
 /// `MuseProviderCapabilitiesV2`.
 pub fn capabilities() -> Value {
@@ -393,7 +393,7 @@ fn catalog(providers: &Providers, instance_id: &str) -> Vec<Value> {
 }
 
 /// `resolveModel`: `default` is the catalog's default model.
-fn resolve_model(model: &str, catalog: &[Value]) -> Option<String> {
+pub(super) fn resolve_model(model: &str, catalog: &[Value]) -> Option<String> {
     if model != DEFAULT_MODEL {
         return Some(model.to_owned());
     }
@@ -406,8 +406,14 @@ fn resolve_model(model: &str, catalog: &[Value]) -> Option<String> {
 /// `selectionEffort`: the selected reasoning effort the model offers, else its default.
 fn selection_effort(start: &RunStartContext, catalog: &[Value]) -> Option<String> {
     let model = resolve_model(start.model(), catalog)?;
+    let selected = start.model_option("reasoningEffort");
+    effort_for(&model, catalog, selected.and_then(Value::as_str))
+}
+
+/// `resolveMuseReasoningEffort`.
+pub(super) fn effort_for(model: &str, catalog: &[Value], selected: Option<&str>) -> Option<String> {
     let fallback;
-    let capabilities = match catalog.iter().find(|entry| entry["slug"] == model.as_str()) {
+    let capabilities = match catalog.iter().find(|entry| entry["slug"] == model) {
         Some(entry) => &entry["capabilities"],
         None => {
             fallback = super::status_muse::model_capabilities(None);
@@ -422,10 +428,8 @@ fn selection_effort(start: &RunStartContext, catalog: &[Value]) -> Option<String
         return None;
     }
     let options = descriptor["options"].as_array()?;
-    let selected = start
-        .model_option("reasoningEffort")
-        .and_then(Value::as_str)
-        .filter(|selected| options.iter().any(|option| option["id"] == *selected));
+    let selected =
+        selected.filter(|selected| options.iter().any(|option| option["id"] == *selected));
     let current = selected.map(str::to_owned).or_else(|| {
         str_field(descriptor, "currentValue")
             .map(str::to_owned)

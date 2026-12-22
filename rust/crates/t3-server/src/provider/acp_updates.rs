@@ -513,10 +513,14 @@ impl AcpTurn {
             item["markdown"] = plan["markdown"].clone();
             item["streaming"] = json!(!ended);
         }
+        // A plan the agent named keeps to the run that opened it.
+        let event = |kind, payload| {
+            self.event(kind, Some(&node_id), payload)
+                .run(Some(&ctx.run_id))
+        };
         vec![
-            self.event(
+            event(
                 "node.updated",
-                Some(&node_id),
                 json!({
                     "id": node_id,
                     "threadId": ctx.thread_id,
@@ -535,8 +539,8 @@ impl AcpTurn {
                     "completedAt": completed_at,
                 }),
             ),
-            self.event("plan.updated", Some(&node_id), plan),
-            self.event("turn-item.updated", Some(&node_id), item),
+            event("plan.updated", plan),
+            event("turn-item.updated", item),
         ]
     }
 }

@@ -39,7 +39,8 @@ pub(super) const SHORT_TIMEOUT: Duration = Duration::from_secs(2);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// `PI_INHERIT_MODEL_SLUG`: the model Pi itself defaults to.
 const INHERIT_MODEL: &str = "default";
-const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub(super) const THINKING_LEVELS: &[&str] =
+    &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 /// `PI_STANDARD_SERVICE_TIER`.
 const STANDARD_SERVICE_TIER: &str = "default";
 const SERVICE_TIER_COMMAND: &str = "t3-service-tier";
@@ -115,21 +116,34 @@ impl Selection {
     }
 
     fn find_reported(&self, slug: &str) -> Option<(String, String)> {
-        self.discovered.iter().flatten().find_map(|model| {
-            let provider = str_field(model, "provider")?;
-            let id = str_field(model, "id")?;
-            (format!("{provider}/{id}") == slug).then(|| (provider.to_owned(), id.to_owned()))
-        })
+        find_reported(slug, self.discovered.iter().flatten())
     }
 
-    /// `resolvePiModelSlug`.
     fn resolve(&self, slug: &str) -> Option<(String, String)> {
-        self.find_reported(slug).or_else(|| {
-            let (provider, model) = slug.split_once('/')?;
-            (!provider.is_empty() && !model.is_empty())
-                .then(|| (provider.to_owned(), model.to_owned()))
-        })
+        resolve_slug(slug, self.discovered.iter().flatten())
     }
+}
+
+/// `resolvePiModelSlug`: the provider and model a slug names, as Pi reported them if it did.
+pub(super) fn resolve_slug<'a>(
+    slug: &str,
+    reported: impl Iterator<Item = &'a Value>,
+) -> Option<(String, String)> {
+    find_reported(slug, reported).or_else(|| {
+        let (provider, model) = slug.split_once('/')?;
+        (!provider.is_empty() && !model.is_empty()).then(|| (provider.to_owned(), model.to_owned()))
+    })
+}
+
+fn find_reported<'a>(
+    slug: &str,
+    mut reported: impl Iterator<Item = &'a Value>,
+) -> Option<(String, String)> {
+    reported.find_map(|model| {
+        let provider = str_field(model, "provider")?;
+        let id = str_field(model, "id")?;
+        (format!("{provider}/{id}") == slug).then(|| (provider.to_owned(), id.to_owned()))
+    })
 }
 
 pub struct PiSession {

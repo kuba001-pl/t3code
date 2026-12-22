@@ -35,6 +35,7 @@ pub(crate) mod failure;
 mod rollback;
 pub(crate) use native_fork::is_compaction_run;
 pub use rollback::RollbackTarget;
+mod agent_text;
 pub mod app_context;
 pub mod claude;
 pub mod claude_adapter;
@@ -152,6 +153,7 @@ use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::commands::{self, canonical_provider_thread, checkpoint_capture_effect};
 use crate::orchestration::engine::{Engine, Published, Refusal};
 use crate::orchestration::lost_runtime::{self, Released};
+use crate::orchestration::mutations::canonical_thread;
 use crate::orchestration::sink::{Effect, Event, read_payload};
 use crate::orchestration::start_note;
 use crate::orchestration::worker::{Release, released_request_events};
@@ -4135,6 +4137,7 @@ async fn run_turn(
     let writer = Writer::new(engine.clone(), start.started.streaming);
     let emit = |events: Vec<Event>| writer.emit(events);
     let mut turn = AcpTurn::new(start.ctx.clone()).with_session(session.work.clone());
+    let carries_subagents = !lock(&session.carried).is_empty();
     turn.context_used = used_tokens(&start.turn_thread);
     turn.outgoing = prompt_parts.as_ref().map(|parts| json!(parts.blocks));
     let client = session.client.clone();
@@ -4427,6 +4430,16 @@ async fn run_turn(
         "interrupted" | "cancelled" => events.extend(turn.interrupt_open_tools()),
         _ => {}
     }
+    // The user's Stop also ends the subagents; a steering restart leaves them running.
+    if turn.interrupted
+        && (carries_subagents || turn.has_running_subagents())
+        && !superseded(&engine, &start.started).await
+    {
+        events.extend(turn.end_open_subagents("interrupted"));
+        for mut carried in std::mem::take(&mut *lock(&session.carried)) {
+            events.extend(carried.end_open_subagents("interrupted"));
+        }
+    }
     events.extend(turn.close_all_text());
     if status == "completed" {
         events.extend(turn.mark_final_replies());
@@ -4451,6 +4464,7 @@ async fn run_turn(
         events.push(turn.compaction_item(&start.provider_turn["startedAt"]));
     }
     let mut events = turn.without_stored_nodes(events);
+    events.extend(agent_mode_changes(&engine, &session, &start.started).await);
     // The adapter's terminal provider-turn update.
     let completed_at = now_iso();
     let mut provider_turn = start.provider_turn.clone();
@@ -4461,7 +4475,7 @@ async fn run_turn(
             json!({"driver": start.started.driver, "nativeId": prompt_id, "strength": "strong"});
     }
     provider_turn["completedAt"] = json!(completed_at);
-    provider_turn["turnTokenUsage"] = json!({"usageScope": "main_agent", "hasSubagents": turn.has_subagents(), "usageStatus": "unavailable"});
+    provider_turn["turnTokenUsage"] = json!({"usageScope": "main_agent", "hasSubagents": carries_subagents || turn.has_subagents(), "usageStatus": "unavailable"});
     let mut turn_thread = start.turn_thread.clone();
     turn_thread["updatedAt"] = json!(completed_at);
     let started = &start.started;
@@ -4578,6 +4592,65 @@ async fn run_turn(
         tokio::time::sleep(IDLE_TIMEOUT).await;
         providers.stop_idle(&session, generation).await;
     });
+}
+
+/// The thread's own picks follow a mode the agent changed during the turn, such as leaving plan
+/// mode (`reportAgentModeChanges`).
+async fn agent_mode_changes(
+    engine: &Engine,
+    session: &Session,
+    started: &Started,
+) -> Option<Event> {
+    let mut configured = session.configured.lock().await;
+    let selection = &mut configured.as_mut()?.model_selection;
+    let changes = lock(&session.config).mode_changes(selection["options"].as_array()?);
+    if changes.is_empty() {
+        return None;
+    }
+    let follow = |options: &mut Value| {
+        let mut followed = false;
+        for option in options.as_array_mut().into_iter().flatten() {
+            for (id, from, to) in &changes {
+                if option["id"] == id.as_str() && option["value"] == from.as_str() {
+                    option["value"] = json!(to);
+                    followed = true;
+                    break;
+                }
+            }
+        }
+        followed
+    };
+    follow(&mut selection["options"]);
+    let thread_id = started.thread_id.clone();
+    let mut thread = engine
+        .read(move |connection| {
+            read_payload(
+                connection,
+                "orchestration_v2_projection_threads",
+                "thread_id",
+                &thread_id,
+            )
+        })
+        .await
+        .ok()
+        .flatten()?;
+    if thread["modelSelection"]["instanceId"] != selection["instanceId"]
+        || !follow(&mut thread["modelSelection"]["options"])
+    {
+        return None;
+    }
+    let now = now_iso();
+    thread["updatedAt"] = json!(now);
+    Some(
+        started
+            .tag(Event::new(
+                &started.thread_id,
+                "thread.model-selection-updated",
+                &now,
+                canonical_thread(thread),
+            ))
+            .driver(Some(&started.driver)),
+    )
 }
 
 /// `markPromptStarted` and `steerInjection`: what a prompt's updates tell a waiting Stop or steer.

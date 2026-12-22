@@ -46,6 +46,8 @@ pub struct NativeForm {
     pub questions: Vec<Value>,
     /// Questions with a field for a typed answer.
     typed: HashSet<String>,
+    /// Questions the agent wants answered.
+    required: HashSet<String>,
 }
 
 /// `TrimmedNonEmptyString`: the schema decodes to the trimmed text.
@@ -113,6 +115,7 @@ impl NativeForm {
             dialect,
             questions: Vec::new(),
             typed: HashSet::new(),
+            required: HashSet::new(),
         };
         for (id, field) in properties {
             if !dialect.is_question(id) {
@@ -215,7 +218,22 @@ impl NativeForm {
                     })
             }
         };
-        (known && !form.questions.is_empty()).then_some(form)
+        if !known || form.questions.is_empty() {
+            return None;
+        }
+        // `withOptionalChoices`: a choice the schema leaves optional can be skipped.
+        for question in &mut form.questions {
+            if schema["required"]
+                .as_array()
+                .is_some_and(|required| required.contains(&question["id"]))
+            {
+                form.required
+                    .extend(question["id"].as_str().map(str::to_owned));
+            } else if question["options"] != json!([]) {
+                question["required"] = json!(false);
+            }
+        }
+        Some(form)
     }
 
     pub fn respond(&self, answers: &Map<String, Value>) -> Value {
@@ -230,7 +248,7 @@ impl NativeForm {
         for question in &self.questions {
             let id = question["id"].as_str()?;
             let Some(answer) = answers.get(id) else {
-                if self.dialect == Dialect::Droid {
+                if self.dialect == Dialect::Droid || self.required.contains(id) {
                     return None;
                 }
                 continue;

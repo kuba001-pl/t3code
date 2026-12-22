@@ -106,6 +106,20 @@ fn unsupported(method: &str) -> AcpError {
     }
 }
 
+/// `initialize` for an agent no thread runs in.
+pub(super) fn initialize_params() -> Value {
+    super::acp_flavor::initialize_params(
+        json!({
+            "auth": {"terminal": false},
+            "elicitation": {"url": {}},
+            "fs": {"readTextFile": false, "writeTextFile": false},
+            "terminal": false,
+            "session": {"notices": {}, "compaction": {}},
+        }),
+        json!({"name": "t3-code-session-manager", "version": "0.0.0"}),
+    )
+}
+
 /// `makeAcpRegistryManagementRuntime` + its `initialize`, then `run` against the agent.
 async fn with_agent<F, Fut>(
     instance_id: &str,
@@ -132,17 +146,7 @@ where
     })
     .map_err(|error| management_failure(operation, &error))?;
     let work = async {
-        let params = super::acp_flavor::initialize_params(
-            json!({
-                "auth": {"terminal": false},
-                "elicitation": {"url": {}},
-                "fs": {"readTextFile": false, "writeTextFile": false},
-                "terminal": false,
-                "session": {"notices": {}, "compaction": {}},
-            }),
-            json!({"name": "t3-code-session-manager", "version": "0.0.0"}),
-        );
-        let initialized = client.request("initialize", params).await?;
+        let initialized = client.request("initialize", initialize_params()).await?;
         run(client.clone(), initialized).await
     };
     let result = tokio::time::timeout(MANAGEMENT_TIMEOUT, work).await;

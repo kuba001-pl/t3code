@@ -1067,6 +1067,7 @@ impl Orchestrator {
             accepts: |reply| reply.get("branch").is_some_and(Value::is_string),
             selection,
             project_id: inputs.project_id.clone(),
+            attachments: attachments.to_vec(),
         };
         let orchestrator = self.clone();
         tokio::spawn(async move {

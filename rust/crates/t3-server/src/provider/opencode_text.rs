@@ -1,6 +1,7 @@
 //! OpenCode text generation (`packages/provider-opencode/src/server/textGeneration.ts` for 1.x,
 //! `v2/textGeneration.ts` for 2.x): a temporary session answers one prompt and is removed.
 
+use std::path::Path;
 use std::time::Duration;
 
 use reqwest::Method;
@@ -30,14 +31,17 @@ pub(super) async fn generate(
     launch: &Launch,
     selection: &Value,
     request: &TextRequest,
+    attachments: &Path,
 ) -> Result<String, String> {
+    let images: Vec<Value> = request.images().cloned().collect();
     // An unreadable version is taken for 1.x, whose own start reports what is wrong.
     if opencode1_server::runs_v2(instance_id, launch)
         .await
         .unwrap_or(false)
     {
         return opencode_server::with_conn(instance_id, launch, |conn| async move {
-            generate_v2(&conn, selection, request).await
+            let files = super::opencode::prompt_files(&conn, &images, attachments);
+            generate_v2(&conn, selection, request, files).await
         })
         .await
         .map_err(|error| {
@@ -54,7 +58,8 @@ pub(super) async fn generate(
         launch,
         &request.cwd,
         |client, version| async move {
-            generate_v1(&client, &version, selection, request, deadline).await
+            let files = opencode1_server::file_parts(attachments, &images);
+            generate_v1(&client, &version, selection, request, files, deadline).await
         },
     );
     tokio::time::timeout_at(deadline + ABORT_TIMEOUT + CLEANUP_TIMEOUT, run)
@@ -67,6 +72,7 @@ async fn generate_v1(
     version: &str,
     selection: &Value,
     request: &TextRequest,
+    files: Vec<Value>,
     deadline: tokio::time::Instant,
 ) -> Result<String, String> {
     if let Some(broken) = super::status_opencode::broken_version(version) {
@@ -91,7 +97,7 @@ async fn generate_v1(
         return Err("OpenCode session.create returned no session payload.".to_owned());
     };
     let path = format!("/session/{session_id}");
-    let prompt = prompt_v1(client, &path, selection, request);
+    let prompt = prompt_v1(client, &path, selection, request, files);
     let result = match tokio::time::timeout_at(deadline, prompt).await {
         Ok(result) => result,
         Err(_) => {
@@ -117,6 +123,7 @@ async fn prompt_v1(
     session: &str,
     selection: &Value,
     request: &TextRequest,
+    files: Vec<Value>,
 ) -> Result<String, String> {
     let slug = selection["model"].as_str().unwrap_or_default();
     let (provider, model) = parse_model(slug).ok_or(BAD_MODEL)?;
@@ -134,7 +141,9 @@ async fn prompt_v1(
     if let Some(variant) = variant {
         body["variant"] = json!(variant);
     }
-    body["parts"] = json!([{"type": "text", "text": request.prompt}]);
+    let mut parts = vec![json!({"type": "text", "text": request.prompt})];
+    parts.extend(files);
+    body["parts"] = json!(parts);
     let reply = client
         .post(&format!("{session}/message"), &body)
         .await
@@ -187,6 +196,7 @@ async fn generate_v2(
     conn: &Conn,
     selection: &Value,
     request: &TextRequest,
+    files: Vec<Value>,
 ) -> Result<String, String> {
     let slug = selection["model"].as_str().unwrap_or_default();
     let (provider, model) = parse_model(slug).ok_or(BAD_MODEL)?;
@@ -216,7 +226,11 @@ async fn generate_v2(
     let session_id = created["id"].as_str().unwrap_or_default();
     let path = format!("/api/session/{session_id}");
     let run = async {
-        conn.post(&format!("{path}/prompt"), &json!({"text": request.prompt}))
+        let mut prompt = json!({"text": request.prompt});
+        if !files.is_empty() {
+            prompt["files"] = json!(files);
+        }
+        conn.post(&format!("{path}/prompt"), &prompt)
             .await
             .map_err(failed)?;
         reply_v2(conn, &path, session_id, &mut events).await

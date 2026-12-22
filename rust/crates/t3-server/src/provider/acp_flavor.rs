@@ -4,6 +4,8 @@
 //! MCP transports it takes, and how a thread's model, options and runtime mode reach its session
 //! (`configureSession`).
 
+use std::collections::HashMap;
+
 use serde_json::{Map, Value, json};
 
 use super::acp::{AcpClient, AcpError};
@@ -578,6 +580,8 @@ struct NativeBuild {
 pub struct ConfigState {
     /// What the agent ran in before T3 switched it to its plan mode.
     native_build: Option<NativeBuild>,
+    /// The modes T3 left the agent in, by option (`configuredModes`).
+    configured_modes: HashMap<String, String>,
     pub config_options: Vec<Value>,
     pub models: Option<Value>,
     pub modes: Option<Value>,
@@ -593,6 +597,7 @@ impl ConfigState {
             models: result.get("models").filter(|m| !m.is_null()).cloned(),
             modes: result.get("modes").filter(|m| !m.is_null()).cloned(),
             native_build: None,
+            configured_modes: HashMap::new(),
         }
     }
 
@@ -659,6 +664,45 @@ impl ConfigState {
             })
             .cloned()
             .collect()
+    }
+
+    /// `readModes`: what each mode option T3 offers stands on.
+    fn live_modes(&self) -> HashMap<String, String> {
+        let mut modes = HashMap::new();
+        let mut native = false;
+        for option in self.plan_sensitive_options() {
+            let id = option["id"].as_str().unwrap_or_default();
+            native |= id == SESSION_MODE_OPTION;
+            if let Some(value) = option["currentValue"].as_str().and_then(choice_id) {
+                modes.insert(id.to_owned(), value);
+            }
+        }
+        if !native
+            && let Some((current, _)) = self.mode_state()
+            && let Some(value) = choice_id(&current)
+        {
+            modes.insert(SESSION_MODE_OPTION.to_owned(), value);
+        }
+        modes
+    }
+
+    /// `reportAgentModeChanges`: the picks among `options` the agent itself moved away from, as
+    /// (option, its value, the agent's value).
+    pub fn mode_changes(&mut self, options: &[Value]) -> Vec<(String, String, String)> {
+        let live = self.live_modes();
+        let changes: Vec<_> = options
+            .iter()
+            .filter_map(|option| {
+                let (id, picked) = (option["id"].as_str()?, option["value"].as_str()?);
+                let value = live.get(id)?;
+                (self.configured_modes.get(id) != Some(value) && value != picked)
+                    .then(|| (id.to_owned(), picked.to_owned(), value.clone()))
+            })
+            .collect();
+        if !changes.is_empty() {
+            self.configured_modes = live;
+        }
+        changes
     }
 
     fn mode_option(&self) -> Option<&Value> {
@@ -857,7 +901,11 @@ impl Configurer<'_> {
     }
 
     /// The generic catalog write (`applyCatalogModel`); false when the session does not offer it.
-    async fn apply_catalog_model(&self, flavor: &Flavor, model: &str) -> Result<bool, AcpError> {
+    pub(super) async fn apply_catalog_model(
+        &self,
+        flavor: &Flavor,
+        model: &str,
+    ) -> Result<bool, AcpError> {
         let state = self.snapshot();
         let custom = flavor.custom_models.iter().any(|custom| custom == model);
         if let Some(option) = state.model_option() {
@@ -1034,6 +1082,8 @@ impl Configurer<'_> {
         } else {
             self.leave_plan_mode(locked).await?;
         }
+        let mut state = super::lock(self.state);
+        state.configured_modes = state.live_modes();
         Ok(())
     }
 

@@ -4,6 +4,7 @@
 //! the session's graph (`opencode_graph.rs`), which takes the server's events in order.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -317,19 +318,17 @@ pub(super) fn with_reported_model(
     Some(thread)
 }
 
-/// `trimMessageText`.
 /// `promptFiles`: native images as `file://` URLs, only for a server sharing T3's attachments
 /// folder and only for files that still exist (OpenCode rejects the whole prompt otherwise).
-fn prompt_files(conn: &Conn, attachments: &[Value], providers: &Providers) -> Vec<Value> {
+pub(super) fn prompt_files(conn: &Conn, attachments: &[Value], dir: &Path) -> Vec<Value> {
     if conn.external {
         return Vec::new();
     }
-    let dir = providers.engine().config.attachments_dir();
     attachments
         .iter()
         .filter(|attachment| super::attachments::is_native_image(attachment))
         .filter_map(|attachment| {
-            let path = super::attachments::resolve_path(&dir, attachment)?;
+            let path = super::attachments::resolve_path(dir, attachment)?;
             if !path.exists() {
                 return None;
             }
@@ -339,6 +338,7 @@ fn prompt_files(conn: &Conn, attachments: &[Value], providers: &Providers) -> Ve
         .collect()
 }
 
+/// `trimMessageText`.
 pub(super) fn trim_message_text(text: &str) -> String {
     let leading = regex::Regex::new(r"^\s*\n").expect("leading blank lines");
     let trimmed = leading.replace(text, "").trim_end().to_owned();
@@ -2906,7 +2906,8 @@ impl OcSession {
             attachments,
             &providers.engine().config.attachments_dir(),
         )));
-        let files = prompt_files(&self.conn(), attachments, providers);
+        let dir = providers.engine().config.attachments_dir();
+        let files = prompt_files(&self.conn(), attachments, &dir);
         if !files.is_empty() {
             body["files"] = json!(files);
         }
