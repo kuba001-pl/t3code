@@ -164,6 +164,7 @@ pub fn driver_capabilities(driver: &str) -> Option<Value> {
         "codex" => Some(crate::provider::codex::capabilities()),
         "claudeAgent" => Some(crate::provider::claude::capabilities()),
         "opencode" => Some(crate::provider::opencode_adapter::capabilities(false)),
+        "fx" | "kiro" | "acpRegistry" => Some(crate::provider::acp_flavor::declared(driver)),
         _ => None,
     }
 }
@@ -523,7 +524,10 @@ pub fn decide_fork_dispatch(
         && (!from_specific_turn || flag(&fork_capabilities, "threads", "canForkFromTurn"))
         && fork_capabilities["identity"]["nativeThreadIds"] == "strong"
         // Only these adapters fork a native conversation at turn start in this server.
-        && matches!(driver.as_str(), "codex" | "claudeAgent" | "opencode");
+        && matches!(
+            driver.as_str(),
+            "codex" | "claudeAgent" | "opencode" | "fx" | "kiro" | "acpRegistry"
+        );
     let execution = if !has_source {
         None
     } else if native {

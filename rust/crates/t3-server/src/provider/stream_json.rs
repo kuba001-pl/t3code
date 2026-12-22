@@ -38,6 +38,8 @@ pub struct StreamJsonClient {
     waiters: Waiters,
     /// The last of what the CLI wrote to stderr, to say why it exited.
     stderr_tail: Arc<std::sync::Mutex<String>>,
+    /// Adds a frame to what the reader reads; gone once the CLI's stdout ends.
+    pub frames: mpsc::WeakUnboundedSender<Value>,
 }
 
 const CLAUDE_HOST_SESSION_VARIABLES: &[&str] = &[
@@ -147,6 +149,7 @@ impl StreamJsonClient {
         }
         let waiters: Waiters = Arc::default();
         let (tx, rx) = mpsc::unbounded_channel();
+        let frames = tx.downgrade();
         let reader_waiters = waiters.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
@@ -190,6 +193,7 @@ impl StreamJsonClient {
                 child: Mutex::new(child),
                 waiters,
                 stderr_tail,
+                frames,
             }),
             rx,
         ))

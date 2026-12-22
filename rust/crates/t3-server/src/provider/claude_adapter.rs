@@ -795,6 +795,9 @@ impl ClaudeTurn {
     }
 
     fn route_frame(&mut self, message: &Value, replayed: bool) -> Vec<Event> {
+        if message["type"] == super::claude_transcripts::EFFORT_FRAME {
+            return self.on_followed_effort(message);
+        }
         if !self.settled
             && let Some(events) = self.on_condition(message)
         {

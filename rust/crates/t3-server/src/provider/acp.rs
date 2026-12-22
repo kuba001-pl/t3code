@@ -297,7 +297,7 @@ impl AcpClient {
                 id,
                 Waiter::Reply {
                     reply: tx,
-                    opens: method == "session/new",
+                    opens: matches!(method, "session/new" | "session/fork"),
                 },
             );
         self.write(self.request_frame(id, method, params)).await?;

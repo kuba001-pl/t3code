@@ -385,8 +385,6 @@ pub struct ClaudeSession {
     subagents: Mutex<super::claude_subagents::Registry>,
     /// The last finished turn: a running subagent's frames read while idle still belong to it.
     settled: Mutex<Option<ClaudeTurn>>,
-    /// Checkpoints of ended runs whose background subagents still run, by run.
-    held_checkpoints: Mutex<HashMap<String, Vec<crate::orchestration::sink::Effect>>>,
     /// `awaitBackgroundTasks` calls for whichever reader holds the roster: the running turn,
     /// or the between-turns reader.
     waits: Mutex<Vec<WaitRequest>>,
@@ -479,22 +477,18 @@ fn apply_waits(session: &ClaudeSession, turn: &mut ClaudeTurn) -> Vec<Event> {
 
 impl ClaudeSession {
     /// Ends the subagents a closed CLI ran, on the turn that last ran.
-    fn end_subagents(
-        &self,
-        interrupted: bool,
-    ) -> (Vec<Event>, Vec<crate::orchestration::sink::Effect>) {
+    fn end_subagents(&self, interrupted: bool) -> Vec<Event> {
         let mut registry = lock(&self.subagents);
         let mut stash = lock(&self.stash);
         let mut settled = lock(&self.settled);
         let Some(turn) = settled.as_mut() else {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         };
         turn.subagents = std::mem::take(&mut *registry);
         let status = if interrupted { "cancelled" } else { "failed" };
         let events = turn.end_subagents(status, stash.make_contiguous());
         *registry = std::mem::take(&mut turn.subagents);
-        let closed = std::mem::take(&mut registry.newly_closed);
-        (events, self.release_checkpoints(closed))
+        events
     }
 
     /// The CLI ended by itself while no turn ran: the thread's agent hears what work it lost, and
@@ -573,21 +567,10 @@ impl ClaudeSession {
                 Err(error) => eprintln!("claude: lost work not read: {error}"),
             }
         }
-        let (ended, checkpoints) = self.end_subagents(false);
-        events.extend(ended);
-        effects.extend(checkpoints);
+        events.extend(self.end_subagents(false));
         if let Err(error) = engine.write(events, effects).await {
             eprintln!("claude: failed to record the CLI's exit: {error}");
         }
-    }
-
-    /// The held checkpoints of runs whose last subagent just settled.
-    fn release_checkpoints(&self, runs: Vec<String>) -> Vec<crate::orchestration::sink::Effect> {
-        let mut held = lock(&self.held_checkpoints);
-        runs.iter()
-            .filter_map(|run| held.remove(run))
-            .flatten()
-            .collect()
     }
 
     /// Closes the CLI; the credential it held ends with it.
@@ -855,9 +838,8 @@ impl Sessions {
                 &session.payload,
                 Some("launch"),
             )];
-            let (ended, checkpoints) = session.end_subagents(true);
-            events.extend(ended);
-            if let Err(error) = engine.write(events, checkpoints).await {
+            events.extend(session.end_subagents(true));
+            if let Err(error) = engine.write(events, Vec::new()).await {
                 eprintln!("claude: failed to record the stop: {error}");
             }
         }
@@ -1189,7 +1171,6 @@ async fn open_session(
         turn_wanted: tokio::sync::Notify::new(),
         subagents: Mutex::new(super::claude_subagents::Registry::default()),
         settled: Mutex::new(None),
-        held_checkpoints: Mutex::new(HashMap::new()),
         waits: Mutex::new(Vec::new()),
         wait_ready: tokio::sync::Notify::new(),
         cwd: start.cwd.clone(),
@@ -1528,20 +1509,16 @@ pub(crate) async fn start_turn(
         latest_plans: providers.claude.latest_plans.clone(),
     };
     let mut turn = ClaudeTurn::new(ctx);
-    // A newer run takes the provider thread over, so the ended runs it still held stop
-    // ingesting and capture their checkpoints (`providerThreadOwnerLost`).
-    let released: Vec<_> = lock(&session.held_checkpoints)
-        .drain()
-        .flat_map(|(_, effects)| effects)
-        .collect();
-    if !released.is_empty() {
-        providers
-            .engine()
-            .write(Vec::new(), released)
-            .await
-            .map_err(|error| failed(error.to_string()))?;
-    }
     turn.subagents = std::mem::take(&mut *lock(&session.subagents));
+    turn.subagents.transcripts = {
+        let base = launch_base(&instance_entry(&providers.engine().config, &instance_id));
+        super::claude_fork::config_dir(&base.env).map(|config_dir| {
+            super::claude_transcripts::Transcripts {
+                config_dir: std::path::Path::new(&start.cwd).join(config_dir),
+                session_id: lock(&session.native_id).clone(),
+            }
+        })
+    };
     turn.continuation = start.provider_continuation;
     if turn.continuation {
         turn.subagents.wake.offered = false;
@@ -2044,6 +2021,10 @@ async fn run_turn(
                     break ("failed", None, None);
                 }
                 Some((message, decided)) => {
+                if message["type"] == super::claude_transcripts::EFFORT_FRAME {
+                    writer.emit(turn.on_message(&message));
+                    continue;
+                }
                 if !decided && message["type"] != "control_request" {
                     session.answered.store(true, Ordering::Relaxed);
                 }
@@ -2147,6 +2128,7 @@ async fn run_turn(
                             continue;
                         }
                         active.steered.store(false, Ordering::Relaxed);
+                        writer.emit(turn.models_from_transcripts());
                         if !turn.continuation {
                             turn.subagents.wake.mark_absorbed(lock(&session.stash).iter());
                         }
@@ -2269,14 +2251,20 @@ async fn run_turn(
                             turn.provider_thread["nativeMetadata"] = thread;
                             writer.emit(turn.roster_update());
                         }
+                        if turn.subagents.awaits_flush(&message) {
+                            tokio::time::sleep(super::claude_transcripts::FLUSH).await;
+                        }
                         writer.emit(turn.on_message(&message));
-                        let closed = std::mem::take(&mut turn.subagents.newly_closed);
-                        if !closed.is_empty() {
-                            writer.flush().await;
-                            let effects = session.release_checkpoints(closed);
-                            if !effects.is_empty() && let Err(error) = engine.write(Vec::new(), effects).await {
-                                eprintln!("claude held checkpoint: {error}");
-                            }
+                        if let Some((task, run)) = turn.effort_to_follow(&message)
+                            && let Some(transcripts) = turn.subagents.transcripts.clone()
+                        {
+                            super::claude_transcripts::follow_effort(
+                                transcripts,
+                                turn.subagents.running.clone(),
+                                client.frames.clone(),
+                                task,
+                                run,
+                            );
                         }
                     }
                 }
@@ -2383,8 +2371,6 @@ async fn run_turn(
             finished.insert(finished.len() - 1, notice);
         }
     }
-    // Node captures a run's checkpoint when its ingestion ends, after its subagents settle.
-    let held = turn.subagents.holds_run(&started.run_id);
     // Background tasks outlive a failed turn while the process that ran it stays open.
     let keeps_tasks = status == "completed"
         || (status == "failed" && !session.process_gone.load(Ordering::Relaxed));
@@ -2442,22 +2428,15 @@ async fn run_turn(
         writer.finish(terminal, Vec::new()).await;
     } else {
         let settled = finalize(&engine, &started, status, terminal).await;
-        let effects = checkpoint_effects(&started);
-        let effects = if held {
-            lock(&session.held_checkpoints).insert(started.run_id.clone(), effects);
-            Vec::new()
-        } else {
-            effects
-        };
-        writer.finish(settled, effects).await;
+        writer.finish(settled, checkpoint_effects(&started)).await;
     }
     turn.settled = true;
     *lock(&session.settled) = Some(turn);
     let exited = result.is_none() && !session.process_gone.load(Ordering::Relaxed);
     if exited || session.process_gone.load(Ordering::Relaxed) {
-        let (events, effects) = session.end_subagents(status == "interrupted");
-        if !(events.is_empty() && effects.is_empty())
-            && let Err(error) = engine.write(events, effects).await
+        let events = session.end_subagents(status == "interrupted");
+        if !events.is_empty()
+            && let Err(error) = engine.write(events, Vec::new()).await
         {
             eprintln!("claude: failed to end the closed CLI's subagents: {error}");
         }
@@ -2652,8 +2631,29 @@ fn read_between_turns(
                 }
                 break;
             };
+            if message["type"] == super::claude_transcripts::EFFORT_FRAME {
+                let events = {
+                    let mut registry = lock(&session.subagents);
+                    let mut settled = lock(&session.settled);
+                    settled.as_mut().map_or_else(Vec::new, |turn| {
+                        turn.subagents = std::mem::take(&mut *registry);
+                        turn.idle_frame = true;
+                        let events = turn.on_message(&message);
+                        *registry = std::mem::take(&mut turn.subagents);
+                        events
+                    })
+                };
+                if let Err(error) = providers.engine().write(events, Vec::new()).await {
+                    eprintln!("claude subagent effort: {error}");
+                }
+                continue;
+            }
             let message = session.arrived(&providers, message);
             session.end_tails(&message).await;
+            let unflushed = lock(&session.subagents).awaits_flush(&message);
+            if unflushed {
+                tokio::time::sleep(super::claude_transcripts::FLUSH).await;
+            }
             if message["type"] == "prompt_suggestion" {
                 let text = message["suggestion"].as_str().unwrap_or_default().trim();
                 if suggest && !text.is_empty() && lock(&session.active).is_none() {
@@ -2661,7 +2661,7 @@ fn read_between_turns(
                 }
                 continue;
             }
-            let (events, effects) = {
+            let events = {
                 let mut registry = lock(&session.subagents);
                 let mut stash = lock(&session.stash);
                 let mut settled = lock(&session.settled);
@@ -2703,17 +2703,16 @@ fn read_between_turns(
                     events.extend(turn.on_roster_frame(&message));
                     *registry = std::mem::take(&mut turn.subagents);
                 }
-                let closed = std::mem::take(&mut registry.newly_closed);
                 if hold {
                     stash.push_back(message);
                 }
                 if offers {
                     offer_wake(&providers, &mut registry, &thread_id);
                 }
-                (events, session.release_checkpoints(closed))
+                events
             };
-            if !(events.is_empty() && effects.is_empty())
-                && let Err(error) = providers.engine().write(events, effects).await
+            if !events.is_empty()
+                && let Err(error) = providers.engine().write(events, Vec::new()).await
             {
                 eprintln!("claude idle subagent frame: {error}");
             }

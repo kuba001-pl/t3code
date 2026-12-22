@@ -39,6 +39,7 @@ mod claude_output_tail;
 mod claude_roster;
 mod claude_subagents;
 mod claude_tools;
+mod claude_transcripts;
 mod claude_wake;
 pub mod codex;
 pub mod codex_adapter;
@@ -146,13 +147,13 @@ pub fn session_id_for(driver: &str, instance_id: &str, thread_id: &str) -> Strin
     }
 }
 
-/// `AcpProviderCapabilitiesV2` as the generic ACP adapter reports them.
+/// `AcpProviderCapabilitiesV2`.
 pub(crate) fn acp_capabilities() -> Value {
     json!({
-        "sessions": {"supportsMultipleProviderThreadsPerSession": false, "supportsModelSwitchInSession": true,
+        "sessions": {"supportsMultipleProviderThreadsPerSession": false, "supportsModelSwitchInSession": false,
             "supportsProviderSwitchingViaHandoff": true, "supportsRuntimeModeSwitchInSession": false,
             "pendingRequestsSurviveRestart": false},
-        "threads": {"canCreateEmptyThread": true, "canReadThreadSnapshot": true, "canRollbackThread": true,
+        "threads": {"canCreateEmptyThread": true, "canReadThreadSnapshot": false, "canRollbackThread": true,
             "canForkThread": false, "canForkFromTurn": false, "canForkFromSubagentThread": false,
             "exposesNativeThreadId": true},
         "turns": {"exposesNativeTurnId": false, "emitsTurnStarted": true, "emitsTurnCompleted": true,
@@ -162,7 +163,7 @@ pub(crate) fn acp_capabilities() -> Value {
         "streaming": {"streamsAssistantText": true, "streamsReasoning": true, "streamsToolOutput": true,
             "streamsPlanText": false, "emitsMessageCompleted": true},
         "tools": {"exposesToolItemIds": true, "emitsToolStarted": true, "emitsToolCompleted": true,
-            "emitsToolOutput": true, "supportsMcpTools": true, "supportsDynamicToolCallbacks": false},
+            "emitsToolOutput": true, "supportsMcpTools": false, "supportsDynamicToolCallbacks": false},
         "approvals": {"supportsCommandApproval": true, "supportsFileReadApproval": true,
             "supportsFileChangeApproval": true, "supportsApplyPatchApproval": false,
             "approvalsHaveNativeRequestIds": false, "approvalCallbacksAreLiveOnly": true,
@@ -178,7 +179,7 @@ pub(crate) fn acp_capabilities() -> Value {
             "supportsFullThreadHandoff": true, "maxRecommendedHandoffChars": null},
         "checkpointing": {"appCanCheckpointFilesystem": true, "supportsNestedCheckpointScopes": true,
             "providerCanRollbackConversation": false, "providerRollbackReturnsSnapshot": true,
-            "providerCanReadConversationSnapshot": true},
+            "providerCanReadConversationSnapshot": false},
         "identity": {"nativeThreadIds": "strong", "nativeTurnIds": "weak", "nativeItemIds": "weak",
             "nativeRequestIds": "weak"},
         "runtimePolicy": {"enforcement": "client-boundary"},
@@ -842,7 +843,7 @@ impl Providers {
 
     async fn start_acp_turn(
         self: &Arc<Self>,
-        start: RunStartContext,
+        mut start: RunStartContext,
         run_id: &str,
         driver: &str,
     ) -> Result<(), ProviderError> {
@@ -917,11 +918,48 @@ impl Providers {
             }
         };
 
+        // A fork's first run forks the source's session (`loadProviderThread`).
+        let mut forked = None;
+        if start.provider_thread["nativeThreadRef"]["nativeId"].is_null()
+            && let Some(fork) = start.native_fork.clone()
+        {
+            let failure = if fork.eligible {
+                match Box::pin(self.fork_acp_session(&session, &start, &fork)).await {
+                    Ok(()) => None,
+                    Err(error) => {
+                        // `ProviderAdapterForkThreadError` wraps the cause, so the notice names
+                        // the thread.
+                        let failure = format!(
+                            "Failed to fork {driver} provider thread {}.",
+                            fork.source_provider_thread["id"]
+                                .as_str()
+                                .unwrap_or_default()
+                        );
+                        if start.will_retry {
+                            return Err(failed(format!("{failure} {error}")));
+                        }
+                        eprintln!(
+                            "provider: Starting a native fork in a fresh native session: {error}"
+                        );
+                        Some(failure)
+                    }
+                }
+            } else {
+                None
+            };
+            if fork.eligible && failure.is_none() {
+                forked = Some(fork);
+            } else {
+                self.native_fork_fallback(&mut start, &fork, failure)
+                    .await?;
+            }
+        }
+
         // ACP agents cannot truncate: a rollback left a fresh session the summary must refill.
         let handoffs = self
             .prepare_handoffs(&start, &session.native_id(), false, false)
             .await?;
-        let (started, begun) = begin_run(
+        let (started, mut begun) = begin_run(
             &start,
             run_id,
             driver,
@@ -934,6 +972,9 @@ impl Providers {
                 handoffs.shape_running_thread(&start, thread, true);
             },
         );
+        if let Some(fork) = &forked {
+            begun.insert(1, fork.consumed_event(&start, &started.provider_thread));
+        }
         events.extend(begun);
         handoffs.place_recovery_item(&start, run_id, &mut events);
         // The running transition, then the handoffs pending and delivered inline (one prompt).
@@ -1147,6 +1188,53 @@ impl Providers {
             turn,
             prompt,
         ));
+        Ok(())
+    }
+
+    /// `forkThread`: the agent copies the source's session up to the forked turn, and this
+    /// thread's agent goes on in the copy.
+    async fn fork_acp_session(
+        &self,
+        session: &Session,
+        start: &RunStartContext,
+        fork: &native_fork::NativeFork,
+    ) -> Result<(), String> {
+        let threads = lock(&session.payload)["capabilities"]["threads"].clone();
+        if threads["canForkThread"] != true {
+            return Err("ACP driver did not negotiate session/fork".into());
+        }
+        let meta = match acp_flavor::fork_point(
+            fork,
+            &session.flavor.driver,
+            threads["canForkFromTurn"] == true,
+        ) {
+            acp_flavor::ForkPoint::Head => None,
+            acp_flavor::ForkPoint::Prompt(id) => Some(json!({"kiro": {"messageId": id}})),
+            acp_flavor::ForkPoint::Unreachable => {
+                return Err("ACP session/fork can only fork the current session head".into());
+            }
+        };
+        let source = fork.source_provider_thread["nativeThreadRef"]["nativeId"]
+            .as_str()
+            .ok_or("The source thread has no ACP session")?;
+        let mut params = session.flavor.session_params(
+            json!({"sessionId": source, "cwd": start.cwd}),
+            session.mcp_servers.clone(),
+        );
+        if let Some(meta) = meta {
+            params["_meta"] = meta;
+        }
+        let forked = session
+            .client
+            .request("session/fork", params)
+            .await
+            .map_err(|error| error.to_string())?;
+        let id = forked["sessionId"]
+            .as_str()
+            .ok_or("session/fork returned no sessionId")?;
+        *lock(&session.native_id) = id.to_owned();
+        *lock(&session.delivered) = (None, None);
+        *session.configured.lock().await = None;
         Ok(())
     }
 
@@ -1695,7 +1783,12 @@ impl Providers {
     ) -> Result<(), ProviderError> {
         if self
             .codex
-            .interrupt(provider_session_id, provider_thread_id, provider_turn_id)
+            .interrupt(
+                &self.engine,
+                provider_session_id,
+                provider_thread_id,
+                provider_turn_id,
+            )
             .await
             || self
                 .claude

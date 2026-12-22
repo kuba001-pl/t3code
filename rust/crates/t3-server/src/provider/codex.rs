@@ -751,6 +751,7 @@ impl Sessions {
     /// `interruptTurn`. A Stop after the turn ended reaches the commands it left running.
     pub async fn interrupt(
         &self,
+        engine: &crate::orchestration::engine::Engine,
         provider_session_id: &str,
         provider_thread_id: &str,
         provider_turn_id: &str,
@@ -784,20 +785,29 @@ impl Sessions {
         for (native_turn, native_thread, terminals) in settled {
             interrupt_lineage(&session, &native_thread).await;
             end_terminals(&session, &native_thread, terminals).await;
-            // The settle that follows this Stop records how the commands ended.
-            let mut turns = lock(&session.settled_turns);
-            if let Some(settled) = turns.get_mut(&native_turn) {
+            // The settle that follows this Stop writes the commands' items.
+            let ended = {
+                let mut turns = lock(&session.settled_turns);
+                let Some(settled) = turns.get_mut(&native_turn) else {
+                    continue;
+                };
                 let running: Vec<String> = settled
                     .turn
                     .running_commands()
                     .into_iter()
                     .map(|(id, _)| id)
                     .collect();
-                settled.turn.close_commands(&running, "interrupted");
+                let events = settled.turn.close_commands(&running, "interrupted");
                 if !settled.turn.has_background_work() && settled.unknown.is_empty() {
                     turns.remove(&native_turn);
                 }
-            }
+                events
+            };
+            let nodes = ended
+                .into_iter()
+                .filter(|event| event.kind == "node.updated")
+                .collect();
+            let _ = write_by_thread(engine, nodes).await;
         }
         true
     }

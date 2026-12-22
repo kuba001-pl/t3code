@@ -170,26 +170,13 @@ impl Flavor {
         )
     }
 
-    /// `negotiatedCapabilities` over the flavor's declared capabilities. Forks stay off: this
-    /// server does not run them for ACP agents yet, so orchestration hands off instead.
+    /// `negotiatedCapabilities` over the flavor's declared capabilities.
     pub fn capabilities(&self, initialize: &Value, setup: &Value) -> Value {
-        let mut capabilities = super::acp_capabilities();
-        match self.kind {
-            FlavorKind::Fx => {
-                capabilities["turns"]["supportsActiveSteering"] = json!(fx_steers(initialize));
-                capabilities["turns"]["activeSteeringAcceptsAttachments"] = json!(false);
-            }
-            FlavorKind::Kiro => {
-                capabilities["turns"]["supportsActiveSteering"] = json!(true);
-                capabilities["turns"]["activeSteeringInterruptsTools"] = json!(false);
-                capabilities["turns"]["activeSteeringAcceptsAttachments"] = json!(false);
-            }
-            FlavorKind::Generic => {}
+        let mut capabilities = declared(&self.driver);
+        if self.kind == FlavorKind::Fx {
+            capabilities["turns"]["supportsActiveSteering"] = json!(fx_steers(initialize));
         }
-        if self.kind != FlavorKind::Generic {
-            capabilities["subagents"]["supportsSubagents"] = json!(true);
-            capabilities["subagents"]["emitsSubagentLifecycle"] = json!(true);
-        }
+        capabilities["tools"]["supportsMcpTools"] = json!(true);
         let agent = &initialize["agentCapabilities"];
         let can_load = agent["loadSession"] == true;
         let can_switch = self.kind == FlavorKind::Kiro
@@ -198,6 +185,10 @@ impl Flavor {
         capabilities["sessions"]["supportsModelSwitchInSession"] = json!(can_switch);
         capabilities["threads"]["canReadThreadSnapshot"] = json!(can_load);
         capabilities["checkpointing"]["providerCanReadConversationSnapshot"] = json!(can_load);
+        let fork = &agent["sessionCapabilities"]["fork"];
+        capabilities["threads"]["canForkThread"] = json!(!fork.is_null());
+        capabilities["threads"]["canForkFromTurn"] =
+            json!(self.kind == FlavorKind::Kiro && fork["_meta"]["kiro"]["messageId"] == true);
         capabilities
     }
 
@@ -208,6 +199,68 @@ impl Flavor {
             params["_meta"] = meta.clone();
         }
         params
+    }
+}
+
+/// The capabilities a driver declares before a session negotiates its own.
+pub fn declared(driver: &str) -> Value {
+    let mut capabilities = super::acp_capabilities();
+    if !matches!(driver, "fx" | "kiro") {
+        return capabilities;
+    }
+    capabilities["sessions"]["supportsModelSwitchInSession"] = json!(true);
+    capabilities["tools"]["supportsMcpTools"] = json!(true);
+    capabilities["turns"]["activeSteeringAcceptsAttachments"] = json!(false);
+    capabilities["subagents"]["supportsSubagents"] = json!(true);
+    capabilities["subagents"]["emitsSubagentLifecycle"] = json!(true);
+    if driver == "kiro" {
+        capabilities["threads"]["canForkThread"] = json!(true);
+        capabilities["threads"]["canForkFromTurn"] = json!(true);
+        capabilities["turns"]["supportsActiveSteering"] = json!(true);
+        capabilities["turns"]["activeSteeringInterruptsTools"] = json!(false);
+    } else {
+        capabilities["threads"]["canReadThreadSnapshot"] = json!(true);
+        capabilities["checkpointing"]["providerCanReadConversationSnapshot"] = json!(true);
+    }
+    capabilities
+}
+
+/// Where a fork leaves the source session (`forkFromTurnMetaFor`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum ForkPoint {
+    /// The session as it stands.
+    Head,
+    /// After the reply to this prompt, by the agent's own id for it.
+    Prompt(String),
+    Unreachable,
+}
+
+pub(super) fn fork_point(
+    fork: &super::native_fork::NativeFork,
+    driver: &str,
+    from_turn: bool,
+) -> ForkPoint {
+    let Some(turn_id) = &fork.provider_turn_id else {
+        return ForkPoint::Head;
+    };
+    let turns: Vec<&Value> = fork
+        .source_provider_turns
+        .iter()
+        .filter(|turn| turn["providerThreadId"] == fork.source_provider_thread["id"])
+        .collect();
+    let Some(target) = turns.iter().find(|turn| turn["id"] == turn_id.as_str()) else {
+        return ForkPoint::Unreachable;
+    };
+    let ordinal = |turn: &Value| turn["ordinal"].as_i64().unwrap_or_default();
+    if turns.iter().all(|turn| ordinal(turn) <= ordinal(target)) {
+        return ForkPoint::Head;
+    }
+    let native = &target["nativeTurnRef"];
+    match native["nativeId"].as_str() {
+        Some(id) if from_turn && native["driver"] == driver && native["strength"] == "strong" => {
+            ForkPoint::Prompt(id.to_owned())
+        }
+        _ => ForkPoint::Unreachable,
     }
 }
 
