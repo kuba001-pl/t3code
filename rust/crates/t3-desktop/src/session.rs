@@ -245,6 +245,7 @@ impl EventEmitter<SelectionChanged> for Session {}
 impl EventEmitter<OpenAddProject> for Session {}
 impl EventEmitter<DraftRestored> for Session {}
 impl EventEmitter<crate::attachment_view::OpenAttachments> for Session {}
+impl EventEmitter<crate::attachment_view::AttachFile> for Session {}
 
 impl Session {
     pub fn new(cx: &mut Context<Self>) -> Self {

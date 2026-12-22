@@ -92,6 +92,13 @@ pub struct OpenAttachments {
     pub index: usize,
 }
 
+/// Emitted by the session: a previewed file joins the composer's draft.
+pub struct AttachFile {
+    pub name: String,
+    pub mime: String,
+    pub bytes: Arc<[u8]>,
+}
+
 /// Saves an attachment where the user picks (`onFileDownload`).
 pub fn save(item: &Item, cx: &mut App) {
     let downloads = std::env::var_os("HOME")
@@ -332,7 +339,7 @@ impl Lightbox {
             .bg(theme.background)
             .shadow(vec![
                 BoxShadow {
-                    color: theme.border.opacity(0.7 * theme.border.a),
+                    color: theme.border.opacity(0.7),
                     offset: Point::default(),
                     blur_radius: px(0.),
                     spread_radius: px(1.),
@@ -363,6 +370,7 @@ impl Lightbox {
             .child(
                 img(image.clone())
                     .absolute()
+                    .rounded(if self.zoom <= 1. { RADIUS } else { px(0.) })
                     .left(-self.pan.x)
                     .top(-self.pan.y)
                     .w(px(full_w))
@@ -588,6 +596,9 @@ pub struct FilePreview {
     pub item: Item,
     contents: Contents,
     rendered: bool,
+    /// The preview's own word wrap, over the setting.
+    wrap: Option<bool>,
+    scroll_x: f32,
     copied: bool,
     lines: ListState,
     focus: FocusHandle,
@@ -671,6 +682,8 @@ impl FilePreview {
             item,
             contents: Contents::Loading,
             rendered,
+            wrap: None,
+            scroll_x: 0.,
             copied: false,
             lines: ListState::new(0, ListAlignment::Top, px(400.)),
             focus: cx.focus_handle(),
@@ -697,13 +710,40 @@ impl FilePreview {
         cx.notify();
     }
 
-    fn subheader(&self, theme: &Theme, cx: &Context<Self>) -> AnyElement {
+    fn word_wrap(&self, cx: &mut App) -> bool {
+        self.wrap.unwrap_or_else(|| files_view::word_wrap(cx))
+    }
+
+    /// `onAttachFile`: the sent file joins the draft again.
+    fn attach(&self, cx: &mut Context<Self>) {
+        let read = self.item.read(cx);
+        let (name, mime) = (self.item.name.clone(), self.item.mime.clone());
+        cx.spawn(async move |_, cx| {
+            let bytes = read.await;
+            cx.update(|cx| match bytes {
+                Some(bytes) => {
+                    let session = cx.global::<crate::session::SessionHandle>().0.clone();
+                    session.update(cx, |_, cx| cx.emit(AttachFile { name, mime, bytes }));
+                }
+                None => crate::toast::show(
+                    crate::toast::Toast::new(crate::toast::Kind::Error, "Could not attach file")
+                        .description("The file could not be loaded. Try again."),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    fn subheader(&self, wrap: bool, theme: &Theme, cx: &Context<Self>) -> AnyElement {
         let item = &self.item;
         let draft = match &item.origin {
             Origin::Draft(id, _) => Some(id.clone()),
             Origin::Sent(_) => None,
         };
         let markdown = is_markdown(&item.name, &item.mime);
+        // `in-data-[preview-panel-mode=inline]`: sent files show in the right panel.
+        let inline = draft.is_none();
         let text = match &self.contents {
             Contents::Text(text) => Some(text),
             _ => None,
@@ -713,10 +753,16 @@ impl FilePreview {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(px(40.))
             .px_3()
-            .border_b_1()
-            .border_color(theme.border.opacity(0.6 * theme.border.a))
+            .map(|row| {
+                if inline {
+                    row.h(px(28.)).mb_3()
+                } else {
+                    row.h(px(40.))
+                        .border_b_1()
+                        .border_color(theme.border.opacity(0.6))
+                }
+            })
             .child(
                 div()
                     .flex()
@@ -760,15 +806,25 @@ impl FilePreview {
                             .child(attachments::size_label(item.size)),
                     ),
             )
+            .when(text.is_some() && !(markdown && self.rendered), |row| {
+                row.child(
+                    files_view::wrap_action("preview-wrap", wrap, theme).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.wrap = Some(!wrap);
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
             .when(markdown && text.is_some(), |row| {
                 row.child(
                     files_view::action(
                         "preview-rendered",
                         if self.rendered { "code-xml" } else { "eye" },
                         if self.rendered {
-                            "Show source"
+                            "Show markdown source"
                         } else {
-                            "Show rendered"
+                            "Show rendered markdown"
                         },
                         Some(self.rendered),
                         theme,
@@ -799,6 +855,18 @@ impl FilePreview {
                 files_view::action("preview-save", "download", "Save file", None, theme)
                     .on_click(cx.listener(|this, _, _, cx| save(&this.item, cx))),
             )
+            .when(inline, |row| {
+                row.child(
+                    files_view::action(
+                        "preview-attach",
+                        "message-square-plus",
+                        "Add to chat",
+                        None,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.attach(cx))),
+                )
+            })
             .children(draft.map(|id| {
                 files_view::action(
                     "preview-remove",
@@ -853,6 +921,7 @@ impl FilePreview {
 impl Render for FilePreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
+        let wrap = self.word_wrap(cx);
         let body = match &self.contents {
             Contents::Loading => div()
                 .flex()
@@ -864,10 +933,24 @@ impl Render for FilePreview {
             Contents::Text(text)
                 if self.rendered && is_markdown(&self.item.name, &self.item.mime) =>
             {
-                files_view::rendered_markdown(text, &theme)
+                files_view::rendered_markdown(text, 0., &theme)
             }
             Contents::Text(text) => {
-                files_view::source_preview(text.clone(), self.lines.clone(), &theme)
+                let view = cx.entity().downgrade();
+                files_view::source_preview(
+                    text.clone(),
+                    self.lines.clone(),
+                    (!wrap).then_some(self.scroll_x),
+                    0,
+                    |_, _| {},
+                    move |scroll_x, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.scroll_x = scroll_x;
+                            cx.notify();
+                        });
+                    },
+                    &theme,
+                )
             }
             Contents::Image(image) => div()
                 .flex()
@@ -927,7 +1010,7 @@ impl Render for FilePreview {
             .size_full()
             .overflow_hidden()
             .bg(theme.background)
-            .child(self.subheader(&theme, cx))
+            .child(self.subheader(wrap, &theme, cx))
             .when(cut, |view| {
                 view.child(
                     div()
@@ -935,7 +1018,7 @@ impl Render for FilePreview {
                         .px_3()
                         .py_2()
                         .border_b_1()
-                        .border_color(theme.border.opacity(0.6 * theme.border.a))
+                        .border_color(theme.border.opacity(0.6))
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(format!(

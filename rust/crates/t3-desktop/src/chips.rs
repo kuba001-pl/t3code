@@ -137,13 +137,13 @@ pub fn attachment_chip(
 ) -> gpui_kit::Div {
     div()
         .flex()
-        .flex_none()
+        .max_w_full()
         .items_center()
         .gap(px(2.8))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_color(ink)
         .child(icon(glyph, px(14.), ink))
-        .child(short_name(name))
+        .child(div().min_w_0().truncate().child(short_name(name)))
         .children(suffix.map(|suffix| div().ml(px(1.8)).text_size(px(10.)).child(suffix)))
 }
 
@@ -191,13 +191,13 @@ pub fn render(chip: &Chip, label: &str, session: &Session, theme: &Theme) -> Any
     };
     div()
         .flex()
-        .flex_none()
+        .max_w_full()
         .items_center()
         .gap(px(2.8))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_color(ink)
         .child(glyph)
-        .child(label.to_owned())
+        .child(div().min_w_0().truncate().child(label.to_owned()))
         .into_any_element()
 }
 
@@ -674,6 +674,7 @@ impl MarkdownPlugin for ChipLinks {
         };
         div()
             .id(SharedString::from(format!("chip-{}", link.chip.id())))
+            .max_w_full()
             .child(render(&link.chip, &link.label, session, &theme))
             .tooltip(crate::ui::tip(tip))
             .when_some(reference, |chip, reference| {

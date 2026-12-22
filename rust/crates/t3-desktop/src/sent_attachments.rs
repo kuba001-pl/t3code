@@ -324,7 +324,7 @@ impl SentAttachments {
     /// A guest's attachments, which stay inside the guest's bubble.
     pub fn inline(&self, theme: &Theme) -> gpui_kit::Div {
         let corners = Corners::all(8.);
-        let border = theme.border.opacity(0.8 * theme.border.a);
+        let border = theme.border.opacity(0.8);
         let tile = |child: AnyElement| {
             corners
                 .apply(div())

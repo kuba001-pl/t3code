@@ -10,7 +10,7 @@ use gpui_kit::{
 
 use crate::assets::UI_FONT;
 use crate::attachment_view::{
-    self, Closed, FilePreview, Lightbox, OpenAttachments, Origin, PreviewEvent,
+    self, AttachFile, Closed, FilePreview, Lightbox, OpenAttachments, Origin, PreviewEvent,
 };
 use crate::composer::{Composer, ConfirmRemoveImage};
 use crate::device_float::{DeviceFloat, InsetsChanged};
@@ -338,6 +338,16 @@ impl Workspace {
             window,
             |this, _, event: &OpenAttachments, window, cx| {
                 this.open_attachments(event, window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, file: &AttachFile, window, cx| {
+                this.composer.update(cx, |composer, cx| {
+                    composer.attach_bytes(file, window, cx);
+                });
             },
         )
         .detach();

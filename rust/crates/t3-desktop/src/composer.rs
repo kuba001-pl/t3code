@@ -2020,15 +2020,21 @@ impl Render for Composer {
                 .justify_center()
                 .size(px(32.))
                 .rounded_full()
-                .bg(theme.primary)
-                .when_else(
-                    has_text && can_send,
-                    |button| button.cursor_pointer().hover(move |style| style.bg(hover)),
-                    // `disabled:opacity-64`.
-                    |button| button.opacity(0.64),
-                )
+                .map(|button| {
+                    // `bg-message-action`, and `disabled:bg-foreground/12`.
+                    let (bg, ink) = if has_text && can_send {
+                        (theme.primary, theme.primary_foreground)
+                    } else {
+                        (theme.foreground.opacity(0.12), theme.muted_foreground)
+                    };
+                    button
+                        .bg(bg)
+                        .child(icon("composer-send", px(14.), ink))
+                })
+                .when(has_text && can_send, |button| {
+                    button.cursor_pointer().hover(move |style| style.bg(hover))
+                })
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                .child(icon("arrow-up", px(14.), theme.primary_foreground))
                 .into_any_element()
         };
         // A question keeps the stop button beside its submit pill, and Previous before it.

@@ -930,11 +930,7 @@ impl FilesPanel {
     }
 
     pub fn word_wrap(&self, cx: &mut App) -> bool {
-        self.wrap_override.unwrap_or_else(|| {
-            crate::settings::store::client_value("wordWrap", cx)
-                .as_bool()
-                .unwrap_or(true)
-        })
+        self.wrap_override.unwrap_or_else(|| view::word_wrap(cx))
     }
 
     /// Copy contents: the check shows for a moment (`useCopyToClipboard`'s 2s).

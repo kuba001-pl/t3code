@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::common::{RuntimeMode, ThreadId};
 
 use super::Composer;
+use crate::attachment_view::AttachFile;
 use crate::attachments::{self, Attachment, Kind, Source, Upload};
 use crate::bridge::{self, Pump};
 use crate::session::{Connection, Selection, Session};
@@ -246,6 +247,18 @@ impl Composer {
             let _ = this.update_in(cx, |this, window, cx| this.stage(key, files, window, cx));
         })
         .detach();
+    }
+
+    /// "Add to chat" in a sent file's preview.
+    pub fn attach_bytes(
+        &mut self,
+        file: &AttachFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let incoming = Incoming::bytes(&file.name, &file.mime, file.bytes.to_vec());
+        self.stage(self.attachment_key(cx), vec![incoming], window, cx);
+        self.focus(window, cx);
     }
 
     /// `stageComposerAttachments`.
@@ -1209,7 +1222,7 @@ fn tile(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElement 
         .rounded(RADIUS)
         .overflow_hidden()
         .border_1()
-        .border_color(theme.border.opacity(0.8 * theme.border.a))
+        .border_color(theme.border.opacity(0.8))
         .bg(if file.image {
             theme.background
         } else {
