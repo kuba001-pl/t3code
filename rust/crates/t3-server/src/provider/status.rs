@@ -789,6 +789,13 @@ impl Status {
         let state = self.shared.instance(&instance_id);
         let generation = {
             let _probing = state.probing.lock().await;
+            // The snapshot this probe updates: the last one written, else the pending one.
+            let previous = cached_snapshot(&caches, &instance_id)
+                .filter(|cached| {
+                    cached["driver"] == placeholder["driver"]
+                        && cached["enabled"] == placeholder["enabled"]
+                })
+                .unwrap_or_else(|| placeholder.clone());
             if placeholder["driver"] == "acpRegistry"
                 && placeholder["enabled"] == true
                 && cached_snapshot(&caches, &instance_id).is_none()
@@ -798,13 +805,6 @@ impl Status {
                 add_checked(&mut first, fields);
                 self.shared.write(&instance_id, &first);
             }
-            // The snapshot this probe updates: the last one written, else the pending one.
-            let previous = cached_snapshot(&caches, &instance_id)
-                .filter(|cached| {
-                    cached["driver"] == placeholder["driver"]
-                        && cached["enabled"] == placeholder["enabled"]
-                })
-                .unwrap_or_else(|| placeholder.clone());
             let snapshot = probe_instance(placeholder, &instance, &self.config).await;
             // One failed periodic check over a ready provider is often transient, so it is
             // repeated before it shows.
