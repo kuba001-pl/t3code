@@ -358,7 +358,7 @@ impl Render for WelcomeView {
         let session = self.session.read(cx);
         let settings = session.server_settings.clone();
         let providers = session.providers.clone();
-        let environment_label = session.environment_label.clone().unwrap_or_default();
+        let environment_label = session.environment_label().to_owned();
         let loaded = !providers.is_empty();
         let groups = group(&providers, &settings, loaded);
         if self.more_open.is_none()

@@ -1,0 +1,151 @@
+//! What failed on the way to a machine, and what to try (`connection/diagnosis.ts`, over a direct
+//! address: this client has no T3 Connect routes).
+
+use std::time::SystemTime;
+
+use t3_client::{ConnectError, ConnectionStatus, FailureCause, FailureReason};
+
+use super::Machine;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Hop {
+    Failed,
+    Unchecked,
+}
+
+pub struct Diagnosis {
+    /// Names the part that failed.
+    pub headline: String,
+    pub hops: Vec<(String, Hop)>,
+    pub steps: Vec<String>,
+    pub facts: Vec<(&'static str, String)>,
+    pub retry_at: Option<SystemTime>,
+    pub attempt: u32,
+    pub trace_id: Option<String>,
+}
+
+impl Machine {
+    /// `presentConnectionDiagnosis`: `None` while it is connected, off, or has not failed.
+    pub fn diagnosis(&self) -> Option<Diagnosis> {
+        let (failure, attempt, retry_at) = match &self.status {
+            ConnectionStatus::Blocked(failure) => (failure, 0, None),
+            ConnectionStatus::Reconnecting {
+                failure: Some(failure),
+                attempt,
+                retry_at,
+            } => (failure, *attempt, *retry_at),
+            _ => return None,
+        };
+        // "Client not supported" says it all; pairing again or waiting would not help.
+        if failure.reason == FailureReason::Unsupported {
+            return None;
+        }
+        let host = self.environment_label();
+        let mut facts = Vec::new();
+        let mut fact = |label, value: Option<String>| {
+            facts.extend(value.map(|value| (label, value)));
+        };
+        let cause = (failure.cause).map_or(failure.reason.as_str(), FailureCause::as_str);
+        fact("Cause", Some(cause.into()));
+        fact("HTTP status", failure.http_status.map(|s| s.to_string()));
+        fact("Attempts", (attempt > 0).then(|| attempt.to_string()));
+        fact(
+            "Next retry",
+            retry_at.map(|at| crate::time::iso_from_ms(crate::time::unix_ms(at))),
+        );
+        fact("Route", Some("Direct".into()));
+        fact("App version", Some(env!("CARGO_PKG_VERSION").into()));
+        fact("Host version", self.server_version().map(str::to_owned));
+        fact("Error", Some(failure.detail.clone()));
+        fact("Trace ID", failure.trace_id.clone());
+        // This device's own part was not probed when the failure did not say where it was.
+        Some(Diagnosis {
+            headline: headline(host, failure),
+            hops: vec![
+                ("This device".into(), Hop::Unchecked),
+                (format!("T3 Code on {host}"), Hop::Failed),
+            ],
+            steps: steps(host, failure),
+            facts,
+            retry_at,
+            attempt,
+            trace_id: failure.trace_id.clone(),
+        })
+    }
+}
+
+impl Diagnosis {
+    /// `connectionDiagnosisText`: one plain-text block for bug reports.
+    pub fn text(&self, host: &str) -> String {
+        let hop = |(label, result): &(String, Hop)| {
+            let mark = match result {
+                Hop::Failed => "FAILED",
+                Hop::Unchecked => "not checked",
+            };
+            format!("{label}: {mark}")
+        };
+        let mut lines = vec![
+            format!("T3 Code connection to {host}: {}", self.headline),
+            String::new(),
+        ];
+        lines.extend(self.hops.iter().map(hop));
+        lines.push(String::new());
+        lines.extend((self.facts.iter()).map(|(label, value)| format!("{label}: {value}")));
+        lines.join("\n")
+    }
+}
+
+fn headline(host: &str, failure: &ConnectError) -> String {
+    match (failure.cause, failure.reason) {
+        (Some(FailureCause::ApprovalPending), _) => {
+            format!("{host} is waiting for someone to approve this device")
+        }
+        (Some(FailureCause::SessionExpired), _) => {
+            format!("This device's session on {host} expired")
+        }
+        (Some(FailureCause::SessionRevoked), _) => {
+            format!("This device's access to {host} was revoked")
+        }
+        (Some(FailureCause::MissingCredential), _) => {
+            format!("T3 Code on {host} did not receive this device's sign-in")
+        }
+        (None, FailureReason::Permission) => {
+            format!("This device does not have permission to access {host}")
+        }
+        (None, FailureReason::Authentication) => {
+            format!("T3 Code on {host} did not accept this device")
+        }
+        (None, _) => format!("T3 Code on {host} did not answer"),
+    }
+}
+
+fn steps(host: &str, failure: &ConnectError) -> Vec<String> {
+    let pair_again = "Pair it again with a new pairing link from";
+    match (failure.cause, failure.reason) {
+        (Some(FailureCause::ApprovalPending), _) => vec![
+            format!(
+                "On a device already connected to {host}, open Settings > Sharing & access and approve this device."
+            ),
+            format!("Or run `t3 auth connect-device approve <code>` on {host}."),
+        ],
+        (Some(FailureCause::SessionExpired), _) => vec![format!(
+            "This device's session on {host} expired. {pair_again} {host}."
+        )],
+        (Some(FailureCause::SessionRevoked), _) => vec![format!(
+            "This device's access to {host} was revoked. {pair_again} {host}."
+        )],
+        (Some(FailureCause::MissingCredential), _) => vec![format!(
+            "Check whether a reverse proxy in front of {host} is stripping the Authorization header, or pair this device again with a new pairing link from {host}."
+        )],
+        (None, FailureReason::Permission) => vec![format!(
+            "This device's sign-in to {host} does not grant the required access. Pair it again with a pairing link from {host} that grants the needed permissions."
+        )],
+        (None, FailureReason::Authentication) => vec![format!(
+            "This device's sign-in to {host} expired or was revoked. {pair_again} {host}."
+        )],
+        (None, _) => vec![
+            format!("Make sure T3 Code is running on {host}."),
+            "Retry. If it keeps failing, copy the diagnostics.".into(),
+        ],
+    }
+}

@@ -12,6 +12,7 @@ use t3_client::t3_protocol::config::{ServerProvider, ServerProviderModel};
 use crate::settings::SettingsView;
 use crate::settings::widgets::{self, Row};
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 use crate::ui::icon;
 
 const NAME_PLACEHOLDER: &str = "VARIABLE_NAME";
@@ -227,11 +228,11 @@ pub fn environment_row(
                     theme.muted_foreground,
                     theme,
                 )
-                .tooltip(crate::ui::tip(if sensitive {
+                .tip(if sensitive {
                     "Sensitive, stored separately"
                 } else {
                     "Plain text"
-                }))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     update(this, json!({ "sensitive": !sensitive }), cx);
                 }))
@@ -873,11 +874,11 @@ fn model_row(
             },
             theme,
         )
-        .tooltip(crate::ui::tip(if favorite {
+        .tip(if favorite {
             "Remove from favorites"
         } else {
             "Add to favorites"
-        }))
+        })
         .on_click(cx.listener(move |this, _, _, cx| {
             update_prefs(
                 this,
@@ -891,11 +892,11 @@ fn model_row(
         let slug = slug.clone();
         let order = order.to_vec();
         micro_button(format!("{row_id}-{name}"), name, theme.muted_foreground, theme)
-            .tooltip(crate::ui::tip(if direction < 0 {
+            .tip(if direction < 0 {
                 "Move up"
             } else {
                 "Move down"
-            }))
+            })
             .when(!enabled, |button| button.opacity(0.64).cursor_default())
             .when(enabled, |button| {
                 button.on_click(cx.listener(move |this, _, _, cx| {
@@ -937,7 +938,7 @@ fn model_row(
                 theme.muted_foreground,
                 theme,
             )
-            .tooltip(crate::ui::tip("Remove custom model"))
+            .tip("Remove custom model")
             .on_click(cx.listener(move |this, _, _, cx| {
                 let entries: Vec<Value> = instance["config"]["customModels"]
                     .as_array()
@@ -965,13 +966,13 @@ fn model_row(
             .items_center()
             .child(
                 small_switch(format!("{row_id}-shown"), !hidden, is_custom, theme)
-                    .tooltip(crate::ui::tip(if is_custom {
+                    .tip(if is_custom {
                         "Custom models are always shown in the picker"
                     } else if hidden {
                         "Hidden from picker"
                     } else {
                         "Shown in picker"
-                    }))
+                    })
                     .when(!is_custom, |switch| {
                         switch.on_click(cx.listener(move |this, _, _, cx| {
                             update_prefs(

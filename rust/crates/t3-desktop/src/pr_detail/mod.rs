@@ -15,14 +15,14 @@ mod timeline;
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{
-    AppContext, Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Subscription, Task,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Subscription, Task,
     Window,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ThreadShell;
 
 use crate::bridge;
-use crate::session::Session;
+use crate::session::{Machine, Session};
 
 /// A pull request the panel reads (`PullRequestRef`).
 #[derive(Clone, Debug, PartialEq)]
@@ -214,7 +214,7 @@ impl EventEmitter<PrDetailEvent> for PrDetail {}
 impl PrDetail {
     /// `pullRequestPanelContext(...) === "thread"`: shown in the panel of a thread of the same
     /// project that links this pull request.
-    pub(crate) fn in_thread_context(&self, cx: &gpui_kit::App) -> bool {
+    pub(crate) fn in_thread_context(&self, cx: &App) -> bool {
         if !self.embedded {
             return false;
         }
@@ -272,7 +272,9 @@ impl PrDetail {
                 }
             }),
         ];
-        let guides_enabled = session.read(cx).server_settings["reviewGuidesEnabled"]
+        let guides_enabled = (session.read(cx))
+            .machine_of_project(&reference.project_id)
+            .server_settings["reviewGuidesEnabled"]
             .as_bool()
             .unwrap_or(false);
         let mut this = Self {
@@ -328,8 +330,13 @@ impl PrDetail {
         this
     }
 
-    fn client(&self, cx: &Context<Self>) -> Option<t3_client::Client> {
-        self.session.read(cx).client().cloned()
+    /// The machine its project is on.
+    fn machine<'a>(&self, cx: &'a App) -> &'a Machine {
+        (self.session.read(cx)).machine_of_project(&self.reference.project_id)
+    }
+
+    fn client(&self, cx: &App) -> Option<t3_client::Client> {
+        self.machine(cx).client().cloned()
     }
 
     /// `pullRequests.detail`, `.activity` and `.linkedThreads` (and `.reviewGuide` with guides on).
@@ -395,11 +402,13 @@ impl PrDetail {
                         Ok(detail) => {
                             this.session
                                 .update(cx, |session, cx| session.observe_pr(&detail, cx));
+                            let server = this.machine(cx).key;
                             let about = json!({
                                 "subject": detail["url"],
                                 "pullRequest": this.reference.input(),
                             });
-                            this.runs_about.update(cx, |runs, cx| runs.show(about, cx));
+                            this.runs_about
+                                .update(cx, |runs, cx| runs.show(server, about, cx));
                             this.detail = Some(detail);
                             this.detail_error = None;
                         }
@@ -458,7 +467,7 @@ impl PrDetail {
 
     fn selected_merge_method(&self, cx: &Context<Self>) -> Option<String> {
         let detail = self.detail.as_ref()?;
-        let preferred = &self.session.read(cx).server_settings["pullRequestMergeMethod"];
+        let preferred = &self.machine(cx).server_settings["pullRequestMergeMethod"];
         logic::merge_method(detail, self.merge_method.as_deref(), preferred.as_str())
     }
 

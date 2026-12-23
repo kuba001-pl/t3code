@@ -21,6 +21,7 @@ use crate::files::table::TablePreview;
 use crate::files::view::{self as files_view, Rendered};
 use crate::settings::widgets::outline_button;
 use crate::theme::{RADIUS, Theme};
+use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 
 const MAX_ZOOM: f32 = 8.;
@@ -494,7 +495,7 @@ impl Render for Lightbox {
                     gpui_kit::white().opacity(0.65),
                 ))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .tooltip(crate::ui::tip("Add to chat"))
+                .tip("Add to chat")
                 .map(|button| {
                     if failed {
                         return button.opacity(0.64);
@@ -955,7 +956,7 @@ impl Render for FilePreview {
                     text.clone(),
                     self.lines.clone(),
                     (!wrap).then_some(self.scroll_x),
-                    0,
+                    [0; 2],
                     |_, _| {},
                     move |scroll_x, cx| {
                         let _ = view.update(cx, |this, cx| {

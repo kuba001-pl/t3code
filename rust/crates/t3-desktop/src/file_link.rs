@@ -12,10 +12,10 @@ use gpui_kit::component::text::{
     markdown_ast,
 };
 use gpui_kit::{
-    App, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, px, rgb,
+    App, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window, div, px, rgb,
 };
 
+use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 
 const NODE: &str = "t3-file-link";
@@ -134,7 +134,7 @@ impl MarkdownPlugin for FileLinks {
                 rgb(if dark { dark_color } else { light }).into(),
             ))
             .child(file.label.clone())
-            .tooltip(crate::ui::tip(path))
+            .tip(path)
             .into_any_element()
     }
 

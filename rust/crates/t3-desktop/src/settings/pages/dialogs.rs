@@ -33,6 +33,9 @@ pub fn render(
         "scheduled-deliveries" => {
             Some(super::scheduled_deliveries::render(view, theme, window, cx))
         }
+        "add-environment" => Some(super::environments::add_dialog(view, theme, window, cx)),
+        "link-environments" => super::links::dialog(view, theme, window, cx),
+        "rename-environment" => Some(super::environments::rename_dialog(view, theme, window, cx)),
         _ => None,
     }
 }
@@ -237,12 +240,7 @@ fn usage_source(
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     let kind = if http { "http" } else { "cliproxy" };
-    let environment = view
-        .session
-        .read(cx)
-        .environment_label
-        .clone()
-        .unwrap_or_default();
+    let environment = view.session.read(cx).environment_label().to_owned();
     let url = text(view, "dialog-url").trim().to_owned();
     let key = text(view, "dialog-key").trim().to_owned();
     let can_save = if http {
@@ -829,7 +827,7 @@ fn generator_wizard(
                             }
                             match result {
                                 Err(error) => {
-                                    put(this, "dialog-error", super::request_error(&error));
+                                    put(this, "dialog-error", error);
                                 }
                                 Ok(value) => {
                                     let latest = &this.session.read(cx).server_settings;
@@ -1025,7 +1023,7 @@ fn task_picker(
                                     &test_key,
                                     json!({
                                         "key": format!("{instance}:{model}"),
-                                        "error": result.err().map(|error| super::request_error(&error)),
+                                        "error": result.err(),
                                     }),
                                 );
                                 cx.notify();
@@ -1080,7 +1078,7 @@ fn generator_models(
     );
     let (models, error) = match view.loaded(&data_key) {
         Some(crate::settings::Load::Ready(value)) => (value["models"].as_array().cloned(), None),
-        Some(crate::settings::Load::Failed(error)) => (None, Some(super::request_error(error))),
+        Some(crate::settings::Load::Failed(error)) => (None, Some(error.clone())),
         _ => (None, None),
     };
     let description_text = match (&models, &error) {
@@ -1124,7 +1122,7 @@ fn generator_models(
                                         crate::toast::Kind::Error,
                                         format!("Couldn't load {name} models"),
                                     )
-                                    .description(super::request_error(&error)),
+                                    .description(error),
                                     cx,
                                 );
                             }

@@ -2,6 +2,7 @@
 
 mod activity;
 mod add_project;
+mod add_to_machine;
 mod assets;
 mod attachment_view;
 mod attachments;
@@ -9,7 +10,9 @@ mod attachments;
 mod automation;
 mod branch_toolbar;
 mod bridge;
+mod chat_header;
 mod chips;
+mod clone_url;
 mod code_block;
 mod composer;
 mod context_menu;
@@ -25,6 +28,7 @@ mod device_video;
 mod dialog;
 mod diff;
 mod editors;
+mod environments;
 mod file_icons;
 mod file_link;
 mod files;
@@ -34,6 +38,7 @@ mod highlight;
 mod issues;
 mod keybindings;
 mod linked_items;
+mod list_states;
 mod mentions;
 mod menu;
 mod message_footer;
@@ -41,8 +46,10 @@ mod minimap;
 mod model_name;
 mod open_vsx;
 mod palette;
+mod peer_links;
 mod permissions;
 mod pr_detail;
+mod project_groups;
 mod project_icon;
 mod pull_requests;
 mod qr;
@@ -72,6 +79,7 @@ mod thread_menu;
 mod thread_move;
 mod thread_order;
 mod thread_pane;
+mod thread_rename;
 mod thread_view;
 mod time;
 mod timeline;
@@ -101,6 +109,9 @@ actions!(
         ToggleDiff,
         ToggleThreadDetails,
         TogglePalette,
+        /// `filePicker.toggle` and `projectSearch.toggle`.
+        ToggleFilePicker,
+        ToggleProjectSearch,
         NewThread,
         NewLocalThread,
         NewScratchThread,
@@ -191,6 +202,12 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
         (
             pick("cmd-k", "ctrl-k"),
             "commandPalette.toggle",
+            not_terminal,
+        ),
+        (pick("cmd-p", "ctrl-p"), "filePicker.toggle", not_terminal),
+        (
+            pick("cmd-shift-f", "ctrl-shift-f"),
+            "projectSearch.toggle",
             not_terminal,
         ),
         (

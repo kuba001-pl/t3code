@@ -27,6 +27,8 @@ pub struct Item {
     pub disabled: bool,
     /// A 16px muted glyph before the label (`item.icon`).
     pub icon: Option<&'static str>,
+    /// One of several choices: a tick, or its empty place, before the label (`item.checked`).
+    pub checked: Option<bool>,
     /// A submenu (`item.children`); the item itself is then not picked.
     pub children: Vec<Item>,
     /// Muted text at the row's end (`item.detail`): a shortcut or a time.
@@ -42,6 +44,7 @@ impl Item {
             label: label.into(),
             disabled: false,
             icon: None,
+            checked: None,
             children: Vec::new(),
             detail: None,
             separator_before: false,
@@ -71,6 +74,11 @@ impl Item {
 
     pub fn icon(mut self, icon: &'static str) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.checked = Some(checked);
         self
     }
 
@@ -297,6 +305,11 @@ fn row(
                 theme.accent
             })
         })
+        .children(item.checked.map(|checked| {
+            div().flex_none().size(px(16.)).when(checked, |place| {
+                place.child(icon("check", px(16.), theme.muted_foreground))
+            })
+        }))
         .children(item.icon.map(|glyph| {
             if item.destructive {
                 icon(glyph, px(16.), theme.error_foreground).when(app_menu, |icon| icon.mx(px(-2.)))
@@ -438,7 +451,6 @@ pub fn render(
                 .child(
                     popup(theme)
                         .id("context-submenu")
-                        .occlude()
                         .min_w(px(128.))
                         .max_w(px(384.))
                         .p_1()
@@ -457,7 +469,6 @@ pub fn render(
             .child(
                 popup(theme)
                     .id("context-menu")
-                    .occlude()
                     .min_w(px(128.))
                     .max_w(px(384.))
                     .p_1()

@@ -236,10 +236,7 @@ impl Session {
                     .into(),
             )
         } else if !self.can_send() {
-            let label = self
-                .environment_label
-                .clone()
-                .unwrap_or_else(|| "The server".into());
+            let label = self.environment_label().to_owned();
             Some(format!("Reconnect {label} before reverting checkpoints."))
         } else if model.busy || detail.activity_run().is_some() {
             Some("Interrupt the current turn before reverting checkpoints.".into())

@@ -34,7 +34,7 @@ pub fn projects(
         return project_page(view, &project, theme, window, cx);
     }
     let session = view.session.read(cx);
-    let environment = session.environment_label.clone().unwrap_or_default();
+    let environment = session.environment_label().to_owned();
     let projects = session.shell.projects.clone();
     let choose = div()
         .flex()
@@ -208,7 +208,7 @@ fn project_page(
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let session = view.session.read(cx);
-    let environment = session.environment_label.clone().unwrap_or_default();
+    let environment = session.environment_label().to_owned();
     let thread_count = session
         .shell
         .threads
@@ -259,7 +259,7 @@ fn project_page(
                                 crate::toast::Kind::Error,
                                 "Failed to rename project",
                             )
-                            .description(super::request_error(&error)),
+                            .description(error),
                             cx,
                         );
                     }
@@ -419,7 +419,7 @@ fn project_page(
                     if let Err(error) = result {
                         crate::toast::show(
                             crate::toast::Toast::new(crate::toast::Kind::Error, "Failed to remove project")
-                                .description(super::request_error(&error)),
+                                .description(error),
                             cx,
                         );
                     }

@@ -16,17 +16,19 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, StyledText, Task, Window, div, px,
+    StatefulInteractiveElement, Styled, StyledText, Task, Window, deferred, div, px,
 };
 use serde_json::{Value, json};
-use t3_client::StreamEvent;
+use t3_client::t3_protocol::shell::ServerKey;
+use t3_client::{ConnectionStatus, StreamEvent};
 
 use crate::assets::{MONO_FONT, UI_FONT};
 use crate::bridge::{self, Pump};
 use crate::session::Session;
-use crate::settings::widgets::{fade, field, focus_ring, ghost_button, outline_button};
+use crate::session::machine::Machine;
+use crate::settings::widgets::{self, fade, field, focus_ring, ghost_button, outline_button};
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
-use crate::ui::{ButtonKind, button, icon, theme};
+use crate::ui::{ButtonKind, button, icon, text_width, theme};
 
 const GUIDE_URL: &str = "https://github.com/pingdotgg/t3code/blob/main/docs/user/workflows.md";
 
@@ -87,6 +89,18 @@ struct Draft {
     saved_once: bool,
 }
 
+/// What the page can show, by the machine it is about.
+#[derive(PartialEq)]
+enum Standing {
+    On(ServerKey),
+    Starting,
+    /// The machine picked is not connected.
+    Away(String),
+    /// Connected, with workflows off in Labs.
+    Off,
+    None,
+}
+
 struct Refusal {
     at: Option<String>,
     problems: Vec<Value>,
@@ -95,6 +109,18 @@ struct Refusal {
 
 pub struct WorkflowsView {
     session: Entity<Session>,
+    /// The machine picked, or the one the open run or file is on.
+    asked: Option<ServerKey>,
+    /// The machine whose runs and files are read.
+    server: Option<ServerKey>,
+    standing: Standing,
+    /// The machines to pick from, by name.
+    choices: Vec<(ServerKey, String)>,
+    /// The list of machines is open.
+    picking: bool,
+    /// The highlighted machine, and the focus that hears the keys while the list is open.
+    picking_at: Option<usize>,
+    picking_focus: gpui_kit::FocusHandle,
     place: Place,
     /// "Needs you" rather than "All runs".
     queue: bool,
@@ -108,7 +134,6 @@ pub struct WorkflowsView {
     /// The new file's name while it is typed.
     naming: Option<Entity<InputState>>,
     refusal: Option<Refusal>,
-    enabled: bool,
     /// The threads sidebar shows, so the header needs no button for it.
     pub sidebar_open: bool,
     feed: Option<Pump>,
@@ -141,10 +166,17 @@ fn file_name(typed: &str) -> Option<String> {
 
 impl WorkflowsView {
     pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&session, |this, _, cx| this.follow_switch(cx))
+        cx.observe(&session, |this, _, cx| this.follow_machines(cx))
             .detach();
         let mut this = Self {
             session,
+            asked: None,
+            server: None,
+            standing: Standing::Starting,
+            choices: Vec::new(),
+            picking: false,
+            picking_at: None,
+            picking_focus: cx.focus_handle(),
             place: Place::Runs,
             queue: false,
             runs: runs::Runs::new(cx),
@@ -155,36 +187,103 @@ impl WorkflowsView {
             draft: None,
             naming: None,
             refusal: None,
-            enabled: false,
             sidebar_open: true,
             feed: None,
             feed_task: None,
         };
-        this.follow_switch(cx);
+        this.follow_machines(cx);
         this
     }
 
-    /// Follows the Labs switch (`settings.workflowsEnabled`): the feed runs only while it is on.
-    fn follow_switch(&mut self, cx: &mut Context<Self>) {
+    fn find_standing(&self, cx: &App) -> Standing {
         let session = self.session.read(cx);
-        let enabled = is_enabled(session);
-        let connected = session.client().is_some();
-        if enabled == self.enabled && (self.feed.is_some() || !enabled || !connected) {
+        let starting = |machine: &Machine| {
+            machine.saved.enabled
+                && !session.shell.is_synchronized(machine.key)
+                && matches!(
+                    machine.status,
+                    ConnectionStatus::Connecting | ConnectionStatus::Connected { .. }
+                )
+        };
+        if let Some(machine) = self.asked.map(|key| session.machine(key)) {
+            return if session.workflow_machines().any(|on| on.key == machine.key) {
+                Standing::On(machine.key)
+            } else if starting(machine) {
+                Standing::Starting
+            } else if machine.is_connected() {
+                Standing::Off
+            } else {
+                Standing::Away(machine.saved.label.clone())
+            };
+        }
+        let primary = session.primary().key;
+        let on = session.workflow_machines().map(|machine| machine.key);
+        if let Some(key) = on.min_by_key(|key| *key != primary) {
+            return Standing::On(key);
+        }
+        if session.machines.iter().any(|machine| starting(machine)) {
+            Standing::Starting
+        } else if session
+            .machines
+            .iter()
+            .any(|machine| machine.is_connected())
+        {
+            Standing::Off
+        } else {
+            Standing::None
+        }
+    }
+
+    /// Reads from the machine shown, only while workflows are on there.
+    fn follow_machines(&mut self, cx: &mut Context<Self>) {
+        let standing = self.find_standing(cx);
+        let choices: Vec<_> = (self.session.read(cx).workflow_machines())
+            .map(|machine| (machine.key, machine.saved.label.clone()))
+            .collect();
+        let reading = self.feed.is_some() || !matches!(standing, Standing::On(_));
+        if reading && standing == self.standing && choices == self.choices {
             return;
         }
-        self.enabled = enabled;
-        self.feed = None;
-        self.feed_task = None;
-        if enabled {
-            self.subscribe(cx);
-            self.read_definitions(cx);
-            self.read_own_session(cx);
+        match standing {
+            Standing::On(key) => {
+                if self.server != Some(key) {
+                    self.server = Some(key);
+                    self.feed = None;
+                    self.runs = runs::Runs::new(cx);
+                    self.place = Place::Runs;
+                    self.draft = None;
+                    self.definitions = None;
+                    self.definitions_error = None;
+                    self.refusal = None;
+                    self.own_session = None;
+                    self.list_error = None;
+                }
+                if self.feed.is_none() {
+                    self.subscribe(cx);
+                    self.read_definitions(cx);
+                    self.read_own_session(cx);
+                }
+            }
+            Standing::Off => {
+                self.feed = None;
+                self.feed_task = None;
+            }
+            _ => {}
         }
+        self.standing = standing;
+        self.choices = choices;
         cx.notify();
     }
 
+    fn machine<'a>(&self, cx: &'a App) -> Option<&'a Machine> {
+        Some(self.session.read(cx).machine(self.server?))
+    }
+
     fn read_own_session(&mut self, cx: &mut Context<Self>) {
-        let Some((base, token)) = self.session.read(cx).media().cloned() else {
+        let Some((base, token)) = self
+            .machine(cx)
+            .and_then(|machine| machine.media().cloned())
+        else {
             return;
         };
         let request =
@@ -201,7 +300,10 @@ impl WorkflowsView {
     }
 
     fn subscribe(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.session.read(cx).client().cloned() else {
+        let Some(client) = self
+            .machine(cx)
+            .and_then(|machine| machine.client().cloned())
+        else {
             return;
         };
         let subscription = match client.stream::<Value>("workflows.subscribe", json!({})) {
@@ -232,6 +334,8 @@ impl WorkflowsView {
                     return;
                 }
             }
+            // The machine was switched off; its next connection starts a new feed.
+            let _ = this.update(cx, |this, _| this.feed = None);
         }));
     }
 
@@ -242,10 +346,13 @@ impl WorkflowsView {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, Result<Value, String>, &mut Context<Self>) + 'static,
     ) {
+        let Some(server) = self.server else {
+            return;
+        };
         let this = cx.entity().downgrade();
         self.session.update(cx, |session, cx| {
             // Deferred: an answer may send the next request, and the session is still borrowed here.
-            session.rpc(method, payload, cx, move |_, result, cx| {
+            session.rpc_on(server, method, payload, cx, move |_, result, cx| {
                 cx.defer(move |cx| {
                     let _ = this.update(cx, |this, cx| {
                         done(this, result, cx);
@@ -363,9 +470,123 @@ impl WorkflowsView {
         } else {
             self.read_definitions(cx);
         }
+        if place != Place::Runs {
+            self.asked = self.server;
+        }
         self.place = place;
         self.runs.opened();
         cx.notify();
+    }
+
+    fn pick_machine(&mut self, key: ServerKey, cx: &mut Context<Self>) {
+        self.picking = false;
+        self.asked = Some(key);
+        self.follow_machines(cx);
+    }
+
+    fn machine_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let picked = self.picking_at.and_then(|at| self.choices.get(at));
+        match (key, picked) {
+            _ if !self.picking => {
+                if !matches!(key, "down" | "up" | "enter" | "space") {
+                    return;
+                }
+                self.picking = true;
+            }
+            ("escape", _) => self.picking = false,
+            ("enter" | "space", Some((server, _))) => self.pick_machine(*server, cx),
+            _ => {
+                let rows: Vec<usize> = (0..self.choices.len()).collect();
+                let Some(at) = widgets::select_step(&rows, self.picking_at, key) else {
+                    return;
+                };
+                self.picking_at = Some(at);
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// The machines to pick from, when there is a choice (`Select` in the header).
+    fn machine_select(
+        &self,
+        theme: &Theme,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let (shown, label) = match &self.standing {
+            Standing::On(key) if self.choices.len() > 1 => {
+                (Some(*key), self.machine(cx)?.saved.label.clone())
+            }
+            Standing::Away(label) if !self.choices.is_empty() => (None, label.clone()),
+            Standing::Off if !self.choices.is_empty() => {
+                let machine = self.session.read(cx).machine(self.asked?);
+                (None, machine.saved.label.clone())
+            }
+            _ => return None,
+        };
+        let open = self.picking;
+        let width = f32::from(text_width(&label, px(14.), window)) + 36.;
+        let trigger =
+            widgets::select_trigger("workflows-machine", None, label, width.min(288.), theme)
+                // On press, as the press also closes the open list from outside it.
+                .on_mouse_down(
+                    gpui_kit::MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.picking = !open;
+                        this.picking_at = this.choices.iter().position(|row| shown == Some(row.0));
+                        // Kept from the press, which would move focus elsewhere.
+                        window.prevent_default();
+                        window.focus(&this.picking_focus, cx);
+                        cx.notify();
+                    }),
+                );
+        let popup = self.picking.then(|| {
+            let rows = self
+                .choices
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(index, (key, label))| {
+                    let picked = shown == Some(key);
+                    let highlighted = self.picking_at == Some(index);
+                    let id = SharedString::from(format!("workflows-machine-{label}"));
+                    let row = widgets::menu_item(id, None, label, picked, false, theme);
+                    widgets::select_row_fill(row, highlighted, picked, theme)
+                        .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                            if *over && this.picking_at.replace(index) != Some(index) {
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| this.pick_machine(key, cx)))
+                });
+            deferred(
+                div().absolute().top(px(32.)).right_0().child(
+                    crate::ui::popup(theme)
+                        .id("workflows-machines")
+                        .min_w(px(width.min(288.)))
+                        .p_1()
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.picking = false;
+                            cx.notify();
+                        }))
+                        .children(rows),
+                ),
+            )
+            .with_priority(1)
+        });
+        Some(
+            div()
+                .relative()
+                .flex_none()
+                .track_focus(&self.picking_focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    this.machine_key(&event.keystroke.key, cx);
+                }))
+                .child(trigger)
+                .children(popup)
+                .into_any_element(),
+        )
     }
 
     /// The user confirmed a question from `WorkflowsEvent::Confirm`.
@@ -447,7 +668,7 @@ impl WorkflowsView {
         );
     }
 
-    fn header(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn header(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let crumb = |label: SharedString, current: bool, id: &'static str| {
             let hover = theme.foreground;
             div()
@@ -468,7 +689,7 @@ impl WorkflowsView {
                 .child(label)
         };
         let slash = || div().text_sm().text_color(theme.icon_muted).child("/");
-        let editing = self.enabled && self.place != Place::Runs;
+        let editing = self.place != Place::Runs;
         let mut crumbs = div()
             .flex()
             .flex_1()
@@ -528,7 +749,8 @@ impl WorkflowsView {
                         }),
                 )
             })
-            .child(crumbs);
+            .child(crumbs)
+            .children(self.machine_select(theme, window, cx));
         if let Some(draft) = self.draft.as_ref().filter(|_| editing) {
             let dirty = self.dirty(cx);
             let on_disk = self
@@ -600,7 +822,7 @@ impl WorkflowsView {
                     ),
             );
         }
-        if self.enabled && !editing {
+        if matches!(self.standing, Standing::On(_)) && !editing {
             let (dark, ink) = (theme.is_dark(), theme.foreground);
             // `Toggle variant="segmented"`.
             let hover = if dark {
@@ -1176,11 +1398,6 @@ fn code_editor(editor: &Entity<EditorState>, theme: &Theme, cx: &App) -> AnyElem
         .into_any_element()
 }
 
-/// Workflows are on for this server (Settings → Labs).
-pub fn is_enabled(session: &Session) -> bool {
-    session.server_settings["workflowsEnabled"] == Value::Bool(true)
-}
-
 fn loading(text: &'static str, theme: &Theme) -> AnyElement {
     div()
         .p_6()
@@ -1237,7 +1454,7 @@ fn problem_list(title: &'static str, problems: &[Value], theme: &Theme) -> AnyEl
 }
 
 /// `WorkflowsEmpty`: the icon card over two tilted ones, a title and a line of text.
-fn empty(title: &'static str, description: AnyElement, theme: &Theme) -> AnyElement {
+fn empty(title: impl Into<SharedString>, description: AnyElement, theme: &Theme) -> AnyElement {
     div()
         .flex()
         .flex_1()
@@ -1258,7 +1475,7 @@ fn empty(title: &'static str, description: AnyElement, theme: &Theme) -> AnyElem
                         .text_xl()
                         .line_height(px(28.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
+                        .child(title.into()),
                 )
                 .child(
                     div()
@@ -1275,32 +1492,44 @@ fn empty(title: &'static str, description: AnyElement, theme: &Theme) -> AnyElem
 impl Render for WorkflowsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
-        let connected = self.session.read(cx).client().is_some();
-        let body = if !self.enabled {
-            if connected {
-                let settings = div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_center()
-                    .child("Turn them on for this server in\u{a0}")
-                    .child(
-                        div()
-                            .id("workflows-labs")
-                            .underline()
-                            .cursor_pointer()
-                            .child("Settings → Labs")
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(WorkflowsEvent::OpenSettings("/settings/labs"));
-                            })),
-                    )
-                    .child(".")
-                    .into_any_element();
-                empty("Workflows are off", settings, &theme)
-            } else {
-                loading("Loading workflow runs…", &theme)
+        let text = |text: &'static str| div().child(text).into_any_element();
+        let body = if self.place == Place::Runs {
+            match &self.standing {
+                Standing::On(_) => self.runs_view(&theme, window, cx),
+                Standing::Starting => loading("Loading workflow runs…", &theme),
+                Standing::Away(name) => empty(
+                    format!("{name} is not connected"),
+                    text(
+                        "Its workflows show again when it reconnects. Pick another environment to see its runs.",
+                    ),
+                    &theme,
+                ),
+                Standing::Off => {
+                    let settings = div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .child("Turn them on for this server in\u{a0}")
+                        .child(
+                            div()
+                                .id("workflows-labs")
+                                .underline()
+                                .cursor_pointer()
+                                .child("Settings → Labs")
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(WorkflowsEvent::OpenSettings("/settings/labs"));
+                                })),
+                        )
+                        .child(".")
+                        .into_any_element();
+                    empty("Workflows are off", settings, &theme)
+                }
+                Standing::None => empty(
+                    "No environment connected",
+                    text("Connect an environment to see its workflow runs."),
+                    &theme,
+                ),
             }
-        } else if self.place == Place::Runs {
-            self.runs_view(&theme, window, cx)
         } else if let Some(definitions) = self.definitions.clone() {
             match &self.draft {
                 Some(draft) => self.file_page(draft, &theme, cx),
@@ -1324,7 +1553,7 @@ impl Render for WorkflowsView {
             .bg(theme.background)
             .font_family(UI_FONT)
             .text_color(theme.foreground)
-            .child(self.header(&theme, cx))
+            .child(self.header(&theme, window, cx))
             .child(body)
     }
 }

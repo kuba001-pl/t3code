@@ -11,36 +11,37 @@ use t3_protocol::rpc::{self, ClientMessage, Exit, Request, RequestId, ServerMess
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
-use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 
+use crate::attempt::{self, ConnectError, FailureReason, Opened};
 use crate::{
-    CallError, ConnectError, ConnectOptions, ConnectionStatus, Direction, Op, ResumeCursor,
-    StreamMsg,
+    CallError, ConnectOptions, ConnectionStatus, Direction, Op, ResumeCursor, Route, StreamMsg,
 };
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Wire shapes this client understands (`C/environment.ts:19-24`).
 const CLIENT_CAPABILITIES: &str = "settingsSecretReferences,httpUsageLimitSources";
-const MAX_BACKOFF: Duration = Duration::from_secs(10);
-/// A relay can accept TCP and then stall the TLS or upgrade step; never wait on it forever.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// The first loss of a live socket retries almost at once.
+const SESSION_LOSS_DELAY: Duration = Duration::from_millis(250);
+const MAX_BACKOFF: Duration = Duration::from_secs(300);
+/// A socket that lasted this long clears the backoff.
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+const APPROVAL_DELAY: Duration = Duration::from_secs(4);
 
 /// `ws(s)://host[/base]/ws?orchestrationProtocol=2&clientCapabilities=…&frameParts=1`. No
 /// `ackWindow`, so the server expects one Ack per chunk.
 pub(crate) fn socket_url(base: &Url) -> Result<Url, ConnectError> {
     let mut url = base.clone();
+    let invalid = || ConnectError::new(FailureReason::Configuration, "Backend URL is invalid.");
     let scheme = match url.scheme() {
         "http" | "ws" => "ws",
         "https" | "wss" => "wss",
-        other => return Err(ConnectError::Url(format!("unsupported scheme {other}"))),
+        _ => return Err(invalid()),
     };
-    url.set_scheme(scheme)
-        .map_err(|()| ConnectError::Url(base.to_string()))?;
+    url.set_scheme(scheme).map_err(|()| invalid())?;
     let path = format!("{}{WEBSOCKET_PATH}", url.path().trim_end_matches('/'));
     url.set_path(&path);
     url.set_fragment(None);
@@ -53,38 +54,6 @@ pub(crate) fn socket_url(base: &Url) -> Result<Url, ConnectError> {
         .append_pair("clientCapabilities", CLIENT_CAPABILITIES)
         .append_pair("frameParts", "1");
     Ok(url)
-}
-
-pub(crate) async fn open_with_timeout(options: &ConnectOptions) -> Result<Socket, ConnectError> {
-    tokio::time::timeout(CONNECT_TIMEOUT, open(options))
-        .await
-        .unwrap_or_else(|_| Err(ConnectError::Transport("connect timed out".into())))
-}
-
-async fn open(options: &ConnectOptions) -> Result<Socket, ConnectError> {
-    let url = socket_url(&options.base_url)?;
-    let mut request = url
-        .as_str()
-        .into_client_request()
-        .map_err(|e| ConnectError::Url(e.to_string()))?;
-    if let Some(token) = &options.token {
-        let value = format!("Bearer {token}")
-            .parse()
-            .map_err(|_| ConnectError::Url("token is not a valid header value".into()))?;
-        request.headers_mut().insert(AUTHORIZATION, value);
-    }
-    match tokio_tungstenite::connect_async(request).await {
-        Ok((socket, _)) => Ok(socket),
-        Err(tungstenite::Error::Http(response)) => Err(ConnectError::Rejected {
-            status: response.status().as_u16(),
-            body: response
-                .body()
-                .as_deref()
-                .and_then(|body| serde_json::from_slice(body).ok())
-                .map(Box::new),
-        }),
-        Err(error) => Err(ConnectError::Transport(error.to_string())),
-    }
 }
 
 /// A write failed: the socket is gone and the task reconnects.
@@ -143,114 +112,204 @@ impl State {
 enum Outcome {
     ClientGone,
     SocketLost,
+    /// The machine's addresses changed: connect again, by the first that answers.
+    Rerouted,
 }
 
+/// Owns the connection for the client's whole life: it is the only place that retries.
 pub(crate) async fn run(
-    options: ConnectOptions,
-    mut socket: Socket,
+    mut options: ConnectOptions,
+    mut opened: Option<Opened>,
     mut ops: mpsc::UnboundedReceiver<Op>,
     status: watch::Sender<ConnectionStatus>,
 ) {
     let mut state = State::default();
+    let mut ladder = Ladder::default();
     loop {
-        let outcome = drive(&options, &mut socket, &mut ops, &mut state).await;
+        let current = match opened.take() {
+            Some(opened) => opened,
+            None => match reconnect(&mut options, &mut ops, &mut state, &mut ladder, &status).await
+            {
+                Some(opened) => opened,
+                None => break,
+            },
+        };
+        let mut socket = current.socket;
+        let since = Instant::now();
+        ladder.failure = None;
+        status.send_replace(ConnectionStatus::Connected {
+            route: current.route,
+            refused: current.refused,
+        });
+        state.generation += 1;
+        let outcome = if resubscribe(&options, &mut socket, &mut state)
+            .await
+            .is_err()
+        {
+            Outcome::SocketLost
+        } else {
+            drive(&mut options, &mut socket, &mut ops, &mut state).await
+        };
         for (_, reply) in state.calls.drain() {
             let _ = reply.send(Err(CallError::Disconnected));
         }
         state.end_once();
         if matches!(outcome, Outcome::ClientGone) {
-            status.send_replace(ConnectionStatus::Closed);
-            return;
+            break;
         }
         if !options.reconnect {
             state.end_streams(&CallError::Disconnected);
-            status.send_replace(ConnectionStatus::Closed);
-            return;
+            break;
         }
-        status.send_replace(ConnectionStatus::Reconnecting);
-        socket = match reconnect(&options, &mut ops, &mut state).await {
-            Some(socket) => socket,
-            None => {
-                status.send_replace(ConnectionStatus::Closed);
-                return;
-            }
-        };
-        status.send_replace(ConnectionStatus::Connected);
-        state.generation += 1;
-        let mut resubscribed = true;
-        for (&id, stream) in &mut state.streams {
-            let request = request_message(id, &stream.method, &stream.resubscribe_payload());
-            if send(&options, &mut socket, &request).await.is_err() {
-                resubscribed = false;
-                break;
-            }
-            if stream.sent {
-                let _ = stream.items.send(StreamMsg::Resubscribed);
-            }
-            stream.sent = true;
+        if since.elapsed() >= STABLE_AFTER || matches!(outcome, Outcome::Rerouted) {
+            ladder = Ladder::default();
         }
-        if !resubscribed {
-            // The new socket died at once; the next drive notices and reconnects again.
-            continue;
+        if matches!(outcome, Outcome::SocketLost) {
+            ladder.lost();
         }
     }
+    status.send_replace(ConnectionStatus::Closed);
 }
 
-/// Waits out backoff between attempts while still serving ops: calls fail fast, streams queue.
-async fn reconnect(
+async fn resubscribe(
     options: &ConnectOptions,
-    ops: &mut mpsc::UnboundedReceiver<Op>,
+    socket: &mut Socket,
     state: &mut State,
-) -> Option<Socket> {
-    for attempt in 0u32.. {
-        let wait = backoff(attempt);
-        let deadline = Instant::now() + wait;
-        loop {
-            tokio::select! {
-                op = ops.recv() => match op {
-                    None => return None,
-                    Some(op) => queue_offline(op, state),
-                },
-                () = sleep_until(deadline) => break,
-            }
+) -> Result<(), SocketGone> {
+    for (&id, stream) in &mut state.streams {
+        let request = request_message(id, &stream.method, &stream.resubscribe_payload());
+        send(options, socket, &request).await?;
+        if stream.sent {
+            let _ = stream.items.send(StreamMsg::Resubscribed);
         }
-        let attempt = open_with_timeout(options);
-        tokio::pin!(attempt);
-        let result = loop {
-            tokio::select! {
-                result = &mut attempt => break result,
-                op = ops.recv() => match op {
-                    None => return None,
-                    Some(op) => queue_offline(op, state),
-                },
-            }
-        };
-        match result {
-            Ok(socket) => return Some(socket),
-            Err(error) if error.is_final() => {
-                let reason = match error {
-                    ConnectError::Rejected { status, .. } => CallError::Refused(status),
-                    _ => CallError::Disconnected,
-                };
-                state.end_streams(&reason);
-                return None;
-            }
-            Err(_) => {}
-        }
+        stream.sent = true;
     }
-    None
+    Ok(())
 }
 
-/// Capped exponential backoff with up to 25% jitter.
-fn backoff(attempt: u32) -> Duration {
-    let base = Duration::from_millis(250)
-        .saturating_mul(1 << attempt.min(6))
-        .min(MAX_BACKOFF);
+/// The retry schedule (`retryDelayMs` in `connection/supervisor.ts`): a doubling ceiling with the
+/// delay in its upper half.
+#[derive(Default)]
+struct Ladder {
+    failures: u32,
+    delay: Duration,
+    failure: Option<ConnectError>,
+}
+
+impl Ladder {
+    /// A live socket was lost. That is not a failed attempt, so no reason is shown yet.
+    fn lost(&mut self) {
+        self.delay = if self.failures == 0 {
+            SESSION_LOSS_DELAY.mul_f64(0.5 + jitter() / 2.0)
+        } else {
+            retry_delay(self.failures)
+        };
+        self.failures += 1;
+    }
+
+    fn failed(&mut self, error: ConnectError) {
+        self.delay = if error.reason == FailureReason::ApprovalPending {
+            APPROVAL_DELAY
+        } else {
+            retry_delay(self.failures)
+        };
+        self.failures += 1;
+        self.failure = Some(error);
+    }
+}
+
+fn retry_delay(failures: u32) -> Duration {
+    let ceiling = Duration::from_secs(1 << (failures + 1).min(9)).min(MAX_BACKOFF);
+    ceiling.mul_f64(0.5 + jitter() / 2.0)
+}
+
+fn jitter() -> f64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.subsec_nanos());
-    let jitter_ms = u64::from(nanos) % (base.as_millis() as u64 / 4 + 1);
-    base + Duration::from_millis(jitter_ms)
+    f64::from(nanos % 1_000) / 1_000.0
+}
+
+/// Retries until a socket opens, serving ops meanwhile: calls fail fast, streams queue. A failure
+/// only the user can fix waits for a retry or new routes.
+async fn reconnect(
+    options: &mut ConnectOptions,
+    ops: &mut mpsc::UnboundedReceiver<Op>,
+    state: &mut State,
+    ladder: &mut Ladder,
+    status: &watch::Sender<ConnectionStatus>,
+) -> Option<Opened> {
+    loop {
+        if !ladder.delay.is_zero() {
+            let blocked = ladder.failure.as_ref().filter(|error| error.is_blocked());
+            status.send_replace(match blocked {
+                Some(error) => ConnectionStatus::Blocked(error.clone()),
+                None => ConnectionStatus::Reconnecting {
+                    attempt: ladder.failures,
+                    retry_at: Some(std::time::SystemTime::now() + ladder.delay),
+                    failure: ladder.failure.clone(),
+                },
+            });
+            let is_blocked = blocked.is_some();
+            let deadline = Instant::now() + ladder.delay;
+            loop {
+                tokio::select! {
+                    op = ops.recv() => if offline_op(op?, options, state) {
+                        *ladder = Ladder::default();
+                        break;
+                    },
+                    () = sleep_until(deadline), if !is_blocked => break,
+                }
+            }
+        }
+        status.send_replace(if ladder.failures == 0 {
+            ConnectionStatus::Connecting
+        } else {
+            ConnectionStatus::Reconnecting {
+                attempt: ladder.failures + 1,
+                retry_at: None,
+                failure: ladder.failure.clone(),
+            }
+        });
+        let result = {
+            let current = options.clone();
+            let attempt = attempt::connect(&current);
+            tokio::pin!(attempt);
+            loop {
+                tokio::select! {
+                    result = &mut attempt => break Some(result),
+                    op = ops.recv() => if offline_op(op?, options, state) {
+                        break None;
+                    },
+                }
+            }
+        };
+        match result {
+            Some(Ok(opened)) => return Some(opened),
+            Some(Err(error)) => ladder.failed(error),
+            None => *ladder = Ladder::default(),
+        }
+    }
+}
+
+/// Whether the op asks to try again right now.
+fn offline_op(op: Op, options: &mut ConnectOptions, state: &mut State) -> bool {
+    match op {
+        Op::Retry => true,
+        Op::Routes {
+            routes,
+            environment_id,
+        } => {
+            let changed = options.routes != routes;
+            options.routes = routes;
+            options.environment_id = environment_id;
+            changed
+        }
+        op => {
+            queue_offline(op, state);
+            false
+        }
+    }
 }
 
 fn queue_offline(op: Op, state: &mut State) {
@@ -287,12 +346,12 @@ fn queue_offline(op: Op, state: &mut State) {
             state.streams.remove(&id);
             state.calls.remove(&id);
         }
-        Op::Ack { .. } => {}
+        Op::Ack { .. } | Op::Retry | Op::Routes { .. } => {}
     }
 }
 
 async fn drive(
-    options: &ConnectOptions,
+    options: &mut ConnectOptions,
     socket: &mut Socket,
     ops: &mut mpsc::UnboundedReceiver<Op>,
     state: &mut State,
@@ -312,6 +371,20 @@ async fn drive(
                     let _ = socket.close(None).await;
                     return Outcome::ClientGone;
                 };
+                if let Op::Routes { routes, environment_id } = op {
+                    let addresses = |routes: &[Route]| -> Vec<_> {
+                        routes.iter().map(|route| route.base_url.clone()).collect()
+                    };
+                    let moved = addresses(&routes) != addresses(&options.routes);
+                    options.routes = routes;
+                    options.environment_id = environment_id;
+                    if moved {
+                        let _ = socket.close(None).await;
+                        return Outcome::Rerouted;
+                    }
+                    // A renewed token serves the next attempt.
+                    continue;
+                }
                 if send_op(options, socket, state, op).await.is_err() {
                     return Outcome::SocketLost;
                 }
@@ -422,6 +495,7 @@ async fn send_op(
             };
             send(options, socket, &ack).await
         }
+        Op::Retry | Op::Routes { .. } => Ok(()),
     }
 }
 
@@ -506,8 +580,10 @@ mod tests {
     }
 
     #[test]
-    fn backoff_is_capped() {
-        assert!(backoff(0) >= Duration::from_millis(250));
-        assert!(backoff(30) <= MAX_BACKOFF + MAX_BACKOFF / 4);
+    fn the_retry_delay_doubles_up_to_five_minutes() {
+        for (failures, ceiling) in [(0, 2), (1, 4), (7, 256), (8, 300), (40, 300)] {
+            let delay = retry_delay(failures).as_secs_f64();
+            assert!(delay >= f64::from(ceiling) / 2.0 && delay <= f64::from(ceiling));
+        }
     }
 }

@@ -111,7 +111,7 @@ pub fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 /// `normalizeSubagentStatus`.
-fn normalize(status: &str) -> &'static str {
+pub fn normalize(status: &str) -> &'static str {
     match status {
         "preparing" | "starting" | "queued" | "pending" => "pending",
         "running" | "in_progress" => "running",
@@ -146,7 +146,7 @@ pub fn status_label(status: &str) -> &'static str {
     }
 }
 
-fn run_status(shell: &ThreadShell) -> String {
+pub fn run_status(shell: &ThreadShell) -> String {
     let status = serde_json::to_value(shell.status).unwrap_or_default();
     status.as_str().unwrap_or_default().to_owned()
 }

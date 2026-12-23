@@ -14,7 +14,7 @@ use crate::attachment_view::{Item, OpenAttachments};
 use crate::attachments::{self, Sent};
 use crate::session::{SessionHandle, ThreadModel};
 use crate::theme::{RADIUS, Theme};
-use crate::ui::{icon, tip};
+use crate::ui::{Tipped, icon};
 
 /// `USER_FILE_CARDS_FOLD_AT`.
 const FOLD_AT: usize = 4;
@@ -635,7 +635,7 @@ fn card(file: &File, joined: bool, theme: &Theme) -> gpui_kit::Div {
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .child(icon("download", px(14.), theme.muted_foreground))
-                .tooltip(tip(format!("Download {label}")))
+                .tip(format!("Download {label}"))
                 .on_click(move |_, _, cx| crate::attachment_view::save(&item, cx)),
         )
 }

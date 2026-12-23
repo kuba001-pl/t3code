@@ -97,10 +97,13 @@ pub fn iso_from_ms(ms: i64) -> String {
     )
 }
 
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+pub fn unix_ms(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+pub fn now_ms() -> i64 {
+    unix_ms(SystemTime::now())
 }
 
 /// The wait until the clock's next multiple of `every` milliseconds. Views that count on the clock
@@ -216,6 +219,26 @@ fn locale_uses_12_hour(locale: &str) -> bool {
     }
 }
 
+pub const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// `dateStyle: "medium", timeStyle: "short"` in local time: "Dec 22, 2026, 5:04 PM", or
+/// "22 Dec 2026, 17:04" where the day comes first.
+pub fn date_time(iso: &str) -> String {
+    let Some(at) = parse_iso(iso) else {
+        return String::new();
+    };
+    let (year, month, day) = civil_from_days((at + local_offset()).div_euclid(86_400));
+    let month = MONTHS[(month - 1) as usize];
+    let time = clock(iso);
+    if hour12() {
+        format!("{month} {day}, {year}, {time}")
+    } else {
+        format!("{day} {month} {year}, {time}")
+    }
+}
+
 /// "4:49 PM" or "16:49": the web app's `hour: numeric, minute: 2-digit` in local time.
 pub fn clock(iso: &str) -> String {
     let Some(at) = parse_iso(iso) else {
@@ -246,15 +269,31 @@ pub fn day_clock(iso: &str) -> String {
     match today - day {
         ..=0 => clock,
         1 => format!("yesterday at {clock}"),
-        _ => {
-            let (year, month, date) = civil_from_days(day);
-            let same_year = civil_from_days(today).0 == year;
-            format!(
-                "{} {clock}",
-                numeric_date(&time_locale(), (!same_year).then_some(year), month, date)
-            )
-        }
+        _ => dated([day, today], &clock),
     }
+}
+
+/// `formatUpcomingTimestamp`: the time alone today, "tomorrow at 16:49", then "12/25 16:49".
+pub fn upcoming(iso: &str) -> String {
+    let Some(at) = parse_iso(iso) else {
+        return String::new();
+    };
+    let days = [at, now()].map(|at| (at + local_offset()).div_euclid(86_400));
+    match days[0] - days[1] {
+        1 => format!("tomorrow at {}", clock(iso)),
+        2.. => dated(days, &clock(iso)),
+        _ => day_clock(iso),
+    }
+}
+
+/// A day's numeric date, with its year when that is not the current one, before `clock`.
+fn dated([day, today]: [i64; 2], clock: &str) -> String {
+    let (year, month, date) = civil_from_days(day);
+    let year = (civil_from_days(today).0 != year).then_some(year);
+    format!(
+        "{} {clock}",
+        numeric_date(&time_locale(), year, month, date)
+    )
 }
 
 /// A numeric date in the locale's order: month first in the United States, else day first.

@@ -12,6 +12,7 @@ use gpui_kit::{
     KeyDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 
+use crate::ui::Tipped as _;
 use crate::ui::{icon, popup, theme};
 
 /// `useCopyToClipboard({ timeout: 1200 })`.
@@ -70,11 +71,7 @@ pub fn actions(data: &TableData, window: &mut Window, cx: &mut App) -> AnyElemen
             },
         ))
         .when(!is_open, |button| {
-            button.tooltip(crate::ui::tip(if is_copied {
-                "Copied"
-            } else {
-                "Copy table"
-            }))
+            button.tip(if is_copied { "Copied" } else { "Copy table" })
         })
         .on_click({
             let open = open.clone();

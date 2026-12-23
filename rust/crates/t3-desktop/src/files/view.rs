@@ -22,7 +22,7 @@ use super::table::{TablePreview, delimiter};
 use super::{FileState, FilesPanel, Picture, Text};
 use crate::assets::MONO_FONT;
 use crate::theme::Theme;
-use crate::ui::{icon, popup, theme, tip};
+use crate::ui::{Tipped, icon, popup, theme};
 
 /// Pierre's compact rows: 24px, 0.4rem padding, 16px icons, `--trees-level-gap`.
 const ROW_HEIGHT: f32 = 24.;
@@ -41,6 +41,8 @@ struct CodeColors {
     active_bg: Hsla,
     active_number_bg: Hsla,
     active_number: Hsla,
+    /// `[data-file-link-reveal]`: a line a search opened the file at, and its number.
+    revealed: (Hsla, Hsla),
 }
 
 /// Pierre's line numbers: the caret line's sits on a band that stops 2px short of the text's.
@@ -121,6 +123,7 @@ impl CodeColors {
                 active_bg: rgb(0x1a_23_2e).into(),
                 active_number_bg: rgb(0x1a_23_2e).into(),
                 active_number: rgb(0x53_af_ff).into(),
+                revealed: (rgb(0x1f_30_43).into(), rgb(0x25_44_65).into()),
             }
         } else {
             Self {
@@ -129,6 +132,7 @@ impl CodeColors {
                 active_bg: rgb(0xe6_f0_ff).into(),
                 active_number_bg: rgb(0xe6_f0_ff).into(),
                 active_number: rgb(0x20_64_9e).into(),
+                revealed: (rgb(0xe1_ed_ff).into(), rgb(0xd5_e6_ff).into()),
             }
         }
     }
@@ -164,7 +168,7 @@ pub(crate) fn action(
                 theme.muted_foreground
             },
         ))
-        .tooltip(tip(label))
+        .tip(label)
 }
 
 /// A 24px icon button of the tree's subheader (`size="icon-xs"`).
@@ -186,7 +190,7 @@ fn small_button(
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .child(icon(glyph, px(14.), theme.muted_foreground))
-        .tooltip(tip(label))
+        .tip(label)
 }
 
 /// `wordWrap`, the client setting previews start from.
@@ -216,12 +220,12 @@ pub(crate) fn wrap_action(
 }
 
 /// A file's lines with their numbers and colours: long ones wrapped, or with `scroll_x` shifted
-/// sideways. `active` is the caret line, 0 for none.
+/// sideways. `active` are the caret's line and the one a search opened, 0 for none.
 pub(crate) fn source_preview(
     text: Arc<Text>,
     state: gpui_kit::ListState,
     scroll_x: Option<f32>,
-    active: usize,
+    active: [usize; 2],
     on_line: impl Fn(usize, &mut App) + 'static,
     on_scroll_x: impl Fn(f32, &mut App) + 'static,
     theme: &Theme,
@@ -250,7 +254,12 @@ pub(crate) fn source_preview(
                 let names = text.names.get(index).map_or(&[][..], Vec::as_slice);
                 let content =
                     crate::diff::view::highlighted(line, names, &[], colors.bg, palette.as_ref());
-                let is_active = index + 1 == active;
+                let is_active = active.contains(&(index + 1));
+                let (row_bg, number_bg) = if active[1] == index + 1 {
+                    colors.revealed
+                } else {
+                    (colors.active_bg, colors.active_number_bg)
+                };
                 let (on_line, on_scroll_x) = (on_line.clone(), on_scroll_x.clone());
                 div()
                     .id(("code-line", index))
@@ -291,7 +300,7 @@ pub(crate) fn source_preview(
                                     .mr(px(2.))
                                     .pr(px(CH - 2.))
                                     .text_right()
-                                    .when(is_active, |n| n.bg(colors.active_number_bg))
+                                    .when(is_active, |n| n.bg(number_bg))
                                     .text_color(if is_active {
                                         colors.active_number
                                     } else {
@@ -304,7 +313,7 @@ pub(crate) fn source_preview(
                                     .flex_1()
                                     .min_w_0()
                                     .pl(px(CH))
-                                    .when(is_active, |cell| cell.bg(colors.active_bg))
+                                    .when(is_active, |cell| cell.bg(row_bg))
                                     .when(scroll_x.is_some(), |cell| {
                                         cell.overflow_hidden().whitespace_nowrap()
                                     })
@@ -632,11 +641,11 @@ impl FilesPanel {
                             theme.muted_foreground
                         })
                         .hover(move |style| style.bg(hover).text_color(fg))
-                        .tooltip(tip(if crumb.is_empty() {
+                        .tip(if crumb.is_empty() {
                             project.clone()
                         } else {
                             crumb.clone()
-                        }))
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| this.navigate(&target, cx)))
                         .child(label)
                         .into_any_element()
@@ -701,7 +710,7 @@ impl FilesPanel {
         let previewing = !is_folder;
         let wrap = self.word_wrap(cx);
         let mode = Rendered::of(name_of(&path), None).filter(|_| text.is_some());
-        let rendered = mode.is_some_and(|mode| mode.preferred(cx));
+        let rendered = self.rendered(mode, cx).is_some();
         // `showsRawText`: word wrap only applies to the source view.
         let raw = text.is_some() && !rendered;
         let copyable = text
@@ -738,7 +747,10 @@ impl FilesPanel {
             })
             .children(mode.map(|mode| {
                 mode.toggle("files-render", rendered, theme)
-                    .on_click(cx.listener(move |_, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(revealed) = &mut this.revealed {
+                            revealed.source = false;
+                        }
                         crate::settings::store::set_client(
                             vec![(mode.setting().into(), serde_json::Value::from(!rendered))],
                             cx,
@@ -790,7 +802,8 @@ impl FilesPanel {
     /// `OpenInPicker compact`: the preferred editor, and the menu that picks it.
     fn open_in(&mut self, path: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.clone();
-        let (available, preferred) = session.update(cx, |session, cx| session.editors(cx));
+        let choice = session.update(cx, |session, cx| session.editor_choice(cx));
+        let enabled = choice.can_open() && self.editor_opens(choice.preferred, cx);
         let border = theme.input;
         let bg = if theme.is_dark() {
             theme.foreground.opacity(0.035)
@@ -817,11 +830,17 @@ impl FilesPanel {
                     .border_color(border)
                     .rounded_l(px(8.))
                     .bg(bg)
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover))
-                    .child(crate::editors::mark(preferred, px(14.), theme))
-                    .tooltip(tip("Open file in preferred editor"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_in_editor(&target, cx))),
+                    .child(crate::editors::mark(choice.preferred, px(14.), theme))
+                    .when(!enabled, |button| button.opacity(0.64))
+                    .when(enabled, |button| {
+                        button
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .tip("Open file in preferred editor")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_in_preferred(&target, cx);
+                            }))
+                    }),
             )
             .child(div().w(px(1.)).h(px(24.)).bg(border))
             .child(
@@ -841,7 +860,7 @@ impl FilesPanel {
                     .when(menu_open, |button| button.bg(hover))
                     .hover(move |style| style.bg(hover))
                     .child(icon("chevron-down", px(16.), theme.muted_foreground))
-                    .when(!menu_open, |button| button.tooltip(tip("Choose editor")))
+                    .when(!menu_open, |button| button.tip("Choose editor"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.editor_menu = !this.editor_menu;
                         if this.editor_menu {
@@ -851,10 +870,9 @@ impl FilesPanel {
                     })),
             )
             .when(menu_open, |anchor| {
-                let rows =
-                    crate::editors::rows(&available, preferred, theme, cx, |this: &mut Self, _| {
-                        this.editor_menu = false;
-                    });
+                let rows = crate::editors::rows(&choice, theme, cx, |this: &mut Self, _| {
+                    this.editor_menu = false;
+                });
                 anchor.child(
                     deferred(
                         div().absolute().top(px(28.)).right_0().child(
@@ -1033,7 +1051,7 @@ impl FilesPanel {
         &mut self,
         text: &Arc<Text>,
         theme: &Theme,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let wrap = self.word_wrap(cx);
@@ -1043,6 +1061,7 @@ impl FilesPanel {
         } else {
             0
         };
+        let revealed = self.revealed_line(text, window, cx);
         let line_panel = cx.entity().downgrade();
         let scroll_panel = line_panel.clone();
         div()
@@ -1058,7 +1077,7 @@ impl FilesPanel {
                 text.clone(),
                 self.code.clone(),
                 (!wrap).then_some(self.scroll_x),
-                active,
+                [active, revealed],
                 move |line, cx| {
                     let _ = line_panel.update(cx, |this, cx| {
                         this.active_line = line;
@@ -1233,6 +1252,44 @@ impl FilesPanel {
             .min((height - 32.).max(1.) / picture.height.max(1) as f32)
     }
 
+    /// How the file shows when not as source; a line to show needs its source.
+    fn rendered(&self, mode: Option<Rendered>, cx: &mut App) -> Option<Rendered> {
+        let revealing = self.revealed.as_ref().is_some_and(|revealed| {
+            revealed.source && Some(&revealed.path) == self.target.path.as_ref()
+        });
+        mode.filter(|mode| !revealing && mode.preferred(cx))
+    }
+
+    /// The line a search opened this file at, 0 for none; the first time, it is scrolled to the
+    /// middle, which takes a frame for the lines around it to be measured.
+    fn revealed_line(&mut self, text: &Text, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let Some(revealed) = self
+            .revealed
+            .as_mut()
+            .filter(|revealed| Some(&revealed.path) == self.target.path.as_ref())
+        else {
+            return 0;
+        };
+        let line = revealed.line.clamp(1, text.lines.len().max(1));
+        if !std::mem::replace(&mut revealed.scrolled, true) {
+            let half = f32::from(self.code.viewport_bounds().size.height) / 2.;
+            self.code.scroll_to(gpui_kit::ListOffset {
+                item_ix: (line - 1).saturating_sub((half / LINE_HEIGHT) as usize),
+                offset_in_item: px(0.),
+            });
+            cx.on_next_frame(window, move |this, _, cx| {
+                let shown = this.code.viewport_bounds();
+                if let Some(row) = this.code.bounds_for_item(line - 1) {
+                    this.code.scroll_by(row.center().y - shown.center().y);
+                } else {
+                    this.code.scroll_to_reveal_item(line - 1);
+                }
+                cx.notify();
+            });
+        }
+        line
+    }
+
     fn file_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx).clone();
         let state = self.file.as_ref().map(|file| match &file.state {
@@ -1249,8 +1306,8 @@ impl FilesPanel {
             .target
             .path
             .as_deref()
-            .and_then(|path| Rendered::of(name_of(path), None))
-            .filter(|mode| mode.preferred(cx));
+            .and_then(|path| Rendered::of(name_of(path), None));
+        let mode = self.rendered(mode, cx);
         match state {
             Some(Body::Text(text)) if mode == Some(Rendered::Markdown) => {
                 rendered_markdown(&text, 6., &theme)

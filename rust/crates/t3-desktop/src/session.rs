@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::{
@@ -21,35 +22,36 @@ use t3_client::t3_protocol::commands::{
 };
 use t3_client::t3_protocol::common::{
     ApprovalDecision, ChatAttachment, CreationSource, InteractionMode, ModelSelection, ProjectId,
-    RunId, RuntimeMode, ThreadId, new_id,
+    RunId, ThreadId, new_id,
 };
-use t3_client::t3_protocol::config::{ServerConfigEvent, ServerProvider};
-use t3_client::t3_protocol::http::parse_pairing_url;
+use t3_client::t3_protocol::errors::RpcError;
 use t3_client::t3_protocol::serde_util::Extra;
-use t3_client::t3_protocol::shell::{ShellStreamItem, ThreadShell};
+use t3_client::t3_protocol::shell::{ServerKey, ThreadShell};
 use t3_client::t3_protocol::thread::{ThreadSnapshot, ThreadStreamItem, TurnItemBody};
 use t3_client::{
-    CallError, Client, ConnectError, ConnectOptions, ConnectionStatus, ResumeCursor, StreamEvent,
-    ThreadSubscribeOptions, http,
+    CallError, Client, ConnectionStatus, ResumeCursor, StreamEvent, ThreadSubscribeOptions,
 };
 use tokio::sync::watch;
-use url::Url;
 
 mod arrange;
+mod cache;
+pub mod clones;
+pub mod diagnosis;
 mod hosted;
+pub mod machine;
+pub mod picks;
 pub mod rewind;
 pub mod side_chat;
 pub mod triage;
 
 use crate::attachments::Attachment;
 use crate::bridge::{self, Batch, Pump};
-use crate::credentials::{self, SavedServer};
+use crate::environments;
 use crate::thread_list::Group;
 use crate::timeline::{self, Row, Timeline};
 pub use arrange::DropStep;
+pub use machine::Machine;
 
-/// The web app waits this long before it calls a dropped socket "reconnecting".
-const RECONNECT_WARNING_GRACE: Duration = Duration::from_secs(2);
 /// A command lost with its socket is re-sent (same command id) at most this often
 /// (`commands.ts` `MAX_LOST_TRANSPORT_RESENDS`).
 const MAX_LOST_TRANSPORT_RESENDS: usize = 2;
@@ -58,19 +60,11 @@ const STOP_PENDING_MAX: Duration = Duration::from_secs(10);
 /// `acceptTextDeltas` is dropped after this many deltas failed to line up (`threads.ts`).
 const MAX_DELTA_MISMATCHES: u8 = 2;
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Connection {
-    /// No credential yet, or the saved one was refused.
-    Pairing {
-        error: Option<SharedString>,
-        busy: bool,
-    },
-    Connecting,
-    Connected,
-    /// The socket dropped; the client retries and resubscribes.
-    Reconnecting,
-    /// The connection could not be made or was given up.
-    Failed(SharedString),
+/// The pairing screen's form.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Pairing {
+    pub error: Option<SharedString>,
+    pub busy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -143,6 +137,15 @@ pub struct DraftRestored {
 /// The app's session, for renderers that have only `App` (message chips).
 pub struct SessionHandle(pub Entity<Session>);
 
+/// What a thread's pull request badge shows.
+pub struct PrBadge {
+    pub glyph: &'static str,
+    pub tone: gpui_kit::Hsla,
+    pub text: String,
+    /// The one pull request it names; without it the badge opens the list.
+    pub url: Option<String>,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct PrObservation {
     pub state: String,
@@ -153,23 +156,16 @@ pub struct PrObservation {
 impl gpui_kit::Global for SessionHandle {}
 
 pub struct Session {
-    pub connection: Connection,
-    pub server_url: Option<SharedString>,
+    pub pairing: Pairing,
+    /// Every saved server, in saved order. `current` names the one the open thread or draft is
+    /// on, which the session dereferences to; `no_machine` stands in while there is none.
+    pub machines: Vec<Rc<Machine>>,
+    pub current: ServerKey,
+    no_machine: Rc<Machine>,
+    last_key: ServerKey,
+    links: HashMap<ServerKey, machine::Link>,
     /// The main session, when this one shows a thread beside it ([`Session::hosted`]).
     host: Option<Entity<Session>>,
-    client: Option<Client>,
-    /// The server origin and bearer token, for HTTP and WebSocket media (device frames).
-    media: Option<(Url, String)>,
-    pub providers: Vec<ServerProvider>,
-    /// The server's environment label, shown on every sidebar card.
-    pub environment_label: Option<String>,
-    /// The server's environment id and advertised capabilities (`config.environment`).
-    pub environment_id: Option<String>,
-    pub capabilities: Option<t3_client::t3_protocol::http::EnvironmentCapabilities>,
-    /// The server's resolved keybindings (defaults merged with the user's overrides).
-    pub keybindings: Option<Vec<Value>>,
-    /// `settings.favorites` as `(provider instance, model slug)`, in the order they were added.
-    pub favorites: Vec<(String, String)>,
     /// `sharedPullRequestSummaryAtom` in miniature: the state each pull request URL last
     /// answered with (list or detail, not branch status), which tints a thread's link badge.
     pub observed_prs: HashMap<String, PrObservation>,
@@ -177,37 +173,27 @@ pub struct Session {
     issue_states: HashMap<String, Option<Value>>,
     /// Project favicons being fetched, by `project_icon::favicon_key`.
     favicon_loading: HashSet<String>,
-    /// `settings.snoozePresets`, when the server sent them (else the defaults apply).
-    pub snooze_presets: Option<Value>,
-    /// The server's whole settings document (`settings` on the config stream).
-    pub server_settings: Value,
-    /// The last config snapshot as JSON (version, paths, auth, observability...).
-    pub server_config: Value,
-    /// `config.newProjectsRoot` (where "New project" creates folders) and
-    /// `settings.addProjectBaseDirectory` (where "Local folder" starts browsing).
-    pub new_projects_root: Option<String>,
-    pub add_project_base_directory: Option<String>,
+    /// The clones a toast was shown for, by project, and those the user is following in the
+    /// project's own composer.
+    told_clones: HashMap<ProjectId, clones::Told>,
+    quiet_clones: HashSet<ProjectId>,
+    copies: HashMap<ProjectId, clones::Copy>,
     /// The sidebar footer's undo notice (`useThreadUndoNotice`).
     pub undo: Option<UndoNotice>,
     /// mod+z undoes the notice even from a text field until another key is pressed.
     pub undo_claims_shortcut: bool,
-    /// The worktree (if any) and branch the next draft starts on, taken by the branch toolbar.
-    pub draft_seed: Option<(Option<String>, String)>,
     /// The thread group the open draft's thread joins ("New thread in group").
     pub draft_group: Option<Group>,
     pub shell: ShellState,
     /// Bumped whenever `shell` changes, so views can skip unrelated notifications.
     pub shell_version: u64,
-    /// Bumped whenever `providers` or `environment_label` change.
+    /// Bumped whenever a machine's config or the current machine changes.
     pub config_version: u64,
     pub selection: Selection,
     /// When the open draft was started, in milliseconds.
     draft_created: i64,
     pub page: Page,
     pub thread: Entity<ThreadModel>,
-    /// The permission mode a new thread starts in (the draft's "Full access" control).
-    /// The permission mode picked in each composer, until it changes again.
-    pub picked_modes: HashMap<Selection, RuntimeMode>,
     /// Where a new thread runs (the draft's branch toolbar): the checkout on its branch, or a
     /// new worktree from a base ref.
     pub draft_workspace: WorkspaceStrategy,
@@ -222,23 +208,22 @@ pub struct Session {
     pub triage_draft: bool,
     /// The run Stop is stopping, so repeat presses send nothing until it ends or times out.
     interrupting: Option<(RunId, Task<()>)>,
-    /// The socket has been reconnecting longer than the grace period.
-    pub reconnect_warning: bool,
-    reconnect_timer: Option<Task<()>>,
     /// The thread whose "opened" visit waits for its shell row, and the last visit sent.
     open_visit: Option<ThreadId>,
+    /// What was searched for when the palette opened a thread; the server ranks it by that.
+    pub picked_for: Option<String>,
     last_visit: Option<(ThreadId, String)>,
     side_chat: Option<side_chat::Starting>,
-    /// Dropped on disconnect, which ends commands still waiting for a reconnect to re-send.
-    epoch: watch::Sender<()>,
-    /// Connection-lifetime work; dropping it unsubscribes.
-    config_stream: Option<Pump>,
-    shell_stream: Option<(Pump, Task<()>)>,
-    connection_tasks: Vec<Task<()>>,
 }
 
 /// An empty state's Add project button: the workspace opens the palette's Add project view.
 pub struct OpenAddProject;
+
+/// Why a unary call failed, with the server's own error when it sent one.
+pub struct CallFailure {
+    pub message: String,
+    pub error: Option<Box<RpcError>>,
+}
 
 /// Opens settings on a page path (`/settings/...`), from the sidebar footer and the palette.
 pub struct OpenSettings(pub &'static str);
@@ -279,9 +264,13 @@ pub struct OpenLinkedItems(pub ThreadId);
 impl EventEmitter<OpenLinkedItems> for Session {}
 
 /// A thread's "Open run": the workspace shows the workflow run the thread is a step of.
-pub struct OpenWorkflowRun(pub String);
+pub struct OpenWorkflowRun(pub ServerKey, pub String);
+
+/// Asks the workspace for the list of workflow runs, whatever Workflows shows now.
+pub struct OpenWorkflowRuns;
 
 impl EventEmitter<OpenWorkflowRun> for Session {}
+impl EventEmitter<OpenWorkflowRuns> for Session {}
 
 /// A snooze menu's "Custom…": the workspace opens the custom snooze dialog for these threads.
 pub struct RequestCustomSnooze(pub Vec<ThreadId>);
@@ -302,6 +291,15 @@ impl EventEmitter<RequestThreadGroup> for Session {}
 pub struct RequestThreadMove(pub ThreadId);
 
 impl EventEmitter<RequestThreadMove> for Session {}
+
+/// Opens "Add to another machine" for a project (`openAddProjectToMachine`).
+pub struct RequestAddToMachine {
+    pub project: ProjectId,
+    /// The machine picked already.
+    pub target: Option<ServerKey>,
+}
+
+impl EventEmitter<RequestAddToMachine> for Session {}
 
 /// Opens "Continue on another machine" (`openThreadHandoffDialog`).
 pub struct RequestThreadHandoff(pub ThreadId);
@@ -344,9 +342,9 @@ impl EventEmitter<crate::attachment_view::AttachFile> for Session {}
 impl Session {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mut session = Self::disconnected(cx);
-        if let Some(saved) = credentials::load() {
-            session.connect(saved, cx);
-        }
+        session.load_machines(cx);
+        cx.subscribe_self::<SelectionChanged>(|this, _, cx| this.tell_clones(cx))
+            .detach();
         session
     }
 
@@ -355,31 +353,21 @@ impl Session {
         cx.observe(&thread, |this, _, cx| this.follow_rewind(cx))
             .detach();
         Self {
-            connection: Connection::Pairing {
-                error: None,
-                busy: false,
-            },
-            server_url: None,
+            pairing: Pairing::default(),
+            machines: Vec::new(),
+            current: 0,
+            no_machine: Rc::new(Machine::none()),
+            last_key: 0,
+            links: HashMap::new(),
             host: None,
-            client: None,
             favicon_loading: HashSet::new(),
-            media: None,
-            providers: Vec::new(),
-            environment_label: None,
-            environment_id: None,
-            capabilities: None,
-            keybindings: None,
-            favorites: Vec::new(),
+            told_clones: HashMap::new(),
+            quiet_clones: HashSet::new(),
+            copies: HashMap::new(),
             observed_prs: HashMap::new(),
             issue_states: HashMap::new(),
-            snooze_presets: None,
-            server_settings: Value::Null,
-            server_config: Value::Null,
-            new_projects_root: None,
-            add_project_base_directory: None,
             undo: None,
             undo_claims_shortcut: false,
-            draft_seed: None,
             draft_group: None,
             shell: ShellState::default(),
             shell_version: 0,
@@ -388,428 +376,102 @@ impl Session {
             draft_created: 0,
             page: Page::Chat,
             thread,
-            picked_modes: HashMap::new(),
             draft_workspace: WorkspaceStrategy::Root { branch: None },
             notice: None,
             responding: HashSet::new(),
             rewinding: None,
             triage_draft: false,
             interrupting: None,
-            reconnect_warning: false,
-            reconnect_timer: None,
             open_visit: None,
+            picked_for: None,
             last_visit: None,
             side_chat: None,
-            epoch: watch::channel(()).0,
-            config_stream: None,
-            shell_stream: None,
-            connection_tasks: Vec::new(),
         }
     }
 
-    pub fn client(&self) -> Option<&Client> {
-        self.client.as_ref()
+    /// Whether the app has nothing to show but its pairing screen: no server is saved, or the only
+    /// one no longer accepts this device.
+    pub fn needs_pairing(&self) -> bool {
+        match self.machines.as_slice() {
+            [] => true,
+            [only] => {
+                matches!(&only.status, ConnectionStatus::Blocked(error) if error.is_refusal())
+            }
+            _ => false,
+        }
     }
 
-    /// Whether the server runs on this computer, so it can read the paths this app sees.
-    pub fn is_local(&self) -> bool {
-        self.server_url
-            .as_ref()
-            .and_then(|url| Url::parse(url).ok())
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .is_some_and(|host| crate::settings::pages::connections::is_local_loopback(&host))
-    }
-
-    pub fn media(&self) -> Option<&(Url, String)> {
-        self.media.as_ref()
-    }
-
-    /// Pairs with `pairing` (a pairing link, or a bare code with `url`), saves the credential,
-    /// and connects.
+    /// Pairs from the pairing screen with `pairing`: a pairing link, or a bare code with `url`.
     pub fn pair(&mut self, url: String, pairing: String, cx: &mut Context<Self>) {
-        if matches!(self.connection, Connection::Pairing { busy: true, .. }) {
+        if self.pairing.busy {
             return;
         }
-        let pairing = pairing.trim().to_owned();
-        let (base, credential) = match parse_pairing_url(&pairing) {
-            Some((link_base, credential)) if url.trim().is_empty() => (link_base, credential),
-            Some((_, credential)) => (url.trim().to_owned(), credential),
-            None => (url.trim().to_owned(), pairing),
+        let fields = match environments::parse_link(&pairing) {
+            Some((host, code)) if url.trim().is_empty() => Ok((host, code)),
+            Some((_, code)) => Ok((url, code)),
+            None if pairing.trim().is_empty() => Err("Enter a pairing token to continue."),
+            None if url.trim().is_empty() => Err("Enter the server URL, or paste a pairing link."),
+            None => Ok((url, pairing)),
         };
-        let base = match Url::parse(&base) {
-            Ok(base) if !credential.is_empty() => base,
-            _ => {
-                self.connection = Connection::Pairing {
-                    error: Some(if credential.is_empty() {
-                        "Enter a pairing token to continue.".into()
-                    } else {
-                        "Enter the server URL, or paste a pairing link.".into()
-                    }),
-                    busy: false,
-                };
+        let (host, code) = match fields {
+            Ok(fields) => fields,
+            Err(error) => {
+                self.pairing.error = Some(error.into());
                 cx.notify();
                 return;
             }
         };
-        self.connection = Connection::Pairing {
+        self.pairing = Pairing {
             error: None,
             busy: true,
         };
         cx.notify();
-        let request = bridge::spawn({
-            let base = base.clone();
-            async move { http::pair(&base, &credential, Some("T3 Code desktop")).await }
-        });
+        let paired = self.add_environment(host, code, None, cx);
         cx.spawn(async move |this, cx| {
-            let result = request.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Some(Ok(issued)) => {
-                    let saved = SavedServer {
-                        url: base.to_string(),
-                        token: issued.access_token,
-                        label: None,
-                    };
-                    if let Err(error) = credentials::save(&saved) {
-                        this.notice =
-                            Some(format!("Could not save the credential: {error}").into());
-                    }
-                    this.connect(saved, cx);
-                }
-                Some(Err(error)) => {
-                    this.connection = Connection::Pairing {
-                        error: Some(pairing_error(&error).into()),
-                        busy: false,
-                    };
-                    cx.notify();
-                }
-                None => {}
+            let result = paired.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pairing = Pairing {
+                    error: result.err().map(Into::into),
+                    busy: false,
+                };
+                cx.notify();
             });
         })
         .detach();
     }
 
-    pub fn connect(&mut self, saved: SavedServer, cx: &mut Context<Self>) {
-        self.disconnect(cx);
-        let Ok(base) = Url::parse(&saved.url) else {
-            credentials::clear();
-            return;
-        };
-        self.server_url = Some(saved.url.clone().into());
-        self.media = Some((base.clone(), saved.token.clone()));
-        self.connection = Connection::Connecting;
-        cx.notify();
-        let options = ConnectOptions::new(base, Some(saved.token.clone()));
-        let connecting = bridge::spawn(Client::connect(options));
-        self.connection_tasks.push(cx.spawn(async move |this, cx| {
-            let result = connecting.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Some(Ok(client)) => this.connected(client, cx),
-                Some(Err(ConnectError::Rejected { status: 401, .. })) => {
-                    credentials::clear();
-                    this.connection = Connection::Pairing {
-                        error: Some("The saved credential was refused. Pair again.".into()),
-                        busy: false,
-                    };
-                    cx.notify();
-                }
-                Some(Err(error)) => {
-                    this.connection = Connection::Failed(error.to_string().into());
-                    cx.notify();
-                }
-                None => {}
-            });
-        }));
+    /// Pairs with the server at `host` and saves it, as another way to reach `route_of` when that
+    /// is set. The answer is the machine's name, or why it was not added.
+    pub fn add_environment(
+        &self,
+        host: String,
+        code: String,
+        route_of: Option<ServerKey>,
+        cx: &Context<Self>,
+    ) -> Task<Result<String, String>> {
+        let expected = route_of.and_then(|key| self.machine(key).saved.id.clone());
+        let saved = self.machines.iter().map(|machine| machine.saved.clone());
+        let request = bridge::spawn(environments::pair(host, code, expected, saved.collect()));
+        cx.spawn(async move |this, cx| {
+            let paired = request.await.ok_or("The request was cancelled.")??;
+            let label = paired.label.clone();
+            this.update(cx, |this, cx| this.save_pairing(paired, cx))
+                .map_err(|error| error.to_string())?;
+            Ok(label)
+        })
     }
 
-    pub fn retry(&mut self, cx: &mut Context<Self>) {
-        match credentials::load() {
-            Some(saved) => self.connect(saved, cx),
-            None => {
-                self.connection = Connection::Pairing {
-                    error: None,
-                    busy: false,
-                };
-                cx.notify();
-            }
-        }
-    }
-
-    /// Forgets the credential and returns to pairing.
-    pub fn sign_out(&mut self, cx: &mut Context<Self>) {
-        credentials::clear();
-        self.disconnect(cx);
-        self.connection = Connection::Pairing {
-            error: None,
-            busy: false,
-        };
-        cx.notify();
-    }
-
-    /// Drops everything tied to the connection: streams, the client, the open thread (its client
-    /// clone, stream and timer) and the selection.
-    fn disconnect(&mut self, cx: &mut Context<Self>) {
-        self.config_stream = None;
-        self.shell_stream = None;
-        self.connection_tasks.clear();
-        self.epoch = watch::channel(()).0;
-        self.client = None;
-        self.shell = ShellState::default();
-        self.shell_version += 1;
-        self.providers.clear();
-        self.config_version += 1;
-        self.responding.clear();
-        self.interrupting = None;
-        self.reconnect_warning = false;
-        self.reconnect_timer = None;
-        self.open_visit = None;
-        self.last_visit = None;
-        self.side_chat = None;
-        self.thread.update(cx, ThreadModel::close);
-        if self.selection != Selection::None {
-            self.selection = Selection::None;
-            cx.emit(SelectionChanged);
-        }
-    }
-
-    fn connected(&mut self, client: Client, cx: &mut Context<Self>) {
-        self.connection = Connection::Connected;
-        let mut status = client.status();
-        self.connection_tasks.push(cx.spawn(async move |this, cx| {
-            while status.changed().await.is_ok() {
-                let current = *status.borrow_and_update();
-                let alive = this
-                    .update(cx, |this, cx| this.status_changed(current, cx))
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        }));
-        match client.subscribe_server_config() {
-            Ok(config) => {
-                let (pump, mut batches) = bridge::pump(config);
-                self.config_stream = Some(pump);
-                self.connection_tasks.push(cx.spawn(async move |this, cx| {
-                    while let Some(batch) = batches.recv().await {
-                        if this
-                            .update(cx, |this, cx| this.apply_config(batch, cx))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }));
-            }
-            Err(error) => self.notice = Some(error.to_string().into()),
-        }
-        self.client = Some(client);
-        self.subscribe_shell(cx);
-        if let Selection::Thread(id) = self.selection.clone() {
-            self.open_thread(id, cx);
-        }
-        cx.notify();
-    }
-
-    fn status_changed(&mut self, status: ConnectionStatus, cx: &mut Context<Self>) {
-        self.connection = match status {
-            ConnectionStatus::Connected => Connection::Connected,
-            ConnectionStatus::Reconnecting => Connection::Reconnecting,
-            ConnectionStatus::Closed => Connection::Failed("Disconnected from the server.".into()),
-        };
-        if status == ConnectionStatus::Reconnecting {
-            if self.reconnect_timer.is_none() {
-                self.reconnect_timer = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(RECONNECT_WARNING_GRACE)
-                        .await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.reconnect_warning = this.connection == Connection::Reconnecting;
-                        cx.notify();
-                    });
-                }));
-            }
-        } else {
-            self.reconnect_timer = None;
-            self.reconnect_warning = false;
-        }
+    /// The pairing screen's Reload app.
+    pub fn reload_pairing(&mut self, cx: &mut Context<Self>) {
+        self.pairing = Pairing::default();
+        self.retry(self.current, cx);
         cx.notify();
     }
 
     /// Whether a send can go out now. The web app refuses to send while the socket is down and
     /// keeps the draft (`useComposerSend`: "Not connected: message not sent").
     pub fn can_send(&self) -> bool {
-        self.client.is_some() && self.connection == Connection::Connected
-    }
-
-    /// (Re)subscribes to the shell: a fresh snapshot replaces the held rows when it arrives.
-    fn subscribe_shell(&mut self, cx: &mut Context<Self>) {
-        self.shell_stream = None;
-        let Some(client) = &self.client else {
-            return;
-        };
-        match client.subscribe_shell() {
-            Ok(shell) => {
-                self.shell.resubscribed();
-                let (pump, mut batches) = bridge::pump(shell);
-                let task = cx.spawn(async move |this, cx| {
-                    while let Some(batch) = batches.recv().await {
-                        if this
-                            .update(cx, |this, cx| this.apply_shell(batch, cx))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-                self.shell_stream = Some((pump, task));
-            }
-            Err(error) => self.notice = Some(error.to_string().into()),
-        }
-    }
-
-    fn apply_config(
-        &mut self,
-        batch: Batch<t3_client::t3_protocol::config::ServerConfigStreamEvent>,
-        cx: &mut Context<Self>,
-    ) {
-        let mut changed = false;
-        for event in batch {
-            match event {
-                Ok(StreamEvent::Item(event)) => match event.event {
-                    ServerConfigEvent::Snapshot { config }
-                    | ServerConfigEvent::CompactSnapshot { config } => {
-                        self.server_config = serde_json::to_value(&config).unwrap_or_default();
-                        if let Some(settings) = &config.settings {
-                            self.server_settings = settings.clone();
-                        }
-                        self.environment_label = Some(config.environment.label.clone());
-                        self.environment_id = Some(config.environment.environment_id.clone());
-                        self.capabilities = Some(config.environment.capabilities.clone());
-                        crate::keybindings::apply(&config.keybindings, cx);
-                        self.keybindings = Some(config.keybindings);
-                        if let Some(settings) = &config.settings {
-                            self.favorites = parse_favorites(settings);
-                            self.snooze_presets = settings.get("snoozePresets").cloned();
-                            self.add_project_base_directory = settings
-                                .get("addProjectBaseDirectory")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned);
-                        }
-                        self.new_projects_root = config
-                            .extra
-                            .get("newProjectsRoot")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
-                        self.providers = config.providers;
-                        changed = true;
-                    }
-                    ServerConfigEvent::KeybindingsUpdated { payload } => {
-                        if let Some(issues) = payload.get("issues") {
-                            self.server_config["issues"] = issues.clone();
-                        }
-                        if let Some(resolved) = payload["keybindings"].as_array() {
-                            crate::keybindings::apply(resolved, cx);
-                            self.keybindings = Some(resolved.clone());
-                            changed = true;
-                        }
-                    }
-                    ServerConfigEvent::SettingsUpdated { payload } => {
-                        if payload["settings"].is_object() {
-                            self.server_settings = payload["settings"].clone();
-                        }
-                        self.favorites = parse_favorites(&payload["settings"]);
-                        if let Some(presets) = payload["settings"].get("snoozePresets") {
-                            self.snooze_presets = Some(presets.clone());
-                        }
-                        if let Some(base) = payload["settings"].get("addProjectBaseDirectory") {
-                            self.add_project_base_directory = base.as_str().map(str::to_owned);
-                        }
-                        changed = true;
-                    }
-                    ServerConfigEvent::ProviderStatuses { payload } => {
-                        self.providers = payload.providers;
-                        changed = true;
-                    }
-                    _ => {}
-                },
-                Ok(StreamEvent::Resubscribed) => {}
-                Err(error) => self.notice = Some(error.to_string().into()),
-            }
-        }
-        if changed {
-            self.config_version += 1;
-            cx.notify();
-        }
-    }
-
-    fn apply_shell(&mut self, batch: Batch<ShellStreamItem>, cx: &mut Context<Self>) {
-        let mut changed = false;
-        let mut resync = false;
-        for event in batch {
-            match event {
-                Ok(StreamEvent::Item(item)) => match self.shell.apply(item) {
-                    Ok(applied) => changed |= applied,
-                    Err(NeedsResync) => {
-                        resync = true;
-                        break;
-                    }
-                },
-                Ok(StreamEvent::Resubscribed) => self.shell.resubscribed(),
-                Err(CallError::Refused(status)) => {
-                    // The server refused the credential on reconnect (401/403) or the protocol
-                    // (426): the client gave up for good, so pair again.
-                    credentials::clear();
-                    self.disconnect(cx);
-                    self.connection = Connection::Pairing {
-                        error: Some(
-                            format!("The server refused this device (HTTP {status}). Pair again.")
-                                .into(),
-                        ),
-                        busy: false,
-                    };
-                    cx.notify();
-                    return;
-                }
-                // An item we can't read leaves the rows behind the server: start over from a
-                // snapshot, like the TS client.
-                Err(CallError::Decode(_)) => {
-                    resync = true;
-                    break;
-                }
-                Err(error) => self.notice = Some(error.to_string().into()),
-            }
-        }
-        if resync {
-            self.subscribe_shell(cx);
-        }
-        if changed {
-            self.shell_version += 1;
-            self.load_favicons(cx);
-        }
-        if changed && self.selection == Selection::None && self.shell.synchronized {
-            // Like the web app's root route: open a new thread in the latest project.
-            let latest = self
-                .shell
-                .threads
-                .values()
-                .filter(|thread| thread.is_listed() && thread.archived_at.is_none())
-                .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
-                .map(|thread| thread.project_id.clone())
-                .or_else(|| {
-                    self.shell
-                        .projects
-                        .first()
-                        .map(|project| project.id.clone())
-                });
-            if let Some(project) = latest {
-                self.start_draft(project, cx);
-            }
-        }
-        if changed {
-            self.finish_side_chat(cx);
-            self.visit_open_thread(cx);
-            cx.notify();
-        }
+        self.is_connected()
     }
 
     /// Opens a page; the chat comes back on the next thread or draft picked.
@@ -863,10 +525,12 @@ impl Session {
             return;
         }
         self.open_page(Page::Chat, cx);
+        let id = self.moved_to(&id).unwrap_or(id);
         if self.selection == Selection::Thread(id.clone()) {
             return;
         }
         self.selection = Selection::Thread(id.clone());
+        self.follow_selection();
         self.notice = None;
         self.open_visit = Some(id.clone());
         self.open_thread(id, cx);
@@ -904,7 +568,7 @@ impl Session {
             thread_id: id.clone(),
             visited_at: visited_at.clone(),
             opened: opened.then_some(true),
-            search_query: None,
+            search_query: opened.then(|| self.picked_for.take()).flatten(),
         };
         self.last_visit = Some((id.clone(), visited_at));
         self.open_visit = None;
@@ -913,6 +577,64 @@ impl Session {
 
     pub fn start_draft(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
         self.begin_draft(project_id, None, cx);
+    }
+
+    /// A draft in a project just made on a machine, which may not be listed yet.
+    pub fn start_draft_on(
+        &mut self,
+        server: ServerKey,
+        project: ProjectId,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_current(server);
+        self.start_draft(project, cx);
+    }
+
+    /// Moves the open draft to a project, with all that is typed in it (`moveDraftToProject`).
+    pub fn move_draft(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+        if let Some((id, home)) = self.open_draft_home() {
+            self.retarget_draft(&id, &project, cx);
+            self.open_draft(id, DraftHome { project, ..home }, cx);
+        }
+    }
+
+    /// The draft's machine picked by hand. "No project" may first have to be opened there.
+    pub fn move_draft_to(
+        &mut self,
+        server: ServerKey,
+        project: Option<ProjectId>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(project) = project {
+            // The shell may not list a project just cloned there yet.
+            self.set_current(server);
+            self.move_draft(project, cx);
+            return;
+        }
+        let Some((draft, _)) = self.open_draft_home() else {
+            return;
+        };
+        let request = json!({});
+        self.rpc_on(
+            server,
+            "projects.ensureScratch",
+            request,
+            cx,
+            move |this, result, cx| match result {
+                Ok(value) => {
+                    let still = this.open_draft_home().is_some_and(|(id, _)| id == draft);
+                    if let Some(project) = value["projectId"].as_str().filter(|_| still) {
+                        this.set_current(server);
+                        this.move_draft(project.to_owned(), cx);
+                    }
+                }
+                Err(error) => crate::toast::show(
+                    crate::toast::Toast::new(crate::toast::Kind::Error, "Could not switch machine")
+                        .description(error),
+                    cx,
+                ),
+            },
+        );
     }
 
     /// A draft with something in it stays in the sidebar and a new one opens; an empty one of the
@@ -925,7 +647,11 @@ impl Session {
         });
         let (id, created_at) = match open {
             Some((id, home)) => (id, home.created_at),
-            None => (new_id(), crate::time::now_ms()),
+            None => {
+                let id = new_id();
+                self.seed_draft(&id, &project, cx);
+                (id, crate::time::now_ms())
+            }
         };
         let home = DraftHome {
             project,
@@ -958,6 +684,7 @@ impl Session {
             project: home.project,
             id,
         };
+        self.follow_selection();
         self.draft_group = home.group;
         self.draft_created = home.created_at;
         self.notice = None;
@@ -973,19 +700,6 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         self.begin_draft(project_id, Some(group), cx);
-    }
-
-    /// The server's Thread groups setting (Settings → Labs).
-    pub fn thread_groups(&self) -> bool {
-        self.server_settings["threadGroupsEnabled"] == Value::Bool(true)
-    }
-
-    /// A capability the server advertises.
-    pub fn supports(&self, capability: &str) -> bool {
-        self.capabilities
-            .as_ref()
-            .and_then(|capabilities| capabilities.extra.get(capability))
-            == Some(&Value::Bool(true))
     }
 
     /// Moves threads into a group, or out of theirs (`useSetThreadGroups`). A thread that changed
@@ -1062,10 +776,17 @@ impl Session {
     }
 
     fn open_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
-        let client = self.client.clone();
+        let client = self.client().cloned();
         let root = self.workspace_root_of_thread(&id);
-        self.thread
-            .update(cx, |thread, cx| thread.open(id, root, client, None, cx));
+        let kept_at = self.thread_file(&id);
+        let away = !self.is_connected();
+        self.thread.update(cx, |thread, cx| {
+            thread.open(id, root, client, None, cx);
+            thread.kept_at = kept_at;
+            if away {
+                thread.show_kept(cx);
+            }
+        });
     }
 
     fn workspace_root_of_thread(&self, id: &str) -> String {
@@ -1095,6 +816,25 @@ impl Session {
             .filter(|path| !path.is_empty())
             .or_else(|| self.project_root(project))
             .filter(|path| !path.is_empty())
+    }
+
+    /// The folder the open thread or draft works in, with its project's title.
+    pub fn workspace(&self) -> Option<(String, String)> {
+        let (worktree, project) = match &self.selection {
+            Selection::Thread(id) => {
+                let thread = self.shell.threads.get(id)?;
+                (thread.worktree_path.clone(), thread.project_id.clone())
+            }
+            Selection::Draft { project, .. } => (None, project.clone()),
+            Selection::None => return None,
+        };
+        let projects = &self.shell.projects;
+        let title = projects.iter().find(|p| p.id == project)?.title.clone();
+        let cwd = worktree
+            .filter(|path| !path.is_empty())
+            .or_else(|| self.project_root(&project))
+            .filter(|path| !path.is_empty())?;
+        Some((cwd, title))
     }
 
     pub fn project_root(&self, project_id: &str) -> Option<String> {
@@ -1218,7 +958,7 @@ impl Session {
         model: ModelSelection,
         cx: &mut Context<Self>,
     ) {
-        let Some(client) = self.client.clone() else {
+        let Some((client, epoch)) = self.machine_of_project(&project_id).commands() else {
             return;
         };
         let draft = self.selection.clone();
@@ -1257,7 +997,6 @@ impl Session {
         };
         self.thread
             .update(cx, |thread, cx| thread.set_busy(true, cx));
-        let epoch = self.epoch.subscribe();
         let request = bridge::spawn(resend_after_socket_loss(client, epoch, move |client| {
             let launch = launch.clone();
             async move { client.launch_thread(&launch).await }
@@ -1270,20 +1009,22 @@ impl Session {
                 match result {
                     // Open the new thread only if the user is still on the draft that made it.
                     Some(Ok(launched)) if this.selection == draft => {
-                        this.picked_modes.remove(&draft);
+                        picks::forget(&launched.thread_id, cx);
                         this.selection = Selection::Thread(launched.thread_id.clone());
                         let seed = ThreadSnapshot {
                             snapshot_sequence: launched.sequence.unwrap_or_default(),
                             projection: *launched.projection,
                             extra: Extra::new(),
                         };
-                        let client = this.client.clone();
+                        let client = this.client().cloned();
                         let root = this
                             .project_root(&seed.projection.thread.project_id)
                             .unwrap_or_default();
                         this.open_visit = Some(launched.thread_id.clone());
+                        let kept_at = this.thread_file(&launched.thread_id);
                         this.thread.update(cx, |thread, cx| {
                             thread.open(launched.thread_id, root, client, Some(seed), cx);
+                            thread.kept_at = kept_at;
                         });
                         this.visit_open_thread(cx);
                         cx.emit(SelectionChanged);
@@ -1432,11 +1173,11 @@ impl Session {
         cx: &mut Context<Self>,
         on_failure: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
-        let Some(client) = self.client.clone() else {
+        let machine = self.machine_of_thread(command.thread_id());
+        let Some((client, epoch)) = machine.commands() else {
             on_failure(self, cx);
             return;
         };
-        let epoch = self.epoch.subscribe();
         let request = bridge::spawn(resend_after_socket_loss(client, epoch, move |client| {
             let command = command.clone();
             async move { client.dispatch(&command).await }
@@ -1589,7 +1330,7 @@ impl Session {
         if !leaving.contains(thread_id) {
             return;
         }
-        let grouped = self.thread_groups();
+        let grouped = self.lists_groups();
         let shelves =
             crate::thread_list::Shelves::of(&self.shell, "", crate::time::now_ms(), grouped);
         let toggled = grouped.then(|| crate::thread_groups::toggled(cx));
@@ -1729,16 +1470,29 @@ impl Session {
             return;
         };
         let project = thread.project_id.clone();
-        self.draft_seed = thread.branch.clone().map(|branch| {
-            (
-                thread
-                    .worktree_path
-                    .clone()
-                    .filter(|path| !path.trim().is_empty()),
-                branch,
-            )
-        });
+        let worktree = (thread.worktree_path.clone()).filter(|path| !path.trim().is_empty());
+        let branch = thread.branch.clone();
         self.start_draft(project, cx);
+        if let Some(branch) = branch {
+            self.start_on_branch(branch, worktree, cx);
+        }
+    }
+
+    /// The open draft starts on this branch, in its worktree if it has one.
+    pub fn start_on_branch(
+        &mut self,
+        branch: String,
+        worktree_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_picks(cx, |picks| {
+            picks.workspace = Some(picks::Workspace {
+                chosen: Some(branch),
+                worktree_path,
+                explicit: true,
+                ..picks::Workspace::default()
+            });
+        });
     }
 
     /// The header's Stop sharing (`closeGuestShare`).
@@ -1833,7 +1587,8 @@ impl Session {
         let Some(thread) = self.shell.threads.get(&thread_id) else {
             return;
         };
-        let Some(client) = self.client.clone() else {
+        let server = thread.server;
+        let Some((client, epoch)) = self.machine(server).commands() else {
             return;
         };
         let has_runtime = thread.latest_run_id.is_some();
@@ -1842,7 +1597,6 @@ impl Session {
             .worktree_path
             .clone()
             .or_else(|| self.project_root(thread.project_id.as_ref()));
-        let epoch = self.epoch.subscribe();
         let id = thread_id.clone();
         let request = bridge::spawn(async move {
             if has_runtime {
@@ -1910,7 +1664,8 @@ impl Session {
                     let Some(cwd) = cwd else {
                         return;
                     };
-                    this.rpc(
+                    this.rpc_on(
+                        server,
                         "server.refreshProviders",
                         json!({ "instanceId": instance_id, "cwd": cwd, "fresh": true }),
                         cx,
@@ -1960,11 +1715,14 @@ impl Session {
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Option<String>, &mut Context<Self>) + 'static,
     ) {
-        let Some(client) = self.client.clone() else {
+        let thread = payload["threadId"]
+            .as_str()
+            .or_else(|| payload["sourceThreadId"].as_str());
+        let machine = thread.map_or(&**self, |id| self.machine_of_thread(id));
+        let Some((client, epoch)) = machine.commands() else {
             on_done(self, Some("Not connected.".into()), cx);
             return;
         };
-        let epoch = self.epoch.subscribe();
         let request = bridge::spawn(resend_after_socket_loss(client, epoch, move |client| {
             let payload = payload.clone();
             async move {
@@ -1987,11 +1745,20 @@ impl Session {
     }
 
     pub fn show_workflow_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        self.show_workflow_run_on(self.current, run_id, cx);
+    }
+
+    pub fn show_workflow_run_on(
+        &mut self,
+        server: ServerKey,
+        run_id: String,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(host) = &self.host {
-            host.update(cx, |host, cx| host.show_workflow_run(run_id, cx));
+            host.update(cx, |host, cx| host.show_workflow_run_on(server, run_id, cx));
             return;
         }
-        cx.emit(OpenWorkflowRun(run_id));
+        cx.emit(OpenWorkflowRun(server, run_id));
         self.open_page(Page::Workflows, cx);
     }
 
@@ -2049,24 +1816,51 @@ impl Session {
         self.host.is_some()
     }
 
-    fn send_request(
+    /// A unary call to one machine, with the server's typed error when it answered with one.
+    pub fn call_on(
         &self,
+        server: ServerKey,
         method: &'static str,
         payload: Value,
-    ) -> impl Future<Output = Result<Value, String>> + use<> {
-        let request = self.client.clone().map(|client| {
+    ) -> impl Future<Output = Result<Value, CallFailure>> + use<> {
+        let request = self.machine(server).client().cloned().map(|client| {
             bridge::spawn(async move { client.call::<Value>(method, payload).await })
         });
         async move {
-            match request.ok_or("Not connected.")?.await {
-                Some(Ok(value)) => Ok(value),
-                Some(Err(error)) => Err(error.to_string()),
-                None => Err("The request was cancelled.".into()),
-            }
+            let message = match request {
+                None => "Not connected.".to_owned(),
+                Some(request) => match request.await {
+                    Some(Ok(value)) => return Ok(value),
+                    Some(Err(error)) => {
+                        return Err(CallFailure {
+                            message: error.to_string(),
+                            error: match error {
+                                CallError::Failed(error) => Some(error),
+                                _ => None,
+                            },
+                        });
+                    }
+                    None => "The request was cancelled.".to_owned(),
+                },
+            };
+            Err(CallFailure {
+                message,
+                error: None,
+            })
         }
     }
 
-    /// A unary call whose answer comes back on the session.
+    pub fn send_request(
+        &self,
+        server: ServerKey,
+        method: &'static str,
+        payload: Value,
+    ) -> impl Future<Output = Result<Value, String>> + use<> {
+        let answer = self.call_on(server, method, payload);
+        async move { answer.await.map_err(|failure| failure.message) }
+    }
+
+    /// A unary call to the current machine, whose answer comes back on the session.
     pub fn rpc(
         &mut self,
         method: &'static str,
@@ -2074,7 +1868,18 @@ impl Session {
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Result<Value, String>, &mut Context<Self>) + 'static,
     ) {
-        let answer = self.send_request(method, payload);
+        self.rpc_on(self.current, method, payload, cx, on_done);
+    }
+
+    pub fn rpc_on(
+        &mut self,
+        server: ServerKey,
+        method: &'static str,
+        payload: Value,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Result<Value, String>, &mut Context<Self>) + 'static,
+    ) {
+        let answer = self.send_request(server, method, payload);
         cx.spawn(async move |this, cx| {
             let result = answer.await;
             let _ = this.update(cx, |this, cx| {
@@ -2085,11 +1890,10 @@ impl Session {
         .detach();
     }
 
-    /// `useOpenInPreferredEditor`: opens a host path (with an optional `:line:col`) in the
-    /// editor last used here, else the first available one in `EDITORS` order.
+    /// `useOpenInPreferredEditor`: the machine's server opens its own path (with an optional
+    /// `:line:col`), even when the machine is another one.
     pub fn open_in_editor(&mut self, target: String, cx: &mut Context<Self>) {
-        let (_, editor) = self.editors(cx);
-        let Some(editor) = editor else {
+        let Some(editor) = self.host_editor(cx) else {
             crate::toast::show(
                 crate::toast::Toast::new(crate::toast::Kind::Error, "Unable to open path")
                     .description("No available editors found."),
@@ -2098,20 +1902,8 @@ impl Session {
             return;
         };
         crate::settings::store::set_client(vec![("lastEditor".into(), Value::from(editor))], cx);
-        self.rpc(
-            "shell.openInEditor",
-            serde_json::json!({"cwd": target, "editor": editor}),
-            cx,
-            |_, result, cx| {
-                if let Err(error) = result {
-                    crate::toast::show(
-                        crate::toast::Toast::new(crate::toast::Kind::Error, "Unable to open path")
-                            .description(error),
-                        cx,
-                    );
-                }
-            },
-        );
+        let payload = serde_json::json!({ "cwd": target, "editor": editor });
+        self.open_on_host(payload, "Unable to open path", cx);
     }
 
     /// The first item of a stream (a subscription's snapshot), then unsubscribes.
@@ -2122,7 +1914,7 @@ impl Session {
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Result<Value, String>, &mut Context<Self>) + 'static,
     ) {
-        let Some(client) = self.client.clone() else {
+        let Some(client) = self.client().cloned() else {
             on_done(self, Err("Not connected.".into()), cx);
             return;
         };
@@ -2173,12 +1965,14 @@ impl Session {
 
     /// `addProjectForEnvironment`: a folder that is already a project opens it; else
     /// `project.create` (making the folder when it is missing) and a new thread in it.
-    pub fn add_project(&mut self, path: String, cx: &mut Context<Self>) {
+    pub fn add_project(&mut self, server: ServerKey, path: String, cx: &mut Context<Self>) {
         let existing = self
             .shell
             .projects
             .iter()
-            .find(|project| project.workspace_root.trim_end_matches('/') == path)
+            .find(|project| {
+                project.server == server && project.workspace_root.trim_end_matches('/') == path
+            })
             .map(|project| project.id.clone());
         if let Some(project) = existing {
             self.open_project(project, cx);
@@ -2194,12 +1988,13 @@ impl Session {
             "createWorkspaceRootIfMissing": true,
             "defaultModelSelection": null,
         });
-        self.rpc(
+        self.rpc_on(
+            server,
             "projects.mutate",
             payload,
             cx,
             move |this, result, cx| match result {
-                Ok(_) => this.start_draft(ProjectId::from(project_id), cx),
+                Ok(_) => this.start_draft_on(server, project_id, cx),
                 Err(error) => crate::toast::show(
                     crate::toast::Toast::new(crate::toast::Kind::Error, "Failed to add project")
                         .description(error),
@@ -2211,20 +2006,17 @@ impl Session {
 
     /// Reads the live state of each listed thread's first linked issue once (`issues.detail`).
     pub fn fetch_issue_states(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.client().cloned() else {
-            return;
-        };
-        let wanted: Vec<Value> = self
-            .shell
-            .threads
-            .values()
-            .filter_map(|thread| linked_issues(thread).first().cloned())
-            .filter(|link| !self.issue_states.contains_key(&issue_key(link)))
+        let threads = self.shell.threads.values();
+        let wanted: Vec<(ServerKey, Value)> = threads
+            .filter_map(|thread| Some((thread.server, linked_issues(thread).first()?.clone())))
+            .filter(|(_, link)| !self.issue_states.contains_key(&issue_key(link)))
             .collect();
-        for link in wanted {
+        for (server, link) in wanted {
+            let Some(client) = self.machine(server).client().cloned() else {
+                continue;
+            };
             let key = issue_key(&link);
             self.issue_states.insert(key.clone(), None);
-            let client = client.clone();
             let input = serde_json::json!({
                 "projectId": link["projectId"],
                 "tracker": link["tracker"],
@@ -2268,6 +2060,108 @@ impl Session {
         Some((glyph, tone, text))
     }
 
+    /// A linked issue's last seen state.
+    pub fn issue_state(&self, link: &Value) -> Option<&Value> {
+        self.issue_states.get(&issue_key(link))?.as_ref()
+    }
+
+    /// `resolveThreadPullRequestBadge`: what stands for a thread's pull requests. `live` also
+    /// counts answers seen this session, and the branch's own pull request without links.
+    pub fn pr_badge(
+        &self,
+        thread: &ThreadShell,
+        live: bool,
+        theme: &crate::theme::Theme,
+    ) -> Option<PrBadge> {
+        use crate::branch_toolbar::pr_state_glyph;
+        let seen = |link: &Value| {
+            let url = link["url"].as_str().filter(|_| live)?;
+            self.observed_prs.get(url)
+        };
+        let mut links: Vec<&Value> = crate::pr_detail::links(thread).collect();
+        if links.is_empty() {
+            let branch = thread.extra.get("branchPullRequest");
+            links.extend(branch.filter(|pr| seen(pr).is_some()));
+        }
+        let state = |link: &Value| self.pr_state(link, live);
+        let first = *links.first()?;
+        if links.len() == 1 {
+            let (glyph, tone) = match state(first) {
+                Some(state) => pr_state_glyph(&state, theme),
+                None => (pr_state_glyph("open", theme).0, theme.muted_foreground),
+            };
+            return Some(PrBadge {
+                glyph,
+                tone,
+                text: first["number"].as_u64().unwrap_or_default().to_string(),
+                url: first["url"].as_str().map(str::to_owned),
+            });
+        }
+        let states: Vec<String> = (links.iter())
+            .map(|link| state(link).unwrap_or_else(|| "open".into()))
+            .collect();
+        let all = |state: &str| states.iter().all(|held| held == state);
+        let overall = if all("draft") {
+            "draft"
+        } else if states
+            .iter()
+            .any(|state| state == "open" || state == "draft")
+        {
+            "open"
+        } else if all("merged") {
+            "merged"
+        } else {
+            "closed"
+        };
+        let (glyph, tone) = pr_state_glyph(overall, theme);
+        let stack = crate::linked_items::is_one_chain(&links);
+        Some(PrBadge {
+            glyph: if stack { "layers" } else { glyph },
+            tone,
+            text: if stack {
+                links.len().to_string()
+            } else {
+                format!("+{}", links.len())
+            },
+            url: None,
+        })
+    }
+
+    /// `ThreadRowLeadingStatus`: the current pull request's state, muted until it is known.
+    pub fn current_pr_mark(
+        &self,
+        thread: &ThreadShell,
+        theme: &crate::theme::Theme,
+    ) -> Option<(&'static str, gpui_kit::Hsla)> {
+        let Some(link) = crate::pr_detail::current_link(thread) else {
+            return self
+                .pr_badge(thread, true, theme)
+                .map(|pr| (pr.glyph, pr.tone));
+        };
+        let state = self.pr_state(link, true);
+        Some(match state {
+            Some(state) => crate::branch_toolbar::pr_state_glyph(&state, theme),
+            None => ("git-pull-request", theme.muted_foreground),
+        })
+    }
+
+    /// A linked pull request's state; an answer seen this session (`live`) wins over the
+    /// link's snapshot.
+    fn pr_state(&self, link: &Value, live: bool) -> Option<String> {
+        let seen = link["url"].as_str().filter(|_| live);
+        let seen = seen.and_then(|url| self.observed_prs.get(url));
+        let snapshot = &link["snapshot"];
+        let state = seen.map(|seen| seen.state.clone());
+        let state = state.or_else(|| snapshot["state"].as_str().map(str::to_owned))?;
+        let draft = seen.and_then(|seen| seen.is_draft);
+        let draft = draft.or_else(|| snapshot["isDraft"].as_bool()) == Some(true);
+        Some(if draft && state == "open" {
+            "draft".to_owned()
+        } else {
+            state
+        })
+    }
+
     /// Records a pull request answer (`{url, state, isDraft}`); repaints only on a change.
     pub fn observe_pr(&mut self, pr: &Value, cx: &mut Context<Self>) {
         let (Some(url), Some(state)) = (pr["url"].as_str(), pr["state"].as_str()) else {
@@ -2283,22 +2177,11 @@ impl Session {
         }
     }
 
-    /// `config.scratchWorkspaceRoot`: absent while threads without a project are off.
-    pub fn scratch_root(&self) -> Option<&str> {
-        self.server_config["scratchWorkspaceRoot"].as_str()
-    }
-
     /// `projectFaviconUrlAtom`: a signed `project-favicon` URL per project, then its bytes. A
     /// URL ending in `project-favicon-missing` means the project has none (the monogram stays).
     fn load_favicons(&mut self, cx: &mut Context<Self>) {
-        let Some((base, token)) = self.media.clone() else {
-            return;
-        };
-        let wanted: Vec<(String, Value)> = self
-            .shell
-            .projects
-            .iter()
-            .filter(|project| !self.is_scratch_project(project))
+        let wanted: Vec<(ServerKey, String, Value)> = self
+            .pickable_projects()
             .map(|project| (crate::project_icon::favicon_key(project), project))
             .filter(|(key, _)| {
                 !crate::project_icon::favicon_known(key) && !self.favicon_loading.contains(key)
@@ -2309,68 +2192,66 @@ impl Session {
                 if let Some(path) = project.extra.get("faviconPath").and_then(Value::as_str) {
                     resource["path"] = json!(path);
                 }
-                (key, json!({ "resource": resource }))
+                (project.server, key, json!({ "resource": resource }))
             })
             .collect();
-        for (key, payload) in wanted {
+        for (server, key, payload) in wanted {
+            let Some((base, token)) = self.machine(server).media().cloned() else {
+                continue;
+            };
             self.favicon_loading.insert(key.clone());
-            let (base, token) = (base.clone(), token.clone());
-            self.rpc("assets.createUrl", payload, cx, move |this, result, cx| {
-                let url = result
-                    .ok()
-                    .and_then(|value| value["relativeUrl"].as_str().map(str::to_owned));
-                let Some(url) = url.filter(|url| {
-                    let path = url.split(['?', '#']).next().unwrap_or_default();
-                    !path.ends_with("/project-favicon-missing")
-                }) else {
-                    this.favicon_loading.remove(&key);
-                    crate::project_icon::set_favicon(key, None);
-                    return;
-                };
-                let Ok(url) = base.join(&url) else {
-                    this.favicon_loading.remove(&key);
-                    return;
-                };
-                let fetch = bridge::spawn(async move {
-                    let response = reqwest::Client::new()
-                        .get(url)
-                        .bearer_auth(token)
-                        .send()
-                        .await
-                        .ok()?;
-                    if !response.status().is_success() {
-                        return None;
-                    }
-                    let bytes = response.bytes().await.ok()?.to_vec();
-                    let format = favicon_format(&bytes)?;
-                    let aspect = favicon_aspect(&bytes).unwrap_or(1.);
-                    Some(crate::project_icon::Favicon {
-                        image: std::sync::Arc::new(gpui_kit::Image::from_bytes(format, bytes)),
-                        aspect,
-                    })
-                });
-                cx.spawn(async move |this, cx| {
-                    let image = fetch.await.flatten();
-                    let _ = this.update(cx, |this, cx| {
+            self.rpc_on(
+                server,
+                "assets.createUrl",
+                payload,
+                cx,
+                move |this, result, cx| {
+                    let url = result
+                        .ok()
+                        .and_then(|value| value["relativeUrl"].as_str().map(str::to_owned));
+                    let Some(url) = url.filter(|url| {
+                        let path = url.split(['?', '#']).next().unwrap_or_default();
+                        !path.ends_with("/project-favicon-missing")
+                    }) else {
                         this.favicon_loading.remove(&key);
-                        crate::project_icon::set_favicon(key, image);
-                        this.shell_version += 1;
-                        cx.notify();
+                        crate::project_icon::set_favicon(key, None);
+                        return;
+                    };
+                    let Ok(url) = base.join(&url) else {
+                        this.favicon_loading.remove(&key);
+                        return;
+                    };
+                    let fetch = bridge::spawn(async move {
+                        let response = reqwest::Client::new()
+                            .get(url)
+                            .bearer_auth(token)
+                            .send()
+                            .await
+                            .ok()?;
+                        if !response.status().is_success() {
+                            return None;
+                        }
+                        let bytes = response.bytes().await.ok()?.to_vec();
+                        let format = favicon_format(&bytes)?;
+                        let aspect = favicon_aspect(&bytes).unwrap_or(1.);
+                        Some(crate::project_icon::Favicon {
+                            image: std::sync::Arc::new(gpui_kit::Image::from_bytes(format, bytes)),
+                            aspect,
+                        })
                     });
-                })
-                .detach();
-            });
+                    cx.spawn(async move |this, cx| {
+                        let image = fetch.await.flatten();
+                        let _ = this.update(cx, |this, cx| {
+                            this.favicon_loading.remove(&key);
+                            crate::project_icon::set_favicon(key, image);
+                            this.shell_version += 1;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                },
+            );
         }
-    }
-
-    /// `isScratchProject`: the "No project" project lives at the scratch workspace root.
-    pub fn is_scratch_project(
-        &self,
-        project: &t3_client::t3_protocol::shell::ProjectShell,
-    ) -> bool {
-        self.scratch_root().is_some_and(|root| {
-            project.workspace_root.trim_end_matches('/') == root.trim_end_matches('/')
-        })
     }
 
     /// The projects "New thread in..." offers: every project but "No project".
@@ -2380,7 +2261,12 @@ impl Session {
         self.shell
             .projects
             .iter()
-            .filter(|project| !self.is_scratch_project(project))
+            .filter(|project| !self.is_scratch(project))
+    }
+
+    /// The "No project" project of its machine.
+    pub fn is_scratch(&self, project: &t3_client::t3_protocol::shell::ProjectShell) -> bool {
+        self.machine(project.server).is_scratch_project(project)
     }
 
     /// `useScratchProject`: `projects.ensureScratch` finds or creates the "No project" project,
@@ -2412,12 +2298,14 @@ impl Session {
     /// commit; then a new thread opens in it.
     pub fn create_new_project(
         &mut self,
+        server: ServerKey,
         name: String,
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
     ) {
         let payload = json!({ "name": name });
-        self.rpc(
+        self.rpc_on(
+            server,
             "projects.createNew",
             payload,
             cx,
@@ -2455,7 +2343,7 @@ impl Session {
                 };
                 crate::toast::show(toast, cx);
                 if let Some(project) = value["projectId"].as_str() {
-                    this.start_draft(ProjectId::from(project.to_owned()), cx);
+                    this.start_draft_on(server, project.to_owned(), cx);
                 }
                 on_done(this, true, cx);
             },
@@ -2472,7 +2360,8 @@ impl Session {
     /// clients starring at once don't cancel out. Shown at once; the server's
     /// `settingsUpdated` then confirms it, or a failure puts it back.
     pub fn toggle_favorite(&mut self, provider: &str, model: &str, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
+        let server = self.current;
+        let Some(client) = self.client().cloned() else {
             return;
         };
         let favorite = !self.is_favorite(provider, model);
@@ -2496,10 +2385,11 @@ impl Session {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
+                let favorites = &mut this.machine_mut(server).favorites;
                 if favorite {
-                    this.favorites.retain(|existing| *existing != entry);
-                } else if !this.favorites.contains(&entry) {
-                    this.favorites.push(entry);
+                    favorites.retain(|existing| *existing != entry);
+                } else if !favorites.contains(&entry) {
+                    favorites.push(entry);
                 }
                 this.config_version += 1;
                 cx.notify();
@@ -2511,13 +2401,6 @@ impl Session {
             });
         })
         .detach();
-    }
-
-    /// Providers a turn can use: enabled, installed and with models.
-    pub fn usable_providers(&self) -> impl Iterator<Item = &ServerProvider> {
-        self.providers.iter().filter(|provider| {
-            provider.enabled && provider.installed && !provider.models.is_empty()
-        })
     }
 }
 
@@ -2549,9 +2432,11 @@ where
                         _ = epoch.changed() => return Err(CallError::Disconnected),
                     }
                     match *status.borrow_and_update() {
-                        ConnectionStatus::Connected => break,
-                        ConnectionStatus::Closed => return Err(CallError::Disconnected),
-                        ConnectionStatus::Reconnecting => {}
+                        ConnectionStatus::Connected { .. } => break,
+                        ConnectionStatus::Closed | ConnectionStatus::Blocked(_) => {
+                            return Err(CallError::Disconnected);
+                        }
+                        ConnectionStatus::Connecting | ConnectionStatus::Reconnecting { .. } => {}
                     }
                 }
             }
@@ -2560,20 +2445,12 @@ where
     }
 }
 
-fn pairing_error(error: &http::HttpRequestError) -> String {
-    match error {
-        // `PrimaryEnvironmentPairingCredentialRejectedError`.
-        http::HttpRequestError::Status { status, .. } if matches!(status.as_u16(), 400 | 401) => {
-            "Invalid pairing token. Check the token and try again.".into()
-        }
-        other => format!("Pairing failed: {other}"),
-    }
-}
-
 /// The open thread: its live detail, the derived timeline rows and the list state.
 pub struct ThreadModel {
     pub thread_id: Option<ThreadId>,
     pub detail: Option<ThreadDetail>,
+    /// Counts changes to anything but the rows' text.
+    pub facts: u64,
     /// What the list shows, derived from `detail`.
     pub timeline: Timeline,
     /// Expanded folds and work groups, by key.
@@ -2594,6 +2471,10 @@ pub struct ThreadModel {
     delta_mismatches: u8,
     /// Repaints the "Working for" row once a second, only while a run is live.
     ticker: Option<Task<()>>,
+    /// The thread's file in the machine's cache.
+    kept_at: Option<std::path::PathBuf>,
+    /// Writes that file a while after a change; set while one waits.
+    keep: Option<Task<()>>,
     /// The "Working for" row was drawn since its last tick. A thread hidden behind another screen
     /// doesn't draw it, so its ticks repaint nothing.
     pub working_drawn: std::cell::Cell<bool>,
@@ -2604,6 +2485,7 @@ impl ThreadModel {
         Self {
             thread_id: None,
             detail: None,
+            facts: 0,
             timeline: Timeline::default(),
             expanded: HashSet::new(),
             workspace_root: String::new(),
@@ -2617,6 +2499,8 @@ impl ThreadModel {
             resume: ResumeCursor::default(),
             delta_mismatches: 0,
             ticker: None,
+            kept_at: None,
+            keep: None,
             working_drawn: std::cell::Cell::new(false),
         }
     }
@@ -2630,13 +2514,70 @@ impl ThreadModel {
         cx.notify();
     }
 
+    /// Writes the changes that are waiting; for when the app quits.
+    fn keep_now(&mut self) {
+        if self.keep.take().is_some()
+            && let (Some(path), Some(detail)) = (&self.kept_at, &self.detail)
+        {
+            cache::write_thread(path, detail.clone().into_snapshot());
+        }
+    }
+
+    fn keep_soon(&mut self, cx: &mut Context<Self>) {
+        if self.keep.is_some() || self.kept_at.is_none() {
+            return;
+        }
+        self.keep = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(cache::WRITE_DELAY).await;
+            let kept = this.update(cx, |this, _| {
+                if let Some(waiting) = this.keep.take() {
+                    waiting.detach();
+                }
+                Some((this.kept_at.clone()?, this.detail.clone()?))
+            });
+            if let Ok(Some((path, detail))) = kept {
+                cx.background_spawn(async move {
+                    cache::write_thread(&path, detail.into_snapshot());
+                })
+                .await;
+            }
+        }));
+    }
+
+    /// The thread as it was when last open, until its machine answers.
+    fn show_kept(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.kept_at.clone().filter(|_| self.detail.is_none()) else {
+            return;
+        };
+        let read = cx.background_spawn(async move { cache::read_thread(&path) });
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let Some(kept) = read.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.detail = Some(ThreadDetail::from_snapshot(kept));
+                this.facts += 1;
+                this.rederive(None, true, cx);
+                cx.notify();
+            });
+        }));
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
+        if self.keep.take().is_some()
+            && let (Some(path), Some(detail)) = (self.kept_at.take(), self.detail.take())
+        {
+            cx.background_spawn(async move {
+                cache::write_thread(&path, detail.into_snapshot());
+            })
+            .detach();
+        }
+        self.kept_at = None;
         self.pump = None;
         self.task = None;
         self.ticker = None;
         self.client = None;
         self.thread_id = None;
         self.detail = None;
+        self.facts += 1;
         self.timeline = Timeline::default();
         self.expanded.clear();
         self.error = None;
@@ -2656,6 +2597,11 @@ impl ThreadModel {
     ) {
         if self.thread_id.as_ref() != Some(&id) {
             self.delta_mismatches = 0;
+        } else if self.client.is_none() && self.detail.is_some() && seed.is_none() {
+            // The kept copy stays up until the snapshot replaces it.
+            self.client = client;
+            self.subscribe(cx);
+            return;
         }
         self.close(cx);
         self.thread_id = Some(id);
@@ -2739,6 +2685,12 @@ impl ThreadModel {
             self.subscribe(cx);
         } else if let Some(detail) = &self.detail {
             self.resume.set(detail.cursor);
+        }
+        if snapshot || change.meta {
+            self.facts += 1;
+        }
+        if snapshot || change.meta || change.rows != RowsChange::None {
+            self.keep_soon(cx);
         }
         if snapshot {
             self.rederive(None, true, cx);
@@ -2990,7 +2942,8 @@ pub fn request<T: 'static>(
     cx: &mut Context<T>,
     on_done: impl FnOnce(&mut T, Result<Value, String>, &mut Context<T>) + 'static,
 ) {
-    let answer = session.read(cx).send_request(method, payload);
+    let read = session.read(cx);
+    let answer = read.send_request(read.current, method, payload);
     cx.spawn(async move |this, cx| {
         let result = answer.await;
         let _ = this.update(cx, |this, cx| on_done(this, result, cx));

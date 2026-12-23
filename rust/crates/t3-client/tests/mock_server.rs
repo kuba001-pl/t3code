@@ -9,7 +9,11 @@ use t3_client::t3_protocol::commands::Command;
 use t3_client::t3_protocol::errors::RpcError;
 use t3_client::t3_protocol::frame_parts::split_frame;
 use t3_client::t3_protocol::shell::ShellStreamItem;
-use t3_client::{CallError, Client, ConnectError, ConnectOptions, StreamEvent};
+use t3_client::{
+    CallError, Client, ConnectOptions, ConnectionStatus, FailureCause, FailureReason, Route,
+    StreamEvent,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -39,10 +43,34 @@ impl MockServer {
     /// `reject` answers every upgrade with that status and JSON body.
     async fn start_with(reject: Option<(u16, Value)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::serve(listener, reject)
+    }
+
+    /// Descriptor requests answer as environment `env`.
+    fn serve(listener: TcpListener, reject: Option<(u16, Value)>) -> Self {
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let (tx, connections) = mpsc::unbounded_channel();
         tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut start = [0; 16];
+                if stream
+                    .peek(&mut start)
+                    .await
+                    .is_ok_and(|_| start.starts_with(b"GET /.well-known"))
+                {
+                    let body =
+                        json!({"environmentId":"env","label":"Studio","serverVersion":"1.0.0",
+                        "platform":{"os":"linux","arch":"x64"},"orchestrationProtocolVersion":2,
+                        "capabilities":{}})
+                        .to_string();
+                    let _ = stream.read(&mut [0; 2048]).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all((head + &body).as_bytes()).await;
+                    continue;
+                }
                 let seen = Arc::new(Mutex::new((String::new(), None)));
                 let record = seen.clone();
                 let reject = reject.clone();
@@ -151,17 +179,15 @@ async fn connects_with_the_protocol_query_and_bearer_token() {
 #[tokio::test]
 async fn rejected_upgrades_surface_the_error_body() {
     let body = json!({"_tag":"EnvironmentAuthInvalidError","code":"auth_invalid",
-        "reason":"invalid_credential","traceId":"t"});
+        "reason":"invalid_credential","credentialFailureReason":"session_revoked","traceId":"t"});
     let server = MockServer::start_with(Some((401, body))).await;
     let error = Client::connect(server.options())
         .await
         .err()
         .expect("rejected");
-    let ConnectError::Rejected { status, body } = error else {
-        panic!("expected a rejection, got {error:?}")
-    };
-    assert_eq!(status, 401);
-    assert!(body.is_some(), "the tagged error body decodes");
+    assert_eq!(error.http_status, Some(401));
+    assert_eq!(error.reason, FailureReason::Authentication);
+    assert_eq!(error.cause, Some(FailureCause::SessionRevoked));
 }
 
 #[tokio::test]
@@ -434,4 +460,122 @@ async fn a_lost_socket_never_repeats_a_streamed_command() {
     let mut second = server.accept().await;
     let _probe = tokio::spawn(async move { client.probe().await });
     assert_eq!(second.expect().await["tag"], "server.probe");
+}
+
+/// Waits until the status matches, so no test depends on how fast an attempt runs.
+async fn wait_for(
+    client: &Client,
+    matches: impl Fn(&ConnectionStatus) -> bool,
+) -> ConnectionStatus {
+    let mut status = client.status();
+    timeout(WAIT, status.wait_for(|status| matches(status)))
+        .await
+        .expect("status")
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn a_client_started_before_its_server_connects_on_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let mut options = ConnectOptions::new(
+        Url::parse(&format!("http://{address}")).unwrap(),
+        Some("secret-token".into()),
+    );
+    options.environment_id = Some("env".into());
+    let client = Client::start(options);
+    let _shell = client.subscribe_shell().unwrap();
+    let down = wait_for(&client, |status| {
+        matches!(
+            status,
+            ConnectionStatus::Reconnecting {
+                failure: Some(_),
+                ..
+            }
+        )
+    })
+    .await;
+    let ConnectionStatus::Reconnecting { failure, .. } = down else {
+        unreachable!()
+    };
+    assert_eq!(failure.unwrap().reason, FailureReason::Network);
+
+    let mut server = MockServer::serve(TcpListener::bind(address).await.unwrap(), None);
+    client.retry();
+    let mut connection = server.accept().await;
+    assert_eq!(
+        connection.expect().await["tag"],
+        "orchestration.subscribeShell"
+    );
+    wait_for(&client, |status| {
+        matches!(status, ConnectionStatus::Connected { .. })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_address_held_by_another_machine_never_sees_the_token() {
+    let mut other = MockServer::start().await;
+    let mut options = other.options();
+    options.environment_id = Some("mine".into());
+    let client = Client::start(options);
+    let ConnectionStatus::Blocked(error) = wait_for(&client, |status| {
+        matches!(status, ConnectionStatus::Blocked(_))
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(error.reason, FailureReason::Configuration);
+    assert!(
+        other.connections.try_recv().is_err(),
+        "no socket was opened"
+    );
+
+    // The address that does answer as the environment is used once it is added.
+    let mine = Route {
+        base_url: other.url.clone(),
+        token: Some("t".into()),
+    };
+    client.set_routes(vec![mine], Some("env".into()));
+    client.retry();
+    assert_eq!(
+        other.accept().await.authorization.as_deref(),
+        Some("Bearer t")
+    );
+}
+
+#[tokio::test]
+async fn a_dead_route_falls_through_to_the_next() {
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut server = MockServer::start().await;
+    let mut options = server.options();
+    let live = options.routes.remove(0);
+    // Accepts TCP and never answers, like a sleeping machine behind a proxy.
+    let silent = Url::parse(&format!("http://{}", dead.local_addr().unwrap())).unwrap();
+    options.routes = vec![
+        Route {
+            base_url: silent,
+            token: Some("other".into()),
+        },
+        live,
+    ];
+    options.environment_id = Some("env".into());
+    let client = Client::start(options);
+    assert_eq!(
+        server.accept().await.authorization.as_deref(),
+        Some("Bearer secret-token")
+    );
+    let connected = wait_for(&client, |status| {
+        matches!(status, ConnectionStatus::Connected { .. })
+    });
+    assert_eq!(
+        connected.await,
+        ConnectionStatus::Connected {
+            route: server.url.clone(),
+            refused: Vec::new()
+        }
+    );
 }

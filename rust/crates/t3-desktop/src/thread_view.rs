@@ -22,12 +22,13 @@ use t3_client::t3_protocol::shell::ProjectShell;
 use t3_client::t3_protocol::thread::{RuntimeRequestStatus, TurnItem, TurnItemBody};
 
 use crate::assets::MONO_FONT;
+use crate::chat_header::ChatHeader;
 use crate::composer::Composer;
-use crate::project_icon::project_icon;
 use crate::session::rewind::Target;
 use crate::session::{Selection, Session, ThreadModel};
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, RADIUS_XL, TOPBAR_HEIGHT, Theme};
 use crate::timeline::{Row, answered_lines, entry_label, is_live};
+use crate::ui::Tipped as _;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{ToggleRightPanel, ToggleSidebar, time};
 
@@ -40,8 +41,8 @@ pub struct ThreadView {
     session: Entity<Session>,
     model: Entity<ThreadModel>,
     composer: Entity<Composer>,
-    /// Shown beside something else, without the header.
-    pub embedded: bool,
+    /// The breadcrumbs; none in a pane.
+    pub header: Option<Entity<ChatHeader>>,
     pub sidebar_open: bool,
     /// The terminal drawer's state, for the header toggle (set by the workspace).
     pub terminal_open: bool,
@@ -139,7 +140,7 @@ impl ThreadView {
             session,
             model,
             composer,
-            embedded: false,
+            header: None,
             sidebar_open: true,
             insets: crate::device_float::ChatInsets::default(),
             composer_height: Rc::default(),
@@ -170,10 +171,9 @@ impl ThreadView {
         ))
     }
 
-    fn header(&self, title: SharedString, project_id: Option<&str>, cx: &App) -> AnyElement {
+    /// The top bar: the breadcrumbs and the panel toggles.
+    fn top_bar(&self, crumbs: &Entity<ChatHeader>, cx: &App) -> AnyElement {
         let theme = theme(cx);
-        let session = self.session.read(cx);
-        let project = project_id.and_then(|id| session.shell.projects.iter().find(|p| p.id == id));
         let hover = theme.accent;
         // `Toggle variant="ghost"`: foreground glyphs at 80% opacity, accent when pressed.
         let glyph = theme.foreground.opacity(0.8);
@@ -223,45 +223,9 @@ impl ThreadView {
                     .min_w_0()
                     .items_center()
                     .pr(px(if self.right_panel_open { 40. } else { 96. }))
-                    .children(project.map(|project| {
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_1p5()
-                            .text_color(theme.muted_foreground)
-                            .child(project_icon(Some(project), &project.title, px(14.), theme))
-                            .child(project.title.clone())
-                    }))
-                    .when(project.is_some(), |header| {
-                        header.child(
-                            div()
-                                .flex_none()
-                                .mx_3()
-                                .text_color(theme.muted_foreground)
-                                .font_weight(FontWeight::NORMAL)
-                                .child("/"),
-                        )
-                    })
-                    .child(
-                        // The title button keeps room for its hover chevron (`size-3.5`, `gap-1`).
-                        div().flex().flex_1().min_w(px(40.)).child(
-                            div()
-                                .flex()
-                                .min_w_0()
-                                .max_w_full()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(theme.foreground)
-                                        .child(title),
-                                )
-                                .child(div().flex_none().size(px(14.))),
-                        ),
-                    )
+                    .gap(px(12.))
+                    .h_full()
+                    .child(crumbs.clone())
                     .children(self.guest_indicator(cx)),
             )
             .child(
@@ -292,7 +256,7 @@ impl ThreadView {
                             .when(self.details_open, |button| button.bg(hover))
                             .hover(move |style| style.bg(hover))
                             .on_hover(move |hovered, _, _| over.set(*hovered))
-                            .tooltip(crate::ui::tip(label))
+                            .tip(label)
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(crate::ToggleThreadDetails), cx);
                             })
@@ -337,7 +301,7 @@ impl ThreadView {
                                             );
                                         })
                                 })
-                                .tooltip(crate::ui::tip(label))
+                                .tip(label)
                         })
                     })
                     .when(!self.right_panel_open, |tools| {
@@ -346,7 +310,7 @@ impl ThreadView {
                                 .id("toggle-right-panel")
                                 .cursor_pointer()
                                 .hover(move |style| style.bg(hover))
-                                .tooltip(crate::ui::tip(crate::right_panel::toggle_label(cx)))
+                                .tip(crate::right_panel::toggle_label(cx))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(ToggleRightPanel), cx);
                                     // Off the composer, so the launcher's keys work.
@@ -417,9 +381,9 @@ impl ThreadView {
                             .text_color(theme.muted_foreground)
                             .child(version)
                     }))
-                    .tooltip(crate::ui::tip(
+                    .tip(
                         "The agent reads T3 Code's logs and source here, and asks before it applies a fix or posts anything.",
-                    )),
+                    ),
             )
             .child(div().text_color(theme.muted_foreground).child("·"))
             .child(
@@ -431,7 +395,7 @@ impl ThreadView {
                     .cursor_pointer()
                     .text_color(theme.muted_foreground)
                     .hover(move |style| style.text_color(foreground).underline())
-                    .tooltip(crate::ui::tip("Copy command, for a terminal"))
+                    .tip("Copy command, for a terminal")
                     .map(|button| {
                         if copied.get() {
                             return button.child("Copied");
@@ -473,6 +437,8 @@ impl ThreadView {
         cx: &App,
     ) -> AnyElement {
         let theme = theme(cx);
+        let name = project
+            .map(|project| crate::project_groups::shown_name(project, self.session.read(cx), cx));
         // `DraftHeroProjectHeading`: one line at `lg` when it fits the lane, else the question
         // and, under it, the project name at text-base.
         let viewport = window.viewport_size().width;
@@ -487,9 +453,9 @@ impl ThreadView {
             _ => viewport - sidebar,
         };
         let lane = (column - GUTTER * 2.).min(CONTENT_MAX_WIDTH);
-        let heading_width = project.map(|project| {
+        let heading_width = name.as_ref().map(|name| {
             f32::from(crate::ui::text_width(
-                &format!("What should we build in {}?", project.title),
+                &format!("What should we build in {name}?"),
                 px(30.),
                 window,
             ))
@@ -528,25 +494,23 @@ impl ThreadView {
                         .whitespace_nowrap()
                         .child("What should we build?"),
                 )
-                .children(project.map(|project| {
+                .children(name.map(|name| {
                     div()
                         .w_full()
                         .text_center()
                         .text_base()
                         .line_height(px(24.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(SharedString::from(project.title.clone()))
+                        .child(name)
                 }))
         } else {
             headline
                 .child("What should we build")
-                .children(project.map(|project| {
-                    div().flex().child(div().ml(px(8.)).child("in")).child(
-                        div()
-                            .ml(px(8.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(SharedString::from(project.title.clone())),
-                    )
+                .children(name.map(|name| {
+                    div()
+                        .flex()
+                        .child(div().ml(px(8.)).child("in"))
+                        .child(div().ml(px(8.)).font_weight(FontWeight::MEDIUM).child(name))
                 }))
                 .child("?")
         };
@@ -916,37 +880,27 @@ impl Render for ThreadView {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground);
+        let top_bar = (self.header.as_ref()).map(|crumbs| self.top_bar(crumbs, cx));
         match (&session.selection, &model.detail) {
-            (Selection::None, _)
-                if session.shell.projects.is_empty() && session.shell.synchronized =>
-            {
+            (Selection::None, _) if session.shell.projects.is_empty() && !session.is_loading() => {
                 root.child(no_projects_hero(
                     &self.session,
                     session.scratch_root().is_some(),
                     &theme,
                 ))
             }
-            (Selection::None, _) => root
-                .child(self.header("No active thread".into(), None, cx))
-                .child(self.no_messages(cx)),
+            (Selection::None, _) => root.children(top_bar).child(self.no_messages(cx)),
             (
                 Selection::Draft {
                     project: project_id,
                     ..
                 },
                 _,
-            ) => root
-                .child(self.header("New thread".into(), Some(project_id), cx))
-                .child(self.drop_target(
-                    self.draft(project(project_id), session.scratch_root(), window, cx),
-                    &theme,
-                )),
+            ) => root.children(top_bar).child(self.drop_target(
+                self.draft(project(project_id), session.scratch_root(), window, cx),
+                &theme,
+            )),
             (Selection::Thread(_), Some(detail)) => {
-                let title = if detail.thread.title.trim().is_empty() {
-                    "New thread".into()
-                } else {
-                    SharedString::from(detail.thread.title.clone())
-                };
                 let body = if model.rows().is_empty() {
                     match origin_divider(&detail.thread, &self.session, &theme, cx) {
                         Some(origin) => content_lane(div().pt_2().child(origin))
@@ -957,41 +911,28 @@ impl Render for ThreadView {
                 } else {
                     self.timeline(model, cx)
                 };
-                root.when(!self.embedded, |root| {
-                    root.child(self.header(title, Some(&detail.thread.project_id), cx))
-                })
-                .child(self.drop_target(self.canvas(body, cx), &theme))
-                .child(self.minimap.clone())
+                root.children(top_bar)
+                    .child(self.drop_target(self.canvas(body, cx), &theme))
+                    .child(self.minimap.clone())
             }
-            (Selection::Thread(id), None) => {
-                let shell = session.shell.threads.get(id);
-                let title = shell.map_or_else(
-                    || SharedString::from("New thread"),
-                    |thread| SharedString::from(thread.title.clone()),
-                );
-                let project = shell.map(|thread| thread.project_id.clone());
-                root.when(!self.embedded, |root| {
-                    root.child(self.header(title, project.as_deref(), cx))
-                })
-                .child(
-                    self.canvas(
-                        div()
-                            .flex_1()
-                            .children(model.error.clone().map(|error| {
-                                div()
-                                    .size_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child(error)
-                            }))
-                            .into_any_element(),
-                        cx,
-                    ),
-                )
-            }
+            (Selection::Thread(_), None) => root.children(top_bar).child(
+                self.canvas(
+                    div()
+                        .flex_1()
+                        .children(model.error.clone().map(|error| {
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(error)
+                        }))
+                        .into_any_element(),
+                    cx,
+                ),
+            ),
         }
     }
 }
@@ -1408,7 +1349,7 @@ fn divider_pill(
                 .bg(theme.background)
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover).text_color(ink))
-                .tooltip(crate::ui::tip(action))
+                .tip(action)
                 .on_click(move |_, _, cx| open(cx))
         })
         .child(

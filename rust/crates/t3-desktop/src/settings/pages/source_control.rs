@@ -14,6 +14,7 @@ use super::{Choice, choices};
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView, page_section, title};
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 
 /// An Effect `Option` as the wire sends it.
 pub fn option(value: &Value) -> Option<&str> {
@@ -426,7 +427,7 @@ pub fn render(
         24.,
         theme,
     )
-    .tooltip(crate::ui::tip("Rescan server environment"))
+    .tip("Rescan server environment")
     .on_click(cx.listener(|this, _, _, cx| {
         this.reload(
             "source-control",

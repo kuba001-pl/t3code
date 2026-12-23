@@ -85,6 +85,19 @@ impl Command {
             | Self::ThreadVisit { command_id, .. } => command_id,
         }
     }
+
+    pub fn thread_id(&self) -> &str {
+        match self {
+            Self::MessageDispatch(c) => &c.thread_id,
+            Self::ThreadCreate(c) => &c.thread_id,
+            Self::RuntimeRequestRespond(c) => &c.thread_id,
+            Self::RunInterrupt { thread_id, .. }
+            | Self::ThreadStop { thread_id, .. }
+            | Self::ThreadUserInputDismiss { thread_id, .. }
+            | Self::ThreadArchive { thread_id, .. }
+            | Self::ThreadVisit { thread_id, .. } => thread_id,
+        }
+    }
 }
 
 /// `message.dispatch` (`C/orchestrationV2.ts:4010-4058`).

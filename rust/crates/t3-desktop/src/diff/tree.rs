@@ -13,7 +13,7 @@ use gpui_kit::{
 use super::patch::Change;
 use super::{DiffPanel, Entry};
 use crate::theme::Theme;
-use crate::ui::{icon, tip};
+use crate::ui::{Tipped, icon};
 
 /// `--trees-git-*` colours (dark, light).
 fn status_color(change: Change, theme: &Theme) -> Hsla {
@@ -296,11 +296,11 @@ pub fn render(
                                 px(14.),
                                 theme.muted_foreground,
                             ))
-                            .tooltip(tip(if all_expanded {
+                            .tip(if all_expanded {
                                 "Collapse all folders"
                             } else {
                                 "Expand all folders"
-                            }))
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.tree_folds.is_empty() {
                                     this.tree_folds.extend(folders.iter().cloned());

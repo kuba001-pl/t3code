@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::attachments::{Attachment, Source};
 use crate::credentials;
 use crate::session::DraftHome;
+use crate::session::picks::Picks;
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
@@ -29,6 +30,8 @@ pub(super) struct Stored {
     /// Set for a new thread's draft.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home: Option<DraftHome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picks: Option<Picks>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -75,6 +78,7 @@ pub(super) struct Draft<'a> {
     pub reply: Option<&'a Value>,
     pub files: &'a [Attachment],
     pub home: Option<&'a DraftHome>,
+    pub picks: Option<&'a Picks>,
 }
 
 impl Draft<'_> {
@@ -83,6 +87,8 @@ impl Draft<'_> {
             && self.contexts.is_empty()
             && self.reply.is_none()
             && self.files.is_empty()
+            // What was picked for a new thread goes when nothing was written for it.
+            && (self.home.is_some() || self.picks.is_none())
     }
 
     fn is(&self, stored: &Stored) -> bool {
@@ -90,6 +96,7 @@ impl Draft<'_> {
             && stored.contexts == *self.contexts
             && stored.reply.as_ref() == self.reply
             && stored.home.as_ref() == self.home
+            && stored.picks.as_ref() == self.picks
             && stored.files.len() == self.files.len()
             && (stored.files.iter())
                 .zip(self.files)
@@ -235,6 +242,7 @@ impl DraftStore {
             reply: draft.reply.cloned(),
             files: files.collect(),
             home: draft.home.cloned(),
+            picks: draft.picks.cloned(),
         };
         self.drafts.insert(key.to_owned(), stored);
     }
@@ -310,6 +318,7 @@ mod tests {
             reply: None,
             files: std::slice::from_ref(&image),
             home: None,
+            picks: None,
         };
         store.set("thread", &draft);
         store.dirty = true;

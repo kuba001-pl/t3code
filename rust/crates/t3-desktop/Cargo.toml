@@ -25,6 +25,8 @@ roxmltree = "0.21"
 sha2 = "0.10"
 # Theme names are cut between characters as they are drawn.
 unicode-segmentation = "1"
+# Accents left out of palette searches ("zolw" finds "Żółw"); already built for `url`.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 # Inline code that names a file (`file_link.rs`).
 regex = "1"
 # The text a quoted response shows, from the parser the chat's text views use.

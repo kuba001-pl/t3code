@@ -18,6 +18,7 @@ use gpui_kit::{
 
 use crate::session::Session;
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 
 /// What a chip stands for. Its token id in the composer is `kind \u{1f} value`.
@@ -696,7 +697,7 @@ impl MarkdownPlugin for ChipLinks {
             .id(SharedString::from(format!("chip-{}", link.chip.id())))
             .max_w_full()
             .child(render(&link.chip, &label, session, theme))
-            .tooltip(crate::ui::tip(tip))
+            .tip(tip)
             .when_some(reference, |chip, reference| {
                 chip.cursor_pointer().on_click(move |_, _, cx| {
                     crate::sent_attachments::open_reference(&reference, cx);

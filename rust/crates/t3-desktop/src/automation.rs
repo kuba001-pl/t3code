@@ -257,13 +257,17 @@ fn run(
         }
         // `mouse <x> <y>` moves the pointer; `click <x> <y>` also presses and releases the left
         // button there (window coordinates), for hover states and menus.
-        "mouse" | "click" | "rclick" => {
+        "mouse" | "click" | "dclick" | "rclick" => {
             let mut parts = rest.split_whitespace().map(str::parse::<f32>);
             let (Some(Ok(x)), Some(Ok(y))) = (parts.next(), parts.next()) else {
                 return Err("expected <x> <y>".into());
             };
             let position = gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
-            let click = command != "mouse";
+            let clicks = match command {
+                "mouse" => 0,
+                "dclick" => 2,
+                _ => 1,
+            };
             let button = if command == "rclick" {
                 gpui_kit::MouseButton::Right
             } else {
@@ -281,13 +285,13 @@ fn run(
                     }),
                     cx,
                 );
-                if click {
+                for click_count in 1..=clicks {
                     window.dispatch_event(
                         PlatformInput::MouseDown(MouseDownEvent {
                             button,
                             position,
                             modifiers: Modifiers::default(),
-                            click_count: 1,
+                            click_count,
                             first_mouse: false,
                         }),
                         cx,
@@ -297,7 +301,7 @@ fn run(
                             button,
                             position,
                             modifiers: Modifiers::default(),
-                            click_count: 1,
+                            click_count,
                         }),
                         cx,
                     );
@@ -433,7 +437,7 @@ fn run(
             let session = session.read(cx);
             eprintln!(
                 "[automation] connection={:?} projects={} threads={} selection={:?}",
-                session.connection,
+                session.status,
                 session.shell.projects.len(),
                 session.shell.threads.len(),
                 session.selection

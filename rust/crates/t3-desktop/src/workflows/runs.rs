@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ThreadId;
+use t3_client::t3_protocol::shell::ServerKey;
 
 use super::model::{self, Ask, Choice, Detail, InboxRow, Node, Snapshot, Subject, Tone};
 use super::{WorkflowsEvent, WorkflowsView};
@@ -25,6 +26,7 @@ use crate::settings::widgets::{
 use crate::theme::{RADIUS, Theme};
 use crate::thread_pane::ThreadPane;
 use crate::time;
+use crate::ui::Tipped as _;
 use crate::ui::icon;
 
 /// Past this long without a change, a run that says it is working is worth a second look.
@@ -688,7 +690,15 @@ impl WorkflowsView {
     }
 
     /// Shows another run, such as the one a run was started by.
-    pub fn open_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+    pub fn open_run_on(&mut self, server: ServerKey, run_id: String, cx: &mut Context<Self>) {
+        self.asked = Some(server);
+        self.follow_machines(cx);
+        self.open_run(run_id, cx);
+        self.asked = Some(server);
+    }
+
+    pub(super) fn open_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        self.asked = self.server;
         self.runs.named = Some(run_id);
         self.runs.revealed.take();
         self.runs.linked = None;
@@ -1376,7 +1386,6 @@ impl WorkflowsView {
                     .left(px(-3.))
                     .top(px(-5. - 28. * at as f32))
                     .min_w(px(174.))
-                    .occlude()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.runs.picker = None;
                         cx.notify();
@@ -2006,7 +2015,7 @@ impl WorkflowsView {
                     .child(div().flex_1())
                     .children(page.map(|reference| {
                         ghost_button("workflow-linked-page", Some("maximize-2"), None, 24., theme)
-                            .tooltip(crate::ui::tip("Open on its own page"))
+                            .tip("Open on its own page")
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(WorkflowsEvent::OpenPage(reference.clone()));
                             }))

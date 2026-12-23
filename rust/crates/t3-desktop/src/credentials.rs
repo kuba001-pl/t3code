@@ -1,20 +1,8 @@
-//! The saved server credential: one paired server, kept in the user config dir with owner-only
-//! permissions. `T3_DESKTOP_CONFIG_DIR` overrides the location (tests and isolated runs).
+//! Where the app keeps its own files, and how the secret ones are written: whole, and readable by
+//! their owner only. `T3_DESKTOP_CONFIG_DIR` overrides the location (tests and isolated runs).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SavedServer {
-    /// The HTTP origin the token was issued by.
-    pub url: String,
-    pub token: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-}
 
 pub fn config_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("T3_DESKTOP_CONFIG_DIR") {
@@ -25,23 +13,6 @@ pub fn config_dir() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
     Some(base.join("t3code-desktop"))
-}
-
-fn credential_path() -> Option<PathBuf> {
-    config_dir().map(|dir| dir.join("server.json"))
-}
-
-pub fn load() -> Option<SavedServer> {
-    let path = credential_path()?;
-    let text = std::fs::read_to_string(&path).ok()?;
-    // A file written by an older build, or copied in, may be readable by others.
-    let _ = make_private(&path);
-    serde_json::from_str(&text).ok()
-}
-
-pub fn save(server: &SavedServer) -> std::io::Result<()> {
-    let path = credential_path().ok_or_else(|| std::io::Error::other("no config directory"))?;
-    write_private(&path, serde_json::to_string_pretty(server)?.as_bytes())
 }
 
 /// Writes `bytes` to `path` all at once: a 0600 temp file beside it, renamed over it, so a crash
@@ -81,7 +52,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
-fn make_private(path: &Path) -> std::io::Result<()> {
+pub(crate) fn make_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -109,12 +80,6 @@ pub fn activity_client_id() -> String {
     match write_private(&path, id.as_bytes()) {
         Ok(()) => id,
         Err(_) => "ephemeral-desktop-client".into(),
-    }
-}
-
-pub fn clear() {
-    if let Some(path) = credential_path() {
-        let _ = std::fs::remove_file(path);
     }
 }
 

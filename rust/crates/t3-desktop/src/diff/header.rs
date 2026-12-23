@@ -15,7 +15,7 @@ use super::{Choice, DiffPanel, GitKind, Menu, Resolved};
 use crate::assets::MONO_FONT;
 use crate::bridge;
 use crate::theme::Theme;
-use crate::ui::{icon, popup, tip};
+use crate::ui::{Tipped, icon, popup};
 
 /// `--contrast-accent` (a pressed ghost toggle) and `bg-input/40` (the segmented track).
 pub fn pressed_bg(theme: &Theme) -> Hsla {
@@ -671,7 +671,7 @@ fn scope_menu(
                             .text_color(theme.muted_foreground)
                             .child(sha.chars().take(7).collect::<String>()),
                     )
-                    .tooltip(tip(subject.clone()))
+                    .tip(subject.clone())
                     .on_click(cx.listener(move |this, _, _, cx| this.select(choice.clone(), cx)))
                     .into_any_element()
                 })
@@ -807,7 +807,7 @@ fn base_picker(
                 .flex()
                 .justify_end()
                 .child(icon("check", px(12.), theme.muted_foreground))
-                .tooltip(tip("Remote only"))
+                .tip("Remote only")
                 .into_any_element()
         } else {
             div().into_any_element()
@@ -1010,7 +1010,7 @@ pub fn render(
         left = left
             .child(
                 xs_button("pr-commits", "All commits".into(), false, false, theme)
-                    .tooltip(tip("Showing every commit")),
+                    .tip("Showing every commit"),
             )
             .child(
                 div()
@@ -1055,7 +1055,7 @@ pub fn render(
                         .id("diff-compare")
                         .flex_none()
                         .child("vs")
-                        .tooltip(tip(compare_tip)),
+                        .tip(compare_tip),
                 )
                 .child(
                     div()
@@ -1133,7 +1133,7 @@ pub fn render(
                     theme.muted_foreground.opacity(0.6)
                 },
             ))
-            .tooltip(tip(label))
+            .tip(label)
     };
     let mut right = div().flex().flex_none().items_center().gap_1();
     if has_files {
@@ -1160,11 +1160,11 @@ pub fn render(
     if is_git {
         right = right.child(
             refresh_button(refreshing, theme)
-                .tooltip(tip(if refreshing {
+                .tip(if refreshing {
                     "Refreshing diff…"
                 } else {
                     "Refresh diff"
-                }))
+                })
                 .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
         );
     }
@@ -1184,7 +1184,7 @@ pub fn render(
                 },
                 theme,
             )
-            .tooltip(tip(label))
+            .tip(label)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx))),
         );
     }
@@ -1208,20 +1208,20 @@ pub fn render(
         )
         .child(
             tool("diff-wrap", "text-wrap", wrap, theme)
-                .tooltip(tip(if wrap {
+                .tip(if wrap {
                     "Disable line wrapping"
                 } else {
                     "Enable line wrapping"
-                }))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| this.set_wrap(!wrap, cx))),
         )
         .child(
             tool("diff-whitespace", "pilcrow", whitespace, theme)
-                .tooltip(tip(if whitespace {
+                .tip(if whitespace {
                     "Show whitespace changes"
                 } else {
                     "Hide whitespace changes"
-                }))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| this.set_whitespace(!whitespace, cx))),
         );
     if tests > 0 {
@@ -1236,18 +1236,18 @@ pub fn render(
         };
         right = right.child(
             tool("diff-hide-tests", "flask-conical-off", hide_tests, theme)
-                .tooltip(tip(label))
+                .tip(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_hide_tests(!hide_tests, cx))),
         );
     }
     if has_files {
         right = right.child(
             tool("diff-tree", "folder-tree", tree_open, theme)
-                .tooltip(tip(if tree_open {
+                .tip(if tree_open {
                     "Hide file tree"
                 } else {
                     "Show file tree"
-                }))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| this.set_tree_open(!tree_open, cx))),
         );
     }

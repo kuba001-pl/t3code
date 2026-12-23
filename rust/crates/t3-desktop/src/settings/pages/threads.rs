@@ -12,6 +12,7 @@ use super::{Choice, choices};
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, title};
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 use crate::ui::icon;
 
 /// `runtimeModeConfig`.
@@ -635,7 +636,7 @@ fn snooze_presets(
                     theme,
                 )
                 .child(icon("x", px(16.), theme.muted_foreground))
-                .tooltip(crate::ui::tip("Remove"))
+                .tip("Remove")
                 .on_click(cx.listener(move |this, _, _, cx| remove(this, cx))),
             );
         rows.push(line.into_any_element());

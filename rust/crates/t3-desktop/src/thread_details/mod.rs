@@ -5,14 +5,20 @@
 
 pub mod commit;
 pub mod default_branch;
+mod feeds;
+mod gauges;
 pub mod git;
 pub mod git_logic;
 pub mod items;
+mod limits;
+mod lineage;
 pub mod publish;
 pub mod pull_requests;
-mod rows;
+mod repositories;
+pub mod rows;
 pub mod script_editor;
 mod scripts;
+mod tasks;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -22,9 +28,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Entity, EventEmitter, FocusHandle, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Window, canvas, div, px,
+    StatefulInteractiveElement, Styled, Task, Window, canvas, div, px,
 };
 use serde_json::{Value, json};
+use t3_client::t3_protocol::common::ThreadId;
 
 use crate::branch_toolbar::BranchToolbar;
 use crate::device_float::CardSpan;
@@ -32,8 +39,9 @@ use crate::menu;
 use crate::pr_detail::PrRef;
 use crate::session::{Page, Selection, Session};
 use crate::settings::store::ClientSettings;
+use crate::subagents::Intent;
 use crate::theme::{RADIUS_2XL, Theme};
-use crate::ui::{icon, popup, theme, tip};
+use crate::ui::{Tipped, icon, popup, theme};
 
 use git::Runner;
 use items::Block;
@@ -54,9 +62,10 @@ pub struct Placed(pub Option<(CardSpan, bool)>);
 
 /// What a row opens elsewhere in the workspace.
 pub enum Request {
-    Commit,
+    /// In this folder.
+    Commit(String),
     DefaultBranch(git::Pending),
-    Publish,
+    Publish(String),
     /// The Changes row.
     Diff,
     /// A script to edit, or `None` for a new one.
@@ -65,6 +74,13 @@ pub enum Request {
     Merge(pull_requests::Merge),
     OpenPr(PrRef),
     Issue(Value),
+    /// A related thread, in its place or beside the open one.
+    OpenThread(ThreadId, Intent),
+    /// The panel's list of subagents.
+    Subagents,
+    /// The scheduled tasks page, with this task's editor open.
+    Automations(Option<Value>),
+    Usage,
     /// Text for the composer (Fix and Resolve).
     Compose(String),
 }
@@ -76,12 +92,19 @@ impl EventEmitter<Request> for ThreadDetails {}
 enum Menu {
     /// "Show in thread details", where the card was right-clicked.
     Items(Point<Pixels>),
+    /// "Copy full path", where the run context row was right-clicked.
+    Path(Point<Pixels>),
     Context,
     Editors,
     Scripts,
     Git,
+    /// The git menu of the unfolded repository.
+    RepositoryGit,
+    /// "Other repositories...".
+    Repositories,
     /// The checks of the pull request row at this index.
     Checks(usize),
+    Lineage,
 }
 
 /// `resolveThreadDetailsCardDensity`: rows leave when the card would not fit.
@@ -103,6 +126,7 @@ pub struct ThreadDetails {
     obstacle: Option<(f32, f32, f32)>,
     placed: Option<(CardSpan, bool)>,
     menu: Option<Menu>,
+    submenus: menu::Submenus,
     menu_focus: FocusHandle,
     /// The pointer is over a menu's trigger, so its click (not the outside press) closes it.
     over_trigger: bool,
@@ -113,6 +137,7 @@ pub struct ThreadDetails {
     /// The pointer is over the header's button.
     pub over_toggle: Rc<Cell<bool>>,
     runner: Runner,
+    repositories: repositories::Repositories,
     /// `review.diffPreview` of the branch, which the Changes row counts, and what it was read for.
     preview: Option<(String, Value)>,
     preview_for: String,
@@ -124,6 +149,24 @@ pub struct ThreadDetails {
     /// The block being dragged by its grip.
     dragging: Option<Block>,
     shown_for: Option<Selection>,
+    facts: u64,
+    load: Option<gauges::Load>,
+    usage_tick: Option<Task<()>>,
+    relations: Option<lineage::Relations>,
+    servers: Option<feeds::Feed>,
+    servers_shown: usize,
+    automations: Option<feeds::Feed>,
+    automations_scroll: ScrollHandle,
+    /// The row whose change the server has not answered yet.
+    busy_row: Option<(String, Task<()>)>,
+    tasks_expanded: bool,
+    tasks_scroll: ScrollHandle,
+}
+
+impl menu::HasSubmenus for ThreadDetails {
+    fn submenus(&mut self) -> &mut menu::Submenus {
+        &mut self.submenus
+    }
 }
 
 impl ThreadDetails {
@@ -135,6 +178,15 @@ impl ThreadDetails {
         cx.observe(&session, |this, _, cx| this.sync(cx)).detach();
         cx.observe_global::<ClientSettings>(|_, cx| cx.notify())
             .detach();
+        let thread = session.read(cx).thread.clone();
+        // Streamed text notifies the thread on every token; only its facts matter here.
+        cx.observe(&thread, |this, thread, cx| {
+            let facts = thread.read(cx).facts;
+            if std::mem::replace(&mut this.facts, facts) != facts {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe(&toolbar, |this, _, cx| {
             this.load_preview(cx);
             this.load_pulls(false, cx);
@@ -149,6 +201,7 @@ impl ThreadDetails {
             obstacle: None,
             placed: None,
             menu: None,
+            submenus: menu::Submenus::default(),
             menu_focus: cx.focus_handle(),
             over_trigger: false,
             scroll: ScrollHandle::new(),
@@ -156,6 +209,7 @@ impl ThreadDetails {
             measured_for: String::new(),
             over_toggle: Rc::default(),
             runner: Runner::default(),
+            repositories: repositories::Repositories::default(),
             preview: None,
             preview_for: String::new(),
             file_scripts: HashMap::new(),
@@ -163,6 +217,17 @@ impl ThreadDetails {
             expanded: HashSet::new(),
             dragging: None,
             shown_for: None,
+            facts: 0,
+            load: None,
+            usage_tick: None,
+            relations: None,
+            servers: None,
+            servers_shown: 0,
+            automations: None,
+            automations_scroll: ScrollHandle::new(),
+            busy_row: None,
+            tasks_expanded: false,
+            tasks_scroll: ScrollHandle::new(),
         }
     }
 
@@ -182,6 +247,11 @@ impl ThreadDetails {
             self.runner.clear_result();
             self.preview = None;
             self.preview_for.clear();
+            self.servers_shown = 0;
+            self.repositories.fold();
+            self.tasks_expanded = false;
+            self.automations_scroll.set_offset(Point::default());
+            self.tasks_scroll.set_offset(Point::default());
             self.load_preview(cx);
             self.load_pulls(false, cx);
         }
@@ -301,6 +371,7 @@ impl ThreadDetails {
     fn close_menu(&mut self, cx: &mut Context<Self>) {
         let toolbar = self.toolbar.clone();
         toolbar.update(cx, BranchToolbar::close_popups);
+        self.submenus.close();
         if self.menu.take().is_some() {
             cx.notify();
         }
@@ -313,7 +384,9 @@ impl ThreadDetails {
             self.menu = Some(menu);
             self.menu_focus.focus(window, cx);
             match menu {
-                Menu::Git => self.git_menu_opened(cx),
+                Menu::Git => self.git_menu_opened(self.git_folder(cx), cx),
+                Menu::RepositoryGit => self.git_menu_opened(self.repositories.unfolded(), cx),
+                Menu::Repositories => self.load_folders(cx),
                 Menu::Scripts => self.load_file_scripts(cx),
                 _ => {}
             }
@@ -357,10 +430,12 @@ impl ThreadDetails {
             div().absolute().top(px(36.)).left_0().right_0().child(
                 menu::surface(theme)
                     .id("details-menu")
-                    .w_full()
-                    .occlude()
+                    .when(self.menu != Some(Menu::Repositories), Styled::w_full)
+                    .when(self.menu == Some(Menu::Repositories), |menu| {
+                        menu.absolute().max_w_full()
+                    })
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        if !this.over_trigger {
+                        if !this.over_trigger && !this.submenus.pointer_inside() {
                             this.close_menu(cx);
                         }
                     }))
@@ -379,6 +454,7 @@ impl ThreadDetails {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.follow_task_folder(cx);
         let visible = items::visibility(cx);
         let order = items::order(cx);
         let key = format!("{visible:?}{order:?}{:?}", self.shown_for);
@@ -397,7 +473,7 @@ impl ThreadDetails {
                 continue;
             };
             // Neighbours of one group share a section; a divider separates sections.
-            if group != Some(block.group()) || section.is_none() {
+            if group != Some(block.group()) || block.group().is_none() || section.is_none() {
                 sections.extend(section.take());
                 let first = !any;
                 section = Some(div().flex().flex_col().px_2().pt_2().pb(px(10.)).when(
@@ -513,6 +589,9 @@ impl ThreadDetails {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let full = density == Density::Full;
+        if !self.shows(block, density, visible, cx) {
+            return None;
+        }
         match block {
             Block::Environment => {
                 (full && visible.has("environment")).then(|| self.run_context(theme, cx))
@@ -534,20 +613,86 @@ impl ThreadDetails {
                 theme,
                 cx,
             ),
+            Block::Repositories => self.repository_rows(visible.has("gitActions"), theme, cx),
+            Block::Servers => self.servers(theme, cx),
+            Block::Automations => self.automations(theme, cx),
+            Block::Relationships => self.relationships(visible, theme, cx),
+            Block::Tasks => self.tasks(!full, theme, cx),
+            Block::Usage => self.usage(theme, window, cx),
+            Block::Context => self.context(theme, window, cx),
+            Block::MachineLoad => self.machine_load(theme, window, cx),
+        }
+    }
+
+    /// Whether a block below the git rows has a place now; one without it stops reading its data.
+    fn shows(
+        &mut self,
+        block: Block,
+        density: Density,
+        visible: &items::Visibility,
+        cx: &App,
+    ) -> bool {
+        let full = density == Density::Full;
+        let session = self.session.read(cx);
+        let thread = matches!(session.selection, Selection::Thread(_));
+        match block {
+            Block::Repositories => {
+                let shown = density != Density::Essential && visible.has("repositories");
+                if !shown {
+                    self.repositories.unfollow();
+                }
+                shown
+            }
+            Block::Servers => {
+                let shown = full && thread && visible.has("servers");
+                if !shown {
+                    self.servers = None;
+                }
+                shown
+            }
+            Block::Automations => {
+                let shown = full && thread && visible.has("automations");
+                if !shown {
+                    self.automations = None;
+                }
+                shown
+            }
+            Block::Relationships => {
+                let shown = full && thread && (visible.has("lineage") || visible.has("sideChats"));
+                if !shown {
+                    self.relations = None;
+                }
+                shown
+            }
+            Block::Tasks => visible.has("tasks"),
+            Block::Usage => visible.has("usage"),
+            Block::Context => visible.has("context"),
+            Block::MachineLoad => {
+                let shown = visible.has("machineLoad");
+                if !shown {
+                    self.load = None;
+                }
+                shown
+            }
+            _ => true,
         }
     }
 
     /// `RunContextSelector` in the panel: the machine, with the workspace at the end.
     fn run_context(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
-        let label = session.environment_label.clone().unwrap_or_default();
-        let machine =
-            crate::settings::machine_icon(&session.server_settings, &session.server_config);
-        let path = session.workspace_folder().unwrap_or_default();
+        let label = session.environment_label().to_owned();
+        let machine = session.icon();
+        let path = session.workspace_folder();
         let toolbar = self.toolbar.read(cx);
         let draft = matches!(session.selection, Selection::Draft { .. });
-        let locked = !draft || !toolbar.offers_workspaces(cx);
-        let (workspace, _) = toolbar.workspace();
+        let machines = toolbar.machines(cx);
+        let offers_workspaces = draft && toolbar.offers_workspaces(cx);
+        let adds = toolbar.addable(cx);
+        let locked = !offers_workspaces && machines.len() < 2 && adds.is_none();
+        let (workspace, workspace_label) = toolbar.workspace();
+        let fresh = toolbar.is_new_worktree();
+        let hint = (path.clone().filter(|_| !fresh)).unwrap_or_else(|| workspace_label.to_string());
         let ink = theme.muted_foreground;
         let content = |row: gpui_kit::Stateful<gpui_kit::Div>| {
             row.child(
@@ -559,43 +704,152 @@ impl ThreadDetails {
                     .id("details-workspace")
                     .flex_none()
                     .child(icon(workspace, px(16.), ink))
-                    .tooltip(tip(path.clone())),
+                    .tip(hint.clone()),
             )
         };
+        let own_menu = div().relative().when(path.is_some() && !fresh, |row| {
+            row.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.menu = None;
+                    this.toggle_menu(Menu::Path(event.position), window, cx);
+                }),
+            )
+        });
         if locked {
             // `text-foreground/80 dark:text-muted-foreground`.
-            return content(rows::plain("details-context", theme))
-                .when(theme.is_dark(), |row| row.text_color(ink))
-                .into_any_element();
+            let row = content(rows::plain("details-context", theme))
+                .when(theme.is_dark(), |row| row.text_color(ink));
+            return own_menu.child(row).into_any_element();
         }
         let open = self.menu == Some(Menu::Context);
-        let current = toolbar.is_new_worktree();
+        let here = session.key;
+        let machines: Vec<_> = (machines.into_iter())
+            .map(|choice| {
+                let machine = session.machine(choice.0);
+                let saved = &machine.saved;
+                (choice, machine.icon(), saved.label.clone(), saved.pinned)
+            })
+            .collect();
         let trigger = self.select_row("details-context", Menu::Context, open, theme, cx, content);
-        div()
-            .relative()
+        own_menu
             .child(trigger)
             .when(open, |anchor| {
+                // `gap-1.5` around a `size-3` glyph; only radio rows pull it out (`-mx-0.5`).
+                let content = |glyph: &'static str, pull: f32, label: gpui_kit::SharedString| {
+                    let glyph = icon(glyph, px(12.), theme.foreground).mx(px(-pull));
+                    let label = div().flex_1().min_w_0().truncate().child(label);
+                    let row = div().flex().flex_1().min_w_0().items_center();
+                    row.gap(px(6.)).child(glyph).child(label)
+                };
+                let leave_submenu = |this: &mut Self, hovered: &bool, cx: &mut Context<Self>| {
+                    if *hovered && this.submenus.open.is_some() {
+                        this.submenus.close();
+                        cx.notify();
+                    }
+                };
                 let option = |index: usize,
                               glyph: &'static str,
                               label: &'static str,
                               cx: &mut Context<Self>| {
-                    menu::radio(
+                    menu::radio_row(
                         ("details-workspace-option", index),
-                        Some(icon(glyph, px(12.), theme.muted_foreground).into_any_element()),
-                        label,
-                        current == (index == 1),
+                        content(glyph, 2., label.into()),
+                        fresh == (index == 1),
                         theme,
                     )
+                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                        leave_submenu(this, hovered, cx);
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_menu(cx);
                         this.toolbar
                             .update(cx, |toolbar, cx| toolbar.set_new_worktree(index == 1, cx));
                     }))
                 };
+                let picks = machines.len() > 1 || adds.is_some();
+                let run_on = picks.then(|| {
+                    let mut rows = Vec::new();
+                    let mut above = false;
+                    for (choice, glyph, label, pinned) in machines {
+                        if above && !pinned {
+                            rows.push(menu::separator(theme).into_any_element());
+                        }
+                        above = pinned;
+                        let key = choice.0;
+                        let group = gpui_kit::SharedString::from(format!("details-run-on-{key}"));
+                        let pin = crate::ui::pin_button(
+                            ("details-pin", key),
+                            group.clone(),
+                            &label,
+                            pinned,
+                            false,
+                            theme,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toolbar
+                                .update(cx, |toolbar, cx| toolbar.toggle_machine_pin(key, cx));
+                        }));
+                        let label = content(glyph, 2., label.into()).child(pin);
+                        let row = menu::radio_row(group.clone(), label, key == here, theme)
+                            .group(group)
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                leave_submenu(this, hovered, cx);
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_menu(cx);
+                                let choice = choice.clone();
+                                this.toolbar
+                                    .update(cx, |toolbar, cx| toolbar.run_on(choice, cx));
+                            }));
+                        rows.push(row.into_any_element());
+                    }
+                    let add = adds.map(|(project, targets)| {
+                        const KEY: &str = "add-to-machine";
+                        let faint = if self.submenus.is_open(KEY) { 1. } else { 0.55 };
+                        let label =
+                            content("plus", 0., "Add to another machine".into()).opacity(faint);
+                        let rows = |cx: &mut Context<Self>| {
+                            let targets = targets.into_iter().map(|target| {
+                                let machine = self.session.read(cx).machine(target);
+                                let label = machine.saved.label.clone().into();
+                                let label = content(machine.icon(), 0., label);
+                                let project = project.clone();
+                                menu::row(("details-add-to-machine", target), theme)
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.close_menu(cx);
+                                        let request = crate::session::RequestAddToMachine {
+                                            project: project.clone(),
+                                            target: Some(target),
+                                        };
+                                        this.session.update(cx, |_, cx| cx.emit(request));
+                                    }))
+                                    .into_any_element()
+                            });
+                            targets.collect()
+                        };
+                        menu::sub(KEY, &self.submenus, None, label, None, theme, cx, rows)
+                    });
+                    div()
+                        .child(menu::group_label("Run on", theme))
+                        .children(rows)
+                        .children(add)
+                });
+                let workspaces = offers_workspaces.then(|| {
+                    div()
+                        .child(menu::group_label("Workspace", theme))
+                        .child(option(0, "folder", "Current checkout", cx))
+                        .child(option(1, "folder-git-2", "New worktree", cx))
+                });
+                let both = run_on.is_some() && workspaces.is_some();
                 let body = div()
-                    .child(menu::group_label("Workspace", theme))
-                    .child(option(0, "folder", "Current checkout", cx))
-                    .child(option(1, "folder-git-2", "New worktree", cx));
+                    .children(run_on)
+                    .children(both.then(|| menu::separator(theme)))
+                    .children(workspaces);
                 anchor.child(self.row_menu(body, theme, cx))
             })
             .into_any_element()
@@ -605,30 +859,28 @@ impl ThreadDetails {
     fn open_in(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let folder = self.session.read(cx).workspace_folder();
         let session = self.session.clone();
-        let (editors, preferred) = session.update(cx, |session, cx| session.editors(cx));
-        let label = match preferred {
-            Some(editor) => format!("Open in {}", crate::editors::label(editor)),
-            None => "Open in editor".to_owned(),
-        };
+        let choice = session.update(cx, |session, cx| session.editor_choice(cx));
+        let label = choice.label();
         let open = self.menu == Some(Menu::Editors);
-        let enabled = preferred.is_some() && folder.is_some();
+        let enabled = choice.can_open() && folder.is_some();
         let primary = rows::primary("details-open-in", theme)
-            .child(crate::editors::mark(preferred, px(16.), theme))
+            .child(crate::editors::mark(choice.preferred, px(16.), theme))
             .child(rows::label(label.clone()))
             .when(!enabled, |row| row.opacity(0.64).cursor_default())
-            .when(enabled && !open, |row| row.tooltip(tip(label)))
+            .when(enabled && !open, |row| row.tip(label))
             .when(enabled, |row| {
                 row.on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(folder) = folder.clone() {
-                        this.session
-                            .update(cx, |session, cx| session.open_in_editor(folder, cx));
+                        this.session.update(cx, |session, cx| {
+                            session.open_in_preferred(folder, false, cx);
+                        });
                     }
                 }))
             });
         let split = self.split(primary, Menu::Editors, "Choose editor", true, theme, cx);
         split
             .when(open, |anchor| {
-                let body = crate::editors::rows(&editors, preferred, theme, cx, Self::close_menu);
+                let body = crate::editors::rows(&choice, theme, cx, Self::close_menu);
                 anchor.child(self.row_menu(body, theme, cx))
             })
             .into_any_element()
@@ -642,7 +894,7 @@ impl ThreadDetails {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let toolbar = self.toolbar.read(cx);
-        let selector = toolbar.offers_branches(cx).then(|| {
+        let selector = (toolbar.offers_branches(cx) && self.folder_is_repo(cx)).then(|| {
             let open = toolbar.picker_open && toolbar.picker_in_card;
             (toolbar.trigger_label(), open)
         });
@@ -741,7 +993,7 @@ impl ThreadDetails {
         let open = self.menu == Some(menu);
         rows::split(primary, open, theme).child(
             rows::secondary(("details-more", menu.index()), open, enabled, theme)
-                .when(!open, |half| half.tooltip(tip(hint)))
+                .when(!open, |half| half.tip(hint))
                 .when(enabled, |half| {
                     half.on_hover(
                         cx.listener(|this, hovered: &bool, _, _| this.over_trigger = *hovered),
@@ -757,12 +1009,15 @@ impl ThreadDetails {
 impl Menu {
     fn index(self) -> usize {
         match self {
-            Self::Items(_) => 0,
+            Self::Items(_) | Self::Path(_) => 0,
             Self::Context => 1,
             Self::Editors => 2,
             Self::Scripts => 3,
             Self::Git => 4,
-            Self::Checks(index) => 5 + index,
+            Self::Lineage => 5,
+            Self::RepositoryGit => 6,
+            Self::Repositories => 7,
+            Self::Checks(index) => 8 + index,
         }
     }
 }
@@ -797,6 +1052,12 @@ impl Render for ThreadDetails {
         .size_full();
         let root = div().relative().size_full().child(measure);
         if !self.is_open(cx) {
+            // A closed card follows nothing.
+            self.load = None;
+            self.relations = None;
+            self.servers = None;
+            self.automations = None;
+            self.repositories.unfollow();
             return root;
         }
         let inline = self.inline_height();
@@ -806,6 +1067,7 @@ impl Render for ThreadDetails {
         let card = self.card(room, inline.is_some(), &theme, window, cx);
         let menu = match self.menu {
             Some(Menu::Items(at)) => Some(self.items_menu(at, &theme, cx)),
+            Some(Menu::Path(at)) => Some(self.path_menu(at, &theme, cx)),
             _ => None,
         };
         let top = if inline.is_some() { GAP } else { 8. };

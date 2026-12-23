@@ -280,12 +280,7 @@ pub fn ssh(
     window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
-    let environment = view
-        .session
-        .read(cx)
-        .environment_label
-        .clone()
-        .unwrap_or_default();
+    let environment = view.session.read(cx).environment_label().to_owned();
     let is_new = !view.scratch.contains_key("dialog-host-original");
     let removed = ssh_removed(view, cx);
     let (draft, key) = ssh_draft(view, cx);
