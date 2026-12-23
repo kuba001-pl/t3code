@@ -450,8 +450,7 @@ async fn on_event(providers: &Arc<Providers>, event: &Event) {
             return;
         }
         if let Some(entry) = board.entries.get(id) {
-            let consumed =
-                matches!(&entry.phase, Phase::Ready(ready) if !ready.owner.holds_copy());
+            let consumed = matches!(&entry.phase, Phase::Ready(ready) if !ready.owner.holds_copy());
             if !consumed {
                 return;
             }
@@ -829,12 +828,9 @@ fn situation(
 ) -> rusqlite::Result<Option<Situation>> {
     let records = Records::load(connection, &start.thread_id)?;
     let provider_thread_id = &start.provider_thread["id"];
-    let waits =
-        handoff_turn::pending_for_run(&records, &start.run, &records.provider_thread_ids)
-            .iter()
-            .any(|pending| {
-                !handoff::is_side_chat_context(pending) || pending["delivery"].is_null()
-            });
+    let waits = handoff_turn::pending_for_run(&records, &start.run, &records.provider_thread_ids)
+        .iter()
+        .any(|pending| !handoff::is_side_chat_context(pending) || pending["delivery"].is_null());
     let shared = records.runs.iter().any(|run| {
         run["id"] != run_id
             && run["providerThreadId"] == *provider_thread_id
@@ -906,15 +902,14 @@ pub(super) async fn apply(
     let Some(situation) = found else {
         return Ok(Applied::Unused);
     };
-    let message = if start.attachments.is_empty()
-        && start.raw_text.trim().to_lowercase() == "/compact"
-    {
-        Message::Compaction
-    } else if handoff::is_slash_command("user", &start.raw_text) {
-        Message::OtherSlash
-    } else {
-        Message::Normal
-    };
+    let message =
+        if start.attachments.is_empty() && start.raw_text.trim().to_lowercase() == "/compact" {
+            Message::Compaction
+        } else if handoff::is_slash_command("user", &start.raw_text) {
+            Message::OtherSlash
+        } else {
+            Message::Normal
+        };
     let matches = matches_run(&copy.source, &start.provider_thread, run) && enabled(providers);
     let reason = if matches {
         let usage = usage_by_run(
@@ -1033,7 +1028,9 @@ async fn switch(
             handoff
         })
         .collect();
-    events.extend(super::handoffs::handoff_events(start, run_id, &now, carried));
+    events.extend(super::handoffs::handoff_events(
+        start, run_id, &now, carried,
+    ));
     let id = str_field(&start.provider_thread, "id").unwrap_or_default();
     if !enabled(providers) || !providers.compactions.release(id, copy) {
         return Ok(Applied::Unused);
@@ -1154,7 +1151,10 @@ mod tests {
         );
         assert_eq!(reason(Message::Normal, &[&first, &first]), None);
         assert_eq!(reason(Message::Normal, &[&second]), None);
-        assert_eq!(reason(Message::Compaction, &[&first]), Some(Reason::Command));
+        assert_eq!(
+            reason(Message::Compaction, &[&first]),
+            Some(Reason::Command)
+        );
         assert_eq!(reason(Message::OtherSlash, &[&first, &second]), None);
         let grown = Prepared {
             after_tokens: Some(60.0),

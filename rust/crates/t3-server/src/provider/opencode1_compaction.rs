@@ -171,12 +171,17 @@ fn render_tail(messages: &[Value]) -> String {
                 }
                 Some("file") => {
                     let url = part["url"].as_str().unwrap_or_default();
-                    let name = part["filename"].as_str().unwrap_or(if url.starts_with("data:") {
-                        "a file"
-                    } else {
-                        url
-                    });
-                    lines.push(format!("{speaker} attached {name} ({})", text(&part["mime"])));
+                    let name = part["filename"]
+                        .as_str()
+                        .unwrap_or(if url.starts_with("data:") {
+                            "a file"
+                        } else {
+                            url
+                        });
+                    lines.push(format!(
+                        "{speaker} attached {name} ({})",
+                        text(&part["mime"])
+                    ));
                 }
                 Some("subtask") => lines.push(format!(
                     "User asked the {} agent: {}",
@@ -313,7 +318,9 @@ impl Session {
             self.client.get(&children),
         )?;
         if !session["revert"].is_null()
-            || children.as_array().is_none_or(|children| !children.is_empty())
+            || children
+                .as_array()
+                .is_none_or(|children| !children.is_empty())
         {
             return Ok(None);
         }
@@ -415,9 +422,10 @@ impl Session {
         let cut = cut_index(&messages)
             .ok_or("OpenCode's session has no completed step to compact up to")?;
         let prefix = &messages[..=cut];
-        let body = messages
-            .get(cut + 1)
-            .map_or_else(|| json!({}), |next| json!({"messageID": next["info"]["id"]}));
+        let body = messages.get(cut + 1).map_or_else(
+            || json!({}),
+            |next| json!({"messageID": next["info"]["id"]}),
+        );
         let path = session_path(source_id, "/fork");
         let fork = within(REQUEST, self.client.post(&path, &body))
             .await
@@ -631,7 +639,10 @@ mod tests {
             Some(252_000)
         );
         assert_eq!(
-            point(&limit(400_000, 272_000, 128_000), json!({"reserved": 1_000})),
+            point(
+                &limit(400_000, 272_000, 128_000),
+                json!({"reserved": 1_000})
+            ),
             Some(271_000)
         );
         assert_eq!(point(&limit(200_000, 0, 0), json!({"auto": false})), None);

@@ -54,11 +54,7 @@ pub(super) fn retained_budget(entries: &[&Value]) -> Value {
         for document in blocks.iter().filter(|block| block["type"] == "document") {
             pages += document["source"]["data"]
                 .as_str()
-                .and_then(|data| {
-                    base64::engine::general_purpose::STANDARD
-                        .decode(data)
-                        .ok()
-                })
+                .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
                 .and_then(|data| estimate_pdf_pages(&data))
                 .unwrap_or(MAX_PAGES);
         }

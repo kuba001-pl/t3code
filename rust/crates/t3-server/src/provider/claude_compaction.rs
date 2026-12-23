@@ -610,8 +610,7 @@ async fn compact_copy(
         .ok()
         .flatten()
         .ok_or(no_step)?;
-    let unable =
-        |error: String| format!("Claude could not compact a copy of the session: {error}");
+    let unable = |error: String| format!("Claude could not compact a copy of the session: {error}");
     let (from, up_to) = (native_id.clone(), cut.clone());
     let forked = tokio::task::spawn_blocking(move || {
         super::claude_fork::fork_session(&config_dir, &from, Some(&up_to), Some(TITLE))
@@ -632,13 +631,9 @@ async fn compact_copy(
         super::claude_catalog::effort(model, options).as_deref(),
         &copy_id,
     );
-    let (client, inbound) = StreamJsonClient::spawn(
-        &launch.binary,
-        &args,
-        Path::new(&session.cwd),
-        &launch.env,
-    )
-    .map_err(|error| unable(error.to_string()))?;
+    let (client, inbound) =
+        StreamJsonClient::spawn(&launch.binary, &args, Path::new(&session.cwd), &launch.env)
+            .map_err(|error| unable(error.to_string()))?;
     let (after, at_cut) =
         tokio::time::timeout(COMPACT_TIMEOUT, run_compact(&client, inbound, launch))
             .await
@@ -680,8 +675,10 @@ async fn run_compact(
         let _ = ask(json!({"subtype": "mcp_set_servers", "servers": servers})).await;
     }
     client
-        .send(&json!({"type": "user", "message": {"role": "user", "content": "/compact"},
-            "parent_tool_use_id": null}))
+        .send(
+            &json!({"type": "user", "message": {"role": "user", "content": "/compact"},
+            "parent_tool_use_id": null}),
+        )
         .await
         .map_err(|error| error.to_string())?;
     let mut sizes = (None, None);
@@ -794,8 +791,11 @@ pub(super) async fn apply(
         return Ok(None);
     }
     // Claude can still be writing the turn's last entries; only an exited process is done.
-    if let Some(session) = &session {
-        session.close_for_copy().await;
+    if let Some(session) = &session
+        && let Some(launching) = session.close_process().await
+    {
+        let written = providers.engine().write(vec![launching], Vec::new()).await;
+        written.map_err(|error| error.to_string())?;
     }
     let Some((_, settled)) = read(&config_dir, source_id).await else {
         return Ok(None);
@@ -865,9 +865,9 @@ impl ClaudeSession {
             let selection = session.selection.lock().await.clone();
             let answer = tokio::time::timeout(
                 Duration::from_secs(15),
-                session.client.control(
-                    json!({"subtype": "get_context_usage", "detail": "summary"}),
-                ),
+                session
+                    .client
+                    .control(json!({"subtype": "get_context_usage", "detail": "summary"})),
             )
             .await;
             let point = &session.compaction_point;
@@ -940,7 +940,13 @@ mod tests {
             assistant("05", "04", "m2", "tool_use", call("t3")),
             user("06", Some("04"), result("t2")),
             user("07", Some("05"), result("t3")),
-            assistant("08", "07", "m3", "end_turn", json!([{"type": "text", "text": "Done"}])),
+            assistant(
+                "08",
+                "07",
+                "m3",
+                "end_turn",
+                json!([{"type": "text", "text": "Done"}]),
+            ),
         ];
         assert_eq!(cut_point(&text(&source[..5])).as_deref(), Some("03"));
         assert_eq!(cut_point(&text(&source)).as_deref(), Some("08"));

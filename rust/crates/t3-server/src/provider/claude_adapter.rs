@@ -34,6 +34,7 @@ pub struct ClaudeContext {
     pub provider_turn_ordinal: i64,
     pub model: String,
     /// The catalog window for the selected model and options, ahead of what Claude reports.
+    pub selection: Value,
     pub context_window: Option<i64>,
     /// The latest plan of each kind per thread (`latestPlanByKind`), kept across turns.
     pub latest_plans: LatestPlans,
@@ -235,8 +236,6 @@ pub struct ClaudeTurn {
     stream_usage: Option<StreamUsage>,
     /// Models on the turn's root assistant messages, in order (`rootModels`).
     root_models: Vec<String>,
-    /// The window Claude Code reported for this model, when the catalog has none.
-    pub reported_window: Option<i64>,
     pub interrupted: bool,
     /// The last root assistant message's uuid (`nativeMessageCursor`): where a rewind or fork
     /// resumes the session.
@@ -716,7 +715,6 @@ impl ClaudeTurn {
             usage_reported: false,
             stream_usage: None,
             root_models: Vec::new(),
-            reported_window: None,
             interrupted: false,
             native_message_cursor: None,
             subagents: super::claude_subagents::Registry::default(),
@@ -1101,7 +1099,7 @@ impl ClaudeTurn {
             .unwrap_or(usage);
         let input = message_input_tokens(sample);
         let output = token_count(&sample["output_tokens"]).unwrap_or(0);
-        let max_tokens = self.ctx.context_window.or(self.reported_window);
+        let max_tokens = self.ctx.context_window;
         let mut snapshot = json!({
             "usedTokens": input + output,
             "maxTokens": max_tokens,
@@ -1173,7 +1171,7 @@ impl ClaudeTurn {
     /// The context size a compaction left (`emitContextUsage` with a count).
     pub(crate) fn compacted_usage(&mut self, tokens: i64) -> Vec<Event> {
         self.native_ref_strong = true;
-        let max_tokens = self.ctx.context_window.or(self.reported_window);
+        let max_tokens = self.ctx.context_window;
         let mut usage = json!({"usedTokens": tokens, "maxTokens": max_tokens});
         if let Some(threshold) = auto_compact_threshold(self.ctx.auto_compact_window, max_tokens) {
             usage["autoCompactThreshold"] = json!(threshold);
@@ -2634,6 +2632,7 @@ mod tests {
             attempt_id: "run-attempt:run:x:attempt:1".into(),
             provider_turn_ordinal: 1,
             model: "claude-haiku-5-5".into(),
+            selection: Value::Null,
             context_window: super::super::claude_catalog::context_window(
                 "claude-haiku-5-5",
                 &Value::Null,

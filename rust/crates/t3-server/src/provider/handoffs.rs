@@ -152,6 +152,22 @@ impl Handoffs {
 }
 
 impl Providers {
+    fn model_context(&self, start: &RunStartContext) -> turn::ModelContext {
+        match str_field(&start.provider_thread, "driver") {
+            Some("claudeAgent") => turn::ModelContext {
+                window: self
+                    .claude
+                    .model_window(start.instance_id(), &start.run["modelSelection"]),
+                ..Default::default()
+            },
+            Some("codex") => turn::ModelContext {
+                effort_keeps_usage: true,
+                ..Default::default()
+            },
+            _ => turn::ModelContext::default(),
+        }
+    }
+
     /// Plans this turn's handoffs to the native thread `native`, writing the recovery records
     /// first when the rollback left a fresh session holding none of the kept turns.
     /// `truncates`: the provider rolls conversations back natively (Codex, Claude).
@@ -175,6 +191,8 @@ impl Providers {
         let provider_thread = start.provider_thread.clone();
         let text = start.text.clone();
         let recover = start.recover;
+        let attachments = start.attachments.clone();
+        let model = self.model_context(start);
         let native = native.to_owned();
         let native_thread_id = native.clone();
         let (events, recovery_item, planned, context_usage, side_chat, note) = self
@@ -225,9 +243,8 @@ impl Providers {
                     handoffs.push(retry);
                 }
                 let provider_thread_id = str_field(&provider_thread, "id").unwrap_or_default();
-                let usage = turn::handoff_usage(&records, &run, &provider_thread, Some(&native))
-                    .0
-                    .unwrap_or(Value::Null);
+                let usage =
+                    turn::handoff_usage(&records, &run, &provider_thread, Some(&native), model);
                 let note = start_note::start_note(connection, &records, &run)?;
                 let budget_text = if note.is_empty() {
                     text.clone()
@@ -240,8 +257,9 @@ impl Providers {
                     &run,
                     &provider_thread,
                     Some(&native),
+                    &usage,
                     &budget_text,
-                    &[],
+                    &attachments,
                 )?;
                 let delivered =
                     turn::delivered_item_ids(&records, provider_thread_id, Some(&native));
@@ -254,7 +272,8 @@ impl Providers {
                     can_inject,
                     &delivered,
                 );
-                Ok(((events, item, planned, usage, side_chat, note), None))
+                let carried = usage.carried.unwrap_or(Value::Null);
+                Ok(((events, item, planned, carried, side_chat, note), None))
             })
             .await?;
         self.engine

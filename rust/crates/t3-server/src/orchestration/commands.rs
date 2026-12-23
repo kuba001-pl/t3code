@@ -1488,6 +1488,14 @@ pub fn decide_message_dispatch(
             effects: Vec::new(),
         });
     }
+    if extra("idleCompaction") == Some("beforeCacheExpires")
+        && let Some(event) = super::idle_compaction::refuse_busy(connection, thread_id)?
+    {
+        return Ok(Plan {
+            events: vec![event],
+            effects: Vec::new(),
+        });
+    }
     let thread = thread(connection, thread_id)?;
     super::pr_watch::refuse_native_subagent(&thread)?;
     if let Some(run) = active_or_capturing_run(connection, thread_id)? {

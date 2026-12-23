@@ -27,6 +27,7 @@ pub mod guest_share;
 pub mod handoff;
 pub mod handoff_request;
 pub mod handoff_turn;
+pub mod idle_compaction;
 pub mod ids;
 pub mod imported_history;
 pub mod limit_recovery;

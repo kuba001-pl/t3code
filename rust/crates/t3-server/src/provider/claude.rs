@@ -667,10 +667,15 @@ impl ClaudeSession {
             || !lock(&self.subagents).roster.owed().is_empty()
     }
 
-    /// `closeLiveQueryForNativeThread`; the next turn opens another session in a new process.
-    pub(super) async fn close_for_copy(&self) {
-        self.process_gone.store(true, Ordering::Relaxed);
+    /// `closeLiveQueryForNativeThread`: ends the CLI; the next turn opens a new process, whose
+    /// launch the returned event shows (`nextTurnLaunches`).
+    pub(super) async fn close_process(&self) -> Option<Event> {
+        if self.process_gone.swap(true, Ordering::Relaxed) {
+            return None;
+        }
         self.close().await;
+        *lock(&self.phase) = Some("launch");
+        Some(phase_event(&self.thread_id, &self.payload, Some("launch")))
     }
 
     fn native_id(&self) -> String {
@@ -932,6 +937,27 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    /// `claudeContextWindow`: the catalogue's, else what Claude Code reported for the model. It
+    /// may report a `[1m]` id without that suffix.
+    pub(super) fn model_window(&self, instance_id: &str, selection: &Value) -> Option<i64> {
+        let model = selection["model"].as_str().unwrap_or_default();
+        super::claude_catalog::context_window(model, &selection["options"]).or_else(|| {
+            let id = super::claude_catalog::api_model(model, &selection["options"]);
+            let windows = lock(&self.windows);
+            let of = |id: &str| {
+                windows
+                    .get(&(instance_id.to_owned(), id.to_owned()))
+                    .copied()
+            };
+            let short = id.len().checked_sub("[1m]".len());
+            let short = short.filter(|at| {
+                id.get(*at..)
+                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case("[1m]"))
+            });
+            of(&id).or_else(|| of(&id[..short?]))
+        })
+    }
+
     /// `awaitBackgroundTasks` on a live session; `None` when this adapter has no such session.
     pub async fn await_background_tasks(
         &self,
@@ -1304,17 +1330,7 @@ impl Sessions {
                 active.provider_turn_id
             )));
         }
-        if session.process_gone.swap(true, Ordering::Relaxed) {
-            return Ok(Vec::new());
-        }
-        session.close().await;
-        *lock(&session.phase) = Some("launch");
-        // The session shows the next turn's launch (`nextTurnLaunches`).
-        Ok(vec![phase_event(
-            &session.thread_id,
-            &session.payload,
-            Some("launch"),
-        )])
+        Ok(session.close_process().await.into_iter().collect())
     }
 
     /// `provider-session.detach`: a Claude session serves one thread, so detaching releases its
@@ -2038,10 +2054,10 @@ pub(crate) async fn start_turn(
             .to_owned(),
         provider_turn_ordinal: start.provider_turn_ordinal,
         model: start.model().to_owned(),
-        context_window: super::claude_catalog::context_window(
-            start.model(),
-            &start.run["modelSelection"]["options"],
-        ),
+        selection: start.run["modelSelection"].clone(),
+        context_window: providers
+            .claude
+            .model_window(&instance_id, &start.run["modelSelection"]),
         latest_plans: providers.claude.latest_plans.clone(),
         auto_compact_window: {
             // An unreadable `--settings` only matters to the next process.
@@ -2527,13 +2543,10 @@ impl ClaudeSession {
         let instance = self.payload["providerInstanceId"]
             .as_str()
             .unwrap_or_default();
-        let entry = instance_entry(config, instance);
-        let mode = match entry["config"]["idleCompaction"].as_str() {
-            Some(mode) if mode != "default" => json!(mode),
-            _ => crate::host::settings_patch::global_idle_compaction(&read_settings(
-                &config.settings_path(),
-            )),
-        };
+        let mode = crate::host::settings_patch::resolve_idle_compaction(
+            &read_settings(&config.settings_path()),
+            instance,
+        );
         (mode == "off").then(|| json!({"behavior": "completed", "result": "continue"}))
     }
 
@@ -2963,6 +2976,7 @@ async fn run_turn(
                             fresh |= lock(&providers.claude.windows).insert((instance.clone(), model), window) != Some(window);
                         }
                         if fresh {
+                            turn.ctx.context_window = providers.claude.model_window(&instance, &turn.ctx.selection);
                             writer.emit(turn.republish_usage());
                         }
                         if let Some((held, held_ledger)) = held_result.take() {

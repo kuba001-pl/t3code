@@ -825,15 +825,39 @@ fn latest_native_usage<'a>(
     latest.map(|(usage, selection, _)| (usage, selection))
 }
 
-/// What `handoffContextForThread` derives for a turn on `loaded_native`: the context usage the
-/// running provider thread carries (`contextUsageForHandoff`), whether the run keeps the
-/// previous selection, and the usage it was derived from.
+/// What the session knows about a model's context (`getModelContextWindow`,
+/// `canReuseContextUsage`).
+#[derive(Clone, Copy, Default)]
+pub struct ModelContext {
+    /// The window of the model the run starts on.
+    pub window: Option<i64>,
+    /// Codex: another effort keeps the usage it reported.
+    pub effort_keeps_usage: bool,
+}
+
+/// What `handoffContextForThread` derives for a turn on `loaded_native`.
+pub struct HandoffUsage {
+    /// The context usage the running provider thread carries (`contextUsageForHandoff`).
+    pub carried: Option<Value>,
+    /// `modelContextWindow`.
+    window: Option<i64>,
+}
+
+fn without_effort(selection: &Value) -> Value {
+    let mut selection = selection.clone();
+    let mut options = selection["options"].as_array().cloned().unwrap_or_default();
+    options.retain(|option| option["id"] != "reasoningEffort");
+    selection["options"] = json!(options);
+    selection
+}
+
 pub fn handoff_usage(
     records: &Records,
     run: &Value,
     provider_thread: &Value,
     loaded_native: Option<&str>,
-) -> (Option<Value>, bool, Option<Value>) {
+    model: ModelContext,
+) -> HandoffUsage {
     let provider_thread_id = str_field(provider_thread, "id").unwrap_or_default();
     let run_ordinal = run["ordinal"].as_i64().unwrap_or(0);
     let measured = latest_native_usage(records, provider_thread);
@@ -859,6 +883,11 @@ pub fn handoff_usage(
             && selection.get("options").filter(|o| !o.is_null())
                 == target.get("options").filter(|o| !o.is_null())
     });
+    let reuse_telemetry = same_selection
+        || (model.effort_keeps_usage
+            && previous_selection.is_some_and(|selection| {
+                super::switch::same_selection(&without_effort(selection), &without_effort(target))
+            }));
     let same_native = loaded_native == native_id(provider_thread);
     let thread_usage = provider_thread
         .get("contextUsage")
@@ -874,36 +903,45 @@ pub fn handoff_usage(
         }
         None => thread_usage,
     };
-    let usage = match &previous_usage {
+    let carried = match &previous_usage {
         Some(usage) if same_native && same_selection => Some(usage.clone()),
         Some(usage) if same_native => {
+            let reported = usage["maxTokens"].as_i64().filter(|max| *max > 0);
+            let max = model.window.filter(|_| !reuse_telemetry).or(reported);
             let mut kept = json!({"usedTokens": usage["usedTokens"]});
-            if usage["maxTokens"].as_i64().is_some_and(|max| max > 0) {
-                kept["maxTokens"] = usage["maxTokens"].clone();
+            if let Some(max) = max {
+                kept["maxTokens"] = json!(max);
             }
             Some(kept)
         }
         _ => None,
     };
-    (usage, same_selection, previous_usage)
+    // The reported window holds when the usage carries over or the selection held.
+    let reported = previous_usage
+        .filter(|_| carried.is_some() || reuse_telemetry)
+        .and_then(|usage| usage["maxTokens"].as_i64());
+    HandoffUsage {
+        carried,
+        window: model.window.or(reported),
+    }
 }
 
-/// `handoffContextForThread(...).budget` with no model window the server knows: the usage the
-/// turn starts with, else an estimate of what the native session already holds.
+/// `handoffContextForThread(...).budget`: the usage the turn starts with, else an estimate of
+/// what the native session already holds.
 pub fn delivery_budget(
     connection: &Connection,
     records: &Records,
     run: &Value,
     provider_thread: &Value,
     loaded_native: Option<&str>,
+    usage: &HandoffUsage,
     user_text: &str,
     attachments: &[Value],
 ) -> rusqlite::Result<i64> {
     let provider_thread_id = str_field(provider_thread, "id").unwrap_or_default();
     let same_native = loaded_native == native_id(provider_thread);
-    let (usage, same_selection, previous_usage) =
-        handoff_usage(records, run, provider_thread, loaded_native);
     let estimate = if usage
+        .carried
         .as_ref()
         .is_some_and(|usage| usage["usedTokens"].is_number())
         || !same_native
@@ -956,19 +994,13 @@ pub fn delivery_budget(
         })
         .sum()
     };
-    // `modelContextWindow`: the reported window when the usage carries over or the selection held.
-    let window = if usage.is_some() || same_selection {
-        previous_usage.and_then(|usage| usage["maxTokens"].as_i64())
-    } else {
-        None
-    };
     Ok(handoff::budget(
         handoff::token_cap(),
         user_text,
         attachments,
-        usage.as_ref(),
+        usage.carried.as_ref(),
         estimate,
-        window,
+        usage.window,
     ))
 }
 

@@ -3212,7 +3212,11 @@ impl Providers {
     /// A session that serves other threads stays open, so what the detached thread still runs in
     /// it is interrupted first.
     async fn end_shared_turns(&self, thread_id: &str, provider_session_id: &str) {
-        if !self.codex.live_ids().await.contains(&provider_session_id.to_owned())
+        if !self
+            .codex
+            .live_ids()
+            .await
+            .contains(&provider_session_id.to_owned())
             && !self
                 .opencode
                 .live_ids()
@@ -3274,7 +3278,6 @@ impl Providers {
             }
         }
     }
-
 
     /// The `provider-session.detach` effect. A Claude or ACP session serves one thread, so
     /// detaching releases its process; a thread detached from Codex's shared app-server is
