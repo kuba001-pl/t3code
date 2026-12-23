@@ -338,10 +338,12 @@ impl Contexts {
         if self.is_closing() {
             return Err(closed());
         }
-        let context = self.create(key).await?;
+        let (context, own_browser) = self.create(key).await?;
         let (this, ending, own) = (self.clone(), context.clone(), key.clone());
         tokio::spawn(async move {
             ending.closed().await;
+            // A context does not keep its browser running; a profile's browser lives as long as it.
+            drop(own_browser);
             this.forget(&own, id);
             (this.options.closed)(&ending);
         });
@@ -355,14 +357,18 @@ impl Contexts {
         Ok(context)
     }
 
-    async fn create(self: &Arc<Self>, (profile, isolation): &Key) -> Result<Arc<Context>> {
+    /// The context, and the browser that belongs to it alone.
+    async fn create(
+        self: &Arc<Self>,
+        (profile, isolation): &Key,
+    ) -> Result<(Arc<Context>, Option<Arc<Browser>>)> {
         let options = ContextOptions {
             viewport: Some(VIEWPORT),
             scale: RENDER_SCALE,
             fonts: false,
         };
         if isolation.is_some() || profile == INCOGNITO {
-            return self.shared_context(options).await;
+            return Ok((self.shared_context(options).await?, None));
         }
         let folder = self.folder(profile);
         tokio::fs::create_dir_all(&folder)
@@ -370,7 +376,8 @@ impl Contexts {
             .map_err(|error| Failure::Other(error.to_string()))?;
         let launch = self.launch_options(Some(folder)).await?;
         let launched = Browser::launch_persistent(&launch, options).await;
-        Ok(self.diagnosed(&launch, launched).await?.1)
+        let (browser, context) = self.diagnosed(&launch, launched).await?;
+        Ok((context, Some(browser)))
     }
 
     pub fn folder(&self, profile: &str) -> PathBuf {

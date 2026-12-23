@@ -49,6 +49,16 @@ const SNAPSHOT_KEYS: [&str; 15] = [
     "openerTabId",
 ];
 
+const EVENT_KEYS: [&str; 7] = [
+    "threadId",
+    "tabId",
+    "createdAt",
+    "serverEpoch",
+    "revision",
+    "type",
+    "snapshot",
+];
+
 /// Puts an object's `keys` first and in this order, as a struct schema encodes them.
 pub(crate) fn in_schema_order(value: &mut Value, keys: &[&str]) {
     let Some(fields) = value.as_object_mut() else {
@@ -118,6 +128,7 @@ impl State {
         self.revision += 1;
         event["revision"] = json!(self.revision);
         event["serverEpoch"] = json!(epoch);
+        in_schema_order(&mut event, &EVENT_KEYS);
         self.listeners
             .retain(|listener| listener.send(event.clone()).is_ok());
     }

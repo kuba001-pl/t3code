@@ -14,7 +14,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
-use axum::routing::get;
+use axum::routing::any;
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -50,19 +50,29 @@ type Params = HashMap<String, String>;
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
-        .route("/api/preview-stream/ws", get(watch))
-        .route("/api/preview-stream/download", get(download))
+        .route("/api/preview-stream", any(no_route).get(not_found))
+        .route("/api/preview-stream/ws", any(no_route).get(watch))
+        .route("/api/preview-stream/download", any(no_route).get(download))
         .route(
             "/api/preview-stream/upload",
-            get(|| async { (StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed") })
+            any(no_route)
+                .get(|| async { plain(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed") })
                 .post(upload)
                 .layer(axum::extract::DefaultBodyLimit::disable()),
         )
-        .route("/api/preview-stream/{*rest}", get(not_found))
+        .route("/api/preview-stream/{*rest}", any(no_route).get(not_found))
+}
+
+fn plain(status: StatusCode, text: &'static str) -> Response {
+    (status, [(header::CONTENT_TYPE, "text/plain")], text).into_response()
 }
 
 async fn not_found() -> Response {
-    (StatusCode::NOT_FOUND, "Not Found").into_response()
+    plain(StatusCode::NOT_FOUND, "Not Found")
+}
+
+async fn no_route() -> StatusCode {
+    StatusCode::NOT_FOUND
 }
 
 fn whole(value: Option<f64>, fallback: u32, max: u32) -> u32 {
@@ -169,7 +179,7 @@ async fn watch(
                     "t3-server: server preview browser failed to start: {}",
                     other.message()
                 );
-                return (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable").into_response();
+                return plain(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable");
             }
         },
         _ => return StatusCode::NO_CONTENT.into_response(),
@@ -566,11 +576,10 @@ async fn upload(
     if answered {
         StatusCode::NO_CONTENT.into_response()
     } else {
-        (
+        plain(
             StatusCode::CONFLICT,
             "The page's file picker is no longer open.",
         )
-            .into_response()
     }
 }
 
