@@ -1,0 +1,354 @@
+//! `SettingInheritance`: the mark beside a machine setting's title, orange while the machines in
+//! scope differ, and the popover that says where each machine's value comes from.
+
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, deferred, div, px,
+};
+use serde_json::Value;
+use t3_client::t3_protocol::shell::ServerKey;
+
+use super::{SettingsView, store, widgets};
+use crate::theme::Theme;
+use crate::ui::{Tipped, icon, popup};
+
+/// The row a mark waits for the pointer on.
+pub const ROW_GROUP: &str = "settings-row";
+
+/// `formatValue`.
+fn shown(key: &str, value: &Value) -> String {
+    let word = |text: &str| text.to_owned();
+    match value {
+        Value::Null => word(match key {
+            "pullRequestMergeMethod" => "Last selected",
+            "sidebarAutoSettleAfterDays" => "Never",
+            "defaultModelSelection" => "Automatic",
+            "sourceControlWriterModelSelection" => "Text generation model",
+            "reviewGuideModelSelection" => "Source control writer model",
+            "defaultThreadEnvMode" | "worktreeSubmodules" => "Inherit",
+            _ => "Not set",
+        }),
+        Value::Bool(on) => word(if *on { "On" } else { "Off" }),
+        Value::Number(count) if key == "sidebarAutoSettleAfterDays" => match count.as_u64() {
+            Some(1) => word("1 day"),
+            _ => format!("{count} days"),
+        },
+        Value::Number(count) => count.to_string(),
+        Value::String(text) => match (key, text.as_str()) {
+            (_, "") => word("Empty"),
+            ("defaultThreadEnvMode", "local") => word("Current checkout"),
+            ("defaultThreadEnvMode", "worktree") => word("New worktree"),
+            ("worktreeSubmodules", "recursive") => word("Recursive"),
+            ("worktreeSubmodules", "top-level") => word("Top level only"),
+            ("worktreeSubmodules", "none") => word("Skip"),
+            ("pullRequestMergeMethod", "merge") => word("Merge"),
+            ("pullRequestMergeMethod", "squash") => word("Squash and merge"),
+            ("pullRequestMergeMethod", "rebase") => word("Rebase and merge"),
+            ("pullRequestMergeMethod", "fast-forward") => word("Fast-forward merge"),
+            _ => text.clone(),
+        },
+        Value::Array(items) => match items.len() {
+            1 => word("1 item"),
+            count => format!("{count} items"),
+        },
+        Value::Object(fields) => {
+            let text = |name: &str| fields.get(name).and_then(Value::as_str);
+            match (key, text("profile"), text("model"), text("mode")) {
+                ("backgroundActivity", Some(profile), ..) => word(match profile {
+                    "balanced" => "Balanced",
+                    "performance" => "Performance",
+                    "battery-saver" => "Battery saver",
+                    "custom" => "Advanced",
+                    other => other,
+                }),
+                (_, _, Some(model), _) => word(model),
+                (_, _, _, Some(mode)) => word(match (key, mode) {
+                    ("worktreeCleanup" | "agentFeedback", "off") => "Off",
+                    ("worktreeCleanup", _) => "Custom",
+                    ("agentFeedback", "on-request") => "When I ask",
+                    ("agentFeedback", "auto") => "Automatic",
+                    ("sourceControlWritingStyle", "repo_conventions") => "Repository conventions",
+                    ("sourceControlWritingStyle", "conventional_commits") => "Conventional Commits",
+                    ("sourceControlWritingStyle", "custom") => "Custom instructions",
+                    (_, other) => other,
+                }),
+                _ => word("Custom"),
+            }
+        }
+    }
+}
+
+impl SettingsView {
+    /// A machine's own value for a setting, or the default while it has none.
+    pub(super) fn value_on(&self, machine: ServerKey, key: &str, cx: &gpui_kit::App) -> Value {
+        match &self.host.read(cx).machine(machine).server_settings[key] {
+            Value::Null => store::default_of(key),
+            value => value.clone(),
+        }
+    }
+
+    /// The mark, for a setting the machines keep. One set right here explains nothing new, so it
+    /// waits for the pointer.
+    pub fn value_source(
+        &self,
+        id: &str,
+        key: &str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let targets = self.targets(cx);
+        if store::is_client_key(key) || targets.is_empty() {
+            return None;
+        }
+        let default = store::default_of(key);
+        let mixed = self.mixed(key, cx);
+        let customized = targets
+            .iter()
+            .any(|target| self.value_on(*target, key, cx) != default);
+        let summary = if mixed {
+            "Mixed across selected environments"
+        } else if customized {
+            "Set on the environment"
+        } else {
+            "Built-in default"
+        };
+        let menu = SharedString::from(format!("{id}-source"));
+        let open = self.open_menu.as_ref() == Some(&menu);
+        let ink = if mixed {
+            theme.warning
+        } else {
+            theme.muted_foreground
+        };
+        let hover = theme.accent;
+        let mark = div()
+            .id(menu.clone())
+            .flex()
+            .size(px(20.))
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(open, |mark| mark.bg(hover))
+            .hover(move |style| style.bg(hover))
+            .child(icon("layers", px(12.), ink))
+            .when(!open, |mark| mark.tip(summary))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_menu(menu.clone(), cx);
+            }));
+        let sources = open.then(|| {
+            deferred(
+                div().absolute().top(px(24.)).left_0().child(
+                    popup(theme)
+                        .id(SharedString::from(format!("{id}-sources")))
+                        .occlude()
+                        .w(px(320.))
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.open_menu = None;
+                            cx.notify();
+                        }))
+                        .children(self.sources(id, key, targets, theme, cx)),
+                ),
+            )
+            .with_priority(1)
+        });
+        Some(
+            div()
+                .relative()
+                .flex_none()
+                .when(!mixed && !open, |mark| {
+                    mark.opacity(0.)
+                        .group_hover(ROW_GROUP, |style| style.opacity(1.))
+                })
+                .child(mark)
+                .children(sources)
+                .into_any_element(),
+        )
+    }
+
+    /// The machines by the value they have, the one the page reads from first.
+    fn sources(
+        &self,
+        id: &str,
+        key: &str,
+        mut targets: Vec<ServerKey>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let first = self.session.read(cx).key;
+        targets.sort_by_key(|target| *target != first);
+        let several = targets.len() > 1;
+        let mut groups: Vec<(Value, Vec<ServerKey>)> = Vec::new();
+        for target in targets {
+            let value = self.value_on(target, key, cx);
+            match groups.iter_mut().find(|(known, _)| *known == value) {
+                Some((_, members)) => members.push(target),
+                None => groups.push((value, vec![target])),
+            }
+        }
+        let default = store::default_of(key);
+        let muted = theme.muted_foreground;
+        let folds = groups.len() > 1;
+        let divider = widgets::fade(theme.border, 0.6);
+        let machines = |members: &[ServerKey], size: f32, cx: &Context<Self>| {
+            let host = self.host.read(cx);
+            let lines = members.iter().map(|member| {
+                let machine = host.machine(*member);
+                div()
+                    .flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(size / 3.))
+                    .child(icon(machine.icon(), px(size), muted))
+                    .child(div().truncate().child(host.distinct_label(machine)))
+            });
+            lines.collect::<Vec<_>>()
+        };
+        let sections = groups
+            .into_iter()
+            .enumerate()
+            .map(|(index, (value, members))| {
+                let set = value != default;
+                let layers = || {
+                    let own = if set {
+                        shown(key, &value)
+                    } else {
+                        "Inherits".to_owned()
+                    };
+                    div()
+                        .child(layer("Environment", own, set, set, theme))
+                        .child(layer("Default", shown(key, &default), !set, true, theme))
+                };
+                let section = div().px_3().py(px(10.)).when(index > 0, |section| {
+                    section.border_t_1().border_color(divider)
+                });
+                if !several {
+                    let name = machines(&members, 14., cx).into_iter().map(|name| {
+                        name.pb(px(6.))
+                            .text_xs()
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(muted)
+                    });
+                    return section.children(name).child(layers());
+                }
+                if !folds {
+                    return section.child(layers()).child(
+                        div()
+                            .px_2()
+                            .pt(px(6.))
+                            .text_xs()
+                            .line_height(px(16.))
+                            .text_color(muted)
+                            .child("Same on all machines"),
+                    );
+                }
+                let fold = format!("{id}-source-{index}");
+                let unfolded = self.unfolded.contains(&fold);
+                let hover = theme.accent;
+                let trigger = div()
+                    .id(SharedString::from(fold.clone()))
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&fold, cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .line_height(px(20.))
+                                    .text_color(theme.foreground)
+                                    .child(shown(key, &value)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(16.))
+                                    .text_color(muted)
+                                    .child(if set { "Environment" } else { "Default" }),
+                            )
+                            .child(icon(
+                                if unfolded {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                },
+                                px(12.),
+                                muted,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .text_xs()
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(muted)
+                            .children(machines(&members, 12., cx)),
+                    );
+                section
+                    .child(trigger)
+                    .when(unfolded, |section| section.child(layers().pt(px(6.))))
+            });
+        sections.map(IntoElement::into_any_element).collect()
+    }
+}
+
+/// One place a value can come from; `wins` marks the one it does.
+fn layer(name: &'static str, value: String, wins: bool, set: bool, theme: &Theme) -> AnyElement {
+    let muted = theme.muted_foreground;
+    let ink = match (wins, set) {
+        (true, _) => theme.foreground,
+        (_, true) => muted,
+        _ => widgets::fade(muted, 0.6),
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .px_2()
+        .py_1()
+        .rounded(px(6.))
+        .text_sm()
+        .line_height(px(20.))
+        .when(wins, |row| row.bg(widgets::fade(theme.foreground, 0.06)))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(if wins { theme.foreground } else { muted })
+                .when(wins, |name| name.font_weight(FontWeight::MEDIUM))
+                .child(name),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .text_color(ink)
+                .child(div().max_w(px(128.)).truncate().child(value))
+                .child(div().size(px(14.)).when(wins, |mark| {
+                    mark.child(icon("check", px(14.), theme.primary))
+                })),
+        )
+        .into_any_element()
+}

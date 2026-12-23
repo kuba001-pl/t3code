@@ -400,6 +400,24 @@ pub fn apply_restore_defaults(cx: &mut App) {
     crate::set_appearance_mode(crate::theme::AppearanceMode::System, cx);
 }
 
+/// The settings whose rows have no `resetAction`.
+const WITHOUT_RESET: [&str; 14] = [
+    "enableDeviceSupport",
+    "enableAgentDeviceAccess",
+    "threadGroupsEnabled",
+    "guestSharingEnabled",
+    "workflowsEnabled",
+    "backgroundCompactionEnabled",
+    "mcpGatewayEnabled",
+    "simlockDeviceHostsEnabled",
+    "autoResumeLimitedThreads",
+    "snoozeLimitedThreads",
+    "sidebarAutoSettleKeepPullRequests",
+    "reviewGuidesEnabled",
+    "reviewGuideModelSelection",
+    "sourceControlWriterModelSelection",
+];
+
 impl SettingsView {
     /// `serverConfig.environment.capabilities[name] === true`.
     pub fn capability(&self, name: &str, cx: &App) -> bool {
@@ -552,7 +570,8 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// The reset button a row shows while its value differs from the default.
+    /// What a setting's row shows after its title: the reset button while its value differs from
+    /// the default, and where a machine's value comes from.
     pub fn reset_for(
         &self,
         id: &str,
@@ -561,14 +580,20 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let default = store::default_of(key);
-        (self.mixed(key, cx) || self.value(key, cx) != default).then(|| {
+        let resets = !WITHOUT_RESET.contains(&key)
+            && (self.mixed(key, cx) || self.value(key, cx) != default);
+        let reset = resets.then(|| {
             widgets::reset_button(SharedString::from(format!("{id}-reset")), theme)
                 .tip("Reset to default")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.update(vec![(key, default.clone())], cx);
                 }))
-                .into_any_element()
+        });
+        let source = self.value_source(id, key, theme, cx);
+        (reset.is_some() || source.is_some()).then(|| {
+            let marks = div().flex().gap(px(6.));
+            marks.children(reset).children(source).into_any_element()
         })
     }
 
@@ -576,7 +601,7 @@ impl SettingsView {
     pub fn switch_row(
         &self,
         id: &str,
-        description: &str,
+        description: impl IntoElement,
         key: &'static str,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -595,7 +620,7 @@ impl SettingsView {
             self.switch(id, checked, toggle, theme, cx)
         };
         Row::new(super::title(id))
-            .description(description.to_owned())
+            .description_element(description)
             .reset(self.reset_for(id, key, theme, cx))
             .control(control)
             .render(theme)

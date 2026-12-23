@@ -7,6 +7,7 @@ pub use pages::color_picker::{hex_to_hsv, hsv_to_hex};
 pub use pages::diagnostics::{bytes as bytes_text, tracked};
 pub use pages::scheduled_automation;
 pub mod store;
+mod value_source;
 pub mod widgets;
 
 use std::cell::RefCell;
@@ -754,13 +755,8 @@ impl SettingsView {
         if store::is_client_key(key) {
             return false;
         }
-        let host = self.host.read(cx);
-        let value = |machine: &ServerKey| match &host.machine(*machine).server_settings[key] {
-            Value::Null => store::default_of(key),
-            value => value.clone(),
-        };
         let targets = self.targets(cx);
-        let mut values = targets.iter().map(value);
+        let mut values = targets.iter().map(|target| self.value_on(*target, key, cx));
         let first = values.next();
         values.any(|value| Some(&value) != first.as_ref())
     }

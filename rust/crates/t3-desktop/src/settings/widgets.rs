@@ -225,6 +225,7 @@ impl Row {
         let stacked = self.stacked;
         let muted = theme.muted_foreground;
         div()
+            .group(super::value_source::ROW_GROUP)
             .flex()
             .flex_col()
             .px_4()
@@ -269,7 +270,8 @@ impl Row {
                                         div()
                                             .flex()
                                             .flex_none()
-                                            .size(px(20.))
+                                            .h(px(20.))
+                                            .min_w(px(20.))
                                             .items_center()
                                             .justify_center()
                                             .child(reset)
@@ -306,6 +308,21 @@ impl Row {
             .children(self.children)
             .into_any_element()
     }
+}
+
+/// A sentence with a link in it. Words are laid out one by one, so the link wraps with them.
+pub fn with_link(before: &str, link: impl IntoElement, after: &str) -> Div {
+    let words = |text: &str| -> Vec<_> {
+        text.split_inclusive(' ')
+            .map(|word| SharedString::from(word.replace(' ', "\u{a0}")))
+            .collect()
+    };
+    div()
+        .flex()
+        .flex_wrap()
+        .children(words(before))
+        .child(link)
+        .children(words(after))
 }
 
 /// `Switch`: a 30x18 pill, 2px inset, 14px thumb; `bg-input` off, `bg-primary` on.
