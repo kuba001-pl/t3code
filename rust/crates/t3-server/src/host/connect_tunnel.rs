@@ -159,7 +159,7 @@ pub async fn hostname() -> Option<String> {
         }
         active.metrics.clone()?
     };
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .timeout(METRICS_REQUEST_TIMEOUT)
         .no_proxy()
         .build()

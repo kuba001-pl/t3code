@@ -684,7 +684,7 @@ async fn still_allowed(state: &SharedState, thread_id: &str, upstream: &Server) 
 
 fn client() -> Option<reqwest::Client> {
     // A redirect would carry the token to an address nobody configured.
-    reqwest::Client::builder()
+    crate::http_client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()

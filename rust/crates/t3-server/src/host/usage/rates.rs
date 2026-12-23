@@ -102,7 +102,7 @@ impl Rates {
     }
 
     async fn fetch(url: &str, accept: &str) -> Option<(Value, RateTable)> {
-        let client = reqwest::Client::builder()
+        let client = crate::http_client::builder()
             .timeout(Duration::from_secs(10))
             .user_agent("t3-code")
             .build()

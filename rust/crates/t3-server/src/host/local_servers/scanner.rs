@@ -110,7 +110,7 @@ impl Scanner {
             }),
             next_listener: AtomicU64::new(0),
             listener_discovery: std::env::var(PORT_DISCOVERY_ENV).as_deref() != Ok("0"),
-            http: reqwest::Client::builder()
+            http: crate::http_client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(WEB_PROBE_TIMEOUT)
                 .build()
