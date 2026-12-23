@@ -186,7 +186,7 @@ fn reclaim(config: &ServerConfig, status: &Status) -> Outcome {
     let done = service_of(config, &host).with_stopped(|| {
         let _lock = lock_home(config)?;
         offline::compact(&database, |step| {
-            println!("  [{}] {step}", elapsed(started))
+            println!("  [{}] {step}", elapsed(started));
         })
         .map_err(|error| repair_failure(&error, "DatabaseCompactError"))
     })?;

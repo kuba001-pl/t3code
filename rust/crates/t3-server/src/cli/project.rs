@@ -108,13 +108,14 @@ fn text<'a>(project: &'a Value, key: &str) -> &'a str {
 
 /// `normalizeWorkspaceRootForProjectCommand`: roots are stored trimmed, but a relative argument
 /// keeps its leading space inside the absolute path.
-fn normalize_root(argument: &str) -> Result<String, paths::RootError> {
+fn normalize_root(argument: &str) -> Result<String, Box<paths::RootError>> {
     if argument != argument.trim_start()
         && !paths::is_absolute(&paths::expand_home(argument.trim()))
     {
-        return paths::normalize_workspace_root(&paths::resolve(&[argument.trim_end()]), false);
+        return paths::normalize_workspace_root(&paths::resolve(&[argument.trim_end()]), false)
+            .map_err(Box::new);
     }
-    paths::normalize_workspace_root(argument.trim(), false)
+    paths::normalize_workspace_root(argument.trim(), false).map_err(Box::new)
 }
 
 fn find_by_root<'a>(projects: &'a [Value], root: &str) -> Option<&'a Value> {

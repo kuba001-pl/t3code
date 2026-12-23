@@ -369,7 +369,7 @@ fn unit_directory(paths: &[&str]) -> Option<String> {
 }
 
 pub enum Restarted {
-    Restarted,
+    Done,
     Queued,
     Skipped,
 }
@@ -863,7 +863,7 @@ WantedBy=default.target
             let _ = self.run_steps(&self.start_steps());
         })?;
         let _ = std::fs::remove_file(self.runtime_file(RESTART_PENDING_FILE));
-        Ok(Restarted::Restarted)
+        Ok(Restarted::Done)
     }
 
     /// Runs `operation` with this home's service stopped, then starts it again if it was enabled

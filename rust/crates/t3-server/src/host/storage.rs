@@ -223,11 +223,4 @@ mod tests {
         // A clock set back never delays it past one interval.
         assert_eq!(delay(Some("999999999999"), 0), 6 * 60 * 60);
     }
-
-    #[test]
-    fn shell_words_quote_like_the_cli_hint() {
-        assert_eq!(shell_word("/home/u/.t3"), "/home/u/.t3");
-        assert_eq!(shell_word("/tmp/a b"), "'/tmp/a b'");
-        assert_eq!(shell_word("it's"), "'it'\"'\"'s'");
-    }
 }

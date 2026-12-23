@@ -381,10 +381,7 @@ impl Parsed {
                     .chain(flag.negation.as_deref())
                     .chain(flag.aliases.iter().map(|alias| &**alias))
             });
-        let near: Vec<String> = suggest(name, known)
-            .into_iter()
-            .map(|name| dashed(name))
-            .collect();
+        let near: Vec<String> = suggest(name, known).into_iter().map(dashed).collect();
         let shown = format!("{}{name}", if long { "--" } else { "-" });
         CliError::unrecognized(&shown, &self.names(), &near)
     }

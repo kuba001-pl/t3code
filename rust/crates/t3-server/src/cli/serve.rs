@@ -140,12 +140,12 @@ pub fn run_worker(args: &[String]) -> Option<i32> {
         "acp-mcp-bridge" => super::wait(async {
             crate::provider::mcp_bridge::run_stdio_bridge()
                 .await
-                .map_err(|error| bridge(error.to_string()))
+                .map_err(bridge)
         }),
         "acp-mcp-call" => super::wait(async {
             let result = crate::provider::mcp_bridge::run_call(args)
                 .await
-                .map_err(|error| bridge(error.to_string()))?;
+                .map_err(bridge)?;
             println!("{result}");
             Ok(())
         }),
@@ -212,8 +212,8 @@ fn mcp_token(args: &[String]) -> Outcome {
             other => return Err(unknown(other)),
         }
     }
-    let token = crate::mcp::token::run_with(base_dir, label, thread, options)
-        .map_err(|error| Failure::User(error.to_string()))?;
+    let token =
+        crate::mcp::token::run_with(base_dir, label, thread, options).map_err(Failure::User)?;
     println!("{token}");
     Ok(())
 }

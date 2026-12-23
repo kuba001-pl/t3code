@@ -93,7 +93,7 @@ fn interface_addresses() -> Vec<(String, IpAddr)> {
             continue;
         };
         let address = if let Some(v4) = address.as_sockaddr_in() {
-            IpAddr::V4(v4.ip().into())
+            IpAddr::V4(v4.ip())
         } else if let Some(v6) = address.as_sockaddr_in6() {
             IpAddr::V6(v6.ip())
         } else {

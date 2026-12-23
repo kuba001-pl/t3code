@@ -2,7 +2,7 @@
 
 use gpui_kit::{Hsla, IntoElement, Styled, px};
 
-pub use t3_protocol::qr::{Ecc, QrCode, encode_text};
+pub use t3_client::t3_protocol::qr::{Ecc, QrCode, encode_text};
 
 /// `QRCodeSvg`: the code at `size` px with `margin` light modules, dark runs in `color` (the
 /// light modules are the caller's background).

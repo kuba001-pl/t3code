@@ -193,7 +193,7 @@ fn set_up(args: &Args, service: &Service, config: &ServerConfig) -> Outcome {
                 }
             })?;
             match outcome {
-                Restarted::Restarted => {}
+                Restarted::Done => {}
                 Restarted::Queued => {
                     println!("Restart queued. This session will disconnect.");
                 }

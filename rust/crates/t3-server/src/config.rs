@@ -2,6 +2,7 @@
 //! and `apps/server/src/config.ts`. Only the knobs the current slices use are honoured.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::observability::Observability;
 
@@ -37,7 +38,7 @@ pub struct ServerConfig {
     pub dev_url: Option<String>,
     pub dev_allowed_origins: Vec<String>,
     pub cwd: PathBuf,
-    pub observability: Observability,
+    pub observability: Arc<Observability>,
     pub startup: StartupPresentation,
     pub no_browser: bool,
     /// Whether startup opens a project for `cwd`.
@@ -226,7 +227,7 @@ impl ServerConfig {
             dev_url,
             dev_allowed_origins,
             cwd,
-            observability,
+            observability: observability.into(),
             startup: flags.startup,
             no_browser: headless
                 || flags
@@ -283,7 +284,7 @@ impl ServerConfig {
             dev_url: None,
             dev_allowed_origins: Vec::new(),
             cwd: base_dir.to_path_buf(),
-            observability,
+            observability: observability.into(),
             startup: StartupPresentation::Headless,
             no_browser: true,
             auto_bootstrap_project: false,

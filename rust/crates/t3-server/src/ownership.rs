@@ -127,7 +127,8 @@ impl Ownership {
         }
         state.insert("startedAt".into(), json!(crate::time::now_iso()));
         state.insert("serverVersion".into(), json!(crate::server_version()));
-        let policy = crate::host::managed_policy::current().map(|policy| policy.loaded());
+        let policy =
+            crate::host::managed_policy::current().map(crate::host::managed_policy::Policy::loaded);
         state.insert("managedPolicy".into(), json!(policy));
         state.insert("ownerId".into(), json!(self.owner_id));
         let text = format!("{}\n", Value::Object(state));

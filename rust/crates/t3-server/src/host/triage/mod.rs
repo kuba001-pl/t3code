@@ -20,7 +20,7 @@ use crate::workspace::wire::io_defect;
 pub async fn prepare(state: &SharedState, payload: &Value) -> Result<Value, Value> {
     let config = &state.config;
     let version = crate::server_version();
-    let source_clone = source::start_source_clone(&config.base_dir, &version).await;
+    let source_clone = source::start_source_clone(&config.base_dir, version).await;
     let client = describe_client(payload.get("client").unwrap_or(&Value::Null));
     let server = format!(
         "running (pid {}, version {version}); this session runs inside it",

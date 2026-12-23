@@ -363,7 +363,9 @@ impl Message {
 fn hex_bytes(hex: &str) -> Vec<u8> {
     let characters: Vec<char> = hex.chars().collect();
     characters
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let digit = |c: char| c.to_digit(16).map(|digit| digit as u8);
             match (digit(pair[0]), digit(pair[1])) {

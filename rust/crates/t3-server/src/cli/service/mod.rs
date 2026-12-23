@@ -161,7 +161,7 @@ fn restart(args: &Args, host: &Host) -> Outcome {
         println!(
             "{}",
             match service.restart()? {
-                Restarted::Restarted => format!("Restarted the T3 Code service{on_version}."),
+                Restarted::Done => format!("Restarted the T3 Code service{on_version}."),
                 Restarted::Queued => format!(
                     "Queued a restart of the T3 Code service{on_version}. This session runs inside the service and disconnects when it goes down.\nLogs: {}",
                     status.log_path
