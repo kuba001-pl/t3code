@@ -1387,9 +1387,10 @@ async fn run_setup_script(state: &SharedState, input: &Input<'_>, worktree: &str
     let Some(script) = crate::orchestration::setup_script::setup_script(&resolved) else {
         return;
     };
-    if let Err(detail) =
-        crate::orchestration::setup_script::start(thread_id, input.cwd, worktree, &script, None)
-            .await
+    if let Err(detail) = crate::orchestration::setup_script::start(
+        thread_id, input.cwd, worktree, &script, None, None,
+    )
+    .await
     {
         eprintln!(
             "GitManager.preparePullRequestThread setup script failed in {worktree}: {detail}"

@@ -1060,6 +1060,10 @@ impl Orchestrator {
             worktree_path,
             &script,
             observe,
+            Some(setup_script::Gate {
+                engine: self.engine.clone(),
+                asker: inputs.asker.clone(),
+            }),
         )
         .await
         .map_err(|detail| Failure::Step("run-setup-script", detail))?;

@@ -820,6 +820,7 @@ async fn run_setup(engine: &Engine, thread_id: &str, owed: &Recreated) -> Result
         &owed.worktree_path,
         &script,
         Some(observe),
+        None,
     )
     .await?;
     if started.run_async {
