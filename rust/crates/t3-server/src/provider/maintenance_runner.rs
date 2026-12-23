@@ -763,6 +763,7 @@ async fn run_update(
     running("Verifying the installed version");
     let verified_caps = capabilities_for(providers, instance_id, provider, true).await;
     maintenance::invalidate(&verified_caps);
+    providers.status.reload_catalog().await;
     for (id, _, enabled) in instances_of(providers, provider) {
         if enabled || id == instance_id {
             let caps = capabilities_for(providers, &id, provider, true).await;

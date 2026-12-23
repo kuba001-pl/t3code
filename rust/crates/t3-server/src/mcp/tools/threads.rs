@@ -1084,10 +1084,11 @@ pub async fn workflow_stop(state: &SharedState, caller: &Caller, args: &Value) -
     match stop_workflow(&state.orchestrator, &thread_id, subagent_id).await {
         Ok(()) => ok(json!({})),
         Err(error) => Err(failure(
-            if error == StopWorkflowError::Unavailable {
-                "orchestration_error"
-            } else {
-                "invalid_request"
+            match error {
+                StopWorkflowError::Unavailable | StopWorkflowError::StopFailed => {
+                    "orchestration_error"
+                }
+                _ => "invalid_request",
             },
             error.message(),
         )),

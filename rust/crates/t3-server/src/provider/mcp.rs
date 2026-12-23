@@ -123,6 +123,8 @@ pub struct McpSessions {
     host: OnceLock<McpHost>,
     /// Labs MCP gateway routes (`McpGateway`).
     pub gateway: crate::host::mcp_relay::Gateway,
+    /// What T3's own tools asked and wait on (`recordApprovalRequest`).
+    pub approvals: crate::mcp::client_input::ApprovalRequests,
     /// The credential each thread's agents are given (`McpProviderSessions.read`).
     threads: Mutex<HashMap<String, McpProviderSessionConfig>>,
     /// Live processes holding a thread's credential: `(holder, credential id)`.
@@ -283,6 +285,29 @@ impl McpSessions {
             host.registry.touch(thread_id);
         }
     }
+}
+
+/// `mcpSignInNoticeDismissed`: the user turned the notice off, or the agent's own server of that
+/// name, which leaves a server T3 gives agents alone.
+pub(crate) fn sign_in_notice_dismissed(settings: &Map<String, Value>, server: &str) -> bool {
+    let lists = |key: &str| {
+        settings
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().any(|name| name == server))
+    };
+    let from_t3 = || {
+        settings
+            .get("mcpServers")
+            .is_some_and(|servers| servers.get(server).is_some())
+            || settings
+                .get("projectSettingsOverrides")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(Map::values)
+                .any(|project| !project["mcpServers"][server]["transport"].is_null())
+    };
+    lists("dismissedMcpSignIns") || (lists("disabledAgentMcpServers") && !from_t3())
 }
 
 #[cfg(test)]

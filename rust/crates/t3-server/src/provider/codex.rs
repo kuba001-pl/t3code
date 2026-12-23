@@ -4,29 +4,31 @@
 //! Codex turn (`turn/start`, `turn/interrupt`). Launch and request parameters follow
 //! `CodexAdapterV2.ts` and `CodexProvider.ts` as recorded from the TS server against Codex 0.174.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use regex::Regex;
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
-use super::acp::{AcpClient, Inbound, Spawn};
+use super::acp::{AcpClient, Inbound};
 use super::codex_adapter::{self, CodexContext, CodexTurn, Pending};
+use super::codex_goals::Goals;
+use super::codex_items::{APP_READ, drop_app};
+use super::codex_session::asking_thread;
+use super::codex_start::codex_input;
 use super::codex_subagents::{Parent, Registry, Tag};
 use super::mcp::McpLease;
 use super::{
-    Event, ProviderError, Providers, RunStartContext, Writer, begin_run, canonical_session,
-    checkpoint_effects, failed, finalize, instance_entry, lock, run_settled, session_events,
-    superseded, superseded_events,
+    Event, ProviderError, Providers, canonical_session, failed, instance_entry, lock,
+    session_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
+use crate::mcp::client_input::ApprovalRequests;
 use crate::mcp::sessions::McpProviderSessionConfig;
 use crate::orchestration::str_field;
-use crate::server_config::read_settings;
 use crate::time::now_iso;
 
 /// The client name Codex records as the originator (`CODEX_CLIENT_NAME`).
@@ -34,16 +36,15 @@ pub const CLIENT_NAME: &str = "T3 Code";
 /// The T3 Code version the TS server reports in `clientInfo`.
 pub const CLIENT_VERSION: &str = "0.1.15";
 
-/// `CodexProviderCapabilitiesV2`, reduced to what this port implements: subagent threads cannot
-/// be forked yet.
+/// `CodexProviderCapabilitiesV2`.
 pub fn capabilities() -> Value {
     json!({
         "sessions": {"supportsMultipleProviderThreadsPerSession": true, "supportsModelSwitchInSession": true,
             "supportsProviderSwitchingViaHandoff": true, "supportsRuntimeModeSwitchInSession": true,
             "pendingRequestsSurviveRestart": false},
-        "threads": {"canCreateEmptyThread": true, "canReadThreadSnapshot": false, "canRollbackThread": true,
+        "threads": {"canCreateEmptyThread": true, "canReadThreadSnapshot": true, "canRollbackThread": true,
             "canForkThread": true, "canForkFromTurn": true, "canForkWhileSourceRunning": true,
-            "canForkFromSubagentThread": false, "exposesNativeThreadId": true},
+            "canForkFromSubagentThread": true, "exposesNativeThreadId": true},
         "turns": {"exposesNativeTurnId": true, "emitsTurnStarted": true, "emitsTurnCompleted": true,
             "supportsInterrupt": true, "supportsNativeResume": true, "supportsActiveSteering": true,
             "activeSteeringDuringCompaction": true, "supportsSteeringByInterruptRestart": true,
@@ -51,7 +52,7 @@ pub fn capabilities() -> Value {
         "streaming": {"streamsAssistantText": true, "streamsReasoning": true, "streamsToolOutput": true,
             "streamsPlanText": true, "emitsMessageCompleted": true},
         "tools": {"exposesToolItemIds": true, "emitsToolStarted": true, "emitsToolCompleted": true,
-            "emitsToolOutput": true, "supportsMcpTools": true, "supportsDynamicToolCallbacks": false},
+            "emitsToolOutput": true, "supportsMcpTools": true, "supportsDynamicToolCallbacks": true},
         "approvals": {"supportsCommandApproval": true, "supportsFileReadApproval": true,
             "supportsFileChangeApproval": true, "supportsApplyPatchApproval": true,
             "approvalsHaveNativeRequestIds": true, "approvalCallbacksAreLiveOnly": true,
@@ -60,14 +61,14 @@ pub fn capabilities() -> Value {
             "supportsStructuredQuestions": true, "planDeltasHaveItemIds": true},
         "subagents": {"supportsSubagents": true, "exposesSubagentThreadIds": true,
             "emitsSubagentLifecycle": true, "canWaitForSubagents": true, "canCloseSubagents": true,
-            "canForkSubagentThread": false},
+            "canForkSubagentThread": true},
         "context": {"acceptsSystemContext": true, "acceptsDeveloperContext": true,
             "acceptsSyntheticUserContext": true, "canGenerateSummaries": true,
             "canConsumeHandoffSummaries": true, "supportsDeltaHandoff": true,
             "supportsFullThreadHandoff": true, "maxRecommendedHandoffChars": null},
         "checkpointing": {"appCanCheckpointFilesystem": true, "supportsNestedCheckpointScopes": true,
             "providerCanRollbackConversation": true, "providerRollbackReturnsSnapshot": true,
-            "providerCanReadConversationSnapshot": false},
+            "providerCanReadConversationSnapshot": true},
         "identity": {"nativeThreadIds": "strong", "nativeTurnIds": "strong", "nativeItemIds": "strong",
             "nativeRequestIds": "strong"},
         "runtimePolicy": {"enforcement": "native"},
@@ -86,42 +87,6 @@ pub fn initialize_params(session: bool) -> Value {
         "capabilities": capabilities,
         "clientInfo": {"name": CLIENT_NAME, "title": CLIENT_NAME, "version": CLIENT_VERSION},
     })
-}
-
-/// How a Codex instance is launched (`makeCodexAppServerSpawnCommand`, `codexAppServerArgs`).
-pub struct Launch {
-    pub binary: String,
-    pub args: Vec<String>,
-    pub env: Vec<(String, String)>,
-}
-
-pub fn launch(instance: &Value) -> Launch {
-    let config = &instance["config"];
-    let binary = str_field(config, "binaryPath")
-        .filter(|path| !path.trim().is_empty())
-        .unwrap_or("codex")
-        .to_owned();
-    let mut args = vec![
-        "app-server".to_owned(),
-        "-c".to_owned(),
-        "thread_unload_delay_secs=0".to_owned(),
-    ];
-    args.extend(
-        str_field(config, "launchArgs")
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_owned),
-    );
-    // Codex records the originator at spawn; the shared model cache depends on it.
-    let mut env = super::acp_flavor::instance_env(instance);
-    env.push((
-        "CODEX_INTERNAL_ORIGINATOR_OVERRIDE".to_owned(),
-        CLIENT_NAME.to_owned(),
-    ));
-    if let Some(home) = str_field(config, "homePath").filter(|path| !path.trim().is_empty()) {
-        env.push(("CODEX_HOME".to_owned(), expand_home(home)));
-    }
-    Launch { binary, args, env }
 }
 
 pub fn expand_home(path: &str) -> String {
@@ -229,75 +194,151 @@ fn t3_mcp_config(session: Option<&McpProviderSessionConfig>) -> Map<String, Valu
 }
 
 pub struct CodexSession {
-    client: Arc<AcpClient>,
-    provider_session_id: String,
-    payload: Mutex<Value>,
+    pub(super) client: Arc<AcpClient>,
+    pub(super) provider_session_id: String,
+    pub(super) payload: Mutex<Value>,
     /// Inbound traffic routed by native thread id.
-    routes: Mutex<HashMap<String, mpsc::UnboundedSender<Inbound>>>,
+    pub(super) routes: Mutex<HashMap<String, mpsc::UnboundedSender<Inbound>>>,
     /// Requests from subagent turns that outlived their root turn, by runtime request id, with
     /// the child turn that asked.
-    late_pending: Mutex<HashMap<String, (Pending, String)>>,
+    pub(super) late_pending: Mutex<HashMap<String, (Pending, String)>>,
     /// App threads attached to this session, in attach order (`attachedThreadIds`).
-    bound: Mutex<Vec<String>>,
-    phase: Mutex<PhaseState>,
-    /// Native threads loaded in this app-server.
-    loaded: Mutex<HashSet<String>>,
+    pub(super) bound: Mutex<Vec<String>>,
+    pub(super) phase: Mutex<PhaseState>,
+    /// Native threads loaded in this app-server, with the config a later load cannot change.
+    pub(super) loaded: Mutex<HashMap<String, Loaded>>,
+    /// Threads being unloaded; each sender goes once Codex closed its thread (`threadClosings`).
+    pub(super) closing: Mutex<HashMap<String, watch::Sender<()>>>,
+    pub(super) goals: Goals,
+    /// The account's rate limits as Codex last reported them.
+    pub(super) limits: Mutex<Value>,
+    /// The usage-limit error each provider thread last showed, for a reset time that comes later.
+    pub(super) limited: Mutex<HashMap<String, Event>>,
+    pub(super) zone: jiff::tz::TimeZone,
+    /// What the person allowed for the session, by native thread and in one runtime mode.
+    pub(super) approvals: Mutex<HashMap<String, (String, HashSet<&'static str>)>>,
+    /// Commands a person is stopping; their end wakes nobody (`userStoppedCommandItemIds`).
+    pub(super) stopped_commands: Mutex<HashSet<String>>,
+    /// Puts T3's own notifications in line with what Codex sends.
+    pub(super) injected: mpsc::UnboundedSender<Inbound>,
     /// The title each native thread was last named (`appliedThreadNames`).
-    names: Mutex<HashMap<String, String>>,
-    turns: Mutex<HashMap<String, Arc<ActiveTurn>>>,
+    pub(super) names: Mutex<HashMap<String, String>>,
+    pub(super) turns: Mutex<HashMap<String, Arc<ActiveTurn>>>,
     /// Turns started per app thread; the idle detach only fires if none started since.
-    thread_turns: Mutex<HashMap<String, u64>>,
+    pub(super) thread_turns: Mutex<HashMap<String, u64>>,
     /// The MCP credential each attached thread's config carries, held while this app-server runs.
-    mcp: Mutex<HashMap<String, McpLease>>,
-    reported: Mutex<ReportedModels>,
+    pub(super) mcp: Mutex<HashMap<String, McpLease>>,
+    pub(super) reported: Mutex<ReportedModels>,
     /// Token usage state by native thread (`turnTokenUsageByThread`).
-    usage: Mutex<HashMap<String, codex_adapter::TurnTokenUsageState>>,
+    pub(super) usage: Mutex<HashMap<String, codex_adapter::TurnTokenUsageState>>,
     /// Native subagents of every thread on this app-server (`subagentThreads`).
-    subagents: Mutex<Registry>,
+    pub(super) subagents: Mutex<Registry>,
     /// The root native thread each native subagent thread reports through.
-    child_roots: Mutex<HashMap<String, String>>,
+    pub(super) child_roots: Mutex<HashMap<String, String>>,
     /// The last root turn per root native thread: subagent work that outlives it still reports
     /// through it (subagent contexts stay in `activeTurns` after their parent turn ends).
-    last_roots: Mutex<HashMap<String, LastRoot>>,
+    pub(super) last_roots: Mutex<HashMap<String, LastRoot>>,
     /// MCP servers that failed to start and no turn has shown yet, by native thread
     /// (`mcpStartupFailures`).
-    mcp_failures: Mutex<HashMap<String, Vec<McpStartupFailure>>>,
+    pub(super) mcp_failures: Mutex<HashMap<String, Vec<McpStartupFailure>>>,
     /// Completed root turns whose commands or persistent tools still run, by native turn
     /// (`settledTurns`).
-    settled_turns: Mutex<HashMap<String, SettledTurn>>,
-    last_activity: Mutex<tokio::time::Instant>,
+    pub(super) settled_turns: Mutex<HashMap<String, SettledTurn>>,
+    /// The `additionalContext` each native thread was last sent (`additionalContextByThread`).
+    pub(super) contexts: Mutex<HashMap<String, Value>>,
+    /// Native threads whose compaction dropped that context (`threadsAwaitingContextRestore`).
+    pub(super) compacted: Mutex<HashSet<String>>,
+    /// Codex keeps the context in the compacted history since 0.171.
+    pub(super) keeps_context: bool,
+    pub(super) last_activity: Mutex<tokio::time::Instant>,
 }
 
-struct SettledTurn {
-    native_thread_id: String,
-    turn: CodexTurn,
+impl CodexSession {
+    /// `restoreAdditionalContext`: older Codex drops T3's context when it compacts and resends it
+    /// only once it changes. It goes back after the turn: items added during one sample again.
+    fn restore_context(self: &Arc<Self>, method: &str, params: &Value) {
+        let Some(thread) = params["threadId"].as_str() else {
+            return;
+        };
+        if method == "item/completed" && params["item"]["type"] == "contextCompaction" {
+            lock(&self.compacted).insert(thread.to_owned());
+        }
+        if method != "turn/completed" || !lock(&self.compacted).remove(thread) || self.keeps_context
+        {
+            return;
+        }
+        let Some(context) = lock(&self.contexts).get(thread).cloned() else {
+            return;
+        };
+        let items: Vec<Value> = context
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(key, entry)| {
+                let (role, text) = if entry["kind"] == "untrusted" {
+                    ("user", external(key, &entry["value"]))
+                } else {
+                    let text = entry["value"].as_str().unwrap_or_default();
+                    ("developer", format!("<{key}>{text}</{key}>"))
+                };
+                json!({"type": "message", "role": role,
+                    "content": [{"type": "input_text", "text": text}]})
+            })
+            .collect();
+        let session = self.clone();
+        let params = json!({"threadId": thread, "items": items});
+        tokio::spawn(async move {
+            let restored = session.client.request("thread/inject_items", params);
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(10), restored).await,
+                Ok(Ok(_))
+            ) {
+                eprintln!("provider: codex context not restored after compaction");
+            }
+        });
+    }
+}
+
+/// How a native thread was loaded (`loadedConfig`).
+#[derive(Default)]
+pub(super) struct Loaded {
+    /// The user's MCP servers a load configured.
+    pub(super) servers: HashSet<String>,
+    pub(super) compaction: bool,
+    /// What the loading run asked for (`providerThreadLoadKey`); empty until a run loads it.
+    pub(super) key: String,
+}
+
+pub(super) struct SettledTurn {
+    pub(super) native_thread_id: String,
+    pub(super) turn: CodexTurn,
     /// Commands settled as cancelled because their shell had exited: a late result still lands
     /// (`unknownOutcomeCommandItemsByTurn`).
-    unknown: HashSet<String>,
+    pub(super) unknown: HashSet<String>,
     /// Commands whose end already woke the thread (`offeredContinuationItemsByTurn`).
-    offered: HashSet<String>,
+    pub(super) offered: HashSet<String>,
 }
 
-struct McpStartupFailure {
+pub(super) struct McpStartupFailure {
     server: String,
     message: String,
     sign_in: bool,
 }
 
 /// A root native thread's last turn and how it ended, once it has.
-type LastRoot = (Parent, Tag, Option<&'static str>);
+pub(super) type LastRoot = (Parent, Tag, Option<&'static str>);
 
 /// The models Codex reports per native thread (`subagentSelections`). A reroute names one turn;
 /// until new settings arrive, the thread's model is unknown.
 #[derive(Default)]
-struct ReportedModels {
+pub(super) struct ReportedModels {
     threads: HashMap<String, String>,
     rerouted_turns: HashMap<String, String>,
     rerouted_threads: HashSet<String>,
 }
 
 impl ReportedModels {
-    fn settings(&mut self, native_thread_id: &str, model: Option<&str>) {
+    pub(super) fn settings(&mut self, native_thread_id: &str, model: Option<&str>) {
         self.rerouted_threads.remove(native_thread_id);
         self.set(native_thread_id, model);
     }
@@ -343,13 +384,13 @@ impl ReportedModels {
 /// What `startupPhase` describes (`currentStartupPhase`): a thread resuming, else the latest
 /// thread whose MCP servers are still starting before its first turn opens.
 #[derive(Default)]
-struct PhaseState {
-    app_by_native: HashMap<String, String>,
+pub(super) struct PhaseState {
+    pub(super) app_by_native: HashMap<String, String>,
     /// Native threads with MCP servers still starting, in insertion order.
     starting: Vec<(String, HashSet<String>)>,
-    resuming: Vec<String>,
+    pub(super) resuming: Vec<String>,
     /// Native threads with an open turn.
-    open: HashSet<String>,
+    pub(super) open: HashSet<String>,
     reported: Option<(&'static str, String)>,
 }
 
@@ -365,31 +406,60 @@ impl PhaseState {
         })
     }
 
-    fn forget_starting(&mut self, native: &str) {
+    pub(super) fn forget_starting(&mut self, native: &str) {
         self.starting.retain(|(starting, _)| starting != native);
     }
 }
 
-struct ActiveTurn {
-    interrupt: mpsc::UnboundedSender<()>,
-    pending: Mutex<HashMap<String, Pending>>,
-    native_thread_id: String,
-    native_turn_id: String,
-    instance_id: String,
-    model: String,
-    /// Steers Codex acknowledged but has not recorded, by the client id sent with each.
-    steers: Mutex<HashSet<String>>,
-    /// Steer status changes, written in order with the turn's own events.
-    steer_updates: mpsc::UnboundedSender<SteerUpdate>,
+/// The native turn a run is in.
+#[derive(Clone, PartialEq)]
+pub(super) enum NativeTurn {
+    Running(String),
+    /// Between two turns: a retry or a goal's next one.
+    Waiting,
+    Ended,
 }
 
-struct SteerUpdate {
-    message_id: String,
-    status: &'static str,
-    written: tokio::sync::oneshot::Sender<()>,
+/// T3's own notification: a goal is active now, or was not made active.
+pub(super) const GOAL_STARTED: &str = "thread/goal/started";
+
+pub(super) struct ActiveTurn {
+    pub(super) thread_id: String,
+    pub(super) interrupt: mpsc::UnboundedSender<()>,
+    pub(super) pending: Mutex<HashMap<String, Pending>>,
+    pub(super) native_thread_id: String,
+    pub(super) native_turn: watch::Sender<NativeTurn>,
+    pub(super) instance_id: String,
+    pub(super) model: String,
+    pub(super) runtime_mode: String,
+    /// The speed a steer changed to.
+    pub(super) tier: Mutex<Option<String>>,
+    /// Steers Codex acknowledged but has not recorded, by the client id sent with each.
+    pub(super) steers: Mutex<HashSet<String>>,
+    /// Steer status changes, written in order with the turn's own events.
+    pub(super) steer_updates: mpsc::UnboundedSender<SteerUpdate>,
+}
+
+pub(super) struct SteerUpdate {
+    pub(super) message_id: String,
+    pub(super) status: &'static str,
+    pub(super) written: tokio::sync::oneshot::Sender<()>,
 }
 
 impl ActiveTurn {
+    /// The native turn to steer: while a retry or a goal's next turn is on its way, that one.
+    async fn current_turn(&self) -> Option<String> {
+        let mut turn = self.native_turn.subscribe();
+        let current = turn
+            .wait_for(|turn| *turn != NativeTurn::Waiting)
+            .await
+            .ok()?;
+        match &*current {
+            NativeTurn::Running(id) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
     async fn steer_status(&self, message_id: &str, status: &'static str) {
         let (written, done) = tokio::sync::oneshot::channel();
         let update = SteerUpdate {
@@ -449,7 +519,7 @@ impl Sessions {
     }
 
     /// `emitMcpStartupFailures`: the failures this thread has not shown yet, as notices.
-    fn mcp_notices(
+    pub(super) fn mcp_notices(
         &self,
         session: &CodexSession,
         native_thread_id: &str,
@@ -564,7 +634,12 @@ impl CodexSession {
     /// Forgets a reverted thread's token usage baseline.
     /// Live output bypasses persistence (`command_output.delta`); background commands stream
     /// after their turn settled too. `root_thread` is the running root turn's app thread.
-    fn output_delta(&self, providers: &Providers, params: &Value, root_thread: Option<&str>) {
+    pub(super) fn output_delta(
+        &self,
+        providers: &Providers,
+        params: &Value,
+        root_thread: Option<&str>,
+    ) {
         let turn = params["turnId"].as_str().unwrap_or_default();
         let thread = self.turn_thread(turn).or_else(|| {
             root_thread
@@ -581,7 +656,7 @@ impl CodexSession {
     }
 
     /// The app thread a live or settled native turn projects into.
-    fn turn_thread(&self, native_turn_id: &str) -> Option<String> {
+    pub(super) fn turn_thread(&self, native_turn_id: &str) -> Option<String> {
         if let Some(child) = lock(&self.subagents).turns.get(native_turn_id) {
             return Some(child.turn.ctx.thread_id.clone());
         }
@@ -604,7 +679,7 @@ impl CodexSession {
 
     /// `applyThreadName`: names the native thread unless it already has this name. A failed
     /// rename is forgotten so the next turn sends it again.
-    async fn apply_thread_name(&self, native_thread_id: &str, name: &str) {
+    pub(super) async fn apply_thread_name(&self, native_thread_id: &str, name: &str) {
         if lock(&self.names).get(native_thread_id).map(String::as_str) == Some(name) {
             return;
         }
@@ -646,16 +721,14 @@ impl CodexSession {
             .map(|result| result["config"].clone())
             .unwrap_or(Value::Null);
         let mcp = providers.mcp.read(thread_id);
-        self.client
-            .request(
-                "thread/resume",
-                json!({
-                    "threadId": native_thread_id,
-                    "config": thread_config(thread_id, None, &codex_config, mcp.as_ref()),
-                    "excludeTurns": true,
-                }),
-            )
-            .await?;
+        let compaction = super::codex_start::background_compaction(providers);
+        let config = thread_config(thread_id, None, &codex_config, mcp.as_ref(), compaction);
+        let params = json!({
+            "threadId": native_thread_id,
+            "config": config,
+            "excludeTurns": true,
+        });
+        self.client.request("thread/resume", params).await?;
         Ok(())
     }
 }
@@ -702,24 +775,54 @@ impl Sessions {
         let Some(active) = active else {
             return Some(Err(failure()));
         };
+        let Some(native_turn) = active.current_turn().await else {
+            return Some(Err(failure()));
+        };
         if let Some(tier) = service_tier(message.model_selection.as_ref()) {
             // A tier Codex refuses leaves the turn on its current one.
-            let _ = session
+            let applied = session
                 .client
                 .request(
                     "thread/settings/update",
                     json!({"threadId": active.native_thread_id, "serviceTier": tier}),
                 )
                 .await;
+            if applied.is_ok() {
+                *lock(&active.tier) = Some(tier);
+            }
         }
+        let model = lock(&session.reported)
+            .rerouted_turns
+            .get(&native_turn)
+            .cloned()
+            .unwrap_or_else(|| active.model.clone());
         let Ok(input) = codex_input(
             providers,
             &message.attachments,
             &active.instance_id,
-            &active.model,
+            &model,
             &message.text,
         ) else {
             return Some(Err(failure()));
+        };
+        // `turn/steer` takes no `additionalContext`, so app notes go as quoted user input.
+        let notes = super::app_context::of_thread(providers, &active.thread_id).await;
+        let unsent = {
+            let contexts = lock(&session.contexts);
+            let sent = contexts
+                .get(&active.native_thread_id)
+                .unwrap_or(&Value::Null);
+            super::app_context::untrusted(&notes, sent)
+        };
+        let input = if unsent.is_empty() {
+            input
+        } else {
+            let texts = unsent.iter().map(
+                |(key, entry)| json!({"type": "text", "text": external(key, &entry["value"])}),
+            );
+            texts
+                .chain(input.as_array().cloned().unwrap_or_default())
+                .collect()
         };
         // Register before sending: Codex can record the steer before it answers the request.
         let client_id = message.message_id.clone();
@@ -731,7 +834,7 @@ impl Sessions {
                 "turn/steer",
                 json!({
                     "clientUserMessageId": client_id,
-                    "expectedTurnId": active.native_turn_id,
+                    "expectedTurnId": native_turn,
                     "input": input,
                     "threadId": active.native_thread_id,
                 }),
@@ -744,12 +847,22 @@ impl Sessions {
             }
             return Some(Err(failure()));
         }
+        if !unsent.is_empty() {
+            let mut contexts = lock(&session.contexts);
+            let sent = contexts
+                .entry(active.native_thread_id.clone())
+                .or_insert_with(|| json!({}));
+            if let Some(sent) = sent.as_object_mut() {
+                sent.extend(unsent);
+            }
+        }
         Some(Ok(()))
     }
 
     /// Delivers an answer; `false` when the session is not a Codex session.
     pub async fn respond(
         &self,
+        approvals: &ApprovalRequests,
         provider_session_id: &str,
         request_id: &str,
         decision: Option<&str>,
@@ -761,7 +874,11 @@ impl Sessions {
         let turns: Vec<Arc<ActiveTurn>> = lock(&session.turns).values().cloned().collect();
         let late = lock(&session.late_pending).remove(request_id);
         if let Some((pending, _)) = late {
+            if matches!(decision, Some("acceptForSession" | "acceptAlways")) {
+                session.allow(&pending);
+            }
             let result = codex_adapter::answer_result(&pending, decision, answers);
+            leave_answer(approvals, &pending, &result);
             session
                 .client
                 .respond(pending.transport_id.clone(), result)
@@ -771,7 +888,11 @@ impl Sessions {
         for turn in turns {
             let pending = lock(&turn.pending).remove(request_id);
             if let Some(pending) = pending {
+                if matches!(decision, Some("acceptForSession" | "acceptAlways")) {
+                    session.allow(&pending);
+                }
                 let result = codex_adapter::answer_result(&pending, decision, answers);
+                leave_answer(approvals, &pending, &result);
                 session
                     .client
                     .respond(pending.transport_id.clone(), result)
@@ -821,31 +942,39 @@ impl Sessions {
         for (native_turn, native_thread, terminals) in settled {
             interrupt_lineage(&session, &native_thread).await;
             end_terminals(&session, &native_thread, terminals).await;
-            // The settle that follows this Stop writes the commands' items.
+            // The settle that follows this Stop writes the items it ends.
             let ended = {
                 let mut turns = lock(&session.settled_turns);
                 let Some(settled) = turns.get_mut(&native_turn) else {
                     continue;
                 };
-                let running: Vec<String> = settled
-                    .turn
-                    .running_commands()
-                    .into_iter()
-                    .map(|(id, _)| id)
-                    .collect();
-                let events = settled.turn.close_commands(&running, "interrupted");
-                if !settled.turn.has_background_work() && settled.unknown.is_empty() {
+                let events = settled.turn.end_background();
+                if settled.unknown.is_empty() {
                     turns.remove(&native_turn);
                 }
                 events
             };
-            let nodes = ended
+            let shown = ended
                 .into_iter()
-                .filter(|event| event.kind == "node.updated")
+                .filter(|event| {
+                    event.kind == "node.updated" || event.payload["status"] != "interrupted"
+                })
                 .collect();
-            let _ = write_by_thread(engine, nodes).await;
+            let _ = write_by_thread(engine, shown).await;
         }
         true
+    }
+
+    pub async fn note_command_stop(&self, command: &str) {
+        for session in self.by_instance.lock().await.values() {
+            session.stop_command(command);
+        }
+    }
+
+    pub async fn abandon_command_stop(&self, command: &str) {
+        for session in self.by_instance.lock().await.values() {
+            session.keep_command(command);
+        }
     }
 
     /// Server shutdown: every app-server is stopped and its session recorded `stopped` on each
@@ -895,36 +1024,6 @@ impl Sessions {
     }
 }
 
-/// The models the last status probe found, for default option values.
-fn cached_models(providers: &Providers, instance_id: &str) -> Vec<Value> {
-    super::status::cached_snapshot(&providers.engine().config.caches_dir(), instance_id)
-        .and_then(|snapshot| snapshot["models"].as_array().cloned())
-        .unwrap_or_default()
-}
-
-/// `codexReasoningEffort`: the selected effort, else the model's catalog default.
-fn reasoning_effort(start: &RunStartContext, models: &[Value]) -> Option<String> {
-    if let Some(effort) = start
-        .model_option("reasoningEffort")
-        .and_then(Value::as_str)
-    {
-        return Some(effort.to_owned());
-    }
-    let model = start.model();
-    models
-        .iter()
-        .find(|candidate| candidate["slug"] == model)
-        .and_then(|candidate| {
-            candidate["capabilities"]["optionDescriptors"]
-                .as_array()?
-                .iter()
-                .find(|descriptor| descriptor["id"] == "reasoningEffort")?["currentValue"]
-                .as_str()
-                .map(str::to_owned)
-        })
-        .or_else(|| model.contains("astra").then(|| "medium".to_owned()))
-}
-
 pub(crate) async fn open_session(
     providers: &Arc<Providers>,
     instance_id: &str,
@@ -936,17 +1035,11 @@ pub(crate) async fn open_session(
         *lock(&session.last_activity) = tokio::time::Instant::now();
         return Ok(session.clone());
     }
-    let launch = launch(&instance_entry(&providers.engine().config, instance_id));
+    let launch =
+        super::codex_launch::launch(&instance_entry(&providers.engine().config, instance_id));
+    let zone = super::codex_failure::time_zone(&launch.env);
     let server_cwd = providers.engine().config.cwd.clone();
-    let (client, mut inbound) = AcpClient::spawn_with(&Spawn {
-        command: &launch.binary,
-        args: &launch.args,
-        cwd: &server_cwd,
-        env: launch.env,
-        env_remove: Vec::new(),
-        jsonrpc_member: false,
-        log_label: "codex app-server",
-    })?;
+    let (client, mut inbound) = launch.spawn(&server_cwd, "codex app-server").await?;
     let initialized = tokio::time::timeout(
         Duration::from_secs(120),
         client.request("initialize", initialize_params(true)),
@@ -963,10 +1056,17 @@ pub(crate) async fn open_session(
             client.exit_reason().await
         )));
     }
-    initialized?;
+    let initialized = initialized?;
+    if let Some(broken) = agent_version(&initialized)
+        .and_then(|version| super::status::broken_version("codex", "Codex", version))
+    {
+        client.kill().await;
+        return Err(ProviderError::Known(broken));
+    }
     client.notify("initialized", Value::Null).await?;
     let now = now_iso();
     let provider_session_id = super::session_id_for("codex", instance_id, "");
+    let (injected, mut injections) = mpsc::unbounded_channel();
     let session = Arc::new(CodexSession {
         client,
         provider_session_id: provider_session_id.clone(),
@@ -986,7 +1086,15 @@ pub(crate) async fn open_session(
         late_pending: Mutex::new(HashMap::new()),
         bound: Mutex::new(Vec::new()),
         phase: Mutex::new(PhaseState::default()),
-        loaded: Mutex::new(HashSet::new()),
+        loaded: Mutex::default(),
+        closing: Mutex::default(),
+        goals: Goals::default(),
+        limits: Mutex::default(),
+        limited: Mutex::default(),
+        zone,
+        approvals: Mutex::default(),
+        stopped_commands: Mutex::default(),
+        injected,
         names: Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
         thread_turns: Mutex::new(HashMap::new()),
@@ -998,13 +1106,27 @@ pub(crate) async fn open_session(
         last_roots: Mutex::new(HashMap::new()),
         mcp_failures: Mutex::default(),
         settled_turns: Mutex::new(HashMap::new()),
+        contexts: Mutex::default(),
+        compacted: Mutex::default(),
+        keeps_context: keeps_context(&initialized),
         last_activity: Mutex::new(tokio::time::Instant::now()),
     });
     let routed = Arc::downgrade(&session);
     let weak_providers = Arc::downgrade(providers);
     let instance = instance_id.to_owned();
     tokio::spawn(async move {
-        while let Some(message) = inbound.recv().await {
+        let mut released = Vec::new();
+        let mut running = Vec::new();
+        let mut released_at = String::new();
+        loop {
+            let message = tokio::select! {
+                biased;
+                message = inbound.recv() => message,
+                Some(message) = injections.recv() => Some(message),
+            };
+            let Some(message) = message else {
+                break;
+            };
             let Some(session) = routed.upgrade() else {
                 break;
             };
@@ -1018,6 +1140,7 @@ pub(crate) async fn open_session(
                     params["threadId"]
                         .as_str()
                         .or_else(|| params["thread"]["id"].as_str())
+                        .or_else(|| params["conversationId"].as_str())
                         .map(str::to_owned)
                 }
                 Inbound::Exited => None,
@@ -1073,13 +1196,37 @@ pub(crate) async fn open_session(
                 }
             }
             if matches!(message, Inbound::Exited) {
-                for (_, route) in lock(&session.routes).drain() {
+                released_at = now_iso();
+                if let Some(providers) = weak_providers.upgrade() {
+                    let bound = lock(&session.bound).clone();
+                    let id = &session.provider_session_id;
+                    released = super::released_work(providers.engine(), bound, id, true).await;
+                }
+                running = lock(&session.routes)
+                    .drain()
+                    .map(|(_, route)| route)
+                    .collect();
+                for route in &running {
                     let _ = route.send(Inbound::Exited);
                 }
                 // Credentials end with the process that held them.
                 lock(&session.mcp).clear();
                 lock(&session.settled_turns).clear();
                 break;
+            }
+            if let Inbound::Notification { method, params } = &message {
+                session.restore_context(method, params);
+                if let Some(providers) = weak_providers.upgrade() {
+                    match method.as_str() {
+                        "account/rateLimits/updated" => {
+                            session.on_rate_limits(&providers, params).await;
+                            continue;
+                        }
+                        "thread/closed" => session.on_closed(&providers, params).await,
+                        "item/completed" => session.capture_app(&providers, params),
+                        _ => {}
+                    }
+                }
             }
             if let Inbound::Notification { method, params } = &message
                 && let Some(providers) = weak_providers.upgrade()
@@ -1102,31 +1249,8 @@ pub(crate) async fn open_session(
                 },
                 None => message,
             };
-            match message {
-                Inbound::Request { id, method, params } => {
-                    let handled = match weak_providers.upgrade() {
-                        Some(providers) => {
-                            late_request(&providers, &session, id.clone(), &method, &params).await
-                        }
-                        None => false,
-                    };
-                    if !handled {
-                        let _ = session
-                            .client
-                            .respond_error(
-                                id,
-                                -32000,
-                                "No T3 Code turn is waiting for this request.",
-                            )
-                            .await;
-                    }
-                }
-                Inbound::Notification { method, params } => {
-                    if let Some(providers) = weak_providers.upgrade() {
-                        late_notification(&providers, &session, &method, &params).await;
-                    }
-                }
-                _ => {}
+            if let Some(providers) = weak_providers.upgrade() {
+                late_message(&providers, &session, message).await;
             }
         }
         // The app-server exited: forget it so the next turn starts another.
@@ -1143,10 +1267,11 @@ pub(crate) async fn open_session(
             if providers.closing.load(Ordering::SeqCst) {
                 return;
             }
-            let message = format!(
-                "The provider event stream closed unexpectedly: the {}",
-                session.client.exit_reason().await
-            );
+            // Its runs settle first.
+            for route in running {
+                let _ = tokio::time::timeout(Duration::from_secs(10), route.closed()).await;
+            }
+            let message = exit_message(&session.client).await;
             let now = now_iso();
             let payload = {
                 let mut payload = lock(&session.payload);
@@ -1164,19 +1289,35 @@ pub(crate) async fn open_session(
                         .instance(Some(&instance))
                 })
                 .collect();
-            let _ = write_by_thread(providers.engine(), events).await;
+            // A session that took its place already told its threads.
+            let sessions = providers.codex.by_instance.lock().await;
+            if !sessions.contains_key(&instance) {
+                let id = &session.provider_session_id;
+                super::record_exit(providers.engine(), events, bound, id, "codex").await;
+            }
+            drop(sessions);
+            super::end_released(providers.engine(), released, released_at).await;
         }
     });
     sessions.insert(instance_id.to_owned(), session.clone());
     Ok(session)
 }
 
+/// Why the app-server's connection closed, as its runs and session show it.
+pub(super) async fn exit_message(client: &AcpClient) -> String {
+    format!(
+        "The provider event stream closed unexpectedly: the {}",
+        client.exit_reason().await
+    )
+}
+
 /// The base `thread/start`/`thread/resume` config (`codexThreadRuntimeParams`).
-fn thread_config(
+pub(super) fn thread_config(
     thread_id: &str,
     effort: Option<&str>,
     codex_config: &Value,
     mcp: Option<&McpProviderSessionConfig>,
+    compaction: bool,
 ) -> Map<String, Value> {
     let mcp_config = t3_mcp_config(mcp);
     let mut config = Map::new();
@@ -1186,6 +1327,10 @@ fn thread_config(
         "features.concurrent_reasoning_summaries".into(),
         json!(true),
     );
+    if compaction {
+        config.insert("features.async_compaction".into(), json!(true));
+        config.insert("suppress_unstable_features_warning".into(), json!(true));
+    }
     if let Some(effort) = effort {
         config.insert("model_reasoning_effort".into(), json!(effort));
     }
@@ -1242,33 +1387,8 @@ fn thread_config(
     config
 }
 
-/// `wavBytes`: a dragged WAV's size, or 0 when it is not a complete RIFF/WAVE file.
-fn wav_bytes(path: &std::path::Path) -> u64 {
-    use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return 0;
-    };
-    let size = file.metadata().map_or(0, |meta| meta.len());
-    let mut header = [0u8; 12];
-    if size <= 44 || file.read_exact(&mut header).is_err() {
-        return 0;
-    }
-    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
-        return 0;
-    }
-    // Streaming encoders can leave the RIFF length unknown.
-    let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-    if length == u32::MAX || u64::from(length) + 8 <= size {
-        size
-    } else {
-        0
-    }
-}
-
-/// `toCodexInput`: the text with attachment paths, each native image as a data URL, and WAV
-/// files as local audio when the model takes audio (all of it only within 50 MiB).
 /// `getCodexServiceTierOptionValue`.
-fn service_tier(selection: Option<&Value>) -> Option<String> {
+pub(super) fn service_tier(selection: Option<&Value>) -> Option<String> {
     let options = selection?["options"].as_array()?;
     let option = |id: &str| {
         options
@@ -1280,908 +1400,6 @@ fn service_tier(selection: Option<&Value>) -> Option<String> {
         return Some(tier.to_owned());
     }
     (option("fastMode").and_then(Value::as_bool) == Some(true)).then(|| "fast".to_owned())
-}
-
-fn codex_input(
-    providers: &Providers,
-    attachments: &[Value],
-    instance_id: &str,
-    model: &str,
-    text: &str,
-) -> Result<Value, String> {
-    use super::attachments as files;
-    let dir = providers.engine().config.attachments_dir();
-    let mut items = Vec::new();
-    let text = files::text_with_paths(
-        &super::cursor_skills::codex_skill_mention_text(text),
-        attachments,
-        &dir,
-    );
-    if !text.is_empty() {
-        items.push(json!({"text": text, "type": "text"}));
-    }
-    let mut send_audio: Option<bool> = None;
-    let mut audio_bytes = 0u64;
-    for attachment in attachments {
-        if files::is_native_image(attachment) {
-            let image = files::read_image(&dir, attachment).map_err(|error| error.detail(true))?;
-            items.push(json!({
-                "type": "image",
-                "url": format!("data:{};base64,{}", image.mime_type, image.data),
-            }));
-            continue;
-        }
-        let name = str_field(attachment, "name").unwrap_or_default();
-        if str_field(attachment, "type") != Some("file")
-            || crate::host::assets::store::attachment_file_extension(name) != ".wav"
-        {
-            continue;
-        }
-        let audio = *send_audio.get_or_insert_with(|| {
-            super::status::cached_snapshot(&providers.engine().config.caches_dir(), instance_id)
-                .and_then(|snapshot| snapshot["models"].as_array().cloned())
-                .is_some_and(|models| {
-                    models.iter().any(|candidate| {
-                        candidate["slug"] == model && candidate["supportsAudioInput"] == true
-                    })
-                })
-        });
-        if !audio {
-            continue;
-        }
-        let Some(path) = files::resolve_path(&dir, attachment) else {
-            continue;
-        };
-        let size = wav_bytes(&path);
-        if size == 0 {
-            continue;
-        }
-        audio_bytes += size;
-        items.push(json!({"path": path, "type": "localAudio"}));
-    }
-    // Codex limits each local audio file to 50 MiB. Bound each request to that budget.
-    if audio_bytes > 50 * 1024 * 1024 {
-        items.retain(|item| item["type"] != "localAudio");
-    }
-    if items.is_empty() {
-        return Err("Turn requires non-empty text or attachments.".to_owned());
-    }
-    Ok(Value::Array(items))
-}
-
-async fn config_read(client: &AcpClient, cwd: &str) -> Value {
-    client
-        .request("config/read", json!({"cwd": cwd, "includeLayers": false}))
-        .await
-        .map(|result| result["config"].clone())
-        .unwrap_or(Value::Null)
-}
-
-const THREAD_IN_USE: &str = "This conversation is open in another Codex client, such as the Codex app, the Codex CLI, or an IDE extension. Codex lets one client write to a conversation at a time. Quit that client, then send your message again.";
-
-/// What a thread that did not load shows: managed requirements and a dead app-server in T3's own
-/// words, else Codex's.
-async fn load_error(client: &AcpClient, error: super::acp::AcpError) -> String {
-    static ACCESS: LazyLock<Regex> = LazyLock::new(|| {
-        #[allow(clippy::expect_used)]
-        Regex::new(r"invalid value for `(approval_policy|sandbox_mode)`: `([A-Za-z]{1,32})(?:\([^`]{0,512}\)| \{[^`]{0,512}\})?` is not in the allowed set ")
-            .expect("a valid built-in pattern")
-    });
-    static PROFILE: LazyLock<Regex> = LazyLock::new(|| {
-        #[allow(clippy::expect_used)]
-        Regex::new(r"managed requirements do not allow `(:?[A-Za-z][A-Za-z0-9_-]{0,63})`")
-            .expect("a valid built-in pattern")
-    });
-    match error {
-        super::acp::AcpError::Closed => format!("The {}", client.exit_reason().await),
-        super::acp::AcpError::Rpc { message, .. } => {
-            if let Some(access) = ACCESS.captures(&message) {
-                format!(
-                    "Codex's managed requirements do not allow `{}` `{}`, which this thread's access mode uses. Switch the thread to an access mode the policy allows.",
-                    &access[1], &access[2]
-                )
-            } else if let Some(profile) = PROFILE.captures(&message) {
-                format!(
-                    "Codex's managed requirements do not allow the `{}` permission profile, which this thread's access mode uses. Switch the thread to an access mode the policy allows.",
-                    &profile[1]
-                )
-            } else {
-                message
-            }
-        }
-        error => error.to_string(),
-    }
-}
-
-/// The `provider-turn.start` effect for a Codex run.
-pub(crate) async fn start_turn(
-    providers: &Arc<Providers>,
-    mut start: RunStartContext,
-    run_id: &str,
-) -> Result<(), ProviderError> {
-    let instance_id = start.instance_id().to_owned();
-    let model = start.model().to_owned();
-    let session = open_session(providers, &instance_id, &start.cwd, &model)
-        .await
-        .map_err(|error| {
-            let id = super::session_id_for("codex", &instance_id, "");
-            super::open_failure("codex", &id, error)
-        })?;
-    let client = session.client.clone();
-    let models = cached_models(providers, &instance_id);
-    let effort = reasoning_effort(&start, &models);
-
-    let recorded = start.provider_thread["nativeThreadRef"]["nativeId"]
-        .as_str()
-        .map(str::to_owned);
-    let attached = {
-        let mut bound = lock(&session.bound);
-        let attached = !bound.contains(&start.thread_id);
-        if attached {
-            bound.push(start.thread_id.clone());
-        }
-        attached
-    };
-    let write = |events: Vec<Event>| async {
-        write_by_thread(providers.engine(), events)
-            .await
-            .map_err(|error| failed(error.to_string()))
-    };
-    if attached && let Some((credential, _)) = start.prepare_mcp(providers, false).await {
-        let lease = providers.mcp.hold(&credential);
-        lock(&session.mcp).insert(start.thread_id.clone(), lease);
-    }
-    let mcp = providers.mcp.read(&start.thread_id);
-    if attached {
-        let payload = lock(&session.payload).clone();
-        write(vec![
-            Event::new(
-                &start.thread_id,
-                "provider-session.attached",
-                &now_iso(),
-                payload,
-            )
-            .driver(Some("codex"))
-            .instance(Some(&instance_id)),
-        ])
-        .await?;
-    }
-    let (route_tx, mut route_rx) = mpsc::unbounded_channel();
-    // A fork's first run forks the source's Codex thread (`loadProviderThread`).
-    let mut forked = None;
-    if recorded.is_none()
-        && let Some(fork) = start.native_fork.clone()
-    {
-        let attempt = if fork.eligible {
-            Some(
-                fork_native_thread(
-                    &client,
-                    &start,
-                    &fork,
-                    &model,
-                    effort.as_deref(),
-                    mcp.as_ref(),
-                )
-                .await,
-            )
-        } else {
-            None
-        };
-        match attempt {
-            Some(Ok(native)) => forked = Some((fork, native)),
-            Some(Err(error)) => {
-                // `ProviderAdapterForkThreadError` wraps the cause, so the notice names the thread.
-                let failure = format!(
-                    "Failed to fork codex provider thread {}.",
-                    str_field(&fork.source_provider_thread, "id").unwrap_or_default()
-                );
-                if start.will_retry {
-                    return Err(failed(format!("{failure} {error}")));
-                }
-                eprintln!("provider: Starting a native fork in a fresh native session: {error}");
-                providers
-                    .native_fork_fallback(&mut start, &fork, Some(failure))
-                    .await?;
-            }
-            None => {
-                providers
-                    .native_fork_fallback(&mut start, &fork, None)
-                    .await?;
-            }
-        }
-    }
-    let native_thread_id = match recorded {
-        _ if forked.is_some() => forked
-            .as_ref()
-            .map(|(_, native)| native.clone())
-            .unwrap_or_default(),
-        Some(native) if lock(&session.loaded).contains(&native) => native,
-        Some(native) => {
-            let codex_config = config_read(&client, &start.cwd).await;
-            let mut params = json!({
-                "threadId": native,
-                "excludeTurns": true,
-                "config": thread_config(&start.thread_id, effort.as_deref(), &codex_config, mcp.as_ref()),
-                "cwd": start.cwd,
-                "model": model,
-            });
-            // Codex continues an active goal on load with the thread's last permissions, so a
-            // restart continuation loads with the run's (`codexLoadPermissions`).
-            if start.run.get("restartContinuationOfRunId").is_some() {
-                let (approval, reviewer, sandbox) = turn_permissions(&start.runtime_mode);
-                params["approvalsReviewer"] = json!(reviewer);
-                params["approvalPolicy"] = approval;
-                // A load takes a sandbox mode only; anything short of full access loads read-only.
-                params["sandbox"] = json!(if sandbox["type"] == "dangerFullAccess" {
-                    "danger-full-access"
-                } else {
-                    "read-only"
-                });
-            }
-            {
-                let mut phase = lock(&session.phase);
-                phase
-                    .app_by_native
-                    .insert(native.clone(), start.thread_id.clone());
-                phase.resuming.push(start.thread_id.clone());
-            }
-            write(session.report_phase()).await?;
-            let resumed = client.request("thread/resume", params).await;
-            lock(&session.phase)
-                .resuming
-                .retain(|thread| *thread != start.thread_id);
-            write(session.report_phase()).await?;
-            let resumed = match resumed {
-                Ok(resumed) => resumed,
-                // Another client is still writing to the thread: a fresh one would split it.
-                Err(super::acp::AcpError::Rpc {
-                    code: -32600,
-                    message,
-                    ..
-                }) if message.contains("already has an active writer") => {
-                    return Err(ProviderError::ThreadLoad(THREAD_IN_USE.to_owned()));
-                }
-                Err(error) => return Err(start.load_failure(load_error(&client, error).await)),
-            };
-            // A resume applies new settings without sending thread/settings/updated.
-            if resumed["thread"]["id"].as_str() == Some(native.as_str()) {
-                lock(&session.reported).settings(&native, resumed["model"].as_str());
-            }
-            native
-        }
-        None => {
-            let codex_config = config_read(&client, &start.cwd).await;
-            let result = client
-                .request(
-                    "thread/start",
-                    json!({
-                        "config": thread_config(&start.thread_id, effort.as_deref(), &codex_config, mcp.as_ref()),
-                        "cwd": start.cwd,
-                        "model": model,
-                        "threadSource": "user",
-                    }),
-                )
-                .await;
-            let result = match result {
-                Ok(result) => result,
-                Err(error) => {
-                    return Err(ProviderError::ThreadLoad(load_error(&client, error).await));
-                }
-            };
-            let native = str_field(&result["thread"], "id")
-                .ok_or_else(|| failed("Codex thread/start returned no thread id."))?
-                .to_owned();
-            lock(&session.phase)
-                .app_by_native
-                .insert(native.clone(), start.thread_id.clone());
-            write(session.report_phase()).await?;
-            native
-        }
-    };
-    lock(&session.loaded).insert(native_thread_id.clone());
-    lock(&session.routes).insert(native_thread_id.clone(), route_tx);
-    *lock(&session.thread_turns)
-        .entry(start.thread_id.clone())
-        .or_default() += 1;
-
-    // Turn start republishes the session record.
-    let payload = lock(&session.payload).clone();
-    let mut events = session_events(&start.thread_id, "codex", &instance_id, &payload, false);
-    let handoffs = providers
-        .prepare_handoffs(&start, &native_thread_id, true, true)
-        .await?;
-    let fresh = start.provider_thread["nativeThreadRef"].is_null();
-    let (started, begun) = begin_run(
-        &start,
-        run_id,
-        "codex",
-        &session.provider_session_id,
-        &native_thread_id,
-        |thread| {
-            // Codex threads carry no adapter metadata (`withAdapterNativeMetadata`); a new one's
-            // record has no such field at all.
-            if fresh {
-                if let Some(fields) = thread.as_object_mut() {
-                    fields.remove("nativeMetadata");
-                }
-            } else if thread.get("nativeMetadata").is_none() {
-                thread["nativeMetadata"] = Value::Null;
-            }
-            handoffs.shape_running_thread(&start, thread, true);
-        },
-    );
-    let mut begun = begun;
-    if let Some((fork, _)) = &forked {
-        begun.insert(1, fork.consumed_event(&start, &started.provider_thread));
-    }
-    events.extend(begun);
-    handoffs.place_recovery_item(&start, run_id, &mut events);
-    providers
-        .engine()
-        .write(events, Vec::new())
-        .await
-        .map_err(|error| failed(error.to_string()))?;
-    // History goes in natively (`thread/inject_items`); an app-server without it takes it inline.
-    let mut prompt = start.text.clone();
-    let mut inline = false;
-    if let Some(items) = handoffs.injected_items() {
-        write(handoffs.marked(&start, run_id, "pending")).await?;
-        match client
-            .request(
-                "thread/inject_items",
-                json!({"threadId": native_thread_id, "items": items}),
-            )
-            .await
-        {
-            Ok(_) => write(handoffs.marked(&start, run_id, "injected")).await?,
-            Err(super::acp::AcpError::Rpc { code: -32601, .. }) => {
-                prompt = handoffs.prompt(&start.text);
-                inline = true;
-            }
-            Err(error) => {
-                let events = finalize(providers.engine(), &started, "failed", Vec::new()).await;
-                let _ = providers.engine().write(events, Vec::new()).await;
-                return Err(error.into());
-            }
-        }
-    }
-
-    // Named after any history injection, right before the turn (`startTurn`).
-    if !start.thread_title.is_empty() {
-        session
-            .apply_thread_name(&native_thread_id, &start.thread_title)
-            .await;
-    }
-    // A fork reaches its first turn without being started or resumed.
-    if forked.is_some() {
-        lock(&session.phase)
-            .app_by_native
-            .insert(native_thread_id.clone(), start.thread_id.clone());
-        write(session.report_phase()).await?;
-    }
-    let codex_config = config_read(&client, &start.cwd).await;
-    let (approval, reviewer, sandbox) = turn_permissions(&start.runtime_mode);
-    let mut settings = json!({"model": model});
-    let mut params = json!({
-        "approvalPolicy": approval,
-        "approvalsReviewer": reviewer,
-        "cwd": start.cwd,
-    });
-    if let Some(effort) = &effort {
-        params["effort"] = json!(effort);
-        settings["reasoning_effort"] = json!(effort);
-    }
-    let input = codex_input(
-        providers,
-        &start.attachments,
-        start.instance_id(),
-        &model,
-        &prompt,
-    );
-    let input = match input {
-        Ok(input) => input,
-        Err(error) => {
-            let events = finalize(providers.engine(), &started, "failed", Vec::new()).await;
-            let _ = providers.engine().write(events, Vec::new()).await;
-            return Err(failed(error));
-        }
-    };
-    params["input"] = input;
-    if let Some(context) = additional_context(providers, mcp.as_ref(), &model, effort.as_deref()) {
-        params["additionalContext"] = context;
-    }
-    params["model"] = json!(model);
-    params["sandboxPolicy"] = sandbox;
-    params["summary"] = codex_config["model_reasoning_summary"]
-        .as_str()
-        .map_or_else(|| json!("auto"), |summary| json!(summary));
-    params["threadId"] = json!(native_thread_id);
-    if let Some(tier) = start.model_option("serviceTier").and_then(Value::as_str)
-        && tier != "default"
-    {
-        params["serviceTier"] = json!(tier);
-    }
-    params["collaborationMode"] = json!({"mode": start.interaction_mode, "settings": settings});
-    let response = client.request("turn/start", params).await;
-    let response = match response {
-        Ok(response) => response,
-        Err(error) => {
-            // The run is already running: `startRootRun`'s failed terminal settles it.
-            eprintln!("provider: codex turn/start failed: {error}");
-            let events = super::failed_start_terminal(providers.engine(), &started).await;
-            providers
-                .engine()
-                .write(events, checkpoint_effects(&started))
-                .await
-                .map_err(|error| failed(error.to_string()))?;
-            return Ok(());
-        }
-    };
-    if inline {
-        write(handoffs.marked(&start, run_id, "inline")).await?;
-    }
-    let native_turn_id = str_field(&response["turn"], "id")
-        .ok_or_else(|| failed("Codex turn/start returned no turn id."))?
-        .to_owned();
-    let provider_turn_id = codex_adapter::provider_turn_id(&native_turn_id);
-    let ctx = CodexContext {
-        thread_id: start.thread_id.clone(),
-        run_id: run_id.to_owned(),
-        root_node_id: started.root_node_id.clone(),
-        provider_thread_id: started.provider_thread_id.clone(),
-        provider_turn_id: provider_turn_id.clone(),
-        provider_session_id: session.provider_session_id.clone(),
-        instance_id,
-        attempt_id: str_field(&started.attempt, "id")
-            .unwrap_or_default()
-            .to_owned(),
-        native_turn_id: native_turn_id.clone(),
-        provider_turn_ordinal: start.provider_turn_ordinal,
-        model,
-        child: false,
-    };
-    let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
-    let (steer_tx, steer_rx) = mpsc::unbounded_channel();
-    let active = Arc::new(ActiveTurn {
-        interrupt: interrupt_tx,
-        pending: Mutex::new(HashMap::new()),
-        native_thread_id: native_thread_id.clone(),
-        native_turn_id: ctx.native_turn_id.clone(),
-        instance_id: ctx.instance_id.clone(),
-        model: ctx.model.clone(),
-        steers: Mutex::new(HashSet::new()),
-        steer_updates: steer_tx,
-    });
-    lock(&session.usage)
-        .entry(native_thread_id.clone())
-        .or_default()
-        .begin(&ctx.native_turn_id);
-    lock(&session.turns).insert(provider_turn_id, active.clone());
-    // Messages for the thread that arrived before the turn id was known stay queued in order.
-    let (turn_tx, turn_rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        while let Some(message) = route_rx.recv().await {
-            if turn_tx.send(message).is_err() {
-                break;
-            }
-        }
-    });
-    // Delegated threads share this session but have no one typing, so they never sample.
-    let suggest = !start.delegated
-        && read_settings(&providers.engine().config.settings_path())
-            .get("promptSuggestionsEnabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-    tokio::spawn(run_turn(
-        providers.clone(),
-        session,
-        active,
-        turn_rx,
-        interrupt_rx,
-        steer_rx,
-        CodexTurn::new(ctx),
-        started,
-        native_thread_id,
-        suggest,
-    ));
-    Ok(())
-}
-
-/// `CodexAdapterV2.forkThread`: the forked Codex thread's id.
-async fn fork_native_thread(
-    client: &AcpClient,
-    start: &RunStartContext,
-    fork: &super::native_fork::NativeFork,
-    model: &str,
-    effort: Option<&str>,
-    mcp: Option<&McpProviderSessionConfig>,
-) -> Result<String, ProviderError> {
-    let source = &fork.source_provider_thread;
-    let Some(source_native) = str_field(&source["nativeThreadRef"], "nativeId") else {
-        return Err(failed(format!(
-            "Provider thread {} is missing a native Codex thread id.",
-            str_field(source, "id").unwrap_or_default()
-        )));
-    };
-    let (last_turn, rollback) = super::codex_rewind::fork_boundary(&super::codex_rewind::Fork {
-        source_provider_thread: source,
-        source_provider_turns: &fork.source_provider_turns,
-        provider_turn_id: fork.provider_turn_id.as_deref(),
-    })?;
-    let codex_config = config_read(client, &start.cwd).await;
-    let mut params = json!({"threadId": source_native, "excludeTurns": true});
-    if let Some(last_turn) = last_turn {
-        params["lastTurnId"] = json!(last_turn);
-    }
-    params["cwd"] = json!(start.cwd);
-    params["model"] = json!(model);
-    params["config"] = Value::Object(thread_config(&start.thread_id, effort, &codex_config, mcp));
-    let thread = super::codex_rewind::fork_thread(
-        client,
-        params,
-        rollback,
-        fork.provider_turn_id.as_deref(),
-    )
-    .await?;
-    str_field(&thread, "id")
-        .map(str::to_owned)
-        .ok_or_else(|| failed("Codex thread/fork returned no thread id."))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_turn(
-    providers: Arc<Providers>,
-    session: Arc<CodexSession>,
-    active: Arc<ActiveTurn>,
-    mut inbound: mpsc::UnboundedReceiver<Inbound>,
-    mut interrupts: mpsc::UnboundedReceiver<()>,
-    mut steer_updates: mpsc::UnboundedReceiver<SteerUpdate>,
-    mut turn: CodexTurn,
-    started: super::Started,
-    native_thread_id: String,
-    suggest: bool,
-) {
-    let engine = providers.engine().clone();
-    let writer = Writer::new(engine.clone(), started.streaming);
-    // The opening turn ends its thread's startup phase.
-    {
-        let mut phase = lock(&session.phase);
-        phase.open.insert(native_thread_id.clone());
-        phase.forget_starting(&native_thread_id);
-    }
-    // Other attached threads see the shared session change in their own commits.
-    let (mut opening, others): (Vec<Event>, Vec<Event>) = session
-        .report_phase()
-        .into_iter()
-        .partition(|event| event.thread_id == started.thread_id);
-    if !others.is_empty() {
-        let engine = engine.clone();
-        tokio::spawn(async move { write_by_thread(&engine, others).await });
-    }
-    opening.push(turn.started_event());
-    let settings_path = engine.config.settings_path();
-    opening.extend(providers.codex.mcp_notices(
-        &session,
-        &native_thread_id,
-        &read_settings(&settings_path),
-        &mut turn,
-    ));
-    writer.emit(opening);
-    let client = session.client.clone();
-    let tag = Tag {
-        run_id: started.run_id.clone(),
-        root_node_id: started.root_node_id.clone(),
-        instance_id: turn.ctx.instance_id.clone(),
-    };
-    let app_thread = {
-        let thread_id = started.thread_id.clone();
-        engine
-            .read(move |connection| {
-                Ok(crate::orchestration::mutations::load_thread(connection, &thread_id).ok())
-            })
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(Value::Null)
-    };
-    let root = Parent {
-        thread_id: turn.ctx.thread_id.clone(),
-        run_id: Some(turn.ctx.run_id.clone()),
-        item_parent_node_id: turn.ctx.root_node_id.clone(),
-        root_node_id: turn.ctx.root_node_id.clone(),
-        provider_turn_id: turn.ctx.provider_turn_id.clone(),
-        provider_thread_id: turn.ctx.provider_thread_id.clone(),
-        provider_session_id: turn.ctx.provider_session_id.clone(),
-        native_thread_id: native_thread_id.clone(),
-        native_turn_id: turn.ctx.native_turn_id.clone(),
-        instance_id: turn.ctx.instance_id.clone(),
-        app_thread,
-        model_selection: started.run["modelSelection"].clone(),
-        subagent: None,
-    };
-    lock(&session.subagents).set_root(root.clone());
-    lock(&session.last_roots).insert(native_thread_id.clone(), (root.clone(), tag.clone(), None));
-    let mut flush_at: Option<tokio::time::Instant> = None;
-    let mut plan_flush_at: Option<tokio::time::Instant> = None;
-    let mut interrupting = false;
-    // Stop that found no provider turn settles the run itself; the turn then stops at once.
-    let stopped = super::settled_by_command(&engine, &started.run_id);
-    tokio::pin!(stopped);
-    let mut settled_by_stop = false;
-    // A stopped root that ended before its subagents waits for them (`settleInterruptedLineage`).
-    let mut ended: Option<(&'static str, String)> = None;
-    let mut lineage_deadline: Option<tokio::time::Instant> = None;
-    let (status, completed_at) = loop {
-        let lineage_wait = async {
-            match lineage_deadline {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
-        let flush = async {
-            match flush_at {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
-        let plan_flush = async {
-            match plan_flush_at {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            message = inbound.recv() => match message {
-                Some(Inbound::Notification { method, params })
-                    if method == "item/commandExecution/outputDelta" =>
-                {
-                    session.output_delta(&providers, &params, Some(&turn.ctx.thread_id));
-                }
-                Some(Inbound::Notification { method, .. })
-                    if method == "mcpServer/startupStatus/updated" =>
-                {
-                    writer.emit(providers.codex.mcp_notices(
-                        &session,
-                        &native_thread_id,
-                        &read_settings(&settings_path),
-                        &mut turn,
-                    ));
-                }
-                Some(Inbound::Notification { method, params })
-                    if params["threadId"].as_str().is_some_and(|thread| thread != native_thread_id) =>
-                {
-                    let (events, unknown) = session.child_events(&method, &params, &tag);
-                    writer.emit(events);
-                    for native in unknown {
-                        spawn_model_lookup(&engine, &session, native, tag.clone());
-                    }
-                    if let Some(end) = ended.as_ref()
-                        && lock(&session.subagents).lineage_turns(&native_thread_id).is_empty()
-                    {
-                        break end.clone();
-                    }
-                }
-                Some(Inbound::Notification { method, params }) => {
-                    seed_resumed_child(&engine, &session, &params["item"]).await;
-                    let (events, unknown) = session.subagent_items(&root, &method, &params, &tag);
-                    writer.emit(events);
-                    for native in unknown {
-                        spawn_model_lookup(&engine, &session, native, tag.clone());
-                    }
-                    if method == "turn/completed"
-                        && params["turn"]["id"].as_str() == Some(turn.ctx.native_turn_id.as_str())
-                    {
-                        let native = params["turn"]["status"].as_str().unwrap_or("failed");
-                        let status = match native {
-                            "completed" if interrupting => "interrupted",
-                            "completed" => "completed",
-                            "interrupted" => "interrupted",
-                            _ => "failed",
-                        };
-                        let end = (status, codex_adapter::codex_timestamp(params["turn"]["completedAt"].as_i64()));
-                        if interrupting && !lock(&session.subagents).lineage_turns(&native_thread_id).is_empty() {
-                            // The root's provider turn ends now; its run waits for the lineage.
-                            writer.emit(finish_root_turn(&session, &mut turn, &native_thread_id, end.0, &end.1));
-                            ended = Some(end);
-                            lineage_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(10));
-                            continue;
-                        }
-                        break end;
-                    }
-                    if let Some(client_id) = recorded_steer(&method, &params)
-                        && lock(&active.steers).remove(client_id)
-                    {
-                        writer.flush().await;
-                        let ctx = &turn.ctx;
-                        if let Some(event) = super::steer_item_update(
-                            &engine, &ctx.thread_id, &ctx.run_id, client_id, "completed", true, "codex", &ctx.instance_id,
-                        )
-                        .await
-                        {
-                            writer.emit(vec![event]);
-                        }
-                    }
-                    writer.emit(turn.on_notification(&method, &params));
-                }
-                Some(Inbound::Request { id, method, params }) => {
-                    let turn_id = params["turnId"].as_str();
-                    let subagent_node =
-                        turn_id.and_then(|turn| lock(&session.subagents).approval_subagent_node(turn));
-                    let ours = turn_id == Some(turn.ctx.native_turn_id.as_str()) || subagent_node.is_some();
-                    match ours
-                        .then(|| turn.on_request(id.clone(), &method, &params, subagent_node.as_deref()))
-                        .flatten()
-                    {
-                        Some((pending, events)) => {
-                            let request_id = str_field(&pending.request, "id").unwrap_or_default().to_owned();
-                            lock(&active.pending).insert(request_id, pending);
-                            writer.emit(events);
-                        }
-                        None => {
-                            let _ = client.respond_error(id, -32601, "T3 Code does not handle this request.").await;
-                        }
-                    }
-                }
-                Some(Inbound::Exited) | None => break ("failed", now_iso()),
-                Some(Inbound::Response { .. } | Inbound::CaughtUp(_)) => {}
-            },
-            Some(update) = steer_updates.recv() => {
-                writer.flush().await;
-                let ctx = &turn.ctx;
-                if let Some(event) = super::steer_item_update(
-                    &engine, &ctx.thread_id, &ctx.run_id, &update.message_id, update.status, false, "codex", &ctx.instance_id,
-                )
-                .await
-                {
-                    writer.emit(vec![event]);
-                }
-                let _ = update.written.send(());
-            }
-            Some(()) = interrupts.recv() => {
-                interrupting = true;
-                turn.interrupted = true;
-                let _ = client
-                    .request("turn/interrupt", json!({"threadId": native_thread_id, "turnId": turn.ctx.native_turn_id}))
-                    .await;
-                interrupt_lineage(&session, &native_thread_id).await;
-                terminate_terminals(&session, &native_thread_id, turn.terminals());
-                let pending: Vec<Pending> = lock(&active.pending).drain().map(|(_, p)| p).collect();
-                for request in pending {
-                    let _ = client.respond(request.transport_id.clone(), codex_adapter::cancelled_result(&request)).await;
-                    writer.emit(turn.cancel_events(&request));
-                }
-            }
-            () = &mut stopped, if !settled_by_stop => {
-                settled_by_stop = true;
-                if !interrupting {
-                    interrupting = true;
-                    turn.interrupted = true;
-                    let _ = client
-                        .request("turn/interrupt", json!({"threadId": native_thread_id, "turnId": turn.ctx.native_turn_id}))
-                        .await;
-                    interrupt_lineage(&session, &native_thread_id).await;
-                    terminate_terminals(&session, &native_thread_id, turn.terminals());
-                }
-            }
-            () = lineage_wait => {
-                if let Some(end) = ended.clone() {
-                    break end;
-                }
-                lineage_deadline = None;
-            }
-            () = flush => {
-                flush_at = None;
-                let mut events = turn.flush_text();
-                events.extend(lock(&session.subagents).flush_text());
-                writer.emit(events);
-            }
-            () = plan_flush => {
-                plan_flush_at = None;
-                writer.emit(turn.flush_plans());
-            }
-        }
-        if flush_at.is_none()
-            && (turn.has_dirty_text() || lock(&session.subagents).has_dirty_text())
-        {
-            flush_at = Some(
-                tokio::time::Instant::now()
-                    + Duration::from_millis(codex_adapter::TEXT_FLUSH_INTERVAL_MS),
-            );
-        }
-        if plan_flush_at.is_none() && turn.has_dirty_plan() {
-            plan_flush_at = Some(
-                tokio::time::Instant::now()
-                    + Duration::from_millis(codex_adapter::PLAN_FLUSH_INTERVAL_MS),
-            );
-        }
-    };
-    lock(&session.turns).remove(&turn.ctx.provider_turn_id);
-    lock(&session.subagents).clear_root(&native_thread_id, &turn.ctx.native_turn_id);
-    lock(&session.phase).open.remove(&native_thread_id);
-    let pending: Vec<Pending> = lock(&active.pending).drain().map(|(_, p)| p).collect();
-    let mut events = Vec::new();
-    for request in pending {
-        events.extend(turn.cancel_events(&request));
-    }
-    if ended.is_none() {
-        events.extend(finish_root_turn(
-            &session,
-            &mut turn,
-            &native_thread_id,
-            status,
-            &completed_at,
-        ));
-    }
-    if superseded(&engine, &started).await {
-        writer.finish(superseded_events(events), Vec::new()).await;
-    } else if settled_by_stop || run_settled(&engine, &started.run_id).await {
-        // The command that stopped the run already settled it and captured its checkpoint.
-        writer.finish(events, Vec::new()).await;
-    } else {
-        let settled = finalize(&engine, &started, status, events).await;
-        writer.finish(settled, checkpoint_effects(&started)).await;
-    }
-    if let Some(last) = lock(&session.last_roots).get_mut(&native_thread_id) {
-        last.2 = Some(status);
-    }
-    let turn_ctx = turn.ctx.clone();
-    if status == "completed" && turn.has_background_work() {
-        let runs_commands = !turn.running_commands().is_empty();
-        lock(&session.settled_turns).insert(
-            turn_ctx.native_turn_id.clone(),
-            SettledTurn {
-                native_thread_id: native_thread_id.clone(),
-                turn,
-                unknown: HashSet::new(),
-                offered: HashSet::new(),
-            },
-        );
-        if runs_commands {
-            tokio::spawn(settle_exited_commands(
-                engine.clone(),
-                session.clone(),
-                native_thread_id.clone(),
-                turn_ctx.native_turn_id.clone(),
-            ));
-        }
-    }
-    inbound.close();
-    while let Ok(message) = inbound.try_recv() {
-        match message {
-            Inbound::Notification { method, params } => {
-                late_notification(&providers, &session, &method, &params).await;
-            }
-            Inbound::Request { id, method, params } => {
-                let handled =
-                    late_request(&providers, &session, id.clone(), &method, &params).await;
-                if !handled {
-                    let _ = client
-                        .respond_error(id, -32000, "No T3 Code turn is waiting for this request.")
-                        .await;
-                }
-            }
-            _ => {}
-        }
-    }
-    if status == "completed" && suggest {
-        sample_prompt_suggestion(&providers, &client, &started, &native_thread_id, &turn_ctx).await;
-    }
-    // A turn that ended with the app-server gone leaves no route behind.
-    if status == "failed" && lock(&session.routes).get(&native_thread_id).is_none() {
-        lock(&session.loaded).remove(&native_thread_id);
-    }
-    let generation = lock(&session.thread_turns).get(&started.thread_id).copied();
-    *lock(&session.last_activity) = tokio::time::Instant::now();
-    tokio::spawn(async move {
-        release_when_idle(
-            &providers,
-            &session,
-            &started,
-            &native_thread_id,
-            generation,
-        )
-        .await;
-    });
 }
 
 /// An item of a completed turn whose commands outlived it. A command that ends wakes the thread
@@ -2209,12 +1427,19 @@ async fn settled_item(
         if method == "item/completed" {
             let id = item["id"].as_str().unwrap_or_default();
             settled.unknown.remove(id);
-            if item["type"] == "commandExecution" && settled.offered.insert(id.to_owned()) {
+            let stopped = lock(&session.stopped_commands).remove(id);
+            if item["type"] == "commandExecution"
+                && settled.offered.insert(id.to_owned())
+                && !stopped
+            {
                 wake = command_wake(&settled.turn.ctx.thread_id, item);
             }
-            if !settled.turn.has_background_work() && settled.unknown.is_empty() {
-                settled_turns.remove(native_turn);
-            }
+        }
+        if matches!(method, "item/completed" | APP_READ)
+            && !settled.turn.has_background_work()
+            && settled.unknown.is_empty()
+        {
+            settled_turns.remove(native_turn);
         }
         (events, wake)
     };
@@ -2293,7 +1518,7 @@ fn background_command_detail(
 
 /// `settleExitedCommandItems`: Codex can end a turn without `item/completed` for a command whose
 /// shell already exited. Only a live terminal keeps a command running past its turn.
-async fn settle_exited_commands(
+pub(super) async fn settle_exited_commands(
     engine: Arc<super::Engine>,
     session: Arc<CodexSession>,
     native_thread_id: String,
@@ -2371,9 +1596,54 @@ async fn background_terminals(
     }
 }
 
+pub(super) const ELICITATION: &str = "mcpServer/elicitation/request";
+
+/// What an MCP server asks through Codex: a card, or the answer when none is needed.
+pub(super) fn elicitation(
+    approvals: &ApprovalRequests,
+    turn: &mut CodexTurn,
+    app_thread: &Value,
+    id: &Value,
+    payload: &Value,
+    subagent_node: Option<&str>,
+) -> Result<(Pending, Vec<Event>), Value> {
+    let acceptance = super::mcp_elicitation::response(payload, "accept");
+    if acceptance["action"] != "accept" {
+        return Err(acceptance);
+    }
+    // T3's own tools keep what they ask with the thread, whatever a server calls itself. They ask
+    // only when a person has to answer, so Full access never answers for them.
+    let own = matches!(
+        payload["serverName"].as_str(),
+        Some(T3_MCP_SERVER | T3_DIRECT_MCP_SERVER)
+    )
+    .then(|| {
+        approvals.find(
+            &turn.ctx.thread_id,
+            payload["message"].as_str().unwrap_or_default(),
+        )
+    })
+    .flatten();
+    if own.is_none() && app_thread["runtimeMode"] == "full-access" {
+        return Err(acceptance);
+    }
+    Ok(turn.on_elicitation(id.clone(), payload, subagent_node, own.as_ref()))
+}
+
+/// The person's answer to T3's own request goes to the tool that waits for it.
+pub(super) fn leave_answer(approvals: &ApprovalRequests, pending: &Pending, result: &Value) {
+    if let codex_adapter::PendingKind::Elicitation { payload, own: true } = &pending.kind {
+        approvals.answer(
+            str_field(&pending.node, "threadId").unwrap_or_default(),
+            payload["message"].as_str().unwrap_or_default(),
+            result["action"] == "accept",
+        );
+    }
+}
+
 /// A request from a subagent turn still running after its root turn ended: it is recorded under
 /// the root's last turn, the approval owner a subagent context keeps (`approvalOwnerCodexTurn`).
-async fn late_request(
+pub(super) async fn late_request(
     providers: &Arc<Providers>,
     session: &Arc<CodexSession>,
     id: Value,
@@ -2386,6 +1656,7 @@ async fn late_request(
     let Some((subagent_node, owner)) = lock(&session.subagents).approval_owner(child_turn) else {
         return false;
     };
+    let app_thread = owner.app_thread.clone();
     let mut turn = CodexTurn::new(CodexContext {
         thread_id: owner.thread_id,
         run_id: owner.run_id.unwrap_or_default(),
@@ -2400,9 +1671,37 @@ async fn late_request(
         model: String::new(),
         child: false,
     });
-    let Some((pending, events)) = turn.on_request(id, method, params, Some(&subagent_node)) else {
+    let asked = if method == ELICITATION {
+        let approvals = &providers.mcp.approvals;
+        match elicitation(
+            approvals,
+            &mut turn,
+            &app_thread,
+            &id,
+            params,
+            Some(&subagent_node),
+        ) {
+            Ok(card) => Some(card),
+            Err(answer) => {
+                let _ = session.client.respond(id, answer).await;
+                return true;
+            }
+        }
+    } else {
+        let mode = app_thread["runtimeMode"].as_str().unwrap_or_default();
+        if let Some(answer) = session.standing_answer(mode, method, params) {
+            let _ = session.client.respond(id, answer).await;
+            return true;
+        }
+        turn.on_request(id, method, params, Some(&subagent_node))
+    };
+    let Some((mut pending, events)) = asked else {
         return false;
     };
+    pending.asked_in = asking_thread(params).map(|thread| {
+        let mode = app_thread["runtimeMode"].as_str().unwrap_or_default();
+        (thread.to_owned(), mode.to_owned())
+    });
     let request_id = str_field(&pending.request, "id")
         .unwrap_or_default()
         .to_owned();
@@ -2413,7 +1712,7 @@ async fn late_request(
 
 /// A subagent notification that arrives after its root turn ended: it reports through the
 /// root's last turn, as a subagent context outlives its parent turn.
-async fn late_notification(
+pub(super) async fn late_notification(
     providers: &Arc<Providers>,
     session: &Arc<CodexSession>,
     method: &str,
@@ -2429,6 +1728,21 @@ async fn late_notification(
     let Some(thread) = params["threadId"].as_str() else {
         return;
     };
+    if method == APP_READ
+        && !params["turnId"]
+            .as_str()
+            .is_some_and(|turn| lock(&session.subagents).is_child_turn(turn))
+    {
+        drop_app(params);
+        return;
+    }
+    let goal = if method == "turn/started" {
+        let turn = params["turn"]["id"].as_str().unwrap_or_default();
+        session.stop_orphan(thread, turn, false).await
+    } else {
+        session.on_goal_message(method, params)
+    };
+    let _ = write_by_thread(providers.engine(), goal).await;
     let root_native = lock(&session.subagents).root_native_thread(thread);
     let Some((root, tag, ended)) = lock(&session.last_roots).get(&root_native).cloned() else {
         return;
@@ -2482,7 +1796,7 @@ async fn late_notification(
 }
 
 /// The root's provider turn completion with its reported model and usage.
-fn finish_root_turn(
+pub(super) fn finish_root_turn(
     session: &CodexSession,
     turn: &mut CodexTurn,
     native_thread_id: &str,
@@ -2504,7 +1818,7 @@ fn finish_root_turn(
 
 /// Stop reaches the root's live subagent turns too, one at a time after the root's
 /// (`interruptTurn`'s lineage targets).
-async fn interrupt_lineage(session: &Arc<CodexSession>, root_native_thread_id: &str) {
+pub(super) async fn interrupt_lineage(session: &Arc<CodexSession>, root_native_thread_id: &str) {
     let targets = lock(&session.subagents).lineage_turns(root_native_thread_id);
     for (thread, turn) in targets {
         let _ = session
@@ -2519,7 +1833,7 @@ async fn interrupt_lineage(session: &Arc<CodexSession>, root_native_thread_id: &
 
 /// `terminateTrackedTerminals`: Codex keeps a stopped turn's commands running in their terminals
 /// unless each is ended. A terminal it did not end is looked up, as Node checks what is left.
-fn terminate_terminals(
+pub(super) fn terminate_terminals(
     session: &Arc<CodexSession>,
     native_thread_id: &str,
     processes: Vec<String>,
@@ -2558,7 +1872,7 @@ async fn end_terminals(session: &CodexSession, thread: &str, processes: Vec<Stri
 
 /// A native subagent's model, when no report named it yet (`registerSubagentThread`'s
 /// `thread/read`, then `thread/resume`).
-fn spawn_model_lookup(
+pub(super) fn spawn_model_lookup(
     engine: &Arc<crate::orchestration::engine::Engine>,
     session: &Arc<CodexSession>,
     native: String,
@@ -2629,7 +1943,11 @@ fn spawn_model_lookup(
 
 /// A child a fresh app-server resumes continues after the turns stored before this session;
 /// ordinals are unique per provider thread (`readLatestProviderTurnOrdinal`).
-async fn seed_resumed_child(engine: &super::Engine, session: &CodexSession, item: &Value) {
+pub(super) async fn seed_resumed_child(
+    engine: &super::Engine,
+    session: &CodexSession,
+    item: &Value,
+) {
     if item["type"] != "subAgentActivity" || item["kind"] != "interacted" {
         return;
     }
@@ -2659,7 +1977,7 @@ impl CodexSession {
     /// A parent turn's native subagent items (`registerSubagentActivity`,
     /// `registerSubagentThreads`, `updateSubagentStates`, `markSubagentUsage`). Returns the
     /// events and the children whose model Codex has not reported.
-    fn subagent_items(
+    pub(super) fn subagent_items(
         &self,
         parent: &Parent,
         method: &str,
@@ -2793,7 +2111,12 @@ impl CodexSession {
     }
 
     /// Traffic on a native subagent's own thread.
-    fn child_events(&self, method: &str, params: &Value, tag: &Tag) -> (Vec<Event>, Vec<String>) {
+    pub(super) fn child_events(
+        &self,
+        method: &str,
+        params: &Value,
+        tag: &Tag,
+    ) -> (Vec<Event>, Vec<String>) {
         let thread = params["threadId"].as_str().unwrap_or_default();
         match method {
             "turn/started" => {
@@ -2847,6 +2170,9 @@ impl CodexSession {
                 };
                 let parent = lock(&self.subagents).parent_of_turn(turn_id);
                 let Some(parent) = parent else {
+                    if method == APP_READ {
+                        drop_app(params);
+                    }
                     return (Vec::new(), Vec::new());
                 };
                 let (mut events, unknown) = self.subagent_items(&parent, method, params, tag);
@@ -2858,66 +2184,43 @@ impl CodexSession {
 }
 
 /// The client id of a user message Codex recorded (`markSteerRecorded`).
-fn recorded_steer<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
+pub(super) fn recorded_steer<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
     matches!(method, "item/started" | "item/completed")
         .then_some(&params["item"])
         .filter(|item| item["type"] == "userMessage")
         .and_then(|item| item["clientId"].as_str())
 }
 
-/// `buildCodexAdditionalContext`: T3's orchestration, runtime and tool notes for a thread that
-/// carries T3's MCP server, one entry per section so each stays under Codex's per-entry cap.
-fn additional_context(
-    providers: &Providers,
-    mcp: Option<&McpProviderSessionConfig>,
-    model: &str,
-    effort: Option<&str>,
-) -> Option<Value> {
-    use super::instructions;
-    let mcp = mcp?;
-    let has = |capability: &str| mcp.capabilities.iter().any(|c| c == capability);
-    let settings = read_settings(&providers.engine().config.settings_path());
-    let feedback = settings
-        .get("agentFeedback")
-        .and_then(|feedback| feedback.get("mode"))
-        .and_then(Value::as_str)
-        .unwrap_or("off");
-    let mut context = Map::new();
-    for (index, section) in instructions::orchestration_sections(true, true)
-        .into_iter()
-        .enumerate()
-    {
-        context.insert(
-            format!("t3_code_orchestration_{:02}", index + 1),
-            json!({"kind": "application", "value": section}),
-        );
+fn external(key: &str, text: &Value) -> String {
+    let text = text.as_str().unwrap_or_default();
+    format!("<external_{key}>{text}</external_{key}>")
+}
+
+/// The id of the turn `turn/start` answered with.
+pub(super) fn native_turn_id(answer: &Value) -> Option<&str> {
+    str_field(&answer["turn"], "id")
+}
+
+/// The version in the app-server's user agent.
+fn agent_version(initialized: &Value) -> Option<&str> {
+    initialized["userAgent"]
+        .as_str()?
+        .split_once('/')?
+        .1
+        .split_whitespace()
+        .next()
+}
+
+/// `compactionKeepsAdditionalContext`, by the app-server's version.
+fn keeps_context(initialized: &Value) -> bool {
+    let mut parts = agent_version(initialized)
+        .unwrap_or_default()
+        .split('.')
+        .map(str::parse::<u32>);
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => major > 0 || minor >= 171,
+        _ => false,
     }
-    context.insert(
-        "t3_code_runtime".into(),
-        json!({"kind": "application", "value": instructions::runtime_instructions(
-        &instructions::RuntimeInstructions {
-            harness: "Codex",
-            agent_feedback: feedback,
-            model: Some(model),
-            model_name: None,
-            reasoning_effort: effort,
-            pull_request_linking: true,
-        })}),
-    );
-    let tools: Vec<String> = [
-        has("preview").then(|| instructions::BROWSER_TOOL_INSTRUCTIONS.to_owned()),
-        has("device").then(instructions::device_instructions),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if !tools.is_empty() {
-        context.insert(
-            "t3_code_tools".into(),
-            json!({"kind": "application", "value": tools.join("\n\n")}),
-        );
-    }
-    Some(Value::Object(context))
 }
 
 /// `CODEX_PROMPT_SUGGESTION_PROMPT`.
@@ -2925,7 +2228,7 @@ const PROMPT_SUGGESTION_PROMPT: &str = "Predict the next message the user will s
 
 /// `samplePromptSuggestion`: best effort, since older Codex lacks `thread/sample` and a sample
 /// fails once the user sends again.
-async fn sample_prompt_suggestion(
+pub(super) async fn sample_prompt_suggestion(
     providers: &Providers,
     client: &AcpClient,
     started: &super::Started,
@@ -2969,6 +2272,49 @@ pub(super) async fn write_by_thread(
         batch.push(event);
     }
     engine.write(batch, Vec::new()).await
+}
+
+/// What still arrives for a run that has settled.
+pub(super) async fn late_messages(
+    providers: &Arc<Providers>,
+    session: &Arc<CodexSession>,
+    backlog: &mut VecDeque<Inbound>,
+    inbound: &mut mpsc::UnboundedReceiver<Inbound>,
+) {
+    inbound.close();
+    while let Some(message) = backlog.pop_front().or_else(|| inbound.try_recv().ok()) {
+        late_message(providers, session, message).await;
+    }
+}
+
+async fn late_message(providers: &Arc<Providers>, session: &Arc<CodexSession>, message: Inbound) {
+    match message {
+        Inbound::Notification { method, params } => {
+            late_notification(providers, session, &method, &params).await;
+        }
+        Inbound::Request { id, method, params } => {
+            let shown = late_request(providers, session, id.clone(), &method, &params).await;
+            if !shown {
+                let refusal = "No T3 Code turn is waiting for this request.";
+                let _ = session.client.respond_error(id, -32000, refusal).await;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Starts the wait after which a settled run's thread is unloaded.
+pub(super) fn release_after(
+    providers: Arc<Providers>,
+    session: Arc<CodexSession>,
+    started: super::Started,
+    native: String,
+) {
+    let generation = lock(&session.thread_turns).get(&started.thread_id).copied();
+    *lock(&session.last_activity) = tokio::time::Instant::now();
+    tokio::spawn(async move {
+        release_when_idle(&providers, &session, &started, &native, generation).await;
+    });
 }
 
 /// `ProviderSessionManager`'s idle release: this thread is unloaded, then the app-server closes
@@ -3098,14 +2444,14 @@ impl CodexSession {
     /// Unloads a thread from the app-server (`thread/unsubscribe`) and forgets it; its next turn
     /// attaches and resumes it. False when Codex refused, which keeps the thread attached.
     async fn unload(&self, native_thread_id: &str, thread_id: &str) -> bool {
-        if let Err(error) = self
-            .client
-            .request("thread/unsubscribe", json!({"threadId": native_thread_id}))
-            .await
-        {
+        lock(&self.approvals).remove(native_thread_id);
+        // Another writer can take an unloaded thread, so its goal is no longer T3's to pause.
+        self.goals.drop_load(native_thread_id);
+        if let Err(error) = self.unsubscribe(native_thread_id).await {
             eprintln!("codex: failed to unload an idle thread: {error}");
             return false;
         }
+        self.goals.end_orphan(native_thread_id, None);
         lock(&self.loaded).remove(native_thread_id);
         lock(&self.routes).remove(native_thread_id);
         lock(&self.bound).retain(|bound| bound != thread_id);
@@ -3120,7 +2466,7 @@ impl CodexSession {
 
     /// Republishes the session to every attached thread when its startup phase changed
     /// (`reportStartupPhase`).
-    fn report_phase(&self) -> Vec<Event> {
+    pub(super) fn report_phase(&self) -> Vec<Event> {
         let payload = {
             let mut phase = lock(&self.phase);
             let next = phase.current();
@@ -3212,6 +2558,7 @@ mod tests {
             Some("medium"),
             &json!({"mcp_servers": {"local": {"command": "x"}, "remote": {"url": "http://x"}}}),
             None,
+            false,
         );
         assert_eq!(config["mcp_servers.local.env.T3CODE_THREAD_ID"], "t1");
         assert!(!config.contains_key("mcp_servers.remote.env.T3CODE_THREAD_ID"));
@@ -3235,6 +2582,7 @@ mod tests {
             None,
             &json!({"mcp_servers": {"t3-code": {"command": "x"}, "a.b": {"command": "y"}}}),
             Some(&session),
+            true,
         );
         assert_eq!(
             serde_json::to_string(&config["mcp_servers.t3-code"]).unwrap(),

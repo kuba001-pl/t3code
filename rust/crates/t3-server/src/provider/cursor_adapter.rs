@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
+use super::failure::Failure;
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
 use crate::time::now_iso;
@@ -29,15 +30,13 @@ pub fn native_ref(native_id: &str, strength: &str) -> Value {
 
 /// `makeProviderFailure` with a message and class.
 pub fn failure(message: &str, class: &str, code: Option<String>) -> Value {
-    let message = if message.is_empty() {
-        "Provider turn failed."
-    } else {
-        message
-    };
-    let message: String = message.chars().take(4_096).collect();
-    json!({"class": class, "message": message,
-        "code": code.map(|code| code.chars().take(128).collect::<String>()).filter(|code| !code.is_empty()),
-        "retryable": null})
+    Failure {
+        class: Some(class),
+        message: Some(message),
+        code: code.as_deref(),
+        ..Failure::default()
+    }
+    .build()
 }
 
 fn trimmed(value: &Value) -> Option<String> {

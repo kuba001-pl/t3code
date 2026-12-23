@@ -22,23 +22,6 @@ use crate::orchestration::str_field;
 const SIGN_IN_HOSTS: &[&str] = &["claude.ai", "claude.com", "anthropic.com"];
 const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CODE_LENGTH: usize = 4_096;
-/// A Claude Code session that launched T3 exports these; a claude started with them acts as
-/// part of that session (`CLAUDE_HOST_SESSION_VARIABLES`).
-const HOST_SESSION_VARIABLES: &[&str] = &[
-    "CLAUDECODE",
-    "CLAUDE_CODE_SESSION_ID",
-    "CLAUDE_CODE_HOST_SESSION_ID",
-    "CLAUDE_CODE_CHILD_SESSION",
-    "CLAUDE_CODE_SESSION_ATTENDED",
-    "CLAUDE_CODE_MESSAGING_SOCKET",
-    "CLAUDE_CODE_MESSAGING_TOKEN",
-    "CLAUDE_CODE_EXECPATH",
-    "CLAUDE_CODE_DESKTOP_APP_VERSION",
-    "CLAUDE_EFFORT",
-    "CLAUDE_PID",
-    "CLAUDE_AGENT_SDK_VERSION",
-];
-
 pub(crate) fn methods() -> Vec<Value> {
     vec![
         json!({"id": "claudeai", "name": "Claude subscription",
@@ -70,8 +53,7 @@ impl ClaudeAuth {
     pub fn new(instance_id: &str, entry: &Value, status: Arc<Status>) -> Self {
         let config = &entry["config"];
         let launch = super::claude::launch_base(entry);
-        let mut env = vec![("CLAUDE_CODE_ENTRYPOINT".to_owned(), "t3-code".to_owned())];
-        env.extend(launch.env);
+        let env = launch.env;
         let config_dir = env
             .iter()
             .rev()
@@ -105,7 +87,7 @@ impl ClaudeAuth {
     fn command(&self, args: &[&str], cwd: &std::path::Path) -> Command {
         let mut command = Command::new(&self.binary);
         command.args(args).current_dir(cwd);
-        for name in HOST_SESSION_VARIABLES
+        for name in super::claude::HOST_SESSION_VARIABLES
             .iter()
             .copied()
             .chain(["ELECTRON_RUN_AS_NODE"])

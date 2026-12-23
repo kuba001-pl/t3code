@@ -254,7 +254,7 @@ pub(crate) async fn fork_thread(
 }
 
 /// `/\bsession \S+ is archived\b|\bcodex unarchive\b/i`.
-fn is_archived_error(message: &str) -> bool {
+pub(super) fn is_archived_error(message: &str) -> bool {
     let lower = message.to_lowercase();
     if lower.contains("codex unarchive") {
         return true;

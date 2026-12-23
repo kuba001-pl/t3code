@@ -274,10 +274,14 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
     }
     match tag {
         "server.probe" => success(json!({"serverTime": crate::time::now_iso()})),
-        "server.getConfig" => success(server_config::build_config(
-            &state.config_inputs(session),
-            false,
-        )),
+        "server.getConfig" => {
+            let mut config = server_config::build_config(&state.config_inputs(session), false);
+            if let Some(providers) = config["providers"].as_array_mut() {
+                let status = &state.orchestrator.providers.status;
+                status.attach_workspaces(providers);
+            }
+            success(config)
+        }
         "server.updateProvider" => {
             let providers = state.orchestrator.providers.clone();
             match crate::provider::maintenance_runner::update_provider(providers, &payload).await {
@@ -398,17 +402,8 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             }
         }
         "server.refreshProviders" => {
-            let catalog_only = payload["modelCatalogOnly"] == true;
-            let one = !payload["instanceId"].is_null();
-            // The sources belong to no instance, so a refresh of one leaves them alone.
-            if !one && !catalog_only {
-                crate::host::usage_sources::refresh(state).await;
-            }
-            let providers = state.orchestrator.providers.status.refresh().await;
-            let omitted = payload["omitProviders"] == true && !(one && !payload["cwd"].is_null());
-            if catalog_only || payload["limitsOnly"] == true || omitted {
-                return success(json!({"providers": []}));
-            }
+            let providers =
+                crate::provider::workspace_snapshots::refresh_providers(state, &payload).await;
             success(json!({"providers": providers}))
         }
         "orchestration.subscribeShell" => {
@@ -1098,6 +1093,13 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
         wire["cause"] = json!({
             "message": refusal.0,
             "name": "OrchestratorProviderSelectionBusyError",
+        });
+    } else if let CommitError::Refused(refusal) = error
+        && refusal.0 == crate::orchestration::pr_watch::SUBAGENT_READ_ONLY
+    {
+        wire["cause"] = json!({
+            "message": refusal.0,
+            "name": "OrchestratorSubagentThreadReadOnlyError",
         });
     } else if let CommitError::Refused(refusal) = error
         && crate::host::managed_policy::is_ceiling_refusal(&refusal.0)

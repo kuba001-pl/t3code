@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
+use super::acp_adapter::with_plan_step_durations;
 use super::cursor_adapter::{failure, read_tool_label, search_tool_label, stable_json};
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
@@ -18,6 +19,51 @@ const SEARCH_PREVIEW_MAX_CHARS: usize = 8_000;
 
 pub fn native_ref(native_id: &str, strength: &str) -> Value {
     json!({"driver": DRIVER, "nativeId": native_id, "strength": strength})
+}
+
+/// `OpenCodeProviderCapabilitiesV2`: OpenCode 1.x serves one thread per session.
+pub fn capabilities_v1() -> Value {
+    let mut value = capabilities(false);
+    for (group, key, supported) in [
+        (
+            "sessions",
+            "supportsMultipleProviderThreadsPerSession",
+            false,
+        ),
+        ("sessions", "supportsRuntimeModeSwitchInSession", false),
+        ("threads", "canForkFromSubagentThread", true),
+        ("streaming", "streamsToolOutput", true),
+        ("tools", "supportsMcpTools", true),
+        ("subagents", "canForkSubagentThread", true),
+        ("context", "canGenerateSummaries", true),
+    ] {
+        value[group][key] = json!(supported);
+    }
+    if let Some(tools) = value["tools"].as_object_mut() {
+        tools.shift_remove("supportsBackgroundWait");
+    }
+    if let Some(turns) = value["turns"].as_object_mut() {
+        turns.shift_remove("supportsNativeGoals");
+    }
+    value
+}
+
+/// Native goals came with OpenCode 2.2.5.
+pub fn has_native_goals(version: &str) -> bool {
+    semver_at_least(version, (2, 2, 5))
+}
+
+pub(super) fn semver_at_least(version: &str, minimum: (u64, u64, u64)) -> bool {
+    let mut parts = version
+        .trim_start_matches('v')
+        .split(['.', '-', '+'])
+        .map(|part| part.parse::<u64>().unwrap_or(0));
+    let found = (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    );
+    found >= minimum
 }
 
 /// `OpenCode2ProviderCapabilities` with `supportsNativeGoals` for the server's version.
@@ -306,7 +352,7 @@ enum ToolKind {
 
 /// `openCodeToolProjectionKind`.
 fn tool_kind(name: &str) -> ToolKind {
-    if name.starts_with("mcp__") {
+    if name.starts_with("mcp__") || super::acp_tools::t3_tool_id(name).is_some() {
         return ToolKind::Dynamic;
     }
     let normalized = name.to_lowercase();
@@ -335,7 +381,7 @@ fn tool_kind(name: &str) -> ToolKind {
 }
 
 /// `openCodeCommandFailed`.
-fn command_failed(name: &str, metadata: &Value) -> bool {
+pub(super) fn command_failed(name: &str, metadata: &Value) -> bool {
     tool_kind(name) == ToolKind::Command
         && record_number(metadata, &["exit", "exitCode"])
             .and_then(|code| code.as_f64())
@@ -378,12 +424,41 @@ fn search_preview(output: &str) -> String {
     String::from_utf16_lossy(&units[..end])
 }
 
+/// `openCodeToolOutput`: the text, with the images among the files a tool returned.
+pub(super) fn tool_output(output: Option<&str>, files: &[Value]) -> Option<Value> {
+    const MAX_IMAGES: usize = 8;
+    static IMAGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^data:(image/(?:gif|jpeg|png|webp));base64,([a-z0-9+/]+={0,2})$")
+            .expect("image data url")
+    });
+    let images = files
+        .iter()
+        .filter_map(|file| {
+            let data = IMAGE.captures(file["url"].as_str().or_else(|| file["uri"].as_str())?)?;
+            let mime = file["mime"].as_str()?.to_lowercase();
+            (data[1].to_lowercase() == mime)
+                .then(|| json!({"type": "image", "mimeType": mime, "data": &data[2]}))
+        })
+        .take(MAX_IMAGES)
+        .collect::<Vec<_>>();
+    if images.is_empty() {
+        return output.map(|output| json!(output));
+    }
+    let mut content = Vec::with_capacity(images.len() + 1);
+    if let Some(output) = output.filter(|output| !output.is_empty()) {
+        content.push(json!({"type": "text", "text": output}));
+    }
+    content.extend(images);
+    Some(json!({"content": content}))
+}
+
 /// `openCodeToolTurnItem` over an item base.
-fn tool_item(
+pub(super) fn tool_item(
     mut item: Map<String, Value>,
     name: &str,
     input: &Value,
     output: Option<&str>,
+    files: &[Value],
     metadata: &Value,
 ) -> Value {
     let status_failed = item.get("status") == Some(&json!("failed"));
@@ -483,10 +558,15 @@ fn tool_item(
                 item.insert("pattern".into(), json!(pattern));
             }
             if let (Some(output), Some(root)) = (output.filter(|o| !o.trim().is_empty()), root) {
-                item.insert(
-                    "results".into(),
-                    json!([{"fileName": root, "preview": search_preview(output)}]),
+                // Glob lists paths, and a file name like `rules:12:strict.ts` reads as a match.
+                let matches = (!listing)
+                    .then(|| super::acp_tools::parse_grep_output(output, &root, false))
+                    .flatten();
+                let results = matches.map_or_else(
+                    || json!([{"fileName": root, "preview": search_preview(output)}]),
+                    Value::Array,
                 );
+                item.insert("results".into(), results);
             }
         }
         ToolKind::WebSearch => {
@@ -519,8 +599,8 @@ fn tool_item(
             item.insert("type".into(), json!("dynamic_tool"));
             item.insert("toolName".into(), json!(name));
             item.insert("input".into(), input.clone());
-            if let Some(output) = cleaned {
-                item.insert("output".into(), json!(output));
+            if let Some(output) = tool_output(cleaned.as_deref(), files) {
+                item.insert("output".into(), output);
             }
         }
     }
@@ -568,6 +648,29 @@ impl ShellTool {
     }
 }
 
+/// A call that started a background image (`experimental_image_generate`).
+pub(super) struct ImageLaunch {
+    pub(super) job_id: String,
+    pub(super) tool_id: String,
+    pub(super) tool: ShellTool,
+    pub(super) path: String,
+    pub(super) model: String,
+    pub(super) output: String,
+    pub(super) metadata: Value,
+    pub(super) files: Vec<Value>,
+}
+
+/// The files among what a tool returned.
+fn files_of(content: &Value) -> Vec<Value> {
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "file")
+        .cloned()
+        .collect()
+}
+
 struct Retry {
     retry: Value,
     failure: Value,
@@ -601,6 +704,8 @@ pub struct OcTurn {
     next_ordinal: i64,
     texts: Vec<(String, Text)>,
     tools: Vec<(String, Tool)>,
+    /// Images that began since the session last took them over.
+    pub(super) image_launches: Vec<ImageLaunch>,
     usage: [i64; 5],
     steps: i64,
     started_steps: i64,
@@ -612,7 +717,9 @@ pub struct OcTurn {
     pub unsent: bool,
     pub window: Option<i64>,
     stored_nodes: HashMap<String, Value>,
-    pub todo_plan_id: Option<String>,
+    todo_plan_id: Option<String>,
+    /// The plan as last stored, which times the next one's steps.
+    todo_plan: Option<Value>,
     todo_started: Option<String>,
     /// The last assistant text this turn completed.
     pub answer: Option<String>,
@@ -625,6 +732,30 @@ pub struct OcTurn {
     pub missed_events: bool,
 }
 
+/// The plan steps of OpenCode's todos. Plan steps have no cancelled status, and a cancelled todo
+/// is not outstanding work, so it is dropped.
+pub(super) fn todo_steps(native_id: &str, todos: &Value) -> Vec<Value> {
+    todos
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, todo)| todo["status"] != "cancelled")
+        .map(|(index, todo)| {
+            let text = todo["content"].as_str().unwrap_or_default().trim();
+            json!({
+                "id": format!("{native_id}:{}", index + 1),
+                "text": if text.is_empty() { format!("Todo {}", index + 1) } else { text.to_owned() },
+                "status": match todo["status"].as_str() {
+                    Some("completed") => "completed",
+                    Some("in_progress") => "running",
+                    _ => "pending",
+                },
+            })
+        })
+        .collect()
+}
+
 impl OcTurn {
     pub fn new(ctx: Ctx, provider_turn: Value, window: Option<i64>) -> Self {
         let ordinal = provider_turn["ordinal"].as_i64().unwrap_or(1);
@@ -635,6 +766,7 @@ impl OcTurn {
             next_ordinal: ordinal * 100 + 1,
             texts: Vec::new(),
             tools: Vec::new(),
+            image_launches: Vec::new(),
             usage: [0; 5],
             steps: 0,
             started_steps: 0,
@@ -646,6 +778,7 @@ impl OcTurn {
             window,
             stored_nodes: HashMap::new(),
             todo_plan_id: None,
+            todo_plan: None,
             todo_started: None,
             answer: None,
             closing: None,
@@ -687,6 +820,15 @@ impl OcTurn {
                 true
             })
             .collect()
+    }
+
+    /// A child turn's items count from 1, not from its place in a thread's runs.
+    pub fn start_items_at(&mut self, ordinal: i64) {
+        self.next_ordinal = ordinal;
+    }
+
+    pub fn has_ordinal(&self, native_id: &str) -> bool {
+        self.ordinals.contains_key(native_id)
     }
 
     /// `ordinalOf`.
@@ -741,7 +883,7 @@ impl OcTurn {
     }
 
     /// `itemBase`.
-    fn item_base(
+    pub(super) fn item_base(
         &mut self,
         native_id: &str,
         status: &str,
@@ -886,37 +1028,28 @@ impl OcTurn {
         self.tools.iter().position(|(tool, _)| tool == id)
     }
 
-    /// `emitTodo`.
-    fn emit_todo(&mut self, todos: &Value) -> Vec<Event> {
-        let plan_id = self
-            .todo_plan_id
+    pub fn plan_id(&mut self) -> String {
+        self.todo_plan_id
             .get_or_insert_with(|| {
                 let run = self.ctx.run_id.as_deref().unwrap_or_default();
                 ids::plan(&self.ctx.thread_id, DRIVER, run)
             })
-            .clone();
+            .clone()
+    }
+
+    pub fn timed_plan(&mut self, plan: &Value) -> Value {
+        let timed = with_plan_step_durations(plan, self.todo_plan.as_ref(), &now_iso());
+        self.todo_plan = Some(timed.clone());
+        timed
+    }
+
+    /// `emitTodo`.
+    fn emit_todo(&mut self, todos: &Value) -> Vec<Event> {
+        let plan_id = self.plan_id();
         let native_id = format!("{}:todo:{}", self.ctx.session_id, self.provider_turn_id());
         let now = now_iso();
         let started_at = self.todo_started.get_or_insert_with(|| now.clone()).clone();
-        let steps: Vec<Value> = todos
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .filter(|(_, todo)| todo["status"] != "cancelled")
-            .map(|(index, todo)| {
-                let text = todo["content"].as_str().unwrap_or_default().trim();
-                json!({
-                    "id": format!("{native_id}:{}", index + 1),
-                    "text": if text.is_empty() { format!("Todo {}", index + 1) } else { text.to_owned() },
-                    "status": match todo["status"].as_str() {
-                        Some("completed") => "completed",
-                        Some("in_progress") => "running",
-                        _ => "pending",
-                    },
-                })
-            })
-            .collect();
+        let steps = todo_steps(&native_id, todos);
         let mut item = self.item_base(&native_id, "completed", &started_at, Some(&now), &now);
         let node_id = ids::provider_node(DRIVER, &native_id);
         let mut events = vec![self.node(
@@ -927,13 +1060,12 @@ impl OcTurn {
             Some(&now),
         )];
         let all_done = steps.iter().all(|step| step["status"] == "completed");
-        events.push(self.event(
-            "plan.updated",
-            &node_id,
-            json!({"id": plan_id, "threadId": self.ctx.thread_id, "runId": self.ctx.run_id,
+        let plan = self.timed_plan(
+            &json!({"id": plan_id, "threadId": self.ctx.thread_id, "runId": self.ctx.run_id,
                 "nodeId": node_id, "kind": "todo_list",
                 "status": if all_done { "completed" } else { "active" }, "steps": steps}),
-        ));
+        );
+        events.push(self.event("plan.updated", &node_id, plan));
         item.insert("type".into(), json!("todo_list"));
         item.insert("title".into(), json!("Todo list"));
         item.insert("planId".into(), json!(plan_id));
@@ -948,6 +1080,7 @@ impl OcTurn {
         id: &str,
         status: &str,
         output: Option<&str>,
+        files: &[Value],
         metadata: &Value,
         native_task: Option<&str>,
     ) -> Vec<Event> {
@@ -995,7 +1128,7 @@ impl OcTurn {
         } else {
             &Value::Null
         };
-        let item = tool_item(base, &name, &input, output, completed_metadata);
+        let item = tool_item(base, &name, &input, output, files, completed_metadata);
         events.push(self.event(
             "turn-item.updated",
             &ids::provider_node(DRIVER, &native_id),
@@ -1014,6 +1147,33 @@ impl OcTurn {
         output: &str,
         exit: Option<i64>,
     ) -> Vec<Event> {
+        let mut metadata = json!({"shellID": shell_id});
+        if let Some(exit) = exit {
+            metadata["exit"] = json!(exit);
+        }
+        self.emit_detached(
+            tool_id,
+            tool,
+            status,
+            Some(output),
+            &[],
+            &metadata,
+            Some(shell_id),
+        )
+    }
+
+    /// The item of a call whose work outlives it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_detached(
+        &mut self,
+        tool_id: &str,
+        tool: &ShellTool,
+        status: &str,
+        output: Option<&str>,
+        files: &[Value],
+        metadata: &Value,
+        native_task: Option<&str>,
+    ) -> Vec<Event> {
         self.tools.push((
             tool_id.to_owned(),
             Tool {
@@ -1022,13 +1182,43 @@ impl OcTurn {
                 started_at: tool.started_at.clone(),
             },
         ));
-        let mut metadata = json!({"shellID": shell_id});
-        if let Some(exit) = exit {
-            metadata["exit"] = json!(exit);
-        }
-        let events = self.emit_tool(tool_id, status, Some(output), &metadata, Some(shell_id));
+        let events = self.emit_tool(tool_id, status, output, files, metadata, native_task);
         self.tools.retain(|(id, _)| id != tool_id);
         self.stored(events)
+    }
+
+    /// Ends a call: its item, or the start of a background image.
+    fn complete_tool(&mut self, id: &str, content: &Value, metadata: &Value) -> Vec<Event> {
+        let output = text_of(content);
+        let files = files_of(content);
+        let job = self
+            .tool_index(id)
+            .filter(|index| self.tools[*index].1.name == "experimental_image_generate")
+            .and_then(|index| {
+                let text = |key: &str| metadata[key].as_str().map(str::to_owned);
+                Some((index, text("jobID")?, text("path")?, text("model")?))
+            });
+        let Some((index, job_id, path, model)) = job else {
+            let events = self.emit_tool(id, "completed", Some(&output), &files, metadata, None);
+            self.tools.retain(|(tool, _)| tool != id);
+            return events;
+        };
+        let tool = self.tools.remove(index).1;
+        self.image_launches.push(ImageLaunch {
+            job_id,
+            tool_id: id.to_owned(),
+            tool: ShellTool {
+                name: tool.name,
+                input: tool.input,
+                started_at: tool.started_at,
+            },
+            path,
+            model,
+            output,
+            metadata: metadata.clone(),
+            files,
+        });
+        Vec::new()
     }
 
     /// The call of a tool still open, for the shell it leaves running.
@@ -1279,28 +1469,18 @@ impl OcTurn {
                         started_at: now_iso(),
                     },
                 ));
-                events.extend(self.emit_tool(&id, "running", None, &Value::Null, None));
+                events.extend(self.emit_tool(&id, "running", None, &[], &Value::Null, None));
             }
             "session.tool.called" => {
                 let id = data["id"].as_str().unwrap_or_default().to_owned();
                 if let Some(index) = self.tool_index(&id) {
                     self.tools[index].1.input = data["input"].clone();
                 }
-                events.extend(self.emit_tool(&id, "running", None, &Value::Null, None));
+                events.extend(self.emit_tool(&id, "running", None, &[], &Value::Null, None));
             }
             "session.tool.success" => {
                 let id = data["id"].as_str().unwrap_or_default().to_owned();
-                let output = text_of(&data["content"]);
-                events.extend(self.emit_tool(
-                    &id,
-                    "completed",
-                    Some(&output),
-                    &data["metadata"],
-                    None,
-                ));
-                if let Some(index) = self.tool_index(&id) {
-                    self.tools.remove(index);
-                }
+                events.extend(self.complete_tool(&id, &data["content"], &data["metadata"]));
             }
             "session.tool.failed" => {
                 let id = data["id"].as_str().unwrap_or_default().to_owned();
@@ -1314,6 +1494,7 @@ impl OcTurn {
                     &id,
                     status,
                     message.as_deref(),
+                    &[],
                     &data["metadata"],
                     None,
                 ));
@@ -1485,15 +1666,14 @@ impl OcTurn {
         {
             self.tools[index].1.input = state["input"].clone();
         }
-        let (status, output) = match state["status"].as_str() {
-            Some("completed") => ("completed", Some(text_of(&state["content"]))),
-            Some("error") => (
-                "failed",
-                state["error"]["message"].as_str().map(str::to_owned),
-            ),
-            _ => return self.emit_tool(&id, "running", None, &Value::Null, None),
+        let message = match state["status"].as_str() {
+            Some("completed") => {
+                return self.complete_tool(&id, &state["content"], &state["metadata"]);
+            }
+            Some("error") => state["error"]["message"].as_str(),
+            _ => return self.emit_tool(&id, "running", None, &[], &Value::Null, None),
         };
-        let events = self.emit_tool(&id, status, output.as_deref(), &state["metadata"], None);
+        let events = self.emit_tool(&id, "failed", message, &[], &state["metadata"], None);
         self.tools.retain(|(tool, _)| *tool != id);
         events
     }
@@ -1554,7 +1734,7 @@ impl OcTurn {
         };
         let ids: Vec<String> = self.tools.iter().map(|(id, _)| id.clone()).collect();
         for id in ids {
-            events.extend(self.emit_tool(&id, tool_status, None, &Value::Null, None));
+            events.extend(self.emit_tool(&id, tool_status, None, &[], &Value::Null, None));
         }
         self.tools.clear();
         self.stored(events)
@@ -1701,35 +1881,40 @@ impl OcTurn {
             item["requestId"] = json!(request_id);
             item["requestKind"] = body["requestKind"].clone();
             item["prompt"] = body["prompt"].clone();
-            item["options"] = body["options"].clone();
+            if let Some(options) = body.get("options") {
+                item["options"] = options.clone();
+            }
         } else {
             item["title"] = json!("User input");
             item["type"] = json!("user_input_request");
             item["requestId"] = json!(request_id);
             item["questions"] = body["questions"].clone();
         }
-        let events = vec![
-            self.event("node.updated", &node_id, node.clone()),
-            self.event("turn-item.updated", &node_id, item.clone()),
-            self.event("runtime-request.updated", &node_id, request.clone()),
-        ];
-        (
-            Pending {
-                session_id: String::new(),
-                turn: 0,
-                request,
-                item,
-                node,
-                native_type,
-                native_id: native_id.to_owned(),
-                action: action.to_owned(),
-                resources,
-                save,
-                form,
-                answering: false,
-            },
-            events,
-        )
+        let pending = Pending {
+            session_id: String::new(),
+            turn: 0,
+            request,
+            item,
+            node,
+            native_type,
+            native_id: native_id.to_owned(),
+            action: action.to_owned(),
+            resources,
+            save,
+            form,
+            answering: false,
+        };
+        let events = self.request_events(&pending);
+        (pending, events)
+    }
+
+    pub fn request_events(&self, pending: &Pending) -> Vec<Event> {
+        let node_id = pending.node["id"].as_str().unwrap_or_default();
+        vec![
+            self.event("node.updated", node_id, pending.node.clone()),
+            self.event("turn-item.updated", node_id, pending.item.clone()),
+            self.event("runtime-request.updated", node_id, pending.request.clone()),
+        ]
     }
 
     /// `settleRequest` for a request OpenCode settled without T3's answer.

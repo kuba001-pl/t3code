@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::acp_registry::{
-    operation_error, platform_target, recent_index_for_prepare, resolve_distribution,
+    loaded_index, operation_error, platform_target, preferred_distribution,
+    recent_index_for_prepare, resolve_distribution,
 };
 
 const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -159,9 +160,25 @@ struct Catalog {
     caches: PathBuf,
     tools: PathBuf,
     env_path: Option<String>,
+    /// The instance's own variables, over the server's.
+    env: Vec<(String, String)>,
 }
 
 impl Catalog {
+    fn new(base_dir: &Path, caches: &Path, env: Vec<(String, String)>) -> Self {
+        let env_path = env
+            .iter()
+            .rfind(|(name, _)| name == "PATH")
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var("PATH").ok());
+        Self {
+            caches: caches.to_owned(),
+            tools: base_dir.join("tools"),
+            env_path,
+            env,
+        }
+    }
+
     fn agent_root(&self, agent: &Value) -> PathBuf {
         self.tools
             .join(agent["id"].as_str().unwrap_or_default())
@@ -952,6 +969,9 @@ async fn ensure_global_package(
         Some(entry) => entry.1 = value,
         None => env.push((key.to_owned(), value)),
     };
+    for (key, value) in &catalog.env {
+        set(&mut env, key, value.clone());
+    }
     if distribution == "npx" {
         set(
             &mut env,
@@ -1056,6 +1076,304 @@ fn merge_path(directory: &str, current: Option<&str>) -> String {
     entries.join(":")
 }
 
+/// `compatibleDistribution`'s failure.
+fn incompatible(agent_id: &str, preference: &str) -> InstallError {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        os => os,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        arch => arch,
+    };
+    let wanted = if preference == "auto" {
+        "compatible"
+    } else {
+        preference
+    };
+    error(
+        if platform_target().is_none() {
+            "unsupported_platform"
+        } else {
+            "unsupported_distribution"
+        },
+        format!("ACP Registry agent {agent_id} has no {wanted} distribution for {os}-{arch}."),
+    )
+}
+
+/// What an instance's settings say to launch.
+struct Settings<'a> {
+    agent_id: &'a str,
+    preference: &'a str,
+    /// `commandPath`: the user's executable in place of the distribution's.
+    executable: &'a str,
+}
+
+impl<'a> Settings<'a> {
+    /// `None` for a local command.
+    fn of(config: &'a Value) -> Option<Self> {
+        let text = |key: &str| config[key].as_str().unwrap_or_default().trim();
+        (config["source"] != "local").then(|| Self {
+            agent_id: text("agentId"),
+            preference: Some(text("distribution"))
+                .filter(|preference| !preference.is_empty())
+                .unwrap_or("auto"),
+            executable: text("commandPath"),
+        })
+    }
+
+    fn agent<'i>(&self, index: &'i Value) -> Option<&'i Value> {
+        index["agents"]
+            .as_array()?
+            .iter()
+            .find(|agent| agent["id"] == self.agent_id)
+    }
+
+    fn distribution(&self, agent: &Value) -> Option<(&'static str, Value)> {
+        preferred_distribution(
+            agent,
+            platform_target().as_deref(),
+            self.preference,
+            !self.executable.is_empty(),
+        )
+    }
+}
+
+/// Whether an instance's agent can start here (`AcpRegistryCatalog.inspect`), as its status says it.
+pub(super) struct Inspection {
+    pub ready: bool,
+    pub installed: bool,
+    pub version: Value,
+    pub status: &'static str,
+    pub message: Option<String>,
+    pub documentation_url: Option<String>,
+    /// The icon the registry lists for the agent.
+    pub icon: Option<String>,
+}
+
+pub(super) async fn inspect(base_dir: &Path, caches: &Path, instance: &Value) -> Inspection {
+    let not_ready = |status: &'static str, version: Value, message: String| Inspection {
+        ready: false,
+        installed: false,
+        version,
+        status,
+        message: Some(message),
+        documentation_url: None,
+        icon: None,
+    };
+    let ready = |version: Value, agent: &Value| Inspection {
+        ready: true,
+        installed: true,
+        version,
+        status: "ready",
+        message: None,
+        documentation_url: ["website", "repository"]
+            .iter()
+            .find_map(|key| agent[*key].as_str())
+            .map(str::to_owned),
+        icon: agent["icon"].as_str().map(str::to_owned),
+    };
+    let config = &instance["config"];
+    let catalog = Catalog::new(base_dir, caches, super::acp_flavor::instance_env(instance));
+    let runs = |command: &str| resolve_executable(command, catalog.env_path.as_deref()).is_some();
+    let unconfigured = || {
+        let message = "Select an ACP Registry agent or configure a local ACP executable before starting a thread.";
+        not_ready("warning", Value::Null, message.into())
+    };
+    let Some(settings) = Settings::of(config) else {
+        let command = config["commandPath"].as_str().unwrap_or_default().trim();
+        if command.is_empty() {
+            return unconfigured();
+        }
+        if !runs(command) {
+            let message = "Local ACP executable is not available on this environment's PATH.";
+            return not_ready("error", Value::Null, message.into());
+        }
+        return ready(Value::Null, &Value::Null);
+    };
+    let id = settings.agent_id;
+    if id.is_empty() {
+        return unconfigured();
+    }
+    let index = match loaded_index(caches).await {
+        Ok(index) => index,
+        Err(error) => {
+            let reason = error["message"].as_str().unwrap_or_default();
+            let message = format!("Could not inspect ACP Registry agent: {reason}");
+            return not_ready("error", Value::Null, message);
+        }
+    };
+    let Some(agent) = settings.agent(&index) else {
+        let message = format!("ACP Registry does not contain agent '{id}'.");
+        return not_ready("error", Value::Null, message);
+    };
+    let version = agent["version"].clone();
+    let Some((kind, entry)) = settings.distribution(agent) else {
+        let message = format!(
+            "ACP Registry agent '{id}' has no compatible distribution for this environment."
+        );
+        return not_ready("error", version, message);
+    };
+    let missing = |runner: &str| {
+        let message =
+            format!("ACP executable '{runner}' is not available on this environment's PATH.");
+        not_ready("error", version.clone(), message)
+    };
+    if !settings.executable.is_empty() {
+        return if runs(settings.executable) {
+            ready(Value::Null, agent)
+        } else {
+            missing(settings.executable)
+        };
+    }
+    if kind != "binary" {
+        let runner = if kind == "npx" { "npm" } else { "uv" };
+        return if runs(runner) {
+            ready(version, agent)
+        } else {
+            missing(runner)
+        };
+    }
+    let platform = platform_target().unwrap_or_default();
+    let segments = command_segments(entry["cmd"].as_str().unwrap_or_default());
+    let Some(segments) = segments else {
+        let message = format!(
+            "ACP Registry agent '{id}' has no compatible distribution for this environment."
+        );
+        return not_ready("error", version, message);
+    };
+    let root = catalog.agent_root(agent).join(&platform);
+    let executable = segments.iter().fold(root.clone(), |path, s| path.join(s));
+    // Any prepared version keeps the agent ready; a launch installs the current one.
+    let prepared = || {
+        std::fs::read_dir(catalog.tools.join(id))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|version| version.path().join(&platform).exists())
+    };
+    if !executable.exists() {
+        if prepared() {
+            return ready(version, agent);
+        }
+        let message =
+            format!("ACP Registry agent '{id}' has not been prepared on this environment.");
+        return not_ready("warning", version, message);
+    }
+    match assert_executable_in_root(&root, &executable, false) {
+        Ok(_) => ready(version, agent),
+        Err(error) => {
+            let detail = if error.detail.is_empty() {
+                format!("Could not validate cached ACP Registry agent {id}.")
+            } else {
+                error.detail
+            };
+            let message = format!("Could not inspect ACP Registry agent: {detail}");
+            not_ready("error", Value::Null, message)
+        }
+    }
+}
+
+/// `AcpRegistryCatalog.resolve`: the instance as the local command that launches its agent, which
+/// installs a registry agent's current version when it is not there yet.
+pub(super) async fn launchable(
+    base_dir: &Path,
+    caches: &Path,
+    instance: &Value,
+) -> Result<Value, Value> {
+    let Some(settings) = Settings::of(&instance["config"]) else {
+        return Ok(instance.clone());
+    };
+    if settings.agent_id.is_empty() {
+        let detail = "ACP Registry provider requires a registry agent ID.";
+        return Err(error("agent_not_configured", detail).into_operation());
+    }
+    let catalog = Catalog::new(base_dir, caches, super::acp_flavor::instance_env(instance));
+    let index = loaded_index(caches).await?;
+    let failure = match resolve(&catalog, &settings, &index, instance).await {
+        Ok(resolved) => return Ok(resolved),
+        Err(failure) => failure,
+    };
+    // A cached index can pin a version whose archive was since removed upstream.
+    if failure.reason == "download_failed"
+        && let Ok(latest) = recent_index_for_prepare(caches).await
+    {
+        let identity = |index: &Value| {
+            let agent = settings.agent(index)?;
+            Some((agent["version"].clone(), settings.distribution(agent)?))
+        };
+        if identity(&latest) != identity(&index) {
+            return resolve(&catalog, &settings, &latest, instance)
+                .await
+                .map_err(InstallError::into_operation);
+        }
+    }
+    Err(failure.into_operation())
+}
+
+async fn resolve(
+    catalog: &Catalog,
+    settings: &Settings<'_>,
+    index: &Value,
+    instance: &Value,
+) -> Result<Value, InstallError> {
+    let id = settings.agent_id;
+    let agent = settings.agent(index).ok_or_else(|| {
+        error(
+            "agent_not_found",
+            format!("ACP Registry does not contain agent '{id}'."),
+        )
+    })?;
+    let (kind, entry) = settings
+        .distribution(agent)
+        .ok_or_else(|| incompatible(id, settings.preference))?;
+    let mut env = catalog.env.clone();
+    for (name, value) in entry["env"].as_object().into_iter().flatten() {
+        env.push((name.clone(), value.as_str().unwrap_or_default().to_owned()));
+    }
+    let command = if settings.executable.is_empty() {
+        let lock = permit(id);
+        let _held = lock.lock().await;
+        if kind == "binary" {
+            install_binary(catalog, agent, &entry).await?
+        } else {
+            let package = entry["package"].as_str().unwrap_or_default();
+            let installed = ensure_global_package(catalog, agent, kind, package).await?;
+            let path = env
+                .iter()
+                .rfind(|(name, _)| name == "PATH")
+                .map(|(_, value)| value.clone())
+                .or_else(|| catalog.env_path.clone());
+            let directory = installed["binDirectory"].as_str().unwrap_or_default();
+            env.push(("PATH".into(), merge_path(directory, path.as_deref())));
+            PathBuf::from(installed["executablePath"].as_str().unwrap_or_default())
+        }
+    } else {
+        let executable = settings.executable;
+        resolve_executable(executable, catalog.env_path.as_deref()).ok_or_else(|| {
+            error(
+                "runner_unavailable",
+                format!(
+                    "ACP Registry agent {id} requires '{executable}', but it is not available on this provider instance's PATH."
+                ),
+            )
+        })?
+    };
+    let mut resolved = instance.clone();
+    resolved["config"]["commandPath"] = json!(command);
+    resolved["config"]["commandArgs"] = match &entry["args"] {
+        Value::Null => json!([]),
+        args => args.clone(),
+    };
+    resolved["environment"] = env
+        .into_iter()
+        .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect();
+    Ok(resolved)
+}
+
 /// `server.prepareAcpRegistryAgent`.
 pub(crate) async fn prepare(base_dir: &Path, caches: &Path, input: &Value) -> Result<Value, Value> {
     let index = recent_index_for_prepare(caches).await?;
@@ -1079,36 +1397,9 @@ pub(crate) async fn prepare(base_dir: &Path, caches: &Path, input: &Value) -> Re
     };
     let target = platform_target();
     let Some((kind, entry)) = resolve_distribution(&agent, target.as_deref()) else {
-        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        let os = if os == "macos" {
-            "darwin"
-        } else if os == "windows" {
-            "win32"
-        } else {
-            os
-        };
-        let arch = match arch {
-            "x86_64" => "x64",
-            "aarch64" => "arm64",
-            other => other,
-        };
-        return Err(error(
-            if target.is_none() {
-                "unsupported_platform"
-            } else {
-                "unsupported_distribution"
-            },
-            format!(
-                "ACP Registry agent {agent_id} has no compatible distribution for {os}-{arch}."
-            ),
-        )
-        .into_operation());
+        return Err(incompatible(&agent_id, "auto").into_operation());
     };
-    let catalog = Catalog {
-        caches: caches.to_owned(),
-        tools: base_dir.join("tools"),
-        env_path: std::env::var("PATH").ok(),
-    };
+    let catalog = Catalog::new(base_dir, caches, Vec::new());
     let lock = permit(&agent_id);
     let _held = lock.lock().await;
     let installed = if kind == "binary" {

@@ -15,11 +15,12 @@ use tokio::sync::{mpsc, oneshot};
 use super::acp::{AcpClient, Inbound};
 use super::mcp::McpLease;
 use super::muse_adapter::{self, DRIVER, MuseContext, MuseTurn, native_ref};
-use super::muse_rpc::{self, MuseHost};
+use super::muse_protocol;
+use super::muse_rpc::{self, MuseHost, RequestError};
 use super::{
     ProviderError, Providers, RunStartContext, Started, SteerMessage, Writer, begin_run,
-    canonical_session, checkpoint_captured, checkpoint_effects, failed, failed_start_terminal,
-    finalize, lock, run_settled, session_events,
+    canonical_session, checkpoint_effects, failed, failed_start_terminal, finalize, lock,
+    run_settled, session_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::sink::Event;
@@ -28,8 +29,20 @@ use crate::time::now_iso;
 
 /// The adapter's `requestTimeoutMs` default.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Effect's own message for a deadline that passed.
+const TIMED_OUT: &str = "Operation timed out after '30s'";
+
+const HOST_CLOSED: &str = "Muse connection closed unexpectedly";
+const NO_SESSION_MCP: &str = "Update Muse Code to a version that supports session MCP servers";
+
+/// Node gives a Stop this long, and names the wait it cut off by the runtime's own words.
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
+const INTERRUPT_TIMED_OUT: &str = "All fibers interrupted without error";
+
+/// How soon a refused turn leaves no rows of its own.
+const REFUSED_AT_ONCE: Duration = Duration::from_millis(5);
 /// `MUSE_DEFAULT_MODEL`: the catalog's default model.
-const DEFAULT_MODEL: &str = "default";
+pub(super) const DEFAULT_MODEL: &str = "default";
 
 /// `MuseProviderCapabilitiesV2`.
 pub fn capabilities() -> Value {
@@ -71,6 +84,8 @@ pub fn capabilities() -> Value {
 }
 
 enum Command {
+    /// A request went unanswered, which fails the host.
+    Fail(String),
     Interrupt,
     Respond {
         request_id: String,
@@ -80,6 +95,14 @@ enum Command {
     },
 }
 
+enum Interrupted {
+    Already,
+    /// The turn ended with its host.
+    Ended(Vec<Event>),
+    /// Muse must end the turn by then.
+    By(tokio::time::Instant),
+}
+
 struct ActiveTurn {
     provider_turn_id: String,
     native_id: String,
@@ -87,17 +110,31 @@ struct ActiveTurn {
     commands: mpsc::UnboundedSender<Command>,
 }
 
-pub struct MuseSession {
-    client: Arc<AcpClient>,
-    inbound: tokio::sync::Mutex<mpsc::UnboundedReceiver<Inbound>>,
-    thread_id: String,
-    instance_id: String,
-    payload: Mutex<Value>,
-    native_session_id: String,
-    runtime_mode: String,
-    workspace_root: String,
+/// The native session a host serves.
+#[derive(Default)]
+struct Binding {
+    native_id: String,
+    registered: bool,
     has_t3_mcp: bool,
     has_browser_tools: bool,
+}
+
+pub struct MuseSession {
+    client: Mutex<Arc<AcpClient>>,
+    /// Its host failed while no turn ran, so the next turn starts another (`relaunchable`).
+    broken: AtomicBool,
+    binding: Mutex<Binding>,
+    inbound: tokio::sync::Mutex<mpsc::UnboundedReceiver<Inbound>>,
+    /// What `initialize` granted.
+    grants: Mutex<Vec<String>>,
+    thread_id: String,
+    instance_id: String,
+    status: Arc<super::status::Status>,
+    payload: Mutex<Value>,
+    /// The session record as it was opened: every run starts by telling that one again.
+    opened: Value,
+    runtime_mode: String,
+    workspace_root: String,
     active: Mutex<Option<Arc<ActiveTurn>>>,
     /// Answers to a workflow child's approvals while no turn runs.
     idle_commands: Mutex<Option<mpsc::UnboundedSender<Command>>>,
@@ -116,8 +153,6 @@ pub struct MuseSession {
 #[derive(Default)]
 pub struct Sessions {
     by_session: tokio::sync::Mutex<std::collections::HashMap<String, Arc<MuseSession>>>,
-    /// Sessions whose native thread did not load, recorded once however often a start retries.
-    failed_loads: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Sessions {
@@ -207,7 +242,7 @@ impl Sessions {
         Some(match session.request("turn/steer", params, None).await {
             Ok(result) if result["turnId"] == active.native_id.as_str() => Ok(()),
             Ok(_) => Err("Muse steering targeted a different turn".to_owned()),
-            Err(error) => Err(error),
+            Err(error) => Err(error.message),
         })
     }
 
@@ -249,10 +284,18 @@ impl Sessions {
 }
 
 impl MuseSession {
+    fn client(&self) -> Arc<AcpClient> {
+        lock(&self.client).clone()
+    }
+
+    fn native_id(&self) -> String {
+        lock(&self.binding).native_id.clone()
+    }
+
     async fn close(&self) {
         self.closing.store(true, Ordering::SeqCst);
         self.gone.store(true, Ordering::SeqCst);
-        self.client.shutdown(Duration::from_secs(10)).await;
+        self.client().shutdown(Duration::from_secs(10)).await;
         lock(&self.mcp).take();
     }
 
@@ -291,7 +334,7 @@ impl MuseSession {
         method: &str,
         params: Value,
         command_id: Option<&str>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, RequestError> {
         let minted;
         let command_id = match command_id {
             Some(id) => id,
@@ -300,12 +343,40 @@ impl MuseSession {
                 &minted
             }
         };
-        let params = muse_rpc::params(Some(&self.native_session_id), params, Some(command_id));
-        let closed_before = self.client.exited();
-        match tokio::time::timeout(REQUEST_TIMEOUT, self.client.request(method, params)).await {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(error)) => Err(muse_rpc::failure(method, &error, closed_before)),
-            Err(_) => Err(format!("Muse {method} timed out; its host was closed")),
+        let params = muse_rpc::params(Some(&self.native_id()), params, Some(command_id));
+        let client = self.client();
+        let answer = async {
+            // `Connection.command`'s own retries, which the adapter leaves on for a turn's start.
+            let mut attempt = 1;
+            loop {
+                let closed_before = client.exited();
+                let failure = match client.request(method, params.clone()).await {
+                    Ok(result) => return Ok(result),
+                    Err(error) => muse_rpc::failure(method, &error, closed_before),
+                };
+                if method != "turn/start" || !failure.retryable || attempt == 3 {
+                    return Err(failure);
+                }
+                tokio::time::sleep(Duration::from_millis(25 << attempt)).await;
+                attempt += 1;
+            }
+        };
+        match tokio::time::timeout(REQUEST_TIMEOUT, answer).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                let listener = lock(&self.active)
+                    .as_ref()
+                    .map(|active| active.commands.clone())
+                    .or_else(|| lock(&self.idle_commands).clone());
+                if let Some(listener) = listener {
+                    let _ = listener.send(Command::Fail(TIMED_OUT.to_owned()));
+                }
+                let message = format!("Muse {method} timed out; its host was closed");
+                Err(RequestError {
+                    timed_out: true,
+                    ..RequestError::from(message)
+                })
+            }
         }
     }
 }
@@ -323,7 +394,7 @@ fn catalog(providers: &Providers, instance_id: &str) -> Vec<Value> {
 }
 
 /// `resolveModel`: `default` is the catalog's default model.
-fn resolve_model(model: &str, catalog: &[Value]) -> Option<String> {
+pub(super) fn resolve_model(model: &str, catalog: &[Value]) -> Option<String> {
     if model != DEFAULT_MODEL {
         return Some(model.to_owned());
     }
@@ -336,8 +407,14 @@ fn resolve_model(model: &str, catalog: &[Value]) -> Option<String> {
 /// `selectionEffort`: the selected reasoning effort the model offers, else its default.
 fn selection_effort(start: &RunStartContext, catalog: &[Value]) -> Option<String> {
     let model = resolve_model(start.model(), catalog)?;
+    let selected = start.model_option("reasoningEffort");
+    effort_for(&model, catalog, selected.and_then(Value::as_str))
+}
+
+/// `resolveMuseReasoningEffort`.
+pub(super) fn effort_for(model: &str, catalog: &[Value], selected: Option<&str>) -> Option<String> {
     let fallback;
-    let capabilities = match catalog.iter().find(|entry| entry["slug"] == model.as_str()) {
+    let capabilities = match catalog.iter().find(|entry| entry["slug"] == model) {
         Some(entry) => &entry["capabilities"],
         None => {
             fallback = super::status_muse::model_capabilities(None);
@@ -352,10 +429,8 @@ fn selection_effort(start: &RunStartContext, catalog: &[Value]) -> Option<String
         return None;
     }
     let options = descriptor["options"].as_array()?;
-    let selected = start
-        .model_option("reasoningEffort")
-        .and_then(Value::as_str)
-        .filter(|selected| options.iter().any(|option| option["id"] == *selected));
+    let selected =
+        selected.filter(|selected| options.iter().any(|option| option["id"] == *selected));
     let current = selected.map(str::to_owned).or_else(|| {
         str_field(descriptor, "currentValue")
             .map(str::to_owned)
@@ -372,87 +447,177 @@ fn selection_effort(start: &RunStartContext, catalog: &[Value]) -> Option<String
         .then_some(current)
 }
 
-/// Opens Muse for this thread and binds its native session (`openSession` + `register`).
+/// `launchHost`: a `muse serve` of its own for the thread.
+async fn launch_host(
+    providers: &Providers,
+    start: &RunStartContext,
+    cwd: &str,
+) -> Result<MuseHost, String> {
+    let instance = instance(providers, start.instance_id());
+    let mut env = muse_rpc::environment(&instance);
+    env.push(("T3CODE_THREAD_ID".into(), start.thread_id.clone()));
+    MuseHost::start(
+        &muse_rpc::binary(&instance["config"]),
+        &muse_rpc::session_args(&start.runtime_mode),
+        &PathBuf::from(cwd),
+        &env,
+        false,
+    )
+    .await
+}
+
+/// Opens Muse for this thread and tells the thread; [`register`] binds its native session.
 async fn open_session(
     providers: &Arc<Providers>,
     start: &RunStartContext,
     provider_session_id: &str,
 ) -> Result<Arc<MuseSession>, ProviderError> {
     let instance_id = start.instance_id().to_owned();
-    let instance = instance(providers, &instance_id);
     // Native realpath also corrects filesystem case, which Muse validates.
     let cwd = std::fs::canonicalize(&start.cwd)
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| start.cwd.clone());
-    let mut env = muse_rpc::environment(&instance);
-    env.push(("T3CODE_THREAD_ID".into(), start.thread_id.clone()));
-    let host = MuseHost::start(
-        &muse_rpc::binary(&instance["config"]),
-        &muse_rpc::session_args(&start.runtime_mode),
-        &PathBuf::from(&cwd),
-        &env,
-        false,
-    )
-    .await
-    .map_err(|error| {
-        // A session that is already registered fails its thread load instead.
-        if lock(&providers.muse.failed_loads).contains(provider_session_id) {
-            eprintln!("provider: Muse SDK start failed: {error}");
-            return start.load_failure(super::open_failure_text(DRIVER, provider_session_id));
-        }
+    let host = launch_host(providers, start, &cwd).await.map_err(|error| {
         let error = failed(format!("Muse SDK start failed: {error}"));
         super::open_failure(DRIVER, provider_session_id, error)
     })?;
-    let prepared = start.prepare_mcp(providers, false).await;
-    if prepared.is_some() && !host.granted.iter().any(|cap| cap == "sessionMcp") {
-        host.close().await;
-        return Err(failed(
-            "Update Muse Code to a version that supports session MCP servers",
-        ));
-    }
-    let lease = prepared
-        .as_ref()
-        .map(|(credential, _)| providers.mcp.hold(credential));
-    let catalog = catalog(providers, &instance_id);
-    let requested = start.provider_thread["nativeThreadRef"]["nativeId"]
-        .as_str()
-        .map(str::to_owned);
-    let native_session_id = requested.clone().unwrap_or_else(muse_rpc::mint);
     let now = now_iso();
+    let payload = json!({
+        "id": provider_session_id,
+        "driver": DRIVER,
+        "providerInstanceId": instance_id,
+        "status": "ready",
+        "cwd": cwd,
+        "model": start.model(),
+        "capabilities": capabilities(),
+        "createdAt": now,
+        "updatedAt": now,
+        "lastError": null,
+    });
     let session = Arc::new(MuseSession {
-        client: host.client.clone(),
+        client: Mutex::new(host.client),
+        broken: AtomicBool::new(false),
+        binding: Mutex::default(),
         inbound: tokio::sync::Mutex::new(host.inbound),
+        grants: Mutex::new(host.granted),
         thread_id: start.thread_id.clone(),
         instance_id: instance_id.clone(),
-        payload: Mutex::new(json!({
-            "id": provider_session_id,
-            "driver": DRIVER,
-            "providerInstanceId": instance_id,
-            "status": "ready",
-            "cwd": cwd,
-            "model": start.model(),
-            "capabilities": capabilities(),
-            "createdAt": now,
-            "updatedAt": now,
-            "lastError": null,
-        })),
-        native_session_id,
+        status: providers.status.clone(),
+        payload: Mutex::new(payload.clone()),
+        opened: canonical_session(payload),
         runtime_mode: start.runtime_mode.clone(),
-        workspace_root: cwd.clone(),
-        has_t3_mcp: prepared.is_some(),
-        has_browser_tools: prepared
-            .as_ref()
-            .is_some_and(|(credential, _)| credential.capabilities.iter().any(|c| c == "preview")),
+        workspace_root: cwd,
         active: Mutex::new(None),
         idle_commands: Mutex::new(None),
         parked: Mutex::new(None),
         wanted: tokio::sync::watch::channel(false).0,
         busy: AtomicBool::new(false),
         turns: AtomicU64::new(0),
-        mcp: Mutex::new(lease),
+        mcp: Mutex::new(None),
         gone: AtomicBool::new(false),
         closing: AtomicBool::new(false),
     });
+    providers
+        .muse
+        .by_session
+        .lock()
+        .await
+        .insert(provider_session_id.to_owned(), session.clone());
+    let mut attached = session_events(
+        &start.thread_id,
+        DRIVER,
+        &instance_id,
+        &session.opened,
+        true,
+    );
+    attached.truncate(1);
+    record(providers, attached).await;
+    Ok(session)
+}
+
+/// `register`: binds the session's host to the thread's native session, on a new host when the
+/// last one failed between turns; the answer tells whether it did.
+async fn register(
+    providers: &Arc<Providers>,
+    session: &MuseSession,
+    start: &RunStartContext,
+    provider_session_id: &str,
+) -> Result<bool, ProviderError> {
+    let refused = |error: String| {
+        eprintln!("provider: muse session failed to load its thread: {error}");
+        start.load_failure(super::open_failure_text(DRIVER, provider_session_id))
+    };
+    // A host that just died is still being recorded by its listener.
+    for _ in 0..100 {
+        if !session.client().exited() || session.broken.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let relaunched = session.broken.load(Ordering::SeqCst);
+    if relaunched {
+        eprintln!("provider: relaunching the Muse host after a failure");
+        let host = launch_host(providers, start, &session.workspace_root)
+            .await
+            .map_err(|error| refused(format!("Muse SDK start failed: {error}")))?;
+        *session.inbound.lock().await = host.inbound;
+        *lock(&session.grants) = host.granted;
+        *lock(&session.client) = host.client;
+        *lock(&session.binding) = Binding::default();
+        session.broken.store(false, Ordering::SeqCst);
+        record(providers, vec![session.status_event("ready", None)]).await;
+    }
+    let requested = start.provider_thread["nativeThreadRef"]["nativeId"].as_str();
+    {
+        let mut binding = lock(&session.binding);
+        if binding.registered {
+            return if requested.is_none_or(|id| id == binding.native_id) {
+                Ok(false)
+            } else {
+                Err(refused(
+                    "Open a new host to attach another Muse session".into(),
+                ))
+            };
+        }
+        binding.native_id = requested.map_or_else(muse_rpc::mint, str::to_owned);
+    }
+    let error = match bind(providers, session, start, requested.is_some()).await {
+        Ok(()) => {
+            lock(&session.binding).registered = true;
+            return Ok(relaunched);
+        }
+        Err(error) => error,
+    };
+    // A host that only lacks the session can still serve a fresh one.
+    if !error.missing_session {
+        session.broken.store(true, Ordering::SeqCst);
+        record(
+            providers,
+            vec![session.status_event("error", Some(&error.message))],
+        )
+        .await;
+        session.client().shutdown(Duration::from_secs(10)).await;
+    }
+    if error.message == NO_SESSION_MCP {
+        return Err(start.load_failure(format!("muse provider protocol error: {NO_SESSION_MCP}.")));
+    }
+    Err(refused(error.message))
+}
+
+async fn bind(
+    providers: &Arc<Providers>,
+    session: &MuseSession,
+    start: &RunStartContext,
+    resumes: bool,
+) -> Result<(), RequestError> {
+    let prepared = start.prepare_mcp(providers, false).await;
+    if prepared.is_some() && !lock(&session.grants).iter().any(|cap| cap == "sessionMcp") {
+        return Err(NO_SESSION_MCP.to_owned().into());
+    }
+    let lease = prepared
+        .as_ref()
+        .map(|(credential, _)| providers.mcp.hold(credential));
+    *lock(&session.mcp) = lease;
     // Muse's required default fails runs if T3 tools are unreachable; make them optional.
     let config = prepared.as_ref().map(|(credential, _)| {
         json!({"mcpServers": {"t3-code": {"transport": "streamableHttp", "mode": "optional",
@@ -460,84 +625,70 @@ async fn open_session(
             "headers": {"Authorization": credential.authorization_header}}}})
     });
     let permission_profile = muse_rpc::permission_profile(&start.runtime_mode);
-    let registered = async {
-        let result = if requested.is_some() {
-            let engine = providers.engine();
-            let phase = |phase: Option<&str>| {
-                session.update(|payload| match phase {
-                    Some(phase) => payload["startupPhase"] = json!(phase),
-                    None => {
-                        if let Some(fields) = payload.as_object_mut() {
-                            fields.remove("startupPhase");
-                        }
+    let approval_mode = muse_rpc::approval_mode(&start.runtime_mode);
+    let result = if resumes {
+        let phase = |phase: Option<&str>| {
+            session.update(|payload| match phase {
+                Some(phase) => payload["startupPhase"] = json!(phase),
+                None => {
+                    if let Some(fields) = payload.as_object_mut() {
+                        fields.remove("startupPhase");
                     }
-                })
-            };
-            let _ = engine.write(vec![phase(Some("resume"))], Vec::new()).await;
-            let mut params = json!({"excludeItems": true});
-            if let Some(config) = &config {
-                params["config"] = config.clone();
-            }
-            params["permissionProfile"] = json!(permission_profile);
-            let resumed = session.request("session/resume", params, None).await;
-            let _ = engine.write(vec![phase(None)], Vec::new()).await;
-            resumed?
-        } else {
-            let mut params = json!({"workspaceRoot": cwd});
-            if let Some(config) = &config {
-                params["config"] = config.clone();
-            }
-            if let Some(model) = resolve_model(start.model(), &catalog) {
-                params["modelId"] = json!(model);
-            }
-            params["providerId"] = json!("meta");
-            params["approvalMode"] = json!(muse_rpc::approval_mode(&start.runtime_mode));
-            params["permissionProfile"] = json!(permission_profile);
-            session.request("session/start", params, None).await?
+                }
+            })
         };
-        if result["session"]["sessionId"] != session.native_session_id.as_str() {
-            return Err("Muse returned a different session identity".to_owned());
+        record(providers, vec![phase(Some("resume"))]).await;
+        let mut params = json!({"excludeItems": true});
+        if let Some(config) = config {
+            params["config"] = config;
         }
-        if result["history"]["noneReason"] == "projectionUnavailable" {
-            return Err(
-                "Muse cannot stream this session because its live view is unavailable".to_owned(),
-            );
+        params["permissionProfile"] = json!(permission_profile);
+        let resumed = session.request("session/resume", params, None).await;
+        record(providers, vec![phase(None)]).await;
+        resumed?
+    } else {
+        let mut params = json!({"workspaceRoot": session.workspace_root});
+        if let Some(config) = config {
+            params["config"] = config;
         }
-        if requested.is_some() {
-            session
-                .request(
-                    "session/setApprovalMode",
-                    json!({"mode": muse_rpc::approval_mode(&start.runtime_mode)}),
-                    None,
-                )
-                .await?;
+        let catalog = catalog(providers, start.instance_id());
+        if let Some(model) = resolve_model(start.model(), &catalog) {
+            params["modelId"] = json!(model);
         }
-        if let Some(model) = str_field(&result["session"], "modelId") {
-            lock(&session.payload)["model"] = json!(model);
-        }
-        Ok(())
+        params["providerId"] = json!("meta");
+        params["approvalMode"] = json!(approval_mode);
+        params["permissionProfile"] = json!(permission_profile);
+        session.request("session/start", params, None).await?
+    };
+    if result["session"]["sessionId"] != session.native_id().as_str() {
+        return Err("Muse returned a different session identity"
+            .to_owned()
+            .into());
     }
-    .await;
-    match registered {
-        Ok(()) => {
-            lock(&providers.muse.failed_loads).remove(provider_session_id);
-            Ok(session)
-        }
-        Err(error) => {
-            session.close().await;
-            let first = lock(&providers.muse.failed_loads).insert(provider_session_id.to_owned());
-            if first {
-                let payload = canonical_session(lock(&session.payload).clone());
-                let mut events =
-                    session_events(&start.thread_id, DRIVER, &instance_id, &payload, true);
-                events.truncate(1);
-                events.push(session.status_event("error", Some(&error)));
-                let _ = providers.engine().write(events, Vec::new()).await;
-            }
-            eprintln!("provider: muse session failed to load its thread: {error}");
-            Err(start.load_failure(super::open_failure_text(DRIVER, provider_session_id)))
-        }
+    if result["history"]["noneReason"] == "projectionUnavailable" {
+        return Err(
+            "Muse cannot stream this session because its live view is unavailable"
+                .to_owned()
+                .into(),
+        );
     }
+    if resumes {
+        session
+            .request(
+                "session/setApprovalMode",
+                json!({"mode": approval_mode}),
+                None,
+            )
+            .await?;
+    }
+    let mut binding = lock(&session.binding);
+    binding.has_t3_mcp = prepared.is_some();
+    binding.has_browser_tools = prepared
+        .as_ref()
+        .is_some_and(|(credential, _)| credential.capabilities.iter().any(|c| c == "preview"));
+    lock(&session.payload)["model"] =
+        json!(str_field(&result["session"], "modelId").unwrap_or(start.model()));
+    Ok(())
 }
 
 /// The `provider-turn.start` effect for a Muse run.
@@ -563,27 +714,23 @@ pub(crate) async fn start_turn(
     {
         return Err(failed("Runtime policy changes require a fresh Muse host"));
     }
-    let attached = live.is_none();
     let session = match live {
         Some(session) => session,
-        None => {
-            let session = open_session(providers, &start, &provider_session_id).await?;
-            providers
-                .muse
-                .by_session
-                .lock()
-                .await
-                .insert(provider_session_id.clone(), session.clone());
-            session
-        }
+        None => open_session(providers, &start, &provider_session_id).await?,
     };
+    let relaunched = register(providers, &session, &start, &provider_session_id).await?;
     let generation = session.turns.fetch_add(1, Ordering::SeqCst) + 1;
-    let native_session_id = session.native_session_id.clone();
+    let native_session_id = session.native_id();
     let handoffs = providers
         .prepare_handoffs(&start, &native_session_id, true, false)
         .await?;
-    let payload = canonical_session(lock(&session.payload).clone());
-    let mut events = session_events(&start.thread_id, DRIVER, &instance_id, &payload, attached);
+    let mut events = session_events(
+        &start.thread_id,
+        DRIVER,
+        &instance_id,
+        &session.opened,
+        false,
+    );
     let (started, begun) = begin_run(
         &start,
         run_id,
@@ -640,7 +787,7 @@ pub(crate) async fn start_turn(
                 None,
             )
             .await
-            .map_err(failed)?;
+            .map_err(|error| failed(error.message))?;
         lock(&session.payload)["model"] = json!(model);
     }
     let app_thread = {
@@ -719,9 +866,18 @@ pub(crate) async fn start_turn(
         Value::Null => run_ordinal.clone(),
         first => first.clone(),
     };
-    // The turn's own events reach the run only once Muse admits the turn: a failed `startTurn`
-    // leaves the run to `startRootRun`'s failed terminal.
     let running = session.status_event("running", None);
+    if relaunched {
+        let mut thread = started.provider_thread.clone();
+        thread["status"] = json!("idle");
+        let event = Event::new(
+            &start.thread_id,
+            "provider-thread.updated",
+            &now_iso(),
+            thread,
+        );
+        record(providers, vec![started.tag(event).driver(Some(DRIVER))]).await;
+    }
     opening.push(turn.turn_event());
     opening.push(turn.update_thread(json!({"status": "active",
         "firstRunOrdinal": first, "lastRunOrdinal": run_ordinal})));
@@ -744,10 +900,8 @@ pub(crate) async fn start_turn(
         Ok(())
     } else if compact {
         // The turn's terminal reports a declined compaction; only a broken host fails it.
-        match session
-            .request("session/compact", json!({}), Some(&native_id))
-            .await
-        {
+        let request = session.request("session/compact", json!({}), Some(&native_id));
+        match tell_unless_refused(providers, &mut opening, request).await {
             Ok(result) => match str_field(&result, "status") {
                 Some("accepted") => Ok(()),
                 Some("noop") => Err(str_field(&result, "reason")
@@ -758,19 +912,19 @@ pub(crate) async fn start_turn(
                     status.unwrap_or("undefined")
                 )),
             },
-            // Only a broken host fails the compaction command itself.
-            Err(error) if session.client.exited() || error.ends_with(muse_rpc::HOST_EOF) => {
+            // Only a host that stopped answering fails the compaction command itself.
+            Err(error) if error.timed_out => {
                 return fail_start(
                     providers,
                     session,
                     turn,
                     &started,
                     &provider_session_id,
-                    &error,
+                    error,
                 )
                 .await;
             }
-            Err(error) => Err(error),
+            Err(error) => Err(error.message),
         }
     } else {
         let mut input = vec![
@@ -794,10 +948,8 @@ pub(crate) async fn start_turn(
                 if let Some(effort) = &effort {
                     params["reasoningEffort"] = json!(effort);
                 }
-                match session
-                    .request("turn/start", params, Some(&native_id))
-                    .await
-                {
+                let request = session.request("turn/start", params, Some(&native_id));
+                match tell_unless_refused(providers, &mut opening, request).await {
                     Ok(result) if result["turnId"] == native_id.as_str() => Ok(()),
                     Ok(_) => {
                         return fail_start(
@@ -806,7 +958,9 @@ pub(crate) async fn start_turn(
                             turn,
                             &started,
                             &provider_session_id,
-                            "Muse admitted the turn under an unexpected identity",
+                            "Muse admitted the turn under an unexpected identity"
+                                .to_owned()
+                                .into(),
                         )
                         .await;
                     }
@@ -817,7 +971,7 @@ pub(crate) async fn start_turn(
                             turn,
                             &started,
                             &provider_session_id,
-                            &error,
+                            error,
                         )
                         .await;
                     }
@@ -848,58 +1002,80 @@ pub(crate) async fn start_turn(
     Ok(())
 }
 
+/// Waits for Muse to admit the turn. Its own rows are told first, unless Muse refuses at once:
+/// the run then counts as never delivered, and the next one hands its text over.
+async fn tell_unless_refused<T>(
+    providers: &Providers,
+    opening: &mut Vec<Event>,
+    request: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(request);
+    tokio::select! {
+        biased;
+        answer = &mut request => answer,
+        () = tokio::time::sleep(REFUSED_AT_ONCE) => {
+            record(providers, std::mem::take(opening)).await;
+            request.await
+        }
+    }
+}
+
 /// A turn Muse did not admit (`startTurn` failed after the run started): the run settles with
-/// `startRootRun`'s failed terminal and the session keeps the failure as its last error. A host
-/// that died under the request is failed (`failHost`) and released once the checkpoint is in.
+/// `startRootRun`'s failed terminal and the session keeps the failure as its last error.
 async fn fail_start(
     providers: &Arc<Providers>,
     session: Arc<MuseSession>,
     mut turn: MuseTurn,
     started: &Started,
     provider_session_id: &str,
-    detail: &str,
+    error: RequestError,
 ) -> Result<(), ProviderError> {
     *lock(&session.active) = None;
     turn.ended = true;
-    let engine = providers.engine().clone();
-    let dead = session.client.exited() || detail.ends_with(muse_rpc::HOST_EOF);
-    let mut events = failed_start_terminal(&engine, started).await;
-    events.push(session.status_event("ready", Some(detail)));
-    if dead {
-        events.push(session.status_event("error", Some("Muse connection closed unexpectedly")));
-        let mut sessions = providers.muse.by_session.lock().await;
-        if sessions
-            .get(provider_session_id)
-            .is_some_and(|live| Arc::ptr_eq(live, &session))
-        {
-            sessions.remove(provider_session_id);
+    let engine = providers.engine();
+    if engine.stopping.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let dead = session.client().exited() || error.message.ends_with(muse_rpc::HOST_EOF);
+    let mut events = failed_start_terminal(engine, started).await;
+    if !error.timed_out {
+        events.push(session.status_event("ready", Some(&error.message)));
+        if dead {
+            events.push(session.status_event("error", Some(HOST_CLOSED)));
         }
     }
-    let checkpointed = checkpoint_captured(&engine, &started.run_id);
     engine
         .write(events, checkpoint_effects(started))
         .await
         .map_err(|error| failed(error.to_string()))?;
+    if error.timed_out {
+        fail_host(
+            providers,
+            &session,
+            provider_session_id,
+            &mut turn,
+            "failed",
+            Some(TIMED_OUT),
+            None,
+        )
+        .await;
+        session.close().await;
+        return Ok(());
+    }
+    schedule_idle_stop(
+        providers.clone(),
+        session.clone(),
+        provider_session_id.to_owned(),
+        session.turns.load(Ordering::SeqCst),
+    );
     if dead {
-        // The capture waits for this start to let go of the thread.
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(10), checkpointed).await;
-            session.close().await;
-            let event = session.status_event("stopped", None);
-            if let Err(error) = engine.write(vec![event], Vec::new()).await {
-                eprintln!("muse: failed to record the released host: {error}");
-            }
-        });
+        // The next turn starts another host for this session.
+        *lock(&session.parked) = Some(turn);
+        session.broken.store(true, Ordering::SeqCst);
+        session.client().shutdown(Duration::from_secs(10)).await;
     } else {
-        let generation = session.turns.load(Ordering::SeqCst);
-        schedule_idle_stop(
-            providers.clone(),
-            session.clone(),
-            provider_session_id.to_owned(),
-            generation,
-        );
-        let (providers, id) = (providers.clone(), provider_session_id.to_owned());
-        tokio::spawn(async move { listen_idle(&providers, &session, turn, &id).await });
+        let providers = providers.clone();
+        tokio::spawn(async move { listen_idle(&providers, &session, turn).await });
     }
     Ok(())
 }
@@ -945,7 +1121,7 @@ fn runtime_notes(
         .get("agentFeedback")
         .and_then(|feedback| feedback.get("mode"))
         .and_then(Value::as_str)
-        .filter(|_| session.has_t3_mcp)
+        .filter(|_| lock(&session.binding).has_t3_mcp)
         .unwrap_or("off");
     let mut notes =
         super::instructions::runtime_instructions(&super::instructions::RuntimeInstructions {
@@ -956,7 +1132,7 @@ fn runtime_notes(
             pull_request_linking: true,
             ..Default::default()
         });
-    if session.has_browser_tools {
+    if lock(&session.binding).has_browser_tools {
         notes.push('\n');
         notes.push_str(super::instructions::BROWSER_TOOL_INSTRUCTIONS.trim());
         notes.push('\n');
@@ -1022,7 +1198,8 @@ async fn run_turn(
     tokio::pin!(stopped);
     let mut stop_seen = false;
     let mut interrupt_deadline: Option<tokio::time::Instant> = None;
-    let mut broken = false;
+    // What a turn that broke its host leaves, written once its lost work is known.
+    let mut broken: Option<Vec<Event>> = None;
     if let Some((status, detail)) = opening_end {
         writer.emit(turn.finish(status, detail, false, None));
     }
@@ -1033,8 +1210,7 @@ async fn run_turn(
         if let Err(detail) = handle(&session, &mut turn, &method, &params, &mut |events| {
             writer.emit(events);
         }) {
-            broken = true;
-            writer.emit(turn.finish("failed", Some(detail), true, None));
+            broken = Some(turn.finish("failed", Some(detail), true, None));
         }
     }
     while turn.finished.is_none() {
@@ -1050,8 +1226,7 @@ async fn run_turn(
                     if let Err(detail) = handle(&session, &mut turn, &method, &params, &mut |events| {
                         writer.emit(events);
                     }) {
-                        broken = true;
-                        writer.emit(turn.finish("failed", Some(detail), true, None));
+                        broken = Some(turn.finish("failed", Some(detail), true, None));
                     }
                     answer_for_user(&session, &mut turn, &mut |events| writer.emit(events)).await;
                 }
@@ -1060,20 +1235,18 @@ async fn run_turn(
                 }
                 Some(Inbound::Response { .. } | Inbound::CaughtUp(_)) => {}
                 Some(Inbound::Exited) | None => {
-                    broken = true;
-                    writer.emit(turn.finish("failed",
-                        Some("Muse connection closed unexpectedly".into()), true, None));
+                    broken = Some(turn.finish("failed", Some(HOST_CLOSED.into()), true, None));
                 }
             },
             Some(command) = commands.recv() => match command {
-                Command::Interrupt => {
-                    if let Some(deadline) = interrupt(&session, &mut turn, &writer).await {
-                        interrupt_deadline = Some(deadline);
-                    }
-                    if turn.finished.is_some() {
-                        broken = true;
-                    }
+                Command::Fail(detail) => {
+                    broken = Some(turn.finish("failed", Some(detail), true, None));
                 }
+                Command::Interrupt => match interrupt(&session, &mut turn).await {
+                    Interrupted::Ended(events) => broken = Some(events),
+                    Interrupted::By(deadline) => interrupt_deadline = Some(deadline),
+                    Interrupted::Already => {}
+                },
                 Command::Respond { request_id, decision, answers, reply } => {
                     let _ = reply.send(respond(&session, &mut turn, &request_id,
                         decision.as_deref(), answers.as_ref()).await);
@@ -1081,18 +1254,16 @@ async fn run_turn(
             },
             () = &mut stopped, if !stop_seen => {
                 stop_seen = true;
-                if let Some(deadline) = interrupt(&session, &mut turn, &writer).await {
-                    interrupt_deadline = Some(deadline);
-                }
-                if turn.finished.is_some() {
-                    broken = true;
+                match interrupt(&session, &mut turn).await {
+                    Interrupted::Ended(events) => broken = Some(events),
+                    Interrupted::By(deadline) => interrupt_deadline = Some(deadline),
+                    Interrupted::Already => {}
                 }
             }
             () = wait(turn.flush_at) => writer.emit(turn.flush()),
             () = wait(interrupt_deadline) => {
-                broken = true;
-                writer.emit(turn.finish("failed",
-                    Some("Muse did not confirm interruption".into()), true, None));
+                broken = Some(turn.finish("failed",
+                    Some(INTERRUPT_TIMED_OUT.into()), true, None));
             }
         }
     }
@@ -1102,21 +1273,24 @@ async fn run_turn(
         .finished
         .take()
         .expect("the loop ends on a finished turn");
-    let broken = broken || finished.broken;
-    let session_event = session.status_event(
-        if broken { "error" } else { "ready" },
-        finished.detail.as_deref(),
-    );
-    let children = if broken {
-        turn.settle_observed(if finished.status == "interrupted" {
-            "interrupted"
-        } else {
-            "failed"
-        })
+    let failure_rows = std::mem::take(&mut turn.failure_rows);
+    let is_broken = broken.is_some();
+    let mut terminal = Vec::new();
+    if let Some(rows) = broken {
+        fail_host(
+            &providers,
+            &session,
+            &provider_session_id,
+            &mut turn,
+            finished.status,
+            finished.detail.as_deref(),
+            Some((&writer, rows)),
+        )
+        .await;
     } else {
-        Vec::new()
-    };
-    let mut terminal = vec![session_event];
+        terminal.push(session.status_event("ready", finished.detail.as_deref()));
+    }
+    terminal.extend(failure_rows);
     started.provider_thread = turn.shared.thread.clone();
     if stop_seen || run_settled(&engine, &started.run_id).await {
         writer.finish(terminal, Vec::new()).await;
@@ -1124,9 +1298,7 @@ async fn run_turn(
         terminal = finalize(&engine, &started, finished.status, terminal).await;
         writer.finish(terminal, checkpoint_effects(&started)).await;
     }
-    record(&providers, children).await;
-    if broken {
-        drop_session(&providers, &session, &provider_session_id).await;
+    if is_broken {
         session.close().await;
     } else {
         schedule_idle_stop(
@@ -1135,8 +1307,48 @@ async fn run_turn(
             provider_session_id.clone(),
             generation,
         );
-        listen_idle(&providers, &session, turn, &provider_session_id).await;
+        listen_idle(&providers, &session, turn).await;
     }
+}
+
+/// `failHost` under a turn, or a compaction Stop ended: the host's session is released, with what
+/// it still ran.
+async fn fail_host(
+    providers: &Arc<Providers>,
+    session: &Arc<MuseSession>,
+    provider_session_id: &str,
+    turn: &mut MuseTurn,
+    status: &str,
+    detail: Option<&str>,
+    rows: Option<(&Writer, Vec<Event>)>,
+) {
+    let engine = providers.engine();
+    let stopped = status == "interrupted";
+    let threads = vec![session.thread_id.clone()];
+    let released_at = now_iso();
+    let released =
+        super::released_work(engine, threads.clone(), provider_session_id, !stopped).await;
+    record(providers, vec![session.status_event("error", detail)]).await;
+    if let Some((writer, rows)) = rows {
+        writer.emit(rows);
+        writer.flush().await;
+    }
+    record(
+        providers,
+        turn.settle_observed(if stopped { "interrupted" } else { "failed" }),
+    )
+    .await;
+    drop_session(providers, session, provider_session_id).await;
+    if stopped {
+        // The adapter tells its end, then the release that follows.
+        for _ in 0..2 {
+            record(providers, vec![session.status_event("stopped", None)]).await;
+        }
+    } else {
+        let closed = vec![session.status_event("error", Some(super::failure::DEFAULT_MESSAGE))];
+        super::record_exit(engine, closed, threads, provider_session_id, DRIVER).await;
+    }
+    super::end_released(engine, released, released_at).await;
 }
 
 async fn drop_session(
@@ -1163,12 +1375,7 @@ async fn record(providers: &Providers, events: Vec<Event>) {
 
 /// Muse's children, and turns it starts by itself, keep reporting while no turn runs. Ends when
 /// the next turn starts, parking `turn` for it.
-async fn listen_idle(
-    providers: &Arc<Providers>,
-    session: &Arc<MuseSession>,
-    mut turn: MuseTurn,
-    provider_session_id: &str,
-) {
+async fn listen_idle(providers: &Arc<Providers>, session: &Arc<MuseSession>, mut turn: MuseTurn) {
     let mut wanted = session.wanted.subscribe();
     let (commands_tx, mut commands) = mpsc::unbounded_channel();
     let mut inbound = session.inbound.lock().await;
@@ -1199,15 +1406,17 @@ async fn listen_idle(
                 }
                 Some(Inbound::Response { .. } | Inbound::CaughtUp(_)) => {}
                 Some(Inbound::Exited) | None => {
-                    break "Muse connection closed unexpectedly".to_owned();
+                    break HOST_CLOSED.to_owned();
                 }
             },
-            Some(command) = commands.recv() => {
-                if let Command::Respond { request_id, decision, answers, reply } = command {
+            Some(command) = commands.recv() => match command {
+                Command::Fail(detail) => break detail,
+                Command::Interrupt => {}
+                Command::Respond { request_id, decision, answers, reply } => {
                     let _ = reply.send(respond(session, &mut turn, &request_id,
                         decision.as_deref(), answers.as_ref()).await);
                 }
-            }
+            },
             () = async { let _ = wanted.wait_for(|wanted| *wanted).await; } => {
                 *lock(&session.idle_commands) = None;
                 *lock(&session.parked) = Some(turn);
@@ -1220,16 +1429,20 @@ async fn listen_idle(
     if session.closing.load(Ordering::SeqCst) {
         return;
     }
-    // `failHost` without a turn: the next one opens a new host.
-    drop_session(providers, session, provider_session_id).await;
-    let mut events = Vec::new();
-    if turn.shared.listening() {
+    // `failHost` without a turn: the next one starts another host for this session.
+    turn.shared.wake = None;
+    let mut events = vec![session.status_event("error", Some(&failure))];
+    // A run whose work has all ended stopped hearing its provider.
+    if turn.shared.busy() {
         events.push(turn.update_thread(json!({"status": "error"})));
     }
-    events.push(session.status_event("error", Some(&failure)));
     events.extend(turn.settle_observed("failed"));
     record_owned(providers, &turn, events).await;
-    session.close().await;
+    session.busy.store(false, Ordering::SeqCst);
+    let client = session.client();
+    *lock(&session.parked) = Some(turn);
+    session.broken.store(true, Ordering::SeqCst);
+    client.shutdown(Duration::from_secs(10)).await;
 }
 
 /// Records what an ended turn's work reports. Its provider thread update is dropped once a later
@@ -1264,10 +1477,10 @@ async fn record_owned(providers: &Providers, turn: &MuseTurn, mut events: Vec<Ev
 
 async fn answer_server(session: &MuseSession, id: Value, method: &str) {
     let _ = if method == "approval/request" || method == "userInput/request" {
-        session.client.respond(id, json!({})).await
+        session.client().respond(id, json!({})).await
     } else {
         session
-            .client
+            .client()
             .respond_error(
                 id,
                 -32601,
@@ -1301,32 +1514,26 @@ async fn answer_for_user(
 /// `interruptTurn`: Muse interrupts a joined turn first, then this one; the turn ends when
 /// `turn/completed` arrives (a deadline later, the host is failed). A compaction cannot be
 /// interrupted: its host closes.
-async fn interrupt(
-    session: &MuseSession,
-    turn: &mut MuseTurn,
-    writer: &Writer,
-) -> Option<tokio::time::Instant> {
+async fn interrupt(session: &MuseSession, turn: &mut MuseTurn) -> Interrupted {
     if turn.interrupt_requested {
-        return None;
+        return Interrupted::Already;
     }
     turn.interrupt_requested = true;
     if turn.compact {
-        session.client.shutdown(Duration::from_secs(10)).await;
-        writer.emit(turn.finish("interrupted", None, true, None));
-        return None;
+        session.client().shutdown(Duration::from_secs(10)).await;
+        return Interrupted::Ended(turn.finish("interrupted", None, true, None));
     }
-    for joined in turn.joined.clone() {
-        let _ = session
-            .request("turn/interrupt", json!({"turnId": joined}), None)
-            .await;
-    }
-    if let Err(error) = session
-        .request("turn/interrupt", json!({"turnId": turn.native_id}), None)
-        .await
-    {
-        eprintln!("muse: {error}");
-    }
-    Some(tokio::time::Instant::now() + REQUEST_TIMEOUT)
+    let deadline = tokio::time::Instant::now() + INTERRUPT_TIMEOUT;
+    let asked = async {
+        for joined in turn.joined.iter().chain([&turn.native_id]) {
+            let params = json!({"turnId": joined});
+            if let Err(error) = session.request("turn/interrupt", params, None).await {
+                eprintln!("muse: {}", error.message);
+            }
+        }
+    };
+    let _ = tokio::time::timeout_at(deadline, asked).await;
+    Interrupted::By(deadline)
 }
 
 /// `respondToRuntimeRequest`.
@@ -1374,7 +1581,7 @@ async fn respond(
         {
             entry.response = None;
         }
-        return result.map(|_| ());
+        return result.map(|_| ()).map_err(String::from);
     }
     let mut out = Vec::new();
     for question in native["questions"].as_array().into_iter().flatten() {
@@ -1459,7 +1666,7 @@ async fn respond(
     {
         entry.response = None;
     }
-    result.map(|_| ())
+    result.map(|_| ()).map_err(String::from)
 }
 
 /// `handleNotification`, with the active turn or the one that ended last. An error means the host
@@ -1471,14 +1678,37 @@ fn handle(
     params: &Value,
     emit: &mut (dyn FnMut(Vec<Event>) + Send),
 ) -> Result<(), String> {
-    // usage/changed is account-wide and carries no session id.
-    if method == "usage/changed" || params["sessionId"] != session.native_session_id.as_str() {
+    // Account-wide: it carries no session id.
+    if method == "usage/changed" {
+        match super::status_muse::usage_report(params) {
+            Some(report) => {
+                turn.shared.usage = Some(params.clone());
+                session.status.report_usage(&session.instance_id, report);
+            }
+            None => eprintln!("provider: skipped an unreadable Muse {method}"),
+        }
+        return Ok(());
+    }
+    if params["sessionId"] != session.native_id().as_str() {
         return Ok(());
     }
     if method == "view/gap" {
         return Err("Muse delivery gap requires session recovery".into());
     }
+    let unreadable = || {
+        if muse_protocol::readable(method, params) {
+            return Ok(false);
+        }
+        if muse_protocol::is_informational(method) {
+            eprintln!("provider: skipped an unreadable Muse {method}");
+            return Ok(true);
+        }
+        Err("Invalid Muse protocol response".to_owned())
+    };
     if method == "session/contextUsage" {
+        if unreadable()? {
+            return Ok(());
+        }
         if !turn.ended || turn.shared.listening() {
             emit(turn.on_context_usage(params));
         }
@@ -1486,12 +1716,16 @@ fn handle(
     }
     let item = matches!(method, "item/started" | "item/updated" | "item/completed")
         .then(|| &params["item"]);
+    if item.is_some() {
+        unreadable()?;
+    }
     if let Some(events) = item.and_then(|item| turn.on_ended_owner_item(item)) {
         emit(events);
         return Ok(());
     }
     // Child approvals use their own run ids and can outlive turns; they bypass turn routing.
     if params.get("subagentOrigin").is_some() && method.starts_with("approval/") {
+        unreadable()?;
         on_request(session, turn, method, params, true, emit);
         return Ok(());
     }
@@ -1527,6 +1761,9 @@ fn handle(
         && !turn.owns(turn_id)
         && !turn.compact
     {
+        return Ok(());
+    }
+    if unreadable()? {
         return Ok(());
     }
     match method {

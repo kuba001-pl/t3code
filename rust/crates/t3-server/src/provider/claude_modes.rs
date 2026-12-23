@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::claude_launch::LaunchArgs;
 use crate::host::keybindings::parse_lenient_json;
 
 /// Who turned Auto off, in the order Node names them.
@@ -28,42 +29,28 @@ fn read(path: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// The `--settings` launch argument: inline JSON or a file.
-fn launch_settings(launch_args: &[String], cwd: &Path) -> Value {
-    let value = launch_args.iter().enumerate().find_map(|(at, arg)| {
-        arg.strip_prefix("--settings=").or_else(|| {
-            (arg == "--settings")
-                .then(|| launch_args.get(at + 1))?
-                .map(String::as_str)
-        })
-    });
-    match value.map(str::trim) {
-        Some(inline) if inline.starts_with('{') => {
-            parse_lenient_json(inline).unwrap_or(Value::Null)
-        }
-        Some(path) if !path.is_empty() => read(&cwd.join(super::codex::expand_home(path))),
-        _ => Value::Null,
+pub(crate) fn managed_settings() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json")
+    } else {
+        PathBuf::from("/etc/claude-code/managed-settings.json")
     }
 }
 
 pub(crate) fn mode_availability(
     config_dir: &Path,
     cwd: &Path,
-    launch_args: &[String],
+    launch_args: &LaunchArgs,
 ) -> ModeAvailability {
-    let managed = if cfg!(target_os = "macos") {
-        PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json")
-    } else {
-        PathBuf::from("/etc/claude-code/managed-settings.json")
-    };
+    let launch = launch_args.settings(cwd).ok().flatten();
     let sources = [
         (
             LimitReason::Managed,
             read(&config_dir.join("remote-settings.json")),
         ),
-        (LimitReason::Managed, read(&managed)),
+        (LimitReason::Managed, read(&managed_settings())),
         (LimitReason::User, read(&config_dir.join("settings.json"))),
-        (LimitReason::User, launch_settings(launch_args, cwd)),
+        (LimitReason::User, launch.map_or(Value::Null, Value::Object)),
         (
             LimitReason::Project,
             read(&cwd.join(".claude/settings.json")),

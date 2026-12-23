@@ -288,21 +288,7 @@ fn read_projection(
     provider_sessions
         .iter_mut()
         .for_each(decode_provider_session);
-    let mut provider_threads = payloads(
-        connection,
-        "SELECT payload_json FROM orchestration_v2_projection_provider_threads
-         WHERE (thread_id = ?1
-            OR owner_node_id IN (
-              SELECT owner.node_id FROM orchestration_v2_projection_provider_threads AS owned
-                INDEXED BY orchestration_v2_projection_provider_threads_owner_idx
-              CROSS JOIN orchestration_v2_projection_nodes AS owner ON owner.node_id = owned.owner_node_id
-              WHERE owned.owner_node_id IS NOT NULL AND owner.thread_id = ?1)
-            OR provider_thread_id IN (
-              SELECT provider_thread_id FROM orchestration_v2_projection_subagents
-              WHERE thread_id = ?1 AND provider_thread_id IS NOT NULL))
-         ORDER BY COALESCE(first_run_ordinal, 0), provider_thread_id ASC",
-        thread_id,
-    )?;
+    let mut provider_threads = provider_threads(connection, thread_id)?;
     provider_threads.iter_mut().for_each(decode_provider_thread);
     let provider_turns = payloads(
         connection,
@@ -725,4 +711,23 @@ pub fn read_thread_projection(
     thread_id: &str,
 ) -> Result<Value, ThreadReadError> {
     read_projection(connection, thread_id, &HashSet::new())
+}
+
+/// The thread's provider threads and those of its native subagents.
+pub fn provider_threads(connection: &Connection, thread_id: &str) -> rusqlite::Result<Vec<Value>> {
+    payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_provider_threads
+         WHERE (thread_id = ?1
+            OR owner_node_id IN (
+              SELECT owner.node_id FROM orchestration_v2_projection_provider_threads AS owned
+                INDEXED BY orchestration_v2_projection_provider_threads_owner_idx
+              CROSS JOIN orchestration_v2_projection_nodes AS owner ON owner.node_id = owned.owner_node_id
+              WHERE owned.owner_node_id IS NOT NULL AND owner.thread_id = ?1)
+            OR provider_thread_id IN (
+              SELECT provider_thread_id FROM orchestration_v2_projection_subagents
+              WHERE thread_id = ?1 AND provider_thread_id IS NOT NULL))
+         ORDER BY COALESCE(first_run_ordinal, 0), provider_thread_id ASC",
+        thread_id,
+    )
 }

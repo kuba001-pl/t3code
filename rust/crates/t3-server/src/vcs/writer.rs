@@ -350,6 +350,7 @@ pub async fn generate_commit_message(
             },
             selection: settings.selection.clone(),
             project_id: settings.project_id.clone().unwrap_or_default(),
+            attachments: Vec::new(),
         })
         .await
         .map_err(|error| text_generation_error("generateCommitMessage", &error))?;
@@ -692,6 +693,7 @@ pub async fn generate_pr_content(
             accepts: |v| is_string(v, "title") && is_string(v, "body"),
             selection: settings.selection.clone(),
             project_id: settings.project_id.clone().unwrap_or_default(),
+            attachments: Vec::new(),
         })
         .await
         .map_err(|error| text_generation_error("generatePrContent", &error))?;

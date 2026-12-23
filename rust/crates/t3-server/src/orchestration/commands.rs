@@ -1463,20 +1463,48 @@ pub fn decide_message_dispatch(
         }
     }
     let thread = thread(connection, thread_id)?;
+    super::pr_watch::refuse_native_subagent(&thread)?;
     if let Some(run) = active_or_capturing_run(connection, thread_id)? {
-        return match super::steer::route(connection, command, &run)? {
-            super::steer::Route::Queue { steer_when_ready } => decide_queue_message(
+        return match super::steer::route(connection, command, &run, settings)? {
+            super::steer::Route::Queue {
+                steer_when_ready,
+                stop,
+            } => decide_queue_message(
                 connection,
                 command,
                 &run,
                 steer_when_ready.as_deref(),
+                stop,
                 settings,
             ),
             super::steer::Route::Steer {
                 target,
                 force_restart,
-            } => decide_steer(connection, command, &target, force_restart, live_sessions),
+            } => {
+                let selection = match &command.model_selection {
+                    Some(selection) => serde_json::to_value(selection).map_err(json_error)?,
+                    None => super::or_null(&thread, "modelSelection"),
+                };
+                super::goal_command::ensure_supported(
+                    settings,
+                    str_field(&selection, "instanceId").unwrap_or_default(),
+                    &command.text,
+                    command.attachments.len(),
+                )?;
+                decide_steer(connection, command, &target, force_restart, live_sessions)
+            }
         };
+    }
+    // A steer whose run already ended still keeps its place in the queue.
+    if let Some(source) = command
+        .extra
+        .get("steerFollowUpOfRunId")
+        .and_then(Value::as_str)
+        && let Some(ended) = super::mutations::runs(connection, thread_id)?
+            .into_iter()
+            .find(|run| str_field(run, "id") == Some(source))
+    {
+        return decide_queue_message(connection, command, &ended, None, None, settings);
     }
     // A scheduled fresh run is a side conversation, so it does not drop the fork's context.
     let fresh_supersedes = command.extra.get("freshContext") == Some(&json!(true))
@@ -1520,6 +1548,12 @@ pub fn decide_message_dispatch(
     let instance_id = str_field(&model_selection, "instanceId")
         .unwrap_or_default()
         .to_owned();
+    super::goal_command::ensure_supported(
+        settings,
+        &instance_id,
+        &command.text,
+        command.attachments.len(),
+    )?;
     let fresh = command.extra.get("freshContext") == Some(&json!(true));
     let merge_backs = super::fork_dispatch::pending_merge_backs(connection, thread_id)?;
     super::fork_dispatch::refuse_mixed_merge_backs(thread_id, &merge_backs)?;
@@ -1549,6 +1583,16 @@ pub fn decide_message_dispatch(
         &scope_id,
     )
     .map_err(sql)?;
+    if let Some(scope) = scope.as_mut() {
+        // The thread may have moved since the scope was stored.
+        scope["cwd"] = match str_field(&thread, "worktreePath") {
+            Some(worktree) => json!(worktree),
+            None => json!(project_root(
+                connection,
+                str_field(&thread, "projectId").unwrap_or_default(),
+            )?),
+        };
+    }
     let mut fresh_detaches = (Vec::new(), Vec::new());
     if fresh {
         // `/clear`: a new native conversation on a new provider thread and session.
@@ -1596,9 +1640,11 @@ pub fn decide_message_dispatch(
     let merge = if fresh {
         None
     } else {
-        let capabilities =
-            super::fork_dispatch::driver_capabilities(&instance_driver(settings, &instance_id))
-                .unwrap_or(Value::Null);
+        let capabilities = super::fork_dispatch::driver_capabilities(
+            &instance_driver(settings, &instance_id),
+            &instance_id,
+        )
+        .unwrap_or(Value::Null);
         super::fork_dispatch::prepare_merge_back(
             connection,
             thread_id,
@@ -1638,6 +1684,7 @@ pub fn decide_message_dispatch(
     };
     let RunIds { run, node } = start.ids();
     let (mut events, mut effects, visited) = dispatch_preamble(connection, &thread, command, &now)?;
+    events.extend(released_queue(connection, command, &now)?);
     events.extend(super::switch::selection_event(
         &visited,
         &model_selection,
@@ -1846,6 +1893,39 @@ fn refuse_inactive_thread(thread: &Value, thread_id: &str) -> Result<(), Refusal
     Ok(())
 }
 
+/// Client messages that start or queue a run resume held queues (`heldRunsToRelease`); server
+/// continuations and scheduled tasks do not.
+pub(super) fn released_queue(
+    connection: &Connection,
+    command: &MessageDispatch,
+    now: &str,
+) -> Result<Vec<Event>, Refusal> {
+    let has = |key: &str| command.extra.get(key).is_some_and(|value| !value.is_null());
+    if message_actor(command) != "user"
+        || has("scheduledTaskId")
+        || has("steerFollowUpOfRunId")
+        || !matches!(
+            enum_text(&command.creation_source).as_deref(),
+            Some("web" | "mobile")
+        )
+    {
+        return Ok(Vec::new());
+    }
+    let thread_id = command.thread_id.as_str();
+    Ok(queued_runs(connection, thread_id)?
+        .into_iter()
+        .filter(|run| run["queueHeld"] == true)
+        .map(|mut run| {
+            run["queueHeld"] = json!(false);
+            let id = str_field(&run, "id").map(str::to_owned);
+            let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
+            Event::new(thread_id, "run.updated", now, run)
+                .run(id.as_deref())
+                .instance(instance.as_deref())
+        })
+        .collect())
+}
+
 /// What any send does to the thread first (`dispatchMessage`): the prefix, then the first-title
 /// request. Each event starts from the thread the previous one left.
 pub(super) fn dispatch_preamble(
@@ -1958,6 +2038,7 @@ fn decide_queue_message(
     command: &MessageDispatch,
     active: &Value,
     steer_when_ready: Option<&str>,
+    stop: Option<super::steer::QueuedStop>,
     settings: &Map<String, Value>,
 ) -> Result<Plan, Refusal> {
     let thread_id = command.thread_id.as_str();
@@ -1984,28 +2065,9 @@ fn decide_queue_message(
     let now = crate::time::now_iso();
     let (mut events, preamble_effects, _) = dispatch_preamble(connection, &thread, command, &now)?;
     let queued = queued_runs(connection, thread_id)?;
-    // Client messages resume held queues; server continuations and scheduled tasks do not.
-    let user_sent = scheduled.is_none()
-        && matches!(
-            enum_text(&command.creation_source).as_deref(),
-            Some("web" | "mobile")
-        );
-    let mut released = false;
-    if user_sent {
-        for held in queued
-            .iter()
-            .filter(|run| run.get("queueHeld") == Some(&json!(true)))
-        {
-            let mut run = held.clone();
-            run["queueHeld"] = json!(false);
-            events.push(
-                Event::new(thread_id, "run.updated", &now, run)
-                    .run(str_field(held, "id"))
-                    .instance(str_field(held, "providerInstanceId")),
-            );
-            released = true;
-        }
-    }
+    let released = released_queue(connection, command, &now)?;
+    let was_released = !released.is_empty();
+    events.extend(released);
     let notification = command.extra.get("notification").filter(|n| n.is_object());
     let buffered = message_actor(command) == "agent"
         && enum_text(&command.creation_source).as_deref() == Some("provider")
@@ -2026,6 +2088,7 @@ fn decide_queue_message(
     let model_selection = match &command.model_selection {
         Some(selection) => serde_json::to_value(selection).map_err(json_error)?,
         None if steer_when_ready.is_none()
+            && stop.is_none()
             && !steer_follow_up_of_active
             && !follows_current
             && !buffered =>
@@ -2037,6 +2100,12 @@ fn decide_queue_message(
     let instance_id = str_field(&model_selection, "instanceId")
         .unwrap_or_default()
         .to_owned();
+    super::goal_command::ensure_supported(
+        settings,
+        &instance_id,
+        &command.text,
+        command.attachments.len(),
+    )?;
     let ordinal = next_run_ordinal(connection, thread_id)?;
     let run_id = ids::run(thread_id, ordinal);
     let node_id = ids::root_node(&run_id);
@@ -2082,35 +2151,49 @@ fn decide_queue_message(
         })
     });
     let scope_id = ids::root_scope(thread_id);
-    let cwd = read_payload(
-        connection,
-        "orchestration_v2_projection_checkpoint_scopes",
-        "scope_id",
-        &scope_id,
-    )
-    .map_err(sql)?
-    .and_then(|scope| str_field(&scope, "cwd").map(str::to_owned))
-    .or_else(|| str_field(&thread, "worktreePath").map(str::to_owned));
-    let cwd = match cwd {
-        Some(cwd) => cwd,
+    // Not the stored scope's folder: the thread may have moved since its last run.
+    let cwd = match str_field(&thread, "worktreePath") {
+        Some(worktree) => worktree.to_owned(),
         None => project_root(
             connection,
             str_field(&thread, "projectId").unwrap_or_default(),
         )?,
     };
-    let queue_held = !released
+    let queue_held = !was_released
+        && !stop.as_ref().is_some_and(|stop| stop.skips_held)
         && queued
             .iter()
             .any(|run| run.get("queueHeld") == Some(&json!(true)));
+    // A restart cancels its run; nobody knows whether the provider read the steer, so a person
+    // decides.
+    let queue_held = queue_held
+        || (steer_follow_up_of_active && str_field(active, "status") == Some("cancelled"));
+    let position = |run: &Value| {
+        run["queuePosition"]
+            .as_i64()
+            .unwrap_or_else(|| run["ordinal"].as_i64().unwrap_or_default())
+    };
+    let follow_up_after = command
+        .extra
+        .get("steerFollowUpAfterRunOrdinal")
+        .and_then(Value::as_i64);
+    let earlier_steers = match follow_up_after {
+        Some(_) => earlier_message_ids(connection, thread_id, &command.message_id).map_err(sql)?,
+        None => Vec::new(),
+    };
     let queue_position = queued
         .iter()
-        .map(|run| {
-            run["queuePosition"]
-                .as_i64()
-                .unwrap_or_else(|| run["ordinal"].as_i64().unwrap_or_default())
+        .filter(|run| {
+            follow_up_after.is_none_or(|after| {
+                run["ordinal"].as_i64().unwrap_or_default() <= after
+                    || str_field(run, "userMessageId")
+                        .is_some_and(|id| earlier_steers.iter().any(|earlier| earlier == id))
+            })
         })
+        .map(position)
         .fold(0, i64::max)
         + 1;
+    let queue_position = if stop.is_some() { 1 } else { queue_position };
     let mut run = json!({
         "id": run_id,
         "threadId": thread_id,
@@ -2215,8 +2298,22 @@ fn decide_queue_message(
             .instance(Some(&instance_id)),
         );
     }
+    events.push(tag(Event::new(thread_id, "run.created", &now, run)));
+    if follow_up_after.is_some() {
+        for behind in queued.iter().filter(|run| position(run) >= queue_position) {
+            let mut moved = behind.clone();
+            if was_released && moved.get("queueHeld") == Some(&json!(true)) {
+                moved["queueHeld"] = json!(false);
+            }
+            moved["queuePosition"] = json!(position(behind) + 1);
+            events.push(
+                Event::new(thread_id, "run.updated", &now, moved)
+                    .run(str_field(behind, "id"))
+                    .instance(str_field(behind, "providerInstanceId")),
+            );
+        }
+    }
     events.extend([
-        tag(Event::new(thread_id, "run.created", &now, run)),
         tag(Event::new(
             thread_id,
             "run-attempt.created",
@@ -2298,10 +2395,41 @@ fn decide_queue_message(
         item["updatedAt"] = json!(now);
         events.push(tag(Event::new(thread_id, "turn-item.updated", &now, item)));
     }
-    Ok(Plan {
-        events,
-        effects: preamble_effects,
-    })
+    let mut effects = preamble_effects;
+    if let Some(stop) = &stop {
+        super::steer::stop_for_queued_command(
+            connection,
+            &command.command_id,
+            thread_id,
+            &run_id,
+            Some(&stop.run_id),
+            stop.reason,
+            &now,
+            &mut events,
+            &mut effects,
+        )?;
+    }
+    Ok(Plan { events, effects })
+}
+
+/// Messages before this one on the timeline: declined steers have newer runs but keep their place.
+fn earlier_message_ids(
+    connection: &Connection,
+    thread_id: &str,
+    message_id: &str,
+) -> rusqlite::Result<Vec<String>> {
+    connection
+        .prepare(
+            "SELECT json_extract(payload_json, '$.messageId')
+             FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type = 'user_message' AND ordinal < (
+               SELECT ordinal FROM orchestration_v2_projection_turn_items
+               WHERE turn_item_id = ?2)",
+        )?
+        .query_map([thread_id, &ids::user_turn_item(message_id)], |row| {
+            row.get(0)
+        })?
+        .collect()
 }
 
 pub type SystemWrite = (Vec<Event>, Vec<Effect>);
@@ -2609,6 +2737,73 @@ pub fn decide_respond(
             thread_id: thread_id.to_owned(),
             request: request_effect,
         }],
+    })
+}
+
+/// `runtime-request.delivery.fail`: the answer stays recorded and the timeline says it may not have
+/// arrived, instead of a run spinning with no question.
+pub fn decide_delivery_fail(
+    connection: &Connection,
+    thread_id: &str,
+    request_id: &str,
+) -> Result<Plan, Refusal> {
+    let thread = super::mutations::load_thread(connection, thread_id)?;
+    let request = read_payload(
+        connection,
+        "orchestration_v2_projection_runtime_requests",
+        "runtime_request_id",
+        request_id,
+    )
+    .map_err(sql)?;
+    let node = request
+        .as_ref()
+        .and_then(|request| str_field(request, "nodeId"))
+        .map(|id| {
+            read_payload(
+                connection,
+                "orchestration_v2_projection_nodes",
+                "node_id",
+                id,
+            )
+        })
+        .transpose()
+        .map_err(sql)?
+        .flatten();
+    let Some(node) = node.filter(|_| thread["deletedAt"].is_null()) else {
+        return Ok(Plan::default());
+    };
+    let now = crate::time::now_iso();
+    let item = json!({
+        "id": format!("turn-item:runtime-request-delivery-failure:{request_id}"),
+        "threadId": thread_id,
+        "runId": node["runId"],
+        "nodeId": node["id"],
+        "providerThreadId": node["providerThreadId"],
+        "providerTurnId": node["providerTurnId"],
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": next_turn_item_ordinal(connection, thread_id)?,
+        "status": "failed",
+        "title": "Answer delivery not confirmed",
+        "startedAt": now,
+        "completedAt": now,
+        "updatedAt": now,
+        "type": "error",
+        "failure": {
+            "class": "transport_error",
+            "message": "T3 Code could not confirm that your answer reached the agent. If the run stays stuck, stop it and try again.",
+            "code": null,
+            "retryable": null,
+        },
+    });
+    Ok(Plan {
+        events: vec![
+            Event::new(thread_id, "turn-item.updated", &now, item)
+                .run(str_field(&node, "runId"))
+                .node(str_field(&node, "id"))
+                .instance(str_field(&thread, "providerInstanceId")),
+        ],
+        effects: Vec::new(),
     })
 }
 
@@ -3186,7 +3381,7 @@ pub(super) fn json_error(error: serde_json::Error) -> Refusal {
     Refusal(error.to_string())
 }
 
-/// `latestExecutedRun`: the latest run that started (`runRanAfter` reduces to ordinal here).
+/// `latestExecutedRun`: the latest run that started.
 pub(super) fn latest_executed_run(runs: &[Value]) -> Option<&Value> {
     runs.iter()
         .filter(|run| {
@@ -3194,7 +3389,13 @@ pub(super) fn latest_executed_run(runs: &[Value]) -> Option<&Value> {
             status != "queued"
                 && !(status == "cancelled" && run.get("startedAt").is_none_or(Value::is_null))
         })
-        .max_by_key(|run| run["ordinal"].as_i64().unwrap_or_default())
+        .reduce(|latest, run| {
+            if super::delivery::ran_after(run, latest) {
+                run
+            } else {
+                latest
+            }
+        })
 }
 
 /// `markStoppedRun`: records that Stop reached a run it could not interrupt.
@@ -3323,6 +3524,7 @@ pub fn decide_thread_stop(
     {
         plan.effects
             .retain(|effect| effect.request["type"] != json!("delegated-tasks.stop"));
+        super::stop_tasks::cancel_idle_orphans(connection, thread_id, &now, &mut plan.events)?;
         plan.effects.extend(stop_tasks);
         return Ok(plan);
     }
@@ -3339,7 +3541,11 @@ pub fn decide_thread_stop(
         let ended = str_field(run, "id") != target_id;
         mark_stopped_run(connection, thread_id, run, reason, ended, &now, &mut events)?;
     }
+    if target.is_none() {
+        super::force_stop::end_stale_subagents(connection, thread_id, &mut events, &now)?;
+    }
     super::mutations::hold_stopped_thread(connection, thread_id, None, &now, &mut events)?;
+    super::stop_tasks::cancel_idle_orphans(connection, thread_id, &now, &mut events)?;
     Ok(Plan {
         events,
         effects: stop_tasks.into_iter().collect(),

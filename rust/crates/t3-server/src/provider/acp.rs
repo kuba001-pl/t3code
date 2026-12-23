@@ -3,6 +3,7 @@
 //! arrive with notifications on one ordered channel and are answered with [`AcpClient::respond`].
 
 use super::acp_flavor::ConfigState;
+use super::acp_v2::Generation;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
@@ -87,6 +88,8 @@ pub struct AcpClient {
     /// Numbers for [`Self::request_extension`], which T3's agents see counted from 1.
     next_extension_id: AtomicI64,
     pending: Pending,
+    /// What the agent's protocol generation needs translated.
+    generation: Arc<std::sync::Mutex<Generation>>,
     child: Arc<Mutex<GroupChild>>,
     /// The session's options as the agent last reported them. Written while reading its output:
     /// an update sent right behind an answer must not lose to that answer.
@@ -156,14 +159,38 @@ impl AcpClient {
         let (reader_child, reader_exit) = (child.clone(), exit.clone());
         let config: Arc<std::sync::Mutex<ConfigState>> = Arc::default();
         let reader_config = config.clone();
+        let generation: Arc<std::sync::Mutex<Generation>> = Arc::default();
+        let reader_generation = generation.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut buffer = Vec::new();
+            let settle = |id: i64, result: Result<Value, AcpError>| {
+                let waiter = reader_pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id);
+                match waiter {
+                    Some(Waiter::Reply { reply, opens }) => {
+                        if let Ok(answer) = &result {
+                            super::lock(&reader_config).on_answer(answer, opens);
+                        }
+                        let _ = reply.send(result);
+                    }
+                    Some(Waiter::InOrder) => {
+                        let _ = tx.send(Inbound::Response { id, result });
+                    }
+                    None => {}
+                }
+            };
             while let Some(line) = next_line(&mut reader, &mut buffer).await {
-                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                let Ok(mut message) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
-                let method = message.get("method").and_then(Value::as_str);
+                let method = message["method"].as_str().map(str::to_owned);
+                let ended = method.as_deref().and_then(|method| {
+                    super::lock(&reader_generation).incoming(method, &mut message)
+                });
+                let method = method.as_deref();
                 match (method, message.get("id")) {
                     (Some(method), Some(id)) if !id.is_null() => {
                         let _ = tx.send(Inbound::Request {
@@ -180,37 +207,27 @@ impl AcpClient {
                             method: method.to_owned(),
                             params: message.get("params").cloned().unwrap_or(Value::Null),
                         });
+                        if let Some((prompt, end)) = ended {
+                            settle(prompt, Ok(end));
+                        }
                     }
                     (None, Some(id)) => {
                         let Some(id) = id.as_i64() else { continue };
-                        let waiter = reader_pending
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&id);
-                        if let Some(waiter) = waiter {
-                            let result = match message.get("error") {
-                                Some(error) => Err(AcpError::Rpc {
-                                    code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
-                                    message: error
-                                        .get("message")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_owned(),
-                                    data: error.get("data").cloned().unwrap_or(Value::Null),
-                                }),
-                                None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
-                            };
-                            match waiter {
-                                Waiter::Reply { reply, opens } => {
-                                    if let Ok(answer) = &result {
-                                        super::lock(&reader_config).on_answer(answer, opens);
-                                    }
-                                    let _ = reply.send(result);
-                                }
-                                Waiter::InOrder => {
-                                    let _ = tx.send(Inbound::Response { id, result });
-                                }
-                            }
+                        let result = match message.get("error") {
+                            Some(error) => Err(AcpError::Rpc {
+                                code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
+                                message: error
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                data: error.get("data").cloned().unwrap_or(Value::Null),
+                            }),
+                            None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                        };
+                        let answer = super::lock(&reader_generation).answer(id, result);
+                        if let Some(result) = answer {
+                            settle(id, result);
                         }
                     }
                     (None, None) => {}
@@ -235,6 +252,7 @@ impl AcpClient {
                 next_id: AtomicI64::new(if spec.jsonrpc_member { 1 << 30 } else { 1 }),
                 next_extension_id: AtomicI64::new(1),
                 pending,
+                generation,
                 child,
                 config,
                 exit,
@@ -319,18 +337,14 @@ impl AcpClient {
         method: &str,
         params: Value,
     ) -> Result<Value, AcpError> {
+        let opens = matches!(method, "session/new" | "session/fork");
+        let (method, params) = super::lock(&self.generation).request(id, method, params)?;
         let (tx, rx) = oneshot::channel();
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                id,
-                Waiter::Reply {
-                    reply: tx,
-                    opens: matches!(method, "session/new" | "session/fork"),
-                },
-            );
-        self.write(self.request_frame(id, method, params)).await?;
+            .insert(id, Waiter::Reply { reply: tx, opens });
+        self.write(self.request_frame(id, &method, params)).await?;
         rx.await.map_err(|_| AcpError::Closed)?
     }
 
@@ -348,11 +362,12 @@ impl AcpClient {
     /// ordered after every notification the agent sent before answering.
     pub async fn request_in_order(&self, method: &str, params: Value) -> Result<i64, AcpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (method, params) = super::lock(&self.generation).request(id, method, params)?;
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, Waiter::InOrder);
-        self.write(self.request_frame(id, method, params)).await?;
+        self.write(self.request_frame(id, &method, params)).await?;
         Ok(id)
     }
 
@@ -383,6 +398,11 @@ impl AcpClient {
     pub async fn respond(&self, id: Value, result: Value) -> Result<(), AcpError> {
         self.write(json!({"jsonrpc": "2.0", "id": id, "result": result}))
             .await
+    }
+
+    /// `None` once the agent was reaped.
+    pub async fn process_id(&self) -> Option<u32> {
+        self.child.lock().await.inner().id()
     }
 
     /// Kills the agent and everything it started.
@@ -421,7 +441,7 @@ async fn exit_status(child: &Mutex<GroupChild>) -> String {
     String::new()
 }
 
-fn signal_name(raw: i32) -> Option<&'static str> {
+pub(super) fn signal_name(raw: i32) -> Option<&'static str> {
     use rustix::process::Signal;
     [
         (Signal::HUP, "SIGHUP"),

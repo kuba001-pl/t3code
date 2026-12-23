@@ -123,6 +123,7 @@ impl NativeFork {
         });
         let capabilities = fork_dispatch::driver_capabilities(
             str_field(&source_provider_thread, "driver").unwrap_or_default(),
+            str_field(&source_provider_thread, "providerInstanceId").unwrap_or_default(),
         )
         .unwrap_or(Value::Null);
         let boundary = provider_turn_id.as_deref().and_then(|id| {

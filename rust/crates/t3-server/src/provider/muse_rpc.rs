@@ -160,16 +160,60 @@ pub(crate) fn params(session_id: Option<&str>, params: Value, command_id: Option
 /// The SDK's error for a request pending when the host's output ended.
 pub(crate) const HOST_EOF: &str = "connection reached EOF";
 
+/// Why a Muse request failed, in the adapter's words.
+#[derive(Debug)]
+pub(crate) struct RequestError {
+    pub message: String,
+    /// Muse no longer has the session.
+    pub missing_session: bool,
+    /// Muse admitted nothing, so the same command may be sent again.
+    pub retryable: bool,
+    /// Muse never answered, which fails its host.
+    pub timed_out: bool,
+}
+
+impl From<String> for RequestError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            missing_session: false,
+            retryable: false,
+            timed_out: false,
+        }
+    }
+}
+
+impl From<RequestError> for String {
+    fn from(error: RequestError) -> Self {
+        error.message
+    }
+}
+
 /// `Muse <method> failed: <message>`, as the adapter words a rejected request. The SDK says
 /// "connection is closed" for a request sent after the host went away, and "connection reached
 /// EOF" for one the host died under.
-pub(crate) fn failure(method: &str, error: &AcpError, closed_before: bool) -> String {
-    match error {
-        AcpError::Rpc { message, .. } if !message.is_empty() => {
-            format!("Muse {method} failed: {message}")
+pub(crate) fn failure(method: &str, error: &AcpError, closed_before: bool) -> RequestError {
+    let reason = match error {
+        AcpError::Rpc { data, .. } if !data["kind"].is_string() => {
+            "MSP error response has no data.kind"
         }
-        AcpError::Closed if closed_before => format!("Muse {method} failed: connection is closed"),
-        AcpError::Closed => format!("Muse {method} failed: {HOST_EOF}"),
-        _ => format!("Muse {method} failed"),
+        AcpError::Rpc { message, .. } => message,
+        AcpError::Closed if closed_before => "connection is closed",
+        AcpError::Closed => HOST_EOF,
+        AcpError::Spawn(_) => "",
+    };
+    let mut failure = RequestError::from(if reason.is_empty() {
+        format!("Muse {method} failed")
+    } else {
+        format!("Muse {method} failed: {reason}")
+    });
+    if let AcpError::Rpc { code, data, .. } = error {
+        let kind = data["kind"].as_str().unwrap_or_default();
+        failure.missing_session = matches!(kind, "sessionNotFound" | "notFound");
+        failure.retryable = matches!(
+            (*code, kind),
+            (-32001, "overloaded") | (-32031, "backpressured")
+        );
     }
+    failure
 }

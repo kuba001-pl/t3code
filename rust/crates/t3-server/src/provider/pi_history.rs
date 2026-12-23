@@ -64,6 +64,10 @@ fn read_entry(value: &Value) -> Option<(String, Entry)> {
     ))
 }
 
+pub(super) fn entry_id(line: &Value) -> Option<String> {
+    read_entry(line).map(|(id, _)| id)
+}
+
 impl Listing {
     /// `piSessionListing` of a `get_entries` answer.
     pub(super) fn of(data: &Value) -> Option<Self> {
@@ -418,16 +422,13 @@ fn historical_checkpoint(
     Ok(found)
 }
 
-/// `forkSessionIntoCwd`: a short-lived Pi copies `source` into `cwd`, cut before the boundary.
-/// Only the CLI's `--fork` sets the copy's cwd.
-async fn fork_into_cwd(
+/// A Pi without extensions and tools that lives for one job.
+pub(super) fn short_lived(
     providers: &Providers,
     instance_id: &str,
     cwd: &str,
-    source: &str,
-    boundary: &Boundary<'_>,
-    created_at: Option<i64>,
-) -> Result<String, String> {
+    more_args: &[&str],
+) -> Result<Arc<PiClient>, String> {
     let settings = launch_settings(providers, instance_id)?;
     let built = RpcLaunch {
         launch_args: &settings.launch_args,
@@ -438,17 +439,31 @@ async fn fork_into_cwd(
     }
     .build();
     let mut args = built.args;
-    args.extend(["--fork".to_owned(), source.to_owned()]);
+    args.extend(more_args.iter().map(|arg| (*arg).to_owned()));
     let mut env = settings.env;
     env.extend(built.env);
-    let (client, _inbound) = PiClient::spawn(
+    PiClient::spawn(
         &settings.binary,
         &args,
         Path::new(cwd),
         &env,
         &built.env_remove,
     )
-    .map_err(|error| format!("Failed to start Pi: {error}"))?;
+    .map(|(client, _inbound)| client)
+    .map_err(|error| format!("Failed to start Pi: {error}"))
+}
+
+/// `forkSessionIntoCwd`: a short-lived Pi copies `source` into `cwd`, cut before the boundary.
+/// Only the CLI's `--fork` sets the copy's cwd.
+async fn fork_into_cwd(
+    providers: &Providers,
+    instance_id: &str,
+    cwd: &str,
+    source: &str,
+    boundary: &Boundary<'_>,
+    created_at: Option<i64>,
+) -> Result<String, String> {
+    let client = short_lived(providers, instance_id, cwd, &["--fork", source])?;
     let request = |record: Value| client.request(record, REQUEST_TIMEOUT);
     let copied = async {
         let entry = fork_entry(
@@ -545,24 +560,31 @@ pub(super) async fn rollback(
     session: &Arc<PiSession>,
     target: &RollbackTarget<'_>,
 ) -> Result<(Vec<Event>, Value), String> {
-    if lock(&session.active).is_some() {
-        return Err("Cannot roll back while a Pi turn is active".into());
-    }
+    session.begin_rewind().await?;
     let mut switched = false;
     let result = Box::pin(rewind(providers, session, target, &mut switched)).await;
-    // A half-switched session must not take the next turn.
-    if result.is_err() && switched {
-        session.close().await;
+    let moved = result.as_ref().is_ok_and(|(_, moved)| *moved);
+    let events = session.end_rewind(moved).await;
+    match result {
+        Ok((thread, _)) => Ok((events, thread)),
+        Err(error) => {
+            // A half-switched session must not take the next turn.
+            if switched {
+                session.close().await;
+            }
+            let _ = providers.engine().write(events, Vec::new()).await;
+            Err(error)
+        }
     }
-    result
 }
 
+/// The provider thread it leaves, and whether Pi holds another file.
 async fn rewind(
     providers: &Providers,
     session: &PiSession,
     input: &RollbackTarget<'_>,
     switched_session: &mut bool,
-) -> Result<(Vec<Event>, Value), String> {
+) -> Result<(Value, bool), String> {
     let cwd = input.cwd;
     let instance_id = str_field(input.provider_thread, "providerInstanceId").unwrap_or_default();
     let created_at = time(input.provider_thread, "createdAt");
@@ -711,7 +733,7 @@ async fn rewind(
     let nothing = matches!(boundary, Boundary::Nothing);
     let verify = left_target_file || (nothing && attached_other);
     if nothing && !verify && recovered.is_none() {
-        return Ok((Vec::new(), thread));
+        return Ok((thread, false));
     }
     let source_entries = || async {
         if attached_other {
@@ -796,13 +818,13 @@ async fn rewind(
             return Err(UNVERIFIED.into());
         }
     }
-    let events = session.moved_to(&file, leaf.clone(), data.is_none()).await;
+    session.moved_to(&file, leaf.clone(), data.is_none()).await;
     thread["nativeThreadRef"] = native_ref(&file, "strong");
     thread["nativeConversationHeadRef"] = leaf
         .as_deref()
         .map_or(Value::Null, |leaf| native_ref(leaf, "strong"));
     thread["updatedAt"] = json!(now_iso());
-    Ok((events, thread))
+    Ok((thread, true))
 }
 
 #[cfg(test)]

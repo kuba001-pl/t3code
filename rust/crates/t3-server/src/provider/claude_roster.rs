@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use super::claude_adapter::{ClaudeTurn, turn_item_id};
 use super::claude_subagents::is_non_subagent_task;
 use super::claude_tools::classify;
+use super::lock;
 use crate::orchestration::sink::Event;
 use crate::time::now_iso;
 
@@ -44,6 +45,8 @@ pub struct Roster {
     held: Option<(String, Vec<Value>)>,
     /// `lastProviderThreadByNativeThread.pendingBackgroundTasks`: the list last published.
     last_published: Vec<Value>,
+    /// Shared with the session, which reads every frame for it as it arrives.
+    pub schedule: super::claude_goals::SharedSchedule,
 }
 
 /// `Map.set`: a new key goes last, an existing one keeps its place; the oldest leave past `cap`.
@@ -63,6 +66,7 @@ impl Roster {
     /// `owedWakeTasksForNativeThread`), remembered as the provider thread's last list.
     pub fn published(&mut self) -> Value {
         let mut tasks: Vec<Value> = self.tasks.iter().map(|task| self.flagged(task)).collect();
+        tasks.extend(lock(&self.schedule).pending_task());
         tasks.extend(self.owed());
         self.last_published = tasks.clone();
         Value::Array(tasks)
@@ -113,6 +117,16 @@ impl Roster {
     /// Its notification was replayed while no turn ran (`opaqueBackgroundTaskReplayTombstones`).
     pub fn replayed(&self, task_id: &str) -> bool {
         self.tombstones.contains(task_id)
+    }
+
+    pub fn runs_tasks(&self) -> bool {
+        !self.tasks.is_empty()
+    }
+
+    /// A Monitor runs, and no wakeup explains the turn Claude just started.
+    pub fn runs_monitor(&self) -> bool {
+        !lock(&self.schedule).started_turn
+            && self.tasks.iter().any(|task| task["kind"] == "monitor")
     }
 
     /// Shells still listed, or a notice only a later turn carries to the model.
@@ -313,6 +327,7 @@ impl Roster {
             None => {}
         }
         if !keeps_tasks {
+            lock(&self.schedule).cancel_wakeup();
             self.held = None;
             self.tasks.clear();
             self.awaited.clear();
