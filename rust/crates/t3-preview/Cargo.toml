@@ -1,0 +1,45 @@
+[package]
+name = "t3-preview"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Pictures. `image` and `resvg` are the versions GPUI already builds.
+image = { version = "0.25", default-features = false, features = [
+  "bmp",
+  "gif",
+  "ico",
+  "jpeg",
+  "png",
+  "tiff",
+  "webp",
+] }
+resvg = "0.49"
+# HEIC and AVIF; decoders only.
+heifer = { version = "1.9", default-features = false, features = ["avif", "heic"] }
+# PDF pages, their text and links.
+hayro = "0.10"
+# The web's diagram renderer (`assets/pele.global.js`) runs in this engine.
+boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
+# Font files packed for the web.
+wuff = "0.2"
+skrifa = "0.44"
+# Text widths for diagrams and font samples, as SVG text is shaped.
+harfrust = "0.12"
+flate2 = "1"
+# Encrypted ZIP entries.
+aes = "0.8"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = "0.10"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[lints]
+workspace = true

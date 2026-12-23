@@ -1,0 +1,295 @@
+//! What the app and a preview worker say to each other: a JSON message and the bytes that go
+//! with it, each with its length in front.
+
+use std::io::{self, Read, Write};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    Image,
+    Mermaid,
+    Pdf,
+    Font,
+    Notebook,
+    Archive,
+    Sqlite,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Request {
+    /// The file, whose bytes follow.
+    Open {
+        kind: Kind,
+        name: String,
+    },
+    Unlock {
+        password: String,
+    },
+    /// An SVG file drawn at this width, in device pixels.
+    Draw {
+        width: u32,
+    },
+    /// A diagram for a column of this width (none when 0), with the values of its CSS variables.
+    Diagram {
+        source: String,
+        width: f32,
+        scale: f32,
+        colors: Vec<(String, String)>,
+    },
+    /// A page at this width, in device pixels.
+    Page {
+        index: usize,
+        width: u32,
+    },
+    PageText {
+        index: usize,
+    },
+    /// The pages that hold the text.
+    Find {
+        query: String,
+    },
+    /// The font's sample at this width and scale, in this colour (`rrggbb`).
+    Sample {
+        width: f32,
+        scale: f32,
+        color: String,
+    },
+    Entry {
+        path: String,
+    },
+    Rows {
+        table: String,
+        page: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Reply {
+    Error {
+        failure: Failure,
+    },
+    Password {
+        incorrect: bool,
+    },
+    /// Straight BGRA pixels, one frame after another.
+    Picture {
+        width: u32,
+        height: u32,
+        /// The file's own size, larger than the pixels of a very large picture.
+        natural: [u32; 2],
+        /// Each frame's time in milliseconds; empty for a still picture.
+        delays: Vec<u32>,
+    },
+    /// A drawing with its natural size, drawn on request.
+    Drawing {
+        width: f32,
+        height: f32,
+    },
+    Pdf {
+        /// The first page's width in points.
+        width: f32,
+        /// Every page's height over its width.
+        ratios: Vec<f32>,
+    },
+    PageText(PageText),
+    Found {
+        pages: Vec<usize>,
+    },
+    Notebook(Notebook),
+    Archive {
+        entries: Vec<ArchiveEntry>,
+    },
+    Bytes,
+    Sqlite {
+        tables: Vec<Table>,
+    },
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Ready,
+}
+
+/// A page's text and links. Boxes are `x, y, width, height` as fractions of the page.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PageText {
+    pub runs: Vec<TextRun>,
+    pub links: Vec<Link>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextRun {
+    pub text: String,
+    /// The run's box, and each character's right edge as a fraction of the run's width.
+    pub bounds: [f32; 4],
+    pub edges: Vec<f32>,
+    /// The run ends its line.
+    pub ends_line: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Link {
+    pub bounds: [f32; 4],
+    pub target: LinkTarget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkTarget {
+    Url(String),
+    Page(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notebook {
+    pub language: String,
+    pub cells: Vec<NotebookCell>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CellKind {
+    Markdown,
+    Code,
+    Raw,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NotebookCell {
+    pub kind: CellKind,
+    pub source: String,
+    pub outputs: Vec<NotebookOutput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum NotebookOutput {
+    Text(String),
+    /// An HTML output, with the plain text saved beside it.
+    Html(String),
+    /// An encoded picture in base64.
+    Image(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveEntry {
+    pub path: String,
+    pub size: u64,
+    /// Seconds since 1970; a ZIP's own clock time read as UTC.
+    pub modified: Option<i64>,
+    /// `modified` has no time zone (ZIP).
+    pub wall_clock: bool,
+    pub directory: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Table {
+    pub name: String,
+    pub count: u64,
+}
+
+macro_rules! failures {
+    ($($name:ident = $text:literal,)*) => {
+        /// `PREVIEW_FAILURE_MESSAGES`, for what the workers can say.
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum Failure {
+            $($name,)*
+            /// A diagram's own error.
+            Diagram(String),
+        }
+
+        impl Failure {
+            pub fn text(&self) -> String {
+                match self {
+                    $(Self::$name => $text.to_owned(),)*
+                    Self::Diagram(message) => message.clone(),
+                }
+            }
+        }
+    };
+}
+
+failures! {
+    PreviewFailed = "Could not preview this file.",
+    ParseFailed = "Could not parse this file.",
+    ImageDecodeFailed = "Could not decode this image.",
+    ImageTooLarge = "Image previews are limited to 32 megapixels and 16,384 pixels per side.",
+    PdfInvalid = "Unable to open PDF.",
+    PdfTooManyPages = "Preview limited to 2,000 pages. Save this PDF to read it in full.",
+    PdfPage = "This PDF page could not render.",
+    PdfTooMuchText = "This PDF has too much text to search. Save it to search in another app.",
+    FontDamaged = "The font is damaged or unsupported.",
+    FontTooLarge = "Font previews are limited to 10 MB.",
+    NotebookUnsupported = "Preview supports version 4 notebooks with up to 500 cells.",
+    NotebookCellTooLarge = "A notebook cell is too large to preview.",
+    NotebookTooManyOutputs = "A notebook cell has too many outputs to preview.",
+    ArchiveTooManyEntries = "This archive contains more than 2,048 entries.",
+    ArchivePathTooLong = "An archive path is too long to preview.",
+    ArchiveExpandedTooLarge = "The expanded archive exceeds the preview size or compression ratio limit.",
+    EncryptionUnsupported = "This file uses encryption that the preview cannot open.",
+    ZipUnreadable = "This is not a readable ZIP archive.",
+    ZipDirectoryDamaged = "This ZIP directory is damaged.",
+    Zip64Unsupported = "Unsupported ZIP64 directory.",
+    TarNumericFormat = "This TAR uses an unsupported numeric format.",
+    TarHeaderDamaged = "The TAR header is damaged.",
+    TarMetadataDamaged = "The TAR metadata is damaged.",
+    ArchiveMetadataTooLarge = "Archive metadata is too large.",
+    ArchiveEntryDamaged = "An archive entry is too large or damaged.",
+    ArchiveEmpty = "This archive has no readable entries.",
+    ArchiveEntryUnavailable = "This archive entry is unavailable.",
+    ArchiveEntryTooLarge = "Entry previews are limited to 10 MB.",
+    TableUnavailable = "This table is unavailable.",
+    DatabaseTooManyTables = "Database previews are limited to 100 tables.",
+}
+
+/// The longest message and payload either side accepts; a longer one means a broken peer.
+const MAX_MESSAGE: u32 = 256 * 1024 * 1024;
+const MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// The bytes in front of a message: its length and its payload's.
+pub const HEADER_BYTES: usize = 12;
+
+/// The lengths of a message and its payload, from the bytes in front of them.
+pub fn frame_lengths(header: [u8; HEADER_BYTES]) -> io::Result<(usize, usize)> {
+    let [a, b, c, d, rest @ ..] = header;
+    let (message, bytes) = (u32::from_le_bytes([a, b, c, d]), u64::from_le_bytes(rest));
+    if message > MAX_MESSAGE || bytes > MAX_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((message as usize, bytes as usize))
+}
+
+/// The header and message in front of a payload of `length` bytes.
+pub fn frame_head(message: &impl Serialize, length: usize) -> io::Result<Vec<u8>> {
+    let json = serde_json::to_vec(message)?;
+    let size = u32::try_from(json.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+    let mut head = Vec::with_capacity(HEADER_BYTES + json.len());
+    head.extend(size.to_le_bytes());
+    head.extend((length as u64).to_le_bytes());
+    head.extend(json);
+    Ok(head)
+}
+
+pub(crate) fn read_frame<T: DeserializeOwned>(
+    input: &mut impl Read,
+) -> io::Result<Option<(T, Vec<u8>)>> {
+    let mut header = [0; HEADER_BYTES];
+    match input.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let (message, length) = frame_lengths(header)?;
+    let mut json = vec![0; message];
+    input.read_exact(&mut json)?;
+    let mut bytes = vec![0; length];
+    input.read_exact(&mut bytes)?;
+    Ok(Some((serde_json::from_slice(&json)?, bytes)))
+}
+
+pub(crate) fn write_frame(
+    output: &mut impl Write,
+    message: &impl Serialize,
+    bytes: &[u8],
+) -> io::Result<()> {
+    output.write_all(&frame_head(message, bytes.len())?)?;
+    output.write_all(bytes)
+}
