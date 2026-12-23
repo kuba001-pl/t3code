@@ -110,6 +110,7 @@ impl AddToMachineDialog {
     pub fn new(
         session: Entity<Session>,
         project: ProjectShell,
+        target: Option<ServerKey>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -139,7 +140,7 @@ impl AddToMachineDialog {
             session,
             project,
             remote,
-            target: None,
+            target,
             targets_open: false,
             path,
             path_typed: false,

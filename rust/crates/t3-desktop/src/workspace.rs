@@ -481,11 +481,14 @@ impl Workspace {
             window,
             |this, session, event: &crate::session::RequestAddToMachine, window, cx| {
                 let projects = &session.read(cx).shell.projects;
-                let Some(project) = projects.iter().find(|p| p.id == event.0).cloned() else {
+                let Some(project) = projects.iter().find(|p| p.id == event.project).cloned() else {
                     return;
                 };
+                let target = event.target;
                 this.show_thread_dialog(window, cx, |session, window, cx| {
-                    crate::add_to_machine::AddToMachineDialog::new(session, project, window, cx)
+                    crate::add_to_machine::AddToMachineDialog::new(
+                        session, project, target, window, cx,
+                    )
                 });
             },
         )

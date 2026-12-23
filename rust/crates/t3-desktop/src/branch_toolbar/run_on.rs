@@ -56,8 +56,8 @@ impl BranchToolbar {
             })
     }
 
-    /// The open draft's project, when it can be added to another machine.
-    pub fn addable(&self, cx: &App) -> Option<ProjectId> {
+    /// The open draft's project and the machines it can be added to, when there are any.
+    pub fn addable(&self, cx: &App) -> Option<(ProjectId, Vec<ServerKey>)> {
         let session = self.session.read(cx);
         let Selection::Draft { project, .. } = &session.selection else {
             return None;
@@ -65,7 +65,7 @@ impl BranchToolbar {
         let mut projects = session.shell.projects.iter();
         let project = projects.find(|candidate| candidate.id == *project)?;
         let targets = crate::add_to_machine::targets(session, project, cx);
-        (!targets.is_empty()).then(|| project.id.clone())
+        (!targets.is_empty()).then(|| (project.id.clone(), targets))
     }
 
     /// The machine's name in the strip, and whether another can be picked. A started thread, or
@@ -99,7 +99,7 @@ impl BranchToolbar {
         cx.notify();
     }
 
-    fn toggle_machine_pin(&mut self, key: ServerKey, cx: &mut Context<Self>) {
+    pub fn toggle_machine_pin(&mut self, key: ServerKey, cx: &mut Context<Self>) {
         self.session.update(cx, |session, cx| {
             session.edit_machine(key, cx, |saved| saved.pinned = !saved.pinned);
         });
@@ -110,9 +110,13 @@ impl BranchToolbar {
         cx.notify();
         if let Some(choice) = choices.into_iter().nth(index) {
             self.run_on(choice, cx);
-        } else if let Some(project) = self.addable(cx) {
-            self.session
-                .update(cx, |_, cx| cx.emit(RequestAddToMachine(project)));
+        } else if let Some((project, _)) = self.addable(cx) {
+            self.session.update(cx, |_, cx| {
+                cx.emit(RequestAddToMachine {
+                    project,
+                    target: None,
+                });
+            });
         }
     }
 

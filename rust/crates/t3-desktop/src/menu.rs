@@ -98,8 +98,7 @@ pub fn glyph(name: &'static str, color: Hsla) -> AnyElement {
     icon(name, px(14.), color).mx(px(-2.)).into_any_element()
 }
 
-/// `MenuRadioItem` with its trailing `MenuRadioItemIndicator`: the checked row is tinted
-/// (`bg-foreground/8`).
+/// `MenuRadioItem`: the checked row is tinted (`bg-foreground/8`). Some menus add a [`tick`].
 pub fn radio(
     id: impl Into<ElementId>,
     lead: Option<AnyElement>,
@@ -111,9 +110,11 @@ pub fn radio(
         .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
         .children(lead)
         .child(div().flex_1().min_w_0().truncate().child(label.into()))
-        .when(checked, |row| {
-            row.child(icon("check", px(14.), theme.foreground))
-        })
+}
+
+/// `MenuRadioItemIndicator`.
+pub fn tick(checked: bool, theme: &Theme) -> Option<AnyElement> {
+    checked.then(|| icon("check", px(14.), theme.foreground).into_any_element())
 }
 
 /// `MenuRadioItem` around richer content than a glyph and a label.
@@ -134,9 +135,6 @@ pub fn radio_row(
                 .gap_2()
                 .child(content),
         )
-        .when(checked, |row| {
-            row.child(icon("check", px(14.), theme.foreground))
-        })
 }
 
 /// `MenuCheckboxItem` with the indicator leading (`grid-cols-[1rem_1fr] pe-4`).
@@ -190,8 +188,8 @@ pub fn value(text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
 pub fn sub<T: HasSubmenus>(
     key: &'static str,
     menus: &Submenus,
-    lead: AnyElement,
-    label: impl Into<SharedString>,
+    lead: impl Into<Option<AnyElement>>,
+    label: impl IntoElement,
     trailing: Option<AnyElement>,
     theme: &Theme,
     cx: &mut Context<T>,
@@ -202,8 +200,8 @@ pub fn sub<T: HasSubmenus>(
     let anchor = triggers.borrow().get(key).copied();
     let trigger = row(SharedString::from(format!("submenu-{key}")), theme)
         .when(open, |row| row.bg(theme.accent))
-        .child(lead)
-        .child(div().flex_1().whitespace_nowrap().child(label.into()))
+        .children(lead.into())
+        .child(div().flex_1().whitespace_nowrap().child(label))
         .children(trailing)
         .child(
             icon(
@@ -309,6 +307,7 @@ pub fn radio_sub<T: HasSubmenus>(
                         option == value,
                         theme,
                     )
+                    .children(tick(option == value, theme))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if option != value {
                             pick(this, option, cx);

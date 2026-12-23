@@ -184,7 +184,7 @@ pub fn select(
         .on_click(on_click)
         .child(label)
         .child(hairline(open, theme))
-        .child(secondary((id, 1usize), open, true, theme))
+        .child(secondary((id, 1usize), false, true, theme))
 }
 
 /// `ThreadDetailsMoreButton`.

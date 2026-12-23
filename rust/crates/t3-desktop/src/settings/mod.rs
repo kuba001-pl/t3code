@@ -1575,6 +1575,7 @@ impl SettingsView {
                         picked.is_none(),
                         theme,
                     )
+                    .children(crate::menu::tick(picked.is_none(), theme))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_menu = None;
                         this.set_scope(None, cx);
@@ -1685,6 +1686,7 @@ fn scope_environment(
                 .children(address.map(|address| small(address.into()))),
         );
     crate::menu::radio_row(group.clone(), content, selected, theme)
+        .children(crate::menu::tick(selected, theme))
         .group(group.clone())
         .children((!machine.is_connected()).then(|| small("Offline".into()).flex_none()))
         .child(

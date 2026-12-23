@@ -118,6 +118,7 @@ pub struct ThreadDetails {
     obstacle: Option<(f32, f32, f32)>,
     placed: Option<(CardSpan, bool)>,
     menu: Option<Menu>,
+    submenus: menu::Submenus,
     menu_focus: FocusHandle,
     /// The pointer is over a menu's trigger, so its click (not the outside press) closes it.
     over_trigger: bool,
@@ -152,6 +153,12 @@ pub struct ThreadDetails {
     tasks_scroll: ScrollHandle,
 }
 
+impl menu::HasSubmenus for ThreadDetails {
+    fn submenus(&mut self) -> &mut menu::Submenus {
+        &mut self.submenus
+    }
+}
+
 impl ThreadDetails {
     pub fn new(
         session: Entity<Session>,
@@ -184,6 +191,7 @@ impl ThreadDetails {
             obstacle: None,
             placed: None,
             menu: None,
+            submenus: menu::Submenus::default(),
             menu_focus: cx.focus_handle(),
             over_trigger: false,
             scroll: ScrollHandle::new(),
@@ -350,6 +358,7 @@ impl ThreadDetails {
     fn close_menu(&mut self, cx: &mut Context<Self>) {
         let toolbar = self.toolbar.clone();
         toolbar.update(cx, BranchToolbar::close_popups);
+        self.submenus.close();
         if self.menu.take().is_some() {
             cx.notify();
         }
@@ -409,7 +418,7 @@ impl ThreadDetails {
                     .w_full()
                     .occlude()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        if !this.over_trigger {
+                        if !this.over_trigger && !this.submenus.pointer_inside() {
                             this.close_menu(cx);
                         }
                     }))
@@ -684,24 +693,40 @@ impl ThreadDetails {
         let machines: Vec<_> = (machines.into_iter())
             .map(|choice| {
                 let machine = session.machine(choice.0);
-                (choice, machine.icon(), machine.saved.label.clone())
+                let saved = &machine.saved;
+                (choice, machine.icon(), saved.label.clone(), saved.pinned)
             })
             .collect();
         let trigger = self.select_row("details-context", Menu::Context, open, theme, cx, content);
         own_menu
             .child(trigger)
             .when(open, |anchor| {
+                // `gap-1.5` around a `size-3` glyph; only radio rows pull it out (`-mx-0.5`).
+                let content = |glyph: &'static str, pull: f32, label: gpui_kit::SharedString| {
+                    let glyph = icon(glyph, px(12.), theme.foreground).mx(px(-pull));
+                    let label = div().flex_1().min_w_0().truncate().child(label);
+                    let row = div().flex().flex_1().min_w_0().items_center();
+                    row.gap(px(6.)).child(glyph).child(label)
+                };
+                let leave_submenu = |this: &mut Self, hovered: &bool, cx: &mut Context<Self>| {
+                    if *hovered && this.submenus.open.is_some() {
+                        this.submenus.close();
+                        cx.notify();
+                    }
+                };
                 let option = |index: usize,
                               glyph: &'static str,
                               label: &'static str,
                               cx: &mut Context<Self>| {
-                    menu::radio(
+                    menu::radio_row(
                         ("details-workspace-option", index),
-                        Some(icon(glyph, px(12.), theme.muted_foreground).into_any_element()),
-                        label,
+                        content(glyph, 2., label.into()),
                         fresh == (index == 1),
                         theme,
                     )
+                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                        leave_submenu(this, hovered, cx);
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_menu(cx);
                         this.toolbar
@@ -710,33 +735,69 @@ impl ThreadDetails {
                 };
                 let picks = machines.len() > 1 || adds.is_some();
                 let run_on = picks.then(|| {
-                    let rows = machines.into_iter().map(|(choice, glyph, label)| {
+                    let mut rows = Vec::new();
+                    let mut above = false;
+                    for (choice, glyph, label, pinned) in machines {
+                        if above && !pinned {
+                            rows.push(menu::separator(theme).into_any_element());
+                        }
+                        above = pinned;
                         let key = choice.0;
-                        menu::radio(
-                            gpui_kit::SharedString::from(format!("details-run-on-{key}")),
-                            Some(icon(glyph, px(12.), theme.muted_foreground).into_any_element()),
-                            label,
-                            key == here,
+                        let group = gpui_kit::SharedString::from(format!("details-run-on-{key}"));
+                        let pin = crate::ui::pin_button(
+                            ("details-pin", key),
+                            group.clone(),
+                            &label,
+                            pinned,
+                            false,
                             theme,
+                            cx,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.close_menu(cx);
-                            let choice = choice.clone();
+                            cx.stop_propagation();
                             this.toolbar
-                                .update(cx, |toolbar, cx| toolbar.run_on(choice, cx));
-                        }))
-                    });
-                    let add = adds.clone().map(|project| {
-                        let glyph = icon("plus", px(12.), theme.muted_foreground);
-                        let label = "Add to another machine";
-                        let glyph = Some(glyph.into_any_element());
-                        menu::radio("details-add-to-machine", glyph, label, false, theme).on_click(
-                            cx.listener(move |this, _, _, cx| {
+                                .update(cx, |toolbar, cx| toolbar.toggle_machine_pin(key, cx));
+                        }));
+                        let label = content(glyph, 2., label.into()).child(pin);
+                        let row = menu::radio_row(group.clone(), label, key == here, theme)
+                            .group(group)
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                leave_submenu(this, hovered, cx);
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 this.close_menu(cx);
-                                let request = crate::session::RequestAddToMachine(project.clone());
-                                this.session.update(cx, |_, cx| cx.emit(request));
-                            }),
-                        )
+                                let choice = choice.clone();
+                                this.toolbar
+                                    .update(cx, |toolbar, cx| toolbar.run_on(choice, cx));
+                            }));
+                        rows.push(row.into_any_element());
+                    }
+                    let add = adds.map(|(project, targets)| {
+                        const KEY: &str = "add-to-machine";
+                        let faint = if self.submenus.is_open(KEY) { 1. } else { 0.55 };
+                        let label =
+                            content("plus", 0., "Add to another machine".into()).opacity(faint);
+                        let rows = |cx: &mut Context<Self>| {
+                            let targets = targets.into_iter().map(|target| {
+                                let machine = self.session.read(cx).machine(target);
+                                let label = machine.saved.label.clone().into();
+                                let label = content(machine.icon(), 0., label);
+                                let project = project.clone();
+                                menu::row(("details-add-to-machine", target), theme)
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.close_menu(cx);
+                                        let request = crate::session::RequestAddToMachine {
+                                            project: project.clone(),
+                                            target: Some(target),
+                                        };
+                                        this.session.update(cx, |_, cx| cx.emit(request));
+                                    }))
+                                    .into_any_element()
+                            });
+                            targets.collect()
+                        };
+                        menu::sub(KEY, &self.submenus, None, label, None, theme, cx, rows)
                     });
                     div()
                         .child(menu::group_label("Run on", theme))

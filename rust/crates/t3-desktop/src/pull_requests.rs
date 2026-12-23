@@ -1804,6 +1804,7 @@ impl PullRequestsView {
                         self.project.is_none(),
                         theme,
                     )
+                    .children(menu::tick(self.project.is_none(), theme))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.project.take().is_some() {
                             this.load(cx);
@@ -1827,6 +1828,7 @@ impl PullRequestsView {
                             checked,
                             theme,
                         )
+                        .children(menu::tick(checked, theme))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.project.as_deref() != Some(id.as_str()) {
                                 this.project = Some(id.clone());

@@ -293,7 +293,11 @@ pub struct RequestThreadMove(pub ThreadId);
 impl EventEmitter<RequestThreadMove> for Session {}
 
 /// Opens "Add to another machine" for a project (`openAddProjectToMachine`).
-pub struct RequestAddToMachine(pub ProjectId);
+pub struct RequestAddToMachine {
+    pub project: ProjectId,
+    /// The machine picked already.
+    pub target: Option<ServerKey>,
+}
 
 impl EventEmitter<RequestAddToMachine> for Session {}
 
