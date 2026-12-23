@@ -4,6 +4,7 @@
 //! options.
 
 mod finder;
+mod messages;
 mod search;
 
 use std::collections::HashMap;
@@ -32,6 +33,7 @@ use crate::settings::ThemeCard;
 use crate::theme::{Appearance, AppearanceMode, RADIUS, RADIUS_2XL, Theme};
 use crate::thread_menu::{self, ThreadAct};
 use crate::ui::{Tipped as _, icon, provider_icon, theme};
+pub use messages::FindAt;
 use search::Query;
 
 /// `RECENT_THREAD_LIMIT`.
@@ -99,6 +101,8 @@ enum Act {
     Open(View),
     CopyReference,
     Thread(ThreadId),
+    /// A thread whose message matches: find opens on the word.
+    Message(ThreadId, FindAt),
     Project(ProjectId),
     Appearance(AppearanceMode),
     /// A theme, by its place in `Palette::themes`.
@@ -227,6 +231,8 @@ struct Item {
     /// Shown at 64% and skipped by the highlight (`DisabledCommandPaletteResultRow`).
     disabled: bool,
     pin: Option<Pin>,
+    /// The search names it in full.
+    whole_name: bool,
     act: Act,
 }
 
@@ -240,6 +246,8 @@ pub enum PaletteEvent {
     Close {
         focus_composer: bool,
     },
+    /// Close, then find these words in the thread just opened.
+    FindInThread(FindAt),
     /// Close, then open settings on this path.
     OpenSettings(&'static str),
     /// Close, then open this tab of the right panel.
@@ -287,6 +295,7 @@ pub struct Palette {
     hosts: Option<(ServerKey, Value)>,
     source: Option<Source>,
     found: Option<Found>,
+    messages: messages::Messages,
     highlight: Option<String>,
     /// Typing or opening a submenu drops the row highlight until an arrow key brings it back
     /// (`clearTypedHighlight`); Enter still runs the first row.
@@ -330,6 +339,7 @@ impl Palette {
                             this.back(window, cx);
                         }
                         this.ensure_listing(cx);
+                        this.search_messages(cx);
                         if this.finding() {
                             this.finder_typed(cx);
                         }
@@ -362,6 +372,7 @@ impl Palette {
             hosts: None,
             source: None,
             found: None,
+            messages: messages::Messages::default(),
             highlight: None,
             highlight_cleared: false,
             scroll: ScrollHandle::new(),
@@ -1188,6 +1199,7 @@ impl Palette {
                 secondary: false,
                 disabled: false,
                 pin: None,
+                whole_name: false,
                 act: Act::Appearance(mode),
             })
             .collect()
@@ -1229,6 +1241,7 @@ impl Palette {
                     secondary: false,
                     disabled: false,
                     pin: None,
+                    whole_name: false,
                     act: Act::NewThread(project.id.clone()),
                 });
             }
@@ -1254,6 +1267,7 @@ impl Palette {
                 secondary: false,
                 disabled: false,
                 pin: None,
+                whole_name: false,
                 act: Act::Open(View::NewThreadIn),
             });
         }
@@ -1428,6 +1442,7 @@ impl Palette {
             secondary: false,
             disabled: false,
             pin: None,
+            whole_name: false,
             act: Act::Open(View::Appearance),
         });
         items.push(plain_item(
@@ -1569,6 +1584,7 @@ impl Palette {
             secondary: false,
             disabled: false,
             pin: None,
+            whole_name: false,
             act: Act::OnThread(id.clone(), act),
         };
         let shortcut = |command: &str, default: &'static str| {
@@ -1726,6 +1742,7 @@ impl Palette {
                     secondary: is_current,
                     disabled: false,
                     pin: None,
+                    whole_name: false,
                     act: Act::Thread(thread.id.clone()),
                 }
             })
@@ -1964,19 +1981,67 @@ impl Palette {
                             secondary: setting.secondary,
                             disabled: false,
                             pin: None,
+                            whole_name: false,
                             act: Act::Settings(page.path()),
                         }
                     })
                     .collect(),
             });
         }
-        let groups = rank(session, searchable, &query, |label, threads| match label {
+        let mut groups = rank(session, searchable, &query, |label, threads| match label {
             "Threads" => THREAD_LIMIT,
             "Suggestions" => SECONDARY_LIMIT,
             _ if threads && !actions_only => SECONDARY_LIMIT,
             _ => usize::MAX,
         });
-        (groups, actions_only)
+        let (messages, phrases) = if actions_only {
+            (Vec::new(), 0)
+        } else {
+            self.message_items(session, now)
+        };
+        if messages.is_empty() {
+            return (groups, actions_only);
+        }
+        // Words written as typed go before all but the rows they name in full.
+        let is_phrase =
+            |item: &Item| messages[..phrases].iter().any(|phrase| phrase.key == item.key);
+        let mut whole = Vec::new();
+        if phrases > 0 {
+            for group in &mut groups {
+                let items = std::mem::take(&mut group.items);
+                let (named, mut rest): (Vec<_>, Vec<_>) =
+                    items.into_iter().partition(|item| item.whole_name);
+                rest.retain(|item| !is_phrase(item));
+                group.items = rest;
+                if !named.is_empty() {
+                    whole.push(Group {
+                        label: group.label,
+                        items: named,
+                    });
+                }
+            }
+            groups.retain(|group| !group.items.is_empty());
+        }
+        let listed: std::collections::HashSet<String> = (whole.iter().chain(&groups))
+            .flat_map(|group| group.items.iter().map(|item| item.key.clone()))
+            .collect();
+        let mut messages = messages.into_iter().enumerate();
+        let mut rows = |phrase: bool| {
+            let items: Vec<Item> = (messages.by_ref())
+                .take(if phrase { phrases } else { usize::MAX })
+                .map(|(_, item)| item)
+                .filter(|item| !listed.contains(&item.key))
+                .collect();
+            (!items.is_empty()).then_some(Group {
+                label: "In messages",
+                items,
+            })
+        };
+        let (first, last) = (rows(true), rows(false));
+        whole.extend(first);
+        whole.append(&mut groups);
+        whole.extend(last);
+        (whole, actions_only)
     }
 
     fn items(&self, cx: &App) -> Vec<Item> {
@@ -1996,6 +2061,16 @@ impl Palette {
             .and_then(|key| items.iter().position(|item| &item.key == key))
             .filter(|at| !items[*at].disabled)
             .or_else(|| items.iter().position(|item| !item.disabled))
+    }
+
+    fn open_picked(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
+        let typed = self.query(cx);
+        let searched = Query::new(&typed).filter(|_| !typed.starts_with('>'));
+        self.session.update(cx, |session, cx| {
+            session.picked_for = searched.map(|query| query.picked());
+            session.select_thread(thread, cx);
+            session.picked_for = None;
+        });
     }
 
     fn run(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
@@ -2108,14 +2183,13 @@ impl Palette {
                 return;
             }
             Act::Thread(thread) => {
-                let typed = self.query(cx);
-                let searched = Query::new(&typed).filter(|_| !typed.starts_with('>'));
-                self.session.update(cx, |session, cx| {
-                    session.picked_for = searched.map(|query| query.picked());
-                    session.select_thread(thread, cx);
-                    session.picked_for = None;
-                });
+                self.open_picked(thread, cx);
                 true
+            }
+            Act::Message(thread, find) => {
+                self.open_picked(thread, cx);
+                cx.emit(PaletteEvent::FindInThread(find));
+                return;
             }
             Act::Project(project) => {
                 self.session
@@ -2407,6 +2481,7 @@ fn menu_rows(session: &Session, thread: &ThreadShell, of: Option<View>, cx: &App
                 secondary: false,
                 disabled: item.disabled,
                 pin: None,
+                whole_name: false,
                 act,
             })
         })
@@ -2506,6 +2581,7 @@ fn plain_item(
         secondary: false,
         disabled: false,
         pin: None,
+        whole_name: false,
         act,
     }
 }
@@ -2581,6 +2657,7 @@ fn rank(
                 label,
                 items: items
                     .map(|(mut item, found)| {
+                        item.whole_name = !item.secondary && found.is_whole_name();
                         if let Detail::Thread { hint, names_pr, .. } = &mut item.detail
                             && let Act::Thread(id) = &item.act
                         {
@@ -2901,7 +2978,11 @@ impl Palette {
                     (start + range.start..start + range.end, mark)
                 });
                 let label = HighlightStyle {
-                    color: Some(meta),
+                    color: Some(match hint.message {
+                        Some(true) => theme.info_foreground,
+                        Some(false) => theme.success_foreground,
+                        None => meta,
+                    }),
                     ..Default::default()
                 };
                 Some(
@@ -3214,6 +3295,14 @@ impl Palette {
                         if self.finding() { "Back" } else { "Close" },
                     )),
             )
+            .when(self.messages.pending(), |footer| {
+                footer.child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::NORMAL)
+                        .child("Searching messages…"),
+                )
+            })
     }
 }
 
@@ -3323,6 +3412,10 @@ impl Render for Palette {
             "Press Enter to create this folder and add it as a project."
         } else if actions_only {
             "No matching actions."
+        } else if self.messages.pending() {
+            "Searching thread messages…"
+        } else if self.messages.failed() {
+            "Couldn't search thread messages."
         } else {
             "No matching commands, projects, or threads."
         };

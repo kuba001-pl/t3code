@@ -1412,6 +1412,11 @@ impl Workspace {
                 PaletteEvent::Close { focus_composer } => {
                     this.close_palette(*focus_composer, window, cx);
                 }
+                PaletteEvent::FindInThread(at) => {
+                    this.close_palette(false, window, cx);
+                    this.thread_view_entity
+                        .update(cx, |view, cx| view.find_at(at, window, cx));
+                }
                 PaletteEvent::OpenSettings(path) => {
                     this.close_palette(false, window, cx);
                     this.open_settings(path, window, cx);
