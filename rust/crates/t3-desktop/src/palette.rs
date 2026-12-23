@@ -959,6 +959,7 @@ impl Palette {
         self.highlight = None;
         self.highlight_cleared = true;
         self.ensure_listing(cx);
+        self.search_messages(cx);
         cx.notify();
     }
 

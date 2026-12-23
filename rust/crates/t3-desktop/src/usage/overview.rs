@@ -14,7 +14,8 @@ use super::{
     provider_mark, tabular,
 };
 use crate::dialog;
-use crate::theme::{Theme, mix};
+use crate::theme::Theme;
+use crate::theme_palette::mix_oklab;
 use crate::ui::{Tipped as _, icon, text_width};
 
 const LG: f32 = 1024.;
@@ -23,8 +24,8 @@ const MD: f32 = 768.;
 /// `ShareSegment`: its name, value and colour.
 type Segment = (&'static str, f64, Hsla);
 
-fn ink(percent: f32, theme: &Theme) -> Hsla {
-    mix(theme.foreground, theme.background, percent / 100.)
+fn ink(percent: f64, theme: &Theme) -> Hsla {
+    mix_oklab(theme.foreground, theme.background, percent / 100.)
 }
 
 fn cost_types([input, read, write, output, other]: [f64; 5], theme: &Theme) -> Vec<Segment> {
@@ -729,6 +730,8 @@ fn figures(usage: &Usage, active: &[String], loading: &Loading, cost: bool, them
                     .items_center()
                     .justify_between()
                     .gap_4()
+                    // The smaller session count hangs below the name's line.
+                    .h(px(21.))
                     .text_sm()
                     .line_height(px(20.))
                     .child(
@@ -814,10 +817,7 @@ fn totals(usage: &Usage, partial: bool, viewport: f32, theme: &Theme) -> Div {
     let cells = [
         ("Processed tokens", format::tokens(usage.sum.tokens)),
         ("Cached input", format::tokens(tokens.cached)),
-        (
-            "Uncached input",
-            format::tokens(tokens.input + tokens.written),
-        ),
+        ("Uncached input", format::tokens(tokens.input)),
         ("Output", format::tokens(tokens.output)),
         ("Cache savings", format::usd(usage.cache_savings)),
     ];

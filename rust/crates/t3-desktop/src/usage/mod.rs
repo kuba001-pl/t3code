@@ -339,7 +339,9 @@ fn driver_of(kind: &str) -> &str {
 fn provider_color(kind: &str, theme: &Theme) -> Hsla {
     match provider(kind).1 {
         Some(color) => rgb(color).into(),
-        None if kind == "grok" => crate::theme::mix(theme.foreground, theme.background, 0.72),
+        None if kind == "grok" => {
+            crate::theme_palette::mix_oklab(theme.foreground, theme.background, 0.72)
+        }
         None => theme.foreground,
     }
 }

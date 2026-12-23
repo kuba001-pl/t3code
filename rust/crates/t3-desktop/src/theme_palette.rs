@@ -268,6 +268,22 @@ pub fn oklch(l: f64, c: f64, h: f64) -> gpui_kit::Hsla {
     gpui_kit::Rgba { r, g, b, a: 1. }.into()
 }
 
+/// `color-mix(in oklab, a amount, b)` of opaque colours.
+pub fn mix_oklab(a: gpui_kit::Hsla, b: gpui_kit::Hsla, amount: f64) -> gpui_kit::Hsla {
+    let lab = |color: gpui_kit::Hsla| {
+        let color = color.to_rgb();
+        let channels = [color.r, color.g, color.b];
+        let Oklch { l, c, h } =
+            linear_to_oklch(channels.map(|channel| channel_to_linear(f64::from(channel) * 255.)));
+        let (sin, cos) = h.to_radians().sin_cos();
+        [l, c * cos, c * sin]
+    };
+    let (a, b) = (lab(a), lab(b));
+    let part = |at: usize| a[at] * amount + b[at] * (1. - amount);
+    let Oklch { l, c, h } = oklab_to_oklch(part(0), part(1), part(2));
+    oklch(l, c, h)
+}
+
 fn trimmed(value: f64, precision: usize) -> String {
     let text = format!("{value:.precision$}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
