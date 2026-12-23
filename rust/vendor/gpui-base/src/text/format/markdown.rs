@@ -1753,10 +1753,27 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
             }
         }
         Node::List(list) => {
+            // A blank line between two items sets paragraphs in all of them.
+            let loose = list.spread;
             let children = list
                 .children
                 .into_iter()
-                .map(|c| ast_to_node(source, c, cx))
+                .map(|c| match ast_to_node(source, c, cx) {
+                    BlockNode::ListItem {
+                        children,
+                        spread,
+                        checked,
+                        task_marker,
+                        span,
+                    } => BlockNode::ListItem {
+                        children,
+                        spread: spread || loose,
+                        checked,
+                        task_marker,
+                        span,
+                    },
+                    other => other,
+                })
                 .collect();
             BlockNode::List {
                 ordered: list.ordered,

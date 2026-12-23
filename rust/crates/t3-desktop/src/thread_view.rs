@@ -602,7 +602,7 @@ impl ThreadView {
             div()
                 .flex()
                 .flex_col()
-                .pb(dp(16.))
+                .pb(dp(if crate::composer::has_stash(cx) { 0. } else { 16. }))
                 .child(headline)
                 .children(subline)
                 .children(group),
@@ -1948,6 +1948,10 @@ impl MessageText {
         let (state, message) =
             crate::find::message_text(&id, &self.markdown, &self.entry, 0, painting, window, cx);
         let view = dress(gpui_kit::base::TextView::new(&state), &self.markdown, theme);
+        // `.user-message-markdown ol`
+        let view = view.when(self.sent, |view| {
+            view.style(chat_markdown_style(theme).with_decimal_lists())
+        });
         let view = view
             .image_source(|url| {
                 crate::pictures::Source::address(url).map_or_else(
@@ -2186,6 +2190,7 @@ pub fn dress(
         .inline_code_style(inline_code_style(theme))
         .blockquote_style(blockquote_style(theme))
         .when(first_heading, |view| view.mt(dp(-HEADING_TOP)))
+        .text_color(reading_ink(theme))
         // Hides the tables' outer 12px, so their rules end with the text column.
         .overflow_x_hidden()
 }

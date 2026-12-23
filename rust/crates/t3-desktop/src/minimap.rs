@@ -60,7 +60,7 @@ pub fn scroll_to_end(model: &Entity<ThreadModel>, theme: &Theme, cx: &App) -> Op
                     .id("scroll-to-end")
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(dp(6.))
                     .h(dp(24.))
                     .px(dp(7.))
                     .rounded_full()
@@ -80,7 +80,7 @@ pub fn scroll_to_end(model: &Entity<ThreadModel>, theme: &Theme, cx: &App) -> Op
                         list.set_follow_mode(gpui_kit::FollowMode::Tail);
                         window.refresh();
                     })
-                    .child(icon("chevron-down", dp(14.), theme.muted_foreground))
+                    .child(icon("chevron-down", dp(14.), theme.muted_foreground).mx(dp(-2.)))
                     .child(t("Scroll to end"))
                     .when(queued > 0, |pill| {
                         pill.child(div().text_color(theme.muted_foreground).child(format!(

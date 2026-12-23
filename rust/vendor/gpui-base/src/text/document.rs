@@ -35,6 +35,10 @@ pub(crate) struct NodeRenderOptions {
     pub(crate) ordered: bool,
     pub(crate) list_start: Option<u32>,
     pub(crate) depth: usize,
+    /// How many ordered and how many bullet lists hold this block: a list's
+    /// markers follow from the lists of its own kind around it.
+    pub(crate) ordered_lists: usize,
+    pub(crate) bullet_lists: usize,
     pub(crate) is_last: bool,
     /// Whether this block opens its flow -- the document or a blockquote --
     /// and so takes no gap above it. An HTML block container passes it on to

@@ -136,7 +136,7 @@ fn setup_section(
     name: &str,
     managed_runtime: bool,
     theme: &Theme,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let enable = (!enabled).then(|| {

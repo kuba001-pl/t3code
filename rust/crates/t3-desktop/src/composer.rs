@@ -58,6 +58,11 @@ use crate::subagents::bar::{BarStatus, bar, is_provider_subagent};
 use crate::theme::{Theme, mix, radius, radius_2xl};
 use crate::ui::{Tipped, icon, provider_icon, theme};
 
+/// Whether the stash row stands above the composer.
+pub fn has_stash(cx: &App) -> bool {
+    draft_store::DraftStore::stash_len(cx) > 0
+}
+
 /// `text-sm leading-relaxed`.
 fn body_line() -> gpui_kit::Pixels {
     prompt_size() * 1.625
