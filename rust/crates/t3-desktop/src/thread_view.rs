@@ -474,6 +474,8 @@ impl ThreadView {
         cx: &App,
     ) -> AnyElement {
         let theme = theme(cx);
+        let name = project
+            .map(|project| crate::project_groups::shown_name(project, self.session.read(cx), cx));
         // `DraftHeroProjectHeading`: one line at `lg` when it fits the lane, else the question
         // and, under it, the project name at text-base.
         let viewport = window.viewport_size().width;
@@ -488,9 +490,9 @@ impl ThreadView {
             _ => viewport - sidebar,
         };
         let lane = (column - GUTTER * 2.).min(CONTENT_MAX_WIDTH);
-        let heading_width = project.map(|project| {
+        let heading_width = name.as_ref().map(|name| {
             f32::from(crate::ui::text_width(
-                &format!("What should we build in {}?", project.title),
+                &format!("What should we build in {name}?"),
                 px(30.),
                 window,
             ))
@@ -529,25 +531,23 @@ impl ThreadView {
                         .whitespace_nowrap()
                         .child("What should we build?"),
                 )
-                .children(project.map(|project| {
+                .children(name.map(|name| {
                     div()
                         .w_full()
                         .text_center()
                         .text_base()
                         .line_height(px(24.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(SharedString::from(project.title.clone()))
+                        .child(name)
                 }))
         } else {
             headline
                 .child("What should we build")
-                .children(project.map(|project| {
-                    div().flex().child(div().ml(px(8.)).child("in")).child(
-                        div()
-                            .ml(px(8.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(SharedString::from(project.title.clone())),
-                    )
+                .children(name.map(|name| {
+                    div()
+                        .flex()
+                        .child(div().ml(px(8.)).child("in"))
+                        .child(div().ml(px(8.)).font_weight(FontWeight::MEDIUM).child(name))
                 }))
                 .child("?")
         };

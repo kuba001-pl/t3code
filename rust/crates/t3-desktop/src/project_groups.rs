@@ -10,7 +10,7 @@ use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 use crate::session::Session;
 use crate::settings::store::ClientSettings;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Grouping {
     Repository,
     /// A folder inside a repository is its own project.
@@ -287,6 +287,24 @@ pub fn groups<'a>(session: &'a Session, cx: &App) -> Vec<Group<'a>> {
             }
         })
         .collect()
+}
+
+/// The name of every project that shares its group with another; the rest go by their own title.
+pub fn shared_names(session: &Session, cx: &App) -> HashMap<ProjectId, String> {
+    (groups(session, cx).into_iter())
+        .filter(|group| group.members.len() > 1)
+        .flat_map(|group| {
+            let ids = group.members.into_iter().map(|member| member.id.clone());
+            ids.map(move |id| (id, group.label.clone()))
+        })
+        .collect()
+}
+
+/// `resolveProjectDisplayTitle`.
+pub fn shown_name(project: &ProjectShell, session: &Session, cx: &App) -> String {
+    let mut groups = groups(session, cx).into_iter();
+    let group = groups.find(|group| group.contains(&project.id));
+    group.map_or_else(|| project.title.clone(), |group| group.label)
 }
 
 /// `sortLogicalProjectsForSidebar`: by the "Project order" setting, over the threads listed.

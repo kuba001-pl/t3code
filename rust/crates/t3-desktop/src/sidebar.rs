@@ -22,11 +22,12 @@ use gpui_kit::{
 };
 use serde_json::Value;
 use t3_client::store::ThreadIndicator;
-use t3_client::t3_protocol::common::ThreadId;
-use t3_client::t3_protocol::shell::ThreadShell;
+use t3_client::t3_protocol::common::{ProjectId, ThreadId};
+use t3_client::t3_protocol::shell::{ProjectShell, ThreadShell};
 
 use crate::composer::SavedDrafts;
 use crate::context_menu::{KeyOutcome, MenuState};
+use crate::project_groups::Grouping;
 use crate::project_icon::{ICON_SIZE, project_icon, project_icon_with};
 use crate::session::{Selection, Session};
 use crate::theme::{TOPBAR_HEIGHT, Theme};
@@ -47,7 +48,9 @@ pub struct Sidebar {
     /// The listed threads by shelf, sorted; rebuilt when the shell, the settings or the search
     /// change, or a snooze wakes.
     shelves: Shelves,
-    shelves_for: Option<(u64, u64, String)>,
+    shelves_for: Option<(u64, u64, String, Grouping)>,
+    /// `project_groups::shared_names`, rebuilt with the shelves.
+    project_names: HashMap<ProjectId, String>,
     /// Rebuilds the shelves at the next snooze wake.
     wake_timer: Option<(i64, Task<()>)>,
     /// The thread whose snooze menu is open.
@@ -129,6 +132,7 @@ impl Sidebar {
             snoozed_open: false,
             shelves: Shelves::default(),
             shelves_for: None,
+            project_names: HashMap::new(),
             wake_timer: None,
             snooze_menu: None,
             row_menu: None,
@@ -595,7 +599,7 @@ impl Sidebar {
                             .children(look.draft.then(|| draft_mark(theme)))
                             .child(project_icon(
                                 look.project,
-                                look.project_title,
+                                look.project.map_or("", |project| &project.title),
                                 ICON_SIZE,
                                 theme,
                             ))
@@ -737,8 +741,13 @@ impl Sidebar {
         )
     }
 
+    fn project_name<'a>(&'a self, project: &'a ProjectShell) -> &'a str {
+        let shared = self.project_names.get(&project.id);
+        shared.unwrap_or(&project.title)
+    }
+
     fn look<'a>(
-        &self,
+        &'a self,
         session: &'a Session,
         thread: &ThreadShell,
         theme: &Theme,
@@ -783,7 +792,7 @@ impl Sidebar {
                 theme.sidebar_foreground
             },
             project,
-            project_title: project.map_or("", |project| project.title.as_str()),
+            project_title: project.map_or("", |project| self.project_name(project)),
         }
     }
 
@@ -852,7 +861,6 @@ impl Sidebar {
             .projects
             .iter()
             .find(|project| project.id == thread.project_id);
-        let project_title = project.map_or("", |project| project.title.as_str());
         let title = if thread.title.trim().is_empty() {
             "New thread".to_owned()
         } else {
@@ -893,7 +901,7 @@ impl Sidebar {
                     .px(px(10.))
                     .child(project_icon_with(
                         project,
-                        project_title,
+                        project.map_or("", |project| &project.title),
                         ICON_SIZE,
                         theme,
                         !hovered && (section == Section::Settled || !active),
@@ -1408,12 +1416,18 @@ impl Sidebar {
     /// The shelves for this frame, rebuilt when the shell, the search or a snooze wake changes.
     fn refresh_shelves(&mut self, query: String, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        let key = (session.shell_version, session.config_version, query);
+        let key = (
+            session.shell_version,
+            session.config_version,
+            query,
+            Grouping::current(cx),
+        );
         if self.shelves_for.as_ref() == Some(&key) {
             return;
         }
         let grouped = session.lists_groups();
         self.shelves = Shelves::of(&session.shell, &key.2, time::now_ms(), grouped);
+        self.project_names = crate::project_groups::shared_names(session, cx);
         self.shelves_for = Some(key);
         let Some(wake) = self.shelves.next_wake_ms else {
             self.wake_timer = None;
@@ -1444,11 +1458,10 @@ struct Look<'a> {
     title: String,
     weight: FontWeight,
     color: gpui_kit::Hsla,
-    project: Option<&'a t3_client::t3_protocol::shell::ProjectShell>,
+    project: Option<&'a ProjectShell>,
     project_title: &'a str,
 }
 
-/// When a snoozed thread wakes.
 /// `draftIndicator`: the thread has text its composer has not sent.
 fn draft_mark(theme: &Theme) -> impl IntoElement {
     div()
@@ -1458,6 +1471,7 @@ fn draft_mark(theme: &Theme) -> impl IntoElement {
         .child(icon("square-pen", px(12.), theme.warning_foreground))
 }
 
+/// When a snoozed thread wakes.
 fn snooze_label(until: &str, theme: &Theme) -> AnyElement {
     div()
         .flex()

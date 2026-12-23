@@ -58,6 +58,7 @@ impl Sidebar {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let project = (session.shell.projects.iter()).find(|p| p.id == row.home.project)?;
+        let name = self.project_name(project);
         let group = SharedString::from(format!("draft-row-{}", row.id));
         let ink = theme.foreground;
         let discard = {
@@ -96,12 +97,7 @@ impl Sidebar {
                     .gap(px(6.))
                     .h(px(20.))
                     .child(draft_mark(theme))
-                    .child(project_icon(
-                        Some(project),
-                        &project.title,
-                        ICON_SIZE,
-                        theme,
-                    ))
+                    .child(project_icon(Some(project), name, ICON_SIZE, theme))
                     .child(
                         div()
                             .flex_1()
@@ -110,7 +106,7 @@ impl Sidebar {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.secondary_label)
-                            .child(project.title.clone()),
+                            .child(name.to_owned()),
                     )
                     .child(discard),
             )

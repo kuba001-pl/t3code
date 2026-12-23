@@ -86,7 +86,7 @@ pub fn group_id(thread: &ThreadShell) -> Option<&str> {
 /// The groups the list shows, once each, by name.
 pub fn groups(shell: &ShellState) -> Vec<Group> {
     let mut seen = HashSet::new();
-    let mut threads: Vec<&ThreadShell> = shell.threads.values().filter(|t| visible(t)).collect();
+    let mut threads = listed(shell);
     threads.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     let mut groups: Vec<Group> = threads
         .into_iter()
@@ -104,7 +104,7 @@ pub fn drop_keys(
     active: &[ThreadId],
     grouped: bool,
 ) -> (thread_order::Keys, thread_order::Keys) {
-    let mut visible: Vec<&ThreadShell> = shell.threads.values().filter(|t| visible(t)).collect();
+    let mut visible = listed(shell);
     visible.sort_by_key(|thread| std::cmp::Reverse(last_send(thread)));
     let rows: Vec<_> = active
         .iter()
@@ -124,6 +124,23 @@ pub fn drop_keys(
 /// In the list at all: not a subagent, side chat or workflow step, archived or deleted.
 fn visible(thread: &ThreadShell) -> bool {
     thread.is_listed() && thread.archived_at.is_none() && thread.deleted_at.is_none()
+}
+
+/// `filterVisibleThreadListThreads`: a thread that moved to another machine is left out only while
+/// the list has the one it continues as.
+fn listed(shell: &ShellState) -> Vec<&ThreadShell> {
+    let continues_here = |thread: &ThreadShell| {
+        let Some(handoff) = thread.extra.get("handoff") else {
+            return false;
+        };
+        handoff["state"] == "departed"
+            && handoff["threadId"]
+                .as_str()
+                .and_then(|id| shell.threads.get(id))
+                .is_some_and(|there| there.id != thread.id && visible(there))
+    };
+    let threads = shell.threads.values().filter(|thread| visible(thread));
+    threads.filter(|thread| !continues_here(thread)).collect()
 }
 
 /// `adjacentGroupMembers`: a group's threads list together at its first member's place, or with
@@ -168,12 +185,8 @@ fn is_working(thread: &ThreadShell) -> bool {
 impl Shelves {
     /// `grouped` is the server's Thread groups setting.
     pub fn of(shell: &ShellState, query: &str, now_ms: i64, grouped: bool) -> Self {
-        let mut visible: Vec<&ThreadShell> = shell
-            .threads
-            .values()
-            .filter(|thread| visible(thread))
-            .filter(|thread| query.is_empty() || thread.title.to_lowercase().contains(query))
-            .collect();
+        let mut visible = listed(shell);
+        visible.retain(|thread| query.is_empty() || thread.title.to_lowercase().contains(query));
         visible.sort_by_key(|thread| std::cmp::Reverse(last_send(thread)));
         let mut shelves = Self::default();
         let (mut pinned, mut active) = (Vec::new(), Vec::new());

@@ -61,7 +61,7 @@ impl Sidebar {
             return None;
         }
         let theme = theme(cx);
-        let card = card(self.session.read(cx), thread, theme);
+        let card = card(self, self.session.read(cx), thread, theme);
         Some(
             div()
                 .absolute()
@@ -82,7 +82,7 @@ fn line(mark: impl IntoElement, text: impl Into<gpui_kit::SharedString>, ink: Hs
         .into_any_element()
 }
 
-fn card(session: &Session, thread: &ThreadShell, theme: &Theme) -> AnyElement {
+fn card(sidebar: &Sidebar, session: &Session, thread: &ThreadShell, theme: &Theme) -> AnyElement {
     let ink = theme.foreground.opacity(0.75);
     let muted = theme.muted_foreground;
     let glyph = |name: &str| icon(name, px(12.), muted);
@@ -134,7 +134,7 @@ fn card(session: &Session, thread: &ThreadShell, theme: &Theme) -> AnyElement {
     let mut lines = Vec::new();
     if let Some(project) = project {
         let mark = project_icon(Some(project), &project.title, px(12.), theme);
-        lines.push(line(mark, project.title.clone(), ink));
+        lines.push(line(mark, sidebar.project_name(project).to_owned(), ink));
     }
     let machine = session.machine(thread.server);
     lines.push(line(
