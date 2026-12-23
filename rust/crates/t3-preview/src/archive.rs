@@ -41,6 +41,8 @@ pub struct Archive {
     locked: Option<Vec<ArchiveEntry>>,
     password: Vec<u8>,
     most: usize,
+    /// What a ZIP's entries may hold together.
+    within: u64,
 }
 
 pub fn open(name: &str, bytes: Vec<u8>) -> Opened {
@@ -57,6 +59,7 @@ pub fn open(name: &str, bytes: Vec<u8>) -> Opened {
         locked: None,
         password: Vec::new(),
         most: MAX_ENTRIES,
+        within: MAX_BYTES,
     };
     let entries = if zip {
         let entries = archive.read_zip()?;
@@ -99,15 +102,24 @@ pub fn open(name: &str, bytes: Vec<u8>) -> Opened {
 impl Archive {
     /// A document that is a ZIP file of parts.
     pub fn package(bytes: Vec<u8>, most: usize) -> Result<Self, Failure> {
+        Self::package_within(bytes, most, MAX_BYTES)
+    }
+
+    pub fn package_within(bytes: Vec<u8>, most: usize, within: u64) -> Result<Self, Failure> {
         let mut archive = Self {
             bytes,
             files: HashMap::new(),
             locked: None,
             password: Vec::new(),
             most,
+            within,
         };
         archive.read_zip()?;
         Ok(archive)
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
     }
 
     /// Parts that are already unpacked.
@@ -126,6 +138,7 @@ impl Archive {
             locked: None,
             password: Vec::new(),
             most: MAX_ENTRIES,
+            within: MAX_BYTES,
         }
     }
 
@@ -242,7 +255,7 @@ impl Archive {
         let damaged = || Failure::ZipDirectoryDamaged;
         // Offsets count from the archive's own start.
         let declared = zip_start(&self.bytes, &directory);
-        let limit = MAX_BYTES
+        let limit = (self.within)
             .max(self.bytes.len() as u64)
             .min(self.bytes.len() as u64 * MAX_RATIO);
         let mut entries: Vec<ArchiveEntry> = Vec::new();

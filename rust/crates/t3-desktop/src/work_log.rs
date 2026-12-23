@@ -21,6 +21,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::{Map, Value};
+use t3_client::store::ThreadDetail;
+use t3_client::t3_protocol::common::{RunId, RunStatus, ThreadId};
 use t3_client::t3_protocol::thread::{ItemStatus, TurnItem, TurnItemBody};
 use tables::Tool;
 
@@ -560,6 +562,123 @@ pub fn image_file(path: &str, root: &str) -> Option<(String, String)> {
     };
     let name = full.rsplit(['/', '\\']).next().unwrap_or(&full).to_owned();
     Some((full, name))
+}
+
+/// `threadReadTarget`: the thread a `t3_thread_read` call reads, and the title it returned.
+pub fn thread_read(item: &TurnItem) -> Option<(ThreadId, Option<String>)> {
+    let name = text(item, "toolName")?;
+    if kind(item) != "dynamic_tool" || !name.ends_with("t3_thread_read") {
+        return None;
+    }
+    let fields = fields(item);
+    let input = fields.get("input").unwrap_or(&Value::Null);
+    let args = if input["args"].is_object() {
+        &input["args"]
+    } else {
+        input
+    };
+    let returned = fields.get("output").and_then(returned_thread);
+    let of = |value: &Value| trimmed(value).map(str::to_owned);
+    let asked = of(&args["threadId"]);
+    let returned_id = returned.as_ref().and_then(|thread| of(&thread["threadId"]));
+    let id = asked.or_else(|| returned_id.clone())?;
+    let title = returned
+        .filter(|_| returned_id.as_ref() == Some(&id))
+        .and_then(|thread| of(&thread["title"]));
+    Some((ThreadId::from(id), title))
+}
+
+/// The `thread` record of a tool's result, however the provider wrapped it.
+fn returned_thread(output: &Value) -> Option<Value> {
+    fn find(value: &Value, depth: usize) -> Option<Value> {
+        if depth > 5 {
+            return None;
+        }
+        match value {
+            Value::Object(record) => {
+                if let Some(thread) = record.get("thread").filter(|thread| thread.is_object()) {
+                    return Some(thread.clone());
+                }
+                ["structuredContent", "result", "content", "output", "text"]
+                    .iter()
+                    .find_map(|name| find(record.get(*name)?, depth + 1))
+            }
+            Value::Array(values) => values.iter().take(8).find_map(|of| find(of, depth + 1)),
+            Value::String(text)
+                if text.len() < 128 * 1024 && text.trim_start().starts_with('{') =>
+            {
+                find(&serde_json::from_str(text).ok()?, depth + 1)
+            }
+            _ => None,
+        }
+    }
+    find(output, 0)
+}
+
+/// `threadReadLabel`: what stands before the title, the title and what follows it.
+pub fn thread_read_label(item: &TurnItem, title: &str) -> [String; 3] {
+    let pieces = match phase(item) {
+        _ if failed(item) => crate::tr!("Failed to read thread “{}”", _ = title),
+        Phase::Completed => crate::tr!("Read thread “{}”", _ = title),
+        Phase::Declined => crate::tr!("Declined to read thread “{}”", _ = title),
+        Phase::Stopped => crate::tr!("Stopped reading thread “{}”", _ = title),
+        _ => crate::tr!("Reading thread “{}”", _ = title),
+    };
+    let (before, after) = pieces.split_once(title).unwrap_or((pieces.as_str(), ""));
+    [before.to_owned(), title.to_owned(), after.to_owned()]
+}
+
+/// `workspacePreparationRetryRunIds`: the run of `item`, when its worktree could not be prepared
+/// and may be tried again.
+pub fn retryable(item: &TurnItem, detail: &ThreadDetail) -> Option<RunId> {
+    let id = item.base.run_id.as_ref()?;
+    let run = detail.runs.iter().find(|run| run.id == *id)?;
+    let preparation = run.extra.get("workspacePreparation")?;
+    let mut own = detail
+        .rows
+        .iter()
+        .map(|row| &row.item)
+        .filter(|item| item.base.run_id.as_ref() == Some(id));
+    let may = match run.status {
+        RunStatus::Failed => own.any(prepares_no_workspace),
+        RunStatus::Interrupted => {
+            run.started_at.is_none()
+                && preparation["type"] == "worktree"
+                && own.any(|item| {
+                    matches!(&item.body, TurnItemBody::CommandExecution { input, .. }
+                        if input == "Preparing workspace")
+                        && item.base.status == ItemStatus::Interrupted
+                })
+        }
+        _ => false,
+    };
+    may.then(|| id.clone())
+}
+
+/// An error row about the workspace of its run.
+pub fn prepares_no_workspace(item: &TurnItem) -> bool {
+    kind(item) == "error"
+        && item.base.status == ItemStatus::Failed
+        && fields(item)
+            .get("failure")
+            .is_some_and(|failure| failure["code"] == "workspace_preparation_failed")
+}
+
+/// `mcpAppFromToolItem`: the server whose app came with a tool's result.
+pub fn app_server(item: &TurnItem) -> Option<String> {
+    let name = text(item, "toolName")?;
+    let output = fields(item).get("output")?;
+    let app = &output["t3McpApp"];
+    let (server, tool) = (app["server"].as_str()?, app["tool"].as_str()?);
+    let plain = |name: &str| -> String {
+        let fits = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+        name.chars()
+            .map(|c| if fits(c) { c } else { '_' })
+            .collect()
+    };
+    let own = name == format!("{server}.{tool}")
+        || name == format!("mcp__{}__{}", plain(server), plain(tool));
+    (own && app["attachmentId"].is_string()).then(|| server.to_owned())
 }
 
 /// The files an edit touched.
@@ -1279,7 +1398,7 @@ fn answered_heading(item: &TurnItem) -> Option<String> {
 }
 
 /// `(question, answer)` pairs of an answered request (`getQuestionAnswerHistory`).
-pub fn answers(item: &TurnItem) -> Vec<(String, String)> {
+pub fn answers(item: &TurnItem) -> Vec<(String, String, String)> {
     let TurnItemBody::UserInputRequest {
         questions, extra, ..
     } = &item.body
@@ -1295,7 +1414,7 @@ pub fn answers(item: &TurnItem) -> Vec<(String, String)> {
                 .and_then(|answers| answers.get(&question.id))
                 .map(answer_text)
                 .unwrap_or_default();
-            (question.question.clone(), text)
+            (question.id.clone(), question.question.clone(), text)
         })
         .collect()
 }
@@ -1318,7 +1437,7 @@ fn answer_text(value: &Value) -> String {
 pub fn answer_preview(item: &TurnItem) -> Option<String> {
     let line = answers(item)
         .into_iter()
-        .map(|(_, answer)| one_line(&answer))
+        .map(|(_, _, answer)| one_line(&answer))
         .filter(|answer| !answer.is_empty())
         .collect::<Vec<_>>()
         .join(" · ");

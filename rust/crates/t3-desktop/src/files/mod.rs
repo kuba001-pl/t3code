@@ -836,7 +836,7 @@ impl FilesPanel {
             local: self.session.read(cx).on_this_machine(),
             key: format!("{machine}:{absolute}"),
             unavailable: (kind == Kind::Image).then_some(t("Unable to load workspace image.")),
-            save: (kind == Kind::Pdf).then(|| {
+            save: matches!(kind, Kind::Pdf | Kind::Sound).then(|| {
                 let (files, path) = (files.clone(), path.to_owned());
                 let save: preview::Save = Rc::new(move |cx| {
                     let _ = files.update(cx, |files, cx| files.download(&path, cx));

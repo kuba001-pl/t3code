@@ -130,6 +130,8 @@ pub(super) struct StashChanges(u64);
 impl Global for StashChanges {}
 
 const STASH: &str = "stash:";
+/// How a prompt links a thread it takes along, which only the thread's machine can read.
+pub(super) const THREAD_LINK: &str = "](t3-context://v1/thread/";
 
 fn index(dir: &Path) -> PathBuf {
     dir.join("drafts.json")
@@ -214,6 +216,18 @@ impl DraftStore {
                     || !draft.files.is_empty()
                     || draft.reply.is_some()
             })
+    }
+
+    pub fn holds_files(key: &str, cx: &App) -> bool {
+        let store = cx.try_global::<Self>();
+        let draft = store.and_then(|store| store.drafts.get(key));
+        draft.is_some_and(|draft| !draft.files.is_empty())
+    }
+
+    pub fn names_threads(key: &str, cx: &App) -> bool {
+        let store = cx.try_global::<Self>();
+        let draft = store.and_then(|store| store.drafts.get(key));
+        draft.is_some_and(|draft| draft.text.contains(THREAD_LINK))
     }
 
     pub fn take(key: &str, cx: &mut App) -> Option<Stored> {

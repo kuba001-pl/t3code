@@ -31,6 +31,7 @@ use crate::bridge;
 use crate::i18n::t;
 use crate::list_states;
 use crate::menu;
+use crate::palette::search::normalize;
 use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::project_groups;
@@ -40,7 +41,7 @@ use crate::settings::widgets::{fade, field_bg, ghost_muted_button, shadow_xs};
 use crate::theme::{TOPBAR_HEIGHT, Theme, radius, radius_2xl};
 use crate::ui::{Tipped, host_mark, icon, theme};
 use t3_client::t3_protocol::common::ThreadId;
-use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
+use t3_client::t3_protocol::shell::{ProjectShell, ServerKey, ThreadShell};
 
 const PAGE_SIZE: u64 = 50;
 const STATE_OPTIONS: [menu::Choice; 3] = [
@@ -1181,11 +1182,13 @@ impl IssuesView {
                     .as_ref()
                     .map(|input| input.read(cx).value().to_string())
                     .unwrap_or_default();
-                if let Some(id) = thread_rows(self.session.read(cx), self.machine(cx).key, &query)
-                    .get(rest.parse().unwrap_or(0))
-                {
-                    let id = id.0.clone();
-                    self.link_thread(id, cx);
+                let session = self.session.read(cx);
+                let rows = link_rows(session, self.machine(cx).key, &query, |thread| {
+                    self.is_linked(thread)
+                });
+                let row = rows.unwrap_or_default().into_iter();
+                if let Some(row) = row.filter(|row| !row.linked).nth(rest.parse().unwrap_or(0)) {
+                    self.link_thread(row.id, cx);
                 }
             }
             "close" => {
@@ -1389,14 +1392,21 @@ impl IssuesView {
             return None;
         }
         let thread = session.shell.threads.get(id)?;
-        let reference = self.selected.as_ref()?;
-        let host = self.issue_host()?;
+        self.selected.as_ref()?;
+        Some((id.clone(), self.is_linked(thread)))
+    }
+
+    /// Whether the open issue is among the thread's (`threadIssueKeysEqual`).
+    fn is_linked(&self, thread: &ThreadShell) -> bool {
+        let (Some(reference), Some(host)) = (&self.selected, self.issue_host()) else {
+            return false;
+        };
         let same = |link: &Value, name: &str, value: &str| {
             link[name]
                 .as_str()
                 .is_some_and(|text| text.trim().eq_ignore_ascii_case(value.trim()))
         };
-        let linked = (thread.extra.get("issues").and_then(Value::as_array))
+        (thread.extra.get("issues").and_then(Value::as_array))
             .into_iter()
             .flatten()
             .any(|link| {
@@ -1404,8 +1414,7 @@ impl IssuesView {
                     && same(link, "host", host)
                     && same(link, "scope", &reference.scope)
                     && link["key"].as_str().map(str::trim) == Some(reference.key.trim())
-            });
-        Some((id.clone(), linked))
+            })
     }
 
     fn unlink_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
@@ -3066,45 +3075,64 @@ impl IssuesView {
     }
 }
 
-/// `ThreadLinkPicker`'s rows: the active threads matching the search, newest first.
-pub(crate) fn thread_rows(
+/// A thread `ThreadLinkPicker` offers.
+pub(crate) struct LinkRow {
+    id: ThreadId,
+    title: String,
+    project: String,
+    linked: bool,
+}
+
+/// What an empty picker says.
+enum NoThreads {
+    /// Only another machine has a match, and a link cannot leave its own.
+    Elsewhere,
+    Nowhere,
+}
+
+/// `threadLinkCandidates`: the machine's active threads matching the search, newest first.
+fn link_rows(
     session: &Session,
     server: ServerKey,
     query: &str,
-) -> Vec<(String, String, String)> {
-    let query = query.trim().to_lowercase();
-    let mut threads: Vec<_> = session
-        .shell
-        .threads
-        .values()
-        .filter(|thread| thread.server == server)
-        .filter(|thread| thread.extra.get("archivedAt").is_none_or(Value::is_null))
-        .map(|thread| {
-            let project = session
-                .shell
-                .projects
-                .iter()
-                .find(|project| project.id == thread.project_id)
-                .map(|project| project.title.clone())
-                .unwrap_or_default();
-            (
-                thread.id.clone(),
-                thread.title.clone(),
-                project,
-                thread.updated_at.clone(),
-            )
-        })
-        .filter(|(_, title, project, _)| {
-            query.is_empty()
-                || title.to_lowercase().contains(&query)
-                || project.to_lowercase().contains(&query)
+    is_linked: impl Fn(&ThreadShell) -> bool,
+) -> Result<Vec<LinkRow>, NoThreads> {
+    let query = normalize(query);
+    let shell = &session.shell;
+    let project = |thread: &ThreadShell| {
+        let project = shell
+            .projects
+            .iter()
+            .find(|one| one.id == thread.project_id);
+        project.map_or("", |project| project.title.as_str())
+    };
+    let mut threads: Vec<&ThreadShell> = (shell.threads.values())
+        .filter(|thread| crate::palette::searchable(thread))
+        .filter(|thread| {
+            let text = format!("{} {}", thread.title, project(thread));
+            normalize(&text).contains(&query)
         })
         .collect();
-    threads.sort_by(|a, b| b.3.cmp(&a.3));
-    threads
-        .into_iter()
-        .map(|(id, title, project, _)| (id, title, project))
-        .collect()
+    let any = !threads.is_empty();
+    threads.retain(|thread| thread.server == server);
+    if threads.is_empty() {
+        return Err(if any {
+            NoThreads::Elsewhere
+        } else {
+            NoThreads::Nowhere
+        });
+    }
+    threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let row = |thread: &ThreadShell| LinkRow {
+        id: thread.id.clone(),
+        title: match thread.title.as_str() {
+            "" => t("Untitled thread").into(),
+            title => title.to_owned(),
+        },
+        project: project(thread).to_owned(),
+        linked: is_linked(thread),
+    };
+    Ok(threads.into_iter().map(row).collect())
 }
 
 /// `ThreadLinkPicker` in a dialog: search, then the active threads.
@@ -3114,52 +3142,94 @@ pub(crate) fn link_picker<T: 'static>(
     input: &Entity<InputState>,
     window: &Window,
     cx: &mut Context<T>,
+    is_linked: impl Fn(&ThreadShell) -> bool,
     on_pick: fn(&mut T, String, &mut Context<T>),
     on_close: fn(&mut T, &mut Context<T>),
 ) -> AnyElement {
     let theme = &theme(cx).clone();
-    let threads = thread_rows(session.read(cx), server, &input.read(cx).value());
+    let query = input.read(cx).value();
+    let threads = link_rows(session.read(cx), server, &query, is_linked);
     let field = input.read(cx).focus_handle(cx);
+    let empty = threads.as_ref().err().map(|why| match why {
+        NoThreads::Nowhere => t("No active threads found.").to_owned(),
+        NoThreads::Elsewhere => {
+            let machine = session.read(cx).machine(server);
+            let label = machine.environment_label();
+            if query.trim().is_empty() {
+                tr!("No active threads on {}. Threads on other environments can't be linked here.", _ = label)
+            } else {
+                tr!("No matching active threads on {}. Threads on other environments can't be linked here.", _ = label)
+            }
+        }
+    });
+    let threads = threads.unwrap_or_default();
+    let first = threads.iter().position(|thread| !thread.linked);
     let rows: Vec<AnyElement> = threads
         .iter()
         .enumerate()
-        .map(|(index, (id, title, project))| {
-            let id = id.clone();
-            let hover = theme.accent;
-            let name = title.clone();
-            let row = div()
-                .id(("link-thread", index))
-                .flex()
-                .items_center()
-                .gap_2()
-                .h(dp(32.))
-                .px_2()
-                .rounded(dp(6.))
-                .cursor_pointer()
-                .when(index == 0, |row| row.bg(hover))
-                .hover(move |style| style.bg(hover))
-                .on_click(cx.listener(move |this, _, _, cx| on_pick(this, id.clone(), cx)))
-                .child(icon("message-square", dp(16.), theme.muted_foreground))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .text_color(theme.foreground)
-                        .child(title.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(project.clone()),
-                );
-            menu::reachable(row, name, hover).into_any_element()
-        })
+        .map(
+            |(
+                index,
+                LinkRow {
+                    id,
+                    title,
+                    project,
+                    linked,
+                },
+            )| {
+                let (id, linked) = (id.clone(), *linked);
+                let hover = theme.accent;
+                let name = title.clone();
+                let row = div()
+                    .id(("link-thread", index))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(dp(32.))
+                    .px_2()
+                    .rounded(dp(6.))
+                    .when(linked, |row| row.opacity(0.64))
+                    .when(first == Some(index), |row| row.bg(hover))
+                    .when(!linked, |row| {
+                        row.cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| on_pick(this, id.clone(), cx)),
+                            )
+                    })
+                    .child(icon("message-square", dp(16.), theme.muted_foreground))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(theme.foreground)
+                            .child(title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(project.clone()),
+                    );
+                if linked {
+                    return row
+                        .child(icon("check", dp(14.), theme.foreground))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(crate::i18n::meaning(0x6095_e59d_af8a_c2d6, "Linked")),
+                        )
+                        .into_any_element();
+                }
+                menu::reachable(row, name, hover).into_any_element()
+            },
+        )
         .collect();
-    let empty = rows.is_empty();
     let viewport = window.viewport_size();
     // The dialog covers the window, sidebar included (`DialogPopup` renders at the root).
     let overlay = div()
@@ -3212,16 +3282,15 @@ pub(crate) fn link_picker<T: 'static>(
                         .max_h(dp(320.))
                         .flex()
                         .flex_col()
-                        .when(empty, |list| {
-                            list.child(
-                                div()
-                                    .py_6()
-                                    .text_center()
-                                    .text_sm()
-                                    .text_color(theme.foreground)
-                                    .child(t("No active threads found.")),
-                            )
-                        })
+                        .children(empty.map(|empty| {
+                            div()
+                                .px_3()
+                                .py_6()
+                                .text_center()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(empty)
+                        }))
                         .children(rows),
                 ),
         );
@@ -4596,6 +4665,7 @@ impl Render for IssuesView {
                 &input,
                 window,
                 cx,
+                |thread| self.is_linked(thread),
                 IssuesView::link_thread,
                 |this, _| this.picker = None,
             )

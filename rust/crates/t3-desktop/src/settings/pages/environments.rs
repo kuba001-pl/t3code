@@ -3,7 +3,7 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext as _, Context, Div, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
@@ -18,6 +18,7 @@ use crate::prefs::dp;
 use crate::session::Session;
 use crate::session::diagnosis::{Diagnosis, Hop};
 use crate::session::machine::{MACHINE_KINDS, Machine, kind_icon};
+use crate::session::server_update::{Offer, Stage, Update, server_label};
 use crate::settings::SettingsView;
 use crate::settings::widgets;
 use crate::theme::Theme;
@@ -78,6 +79,7 @@ pub fn render(
     if list {
         sections.extend(super::links::sections(view, theme, cx));
     }
+    sections.extend(super::balancing::section(view, theme, cx));
     sections
 }
 
@@ -283,7 +285,7 @@ pub(super) fn status_hint(machine: &Machine) -> String {
 }
 
 /// `environmentTransportLabel`.
-fn transport(machine: &Machine) -> String {
+pub(super) fn transport(machine: &Machine) -> String {
     let routes = &machine.saved.routes;
     match (machine.route_in_use(), routes.as_slice()) {
         (Some(used), [_, _, ..]) => tr!("via {route}", route = route_label(used.as_str())),
@@ -335,8 +337,14 @@ pub(super) fn row(
         ConnectionStatus::Blocked(error) if error.reason == FailureReason::Unsupported
     );
     let enabled = machine.saved.enabled && !unsupported;
-    let diagnosis = machine.diagnosis();
-    let (status, failed) = status(&machine);
+    let update = view.host.read(cx).server_update(key).cloned();
+    let restarting = matches!(update, Some(Update::Running(Stage::Restarting)));
+    let diagnosis = machine.diagnosis().filter(|_| !restarting);
+    let (status, failed) = if restarting {
+        (t("Restarting").into(), false)
+    } else {
+        status(&machine)
+    };
     let mut subtitle = transport(&machine);
     if diagnosis.is_none() {
         subtitle = format!("{subtitle} · {status}");
@@ -408,6 +416,11 @@ pub(super) fn row(
             diagnosis
                 .as_ref()
                 .map(|diagnosis| summary(diagnosis, fold(&details, t("Details").into()), theme)),
+        )
+        .children(
+            update
+                .as_ref()
+                .map(|update| update_line(key, update, theme)),
         );
     if diagnosis.as_ref().is_some_and(|d| d.retry_at.is_some()) {
         super::tick(view, "environments-tick", cx);
@@ -453,6 +466,11 @@ pub(super) fn row(
                         .flex_none()
                         .items_center()
                         .gap_1()
+                        .children(
+                            (enabled && machine.is_connected())
+                                .then(|| update_action(&machine, update.as_ref(), theme, cx))
+                                .flatten(),
+                        )
                         .child(pin(&machine, group, theme, cx))
                         .child(
                             widgets::switch(
@@ -483,6 +501,145 @@ pub(super) fn row(
         )
         .children((!detail.is_empty()).then(|| div().pl(dp(28.)).children(detail)))
         .into_any_element()
+}
+
+/// `ServerUpdateProgress`.
+fn update_line(key: ServerKey, update: &Update, theme: &Theme) -> AnyElement {
+    let line = |ink| {
+        div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .mt_1()
+            .max_w(dp(448.))
+            .text_color(ink)
+            .child(div().flex_none().size(dp(6.)).rounded_full().bg(ink))
+    };
+    match update {
+        Update::Running(stage) => line(theme.foreground)
+            .font_weight(FontWeight::MEDIUM)
+            .child(stage.label())
+            .into_any_element(),
+        Update::Failed { message, .. } => line(theme.destructive)
+            .child(
+                div()
+                    .id(SharedString::from(format!("env-update-failed-{key}")))
+                    .min_w_0()
+                    .truncate()
+                    .child(message.clone())
+                    .tip(message.clone()),
+            )
+            .into_any_element(),
+    }
+}
+
+/// `ServerUpdateAction` as an icon: updates an outdated server, or copies what does.
+fn update_action(
+    machine: &Machine,
+    update: Option<&Update>,
+    theme: &Theme,
+    cx: &Context<SettingsView>,
+) -> Option<AnyElement> {
+    if matches!(update, Some(Update::Running(_))) {
+        return None;
+    }
+    let key = machine.key;
+    let button = || {
+        widgets::ghost_muted_button(
+            SharedString::from(format!("env-update-{key}")),
+            Some("circle-arrow-up"),
+            None,
+            24.,
+            theme,
+        )
+    };
+    let locked = |why: SharedString| {
+        let id = SharedString::from(format!("env-update-locked-{key}"));
+        let held =
+            crate::settings::lock::held(id.clone(), button().opacity(0.64).into_any_element());
+        div().id(id).child(held).tip(why).into_any_element()
+    };
+    let retries = matches!(update, Some(Update::Failed { .. }));
+    let action = match machine.update_offer()? {
+        Offer::Managed(why) => return Some(locked(why)),
+        Offer::Note(note) => {
+            let line = div().text_xs().line_height(dp(16.));
+            let line = line.text_color(theme.muted_foreground).child(note);
+            return Some(line.into_any_element());
+        }
+        Offer::Command(command, installed) => {
+            let label = server_label(machine);
+            button()
+                .tip(if installed {
+                    t("Copy update command")
+                } else {
+                    t("Copy relaunch command")
+                })
+                .on_click(move |_, _, cx| copy_command(&command, installed, &label, cx))
+        }
+        Offer::Update {
+            relaunches,
+            allowed,
+        } => {
+            let name = if retries {
+                t("Retry update")
+            } else {
+                t("Update")
+            };
+            if !allowed {
+                return Some(locked(name.into()));
+            }
+            button().tip(name).on_click(
+                cx.listener(move |this, _, _, cx| update_server(this, key, relaunches, cx)),
+            )
+        }
+    };
+    Some(action.into_any_element())
+}
+
+fn update_server(
+    view: &mut SettingsView,
+    key: ServerKey,
+    relaunches: bool,
+    cx: &mut Context<SettingsView>,
+) {
+    let run = move |this: &mut SettingsView, cx: &mut Context<SettingsView>| {
+        this.host.update(cx, |host, cx| host.update_server(key, cx));
+    };
+    if !relaunches {
+        return run(view, cx);
+    }
+    let label = server_label(view.host.read(cx).machine(key));
+    let (title, text) = crate::i18n::question(&tr!(
+        "Update the T3 Code desktop app that runs the {serverLabel}? It will close and relaunch on that machine.",
+        serverLabel = label
+    ));
+    view.confirm(title, text, run, cx);
+}
+
+fn copy_command(command: &str, installed: bool, label: &str, cx: &mut App) {
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(command.to_owned()));
+    let (title, text) = if installed {
+        (
+            t("Update command copied"),
+            tr!(
+                "Run `{command}` on {serverLabel}, then restart t3 with your usual options.",
+                command,
+                serverLabel = label
+            ),
+        )
+    } else {
+        (
+            t("Relaunch command copied"),
+            tr!(
+                "Stop t3 on {serverLabel}, then relaunch with `{command}` using the same subcommand and options. This does not update an installed t3 command.",
+                command,
+                serverLabel = label
+            ),
+        )
+    };
+    toast(Toast::new(Kind::Success, title).description(text), cx);
 }
 
 /// A pin that fills once set and turns into "unpin" under the pointer.
@@ -654,7 +811,7 @@ fn menu_popup(
 }
 
 /// Why this app cannot change a machine's own settings now.
-fn locked(view: &SettingsView, key: ServerKey, cx: &gpui_kit::App) -> bool {
+fn locked(view: &SettingsView, key: ServerKey, cx: &App) -> bool {
     view.host
         .read(cx)
         .machine(key)
@@ -1366,7 +1523,7 @@ fn open_rename(view: &mut SettingsView, key: ServerKey, cx: &mut Context<Setting
 }
 
 /// The new name, when it can be saved.
-fn new_name(view: &SettingsView, cx: &gpui_kit::App) -> Option<(ServerKey, String)> {
+fn new_name(view: &SettingsView, cx: &App) -> Option<(ServerKey, String)> {
     let key = about(view)?;
     let name = dialogs::text(view, NAME).trim().to_owned();
     let current = &view.host.read(cx).machine(key).saved.label;
@@ -1377,7 +1534,7 @@ fn new_name(view: &SettingsView, cx: &gpui_kit::App) -> Option<(ServerKey, Strin
         .then_some((key, name))
 }
 
-fn rename_blocked(view: &SettingsView, key: ServerKey, cx: &gpui_kit::App) -> Option<&'static str> {
+fn rename_blocked(view: &SettingsView, key: ServerKey, cx: &App) -> Option<&'static str> {
     let machine = view.host.read(cx).machine(key);
     if !machine.is_connected() {
         Some(t("Connect to this environment to rename it."))

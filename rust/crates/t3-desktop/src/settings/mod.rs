@@ -1,6 +1,7 @@
 //! Settings (`routes/_chat.settings*.tsx`): the `AppRouteModal` over the app, its section
 //! navigation with search (`SettingsSidebarNav`), the breadcrumb header and the pages.
 
+pub mod jump;
 pub mod lock;
 pub mod pages;
 pub use pages::appearance::{Card as ThemeCard, cards as theme_cards, set_halves, use_theme};
@@ -28,7 +29,8 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ServerKey;
 
-use crate::i18n::t;
+use crate::i18n::{known, t};
+use crate::palette::search::normalize;
 use crate::prefs::dp;
 use crate::session::Session;
 use crate::session::machine::Machine;
@@ -290,8 +292,37 @@ pub struct SearchItem {
     pub search_terms: Vec<String>,
     #[serde(default)]
     pub secondary: bool,
+    /// The section it is in, where a jump leads instead.
+    #[serde(default)]
+    pub target_id: Option<String>,
     #[serde(flatten)]
     pub flags: HashMap<String, Value>,
+}
+
+impl SearchItem {
+    /// The title in the app's language.
+    pub fn title(&self) -> SharedString {
+        if let Some(command) = self.id.strip_prefix("keybinding-") {
+            return pages::keybindings::command_label(command).into();
+        }
+        if let Some(label) = self.title.strip_suffix(" accounts and token") {
+            return tr!("{label} accounts and token", label).into();
+        }
+        if let Some(label) = self.title.strip_suffix(" credentials") {
+            return tr!("{label} credentials", label).into();
+        }
+        crate::i18n::shown(&self.title).into()
+    }
+
+    /// Scrolls the page to it once that is drawn.
+    pub fn aim(&self) {
+        let section = self.target_id.as_deref().and_then(find);
+        jump::aim(section.unwrap_or(self).title());
+    }
+}
+
+fn find(id: &str) -> Option<&'static SearchItem> {
+    SEARCH.iter().find(|item| item.id == id)
 }
 
 #[derive(serde::Deserialize)]
@@ -307,19 +338,7 @@ static SEARCH: LazyLock<Vec<SearchItem>> = LazyLock::new(|| {
 
 /// A searchable setting's title by its id (`useSearchableSetting`).
 pub fn title(id: &str) -> SharedString {
-    SEARCH
-        .iter()
-        .find(|item| item.id == id)
-        .map(|item| SharedString::from(item.title.clone()))
-        .unwrap_or_else(|| SharedString::from(id.to_owned()))
-}
-
-/// `normalizeSearchText`: lowercase, accents folded, whitespace collapsed.
-fn normalize(text: &str) -> String {
-    text.to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    find(id).map_or_else(|| SharedString::from(id.to_owned()), SearchItem::title)
 }
 
 fn title_rank(title: &str, query: &str, tokens: &[&str]) -> u8 {
@@ -349,9 +368,13 @@ fn search(query: &str, available: impl Fn(&SearchItem) -> bool) -> Vec<&'static 
         .filter(|(_, item)| available(item))
         .filter_map(|(index, item)| {
             let title = normalize(&item.title);
+            // As shown too, so search works in the active language and in English.
+            let shown = normalize(&item.title());
             let section = Page::from_path(&item.to).map_or("", Page::label);
-            let mut fields = vec![title.clone(), normalize(section)];
+            let mut fields = vec![title.clone(), shown.clone(), normalize(section)];
             fields.extend(item.search_terms.iter().map(|term| normalize(term)));
+            let translated = item.search_terms.iter().filter_map(|term| known(term));
+            fields.extend(translated.map(normalize));
             if !tokens
                 .iter()
                 .all(|token| fields.iter().any(|field| field.contains(token)))
@@ -359,6 +382,7 @@ fn search(query: &str, available: impl Fn(&SearchItem) -> bool) -> Vec<&'static 
                 return None;
             }
             let rank = title_rank(&title, &query, &tokens)
+                .max(title_rank(&shown, &query, &tokens))
                 .max(u8::from(fields.iter().any(|field| field.contains(&query))));
             Some((item, index, rank))
         })
@@ -1028,6 +1052,7 @@ impl SettingsView {
     fn open_result(&mut self, item: &SearchItem, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(page) = Page::from_path(&item.to) {
             self.navigate(page, cx);
+            item.aim();
         }
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
@@ -1302,7 +1327,7 @@ impl SettingsView {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .child(item.title.clone()),
+                                    .child(item.title()),
                             )
                             .child(
                                 div()
@@ -1358,6 +1383,7 @@ impl SettingsView {
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 window.focus(&this.focus, cx);
+                                jump::clear();
                                 this.navigate(page, cx);
                             }))
                             .child(icon(page.icon(), dp(16.), theme.sidebar_icon))
@@ -1786,6 +1812,7 @@ fn secret_providers_enabled(settings: &Value) -> bool {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
+        jump::follow(&self.scroll);
         let backdrop = crate::ui::backdrop(&theme);
         let viewport = window.viewport_size();
         // `sm:p-6 lg:p-10`; the popup stops at 80rem x 60rem.

@@ -13,7 +13,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use t3_client::t3_protocol::config::{ProviderStatus, ServerProvider};
 
-use crate::i18n::t;
+use crate::i18n::{shown, t};
 use crate::prefs::dp;
 use crate::settings::lock::area;
 use crate::settings::widgets::{self, Row};
@@ -749,7 +749,12 @@ fn list_row(
         cx,
     );
     let read_only = view.session.read(cx).grants.deny("providers:manage");
-    let switch = area(switch, read_only, true);
+    let switch = area(
+        SharedString::from(format!("provider-switch-{}", row.id)),
+        switch,
+        read_only,
+        true,
+    );
     let grok = row.driver == "grok";
     let select_id = row.id.clone();
     div()
@@ -1366,7 +1371,8 @@ fn editor(
     }
 
     let sections = sections.into_iter().enumerate();
-    let sections = sections.map(|(index, section)| area(section, read_only, index > 0));
+    let sections = sections
+        .map(|(index, section)| area(("provider-block", index), section, read_only, index > 0));
     div()
         .flex()
         .flex_col()
@@ -1429,7 +1435,7 @@ pub fn field_row(
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     let key = field["key"].as_str().unwrap_or_default().to_owned();
-    let label = field["label"].as_str().unwrap_or_default().to_owned();
+    let label = shown(field["label"].as_str().unwrap_or_default());
     let config = config.clone();
     let save = {
         let config = config.clone();
@@ -1472,7 +1478,7 @@ pub fn field_row(
                         .map(|option| {
                             super::Choice::new(
                                 option["value"].clone(),
-                                option["label"].as_str().unwrap_or_default().to_owned(),
+                                shown(option["label"].as_str().unwrap_or_default()),
                             )
                         })
                         .collect()
@@ -1546,7 +1552,7 @@ pub fn field_row(
         row = row.stacked();
     }
     if let Some(description) = field["description"].as_str() {
-        row = row.description(description.to_owned());
+        row = row.description(shown(description));
     }
     row.render(theme)
 }
@@ -1646,7 +1652,7 @@ fn environment_field_row(
         clear_button(format!("provider-{id}-env-{name}-clear"), theme)
             .on_click(cx.listener(move |this, _, _, cx| save(this, None, cx)))
     });
-    let mut row = Row::new(field["label"].as_str().unwrap_or_default().to_owned())
+    let mut row = Row::new(shown(field["label"].as_str().unwrap_or_default()))
         .stacked()
         .control(
             div()
@@ -1658,7 +1664,7 @@ fn environment_field_row(
                 .children(clear),
         );
     if let Some(description) = field["description"].as_str() {
-        row = row.description(description.replace('`', ""));
+        row = row.description(shown(description).replace('`', ""));
     }
     row.render(theme)
 }

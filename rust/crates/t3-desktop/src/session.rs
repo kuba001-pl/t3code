@@ -35,6 +35,7 @@ use t3_client::{
 use tokio::sync::watch;
 
 mod arrange;
+pub mod balance;
 mod cache;
 pub mod clones;
 pub mod diagnosis;
@@ -45,6 +46,7 @@ pub mod machine;
 pub mod picks;
 pub mod queue;
 pub mod rewind;
+pub mod server_update;
 pub mod side_chat;
 pub mod tasks;
 mod tool_icons;
@@ -234,6 +236,9 @@ pub struct Session {
     pub picked_for: Option<String>,
     last_visit: Option<(ThreadId, String)>,
     side_chat: Option<side_chat::Starting>,
+    balance: balance::Balance,
+    /// Servers being updated, or whose update failed.
+    server_updates: HashMap<ServerKey, server_update::Update>,
 }
 
 /// An empty state's Add project button: the workspace opens the palette's Add project view.
@@ -262,6 +267,7 @@ pub enum Page {
     Workflows,
 }
 
+impl EventEmitter<crate::file_link::OpenFileLink> for Session {}
 impl EventEmitter<OpenSettings> for Session {}
 impl EventEmitter<OpenProjectSettings> for Session {}
 
@@ -433,6 +439,8 @@ impl Session {
             picked_for: None,
             last_visit: None,
             side_chat: None,
+            balance: balance::Balance::default(),
+            server_updates: HashMap::new(),
         }
     }
 
@@ -2617,8 +2625,7 @@ impl Session {
                 this.config_version += 1;
                 cx.notify();
                 crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Error, t("Favorites not saved"))
-                        .description("Could not save model preferences. Try again."),
+                    crate::toast::Toast::new(crate::toast::Kind::Error, t("Favorites not saved")),
                     cx,
                 );
             });

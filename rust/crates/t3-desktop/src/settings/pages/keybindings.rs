@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
-use crate::i18n::t;
+use crate::i18n::{shown, t};
 use crate::menu;
 use crate::prefs::dp;
 use crate::settings::lock::area;
@@ -83,13 +83,20 @@ pub fn default_whens() -> impl Iterator<Item = &'static str> {
 }
 
 /// `commandLabel`: the exported label, or the command itself (`script.*` names its script).
-fn command_label(command: &str) -> String {
-    META.labels.get(command).cloned().unwrap_or_else(|| {
-        command.strip_prefix("script.").map_or_else(
-            || command.to_owned(),
-            |name| tr!("Run Script: {name}", name),
-        )
-    })
+pub fn command_label(command: &str) -> String {
+    if let Some(n) = command.strip_prefix("thread.jump.") {
+        return tr!("Thread: Jump: {n}", n);
+    }
+    if let Some(n) = command.strip_prefix("modelPicker.jump.") {
+        return tr!("Model Picker: Jump: {n}", n);
+    }
+    if let Some(label) = META.labels.get(command) {
+        return shown(label);
+    }
+    command.strip_prefix("script.").map_or_else(
+        || command.to_owned(),
+        |name| tr!("Run Script: {name}", name),
+    )
 }
 
 /// A key part as the web's `Kbd` shows it.
@@ -645,6 +652,9 @@ pub fn render(
     }
     let mut titles = META.titles.clone();
     titles.retain(|(id, _)| id != "other");
+    for (_, title) in &mut titles {
+        *title = shown(title);
+    }
     titles.push(("scripts".into(), t("Project scripts").into()));
     titles.push(("other".into(), t("Other").into()));
     let mut any = false;
@@ -695,7 +705,10 @@ pub fn render(
         );
     }
     if locked {
-        let rows = sections.drain(head..).map(|rows| area(rows, true, false));
+        let rows = sections
+            .drain(head..)
+            .enumerate()
+            .map(|(at, rows)| area(("kb-rows", at), rows, true, false));
         let rows: Vec<_> = rows.map(IntoElement::into_any_element).collect();
         sections.extend(rows);
     }
@@ -801,7 +814,8 @@ fn new_row(
             })
             .enumerate()
             .map(|(index, option)| {
-                let hover = theme.accent;
+                let hover = widgets::fade(theme.foreground, 0.09);
+                let first = picks && index == 0;
                 let labels = shortcuts.get(option.as_str()).cloned().unwrap_or_default();
                 let pick = option.clone();
                 let row = div()
@@ -815,14 +829,15 @@ fn new_row(
                     .px_2()
                     .py_1()
                     .line_height(dp(20.))
-                    .rounded(dp(6.))
+                    .rounded(dp(4.))
                     .text_sm()
                     .text_color(theme.foreground)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .when(option == command || (picks && index == 0), |row| {
-                        row.bg(theme.accent)
+                    .when(option == command, |row| {
+                        row.bg(widgets::fade(theme.foreground, 0.06))
                     })
+                    .when(first, |row| row.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(draft) = this.scratch.get_mut(&draft_key("new")) {
                             draft["command"] = Value::from(pick.clone());
@@ -860,20 +875,22 @@ fn new_row(
                     .w(dp(384.))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .mx_3()
-                            .h(dp(40.))
-                            .border_b_1()
-                            .border_color(theme.primary)
-                            .child(icon(
-                                "search",
-                                dp(14.),
-                                widgets::fade(theme.muted_foreground, 0.8),
-                            ))
-                            .child(div().flex_1().min_w_0().child(search)),
+                        div().px_3().pt(dp(9.)).pb(dp(1.)).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .h(dp(33.))
+                                .pb(dp(6.))
+                                .border_b_1()
+                                .border_color(theme.ring)
+                                .child(icon(
+                                    "search",
+                                    dp(16.),
+                                    widgets::fade(theme.muted_foreground, 0.55),
+                                ))
+                                .child(div().flex_1().min_w_0().child(search)),
+                        ),
                     )
                     .child(
                         menu::List::new("kb-new-command-list")
@@ -884,8 +901,8 @@ fn new_row(
                             .when(empty, |list| {
                                 list.child(
                                     div()
-                                        .px_2()
-                                        .py_2()
+                                        .p_1()
+                                        .text_center()
                                         .text_sm()
                                         .text_color(theme.muted_foreground)
                                         .child(t("No results found.")),

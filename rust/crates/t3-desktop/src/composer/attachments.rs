@@ -272,6 +272,15 @@ pub fn draft_written(id: &str, cx: &App) -> bool {
     DraftStore::written(id, cx)
 }
 
+/// Whether the draft of `id` holds attachments, which stay on the machine they were added on.
+pub fn has_attachments(id: &str, cx: &App) -> bool {
+    DraftStore::holds_files(id, cx)
+}
+
+pub fn names_threads(id: &str, cx: &App) -> bool {
+    DraftStore::names_threads(id, cx)
+}
+
 /// Drops what an ended edit left behind.
 pub(super) fn forget_draft(key: &str, cx: &mut App) {
     saved_drafts(cx).remove(key);

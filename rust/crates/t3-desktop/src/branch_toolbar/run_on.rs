@@ -13,7 +13,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 use super::BranchToolbar;
 use crate::i18n::t;
 use crate::prefs::dp;
-use crate::session::{RequestAddToMachine, Selection};
+use crate::session::{RequestAddToMachine, Selection, Session};
 use crate::theme::Theme;
 use crate::ui::Tipped as _;
 use crate::ui::{icon, middle_truncate, popup};
@@ -25,6 +25,8 @@ type Choice = (ServerKey, Option<ProjectId>);
 pub struct RunOn {
     /// The machines listed while the menu is open: pinning one keeps the rows in place.
     open: Option<Vec<Choice>>,
+    /// Begins the menu with "Auto balance".
+    balances: bool,
     /// Ends the menu with "Add to another machine".
     adds: bool,
     highlight: Option<usize>,
@@ -37,6 +39,11 @@ impl RunOn {
 
     pub fn close(&mut self) {
         self.open = None;
+    }
+
+    /// How many rows stand above the machines.
+    fn lead(&self) -> usize {
+        usize::from(self.balances)
     }
 }
 
@@ -78,6 +85,9 @@ impl BranchToolbar {
         let picks = self.machines(cx).len() > 1 || self.addable(cx).is_some();
         let shown =
             picks || (session.has_several_machines() && session.key != session.primary().key);
+        if let Some(label) = session.balance_label(cx) {
+            return Some((label.into(), "scale", true));
+        }
         shown.then(|| (session.saved.label.clone().into(), session.icon(), picks))
     }
 
@@ -93,8 +103,15 @@ impl BranchToolbar {
             }
             self.run_on.adds = adds;
             self.close_menus(cx);
-            let current = self.session.read(cx).key;
-            self.run_on.highlight = choices.iter().position(|(key, _)| *key == current);
+            let session = self.session.read(cx);
+            let current = session.key;
+            self.run_on.balances = session.offers_balance(cx);
+            self.run_on.highlight = if session.balance_label(cx).is_some() {
+                Some(0)
+            } else {
+                let at = choices.iter().position(|(key, _)| *key == current);
+                at.map(|at| at + self.run_on.lead())
+            };
             self.run_on.open = Some(choices);
             window.focus(&self.menu_focus, cx);
         }
@@ -110,7 +127,10 @@ impl BranchToolbar {
     fn pick_machine(&mut self, index: usize, cx: &mut Context<Self>) {
         let choices = self.run_on.open.take().unwrap_or_default();
         cx.notify();
-        if let Some(choice) = choices.into_iter().nth(index) {
+        let lead = self.run_on.lead();
+        if index < lead {
+            self.session.update(cx, Session::balance_draft);
+        } else if let Some(choice) = choices.into_iter().nth(index - lead) {
             self.run_on(choice, cx);
         } else if let Some((project, _)) = self.addable(cx) {
             self.session.update(cx, |_, cx| {
@@ -124,15 +144,17 @@ impl BranchToolbar {
 
     /// Moves the open draft to that machine.
     pub fn run_on(&mut self, (key, project): Choice, cx: &mut Context<Self>) {
-        if key != self.session.read(cx).key {
-            self.session
-                .update(cx, |session, cx| session.move_draft_to(key, project, cx));
-        }
+        self.session.update(cx, |session, cx| {
+            session.placed_by_hand(cx);
+            if key != session.key {
+                session.move_draft_to(key, project, cx);
+            }
+        });
     }
 
     fn on_run_on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let machines = self.run_on.open.as_ref().map_or(0, Vec::len);
-        let count = machines + usize::from(self.run_on.adds);
+        let count = self.run_on.lead() + machines + usize::from(self.run_on.adds);
         let at = self.run_on.highlight.unwrap_or(0);
         match event.keystroke.key.as_str() {
             "down" => self.run_on.highlight = Some((at + 1) % count.max(1)),
@@ -155,7 +177,7 @@ impl BranchToolbar {
         let session = self.session.read(cx);
         let machine = session.machine(key);
         let pinned = machine.saved.pinned;
-        let selected = key == session.key;
+        let selected = key == session.key && session.balance_label(cx).is_none();
         let highlighted = self.run_on.highlight == Some(index);
         let muted = theme.muted_foreground;
         let ink = theme.foreground;
@@ -199,6 +221,33 @@ impl BranchToolbar {
             .child(pin)
     }
 
+    fn balance_row(&self, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let label = self.session.read(cx).balance_label(cx);
+        let ink = theme.foreground;
+        div()
+            .id("run-on-auto")
+            .flex()
+            .items_center()
+            .gap(dp(6.))
+            .h(dp(28.))
+            .px_2()
+            .rounded(dp(4.))
+            .cursor_pointer()
+            .text_sm()
+            .text_color(ink)
+            .when(label.is_some(), |row| row.bg(ink.opacity(0.08)))
+            .when(self.run_on.highlight == Some(0), |row| row.bg(theme.accent))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.run_on.highlight = Some(0);
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(|this, _, _, cx| this.pick_machine(0, cx)))
+            .child(icon("scale", dp(12.), theme.muted_foreground))
+            .child(label.unwrap_or_else(|| t("Auto balance")))
+    }
+
     fn run_on_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let choices = self.run_on.open.iter().flatten();
         let keys: Vec<ServerKey> = choices.map(|(key, _)| *key).collect();
@@ -207,14 +256,21 @@ impl BranchToolbar {
             .map(|key| host.machine(*key).saved.pinned)
             .collect();
         let mut rows = Vec::new();
+        let lead = self.run_on.lead();
+        if self.run_on.balances {
+            rows.push(self.balance_row(theme, cx).into_any_element());
+        }
         for (index, key) in keys.into_iter().enumerate() {
             if index > 0 && pins[index - 1] && !pins[index] {
                 rows.push(crate::menu::separator(theme).into_any_element());
             }
-            rows.push(self.machine_row(index, key, theme, cx).into_any_element());
+            rows.push(
+                self.machine_row(index + lead, key, theme, cx)
+                    .into_any_element(),
+            );
         }
         if self.run_on.adds {
-            let index = pins.len();
+            let index = lead + pins.len();
             let here = self.run_on.highlight == Some(index);
             let ink = theme.foreground.opacity(if here { 1. } else { 0.55 });
             rows.push(
@@ -254,8 +310,9 @@ impl BranchToolbar {
             }))
             .on_action(cx.listener(|this, _: &crate::PinThread, _, cx| {
                 let choices = this.run_on.open.iter().flatten();
-                let at = this.run_on.highlight.unwrap_or(0);
-                if let Some(key) = choices.map(|(key, _)| *key).nth(at) {
+                let lead = this.run_on.lead();
+                let at = this.run_on.highlight.and_then(|at| at.checked_sub(lead));
+                if let Some(key) = at.and_then(|at| choices.map(|(key, _)| *key).nth(at)) {
                     this.toggle_machine_pin(key, cx);
                 }
             }))

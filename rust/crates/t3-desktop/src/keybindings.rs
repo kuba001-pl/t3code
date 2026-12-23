@@ -168,8 +168,6 @@ fn shifted(key: &str) -> Option<&'static str> {
     PAIRS.get(at + 1..at + 2)
 }
 
-/// A compiled shortcut (`{key, metaKey, ctrlKey, shiftKey, altKey, modKey}`) as GPUI keystrokes
-/// and as the web's label spec.
 /// Keys written the GPUI way, in this platform's modifiers already.
 fn parsed(keys: &str) -> Option<Keystroke> {
     let system = if cfg!(target_os = "macos") {
@@ -180,6 +178,8 @@ fn parsed(keys: &str) -> Option<Keystroke> {
     Keystroke::parse_with_os(keys, system).ok()
 }
 
+/// A compiled shortcut (`{key, metaKey, ctrlKey, shiftKey, altKey, modKey}`) as GPUI keystrokes
+/// and as the web's label spec.
 fn keystroke(shortcut: &Value) -> Option<(String, String)> {
     let key = shortcut["key"].as_str()?.to_lowercase();
     let flag = |name: &str| shortcut[name].as_bool() == Some(true);

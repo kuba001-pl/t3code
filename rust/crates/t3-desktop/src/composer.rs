@@ -13,7 +13,10 @@ mod queued;
 mod rich;
 mod stash;
 mod suggestion;
-pub use attachments::{ConfirmRemoveImage, DraftRow, SavedDraft, SavedDrafts, draft_written};
+pub use attachments::{
+    ConfirmRemoveImage, DraftRow, SavedDraft, SavedDrafts, draft_written, has_attachments,
+    names_threads,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -27,7 +30,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, FontWeight, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Window, deferred, div, px, relative,
+    Styled, Subscription, Task, Window, deferred, div, px, relative,
 };
 use t3_client::store::{
     DraftAnswer, build_answers, is_option_selected, set_custom_answer, toggle_option,
@@ -47,6 +50,7 @@ use crate::mentions::{self, Mentions};
 use crate::permissions::{Closed, PermissionsMenu};
 use crate::prefs::chat_width;
 use crate::prefs::{dp, prompt_size};
+use crate::session::balance::BeforeSend;
 use crate::session::queue::{Delivery, Queue};
 use crate::session::{DraftRestored, Outgoing, Selection, SelectionChanged, Session};
 use crate::settings::widgets::ghost_button;
@@ -86,8 +90,18 @@ pub enum Intent {
     Alternate,
 }
 
+/// A send that waits for the machine it goes to.
+#[derive(Default)]
+enum Placing {
+    #[default]
+    Idle,
+    Running(Task<()>),
+    Done,
+}
+
 pub struct Composer {
     session: Entity<Session>,
+    placing: Placing,
     input: Entity<TextareaState>,
     /// The chips last given to the input, and whether its height must be laid out again.
     chip_ids: Vec<String>,
@@ -283,6 +297,7 @@ impl Composer {
             session,
             child_approvals,
             input,
+            placing: Placing::Idle,
             chip_ids: Vec::new(),
             drawn_for: 0..0,
             chips_settle: false,
@@ -1696,6 +1711,9 @@ impl Composer {
             }
             return;
         }
+        if self.editing.is_none() && !self.placed(intent, window, cx) {
+            return;
+        }
         let model = self.effective_model(cx);
         let message = Outgoing {
             context: self.message_context(&text, cx),
@@ -1720,6 +1738,37 @@ impl Composer {
             self.set_fresh(false, cx);
             self.set_text("", window, cx);
         }
+    }
+
+    /// Whether the message can go from the machine it is on. A new thread the app places looks
+    /// for the best machine first and is sent from there, unless it was changed meanwhile.
+    fn placed(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match std::mem::take(&mut self.placing) {
+            Placing::Done => return true,
+            Placing::Running(task) => {
+                self.placing = Placing::Running(task);
+                return false;
+            }
+            Placing::Idle => {}
+        }
+        let wait = match self.session.update(cx, Session::balance_before_send) {
+            BeforeSend::Ready => return true,
+            BeforeSend::Refused => return false,
+            BeforeSend::Wait(wait) => wait,
+        };
+        let text = self.input.read(cx).value();
+        self.placing = Placing::Running(cx.spawn_in(window, async move |this, cx| {
+            let ready = wait.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.placing = Placing::Idle;
+                if ready && this.input.read(cx).value() == text {
+                    this.placing = Placing::Done;
+                    this.submit_as(intent, window, cx);
+                    this.placing = Placing::Idle;
+                }
+            });
+        }));
+        false
     }
 
     /// `/side`, which beats an open question. `false` where side chats are unavailable while one
@@ -2278,6 +2327,53 @@ impl Composer {
             attach(row, plain);
         }
         notices
+    }
+
+    /// `showProviderUnavailable`: the machine has answered, and nothing there can take a turn.
+    fn lacks_provider(&self, cx: &App) -> bool {
+        let session = self.session.read(cx);
+        !session.server_config.is_null() && session.usable_providers().next().is_none()
+    }
+
+    /// What stands in the model picker's place then: the way to the first provider that can be
+    /// set up.
+    fn no_provider(&self, theme: &Theme, cx: &Context<Self>) -> AnyElement {
+        let can_set_up = self.session.read(cx).providers.iter().any(|provider| {
+            let setup = provider.extra.get("setup");
+            let offers = |name: &str| setup.is_some_and(|setup| setup[name] == true);
+            provider.driver == "antigravity" || offers("canAuthenticate") || offers("canInstall")
+        });
+        let hover = theme.accent;
+        div()
+            .id("no-provider")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(dp(6.))
+            .h(dp(28.))
+            .px_2()
+            .rounded(radius())
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.foreground.opacity(0.8))
+            .child(icon("circle-alert", dp(16.), theme.foreground.opacity(0.8)))
+            .child(if can_set_up {
+                t("Open provider settings")
+            } else {
+                t("No provider available")
+            })
+            .when(!can_set_up, |control| control.opacity(0.64))
+            .when(can_set_up, |control| {
+                control
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.session.update(cx, |_, cx| {
+                            cx.emit(crate::session::OpenSettings("/settings/providers"));
+                        });
+                    }))
+            })
+            .into_any_element()
     }
 
     fn model_picker(&self, theme: &Theme, window: &Window, cx: &Context<Self>) -> AnyElement {
@@ -3163,6 +3259,8 @@ impl Render for Composer {
             }
         } else if self.pending_approval(cx) {
             t(APPROVAL_PLACEHOLDER)
+        } else if self.lacks_provider(cx) {
+            t("Enable a provider in Settings to send a message")
         } else {
             t(PLACEHOLDER)
         };
@@ -3431,6 +3529,9 @@ impl Render for Composer {
                 + submit
                 <= row
         };
+        let no_provider = self
+            .lacks_provider(cx)
+            .then(|| self.no_provider(&theme, cx));
         let picker_trigger =
             div()
                 .id("model-trigger")
@@ -3513,18 +3614,24 @@ impl Render for Composer {
                     .when(question.is_some(), Styled::pt_2)
                     .children(self.attach_button(&theme, cx))
                     .child(div().flex_1())
-                    .child(div().relative().min_w_0().child(picker_trigger).children(
-                        self.picker_open.then(|| {
-                            deferred(
-                                div()
-                                    .absolute()
-                                    .bottom(dp(32.))
-                                    .right_0()
-                                    .child(self.model_picker(&theme, window, cx)),
-                            )
-                            .with_priority(1)
-                        }),
-                    ))
+                    .child(match no_provider {
+                        Some(control) => control,
+                        None => div()
+                            .relative()
+                            .min_w_0()
+                            .child(picker_trigger)
+                            .children(self.picker_open.then(|| {
+                                deferred(
+                                    div()
+                                        .absolute()
+                                        .bottom(dp(32.))
+                                        .right_0()
+                                        .child(self.model_picker(&theme, window, cx)),
+                                )
+                                .with_priority(1)
+                            }))
+                            .into_any_element(),
+                    })
                     .children(mode_chip.map(|(label, glyph)| {
                         let ink = theme.foreground.opacity(0.8);
                         let open = self.permissions.read(cx).open;

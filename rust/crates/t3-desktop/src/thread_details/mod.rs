@@ -701,8 +701,14 @@ impl ThreadDetails {
     /// `RunContextSelector` in the panel: the machine, with the workspace at the end.
     fn run_context(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
-        let label = session.environment_label().to_owned();
-        let machine = session.icon();
+        let balance = session.balance_label(cx);
+        let offers_balance = session.offers_balance(cx);
+        let label = balance.unwrap_or(session.environment_label()).to_owned();
+        let machine = if balance.is_some() {
+            "scale"
+        } else {
+            session.icon()
+        };
         let path = session.workspace_folder();
         let toolbar = self.toolbar.read(cx);
         let draft = matches!(session.selection, Selection::Draft { .. });
@@ -715,9 +721,11 @@ impl ThreadDetails {
         let hint = (path.clone().filter(|_| !fresh)).unwrap_or_else(|| workspace_label.to_string());
         let ink = theme.muted_foreground;
         let content = |row: gpui_kit::Stateful<gpui_kit::Div>| {
-            row.child(
-                icon(machine, dp(18.), ink).mx(px(-1.)), // `-mx-px size-4.5`
-            )
+            row.child(if balance.is_some() {
+                icon(machine, dp(16.), ink)
+            } else {
+                icon(machine, dp(18.), ink).mx(px(-1.)) // `-mx-px size-4.5`
+            })
             .child(rows::label(label.clone()))
             .child(
                 div()
@@ -792,6 +800,19 @@ impl ThreadDetails {
                 let run_on = picks.then(|| {
                     let mut rows = Vec::new();
                     let mut above = false;
+                    if offers_balance {
+                        let label = balance.unwrap_or_else(|| t("Auto balance"));
+                        let label = content("scale", 2., label.into());
+                        let row = menu::radio_row("details-auto", label, balance.is_some(), theme)
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                leave_submenu(this, hovered, cx);
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_menu(cx);
+                                this.session.update(cx, Session::balance_draft);
+                            }));
+                        rows.push(row.into_any_element());
+                    }
                     for (choice, glyph, label, pinned) in machines {
                         if above && !pinned {
                             rows.push(menu::separator(theme).into_any_element());
@@ -814,17 +835,22 @@ impl ThreadDetails {
                                 .update(cx, |toolbar, cx| toolbar.toggle_machine_pin(key, cx));
                         }));
                         let label = content(glyph, 2., label.into()).child(pin);
-                        let row = menu::radio_row(group.clone(), label, key == here, theme)
-                            .group(group)
-                            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                leave_submenu(this, hovered, cx);
-                            }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.close_menu(cx);
-                                let choice = choice.clone();
-                                this.toolbar
-                                    .update(cx, |toolbar, cx| toolbar.run_on(choice, cx));
-                            }));
+                        let row = menu::radio_row(
+                            group.clone(),
+                            label,
+                            key == here && balance.is_none(),
+                            theme,
+                        )
+                        .group(group)
+                        .on_hover(cx.listener(move |this, hovered, _, cx| {
+                            leave_submenu(this, hovered, cx);
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_menu(cx);
+                            let choice = choice.clone();
+                            this.toolbar
+                                .update(cx, |toolbar, cx| toolbar.run_on(choice, cx));
+                        }));
                         rows.push(row.into_any_element());
                     }
                     let add = adds.map(|(project, targets)| {

@@ -344,7 +344,7 @@ fn tickets(count: u64, theme: &Theme) -> Div {
 
 /// "↻ 2h 5m · 3" of a segment or its legend.
 fn resets(account: &Account, limit: &Limit, now: i64, theme: &Theme) -> Option<Div> {
-    let time = limit.resets_in(now, "↻");
+    let time = limit.resets_in(now, true);
     let credits = account.credits();
     if time.is_none() && credits == 0 {
         return None;
@@ -582,7 +582,11 @@ impl UsageView {
                 let lines = windows.map(|window| {
                     let window = Limit::new(window);
                     let share = displayed(window.left(), show_used);
-                    let word = if show_used { "used" } else { "left" };
+                    let text = if show_used {
+                        tr!("{used}% used", used = share)
+                    } else {
+                        tr!("{remaining}% left", remaining = share)
+                    };
                     let resets = (window.resets_text(self.limits.now))
                         .map_or_else(String::new, |resets| format!(" · {resets}"));
                     div()
@@ -593,7 +597,7 @@ impl UsageView {
                         .line_height(dp(20.))
                         .text_color(theme.muted_foreground)
                         .child(window.label.clone())
-                        .child(format!("{share}% {word}{resets}"))
+                        .child(format!("{text}{resets}"))
                 });
                 div()
                     .flex()
@@ -721,7 +725,7 @@ impl UsageView {
                             .text_sm()
                             .line_height(dp(20.))
                             .text_color(theme.muted_foreground)
-                            .child(if look.show_used { "used" } else { "left" })
+                            .child(if look.show_used { t("used") } else { t("left") })
                             .children(
                                 pool.pace
                                     .map(|pace| pace_icon(pace, format!("pace-{id}"), theme)),
@@ -1108,7 +1112,7 @@ impl UsageView {
         };
         let resets = limit.resets.as_ref().map(|at| {
             let mut text = time::upcoming(at);
-            if let Some(left) = limit.resets_in(now, "in") {
+            if let Some(left) = limit.resets_in(now, false) {
                 text.push_str(" · ");
                 text.push_str(&left);
             }

@@ -11,7 +11,9 @@ use gpui_kit::{
 use t3_preview::protocol::{Kind, Reply, Request, Table};
 
 use super::worker::{Answered, REQUEST_TIME, Worker};
-use super::{border, failure_text, loading, notice, plural, scroll_key, stopped_text, tool};
+use super::{
+    border, explained, failure_text, loading, notice, plural, scroll_key, stopped_text, tool,
+};
 use crate::attachments::size_label;
 use crate::i18n::t;
 use crate::locale;
@@ -364,7 +366,7 @@ fn shown(answer: Answered) -> Rows {
             columns,
             rows,
         },
-        Ok((Reply::Error { failure }, _)) => Rows::Failed(failure.text()),
+        Ok((Reply::Error { failure }, _)) => Rows::Failed(explained(&failure)),
         Ok(_) => Rows::Failed(t("Could not preview this file.").into()),
         Err(stopped) => Rows::Failed(stopped_text(stopped, Kind::Sqlite)),
     }

@@ -716,16 +716,15 @@ impl PrDetail {
         let thread_id = self.thread_id.as_deref()?;
         let session = self.session.read(cx);
         let thread = session.shell.threads.get(thread_id)?;
-        thread
-            .extra
-            .get("pullRequests")?
-            .as_array()?
-            .iter()
-            .find(|link| {
-                link["number"].as_u64() == Some(self.reference.number)
-                    && link["repository"].as_str() == Some(self.reference.repository.as_str())
-            })
-            .cloned()
+        self.link_in(thread).cloned()
+    }
+
+    fn link_in<'a>(&self, thread: &'a ThreadShell) -> Option<&'a Value> {
+        let mut links = thread.extra.get("pullRequests")?.as_array()?.iter();
+        links.find(|link| {
+            link["number"].as_u64() == Some(self.reference.number)
+                && link["repository"].as_str() == Some(self.reference.repository.as_str())
+        })
     }
 
     /// `thread.pull-request.watch`: Watch for changes / Stop watching.

@@ -16,8 +16,8 @@ use t3_preview::protocol::{ArchiveEntry, Failure, Kind, Reply, Request};
 
 use super::worker::{Answered, REQUEST_TIME, Worker};
 use super::{
-    DocumentPreview, Source, border, failure_text, kind_of, loading, notice, plural, stopped_text,
-    tool,
+    DocumentPreview, Source, border, explained, failure_text, kind_of, loading, notice, plural,
+    stopped_text, tool,
 };
 use crate::attachments::size_label;
 use crate::files::Text;
@@ -453,8 +453,8 @@ fn text(name: &str, bytes: &[u8]) -> Option<Text> {
 fn opened(path: &str, answer: Answered, cx: &mut Context<ArchiveView>) -> Opened {
     let bytes = match answer {
         Ok((Reply::Bytes, bytes)) => bytes,
-        Ok((Reply::Error { failure }, _)) => return Opened::Failed(failure.text()),
-        Ok(_) => return Opened::Failed(Failure::PreviewFailed.text()),
+        Ok((Reply::Error { failure }, _)) => return Opened::Failed(explained(&failure)),
+        Ok(_) => return Opened::Failed(explained(&Failure::PreviewFailed)),
         Err(stopped) => return Opened::Failed(stopped_text(stopped, Kind::Archive)),
     };
     if kind_of(path, None) != Some(Kind::Image) {

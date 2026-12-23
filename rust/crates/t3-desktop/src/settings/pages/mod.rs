@@ -3,6 +3,7 @@
 mod add_provider;
 mod agents;
 pub mod appearance;
+mod balancing;
 mod chat;
 pub mod color_picker;
 pub mod connections;
@@ -273,6 +274,24 @@ pub struct Choice {
     /// A second line under the label in the list.
     pub description: Option<SharedString>,
     pub disabled: bool,
+}
+
+/// The `xs`, `sm` and default sizes of a `SelectTrigger`: 24, 28 and 32 px high.
+#[derive(Clone, Copy)]
+pub enum SelectSize {
+    Tiny,
+    Small,
+    Default,
+}
+
+impl SelectSize {
+    fn height(self) -> f32 {
+        match self {
+            Self::Tiny => 24.,
+            Self::Small => 28.,
+            Self::Default => 32.,
+        }
+    }
 }
 
 impl Choice {
@@ -701,10 +720,10 @@ impl SettingsView {
         cx: &mut Context<Self>,
         on_pick: impl Fn(&mut Self, Value, &mut Context<Self>) + Clone + 'static,
     ) -> AnyElement {
-        self.select_as(id, current, options, width, false, theme, cx, on_pick)
+        let size = SelectSize::Small;
+        self.select_as(id, current, options, width, size, theme, cx, on_pick)
     }
 
-    /// `Select`, in the 32 px default size with `tall`, else in the 28 px `sm` size.
     #[allow(clippy::too_many_arguments)]
     pub fn select_as(
         &self,
@@ -712,7 +731,7 @@ impl SettingsView {
         current: &Value,
         options: Vec<Choice>,
         width: f32,
-        tall: bool,
+        size: SelectSize,
         theme: &Theme,
         cx: &mut Context<Self>,
         on_pick: impl Fn(&mut Self, Value, &mut Context<Self>) + Clone + 'static,
@@ -742,7 +761,17 @@ impl SettingsView {
         };
         let placeholder = picked.is_some_and(|choice| choice.disabled);
         let trigger = widgets::select_trigger(menu_id.clone(), lead, label, width, theme)
-            .when(tall, |trigger| trigger.h(dp(32.)).pl(dp(11.)).pr(dp(7.)))
+            .map(|trigger| match size {
+                SelectSize::Tiny => trigger
+                    .h(dp(24.))
+                    .pl(dp(7.))
+                    .pr(dp(5.))
+                    .rounded(dp(6.))
+                    .text_xs()
+                    .line_height(dp(16.)),
+                SelectSize::Small => trigger,
+                SelectSize::Default => trigger.h(dp(32.)).pl(dp(11.)).pr(dp(7.)),
+            })
             .when(placeholder, |trigger| {
                 trigger.text_color(theme.muted_foreground)
             })
@@ -864,12 +893,12 @@ impl SettingsView {
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                 .children(rows);
             // Above the trigger where there is no room below it.
-            let trigger = gpui_kit::size(dp(width), dp(if tall { 32. } else { 28. }));
+            let trigger = gpui_kit::size(dp(width), dp(size.height()));
             let trigger = gpui_kit::Bounds::new(gpui_kit::Point::default(), trigger);
             // `align="end"` in a settings row, else `align="start"`.
-            let (anchor, corner) = match tall {
-                true => (gpui_kit::Anchor::TopLeft, gpui_kit::Anchor::BottomLeft),
-                false => (gpui_kit::Anchor::TopRight, gpui_kit::Anchor::BottomRight),
+            let (anchor, corner) = match size {
+                SelectSize::Default => (gpui_kit::Anchor::TopLeft, gpui_kit::Anchor::BottomLeft),
+                _ => (gpui_kit::Anchor::TopRight, gpui_kit::Anchor::BottomRight),
             };
             deferred(
                 div().absolute().inset_0().child(

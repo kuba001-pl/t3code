@@ -61,6 +61,7 @@ pub fn section(
     group: impl IntoElement,
     theme: &Theme,
 ) -> Stateful<Div> {
+    let title: SharedString = title.into();
     div()
         .id(id)
         .flex()
@@ -68,6 +69,8 @@ pub fn section(
         .gap(dp(10.))
         .child(
             div()
+                .relative()
+                .children(super::jump::mark(&title, theme))
                 .flex()
                 .flex_wrap()
                 .items_start()
@@ -87,7 +90,6 @@ pub fn section(
                         .text_color(theme.foreground)
                         .gap_2()
                         .map(|heading| {
-                            let title: SharedString = title.into();
                             match title
                                 .strip_prefix("icon:")
                                 .and_then(|rest| rest.split_once('|'))
@@ -254,6 +256,8 @@ impl Row {
         };
         div()
             .group(super::value_source::ROW_GROUP)
+            .relative()
+            .children(super::jump::mark(&self.title, theme))
             .flex()
             .flex_col()
             .px_4()
@@ -386,6 +390,17 @@ pub fn switch(
                 .bg(thumb)
                 .shadow(shadow_xs(theme)),
         )
+}
+
+/// A control that is dimmed and takes neither the pointer nor the keyboard while `on` is false.
+pub fn usable(id: impl Into<ElementId>, control: AnyElement, on: bool) -> AnyElement {
+    if on {
+        return control;
+    }
+    div()
+        .opacity(0.64)
+        .child(super::lock::held(id, control))
+        .into_any_element()
 }
 
 /// `Switch mixed`: the thumb rests halfway on the off track.

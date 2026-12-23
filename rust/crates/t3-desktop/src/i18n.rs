@@ -242,6 +242,11 @@ pub fn known(text: &str) -> Option<&'static str> {
         .flatten()
 }
 
+/// A text from the data exported from the web, in the app's language.
+pub fn shown(text: &str) -> String {
+    known(text).unwrap_or(text).to_owned()
+}
+
 /// A text whose English has more than one meaning, by its own id in the web's files.
 pub fn meaning(id: u64, english: &'static str) -> &'static str {
     if is_english() {

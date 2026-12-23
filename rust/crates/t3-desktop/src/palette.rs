@@ -5,7 +5,7 @@
 
 mod finder;
 mod messages;
-mod search;
+pub(crate) mod search;
 
 use std::collections::HashMap;
 
@@ -116,6 +116,7 @@ enum Act {
     CopyPromptLink(String),
     /// Opens settings on a page path.
     Settings(&'static str),
+    Setting(&'static crate::settings::SearchItem),
     Page(Page),
     Usage,
     ProjectSettings(ProjectId),
@@ -2000,12 +2001,17 @@ impl Palette {
                     .map(|setting| {
                         let page = crate::settings::Page::from_path(&setting.to)
                             .unwrap_or(crate::settings::Page::General);
-                        let mut terms = vec![setting.title.clone(), page.label().to_owned()];
+                        let shown = setting.title();
+                        let mut terms = vec![
+                            setting.title.clone(),
+                            shown.to_string(),
+                            page.label().to_owned(),
+                        ];
                         terms.extend(setting.search_terms.iter().cloned());
                         Item {
                             key: format!("setting:{}", setting.id),
                             icon: ItemIcon::Lucide("settings"),
-                            title: setting.title.clone().into(),
+                            title: shown,
                             bold: None,
                             terms,
                             detail: Detail::Inline(page.label().to_owned()),
@@ -2016,7 +2022,7 @@ impl Palette {
                             disabled: false,
                             pin: None,
                             whole_name: false,
-                            act: Act::Settings(page.path()),
+                            act: Act::Setting(setting),
                         }
                     })
                     .collect(),
@@ -2236,6 +2242,13 @@ impl Palette {
             Act::Appearance(mode) => {
                 crate::set_appearance_mode(mode, cx);
                 false
+            }
+            Act::Setting(setting) => {
+                setting.aim();
+                let page = crate::settings::Page::from_path(&setting.to);
+                let page = page.unwrap_or(crate::settings::Page::General);
+                cx.emit(PaletteEvent::OpenSettings(page.path()));
+                return;
             }
             Act::Settings(path) => {
                 cx.emit(PaletteEvent::OpenSettings(path));

@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
-use super::draft_store::{Draft, DraftStore, Stashed, Stored};
+use super::draft_store::{Draft, DraftStore, Stashed, Stored, THREAD_LINK};
 use super::{Composer, Tint, banner, notice_dismiss};
 use crate::attachments::{self, MAX_ATTACHMENTS, Upload};
 use crate::i18n::{counted, t};
@@ -244,7 +244,7 @@ impl Composer {
         let here = self.session.read(cx).environment_id().map(str::to_owned);
         let elsewhere = (entry.stashed.as_ref())
             .is_some_and(|stashed| stashed.environment.is_some() && stashed.environment != here);
-        if elsewhere && entry.text.contains("](t3-context://v1/thread/") {
+        if elsewhere && entry.text.contains(THREAD_LINK) {
             let advice = t("Restore this prompt in an environment that can read those threads.");
             say(
                 Kind::Error,

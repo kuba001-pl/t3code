@@ -65,7 +65,7 @@ impl SheetsView {
 }
 
 /// `columnLabel`: A to Z, then AA.
-fn column_label(mut index: u64) -> String {
+pub fn column_label(mut index: u64) -> String {
     let mut label = Vec::new();
     loop {
         label.push(char::from(b'A' + (index % 26) as u8));

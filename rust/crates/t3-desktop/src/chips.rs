@@ -109,6 +109,11 @@ fn accent(kind: &str, dark: bool) -> Hsla {
     rgb(hex).into()
 }
 
+/// The ink of a file's chip in a text.
+pub fn file_ink(theme: &Theme) -> Hsla {
+    accent("mention", theme.is_dark())
+}
+
 /// The icon of an attachment's chip (`FileChip`, `ImageChipButton`).
 pub fn attachment_glyph(image: bool, name: &str) -> &'static str {
     if image {
@@ -121,7 +126,7 @@ pub fn attachment_glyph(image: bool, name: &str) -> &'static str {
 }
 
 /// `middleTruncateAttachmentName`: 36 characters, the last 14 kept.
-fn short_name(name: &str) -> String {
+pub fn short_name(name: &str) -> String {
     let characters: Vec<char> = name.chars().collect();
     if characters.len() <= 36 {
         return name.to_owned();
@@ -693,6 +698,10 @@ impl MarkdownPlugin for ChipLinks {
             Chip::File { path } => path.clone(),
             _ => label.to_string(),
         };
+        let file = match &link.chip {
+            Chip::File { path } => Some(path.clone()),
+            _ => None,
+        };
         let session = cx.global::<crate::session::SessionHandle>().0.read(cx);
         let theme = theme(cx);
         div()
@@ -700,6 +709,11 @@ impl MarkdownPlugin for ChipLinks {
             .max_w_full()
             .child(render(&link.chip, &label, session, theme))
             .tip(tip)
+            .when_some(file, |chip, path| {
+                chip.cursor_pointer().on_click(move |_, _, cx| {
+                    crate::file_link::open(&path, None, cx);
+                })
+            })
             .when_some(reference, |chip, reference| {
                 chip.cursor_pointer().on_click(move |_, _, cx| {
                     crate::sent_attachments::open_reference(&reference, cx);

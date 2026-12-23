@@ -11,6 +11,7 @@ use gpui_kit::{
     Stateful, StatefulInteractiveElement, StyleRefinement, Styled, Window, canvas, div, list,
     point, px,
 };
+use t3_client::t3_protocol::common::RunId;
 use t3_client::t3_protocol::thread::{ItemStatus, TurnItem};
 
 use super::detail::Fetched;
@@ -21,7 +22,7 @@ use crate::i18n::t;
 use crate::mcp_sign_in::Notice;
 use crate::pictures::{self, Source};
 use crate::prefs::{code_size, dp};
-use crate::session::{Machine, Session, ThreadModel};
+use crate::session::{Machine, Selection, Session, ThreadModel};
 use crate::shine;
 use crate::subagents::Intent;
 use crate::subagents::card::{Card, Cards};
@@ -183,6 +184,8 @@ struct Entry {
     at: Option<String>,
     link: Option<(&'static str, String)>,
     sign_in: Option<Notice>,
+    /// The thread a call read: its title in the label, and its id.
+    read: Option<(String, String)>,
     error: Option<Failure>,
     panel: Option<Panel>,
 }
@@ -199,6 +202,7 @@ enum Ink {
 struct Failure {
     message: Option<String>,
     verify: Option<String>,
+    retry: Option<RunId>,
 }
 
 fn is_warning(item: &TurnItem) -> bool {
@@ -217,7 +221,8 @@ fn is_warning(item: &TurnItem) -> bool {
 impl Entry {
     fn read(place: &Place, at: usize, lone: bool, open: bool, cx: &App) -> Option<Self> {
         let model = place.model.read(cx);
-        let machine: &Machine = place.session.read(cx);
+        let session = place.session.read(cx);
+        let machine: &Machine = session;
         let detail = model.detail.as_ref()?;
         let row = detail.rows.get(at)?;
         let item = &row.item;
@@ -244,6 +249,8 @@ impl Entry {
             Failure {
                 message: of("message").filter(|_| !limit),
                 verify: of("verificationUrl"),
+                retry: super::retryable(item, detail)
+                    .filter(|_| super::prepares_no_workspace(item)),
             }
         });
         let failed = super::failed(item);
@@ -274,6 +281,15 @@ impl Entry {
             } else {
                 t("Thought").into()
             };
+        }
+        let read = super::thread_read(item).and_then(|(thread, returned)| {
+            let known = session.shell.threads.get(&thread);
+            let title = known.map(|thread| thread.title.trim().to_owned());
+            let title = title.filter(|title| !title.is_empty()).or(returned)?;
+            Some((title, thread.to_string()))
+        });
+        if let Some((title, _)) = &read {
+            label = super::thread_read_label(item, title).concat();
         }
         let source = fields(item).get("source");
         let link = match kind(item) {
@@ -309,6 +325,7 @@ impl Entry {
             opens,
             at: (kind(item) != "system_notice").then(|| when(item).to_owned()),
             link,
+            read,
             sign_in: Notice::of(item).filter(|_| ink == Ink::Warning || ink == Ink::Severe),
             error,
             panel,
@@ -351,7 +368,12 @@ impl Entry {
                         label.font_weight(FontWeight::MEDIUM)
                     })
                     .text_color(ink)
-                    .child(self.label),
+                    .map(|label| match self.read {
+                        None => label.child(self.label),
+                        Some((title, thread)) => {
+                            label.child(read_label(&self.id, &self.label, title, thread, place))
+                        }
+                    }),
             )
             .children(self.answer.map(|answer| {
                 div()
@@ -443,7 +465,7 @@ impl Entry {
         } else {
             line.id(ElementId::from(self.id.clone()))
         };
-        let error = self.error.map(|error| failure(&self.id, error, theme));
+        let error = self.error.map(|error| failure(&self.id, error, place));
         let image = self.image.map(|(source, name)| {
             let id = SharedString::from(format!("{}/image", self.id));
             let shown = (source.clone(), name.clone());
@@ -472,6 +494,39 @@ fn image_of(path: &str, model: &ThreadModel, machine: &Machine) -> Option<(Sourc
     let (file, name) = super::image_file(path, &model.workspace_root)?;
     let thread = model.thread_id.as_ref()?;
     Some((Source::file(machine.key, thread, &file), name))
+}
+
+/// `ThreadReadLabel`: the title in it leads to the thread.
+fn read_label(
+    id: &SharedString,
+    label: &str,
+    title: String,
+    thread: String,
+    place: &Place,
+) -> AnyElement {
+    let (before, after) = label.split_once(title.as_str()).unwrap_or((label, ""));
+    let session = place.session.clone();
+    div()
+        .flex()
+        .min_w_0()
+        .child(div().flex_none().child(before.replace(' ', "\u{a0}")))
+        .child(
+            div()
+                .id(ElementId::from(SharedString::from(format!("{id}/thread"))))
+                .min_w_0()
+                .truncate()
+                .text_color(place.theme.foreground)
+                .cursor_pointer()
+                .hover(Styled::underline)
+                .child(title)
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let thread = thread.clone().into();
+                    session.update(cx, |session, cx| session.select_thread(thread, cx));
+                }),
+        )
+        .child(div().flex_none().child(after.to_owned()))
+        .into_any_element()
 }
 
 /// A picture cannot turn red, so a failed call gets a mark.
@@ -523,6 +578,20 @@ fn viewed(
     Some(strip.into_any_element())
 }
 
+/// `McpAppFrame`: an app is a web page, which nothing here can show.
+fn app(server: &str, theme: &Theme) -> AnyElement {
+    div()
+        .rounded(crate::theme::radius())
+        .border_1()
+        .border_color(theme.border)
+        .px_3()
+        .py_2()
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(tr!("Unable to load the {} app", _ = server))
+        .into_any_element()
+}
+
 /// `AttemptFoldTimelineRow`.
 fn attempt(key: &str, expanded: bool, place: &Place) -> AnyElement {
     let theme = &place.theme;
@@ -568,7 +637,8 @@ fn attempt(key: &str, expanded: bool, place: &Place) -> AnyElement {
 }
 
 /// What a run failed with, under its row.
-fn failure(id: &SharedString, error: Failure, theme: &Theme) -> Div {
+fn failure(id: &SharedString, error: Failure, place: &Place) -> Div {
+    let theme = &place.theme;
     div()
         .ml(dp(30.))
         .children(error.message.map(|message| {
@@ -593,6 +663,33 @@ fn failure(id: &SharedString, error: Failure, theme: &Theme) -> Div {
                 .on_click(move |_, _, cx| cx.open_url(&url)),
             )
         }))
+        .children(error.retry.map(|run| {
+            let button = retry_button(run, &place.session, theme);
+            div().flex().pb_1().child(button)
+        }))
+}
+
+/// Prepares the workspace of a run again.
+pub fn retry_button(run: RunId, session: &Entity<Session>, theme: &Theme) -> AnyElement {
+    let session = session.clone();
+    crate::settings::widgets::outline_button(
+        ElementId::from(SharedString::from(format!("retry-{run}"))),
+        Some("rotate-ccw"),
+        t("Retry"),
+        true,
+        theme,
+    )
+    .on_click(move |_, _, cx| {
+        let run = run.clone();
+        session.update(cx, |session, cx| {
+            let Selection::Thread(thread) = session.selection.clone() else {
+                return;
+            };
+            let fields = serde_json::json!({ "runId": run });
+            session.thread_command("prepared-run.retry", &thread, fields, cx, |_, _, _| {});
+        });
+    })
+    .into_any_element()
 }
 
 /// A row of the work log, or `None` for the timeline's other rows.
@@ -718,6 +815,13 @@ pub fn render(row: &Row, place: &Place, window: &mut Window, cx: &mut App) -> Op
             }
         }
         Row::Images(images) => viewed(images, place, window, cx)?,
+        Row::App(at) => {
+            let detail = place.model.read(cx).detail.as_ref()?;
+            app(
+                &super::app_server(&detail.rows.get(*at)?.item)?,
+                &place.theme,
+            )
+        }
         Row::Attempt { key, expanded, .. } => attempt(key, *expanded, place),
         Row::Subagents { items, open } => {
             let cards: Vec<_> = items
@@ -1053,7 +1157,7 @@ fn subagent(at: usize, place: &Place, cx: &mut App) -> Option<Card> {
             .iter()
             .find(|agent| agent["id"].as_str() == id);
         let session = place.session.read(cx);
-        Card::new(&row.item, agent, &session.providers)
+        Card::new(&row.item, agent, &session.providers).reach(session)
     };
     if card.is_live() {
         place.model.read(cx).working_drawn.set(true);

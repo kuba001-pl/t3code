@@ -19,7 +19,7 @@ use t3_client::{ConnectionStatus, FailureReason};
 
 use super::fleet::{Graph, NodeKind, Offer, OfferPath, Outgoing};
 use super::pairing_link::checkbox;
-use super::{Choice, dialogs, wizard};
+use super::{Choice, SelectSize, dialogs, wizard};
 use crate::environments::is_loopback;
 use crate::i18n::t;
 use crate::peer_links::{Access, Health, PeerLink};
@@ -974,7 +974,7 @@ fn access_picker(
         &current,
         choices,
         398.,
-        true,
+        SelectSize::Default,
         theme,
         cx,
         |this, value, cx| {
@@ -1127,7 +1127,7 @@ fn machine_select(
         &Value::from(current),
         choices,
         398.,
-        true,
+        SelectSize::Default,
         theme,
         cx,
         |this, value, cx| {

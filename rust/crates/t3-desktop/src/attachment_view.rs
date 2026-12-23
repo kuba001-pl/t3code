@@ -97,7 +97,7 @@ impl Item {
     }
 
     /// The file's preview, for the kinds that have one.
-    fn document(&self, cx: &App) -> Option<preview::Source> {
+    pub fn document(&self, cx: &App) -> Option<preview::Source> {
         let kind = preview::kind_of(&self.name, Some(&self.mime))?;
         let session = cx.global::<crate::session::SessionHandle>().0.read(cx);
         let (local, key) = match &self.origin {
@@ -111,7 +111,10 @@ impl Item {
             kind,
             local,
             unavailable: None,
-            save: None,
+            save: (kind == t3_preview::protocol::Kind::Sound).then(|| {
+                let item = self.clone();
+                std::rc::Rc::new(move |cx: &mut App| save(&item, cx)) as preview::Save
+            }),
             key,
             read: std::rc::Rc::new(move |limit, cx| {
                 let size = item.size;
@@ -212,8 +215,11 @@ fn attach(item: &Item, cx: &mut App) {
                 session.update(cx, |_, cx| cx.emit(AttachFile { name, mime, bytes }));
             }
             None => crate::toast::show(
-                crate::toast::Toast::new(crate::toast::Kind::Error, "Could not attach file")
-                    .description(t("The file could not be loaded. Try again.")),
+                crate::toast::Toast::new(
+                    crate::toast::Kind::Error,
+                    tr!("Could not download {name}", name),
+                )
+                .description(t("The file could not be loaded. Try again.")),
                 cx,
             ),
         });

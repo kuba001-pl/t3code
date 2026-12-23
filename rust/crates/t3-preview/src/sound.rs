@@ -75,6 +75,8 @@ impl Decoder {
 }
 
 pub(crate) struct Sound {
+    bytes: Arc<[u8]>,
+    name: String,
     reader: Box<dyn FormatReader>,
     decoder: Decoder,
     track: u32,
@@ -139,6 +141,8 @@ impl Sound {
             Some(measured(again.as_mut(), id, time_base, start))
         })?;
         let mut sound = Self {
+            bytes: bytes.clone(),
+            name: name.to_owned(),
             reader,
             decoder,
             track: id,
@@ -196,6 +200,12 @@ impl Sound {
     fn seek(&mut self, to: f64) {
         let to = to.clamp(0., self.duration);
         self.rest.clear();
+        // An MP4 reader that came to the end reads nothing more, wherever it is sent.
+        if self.ended
+            && let Some(again) = reader(&self.bytes, &self.name)
+        {
+            self.reader = again;
+        }
         self.ended = false;
         self.at = to;
         let Some(time) = Time::try_from_secs_f64(self.start + to) else {
@@ -291,4 +301,43 @@ pub fn clip(bytes: &'static [u8]) -> Option<Clip> {
         channels: sound.channels as u16,
         samples: sound.rest,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Three seconds whose samples count up, 1000 a second.
+    fn counting() -> Vec<u8> {
+        let mut bytes = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        bytes[4..8].copy_from_slice(&6036_u32.to_le_bytes());
+        bytes.extend(1000_u32.to_le_bytes());
+        bytes.extend(2000_u32.to_le_bytes());
+        bytes.extend(b"\x02\0\x10\0data");
+        bytes.extend(6000_u32.to_le_bytes());
+        bytes.extend((0..3000_i16).flat_map(i16::to_le_bytes));
+        bytes
+    }
+
+    #[test]
+    fn plays_on_from_where_it_was_sent() {
+        let (mut sound, reply, _) = open("a.wav", counting()).expect("a sound");
+        let Reply::Sound { duration, .. } = reply else {
+            panic!("no sound");
+        };
+        assert!((duration - 3.).abs() < 1e-6);
+        let mut piece = |from| {
+            let answer = sound.answer(Request::Samples { from });
+            let Ok((Reply::Samples { at, last }, bytes)) = answer else {
+                panic!("no samples");
+            };
+            let first = i16::from_le_bytes([bytes[0], bytes[1]]);
+            (at, last, first, bytes.len() / 2)
+        };
+        assert_eq!(piece(None), (0., false, 0, 1000));
+        assert_eq!(piece(Some(1.5)), (1.5, false, 1500, 1000));
+        assert_eq!(piece(None), (2.5, true, 2500, 500));
+        assert_eq!(piece(Some(0.25)), (0.25, false, 250, 1000));
+        assert!(open("a.wav", b"RIFF".to_vec()).is_err());
+    }
 }

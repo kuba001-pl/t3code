@@ -4,16 +4,19 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Entity, FontWeight, ImageSource, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img, px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
+    px,
 };
 use serde_json::Value;
 use t3_client::t3_protocol::common::ChatAttachment;
 use t3_client::t3_protocol::thread::TurnItemBody;
+use t3_preview::protocol::Kind;
 
 use crate::attachment_view::{Item, OpenAttachments};
 use crate::attachments::{self, Sent};
 use crate::i18n::t;
 use crate::prefs::dp;
+use crate::preview::audio::{AudioSlot, Place};
 use crate::session::{SessionHandle, ThreadModel};
 use crate::theme::{Theme, radius};
 use crate::ui::{Tipped, icon};
@@ -35,6 +38,7 @@ pub struct SentAttachments {
     images: Vec<Sent>,
     videos: Vec<Sent>,
     files: Vec<File>,
+    sounds: Vec<Sent>,
 }
 
 impl SentAttachments {
@@ -43,12 +47,19 @@ impl SentAttachments {
             images: Vec::new(),
             videos: Vec::new(),
             files: Vec::new(),
+            sounds: Vec::new(),
         };
         for attachment in attachments {
             match attachment {
                 ChatAttachment::Image(fields) => sorted.images.push(fields.into()),
                 ChatAttachment::File(fields) if fields.mime_type.starts_with("video/") => {
                     sorted.videos.push(fields.into());
+                }
+                ChatAttachment::File(fields)
+                    if crate::preview::kind_of(&fields.name, Some(&fields.mime_type))
+                        == Some(Kind::Sound) =>
+                {
+                    sorted.sounds.push(fields.into());
                 }
                 ChatAttachment::File(fields) => sorted.files.push(File {
                     sent: fields.into(),
@@ -69,6 +80,35 @@ impl SentAttachments {
 
     pub fn has_files(&self) -> bool {
         !self.files.is_empty()
+    }
+
+    pub fn has_sounds(&self) -> bool {
+        !self.sounds.is_empty()
+    }
+
+    /// `audioOnly`: the message is nothing but sounds, each its own bubble.
+    pub fn only_sounds(&self, text: &str, context: Option<&Value>) -> bool {
+        self.has_sounds()
+            && !self.has_media()
+            && !self.has_files()
+            && self.stand_alone(text, context)
+    }
+
+    pub fn sounds(&self, place: Place, cx: &App) -> gpui_kit::Div {
+        let chips = self.sounds.iter().filter_map(|sound| {
+            let item = Item::sent(false, sound.clone());
+            let read = item.document(cx)?.read;
+            Some(AudioSlot {
+                id: format!("sound-{}", sound.id).into(),
+                name: sound.name.clone(),
+                place,
+                read,
+                open: Some(std::rc::Rc::new(move |_: &mut Window, cx: &mut App| {
+                    show(vec![item.clone()], 0, cx);
+                })),
+            })
+        });
+        div().flex().flex_col().gap_1().max_w_full().children(chips)
     }
 
     /// Whether the message has no words of its own: nothing, or only references to its files.
@@ -255,10 +295,7 @@ impl SentAttachments {
             .into_any_element()
     }
 
-    fn open(
-        &self,
-        index: usize,
-    ) -> impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut App) + use<> {
+    fn open(&self, index: usize) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + use<> {
         let images = self.images.clone();
         move |_, _, cx| {
             show(

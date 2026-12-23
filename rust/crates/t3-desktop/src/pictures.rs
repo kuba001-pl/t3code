@@ -87,7 +87,7 @@ impl Source {
         self.limited(PICTURE_BYTES, cx)
     }
 
-    fn limited(
+    pub fn limited(
         &self,
         limit: usize,
         cx: &App,

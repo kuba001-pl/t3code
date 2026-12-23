@@ -287,6 +287,7 @@ impl BranchToolbar {
                     .update(cx, |composer, cx| composer.focus(window, cx));
             }),
             cx.observe(&session, |this, _, cx| this.sync(cx)),
+            cx.observe_global::<crate::settings::store::ClientSettings>(|this, cx| this.sync(cx)),
             cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.highlight = (!this.query(cx).is_empty()).then_some(0);
@@ -339,6 +340,7 @@ impl BranchToolbar {
 
     /// Follows the open draft or thread: another one resets the strip and resubscribes.
     fn sync(&mut self, cx: &mut Context<Self>) {
+        self.session.update(cx, Session::follow_balance);
         let session = self.session.read(cx);
         let connected = session.client().is_some();
         let (cwd, thread) = match &session.selection {

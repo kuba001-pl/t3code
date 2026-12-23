@@ -408,31 +408,15 @@ pub fn prepare(source: &str) -> Cow<'_, str> {
     }
     let mut out = String::with_capacity(source.len() + 16);
     let mut rest = source;
-    let mut fence: Option<(char, usize)> = None;
+    let mut fences = crate::callouts::Fences::default();
     while !rest.is_empty() {
         let end = rest.find('\n').map_or(rest.len(), |at| at + 1);
-        let line = &rest[..end];
-        let trimmed = line.trim_start();
-        let mark = trimmed
-            .chars()
-            .next()
-            .filter(|mark| matches!(mark, '`' | '~'));
-        let length = mark.map_or(0, |mark| trimmed.chars().take_while(|c| *c == mark).count());
-        match (fence, mark) {
-            (Some((open, least)), Some(mark))
-                if mark == open && length >= least && trimmed[length..].trim().is_empty() =>
-            {
-                fence = None;
-            }
-            (None, Some(mark)) if length >= 3 => fence = Some((mark, length)),
-            (None, _) => {
-                rest = prose(rest, end, &mut out);
-                continue;
-            }
-            _ => {}
+        if fences.holds(&rest[..end]) {
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else {
+            rest = prose(rest, end, &mut out);
         }
-        out.push_str(line);
-        rest = &rest[end..];
     }
     Cow::Owned(out)
 }

@@ -12,7 +12,7 @@ use gpui_kit::{
 use t3_preview::protocol::{Reply, Request};
 
 use super::worker::{REQUEST_TIME, Worker};
-use super::{hex, loading, no_preview, scroll_key, texture};
+use super::{explained, hex, loading, no_preview, scroll_key, texture};
 use crate::i18n::t;
 use crate::ui::theme;
 
@@ -74,7 +74,7 @@ impl FontView {
                             cx.drop_image(old, None);
                         }
                     }
-                    Ok((Reply::Error { failure }, _)) => this.failed = Some(failure.text()),
+                    Ok((Reply::Error { failure }, _)) => this.failed = Some(explained(&failure)),
                     _ => this.failed = Some(t("The font is damaged or unsupported.").into()),
                 }
                 cx.notify();

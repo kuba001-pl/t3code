@@ -3,15 +3,21 @@
 //! broken or hostile file costs its own preview and never the app.
 
 mod archive;
+pub mod audio;
 mod book;
 pub mod diagram;
 mod document;
 mod font;
 mod notebook;
+mod pages;
 mod pdf;
 mod picture;
+mod player;
 mod sheets;
 mod sqlite;
+mod stretch;
+mod text_layer;
+mod workbook;
 mod worker;
 
 use std::cell::Cell;
@@ -33,7 +39,7 @@ use t3_preview::protocol::{Failure, Kind, Reply, Request};
 use url::Url;
 
 use crate::attachments::size_label;
-use crate::i18n::t;
+use crate::i18n::{known, t};
 use crate::menu;
 use crate::prefs::dp;
 use crate::settings::widgets::{
@@ -76,9 +82,16 @@ pub fn kind_of(name: &str, mime: Option<&str>) -> Option<Kind> {
         "sqlite" | "sqlite3" | "db" => Some(Kind::Sqlite),
         "odt" | "ods" | "odp" | "rtf" => Some(Kind::Document),
         "epub" => Some(Kind::Epub),
+        "docx" | "xlsx" | "pptx" => Some(Kind::Office),
+        "aac" | "flac" | "m4a" | "mp3" | "oga" | "ogg" | "opus" | "wav" => Some(Kind::Sound),
         _ => None,
     };
-    if generic || matches!(named, Some(Kind::Notebook | Kind::Document | Kind::Epub)) {
+    if generic
+        || matches!(
+            named,
+            Some(Kind::Notebook | Kind::Document | Kind::Epub | Kind::Office)
+        )
+    {
         return named;
     }
     match mime.as_str() {
@@ -95,6 +108,12 @@ pub fn kind_of(name: &str, mime: Option<&str>) -> Option<Kind> {
         | "application/x-compressed-tar" => Some(Kind::Archive),
         "application/epub+zip" => Some(Kind::Epub),
         "application/x-ipynb+json" => Some(Kind::Notebook),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        | "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
+            Some(Kind::Office)
+        }
+        mime if mime.starts_with("audio/") && mime != "audio/aiff" => Some(Kind::Sound),
         mime if mime.starts_with("font/") => Some(Kind::Font),
         mime if mime.starts_with("image/") => Some(Kind::Image),
         _ if extension == "otf" => Some(Kind::Font),
@@ -107,28 +126,7 @@ pub fn kind_of(name: &str, mime: Option<&str>) -> Option<Kind> {
 pub fn unsupported(name: &str) -> bool {
     matches!(
         extension(name).as_str(),
-        "mp3"
-            | "wav"
-            | "ogg"
-            | "oga"
-            | "flac"
-            | "aac"
-            | "m4a"
-            | "opus"
-            | "aiff"
-            | "aif"
-            | "weba"
-            | "mp4"
-            | "m4v"
-            | "mov"
-            | "webm"
-            | "mkv"
-            | "avi"
-            | "ogv"
-            | "docx"
-            | "xlsx"
-            | "pptx"
-            | "dmg"
+        "aiff" | "aif" | "weba" | "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "ogv" | "dmg"
     )
 }
 
@@ -203,6 +201,8 @@ pub async fn read_asset(
 enum Body {
     Picture(Entity<picture::PictureView>),
     Pdf(Entity<pdf::PdfView>),
+    Pages(Entity<pages::PagesView>),
+    Workbook(Entity<workbook::WorkbookView>),
     Notebook(Entity<notebook::NotebookView>),
     Archive(Entity<archive::ArchiveView>),
     Sqlite(Entity<sqlite::SqliteView>),
@@ -210,6 +210,7 @@ enum Body {
     Document(Entity<document::DocumentView>),
     Sheets(Entity<sheets::SheetsView>),
     Book(Entity<book::BookView>),
+    Sound(Entity<audio::AudioView>),
 }
 
 enum State {
@@ -278,6 +279,11 @@ impl DocumentPreview {
                 }
             };
             let size = bytes.len() as u64;
+            if kind == Kind::Sound {
+                let sound = player::Sound::open(name, bytes).await;
+                let _ = this.update(cx, |this, cx| this.sounded(sound, cx));
+                return;
+            }
             let answer = worker
                 .ask(Request::Open { kind, name }, bytes, OPEN_TIME)
                 .await;
@@ -291,7 +297,7 @@ impl DocumentPreview {
 
     fn unread(&mut self, error: &ReadError, cx: &mut Context<Self>) {
         let (message, too_large) = match (error, self.source.kind) {
-            (ReadError::TooLarge(_), Kind::Font) => (Failure::FontTooLarge.text(), None),
+            (ReadError::TooLarge(_), Kind::Font) => (explained(&Failure::FontTooLarge), None),
             (ReadError::TooLarge(size), _) => (
                 t("This file is too large to preview.").to_owned(),
                 Some(*size),
@@ -299,6 +305,7 @@ impl DocumentPreview {
             (ReadError::Unavailable, _) if let Some(message) = self.source.unavailable => {
                 (message.to_owned(), None)
             }
+            (ReadError::Unavailable, Kind::Sound) => (t("Unable to load audio.").to_owned(), None),
             (ReadError::Unavailable, Kind::Image) => (t("Unable to load image.").to_owned(), None),
             (ReadError::Unavailable, Kind::Font) => {
                 (t("The font could not be loaded.").to_owned(), None)
@@ -359,6 +366,20 @@ impl DocumentPreview {
                 .detach();
                 Body::Pdf(view)
             }
+            Ok((Reply::Office { slides, pages }, _)) => {
+                let view = cx.new(|cx| pages::PagesView::new(slides, pages, worker, cx));
+                cx.subscribe(&view, |this, _, pdf::Failed(message): &pdf::Failed, cx| {
+                    this.failed(message.clone(), cx);
+                })
+                .detach();
+                Body::Pages(view)
+            }
+            Ok((Reply::Workbook { tabs, grid }, _)) => {
+                let source = self.source.clone();
+                Body::Workbook(
+                    cx.new(|cx| workbook::WorkbookView::new(source, tabs, grid, worker, cx)),
+                )
+            }
             Ok((Reply::Notebook(notebook), _)) => {
                 self.worker = None;
                 Body::Notebook(cx.new(|cx| notebook::NotebookView::new(key, notebook, size, cx)))
@@ -385,10 +406,26 @@ impl DocumentPreview {
             Ok((Reply::Ready, _)) if self.source.kind == Kind::Font => {
                 Body::Font(cx.new(|cx| font::FontView::new(worker, cx)))
             }
-            Ok(_) => return self.failed(Failure::PreviewFailed.text(), cx),
+            Ok(_) => return self.failed(explained(&Failure::PreviewFailed), cx),
             Err(stopped) => return self.failed(stopped_text(stopped, self.source.kind), cx),
         };
         self.state = State::Shown(body);
+        cx.notify();
+    }
+
+    fn sounded(&mut self, sound: Option<(player::Sound, Rc<Worker>)>, cx: &mut Context<Self>) {
+        let unable = t("Unable to load audio.");
+        let Some((sound, worker)) = sound else {
+            return self.failed(unable.into(), cx);
+        };
+        self.worker = None;
+        let save = self.source.save.clone();
+        let view = cx.new(|cx| audio::AudioView::new(sound, worker, save, cx));
+        cx.subscribe(&view, move |this, _, _: &player::Failed, cx| {
+            this.failed(unable.into(), cx);
+        })
+        .detach();
+        self.state = State::Shown(Body::Sound(view));
         cx.notify();
     }
 
@@ -401,7 +438,7 @@ impl DocumentPreview {
         if self.source.kind == Kind::Image && !named && *failure != Failure::ImageTooLarge {
             return t("Unable to load image.").into();
         }
-        failure.text()
+        explained(failure)
     }
 
     fn failed(&mut self, message: String, cx: &mut Context<Self>) {
@@ -501,7 +538,7 @@ impl DocumentPreview {
         }
         let is_document = matches!(
             self.source.kind,
-            Kind::Document | Kind::Notebook | Kind::Epub
+            Kind::Document | Kind::Notebook | Kind::Epub | Kind::Office
         );
         if is_document && too_large.is_none() {
             let detail = tr!(
@@ -551,6 +588,8 @@ impl Render for DocumentPreview {
             State::Shown(body) => match body {
                 Body::Picture(view) => view.clone().into_any_element(),
                 Body::Pdf(view) => view.clone().into_any_element(),
+                Body::Pages(view) => view.clone().into_any_element(),
+                Body::Workbook(view) => view.clone().into_any_element(),
                 Body::Notebook(view) => view.clone().into_any_element(),
                 Body::Archive(view) => view.clone().into_any_element(),
                 Body::Sqlite(view) => view.clone().into_any_element(),
@@ -558,6 +597,7 @@ impl Render for DocumentPreview {
                 Body::Document(view) => view.clone().into_any_element(),
                 Body::Sheets(view) => view.clone().into_any_element(),
                 Body::Book(view) => view.clone().into_any_element(),
+                Body::Sound(view) => view.clone().into_any_element(),
             },
         };
         div()
@@ -572,16 +612,23 @@ impl Render for DocumentPreview {
     }
 }
 
+/// What the web says about a failure, in the reader's language.
+fn explained(failure: &Failure) -> String {
+    let text = failure.text();
+    known(&text).map_or(text, str::to_owned)
+}
+
 fn stopped_text(stopped: Stopped, kind: Kind) -> String {
     match (stopped, kind) {
         (Stopped::Ended, Kind::Image) => t("Unable to load image."),
         (Stopped::Ended, Kind::Pdf) => t("Unable to open PDF."),
         (Stopped::Ended, Kind::Font) => t("The font is damaged or unsupported."),
+        (Stopped::Ended, Kind::Office) => t("Could not render this Office document."),
         (Stopped::Ended, _) => t("Could not preview this file."),
         (Stopped::TooSlow, Kind::Image) => t("This image took too long to decode."),
         (Stopped::TooSlow, Kind::Pdf) => t("This PDF took too long to load. Try again."),
         (Stopped::TooSlow, Kind::Font) => t("The font took too long to load."),
-        (Stopped::TooSlow, Kind::Document | Kind::Notebook | Kind::Epub) => {
+        (Stopped::TooSlow, Kind::Document | Kind::Notebook | Kind::Epub | Kind::Office) => {
             t("This document took too long to preview. Open it in another app.")
         }
         (Stopped::TooSlow, _) => t("This file took too long to preview. Close it and try again."),
@@ -684,6 +731,23 @@ fn notice(text: impl Into<SharedString>, theme: &Theme) -> Div {
         .line_height(dp(16.))
         .text_color(theme.warning_foreground)
         .child(text.into())
+}
+
+/// `FILE_SURFACE_SUBHEADER_CLASS` around what a document holds.
+fn details(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .h(dp(40.))
+        .px_3()
+        .border_b_1()
+        .border_color(border(theme))
+        .bg(theme.background)
+        .text_xs()
+        .line_height(dp(16.))
+        .text_color(theme.muted_foreground)
 }
 
 /// A `FileSurfaceAction` that can be off.

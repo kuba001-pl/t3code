@@ -1057,7 +1057,14 @@ fn render_row(
     });
     let is_working = matches!(drawn, Some(Row::Working { .. }));
     let preparing = (is_working && model.read(cx).prepares_worktree())
-        .then(|| crate::worktree_setup::preparing_label(&theme, window, cx));
+        .then(|| crate::worktree_setup::preparing_label(&theme, window, cx).into_any_element())
+        .or_else(|| {
+            let Some(Row::Working { started_at }) = &drawn else {
+                return None;
+            };
+            let compacts = compacts(model.read(cx).detail.as_ref()?);
+            compacts.then(|| compacting_label(started_at.as_deref(), &theme, window, cx))
+        });
     let chip = is_working
         .then(|| crate::worktree_setup::chip(model, session, &theme, window, cx))
         .flatten();
@@ -1132,11 +1139,12 @@ fn render_row(
                 .and_then(time::parse_iso_ms)
                 .map(|started| time::now_ms() - started);
             let label = match elapsed {
-                _ if preparing.is_some() => preparing.unwrap_or_else(|| StyledText::new("")),
+                _ if preparing.is_some() => preparing.unwrap_or_else(|| div().into_any_element()),
                 Some(elapsed) => {
                     StyledText::new(tr!("Working for {}", _ = time::format_timer(elapsed)))
+                        .into_any_element()
                 }
-                None => StyledText::new(t("Working...")),
+                None => t("Working...").into_any_element(),
             };
             (
                 div()
@@ -1179,6 +1187,7 @@ fn render_row(
         | Row::Live { .. }
         | Row::Thinking { .. }
         | Row::Images { .. }
+        | Row::App(_)
         | Row::Attempt { .. }
         | Row::Subagents { .. } => (
             work.unwrap_or_else(|| div().into_any_element()),
@@ -1206,6 +1215,10 @@ fn render_row(
                 .into_any_element(),
             dp(16.),
         ),
+        Row::Created(item) => (
+            created_thread(&detail.rows[*item].item, session, &theme),
+            dp(16.),
+        ),
         Row::Interrupted(item) => {
             let item = &detail.rows[*item].item;
             let reason = match &item.body {
@@ -1215,14 +1228,19 @@ fn render_row(
                     .map(str::to_owned),
                 _ => None,
             };
+            let line = work_line(
+                "circle-stop",
+                t("Run interrupted").into(),
+                reason,
+                theme.foreground.opacity(0.8),
+                &theme,
+            );
+            let retry = work_log::retryable(item, detail).map(|run| {
+                let button = work_log::row::retry_button(run, session, &theme);
+                div().ml(dp(30.)).pb_1().flex().child(button)
+            });
             (
-                work_line(
-                    "circle-stop",
-                    t("Run interrupted").into(),
-                    reason,
-                    theme.foreground.opacity(0.8),
-                    &theme,
-                ),
+                div().child(line).children(retry).into_any_element(),
                 dp(16.),
             )
         }
@@ -1766,6 +1784,101 @@ fn status_line(
 }
 
 /// What a message row draws as markdown.
+/// Whether the live run compacts its conversation right now.
+fn compacts(detail: &t3_client::store::ThreadDetail) -> bool {
+    detail.activity_run().is_some_and(|run| {
+        let own = detail.rows.iter().rev().map(|row| &row.item);
+        own.take_while(|item| item.base.run_id.as_deref() == Some(run.id.as_str()))
+            .any(|item| {
+                work_log::kind(item) == "compaction"
+                    && work_log::phase(item) == work_log::Phase::Running
+            })
+    })
+}
+
+/// `CompactingLabel`.
+fn compacting_label(
+    started_at: Option<&str>,
+    theme: &Theme,
+    window: &Window,
+    cx: &mut App,
+) -> AnyElement {
+    let label = match started_at.and_then(time::parse_iso_ms) {
+        Some(started) => {
+            let elapsed = time::format_timer(time::now_ms() - started);
+            tr!("Compacting for {}", _ = elapsed)
+        }
+        None => t("Compacting…").to_owned(),
+    };
+    let (label, light) = crate::shine::label(
+        label,
+        (crate::shine::Kind::Line, 18.),
+        theme.muted_foreground,
+        theme.foreground,
+        window,
+        cx,
+    );
+    let ink = light.map_or(theme.muted_foreground, |light| {
+        light.ink(f32::from(dp(6.)), theme.muted_foreground, theme.foreground)
+    });
+    div()
+        .flex()
+        .items_center()
+        .gap(dp(6.))
+        .child(icon("minimize-2", dp(12.), ink))
+        .child(label)
+        .into_any_element()
+}
+
+/// `V2LifecycleRow` with `resourceSummary`: a thread the turn started, under its answer.
+fn created_thread(item: &TurnItem, session: &Entity<Session>, theme: &Theme) -> AnyElement {
+    let title = work_log::text(item, "title").filter(|title| !title.is_empty());
+    let target = work_log::text(item, "targetThreadId").map(ThreadId::from);
+    let session = session.clone();
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_3()
+        .rounded(radius())
+        .border_1()
+        .border_color(theme.border.opacity(0.6))
+        .p_3()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .size(dp(36.))
+                .items_center()
+                .justify_center()
+                .rounded(radius())
+                .bg(theme.muted.opacity(0.6))
+                .child(icon("message-square", dp(16.), theme.secondary_label)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .child(title.unwrap_or(t("Created thread")).to_owned()),
+        )
+        .children(target.map(|target| {
+            crate::settings::widgets::outline_button(
+                ElementId::from(SharedString::from(format!("created-{target}"))),
+                None,
+                t("Open chat"),
+                true,
+                theme,
+            )
+            .on_click(move |_, _, cx| {
+                session.update(cx, |session, cx| session.select_thread(target.clone(), cx));
+            })
+        }))
+        .into_any_element()
+}
+
 struct MessageText {
     id: SharedString,
     entry: String,
@@ -1814,7 +1927,9 @@ fn message_text(ix: usize, model: &ThreadModel, session: &Session) -> Option<Mes
         TurnItemBody::AssistantMessage { text, .. } => Some(MessageText {
             id: item.base.id.clone().into(),
             entry,
-            markdown: crate::math::prepare(text).into_owned().into(),
+            markdown: crate::math::prepare(&crate::callouts::insights(text))
+                .into_owned()
+                .into(),
             sent: false,
         }),
         _ => None,
@@ -1833,6 +1948,14 @@ impl MessageText {
         let (state, message) =
             crate::find::message_text(&id, &self.markdown, &self.entry, 0, painting, window, cx);
         let view = dress(gpui_kit::base::TextView::new(&state), &self.markdown, theme);
+        let view = view
+            .image_source(|url| {
+                crate::pictures::Source::address(url).map_or_else(
+                    || gpui_kit::ImageSource::from(url.clone()),
+                    crate::pictures::image_source,
+                )
+            })
+            .on_link_click(|url, event, _, cx| crate::file_link::follow(url, event, cx));
         let view = if self.sent {
             view.markdown_extensions(crate::code_block::message_extensions())
         } else {
@@ -1909,7 +2032,13 @@ fn user_message(
     let attached = crate::sent_attachments::SentAttachments::new(attachments);
     let inside = guest.is_some();
     let above = !inside && (attached.has_media() || attached.has_files());
-    let bubble = !above || record.is_some() || !attached.stand_alone(text, extra.get("context"));
+    let context = extra.get("context");
+    let only_sounds = !inside && record.is_none() && attached.only_sounds(text, context);
+    let bubble = !only_sounds
+        && (!above
+            || record.is_some()
+            || attached.has_sounds()
+            || !attached.stand_alone(text, context));
     let footer = crate::message_footer::user(item, sent, rewind, session, theme, cx);
     let surface = if inside {
         crate::guest_share::surface(theme)
@@ -1953,6 +2082,9 @@ fn user_message(
                     .max_w(gpui_kit::relative(0.8)),
             )
         })
+        .when(only_sounds, |column| {
+            column.child(attached.sounds(crate::preview::audio::Place::Bubble, cx))
+        })
         .when(bubble, |column| {
             column.child(
                 div()
@@ -1976,6 +2108,10 @@ fn user_message(
                     .line_height(body_line())
                     .text_color(theme.foreground)
                     .when(inside, |bubble| bubble.child(attached.inline(theme)))
+                    .when(attached.has_sounds(), |bubble| {
+                        let place = crate::preview::audio::Place::Message;
+                        bubble.child(attached.sounds(place, cx).mb_2())
+                    })
                     .children(record.map(|record| {
                         crate::reply::card(
                             format!("reply-{}", item.base.id).into(),
@@ -2007,7 +2143,7 @@ pub fn blockquote_style(theme: &Theme) -> StyleRefinement {
 /// `.chat-markdown` block margins: `p, ul, ol, pre, table { margin: 0.65rem 0 }` and
 /// `h1..h6 { margin: 1.25rem 0 0.5rem }`, collapsing. The text view only puts gaps below blocks,
 /// so a heading's 20px top margin becomes the paragraph gap above it plus this.
-const PARAGRAPH_GAP: f32 = 10.4;
+pub const PARAGRAPH_GAP: f32 = 10.4;
 const HEADING_TOP: f32 = 20. - PARAGRAPH_GAP;
 
 /// Whether `text` opens with an ATX heading, whose top margin `.chat-markdown > :first-child`

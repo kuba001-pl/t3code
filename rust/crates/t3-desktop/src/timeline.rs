@@ -70,6 +70,8 @@ pub enum Row {
     /// The pictures the work above it opened, each by the first call that did; `true` while the
     /// call still runs and its file may not be there yet.
     Images(Vec<(usize, bool)>),
+    /// An app a tool of the work above it came with.
+    App(usize),
     /// What a run did before a steer cut it off, folded.
     Attempt {
         key: String,
@@ -87,6 +89,8 @@ pub enum Row {
         item: usize,
         open: bool,
     },
+    /// A thread the turn started, again under its answer.
+    Created(usize),
     /// A pending approval card.
     Approval(usize),
     /// "Run interrupted Stopped by user".
@@ -436,6 +440,43 @@ impl Turn<'_> {
             self.push_live(&work, start, out);
         } else if let Some(terminal) = terminal {
             push_meta(out, start, self.kinds[terminal].0, self.detail);
+            self.push_created(terminal, &folds, start, out);
+        }
+    }
+
+    /// `attachCreatedThreadSummaries`: the threads the turn started, under its answer. Their own
+    /// rows go where they would stand in a closed fold or after the answer.
+    fn push_created(&self, terminal: usize, folds: &[Fold], start: usize, out: &mut Vec<Row>) {
+        let places = self.kinds.iter().enumerate();
+        let created: Vec<(usize, usize)> = places
+            .filter(|(_, (at, _))| work_log::kind(self.item(*at)) == "thread_created")
+            .map(|(place, &(at, _))| (place, at))
+            .collect();
+        if created.is_empty() {
+            return;
+        }
+        let closed = |place: usize| {
+            folds.iter().any(|fold| {
+                let next = folds.iter().map(|of| of.at).find(|&at| at > fold.at);
+                !self.context.expanded.contains(&fold.key)
+                    && place >= fold.at
+                    && next.is_none_or(|next| place < next)
+            })
+        };
+        let goes = |item: usize| {
+            created
+                .iter()
+                .any(|&(place, at)| at == item && (place > terminal || closed(place)))
+        };
+        let own = out.split_off(start);
+        out.extend(own.into_iter().filter(|row| match row {
+            Row::Entry { item, .. } => !goes(*item),
+            _ => true,
+        }));
+        let reply = self.kinds[terminal].0;
+        if let Some(at) = out.iter().rposition(|row| *row == Row::Assistant(reply)) {
+            let rows = created.iter().map(|&(_, at)| Row::Created(at));
+            out.splice(at + 1..at + 1, rows);
         }
     }
 
@@ -519,6 +560,11 @@ impl Turn<'_> {
 
     /// `viewedImagesRows`, under the work of `entries`.
     fn push_images(&self, entries: &[usize], out: &mut Vec<Row>) {
+        let apps = entries.iter().copied();
+        out.extend(
+            apps.filter(|&at| work_log::app_server(self.item(at)).is_some())
+                .map(Row::App),
+        );
         let mut seen: Vec<(String, usize, bool)> = Vec::new();
         for &at in entries {
             let item = self.item(at);
@@ -971,7 +1017,7 @@ fn push_meta(out: &mut Vec<Row>, start: usize, reply: usize, detail: &ThreadDeta
     let after = start + at + 1;
     let trails = |row: &Row| match row {
         Row::Group { .. } | Row::Interrupted(_) => true,
-        Row::Images(_) => false,
+        Row::Images(_) | Row::App(_) => false,
         Row::Entry { item, .. } => {
             let item = &detail.rows[*item].item;
             work_log::tool_like(item) || (work_log::kind(item) == "error" && work_log::failed(item))
@@ -1115,6 +1161,8 @@ fn signature(row: &Row, detail: &ThreadDetail) -> u64 {
         | Row::Event(ix)
         | Row::Approval(ix)
         | Row::Interrupted(ix)
+        | Row::Created(ix)
+        | Row::App(ix)
         | Row::Meta(ix) => item(*ix),
         Row::Group { group, .. }
         | Row::Live { group, .. }

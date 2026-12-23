@@ -32,6 +32,8 @@ pub struct Card {
     detail: Option<String>,
     span: (Option<i64>, Option<i64>),
     thread: Option<ThreadId>,
+    /// The thread of a task that runs on another machine.
+    away: Option<String>,
 }
 
 /// `formatElapsedSeconds`.
@@ -104,7 +106,16 @@ impl Card {
                 .get("childThreadId")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            away: remote.and_then(|remote| remote["threadId"].as_str().map(str::to_owned)),
         }
+    }
+
+    /// Leads to a task on another machine when that is one of ours (`useLinkedThreadOpener`).
+    pub fn reach(mut self, session: &Session) -> Self {
+        self.away = self
+            .away
+            .filter(|thread| self.thread.is_none() && session.shell.threads.contains_key(thread));
+        self
     }
 
     fn elapsed((start, end): (Option<i64>, Option<i64>)) -> Option<String> {
@@ -184,7 +195,8 @@ impl Card {
                     .text_color(theme.muted_foreground)
                     .children(Self::elapsed(self.span)),
             );
-        let Some(thread) = self.thread else {
+        let direct = self.thread.is_none();
+        let Some(thread) = self.thread.or(self.away) else {
             return row.into_any_element();
         };
         let ring = ring(theme);
@@ -203,11 +215,19 @@ impl Card {
             .on_click(move |event: &ClickEvent, _, cx| {
                 let intent = Intent::of(event, cx);
                 opened.update(cx, |session, cx| {
-                    session.open_beside(thread.clone(), intent, cx);
+                    if direct {
+                        session.select_thread(thread.clone().into(), cx);
+                    } else {
+                        session.open_beside(thread.clone(), intent, cx);
+                    }
                 });
             })
             .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
                 middle.update(cx, |session, cx| {
+                    if direct {
+                        session.select_thread(beside.clone().into(), cx);
+                        return;
+                    }
                     session.open_beside(beside.clone(), Intent::Alternate, cx);
                 });
             })

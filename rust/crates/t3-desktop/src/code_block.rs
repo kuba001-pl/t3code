@@ -55,7 +55,7 @@ pub fn message_extensions() -> MarkdownExtensions {
 type Sets = LazyLock<[MarkdownExtensions; 2]>;
 
 fn build(math: bool) -> MarkdownExtensions {
-    let base = MarkdownExtensions::default();
+    let base = crate::chat_images::extend(crate::callouts::extend(MarkdownExtensions::default()));
     let base = if math {
         crate::math::extend(base)
     } else {

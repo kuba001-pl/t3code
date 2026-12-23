@@ -281,7 +281,7 @@ fn load_gauges(sample: &Value, machine: &Machine) -> Vec<Gauge> {
             (Tone::Error, _) | (_, Tone::Plain) => worst,
             _ => tone,
         });
-    let cpus = number("cpuCount").unwrap_or_default() as i64;
+    let cpus = number("cpuCount").unwrap_or_default() as usize;
     let load = number("cpuUtilization").map(|part| percent(part, 1.));
     let mut gauges = vec![Gauge {
         label: t("CPU").into(),
@@ -290,7 +290,7 @@ fn load_gauges(sample: &Value, machine: &Machine) -> Vec<Gauge> {
         tick: None,
         value: load.map_or(t("Unavailable").into(), |load| format!("{load}%")),
         headline: if worst == Tone::Plain {
-            format!("{cpus} CPU{}", if cpus == 1 { "" } else { "s" })
+            crate::i18n::counted(cpus, "{n} CPU", "{n} CPUs")
         } else {
             t("Work waits for a free CPU or for the disk, so agents run slowly.").into()
         },
@@ -552,15 +552,7 @@ pub fn tokens(value: f64) -> String {
 
 /// `toLocaleString`.
 fn grouped(value: f64) -> String {
-    let digits = format!("{}", value.round() as i64);
-    let mut text = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            text.push(',');
-        }
-        text.push(digit);
-    }
-    text
+    crate::locale::number(value.round() as i64)
 }
 
 impl ContextUsage {

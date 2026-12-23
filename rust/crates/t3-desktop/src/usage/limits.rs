@@ -100,11 +100,12 @@ impl Window {
     }
 
     /// `formatResetsIn`: "resets in 2h 5m", with `lead` before the time instead.
-    pub fn resets_in(&self, now: i64, lead: &str) -> Option<String> {
+    pub fn resets_in(&self, now: i64, short: bool) -> Option<String> {
         Some(match self.resets_at()? - now {
             ..=0 => t("resets now").into(),
             1..60_000 => t("Resets momentarily").into(),
-            left => format!("{lead} {}", duration(left)),
+            left if short => format!("↻ {}", duration(left)),
+            left => tr!("in {duration}", duration = duration(left)),
         })
     }
 
@@ -112,7 +113,7 @@ impl Window {
     pub fn resets_text(&self, now: i64) -> Option<String> {
         Some(match self.resets_at()? - now {
             left @ 60_000.. => tr!("resets in {duration}", duration = duration(left)),
-            _ => return self.resets_in(now, ""),
+            _ => return self.resets_in(now, false),
         })
     }
 

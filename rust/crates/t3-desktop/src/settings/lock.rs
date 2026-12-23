@@ -1,9 +1,12 @@
 //! `useSettingsControlLock`: why a machine setting cannot be changed from here, and the inert
 //! control that says so (`SettingsInertControl`).
 
+use std::sync::Arc;
+
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div,
+    AnyElement, App, Div, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce,
+    SharedString, Styled, Window, div,
 };
 use serde_json::Value;
 
@@ -81,17 +84,67 @@ impl SettingsView {
     }
 }
 
-/// `inert` around a part of a page: readable and scrollable, and out of the pointer's reach.
-/// Where the web says so with the look too, it is `dim`.
-pub fn area(content: impl IntoElement, locked: bool, dim: bool) -> Div {
+/// `inert` around a part of a page: readable and scrollable, and out of reach of the pointer and
+/// of Tab. Where the web says so with the look too, it is `dim`.
+pub fn area(id: impl Into<ElementId>, content: impl IntoElement, locked: bool, dim: bool) -> Div {
     div()
         .relative()
         .when(locked && dim, |area| area.opacity(0.5))
-        .child(content)
-        .when(locked, |area| {
-            let cover = div().id("locked").absolute().inset_0();
-            area.child(cover.block_mouse_except_scroll())
+        .map(|area| {
+            if locked {
+                area.child(held(id, content.into_any_element()))
+            } else {
+                area.child(content)
+            }
         })
+}
+
+/// The control as it looks, taking neither the pointer nor the keyboard.
+pub fn held(id: impl Into<ElementId>, content: AnyElement) -> Held {
+    Held {
+        id: id.into(),
+        content,
+    }
+}
+
+#[derive(IntoElement)]
+pub struct Held {
+    id: ElementId,
+    content: AnyElement,
+}
+
+/// More stops than any locked part holds.
+const MOST_STOPS: usize = 500;
+
+impl RenderOnce for Held {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id = ElementId::NamedChild(Arc::new(self.id), "held".into());
+        let inside = window.use_keyed_state(id, cx, |_, cx| cx.focus_handle());
+        let inside = inside.read(cx).clone();
+        if inside.contains_focused(window, cx) {
+            let inside = inside.clone();
+            window.defer(cx, move |window, cx| {
+                // GPUI has no `inert`: a focus that Tab brought in here goes on to what follows.
+                let back = window.modifiers().shift;
+                for _ in 0..MOST_STOPS {
+                    if !inside.contains_focused(window, cx) {
+                        break;
+                    }
+                    if back {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                }
+            });
+        }
+        let cover = div().id("locked").absolute().inset_0();
+        div()
+            .relative()
+            .track_focus(&inside)
+            .child(self.content)
+            .child(cover.block_mouse_except_scroll())
+    }
 }
 
 /// Dims a control and keeps the pointer off it; hovering or focusing it says why.
@@ -104,7 +157,7 @@ pub fn inert(
     let ring = theme.ring;
     div()
         .relative()
-        .child(div().opacity(0.5).child(control))
+        .child(div().opacity(0.5).child(held(id.clone(), control)))
         .child(
             div()
                 .id(id)

@@ -23,7 +23,6 @@ struct Queue {
     /// Where the device is between two of the source's frames.
     between: f64,
     volume: f32,
-    paused: bool,
     /// Everything has been pushed.
     complete: bool,
 }
@@ -46,7 +45,7 @@ impl Shared {
     /// Fills the device's buffer, resampling when it runs at another rate.
     fn render<T: SizedSample + FromSample<f32>>(&self, out: &mut [T], channels: usize, rate: u32) {
         let mut queue = self.queue();
-        if queue.paused || channels == 0 {
+        if channels == 0 {
             return;
         }
         let step = f64::from(self.rate) / f64::from(rate);
@@ -86,7 +85,7 @@ impl Shared {
 pub struct Output {
     shared: Arc<Shared>,
     /// `None` is the null device, whose thread ends with `shared`.
-    device: Option<cpal::Stream>,
+    _device: Option<cpal::Stream>,
 }
 
 impl Output {
@@ -109,10 +108,17 @@ impl Output {
         let device = if null || cfg!(test) {
             play_into_nothing(&shared)?;
             None
+        } else if let Some(stream) = stream(&shared) {
+            Some(stream)
         } else {
-            Some(stream(&shared)?)
+            // Without a device a sound still runs, unheard, as in the browser.
+            play_into_nothing(&shared)?;
+            None
         };
-        Some(Self { shared, device })
+        Some(Self {
+            shared,
+            _device: device,
+        })
     }
 
     pub fn push(&self, samples: &[i16]) {
@@ -131,17 +137,6 @@ impl Output {
         queue.between = 0.;
         queue.complete = false;
         self.shared.played.store(0, Ordering::Relaxed);
-    }
-
-    pub fn set_paused(&self, paused: bool) {
-        self.shared.queue().paused = paused;
-        if let Some(device) = &self.device {
-            let _ = if paused {
-                device.pause()
-            } else {
-                device.play()
-            };
-        }
     }
 
     pub fn set_volume(&self, volume: f32) {

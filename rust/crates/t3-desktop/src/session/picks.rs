@@ -24,6 +24,9 @@ pub struct Picks {
     pub runtime_mode: Option<RuntimeMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+    /// How a new thread's machine was chosen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<super::balance::Placement>,
 }
 
 /// `stickyModelSelection`: the model picked last on this device, in any thread.
@@ -192,12 +195,15 @@ impl Session {
         let model = self.starting_model(project).or_else(|| last_model(cx));
         let default = self.default_workspace(project, None);
         let mut consult = false;
+        let mut base = None;
         edit(draft, cx, |picks| {
             if !picks.explicit {
                 picks.model = model;
             }
             let held = picks.workspace.take().unwrap_or_default();
             consult = !held.explicit && held.worktree_path.is_none();
+            base =
+                (held.chosen.clone()).filter(|_| held.new_worktree && held.worktree_path.is_none());
             picks.workspace = Some(if consult {
                 default
             } else {
@@ -212,6 +218,58 @@ impl Session {
         if consult {
             self.consult_project_file(draft.to_owned(), project.clone(), cx);
         }
+        if let Some(base) = base {
+            self.keep_base(draft.to_owned(), project, base, cx);
+        }
+    }
+
+    /// The branch a new worktree starts from follows the draft to a machine that has it too
+    /// (`readWorktreeBase`).
+    fn keep_base(
+        &self,
+        draft: ThreadId,
+        project: &ProjectId,
+        base: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.project_root(project) else {
+            return;
+        };
+        let server = self.machine_of_project(project).key;
+        let query: String = base.chars().take(256).collect();
+        let input = json!({
+            "cwd": root,
+            "query": query,
+            "includeMatchingRemoteRefs": true,
+            "refresh": true,
+        });
+        let read = self.call_on(server, "vcs.listRefs", input);
+        let project = project.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(page) = read.await else { return };
+            let mut refs = page["refs"].as_array().into_iter().flatten();
+            if !refs.any(|entry| entry["name"] == base.as_str()) {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let home = this.open_draft_home();
+                if !home.is_some_and(|(id, home)| id == draft && home.project == project) {
+                    return;
+                }
+                let kept = edit(&draft, cx, |picks| {
+                    if let Some(workspace) = &mut picks.workspace
+                        && workspace.new_worktree
+                        && workspace.chosen.is_none()
+                    {
+                        workspace.chosen = Some(base);
+                    }
+                });
+                if kept {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// The project's own value of a server setting, and the machine's.

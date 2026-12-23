@@ -529,6 +529,18 @@ impl Workspace {
             },
         )
         .detach();
+        cx.subscribe(
+            &session,
+            |this, _, event: &crate::file_link::OpenFileLink, cx| {
+                this.right_panel.update(cx, |panel, cx| {
+                    panel.open_file(&event.path, false, cx);
+                    panel.files.update(cx, |files, cx| {
+                        files.reveal_line(event.path.clone(), event.line, cx);
+                    });
+                });
+            },
+        )
+        .detach();
         cx.subscribe_in(
             &session,
             window,

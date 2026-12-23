@@ -19,7 +19,7 @@ use super::document::{
 };
 use super::notebook::html_style;
 use super::worker::{REQUEST_TIME, Worker};
-use super::{border, loading, no_preview, picker, scroll_list, stopped_text, tool};
+use super::{border, explained, loading, no_preview, picker, scroll_list, stopped_text, tool};
 use crate::attachments::size_label;
 use crate::i18n::t;
 use crate::prefs::dp;
@@ -116,8 +116,8 @@ impl BookView {
             let answer = worker.ask(request, Arc::default(), REQUEST_TIME).await;
             let page = match answer {
                 Ok((Reply::Chapter(page), _)) => Ok(page),
-                Ok((Reply::Error { failure }, _)) => Err(failure.text()),
-                Ok(_) => Err(t3_preview::protocol::Failure::PreviewFailed.text()),
+                Ok((Reply::Error { failure }, _)) => Err(explained(&failure)),
+                Ok(_) => Err(explained(&t3_preview::protocol::Failure::PreviewFailed)),
                 Err(stopped) => Err(stopped_text(stopped, t3_preview::protocol::Kind::Epub)),
             };
             let mut wanted = Vec::new();

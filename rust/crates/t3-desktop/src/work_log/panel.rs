@@ -12,7 +12,7 @@ use gpui_kit::{
     StyleRefinement, Styled, StyledText, Window, div, px,
 };
 use regex::{Regex, RegexBuilder};
-use serde_json::Value;
+use serde_json::{Value, json};
 use t3_client::t3_protocol::thread::{ProjectedTurnItem, TurnItem, TurnItemBody};
 
 use super::ansi::{self, Span};
@@ -23,6 +23,7 @@ use super::{Action, action, answers, fields, kind, text, trimmed};
 use crate::diff::OpenToolDiff;
 use crate::highlight;
 use crate::i18n::t;
+use crate::pictures::{self, Source};
 use crate::prefs::mono_font;
 use crate::prefs::{code_size, dp};
 use crate::settings::widgets::outline_button;
@@ -69,6 +70,10 @@ enum Part {
     Found(Found),
     Links(Vec<(String, Option<String>, Option<String>)>),
     Answer(String, String),
+    /// Files that came with an answer: their names, and the source of a picture.
+    Attached(Vec<(String, bool, Value)>),
+    /// Pictures a tool gave back, as asset resources.
+    Pictures(Vec<Value>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -192,11 +197,13 @@ pub fn panel(row: &ProjectedTurnItem, fetched: Option<&Fetched>, label: &str, ro
         }
         TurnItemBody::UserInputRequest { .. } if fields(full).contains_key("questionAnswer") => {
             frame = Frame::Answers;
-            parts.extend(
-                answers(full)
-                    .into_iter()
-                    .map(|(question, answer)| Part::Answer(question, answer)),
-            );
+            for (id, question, answer) in answers(full) {
+                parts.push(Part::Answer(question, answer));
+                let files = attached(full, &id);
+                if !files.is_empty() {
+                    parts.push(Part::Attached(files));
+                }
+            }
         }
         TurnItemBody::UserInputRequest { .. } => push_text(&mut parts, body::questions(full)),
         TurnItemBody::ApprovalRequest { .. } => {
@@ -293,11 +300,69 @@ pub fn panel(row: &ProjectedTurnItem, fetched: Option<&Fetched>, label: &str, ro
             _ => {}
         },
     }
+    let pictures = output_pictures(full);
+    if !pictures.is_empty() {
+        parts.push(Part::Pictures(pictures));
+    }
     Panel {
         frame,
         parts,
         follows: body::revision(item) == "live",
     }
+}
+
+/// The files that came with the answer to question `id`.
+fn attached(item: &TurnItem, id: &str) -> Vec<(String, bool, Value)> {
+    let files = fields(item)
+        .get("questionAnswer")
+        .and_then(|answer| answer["attachmentsByQuestionId"][id].as_array());
+    let read = |file: &Value| {
+        let resource = json!({"_tag": "attachment", "attachmentId": file["id"].as_str()?});
+        let name = file["name"].as_str().unwrap_or_default().to_owned();
+        Some((name, file["type"] == "image", resource))
+    };
+    files.into_iter().flatten().filter_map(read).collect()
+}
+
+/// `turnItemOutputImages`: the pictures in a tool's result, which the server serves by index.
+fn output_pictures(item: &TurnItem) -> Vec<Value> {
+    if kind(item) != "dynamic_tool" || super::viewed_image(item).is_some() {
+        return Vec::new();
+    }
+    let output = fields(item).get("output");
+    let blocks = match output {
+        Some(Value::Array(blocks)) => blocks.as_slice(),
+        Some(Value::Object(record)) => match record.get("content") {
+            Some(Value::Array(blocks)) => blocks.as_slice(),
+            _ => output.map_or(&[][..], std::slice::from_ref),
+        },
+        _ => return Vec::new(),
+    };
+    let is_picture = |block: &&Value| {
+        let source = &block["source"];
+        let mime = if source.is_null() {
+            &block["mimeType"]
+        } else {
+            &source["media_type"]
+        };
+        let known = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+        block["type"] == "image"
+            && (source.is_null() || source["type"] == "base64")
+            && mime
+                .as_str()
+                .is_some_and(|mime| known.iter().any(|of| of.eq_ignore_ascii_case(mime)))
+    };
+    let count = blocks.iter().filter(is_picture).take(8).count();
+    (0..count)
+        .map(|index| {
+            json!({
+                "_tag": "tool-output-image",
+                "threadId": item.base.thread_id,
+                "itemId": item.base.id,
+                "index": index,
+            })
+        })
+        .collect()
 }
 
 fn edit(item: &TurnItem, label: &str, root: &str, call: OpenToolDiff, parts: &mut Vec<Part>) {
@@ -1012,6 +1077,47 @@ impl Part {
                     pair.child(div().ml_3().child(answer))
                 })
                 .into_any_element(),
+            Self::Attached(files) => {
+                let theme = theme.clone();
+                let server = place.session.read(cx).key;
+                let mut row = div().flex().flex_wrap().gap_2();
+                for (nth, (name, is_image, resource)) in files.into_iter().enumerate() {
+                    let id = SharedString::from(format!("{id}/file-{nth}"));
+                    let source = Source::asset(server, &resource);
+                    let (shown, label) = (source.clone(), name.clone());
+                    let open = move |cx: &mut App| {
+                        pictures::open(vec![(shown.clone(), label.clone())], &shown, cx);
+                    };
+                    row = row.child(if is_image {
+                        pictures::framed(id, Some(&source), &name, 80., open, &theme, window, cx)
+                    } else {
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(name)
+                            .into_any_element()
+                    });
+                }
+                row.into_any_element()
+            }
+            Self::Pictures(pictures) => {
+                let theme = theme.clone();
+                let server = place.session.read(cx).key;
+                let sources: Vec<(Source, String)> = pictures
+                    .iter()
+                    .map(|of| (Source::asset(server, of), t("Tool output image").to_owned()))
+                    .collect();
+                let mut column = div().flex().flex_col().items_start().gap(dp(6.));
+                for (nth, (source, name)) in sources.iter().enumerate() {
+                    let id = SharedString::from(format!("{id}/picture-{nth}"));
+                    let (all, own) = (sources.clone(), source.clone());
+                    let open = move |cx: &mut App| pictures::open(all.clone(), &own, cx);
+                    let shown =
+                        pictures::framed(id, Some(source), name, 256., open, &theme, window, cx);
+                    column = column.child(shown);
+                }
+                column.into_any_element()
+            }
         }
     }
 }

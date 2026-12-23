@@ -2754,6 +2754,7 @@ impl Render for PrDetail {
                     &input,
                     window,
                     cx,
+                    |thread| self.link_in(thread).is_some(),
                     PrDetail::link_thread,
                     |this, _| this.picker = None,
                 )
