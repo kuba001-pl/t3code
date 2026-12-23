@@ -3171,6 +3171,13 @@ pub fn decide_interrupt(
             return Err(not_interruptible());
         }
         // Stopped before the provider turn started: settle the run here.
+        super::mutations::cancel_unsettled(
+            connection,
+            &[thread_id.to_owned()],
+            &["provider-turn.start", "provider-turn.restart"],
+            &format!("Run {run_id} was interrupted before its provider turn started."),
+            &now,
+        )?;
         let attempt = require(
             connection,
             "orchestration_v2_projection_run_attempts",

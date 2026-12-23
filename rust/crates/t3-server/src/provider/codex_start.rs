@@ -263,17 +263,21 @@ impl Starting {
     }
 
     /// The run ended without a native turn.
-    async fn settle(mut self, events: Vec<Event>) {
+    async fn settle(mut self, mut events: Vec<Event>) {
+        if super::run_settled(self.providers.engine(), &self.started.run_id).await {
+            events.clear();
+        }
         if let Some(thread) = events.last() {
             self.session
                 .goals
                 .remember(&self.native, &self.started.thread_id, &thread.payload);
         }
-        let written = self
-            .providers
-            .engine()
-            .write(events, checkpoint_effects(&self.started))
-            .await;
+        let effects = if events.is_empty() {
+            Vec::new()
+        } else {
+            checkpoint_effects(&self.started)
+        };
+        let written = self.providers.engine().write(events, effects).await;
         if let Err(error) = written {
             eprintln!("codex: failed to record a run that did not start: {error}");
         }

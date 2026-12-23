@@ -515,13 +515,13 @@ async fn start_run(
     run_id: &str,
     will_retry: bool,
 ) -> Result<(), String> {
+    // No thread lock: Stop, rename and delete must not wait for a provider that opens slowly.
     let starts = &orchestrator.providers.starts;
-    let cancelled = starts.begin(run_id, thread_id);
-    let lock = orchestrator.engine.thread_lock(thread_id);
-    let _guard = lock.lock().await;
+    let updates = orchestrator.engine.subscribe();
+    starts.begin(run_id);
     let started = tokio::select! {
         biased;
-        () = cancelled.notified() => {
+        () = abandoned(updates, starts, thread_id, run_id) => {
             Err(StartError::Provider(crate::provider::ProviderError::StartCancelled))
         }
         result = async {
@@ -536,11 +536,12 @@ async fn start_run(
         } => result,
     };
     starts.end(run_id);
-    // A cancelled start leaves the run starting; the interrupt waiting on the lock settles it.
     let error = match started {
         Ok(()) | Err(StartError::Provider(crate::provider::ProviderError::StartCancelled)) => {
             return Ok(());
         }
+        // Stop or delete already settled what this start was for.
+        Err(_) if crate::provider::run_settled(&orchestrator.engine, run_id).await => return Ok(()),
         Err(error) => error,
     };
     let (message, failure) = match error {
@@ -596,6 +597,39 @@ async fn start_run(
         orchestrator.providers.release_failed_start(thread_id).await;
     }
     Ok(())
+}
+
+/// Resolves once a command settled the run or deleted its thread while the start can still be
+/// undone (Node cancels the start's effect in that command's commit).
+async fn abandoned(
+    mut updates: tokio::sync::broadcast::Receiver<Arc<super::engine::Published>>,
+    starts: &crate::provider::start_cancel::Starts,
+    thread_id: &str,
+    run_id: &str,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        let ends = match updates.recv().await {
+            Ok(published) => match &*published {
+                super::engine::Published::Thread { events, .. } => events.iter().any(|stored| {
+                    let event = &stored.event;
+                    (event.kind == "run.updated"
+                        && event.payload["id"] == run_id
+                        && matches!(
+                            str_field(&event.payload, "status"),
+                            Some("interrupted" | "cancelled")
+                        ))
+                        || (event.kind == "thread.deleted" && event.thread_id == thread_id)
+                }),
+                super::engine::Published::Project { .. } => false,
+            },
+            Err(RecvError::Lagged(_)) => false,
+            Err(RecvError::Closed) => return std::future::pending().await,
+        };
+        if ends && starts.cancel(run_id) {
+            return;
+        }
+    }
 }
 
 /// The run is still starting and no provider turn exists for its attempt: the outcome is known.

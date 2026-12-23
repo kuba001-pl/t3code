@@ -137,7 +137,11 @@ pub fn threads(connection: &Connection) -> rusqlite::Result<Vec<String>> {
                WHERE run.run_id = item.run_id AND run.status = 'rolled_back'
              )
          )
-         ORDER BY updated_at ASC, thread_id ASC",
+         -- One batch of events shares a timestamp here, so the later event decides.
+         ORDER BY updated_at ASC,
+           (SELECT MAX(sequence) FROM orchestration_events
+            WHERE aggregate_kind = 'thread' AND stream_id = thread_id) ASC,
+           thread_id ASC",
     )?;
     statement.query_map([], |row| row.get(0))?.collect()
 }

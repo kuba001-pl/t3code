@@ -1289,6 +1289,48 @@ impl Providers {
                 self.recover_turn(&driver, recovery, run_id).await
             }
             result => result,
+        }?;
+        self.stop_disowned_turn(run_id).await;
+        Ok(())
+    }
+
+    /// Stop either saw the provider turn or already settled the run: a turn stored after such a
+    /// Stop is interrupted here.
+    async fn stop_disowned_turn(&self, run_id: &str) {
+        if !run_settled(&self.engine, run_id).await {
+            return;
+        }
+        let id = run_id.to_owned();
+        let turn = self
+            .engine
+            .read(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT turn.provider_turn_id, turn.provider_thread_id,
+                           json_extract(thread.payload_json, '$.providerSessionId')
+                         FROM orchestration_v2_projection_provider_turns turn
+                         JOIN orchestration_v2_projection_provider_threads thread
+                           ON thread.provider_thread_id = turn.provider_thread_id
+                         JOIN orchestration_v2_projection_runs run
+                           ON turn.run_attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
+                         WHERE run.run_id = ?1 AND run.status = 'interrupted'
+                           AND turn.status = 'running'",
+                        [&id],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, Option<String>>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()
+            })
+            .await;
+        if let Ok(Some((turn, thread, Some(session)))) = turn
+            && let Err(error) = self.interrupt(&session, &thread, &turn).await
+        {
+            eprintln!("provider: a turn that started after Stop was not interrupted: {error}");
         }
     }
 
@@ -3728,7 +3770,7 @@ pub(crate) async fn record_failed_start(
     started: &Started,
     message: &str,
 ) -> Result<(), ProviderError> {
-    if engine.stopping.load(Ordering::SeqCst) {
+    if engine.stopping.load(Ordering::SeqCst) || run_settled(engine, &started.run_id).await {
         return Ok(());
     }
     let events = failed_start_terminal_with(engine, started, message).await;

@@ -445,9 +445,7 @@ impl Orchestrator {
                 return Ok(sequence);
             }
             // The run-end start can lag behind a new send; start the queue first.
-            if !self.providers.starts.is_starting(&thread_id) {
-                self.start_next_queued_run(&thread_id).await;
-            }
+            self.start_next_queued_run(&thread_id).await;
             return self.dispatch(command).await;
         }
         if !(server && SERVER_COMMANDS.contains(&kind.as_str())) {
@@ -1268,19 +1266,8 @@ impl Orchestrator {
         {
             self.ensure_launch_worktree(&thread_id).await?;
         }
-        // A start still opening its session gives up the thread lock rather than finishing first.
-        if let Command::RunInterrupt { run_id, .. } = &command {
-            self.providers.starts.cancel(run_id);
-        }
-        // A message is decided on the stored run alone, so it does not wait for a slow start.
-        let passes_start = matches!(command, Command::MessageDispatch(_))
-            && self.providers.starts.is_starting(&thread_id);
         let lock = self.engine.thread_lock(&thread_id);
-        let _guard = if passes_start {
-            None
-        } else {
-            Some(lock.lock().await)
-        };
+        let _guard = lock.lock().await;
         let owned = OwnedCommand {
             command_id: command.command_id().to_owned(),
             command_type: command_type.to_owned(),
