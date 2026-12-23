@@ -107,7 +107,7 @@ pub fn prompt_link(prompt: &str, context: &[(&str, String)]) -> Option<String> {
 }
 
 /// The footer with a link before its time, which shows with it.
-pub fn led_by(link: Option<AnyElement>, footer: gpui_kit::Div) -> gpui_kit::Div {
+pub fn led_by(link: Option<gpui_kit::AnyElement>, footer: gpui_kit::Div) -> gpui_kit::Div {
     let link = link.map(|link| {
         div()
             .opacity(0.)

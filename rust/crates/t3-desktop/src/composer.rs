@@ -1553,6 +1553,7 @@ impl Composer {
             .appearance(false)
             .bordered(false)
             .xsmall()
+            .font_family(crate::prefs::composer_font())
             .text_sm()
             .line_height(BODY_LINE)
     }

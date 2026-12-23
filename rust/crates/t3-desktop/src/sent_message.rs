@@ -199,7 +199,7 @@ pub fn folded(
     };
     let text = after_legacy_prefix(text).unwrap_or(text);
     let line = text.lines().find(|line| !line.trim().is_empty());
-    let summary = crate::chips::with_labels(line.unwrap_or_default().trim()).to_string();
+    let summary = crate::chips::with_labels(line.unwrap_or_default().trim());
     let muted = theme.muted_foreground;
     let toggle = {
         let (model, key) = (model.clone(), key.clone());

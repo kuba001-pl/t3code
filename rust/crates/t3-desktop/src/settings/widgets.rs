@@ -427,7 +427,7 @@ pub fn select_trigger(
         fade(theme.accent, 0.5)
     };
     let edge = theme.ring;
-    let ring = gpui_kit::BoxShadow {
+    let ring = BoxShadow {
         color: fade(edge, 0.24),
         spread_radius: px(3.),
         ..crate::work_log::ring(theme)

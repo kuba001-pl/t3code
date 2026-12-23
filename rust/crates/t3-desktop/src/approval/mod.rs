@@ -381,7 +381,7 @@ impl RenderOnce for Actions {
                     .child(icon("triangle-alert", px(12.), ink))
                     .child(choice.label)
             })
-            .when_some(choice.warning, |button, warning| button.tip(warning))
+            .when_some(choice.warning, crate::ui::Tipped::tip)
             .when(disabled && !approves, |button| button.opacity(0.64))
             .when(!disabled, |button| {
                 button
@@ -427,7 +427,7 @@ impl RenderOnce for Actions {
                         row.child(icon("triangle-alert", px(12.), theme.warning))
                     })
                     .child(menu::Name(choice.label))
-                    .when_some(choice.warning, |row, warning| row.tip(warning))
+                    .when_some(choice.warning, crate::ui::Tipped::tip)
                     .on_click(move |_, _, cx| respond(choice.decision, cx))
             });
             deferred(

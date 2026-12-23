@@ -167,6 +167,8 @@ impl Now {
     }
 }
 
+type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
 /// Everything the thread shows under its last row, or nothing.
 pub struct End<'a> {
     pub detail: &'a ThreadDetail,
@@ -590,7 +592,7 @@ impl End<'_> {
         &self,
         run: &str,
         command: impl Fn(&mut Session, &str, Done, &mut Context<Session>) + 'static,
-    ) -> Box<dyn Fn(&ClickEvent, &mut Window, &mut App)> {
+    ) -> OnClick {
         let (session, model, run) = (self.session.clone(), self.model.clone(), run.to_owned());
         Box::new(move |_, _, cx| {
             if model.read(cx).end.busy.is_some() {

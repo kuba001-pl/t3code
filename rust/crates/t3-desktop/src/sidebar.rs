@@ -930,7 +930,7 @@ impl Sidebar {
             )
             .tip("Unpin thread")
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation()
+                cx.stop_propagation();
             })
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();

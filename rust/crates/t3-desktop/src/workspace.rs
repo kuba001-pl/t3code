@@ -186,7 +186,7 @@ impl Workspace {
                         .update(cx, |composer, cx| composer.is_empty_and_focused(window, cx)))
                 && crate::keybindings::is_bound("thread.stop", "escape", cx);
             if stops {
-                self.session.update(cx, |session, cx| session.interrupt(cx));
+                self.session.update(cx, Session::interrupt);
             }
             if found || stops {
                 cx.stop_propagation();

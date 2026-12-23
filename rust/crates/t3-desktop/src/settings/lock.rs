@@ -65,7 +65,7 @@ impl SettingsView {
         }
         let refusing: Vec<&str> = machines()
             .filter(|machine| machine.grants.deny("settings:write"))
-            .map(|machine| machine.environment_label())
+            .map(crate::session::Machine::environment_label)
             .collect();
         (!refusing.is_empty()).then(|| {
             let names = refusing.join(", ");
