@@ -54,7 +54,9 @@ impl Hit {
 #[derive(Clone)]
 pub struct FindAt {
     pub query: String,
-    pub start: Option<Value>,
+    pub message: Option<String>,
+    /// The text before and after the match (`ThreadSearchNear`).
+    pub near: Option<Value>,
 }
 
 #[derive(Default)]
@@ -100,10 +102,7 @@ impl Palette {
             return;
         }
         // Rows of a query that only grew or shrank stay until the new ones arrive.
-        let (before, now) = (
-            self.messages.query.to_lowercase(),
-            wanted.to_lowercase(),
-        );
+        let (before, now) = (self.messages.query.to_lowercase(), wanted.to_lowercase());
         if !now.starts_with(&before) && !before.starts_with(&now) {
             self.messages = Messages::default();
         }
@@ -116,7 +115,11 @@ impl Palette {
         messages.waiting = machines.len();
         messages.failures = 0;
         messages.settled = false;
-        let delay = if machines.len() > 1 { DEBOUNCE_SEVERAL } else { DEBOUNCE };
+        let delay = if machines.len() > 1 {
+            DEBOUNCE_SEVERAL
+        } else {
+            DEBOUNCE
+        };
         messages.tasks = machines
             .into_iter()
             .map(|machine| {
@@ -194,9 +197,11 @@ impl Palette {
         let several = session.has_several_machines();
         let threads = &session.shell.threads;
         let hits = self.messages.hits.iter().filter_map(|hit| {
-            let thread = threads.get(&hit.thread).filter(|thread| super::searchable(thread))?;
+            let thread = threads
+                .get(&hit.thread)
+                .filter(|thread| super::searchable(thread))?;
             let place = several.then(|| location(session, thread.server).1);
-            Some((hit, thread, project_title(session, thread), place))
+            Some((hit, thread, super::project_title(session, thread), place))
         });
         search::rank_messages(&query, hits, crate::time::now_ms())
     }
@@ -236,16 +241,4 @@ impl Palette {
         phrases.extend(others);
         (phrases.into_iter().map(|(item, _)| item).collect(), count)
     }
-}
-
-pub(super) fn project_title<'a>(
-    session: &'a Session,
-    thread: &t3_client::t3_protocol::shell::ThreadShell,
-) -> Option<&'a str> {
-    let machine = session.machine(thread.server);
-    let mut projects = session.shell.projects.iter();
-    projects
-        .find(|project| project.id == thread.project_id)
-        .filter(|project| !machine.is_scratch_project(project))
-        .map(|project| project.title.as_str())
 }

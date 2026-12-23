@@ -9,7 +9,7 @@ use icu_normalizer::DecomposingNormalizerBorrowed;
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
-use super::messages::{FindAt, Hit};
+use super::messages::{self, FindAt};
 
 const WHOLE_WORD: f64 = 1.;
 const WHOLE_NAME: f64 = 1.5;
@@ -1069,7 +1069,14 @@ pub(super) fn is_phrase(quality: f64) -> bool {
 /// `rankMessageMatches`, without the threads whose title says it better.
 pub(super) fn rank_messages<'a>(
     query: &Query,
-    hits: impl Iterator<Item = (&'a Hit, &'a ThreadShell, Option<&'a str>, Option<String>)>,
+    hits: impl Iterator<
+        Item = (
+            &'a messages::Hit,
+            &'a ThreadShell,
+            Option<&'a str>,
+            Option<String>,
+        ),
+    >,
     now: i64,
 ) -> Vec<ThreadId> {
     let mut ranked: Vec<_> = hits
@@ -1090,14 +1097,19 @@ pub(super) fn rank_messages<'a>(
             Some((tier, picked, score, hit))
         })
         .collect();
-    ranked.sort_by(|(a_tier, a_picked, a_score, a), (b_tier, b_picked, b_score, b)| {
-        (b_tier.cmp(a_tier))
-            .then(b_picked.total_cmp(a_picked))
-            .then(b.quality.total_cmp(&a.quality))
-            .then(b_score.total_cmp(a_score))
-            .then(b.at.cmp(&a.at))
-    });
-    ranked.into_iter().map(|(.., hit)| hit.thread.clone()).collect()
+    ranked.sort_by(
+        |(a_tier, a_picked, a_score, a), (b_tier, b_picked, b_score, b)| {
+            (b_tier.cmp(a_tier))
+                .then(b_picked.total_cmp(a_picked))
+                .then(b.quality.total_cmp(&a.quality))
+                .then(b_score.total_cmp(a_score))
+                .then(b.at.cmp(&a.at))
+        },
+    );
+    ranked
+        .into_iter()
+        .map(|(.., hit)| hit.thread.clone())
+        .collect()
 }
 
 /// `findSearchTokenRanges`: where the words of `typed` are in a message's excerpt.
@@ -1127,7 +1139,7 @@ pub(super) fn snippet_ranges(text: &str, typed: &str) -> Vec<Range<usize>> {
 }
 
 /// `findForMessageMatch`: what find looks for in the thread, and at which message it starts.
-pub(super) fn find_at(hit: &Hit, typed: &str) -> FindAt {
+pub(super) fn find_at(hit: &messages::Hit, typed: &str) -> FindAt {
     /// `NEAR_LENGTH`: the text around the match tells it from the same words earlier on.
     const NEAR: usize = 120;
     let snippet = hit.snippet.as_str();
@@ -1155,19 +1167,12 @@ pub(super) fn find_at(hit: &Hit, typed: &str) -> FindAt {
             Some(field.source(&(at..at + letters.len())))
         })
     });
-    let start = |near: Option<serde_json::Value>| {
-        hit.message.as_ref().map(|message| {
-            let mut start = serde_json::json!({ "entryId": message, "occurrence": 0 });
-            if let Some(near) = near {
-                start["near"] = near;
-            }
-            start
-        })
-    };
+    let message = hit.message.clone();
     let Some(shown) = shown else {
         return FindAt {
             query: words.into_iter().next().unwrap_or_else(|| typed.to_owned()),
-            start: start(None),
+            message,
+            near: None,
         };
     };
     let before: Vec<char> = snippet[..shown.start].chars().rev().take(NEAR).collect();
@@ -1177,7 +1182,8 @@ pub(super) fn find_at(hit: &Hit, typed: &str) -> FindAt {
     });
     FindAt {
         query: snippet[shown].to_owned(),
-        start: start(Some(near)),
+        message,
+        near: Some(near),
     }
 }
 

@@ -23,6 +23,7 @@ use paint::Spot;
 pub use paint::{Painting, Within, card_text, is_selected, message_text};
 use query::Query;
 
+use crate::palette::FindAt;
 use crate::session::{Session, ThreadModel};
 use crate::timeline::Row;
 use crate::ui::{Tipped as _, theme};
@@ -115,6 +116,10 @@ pub struct ThreadFind {
     query: String,
     /// Where the running search starts, and how many matches it steps from there.
     start: Option<Match>,
+    /// The text around the match to start at, which tells it from the same words earlier on.
+    near: Option<Value>,
+    /// The search waits for the thread it was opened with to load.
+    waits: bool,
     offset: i64,
     found: Option<Found>,
     failed: bool,
@@ -133,6 +138,11 @@ pub struct ThreadFind {
 pub struct FindChanged;
 
 impl gpui_kit::EventEmitter<FindChanged> for ThreadFind {}
+
+/// Where `query` is in `text`, as find matches it.
+pub fn hits(query: &str, text: &str) -> Vec<std::ops::Range<usize>> {
+    Query::new(query).hits(text)
+}
 
 /// What the server calls a message (`messageId ?? id`).
 pub fn entry_id(item: &TurnItem) -> &str {
@@ -158,6 +168,8 @@ impl ThreadFind {
             input: None,
             query: String::new(),
             start: None,
+            near: None,
+            waits: false,
             offset: 0,
             found: None,
             failed: false,
@@ -214,6 +226,7 @@ impl ThreadFind {
             });
         } else if !self.query.is_empty() {
             self.start = self.in_view(&self.query, cx);
+            self.near = None;
             self.offset = 0;
             self.ask(Duration::ZERO, true, cx);
         }
@@ -227,6 +240,32 @@ impl ThreadFind {
         cx.notify();
     }
 
+    /// `findForMessageMatch`: opens find on the words a message was found by.
+    pub fn open_at(&mut self, at: &FindAt, window: &mut Window, cx: &mut Context<Self>) {
+        self.close(cx);
+        self.open(window, cx);
+        let Some((input, _)) = &self.input else {
+            return;
+        };
+        input.update(cx, |input, cx| {
+            input.set_value(at.query.clone(), window, cx);
+            input.select_all(window, cx);
+        });
+        self.query = at.query.trim().chars().take(LONGEST).collect();
+        self.start = at.message.clone().map(|entry| Match {
+            entry,
+            occurrence: 0,
+        });
+        self.near.clone_from(&at.near);
+        self.waits = self.model.read(cx).detail.is_none();
+        if self.waits {
+            self.pending = true;
+            cx.notify();
+        } else {
+            self.ask(Duration::ZERO, true, cx);
+        }
+    }
+
     pub fn close(&mut self, cx: &mut Context<Self>) {
         if self.thread.take().is_none() {
             return;
@@ -234,6 +273,8 @@ impl ThreadFind {
         self.input = None;
         self.query.clear();
         self.start = None;
+        self.near = None;
+        self.waits = false;
         self.offset = 0;
         self.found = None;
         self.failed = false;
@@ -252,6 +293,8 @@ impl ThreadFind {
             return;
         }
         self.start = self.in_view(&query, cx);
+        self.near = None;
+        self.waits = false;
         self.query = query;
         self.offset = 0;
         self.found = None;
@@ -283,6 +326,9 @@ impl ThreadFind {
         });
         if let Some(start) = &self.start {
             input["start"] = json!({"entryId": start.entry, "occurrence": start.occurrence});
+            if let Some(near) = &self.near {
+                input["start"]["near"] = near.clone();
+            }
         }
         if self.offset != 0 {
             input["offset"] = json!(self.offset);
@@ -304,6 +350,7 @@ impl ThreadFind {
                     Ok(answer) => {
                         let found = Found::read(&answer);
                         this.start.clone_from(&found.selected);
+                        this.near = None;
                         this.offset = 0;
                         this.found = Some(found);
                         this.show(reveal, cx);
@@ -334,6 +381,11 @@ impl ThreadFind {
         };
         if self.model.read(cx).thread_id.as_ref() != Some(thread) {
             self.close(cx);
+        } else if self.waits {
+            if self.model.read(cx).detail.is_some() {
+                self.waits = false;
+                self.ask(Duration::ZERO, true, cx);
+            }
         } else if !self.pending && !self.query.is_empty() && self.content(cx) != self.cursor {
             self.refresh_soon(cx);
         }

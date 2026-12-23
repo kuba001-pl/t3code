@@ -1093,6 +1093,7 @@ impl Palette {
                     secondary: false,
                     disabled: false,
                     pin,
+                    whole_name: false,
                     act: if prefix == "project" {
                         Act::Project(project.id.clone())
                     } else {
@@ -1889,7 +1890,7 @@ impl Palette {
             return (view_groups, actions_only);
         };
         if self.view != View::Root {
-            let scoped = rank(session, view_groups, &query, |_, _| usize::MAX);
+            let scoped = rank(session, view_groups, &query, |_, _| usize::MAX, |_| false);
             if !scoped.is_empty() {
                 return (scoped, actions_only);
             }
@@ -1988,60 +1989,49 @@ impl Palette {
                     .collect(),
             });
         }
-        let mut groups = rank(session, searchable, &query, |label, threads| match label {
-            "Threads" => THREAD_LIMIT,
-            "Suggestions" => SECONDARY_LIMIT,
-            _ if threads && !actions_only => SECONDARY_LIMIT,
-            _ => usize::MAX,
-        });
         let (messages, phrases) = if actions_only {
             (Vec::new(), 0)
         } else {
             self.message_items(session, now)
         };
-        if messages.is_empty() {
-            return (groups, actions_only);
-        }
+        let is_phrase = |item: &Item| messages[..phrases].iter().any(|row| row.key == item.key);
+        let limit = |label: &str, threads: bool| match label {
+            "Threads" => THREAD_LIMIT,
+            "Suggestions" => SECONDARY_LIMIT,
+            _ if threads && !actions_only => SECONDARY_LIMIT,
+            _ => usize::MAX,
+        };
+        let mut groups = rank(session, searchable, &query, limit, is_phrase);
         // Words written as typed go before all but the rows they name in full.
-        let is_phrase =
-            |item: &Item| messages[..phrases].iter().any(|phrase| phrase.key == item.key);
-        let mut whole = Vec::new();
+        let mut shown = Vec::new();
         if phrases > 0 {
             for group in &mut groups {
                 let items = std::mem::take(&mut group.items);
-                let (named, mut rest): (Vec<_>, Vec<_>) =
-                    items.into_iter().partition(|item| item.whole_name);
-                rest.retain(|item| !is_phrase(item));
+                let (named, rest) = items.into_iter().partition(|item| item.whole_name);
                 group.items = rest;
-                if !named.is_empty() {
-                    whole.push(Group {
-                        label: group.label,
-                        items: named,
-                    });
-                }
+                shown.push(Group {
+                    label: group.label,
+                    items: named,
+                });
             }
-            groups.retain(|group| !group.items.is_empty());
         }
-        let listed: std::collections::HashSet<String> = (whole.iter().chain(&groups))
+        let listed: std::collections::HashSet<String> = (shown.iter().chain(&groups))
             .flat_map(|group| group.items.iter().map(|item| item.key.clone()))
             .collect();
-        let mut messages = messages.into_iter().enumerate();
-        let mut rows = |phrase: bool| {
-            let items: Vec<Item> = (messages.by_ref())
-                .take(if phrase { phrases } else { usize::MAX })
-                .map(|(_, item)| item)
-                .filter(|item| !listed.contains(&item.key))
-                .collect();
-            (!items.is_empty()).then_some(Group {
+        let mut messages = messages;
+        let others = messages.split_off(phrases);
+        let in_messages = |mut items: Vec<Item>| {
+            items.retain(|item| !listed.contains(&item.key));
+            Group {
                 label: "In messages",
                 items,
-            })
+            }
         };
-        let (first, last) = (rows(true), rows(false));
-        whole.extend(first);
-        whole.append(&mut groups);
-        whole.extend(last);
-        (whole, actions_only)
+        shown.push(in_messages(messages));
+        shown.append(&mut groups);
+        shown.push(in_messages(others));
+        shown.retain(|group| !group.items.is_empty());
+        (shown, actions_only)
     }
 
     fn items(&self, cx: &App) -> Vec<Item> {
@@ -2615,12 +2605,22 @@ pub(crate) fn recent_use(thread: &ThreadShell) -> i64 {
     activity.max(opened)
 }
 
+/// The name of a thread's project, unless it is the one for threads without a project.
+fn project_title<'a>(session: &'a Session, thread: &ThreadShell) -> Option<&'a str> {
+    let machine = session.machine(thread.server);
+    (session.shell.projects.iter())
+        .find(|project| project.id == thread.project_id)
+        .filter(|project| !machine.is_scratch_project(project))
+        .map(|project| project.title.as_str())
+}
+
 /// The groups that match, best first, each cut to its limit (`filterCommandPaletteGroups`).
 fn rank(
     session: &Session,
     groups: Vec<Group>,
     query: &Query,
     limit: impl Fn(&str, bool) -> usize,
+    in_messages: impl Fn(&Item) -> bool,
 ) -> Vec<Group> {
     let now = crate::time::now_ms();
     let several = session.has_several_machines();
@@ -2630,16 +2630,12 @@ fn rank(
         .unzip();
     let ranked = search::rank(&items, |item, typos| {
         let found = match &item.detail {
-            Detail::Thread { project, .. } => {
+            Detail::Thread { .. } => {
                 let Act::Thread(id) = &item.act else {
                     return None;
                 };
                 let thread = session.shell.threads.get(id)?;
-                let machine = session.machine(thread.server);
-                let project = (session.shell.projects.iter())
-                    .find(|shell| Some(&shell.id) == project.as_ref())
-                    .filter(|project| !machine.is_scratch_project(project))
-                    .map(|project| project.title.as_str());
+                let project = project_title(session, thread);
                 let place = several.then(|| location(session, thread.server).1);
                 search::score_thread(query, thread, project, place.as_deref(), now, typos)
             }
@@ -2652,12 +2648,16 @@ fn rank(
         .into_iter()
         .map(|group| {
             let label = labels[group.group];
-            let items = group.items.into_iter().take(limit(label, threads_match));
+            let items = (group.items.into_iter())
+                .filter_map(|(mut item, found)| {
+                    item.whole_name = !item.secondary && found.is_whole_name();
+                    (item.whole_name || !in_messages(&item)).then_some((item, found))
+                })
+                .take(limit(label, threads_match));
             Group {
                 label,
                 items: items
                     .map(|(mut item, found)| {
-                        item.whole_name = !item.secondary && found.is_whole_name();
                         if let Detail::Thread { hint, names_pr, .. } = &mut item.detail
                             && let Act::Thread(id) = &item.act
                         {

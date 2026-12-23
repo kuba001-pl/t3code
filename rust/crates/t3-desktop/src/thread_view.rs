@@ -167,6 +167,16 @@ impl ThreadView {
         self.find.update(cx, |find, cx| find.open(window, cx));
     }
 
+    pub fn find_at(
+        &mut self,
+        at: &crate::palette::FindAt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.find
+            .update(cx, |find, cx| find.open_at(at, window, cx));
+    }
+
     fn guest_indicator(&self, cx: &App) -> Option<AnyElement> {
         let Selection::Thread(id) = &self.session.read(cx).selection else {
             return None;
