@@ -36,9 +36,11 @@ pub struct Launch {
 
 /// The server's own variables an instance's Codex does not get.
 pub(super) fn env_remove(instance: &Value) -> Vec<&'static str> {
-    is_managed(instance)
-        .then(|| NOT_MANAGED.to_vec())
-        .unwrap_or_default()
+    if is_managed(instance) {
+        NOT_MANAGED.to_vec()
+    } else {
+        Vec::new()
+    }
 }
 
 /// `resolveCodexLaunchArgs`: the variable wins over the instance's own arguments.

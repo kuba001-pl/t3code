@@ -1451,6 +1451,7 @@ fn phase_event(thread_id: &str, payload: &Value, phase: Option<&str>) -> Event {
 
 /// Spawns the CLI and runs the SDK's `initialize`, reporting the open phase (`launch`, or
 /// `resume` for a recorded session) and `mcp` around MCP registration like the TS adapter.
+#[allow(clippy::too_many_arguments)]
 async fn open_session(
     providers: &Arc<Providers>,
     start: &RunStartContext,

@@ -344,9 +344,8 @@ async fn consume_claude(
         .post(url)
         .json(&json!({"program": "cedar_ember", "grant_id": grant, "request_id": request_id}));
     let sent = with_headers(request, &token, version).send();
-    let response = match tokio::time::timeout(CLAIM_TIMEOUT, sent).await {
-        Ok(Ok(response)) => response,
-        _ => return Err(unsettled(FAILED)),
+    let Ok(Ok(response)) = tokio::time::timeout(CLAIM_TIMEOUT, sent).await else {
+        return Err(unsettled(FAILED));
     };
     match response.status().as_u16() {
         429 => {

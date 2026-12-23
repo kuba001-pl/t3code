@@ -339,7 +339,7 @@ impl Session {
                 || part["synthetic"] != true
                 || part["ignored"] == true
                 || part["text"] != tail.text
-                || part["metadata"][state::COMPACTED_FROM].to_string() != tail.source.to_string()
+                || part["metadata"][state::COMPACTED_FROM] != *tail.source
             {
                 return Ok(None);
             }

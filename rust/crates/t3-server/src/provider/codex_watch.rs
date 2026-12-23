@@ -10,7 +10,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
@@ -56,7 +55,7 @@ fn watched_home(providers: &Arc<Providers>, instance_id: &str) -> Option<PathBuf
     let (driver, entry) = super::setup::instance(providers, instance_id)?;
     let runs = driver == "codex"
         && crate::server_config::instance_enabled(instance_id, Some(&entry))
-        && entry["config"]["setupMode"] != Value::from("managed")
+        && !super::codex_managed::is_managed(&entry)
         && codex_home::blocked(&entry).is_none();
     let layout = runs.then(|| Layout::of(&entry))?;
     Some(layout.effective.unwrap_or(layout.shared))
@@ -112,7 +111,7 @@ async fn watch_home(home: PathBuf, changed: mpsc::UnboundedSender<()>) {
                     return;
                 }
             }
-            std::future::pending().await
+            std::future::pending::<()>().await;
         };
         tokio::select! {
             () = moved => replaced = true,

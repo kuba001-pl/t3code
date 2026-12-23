@@ -947,6 +947,7 @@ pub fn handoff_usage(
 
 /// `handoffContextForThread(...).budget`: the usage the turn starts with, else an estimate of
 /// what the native session already holds.
+#[allow(clippy::too_many_arguments)]
 pub fn delivery_budget(
     connection: &Connection,
     records: &Records,

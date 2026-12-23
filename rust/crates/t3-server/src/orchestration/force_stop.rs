@@ -446,6 +446,18 @@ impl<'a> SubagentEnding<'a> {
     }
 
     fn push(&mut self, kind: &'static str, value: &Value, tag: impl FnOnce(Event) -> Event) {
+        let thread = str_field(value, "threadId").unwrap_or_default().to_owned();
+        self.push_on(&thread, kind, value, tag);
+    }
+
+    /// The same for a record that does not name its thread, as a provider turn.
+    fn push_on(
+        &mut self,
+        thread: &str,
+        kind: &'static str,
+        value: &Value,
+        tag: impl FnOnce(Event) -> Event,
+    ) {
         let id = str_field(value, "id").unwrap_or_default().to_owned();
         if !work_active(value) || !self.written.insert((kind, id)) {
             return;
@@ -459,7 +471,6 @@ impl<'a> SubagentEnding<'a> {
         if ended.get("streaming").is_some() {
             ended["streaming"] = json!(false);
         }
-        let thread = str_field(value, "threadId").unwrap_or_default();
         self.events
             .push(tag(Event::new(thread, kind, self.now, ended)));
     }
@@ -531,7 +542,7 @@ impl<'a> SubagentEnding<'a> {
                 .filter(on_node)
                 .filter(|turn| turn["runAttemptId"].is_null())
             {
-                self.push("provider-turn.updated", turn, tag);
+                self.push_on(thread_id, "provider-turn.updated", turn, tag);
             }
         }
         Ok(())
@@ -1167,4 +1178,37 @@ async fn other_working_threads(
         })
         .await
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A provider turn does not name its thread, so its last event once went to no thread at all.
+    #[test]
+    fn a_dead_childs_open_turn_ends_on_its_thread() {
+        let connection = Connection::open_in_memory().unwrap();
+        let root = json!({"id": "root", "threadId": "child", "status": "running"});
+        let turn =
+            json!({"id": "turn", "nodeId": "root", "runAttemptId": null, "status": "running"});
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE orchestration_v2_projection_nodes (thread_id, run_id, kind, status, payload_json);
+                 CREATE TABLE orchestration_v2_projection_turn_items (thread_id, run_id, status, ordinal, payload_json);
+                 CREATE TABLE orchestration_v2_projection_provider_turns (thread_id, payload_json);
+                 INSERT INTO orchestration_v2_projection_nodes VALUES ('child', NULL, 'root_turn', 'running', '{root}');
+                 INSERT INTO orchestration_v2_projection_provider_turns VALUES ('child', '{turn}');"
+            ))
+            .unwrap();
+        let mut ending = SubagentEnding::new(&connection, "cancelled", "now", &[]);
+        assert!(ending.runless_turns("child", None).is_ok());
+        let ended: Vec<_> = (ending.events.iter())
+            .map(|event| (event.kind, event.thread_id.as_str()))
+            .collect();
+        let expected = [
+            ("node.updated", "child"),
+            ("provider-turn.updated", "child"),
+        ];
+        assert_eq!(ended, expected);
+    }
 }
