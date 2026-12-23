@@ -98,6 +98,8 @@ pub struct AddToMachineDialog {
     picked: BTreeMap<String, u64>,
     busy: bool,
     error: Option<SharedString>,
+    /// Holds the focus until Tab moves it to a control.
+    start: FocusHandle,
     stops: [FocusHandle; 2],
     _subscriptions: [Subscription; 2],
 }
@@ -148,10 +150,11 @@ impl AddToMachineDialog {
             picked: BTreeMap::new(),
             busy: false,
             error: None,
+            start: cx.focus_handle(),
             stops: [cx.focus_handle(), cx.focus_handle()],
             _subscriptions: subscriptions,
         };
-        window.focus(&this.path.focus_handle(cx), cx);
+        window.focus(&this.start, cx);
         this.suggest(window, cx);
         if lists {
             this.list(cx);
@@ -162,7 +165,9 @@ impl AddToMachineDialog {
     fn target(&self, cx: &App) -> Option<ServerKey> {
         let targets = targets(self.session.read(cx), &self.project, cx);
         let picked = self.target.filter(|key| targets.contains(key));
-        picked.or_else(|| targets.first().copied())
+        let session = self.session.read(cx);
+        let label = |key: &ServerKey| session.machine(*key).saved.label.to_lowercase();
+        picked.or_else(|| targets.into_iter().min_by_key(label))
     }
 
     /// Fills in the clone's usual folder on the chosen machine.
@@ -425,9 +430,9 @@ impl AddToMachineDialog {
                 .flex()
                 .items_center()
                 .h(px(24.))
-                .px(px(10.))
+                .px(px(11.))
                 .rounded(px(6.))
-                .text_xs()
+                .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if on {
                     theme.foreground
@@ -570,7 +575,7 @@ impl AddToMachineDialog {
                             .truncate()
                             .font_family(MONO_FONT)
                             .text_xs()
-                            .line_height(px(20.))
+                            .line_height(px(16.))
                             .text_color(theme.foreground)
                             .child(path.clone()),
                     )
@@ -621,7 +626,7 @@ fn stack() -> Div {
 fn label(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .text_sm()
-        .line_height(px(18.))
+        .line_height(px(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .child(text.into())
@@ -656,6 +661,7 @@ impl Render for AddToMachineDialog {
             None => "Folder on the other machine".into(),
         };
         let body = div()
+            .track_focus(&self.start)
             .flex()
             .flex_col()
             .gap_4()
@@ -712,7 +718,11 @@ impl Render for AddToMachineDialog {
                 dialog::submit_button(false, action, !ready, submit, &theme)
                     .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
             );
-        let mut stops = vec![self.path.focus_handle(cx), cancel.clone()];
+        let mut stops = vec![
+            self.start.clone(),
+            self.path.focus_handle(cx),
+            cancel.clone(),
+        ];
         if ready {
             stops.push(submit.clone());
         }
@@ -729,7 +739,13 @@ impl Render for AddToMachineDialog {
             ..Default::default()
         }
         .render(body, footer, &theme, move |_, cx| {
-            let _ = close.update(cx, |_, cx| cx.emit(Dismissed));
+            let _ = close.update(cx, |this, cx| {
+                if std::mem::take(&mut this.targets_open) {
+                    cx.notify();
+                } else {
+                    cx.emit(Dismissed);
+                }
+            });
         })
     }
 }

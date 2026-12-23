@@ -598,6 +598,8 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         if let Some(project) = project {
+            // The shell may not list a project just cloned there yet.
+            self.set_current(server);
             self.move_draft(project, cx);
             return;
         }

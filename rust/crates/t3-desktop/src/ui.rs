@@ -157,6 +157,57 @@ pub fn icon_button(
     }
 }
 
+/// `ProjectPinButton` in a row of the group `row`: a pinned row always shows its pin, another
+/// only while it is highlighted (`active`) or hovered.
+pub fn pin_button(
+    id: impl Into<ElementId>,
+    row: impl Into<SharedString>,
+    name: &str,
+    pinned: bool,
+    active: bool,
+    theme: &Theme,
+    cx: &App,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let verb = if pinned { "Unpin" } else { "Pin" };
+    let shortcut = crate::keybindings::shortcut("thread.pin", "mod+shift+p", cx)
+        .map(|spec| format!(" ({})", crate::keybindings::label(&spec)));
+    let ink = theme.foreground;
+    let accent = theme.accent;
+    let glyph = |name| icon(name, px(14.), theme.muted_foreground);
+    div()
+        .id(id)
+        .group("pin")
+        .relative()
+        .flex()
+        .flex_none()
+        .ml_auto()
+        .size(px(24.))
+        .items_center()
+        .justify_center()
+        .rounded(RADIUS)
+        .when(!pinned && !active, |button| {
+            button
+                .opacity(0.)
+                .group_hover(row, |style| style.opacity(1.))
+        })
+        .hover(move |style| style.bg(accent))
+        .map(|button| {
+            if !pinned {
+                let pin = glyph("pin").group_hover("pin", move |style| style.text_color(ink));
+                return button.child(pin);
+            }
+            let off = glyph("pin-off")
+                .absolute()
+                .inset(px(5.))
+                .opacity(0.)
+                .group_hover("pin", move |style| style.opacity(1.).text_color(ink));
+            button
+                .child(glyph("pin").group_hover("pin", |style| style.opacity(0.)))
+                .child(off)
+        })
+        .tip(format!("{verb} {name}{}", shortcut.unwrap_or_default()))
+}
+
 /// `runtimeModeConfig.ts`: label and icon for a permission mode.
 pub fn runtime_mode_label(
     mode: t3_client::t3_protocol::common::RuntimeMode,

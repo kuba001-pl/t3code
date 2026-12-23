@@ -1354,7 +1354,12 @@ impl Workspace {
                     move |event: &gpui_kit::MouseMoveEvent, phase, window, cx| {
                         if phase == gpui_kit::DispatchPhase::Bubble {
                             moved.update(cx, |this, cx| {
-                                this.drag_sidebar(f32::from(event.position.x), window, cx);
+                                // A press and release within one frame ends before this listens.
+                                if event.pressed_button.is_some() {
+                                    this.drag_sidebar(f32::from(event.position.x), window, cx);
+                                } else {
+                                    this.finish_sidebar_drag(cx);
+                                }
                             });
                         }
                     },

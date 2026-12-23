@@ -2953,70 +2953,6 @@ impl Palette {
         (leading, trailing)
     }
 
-    /// `ProjectPinButton`: a pinned row always shows its pin, another only while highlighted.
-    fn pin_button(
-        &self,
-        item: &Item,
-        pin: &Pin,
-        index: usize,
-        active: bool,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let verb = if pin.pinned { "Unpin" } else { "Pin" };
-        let shortcut = crate::keybindings::shortcut("thread.pin", "mod+shift+p", cx)
-            .map(|spec| format!(" ({})", crate::keybindings::label(&spec)));
-        let ink = theme.foreground;
-        let accent = theme.accent;
-        let glyph = |name| icon(name, px(14.), theme.muted_foreground);
-        let toggle = pin.clone();
-        div()
-            .id(("palette-pin", index))
-            .group("palette-pin")
-            .flex()
-            .flex_none()
-            .ml_auto()
-            .size(px(24.))
-            .items_center()
-            .justify_center()
-            .rounded(RADIUS)
-            .when(!pin.pinned && !active, |button| {
-                button
-                    .opacity(0.)
-                    .group_hover("palette-item", |style| style.opacity(1.))
-            })
-            .hover(move |style| style.bg(accent))
-            .child(if pin.pinned {
-                div()
-                    .relative()
-                    .child(glyph("pin").group_hover("palette-pin", |style| style.opacity(0.)))
-                    .child(
-                        glyph("pin-off")
-                            .absolute()
-                            .inset_0()
-                            .opacity(0.)
-                            .group_hover("palette-pin", move |style| {
-                                style.opacity(1.).text_color(ink)
-                            }),
-                    )
-                    .into_any_element()
-            } else {
-                glyph("pin")
-                    .group_hover("palette-pin", move |style| style.text_color(ink))
-                    .into_any_element()
-            })
-            .tip(format!(
-                "{verb} {}{}",
-                item.title,
-                shortcut.unwrap_or_default()
-            ))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.toggle_pin(&toggle, cx);
-            }))
-            .into_any_element()
-    }
-
     fn row(
         &self,
         item: &Item,
@@ -3300,9 +3236,22 @@ impl Palette {
                 )
             })
             .children(trailing)
-            .children(
-                (item.pin.as_ref()).map(|pin| self.pin_button(item, pin, index, active, theme, cx)),
-            )
+            .children(item.pin.clone().map(|pin| {
+                let id = ("palette-pin", index);
+                crate::ui::pin_button(
+                    id,
+                    "palette-item",
+                    &item.title,
+                    pin.pinned,
+                    active,
+                    theme,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_pin(&pin, cx);
+                }))
+            }))
             .when_some(item.timestamp.clone(), |row, stamp| {
                 row.child(
                     div()

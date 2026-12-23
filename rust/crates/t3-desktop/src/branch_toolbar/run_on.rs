@@ -99,6 +99,12 @@ impl BranchToolbar {
         cx.notify();
     }
 
+    fn toggle_machine_pin(&mut self, key: ServerKey, cx: &mut Context<Self>) {
+        self.session.update(cx, |session, cx| {
+            session.edit_machine(key, cx, |saved| saved.pinned = !saved.pinned);
+        });
+    }
+
     fn pick_machine(&mut self, index: usize, cx: &mut Context<Self>) {
         let choices = self.run_on.open.take().unwrap_or_default();
         cx.notify();
@@ -148,26 +154,12 @@ impl BranchToolbar {
         let muted = theme.muted_foreground;
         let ink = theme.foreground;
         let group = SharedString::from(format!("run-on-{key}"));
-        let pin = div()
-            .id(SharedString::from(format!("run-on-pin-{key}")))
-            .flex()
-            .flex_none()
-            .size(px(20.))
-            .items_center()
-            .justify_center()
-            .rounded(px(4.))
-            .when(!pinned && !highlighted, |pin| pin.opacity(0.))
-            .group_hover(group.clone(), |style| style.opacity(1.))
-            .child(
-                icon(if pinned { "pin-filled" } else { "pin" }, px(12.), muted)
-                    .hover(move |style| style.text_color(ink)),
-            )
-            .tip(if pinned { "Unpin" } else { "Pin" })
+        let name = machine.saved.label.as_str();
+        let id = SharedString::from(format!("run-on-pin-{key}"));
+        let pin = crate::ui::pin_button(id, group.clone(), name, pinned, highlighted, theme, cx)
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.session.update(cx, |session, cx| {
-                    session.edit_machine(key, cx, |saved| saved.pinned = !saved.pinned);
-                });
+                this.toggle_machine_pin(key, cx);
             }));
         div()
             .id(group.clone())
@@ -175,7 +167,7 @@ impl BranchToolbar {
             .flex()
             .items_center()
             .gap(px(6.))
-            .h(px(29.))
+            .h(px(32.))
             .px_2()
             .rounded(px(4.))
             .cursor_pointer()
@@ -225,7 +217,7 @@ impl BranchToolbar {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .h(px(29.))
+                    .h(px(28.))
                     .px_2()
                     .rounded(px(4.))
                     .cursor_pointer()
@@ -239,7 +231,11 @@ impl BranchToolbar {
                         }
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| this.pick_machine(index, cx)))
-                    .child(icon("plus", px(12.), ink))
+                    .child(icon(
+                        "plus",
+                        px(12.),
+                        theme.muted_foreground.opacity(if here { 1. } else { 0.55 }),
+                    ))
                     .child("Add to another machine")
                     .into_any_element(),
             );
@@ -249,6 +245,13 @@ impl BranchToolbar {
             .track_focus(&self.menu_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.on_run_on_key(event, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::PinThread, _, cx| {
+                let choices = this.run_on.open.iter().flatten();
+                let at = this.run_on.highlight.unwrap_or(0);
+                if let Some(key) = choices.map(|(key, _)| *key).nth(at) {
+                    this.toggle_machine_pin(key, cx);
+                }
             }))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if !this.over_trigger {
