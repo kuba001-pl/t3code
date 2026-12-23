@@ -239,6 +239,10 @@ impl ChatHeader {
         let Some(id) = self.crumbs.thread.clone() else {
             return;
         };
+        let machine = self.session.read(cx).machine_of_thread(&id);
+        if machine.grants.deny("orchestration:operate") {
+            return;
+        }
         self.rename_restore = window.focused(cx);
         self.renaming = Rename::start(&self.session, id, Self::save_rename, window, cx);
         cx.notify();

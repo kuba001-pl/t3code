@@ -12,29 +12,29 @@ use std::time::Duration;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Div, ElementId, Entity, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window,
-    deferred, div, px,
+    AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, deferred, div, px,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ProjectId;
+use t3_client::t3_protocol::errors::RpcError;
 use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 
 use gpui_kit::Focusable as _;
 
-use crate::assets::MONO_FONT;
 use crate::diff::view::{addition_foreground, compact_count};
 use crate::issues::{avatar, label_chip, page_button};
 use crate::list_states;
 use crate::menu;
 use crate::pr_detail::render::{amber, emerald};
+use crate::prefs::mono_font;
 use crate::project_groups;
 use crate::saved_views::SavedViewsHost as _;
 use crate::session::{CallFailure, Machine, OpenAddProject, Page, Session};
 use crate::settings::widgets::{field_bg, outline_button};
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
-use crate::ui::{ButtonKind, Tipped, icon, icon_button, popup, theme};
+use crate::ui::{ButtonKind, Tipped, icon, icon_button, theme};
 
 const PAGE_SIZE: u64 = 99;
 /// `PULL_REQUEST_LIST_PROJECT_LIMIT`: more projects than this take another request.
@@ -97,14 +97,16 @@ pub struct PullRequestsView {
     answers: [BTreeMap<SourceKey, Value>; 3],
     /// What the last listing asked.
     asked: Vec<Source>,
-    /// Projects whose host the machine could not read, so another with the repository reads it.
-    unreadable: HashSet<ProjectId>,
+    /// Whether each machine can read a host, and the listing that said so (`PullRequestHostRead`).
+    hosts: HashMap<(ServerKey, String), (bool, u64)>,
+    /// Hosts of projects whose remote names another one, such as an SSH alias.
+    project_hosts: HashMap<ProjectId, String>,
+    listing: u64,
     pending: usize,
     /// "<machine>: <why>" of a request that failed.
     error: Option<String>,
     tasks: Vec<Task<()>>,
     menu: Option<Menu>,
-    menu_focus: FocusHandle,
     over_trigger: bool,
     selected: Option<String>,
     /// The picked pull request's panel, kept while hidden so reopening keeps its place.
@@ -189,12 +191,13 @@ impl PullRequestsView {
             order: "ready",
             answers: Default::default(),
             asked: Vec::new(),
-            unreadable: HashSet::new(),
+            hosts: HashMap::new(),
+            project_hosts: HashMap::new(),
+            listing: 0,
             pending: 0,
             error: None,
             tasks: Vec::new(),
             menu: None,
-            menu_focus: cx.focus_handle(),
             over_trigger: false,
             selected: None,
             detail: None,
@@ -272,7 +275,7 @@ impl PullRequestsView {
                 continue;
             };
             let owner = owners.entry(repository).or_insert(project);
-            if self.unreadable.contains(&owner.id) && !self.unreadable.contains(&project.id) {
+            if self.unreadable(owner) && !self.unreadable(project) {
                 *owner = project;
             }
         }
@@ -326,7 +329,8 @@ impl PullRequestsView {
 
     /// Reads the hosts again, those a machine could not reach before too.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.unreadable.clear();
+        self.hosts.clear();
+        self.project_hosts.clear();
         self.load(cx);
     }
 
@@ -335,6 +339,7 @@ impl PullRequestsView {
         let sources = self.sources(cx);
         self.tasks.clear();
         self.error = None;
+        self.listing += 1;
         for (index, (involvement, _, _)) in GROUPS.iter().enumerate() {
             if !self.wanted(involvement) {
                 self.answers[index].clear();
@@ -351,10 +356,13 @@ impl PullRequestsView {
                         match result {
                             Ok(answer) => {
                                 this.observe(&answer, cx);
-                                this.note_hosts(&answer);
+                                this.note_hosts(source.server, &answer);
                                 this.answers[index].insert(source.key, answer);
                             }
                             Err(error) => {
+                                if let Some(RpcError::Other(failed)) = error.error.as_deref() {
+                                    this.note_hosts(source.server, &failed["listResult"]);
+                                }
                                 let session = this.session.read(cx);
                                 let label = &session.machine(source.server).saved.label;
                                 this.error = Some(format!("{label}: {}", error.message));
@@ -373,20 +381,28 @@ impl PullRequestsView {
         cx.notify();
     }
 
-    /// `rememberPullRequestHosts`: which projects this machine can read.
-    fn note_hosts(&mut self, answer: &Value) {
+    /// `rememberPullRequestHosts`: which hosts this machine can read. One readable answer in a
+    /// listing is enough.
+    fn note_hosts(&mut self, server: ServerKey, answer: &Value) {
         for provider in answer["providers"].as_array().into_iter().flatten() {
+            let host = provider["host"].as_str().unwrap_or_default().to_lowercase();
             for project in provider["projectIds"].as_array().into_iter().flatten() {
-                let Some(project) = project.as_str() else {
-                    continue;
-                };
-                if provider["configured"] == false {
-                    self.unreadable.insert(project.to_owned());
-                } else {
-                    self.unreadable.remove(project);
+                if let Some(project) = project.as_str() {
+                    self.project_hosts.insert(project.to_owned(), host.clone());
                 }
             }
+            let configured = provider["configured"] == true;
+            let held = self.hosts.entry((server, host)).or_default();
+            let readable = configured || (held.1 == self.listing && held.0);
+            *held = (readable, self.listing);
         }
+    }
+
+    fn unreadable(&self, project: &ProjectShell) -> bool {
+        let named = self.project_hosts.get(&project.id).cloned();
+        let host = named.or_else(|| project_groups::change_request_host(project));
+        host.and_then(|host| self.hosts.get(&(project.server, host)))
+            .is_some_and(|(readable, _)| !readable)
     }
 
     fn observe(&self, answer: &Value, cx: &mut Context<Self>) {
@@ -604,7 +620,7 @@ impl PullRequestsView {
                     "host" => Menu::Host,
                     _ => Menu::Filters,
                 };
-                self.toggle_menu(menu, window, cx);
+                self.toggle_menu(menu, cx);
             }
             "search" => self.search.update(cx, |search, cx| {
                 search.set_value(rest.to_owned(), window, cx);
@@ -787,12 +803,9 @@ impl PullRequestsView {
         (total / 2.).min(available - px(360.)).max(px(280.))
     }
 
-    fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.menu = (self.menu != Some(menu)).then_some(menu);
         self.submenus.close();
-        if self.menu.is_some() {
-            window.focus(&self.menu_focus, cx);
-        }
         cx.notify();
     }
 
@@ -826,14 +839,11 @@ impl PullRequestsView {
                 menu::pick_rows("hosts", options, host, false, theme, cx, pick)
             }
         };
-        popup(theme)
+        menu::surface(theme)
             .id("pr-menu")
-            .track_focus(&self.menu_focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.close_menu();
-                    cx.notify();
-                }
+            .on_escape(cx.listener(|this, (), _, cx| {
+                this.close_menu();
+                cx.notify();
             }))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if !this.over_trigger && !this.submenus.pointer_inside() {
@@ -841,8 +851,6 @@ impl PullRequestsView {
                     cx.notify();
                 }
             }))
-            .p_1()
-            .min_w(px(160.))
             .children(rows)
             .into_any_element()
     }
@@ -897,8 +905,8 @@ impl PullRequestsView {
                             this.over_trigger = *hovered;
                             cx.notify();
                         }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.toggle_menu(menu, window, cx);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_menu(menu, cx);
                         })),
                 )
                 .children(open.then(|| {
@@ -1137,7 +1145,7 @@ pub fn row_lines(lines: RowLines, theme: &Theme) -> Div {
                 .child(
                     div()
                         .flex_none()
-                        .font_family(MONO_FONT)
+                        .font_family(mono_font())
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(lines.number),
@@ -1254,7 +1262,7 @@ pub fn diff_stat(additions: u64, deletions: u64, theme: &Theme) -> Option<AnyEle
             .flex()
             .flex_none()
             .gap_1()
-            .font_family(MONO_FONT)
+            .font_family(mono_font())
             .child(
                 div()
                     .text_color(addition_foreground(theme))
@@ -1405,7 +1413,7 @@ impl Render for PullRequestsView {
             .min_w_0()
             .h_full()
             .bg(theme.background)
-            .font_family(crate::assets::UI_FONT)
+            .font_family(crate::prefs::ui_font())
             .child(
                 div()
                     .flex()
@@ -1841,7 +1849,7 @@ impl PullRequestsView {
             "author",
             &self.submenus,
             menu::glyph("user-round", theme.muted_foreground.opacity(0.8)),
-            "Author",
+            menu::Name("Author".into()),
             Some(trailing),
             theme,
             cx,
@@ -1892,7 +1900,7 @@ impl PullRequestsView {
                             row.bg(theme.foreground.opacity(0.08))
                         })
                         .child(menu::glyph("layers", theme.foreground))
-                        .child("Anyone")
+                        .child(menu::Name("Anyone".into()))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.author.take().is_some() {
                                 this.load(cx);
@@ -1909,7 +1917,12 @@ impl PullRequestsView {
                         menu::row(SharedString::from(format!("pr-author-{login}")), theme)
                             .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
                             .child(avatar(&login, 16., theme))
-                            .child(div().flex_1().min_w_0().truncate().child(login.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(menu::Name(login.clone().into())),
+                            )
                             .when(*merged > 0, |row| {
                                 row.child(
                                     div()
@@ -1961,7 +1974,7 @@ impl PullRequestsView {
             "labels",
             &self.submenus,
             menu::glyph("tag", theme.muted_foreground.opacity(0.8)),
-            "Labels",
+            menu::Name("Labels".into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,

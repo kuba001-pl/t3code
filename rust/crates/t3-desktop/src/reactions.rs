@@ -11,7 +11,7 @@ use gpui_kit::{
 use serde_json::Value;
 
 use crate::theme::Theme;
-use crate::ui::{Tipped, icon, popup};
+use crate::ui::{Tipped, icon};
 
 /// `PULL_REQUEST_REACTION_ORDER`.
 pub const ORDER: [&str; 8] = [
@@ -126,7 +126,7 @@ pub fn bar<T: 'static>(
                 });
                 let toggle = toggle.clone();
                 let hover = theme.accent;
-                div()
+                let button = div()
                     .id(ElementId::Name(format!("{id}-pick-{content}").into()))
                     .flex()
                     .items_center()
@@ -142,12 +142,13 @@ pub fn bar<T: 'static>(
                         set_open(this, None, cx);
                         toggle(this, content, !reacted, cx);
                     }))
-                    .child(crate::issues::reaction_emoji(content))
+                    .child(crate::issues::reaction_emoji(content));
+                crate::settings::widgets::tabbed(button, theme)
             });
             deferred(
                 div().absolute().bottom(px(28.)).left_0().child(
                     // `padding="compact"`: py-2 and a 12px inline inset.
-                    popup(theme)
+                    crate::menu::popover(theme)
                         .id(ElementId::Name(format!("{id}-picker").into()))
                         .px_3()
                         .py_2()

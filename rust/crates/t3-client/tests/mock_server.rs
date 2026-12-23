@@ -315,12 +315,6 @@ async fn stream_chunks_are_acked_and_split_frames_joined() {
             sequence: 42
         })))
     ));
-
-    connection.send(exit_success(&id, Value::Null)).await;
-    assert!(
-        shell.next().await.is_none(),
-        "a successful exit ends the stream"
-    );
 }
 
 #[tokio::test]
@@ -439,6 +433,33 @@ async fn reconnects_and_resubscribes_open_streams() {
         Some(Ok(StreamEvent::Item(_)))
     ));
     assert_eq!(second.expect().await["_tag"], "Ack");
+}
+
+/// A server ends the stream of a subscriber that fell behind, and the socket stays.
+#[tokio::test]
+async fn a_subscription_its_server_ended_starts_over() {
+    let mut server = MockServer::start().await;
+    let client = Client::connect(server.options()).await.unwrap();
+    let mut socket = server.accept().await;
+
+    let mut thread = client.subscribe_thread("t1").unwrap();
+    let request = socket.expect().await;
+    socket.send(exit_success(&request["id"], Value::Null)).await;
+    assert!(matches!(
+        thread.next().await,
+        Some(Ok(StreamEvent::Resubscribed))
+    ));
+    let again = socket.expect().await;
+    assert_eq!(again["tag"], request["tag"]);
+    assert_ne!(again["id"], request["id"]);
+
+    // Attaching ends with its terminal.
+    let mut terminal = client
+        .stream::<Value>("terminal.attach", json!({}))
+        .unwrap();
+    let request = socket.expect().await;
+    socket.send(exit_success(&request["id"], Value::Null)).await;
+    assert!(terminal.next().await.is_none());
 }
 
 #[tokio::test]

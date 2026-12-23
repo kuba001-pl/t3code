@@ -28,6 +28,7 @@ use t3_protocol::rpc::CauseReason;
 use t3_protocol::shell::{ShellStreamItem, SubscribeShellInput};
 use t3_protocol::thread::{SubscribeThreadInput, ThreadStreamItem};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant, sleep_until};
 use url::Url;
 
 pub use attempt::{ConnectError, FailureCause, FailureReason, describe, protocol_error};
@@ -186,6 +187,38 @@ enum Op {
     },
 }
 
+#[derive(Clone)]
+struct StreamRequest {
+    method: String,
+    payload: Value,
+    resume: Option<ResumeCursor>,
+    once: bool,
+}
+
+impl StreamRequest {
+    fn open(
+        &self,
+        ops: &mpsc::UnboundedSender<Op>,
+    ) -> Result<(u64, mpsc::UnboundedReceiver<StreamMsg>), CallError> {
+        let id = next_request_id();
+        let (items, rx) = mpsc::unbounded_channel();
+        let request = self.clone();
+        ops.send(Op::Stream {
+            id,
+            method: request.method,
+            payload: request.payload,
+            items,
+            resume: request.resume,
+            once: request.once,
+        })
+        .map_err(|_| CallError::Closed)?;
+        Ok((id, rx))
+    }
+}
+
+/// `STREAM_FAILURE_RETRY_DELAY`: before a subscription its server ended is opened again.
+const RESTART_AFTER: Duration = Duration::from_secs(1);
+
 enum StreamMsg {
     Chunk { values: Vec<Value>, generation: u64 },
     Resubscribed,
@@ -325,23 +358,22 @@ impl Client {
     ) -> Result<Subscription<T>, CallError> {
         let payload =
             serde_json::to_value(payload).map_err(|e| CallError::Decode(e.to_string()))?;
-        let id = next_request_id();
-        let (items, rx) = mpsc::unbounded_channel();
-        self.ops
-            .send(Op::Stream {
-                id,
-                method: method.to_owned(),
-                payload,
-                items,
-                resume,
-                once,
-            })
-            .map_err(|_| CallError::Closed)?;
+        let request = StreamRequest {
+            method: method.to_owned(),
+            payload,
+            resume,
+            once,
+        };
+        let (id, rx) = request.open(&self.ops)?;
+        // Attaching to a terminal or searching has an end; what is subscribed to has none.
+        let lasts = !once && method.to_lowercase().contains("subscribe");
         Ok(Subscription {
             id,
             rx,
             ops: self.ops.clone(),
             buffered: VecDeque::new(),
+            again: lasts.then_some(request),
+            restart: None,
             done: false,
             item: PhantomData,
         })
@@ -469,6 +501,10 @@ pub struct Subscription<T> {
     /// The rest of the chunk being consumed. The next chunk is acked (and so sent by the server)
     /// only once this one is taken, which bounds memory like the TS client's 16-item queue.
     buffered: VecDeque<Value>,
+    /// How to open a subscription again that the server ended, as it does with one that fell
+    /// behind. Otherwise nothing would arrive until the next socket.
+    again: Option<StreamRequest>,
+    restart: Option<Instant>,
     done: bool,
     item: PhantomData<fn() -> T>,
 }
@@ -488,6 +524,19 @@ impl<T: DeserializeOwned> Subscription<T> {
             if self.done {
                 return None;
             }
+            // Kept in `self`: a caller may drop this future and ask again.
+            if let (Some(at), Some(request)) = (self.restart, &self.again) {
+                sleep_until(at).await;
+                self.restart = None;
+                match request.open(&self.ops) {
+                    Ok((id, rx)) => (self.id, self.rx) = (id, rx),
+                    Err(error) => {
+                        self.done = true;
+                        return Some(Err(error));
+                    }
+                }
+                return Some(Ok(StreamEvent::Resubscribed));
+            }
             let Some(message) = self.rx.recv().await else {
                 self.done = true;
                 return Some(Err(CallError::Closed));
@@ -504,6 +553,9 @@ impl<T: DeserializeOwned> Subscription<T> {
                     // Items left from the old socket are superseded by the fresh snapshot.
                     self.buffered.clear();
                     return Some(Ok(StreamEvent::Resubscribed));
+                }
+                StreamMsg::End(Ok(())) if self.again.is_some() => {
+                    self.restart = Some(Instant::now() + RESTART_AFTER);
                 }
                 StreamMsg::End(result) => {
                     self.done = true;

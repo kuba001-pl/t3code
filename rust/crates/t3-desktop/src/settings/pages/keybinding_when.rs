@@ -487,7 +487,6 @@ fn not_toggle(id: SharedString, pressed: bool, theme: &Theme) -> gpui_kit::State
 #[allow(clippy::too_many_arguments)]
 fn select(
     view: &SettingsView,
-    eid: &str,
     id: String,
     value: &str,
     options: Vec<(String, String)>,
@@ -510,6 +509,7 @@ fn select(
     let toggle_id = id.clone();
     let trigger = div()
         .id(SharedString::from(format!("{id}-trigger")))
+        .map(|trigger| widgets::tabbed(trigger, theme))
         .flex()
         .items_center()
         .gap_1()
@@ -562,12 +562,15 @@ fn select(
             widgets::fade(theme.muted_foreground, 0.8),
         ));
     let list = open.then(|| {
-        let eid = eid.to_owned();
         deferred(
             // Kept inside the window, as the web's select positioner does.
             anchored().snap_to_window_with_margin(px(8.)).child(
                 div().pt(px(32.)).child(
-                    crate::ui::popup(theme)
+                    crate::menu::panel(theme)
+                        .on_escape(cx.listener(|this, (): &(), _, cx| {
+                            this.scratch.remove("kb-submenu");
+                            cx.notify();
+                        }))
                         .id(SharedString::from(format!("{id}-list")))
                         .flex()
                         .flex_col()
@@ -576,8 +579,8 @@ fn select(
                         .overflow_y_scroll()
                         .p_1()
                         .children(options.into_iter().map(|(option, label)| {
-                            let on_pick = on_pick.clone();
-                            let eid = eid.clone();
+                            let (on_pick, by_key) = (on_pick.clone(), on_pick.clone());
+                            let picked = option.clone();
                             let selected = option == value;
                             widgets::menu_item(
                                 SharedString::from(format!("{id}-option-{option}")),
@@ -594,10 +597,15 @@ fn select(
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.scratch.remove("kb-submenu");
-                                    let _ = &eid;
                                     on_pick(this, option.clone(), cx);
                                 }),
                             )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.scratch.remove("kb-submenu");
+                                    by_key(this, picked.clone(), cx);
+                                },
+                            ))
                         })),
                 ),
             ),
@@ -697,7 +705,6 @@ fn node_editor(
         let pick_path = path.clone();
         let variable = select(
             view,
-            eid,
             format!("kb-var-{eid}-{key}"),
             &name,
             options,
@@ -777,7 +784,6 @@ fn node_editor(
     let op_path = path.clone();
     let operator_select = select(
         view,
-        eid,
         format!("kb-op-{eid}-{key}"),
         operator,
         vec![("and".into(), "and".into()), ("or".into(), "or".into())],
@@ -944,7 +950,7 @@ fn builder(
         .h(px(30.))
         .px(px(9.))
         .gap_1()
-        .font_family(crate::assets::MONO_FONT)
+        .font_family(crate::prefs::mono_font())
         .text_xs()
         .when(parse_error, |field| {
             field.border_color(widgets::fade(theme.destructive, 0.36))
@@ -1119,6 +1125,7 @@ pub fn control(
     let trigger_id = id.clone();
     let trigger = div()
         .id(SharedString::from(format!("{id}-trigger")))
+        .map(|trigger| widgets::tabbed(trigger, theme))
         .flex()
         .flex_shrink(1.)
         .min_w_0()
@@ -1128,7 +1135,7 @@ pub fn control(
         .px(px(6.))
         .rounded(px(4.))
         .text_size(px(11.))
-        .font_family(crate::assets::MONO_FONT)
+        .font_family(crate::prefs::mono_font())
         .font_weight(FontWeight::MEDIUM)
         .text_color(if when_now.is_empty() {
             theme.muted_foreground
@@ -1165,7 +1172,7 @@ pub fn control(
         deferred(
             anchored().snap_to_window_with_margin(px(8.)).child(
                 div().pt(px(26.)).child(
-                    crate::ui::popup(theme)
+                    crate::menu::popover(theme)
                         .id(SharedString::from(format!("{id}-popover")))
                         .p_4()
                         .on_mouse_down_out(

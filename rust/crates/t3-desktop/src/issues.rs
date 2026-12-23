@@ -20,23 +20,23 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
-    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, deferred, div, px,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window,
+    deferred, div, px,
 };
 use serde_json::{Value, json};
 
-use crate::assets::MONO_FONT;
 use crate::bridge;
 use crate::list_states;
 use crate::menu;
+use crate::prefs::mono_font;
 use crate::project_groups;
 use crate::saved_views::{self, SavedViewsHost as _};
 use crate::session::{CallFailure, Machine, Page, Selection, Session};
 use crate::settings::widgets::{fade, field_bg, ghost_muted_button, shadow_xs};
 use crate::theme::{RADIUS, RADIUS_2XL, TOPBAR_HEIGHT, Theme};
-use crate::ui::{Tipped, host_mark, icon, popup, theme};
+use crate::ui::{Tipped, host_mark, icon, theme};
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 
@@ -146,6 +146,8 @@ pub struct IssuesView {
     search: Entity<InputState>,
     /// The search the list was read with (`useDebouncedValue(q, 300)`).
     query: String,
+    /// The picked issue's machine lets this app only read it.
+    write_denied: bool,
     debounce: Option<Task<()>>,
     /// `status`: open, closed or all.
     state: &'static str,
@@ -179,7 +181,6 @@ pub struct IssuesView {
     /// The machine and tracker host whose next page is being read.
     loading_more: Option<(ServerKey, String)>,
     menu: Option<Menu>,
-    menu_focus: FocusHandle,
     over_trigger: bool,
     selected: Option<IssueRef>,
     panel_open: bool,
@@ -341,6 +342,7 @@ impl IssuesView {
             alone: false,
             search,
             query: String::new(),
+            write_denied: false,
             debounce: None,
             state: "open",
             who: "all",
@@ -364,7 +366,6 @@ impl IssuesView {
             list_tasks: Vec::new(),
             loading_more: None,
             menu: None,
-            menu_focus: cx.focus_handle(),
             over_trigger: false,
             selected: None,
             panel_open: false,
@@ -784,7 +785,8 @@ impl IssuesView {
 
     /// `issueWriteAccess`, for a viewer holding the write scope.
     fn may(&self, detail: &Value, what: &str) -> bool {
-        detail["writable"] != false
+        !self.write_denied
+            && detail["writable"] != false
             && detail["capabilities"][what] == true
             && (what == "reactions" || detail["viewerPermissions"][what] == true)
     }
@@ -942,8 +944,6 @@ impl IssuesView {
                 cx,
             );
         });
-        let handle = self.candidates_query.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
         let mut input = reference.input();
         if let Some(input) = input.as_object_mut() {
             input.remove("key");
@@ -1116,12 +1116,9 @@ impl IssuesView {
         cx.notify();
     }
 
-    fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.menu = (self.menu != Some(menu)).then_some(menu);
         self.submenus.close();
-        if self.menu.is_some() {
-            window.focus(&self.menu_focus, cx);
-        }
         // The pickers' choices are read when the menu opens, not with every listing.
         if self.menu == Some(Menu::Filters) && self.filter_scopes() != self.candidates.scopes {
             self.read_candidates(cx);
@@ -1152,7 +1149,7 @@ impl IssuesView {
                     "host" => Menu::Host,
                     _ => Menu::State,
                 };
-                self.toggle_menu(menu, window, cx);
+                self.toggle_menu(menu, cx);
             }
             "search" => self.search.update(cx, |search, cx| {
                 search.set_value(rest.to_owned(), window, cx);
@@ -1819,8 +1816,8 @@ impl IssuesView {
                             )
                         })
                         .on_hover(cx.listener(move |this, hovered, _, cx| track(this, hovered, cx)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.toggle_menu(menu, window, cx);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_menu(menu, cx);
                         })),
                 )
                 .children(open.then(|| {
@@ -1995,7 +1992,7 @@ impl IssuesView {
                         let (glyph, ink) = state_glyph(&state, theme);
                         let hover = theme.accent;
                         let pick = name.clone();
-                        div()
+                        let row = div()
                             .id(ElementId::Name(format!("state-{name}").into()))
                             .flex()
                             .items_center()
@@ -2011,20 +2008,17 @@ impl IssuesView {
                                 this.set_state(pick.clone(), cx);
                             }))
                             .child(icon(glyph, px(14.), ink))
-                            .child(name)
-                            .into_any_element()
+                            .child(name.clone());
+                        menu::reachable(row, name, hover).into_any_element()
                     })
                     .collect()
             }
         };
-        popup(theme)
+        menu::surface(theme)
             .id("issues-menu")
-            .track_focus(&self.menu_focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.close_menu();
-                    cx.notify();
-                }
+            .on_escape(cx.listener(|this, (), _, cx| {
+                this.close_menu();
+                cx.notify();
             }))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if !this.over_trigger && !this.submenus.pointer_inside() {
@@ -2032,8 +2026,6 @@ impl IssuesView {
                     cx.notify();
                 }
             }))
-            .p_1()
-            .min_w(px(160.))
             .children(body)
             .into_any_element()
     }
@@ -2386,7 +2378,7 @@ impl IssuesView {
                             .child(
                                 div()
                                     .flex_none()
-                                    .font_family(MONO_FONT)
+                                    .font_family(mono_font())
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(key),
@@ -2534,6 +2526,7 @@ impl IssuesView {
             .unwrap_or_default()
             .to_owned();
         let can_set_state = detail["viewerPermissions"]["setState"].as_bool() == Some(true)
+            && !self.write_denied
             && detail["writable"].as_bool() != Some(false)
             && detail["states"]
                 .as_array()
@@ -2577,8 +2570,8 @@ impl IssuesView {
                                 this.over_trigger = *hovered;
                                 cx.notify();
                             }))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_menu(Menu::State, window, cx);
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_menu(Menu::State, cx);
                             }))
                     })
                     .child(icon(glyph, px(14.), ink).mx(px(-2.)))
@@ -2994,6 +2987,7 @@ impl IssuesView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let can_comment = detail["viewerPermissions"]["comment"].as_bool() == Some(true)
+            && !self.write_denied
             && detail["writable"].as_bool() != Some(false);
         if !can_comment {
             return div().into_any_element();
@@ -3117,13 +3111,15 @@ pub(crate) fn link_picker<T: 'static>(
 ) -> AnyElement {
     let theme = &theme(cx).clone();
     let threads = thread_rows(session.read(cx), server, &input.read(cx).value());
+    let field = input.read(cx).focus_handle(cx);
     let rows: Vec<AnyElement> = threads
         .iter()
         .enumerate()
         .map(|(index, (id, title, project))| {
             let id = id.clone();
             let hover = theme.accent;
-            div()
+            let name = title.clone();
+            let row = div()
                 .id(("link-thread", index))
                 .flex()
                 .items_center()
@@ -3132,6 +3128,7 @@ pub(crate) fn link_picker<T: 'static>(
                 .px_2()
                 .rounded(px(6.))
                 .cursor_pointer()
+                .when(index == 0, |row| row.bg(hover))
                 .hover(move |style| style.bg(hover))
                 .on_click(cx.listener(move |this, _, _, cx| on_pick(this, id.clone(), cx)))
                 .child(icon("message-square", px(16.), theme.muted_foreground))
@@ -3150,8 +3147,8 @@ pub(crate) fn link_picker<T: 'static>(
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(project.clone()),
-                )
-                .into_any_element()
+                );
+            menu::reachable(row, name, hover).into_any_element()
         })
         .collect();
     let empty = rows.is_empty();
@@ -3173,19 +3170,18 @@ pub(crate) fn link_picker<T: 'static>(
             }),
         )
         .child(
-            popup(theme)
+            menu::panel(theme)
+                .searched_by(field, true)
+                .on_escape(cx.listener(move |this, (): &(), _, cx| {
+                    on_close(this, cx);
+                    cx.notify();
+                }))
                 .id("issue-link-picker")
                 .w(px(448.))
                 .rounded(RADIUS_2XL)
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" {
-                        on_close(this, cx);
-                        cx.notify();
-                    }
-                }))
                 .child(
                     div()
                         .flex()
@@ -3202,7 +3198,7 @@ pub(crate) fn link_picker<T: 'static>(
                         ),
                 )
                 .child(
-                    div()
+                    menu::List::new("issue-link-list")
                         .px_2()
                         .pb_2()
                         .max_h(px(320.))
@@ -4012,7 +4008,9 @@ impl IssuesView {
                     this.toggle_candidates(picker, window, cx);
                 }))
         } else {
-            let reason: &'static str = if detail["writable"] == false {
+            let reason: &'static str = if self.write_denied {
+                "Writing to this tracker needs the source-control write scope."
+            } else if detail["writable"] == false {
                 "This issue is outside every project's own scope, so it is read-only here."
             } else if picker == Picker::Labels {
                 "Changing labels needs triage access on this tracker."
@@ -4120,15 +4118,14 @@ impl IssuesView {
                 Picker::Assignees => actor(key, theme).flex_1().min_w_0(),
             };
             let pick = key.clone();
-            body.push(
-                menu::row(("issue-candidate", index), theme)
-                    .child(content)
-                    .when(picked, |row| {
-                        row.child(icon("check", px(14.), theme.foreground))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_pick(pick.clone(), cx)))
-                    .into_any_element(),
-            );
+            let row = menu::row(("issue-candidate", index), theme)
+                .when(index == 0 && !query.is_empty(), |row| row.bg(theme.accent))
+                .child(content)
+                .when(picked, |row| {
+                    row.child(icon("check", px(14.), theme.foreground))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_pick(pick.clone(), cx)));
+            body.push(menu::reachable(row, key.clone(), theme.accent).into_any_element());
         }
         if matches!(&self.issue_candidates, Some(Ok(answer)) if answer["truncated"] == true) {
             body.push(
@@ -4142,19 +4139,18 @@ impl IssuesView {
                     .into_any_element(),
             );
         }
-        popup(theme)
+        menu::panel(theme)
+            .searched_by(
+                self.candidates_query.read(cx).focus_handle(cx),
+                !query.is_empty(),
+            )
+            .on_escape(cx.listener(|this, (): &(), _, cx| this.close_candidates(cx)))
             .id("issue-candidates")
             .w(px(288.))
             .p_1()
             .text_sm()
             .line_height(px(20.))
             .text_color(theme.foreground)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.close_candidates(cx);
-                }
-            }))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if !this.over_candidates_trigger {
                     this.close_candidates(cx);
@@ -4167,10 +4163,8 @@ impl IssuesView {
                 theme,
             ))
             .child(
-                div()
-                    .id("issue-candidates-list")
+                menu::List::new("issue-candidates-list")
                     .max_h(px(288.))
-                    .overflow_y_scroll()
                     .children(body),
             )
             .into_any_element()
@@ -4231,7 +4225,7 @@ impl IssuesView {
             "projects",
             &self.submenus,
             menu::glyph("folder-git-2", theme.muted_foreground.opacity(0.8)),
-            "Projects",
+            menu::Name("Projects".into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,
@@ -4323,7 +4317,7 @@ impl IssuesView {
             "labels",
             &self.submenus,
             menu::glyph("tag", theme.muted_foreground.opacity(0.8)),
-            "Labels",
+            menu::Name("Labels".into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,
@@ -4386,7 +4380,7 @@ impl IssuesView {
             "assignee",
             &self.submenus,
             menu::glyph("user", theme.muted_foreground.opacity(0.8)),
-            "Assignee",
+            menu::Name("Assignee".into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,
@@ -4426,7 +4420,7 @@ impl IssuesView {
                             row.bg(theme.foreground.opacity(0.08))
                         })
                         .child(menu::glyph("layers", theme.foreground))
-                        .child("Anyone")
+                        .child(menu::Name("Anyone".into()))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.assignee.take().is_some() {
                                 this.load(cx);
@@ -4547,6 +4541,7 @@ pub fn tracker_name(kind: &str) -> String {
 
 impl Render for IssuesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.write_denied = self.machine(cx).grants.deny("source-control:write");
         let theme = theme(cx).clone();
         let now = crate::time::now();
         let panel = self.panel_open && self.selected.is_some();
@@ -4628,7 +4623,7 @@ impl Render for IssuesView {
             .relative()
             .flex()
             .size_full()
-            .font_family(crate::assets::UI_FONT)
+            .font_family(crate::prefs::ui_font())
             .child(list)
             .when(panel, |page| {
                 page.child(self.panel(width, &theme, now, window, cx))

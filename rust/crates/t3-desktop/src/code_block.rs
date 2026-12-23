@@ -14,10 +14,11 @@ use gpui_kit::component::text::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, ElementId, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, div, px, rgb,
+    ScrollHandle, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, div,
+    px, rgb,
 };
 
-use crate::assets::MONO_FONT;
+use crate::prefs::mono_font;
 use crate::theme::{RADIUS, Theme};
 use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
@@ -29,6 +30,8 @@ const COPIED_FOR: Duration = Duration::from_millis(1200);
 struct Code {
     lang: SharedString,
     code: SharedString,
+    /// The fence has its end; until then the block is still being written.
+    closed: bool,
 }
 
 /// The chat markdown extensions: fenced code becomes a [`Code`] card. Built once: a new set
@@ -58,6 +61,9 @@ fn build() -> MarkdownExtensions {
                     Code {
                         lang: lang.into(),
                         code: code.value.clone().into(),
+                        closed: code.position.as_ref().is_some_and(|at| {
+                            at.end.line > at.start.line + code.value.lines().count()
+                        }),
                     },
                 )
                 .text(code.value.clone()),
@@ -107,9 +113,10 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
         hasher.finish()
     };
     let id = move |part: &str| ElementId::Name(format!("code-{key:x}-{part}").into());
-    // `settings.wordWrap` defaults on; the toggle overrides it for this block.
-    let wrapped = window.use_keyed_state(id("wrap"), cx, |_, _| true);
+    let wrapped = window.use_keyed_state(id("wrap"), cx, |_, cx| crate::files::view::word_wrap(cx));
     let copied = window.use_keyed_state(id("copied"), cx, |_, _| false);
+    let sideways = window.use_keyed_state(id("sideways"), cx, |_, _| ScrollHandle::default());
+    let sideways = sideways.read(cx).clone();
     let is_wrapped = *wrapped.read(cx);
     let is_copied = *copied.read(cx);
 
@@ -117,8 +124,8 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
     let title = if file_icon == "pierre-default" {
         // No specific icon: the language itself, in mono `text-2xs`.
         div()
-            .font_family(MONO_FONT)
-            .text_size(px(10.))
+            .font_family(mono_font())
+            .text_size(px(11.))
             .truncate()
             .child(data.lang.clone())
             .into_any_element()
@@ -196,6 +203,50 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
         }
     });
 
+    let drawable = &*data.lang == "mermaid" && data.closed && !data.code.trim().is_empty();
+    let source = window.use_keyed_state(id("source"), cx, |_, _| false);
+    // Find opens the code a match is in.
+    if drawable && !*source.read(cx) && crate::find::is_selected(node.source_range()) {
+        source.update(cx, |source, _| *source = true);
+    }
+    let shows_source = *source.read(cx);
+    let view_button = drawable.then(|| {
+        let (glyph, label) = if shows_source {
+            ("workflow", "Show diagram")
+        } else {
+            ("code", "Show code")
+        };
+        button("view-button", glyph, false, &theme)
+            .tip(label)
+            .on_click(move |_, _, cx| {
+                source.update(cx, |source, cx| {
+                    *source = !*source;
+                    cx.notify();
+                });
+            })
+    });
+    if drawable && !shows_source {
+        let diagram = window.use_keyed_state(id("diagram"), cx, |_, cx| {
+            crate::preview::diagram::DiagramView::new(data.code.clone(), cx)
+        });
+        return div()
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(2.))
+                    .pt(px(6.))
+                    .pr(px(6.))
+                    .children(view_button)
+                    .child(copy_button),
+            )
+            .child(diagram)
+            .into_any_element();
+    }
+
     // The code: a nested text view whose code block is bare (the card draws the surface).
     let longest_ticks = data
         .code
@@ -215,12 +266,20 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
         .py(px(12.8))
         .text_size(px(13.))
         .line_height(px(17.875))
-        .font_family(MONO_FONT);
+        .font_family(mono_font());
     code_style.border_widths.top = Some(px(0.).into());
     code_style.border_widths.bottom = Some(px(0.).into());
     code_style.border_widths.left = Some(px(0.).into());
     code_style.border_widths.right = Some(px(0.).into());
-    let code = TextView::markdown(id("text"), source)
+    let text = crate::find::card_text(
+        &format!("code-{key:x}"),
+        &source,
+        node.source_range(),
+        &sideways,
+        window,
+        cx,
+    );
+    let code = TextView::new(&text)
         .style(TextViewStyle::default().code_block(code_style))
         // An (empty) action slot keeps the nested block from drawing its own language label.
         .code_block_actions(|_, _, _| div())
@@ -232,6 +291,7 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
         div()
             .id(id("scroll"))
             .overflow_x_scroll()
+            .track_scroll(&sideways)
             .child(code)
             .into_any_element()
     };
@@ -260,6 +320,7 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
                         .items_center()
                         .gap(px(2.))
                         .child(wrap_button)
+                        .children(view_button)
                         .child(copy_button),
                 ),
         )
@@ -268,7 +329,7 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
 }
 
 /// `--secondary`: white 3% on dark, zinc-50 on light.
-fn secondary(theme: &Theme) -> gpui_kit::Hsla {
+pub fn secondary(theme: &Theme) -> gpui_kit::Hsla {
     if theme.is_dark() {
         gpui_kit::white().opacity(0.03)
     } else {

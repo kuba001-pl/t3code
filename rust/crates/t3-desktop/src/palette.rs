@@ -4,6 +4,7 @@
 //! options.
 
 mod finder;
+mod messages;
 mod search;
 
 use std::collections::HashMap;
@@ -32,6 +33,7 @@ use crate::settings::ThemeCard;
 use crate::theme::{Appearance, AppearanceMode, RADIUS, RADIUS_2XL, Theme};
 use crate::thread_menu::{self, ThreadAct};
 use crate::ui::{Tipped as _, icon, provider_icon, theme};
+pub use messages::FindAt;
 use search::Query;
 
 /// `RECENT_THREAD_LIMIT`.
@@ -94,10 +96,13 @@ struct Found {
 
 #[derive(Clone)]
 enum Act {
+    Find,
     NewThread(ProjectId),
     Open(View),
     CopyReference,
     Thread(ThreadId),
+    /// A thread whose message matches: find opens on the word.
+    Message(ThreadId, FindAt),
     Project(ProjectId),
     Appearance(AppearanceMode),
     /// A theme, by its place in `Palette::themes`.
@@ -226,6 +231,8 @@ struct Item {
     /// Shown at 64% and skipped by the highlight (`DisabledCommandPaletteResultRow`).
     disabled: bool,
     pin: Option<Pin>,
+    /// The search names it in full.
+    whole_name: bool,
     act: Act,
 }
 
@@ -239,6 +246,8 @@ pub enum PaletteEvent {
     Close {
         focus_composer: bool,
     },
+    /// Close, then find these words in the thread just opened.
+    FindInThread(FindAt),
     /// Close, then open settings on this path.
     OpenSettings(&'static str),
     /// Close, then open this tab of the right panel.
@@ -286,6 +295,7 @@ pub struct Palette {
     hosts: Option<(ServerKey, Value)>,
     source: Option<Source>,
     found: Option<Found>,
+    messages: messages::Messages,
     highlight: Option<String>,
     /// Typing or opening a submenu drops the row highlight until an arrow key brings it back
     /// (`clearTypedHighlight`); Enter still runs the first row.
@@ -329,6 +339,7 @@ impl Palette {
                             this.back(window, cx);
                         }
                         this.ensure_listing(cx);
+                        this.search_messages(cx);
                         if this.finding() {
                             this.finder_typed(cx);
                         }
@@ -361,6 +372,7 @@ impl Palette {
             hosts: None,
             source: None,
             found: None,
+            messages: messages::Messages::default(),
             highlight: None,
             highlight_cleared: false,
             scroll: ScrollHandle::new(),
@@ -566,10 +578,23 @@ impl Palette {
             .is_some_and(|at| items[at].key.starts_with("browse:"))
     }
 
+    /// `browseSubmitLabel`: why this app may not add a project on the machine.
+    fn refusal(&self, cx: &App) -> Option<&'static str> {
+        let session = self.session.read(cx);
+        let grants = &session.machine(self.adding_on(session)).grants;
+        let operate = grants.deny("orchestration:operate");
+        if self.found.is_some() && (operate || grants.deny("source-control:write")) {
+            return Some(
+                "This connection needs permission to write source control and add projects.",
+            );
+        }
+        operate.then_some("This connection cannot add projects.")
+    }
+
     /// `submitBrowseFolder`: adds the typed folder (absolute, via the listing).
     fn submit_browse(&mut self, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        if query.trim().is_empty() {
+        if query.trim().is_empty() || self.refusal(cx).is_some() {
             return;
         }
         let listed = self
@@ -799,7 +824,7 @@ impl Palette {
     /// `submitNewProject`.
     fn submit_new_project(&mut self, cx: &mut Context<Self>) {
         let name = self.query(cx).trim().to_owned();
-        if name.is_empty() || self.creating {
+        if name.is_empty() || self.creating || self.refusal(cx).is_some() {
             return;
         }
         self.creating = true;
@@ -934,6 +959,7 @@ impl Palette {
         self.highlight = None;
         self.highlight_cleared = true;
         self.ensure_listing(cx);
+        self.search_messages(cx);
         cx.notify();
     }
 
@@ -1081,6 +1107,7 @@ impl Palette {
                     secondary: false,
                     disabled: false,
                     pin,
+                    whole_name: false,
                     act: if prefix == "project" {
                         Act::Project(project.id.clone())
                     } else {
@@ -1187,6 +1214,7 @@ impl Palette {
                 secondary: false,
                 disabled: false,
                 pin: None,
+                whole_name: false,
                 act: Act::Appearance(mode),
             })
             .collect()
@@ -1228,6 +1256,7 @@ impl Palette {
                     secondary: false,
                     disabled: false,
                     pin: None,
+                    whole_name: false,
                     act: Act::NewThread(project.id.clone()),
                 });
             }
@@ -1253,6 +1282,7 @@ impl Palette {
                 secondary: false,
                 disabled: false,
                 pin: None,
+                whole_name: false,
                 act: Act::Open(View::NewThreadIn),
             });
         }
@@ -1275,7 +1305,7 @@ impl Palette {
                 crate::keybindings::shortcut("chat.newWithoutProject", "mod+alt+n", cx);
             items.push(scratch);
         }
-        if session.supports("triage") {
+        if session.supports("triage") && !session.grants.deny("orchestration:operate") {
             items.push(plain_item(
                 "action:triage",
                 "bug",
@@ -1306,6 +1336,19 @@ impl Palette {
                 None,
                 Act::CopyPromptLink(link.clone()),
             ));
+        }
+        if matches!(session.selection, Selection::Thread(_)) && session.finds_in_threads() {
+            items.push(Item {
+                shortcut: crate::keybindings::shortcut("chat.find", "mod+f", cx),
+                ..plain_item(
+                    "find-current-thread",
+                    "text-search",
+                    "Find in current thread",
+                    &["find", "search", "messages", "plans"],
+                    None,
+                    Act::Find,
+                )
+            });
         }
         items.extend(self.thread_action_items(session, cx));
         items.push(Item {
@@ -1414,6 +1457,7 @@ impl Palette {
             secondary: false,
             disabled: false,
             pin: None,
+            whole_name: false,
             act: Act::Open(View::Appearance),
         });
         items.push(plain_item(
@@ -1555,6 +1599,7 @@ impl Palette {
             secondary: false,
             disabled: false,
             pin: None,
+            whole_name: false,
             act: Act::OnThread(id.clone(), act),
         };
         let shortcut = |command: &str, default: &'static str| {
@@ -1712,6 +1757,7 @@ impl Palette {
                     secondary: is_current,
                     disabled: false,
                     pin: None,
+                    whole_name: false,
                     act: Act::Thread(thread.id.clone()),
                 }
             })
@@ -1858,7 +1904,7 @@ impl Palette {
             return (view_groups, actions_only);
         };
         if self.view != View::Root {
-            let scoped = rank(session, view_groups, &query, |_, _| usize::MAX);
+            let scoped = rank(session, view_groups, &query, |_, _| usize::MAX, |_| false);
             if !scoped.is_empty() {
                 return (scoped, actions_only);
             }
@@ -1950,19 +1996,56 @@ impl Palette {
                             secondary: setting.secondary,
                             disabled: false,
                             pin: None,
+                            whole_name: false,
                             act: Act::Settings(page.path()),
                         }
                     })
                     .collect(),
             });
         }
-        let groups = rank(session, searchable, &query, |label, threads| match label {
+        let (messages, phrases) = if actions_only {
+            (Vec::new(), 0)
+        } else {
+            self.message_items(session, now)
+        };
+        let is_phrase = |item: &Item| messages[..phrases].iter().any(|row| row.key == item.key);
+        let limit = |label: &str, threads: bool| match label {
             "Threads" => THREAD_LIMIT,
             "Suggestions" => SECONDARY_LIMIT,
             _ if threads && !actions_only => SECONDARY_LIMIT,
             _ => usize::MAX,
-        });
-        (groups, actions_only)
+        };
+        let mut groups = rank(session, searchable, &query, limit, is_phrase);
+        // Words written as typed go before all but the rows they name in full.
+        let mut shown = Vec::new();
+        if phrases > 0 {
+            for group in &mut groups {
+                let items = std::mem::take(&mut group.items);
+                let (named, rest) = items.into_iter().partition(|item| item.whole_name);
+                group.items = rest;
+                shown.push(Group {
+                    label: group.label,
+                    items: named,
+                });
+            }
+        }
+        let listed: std::collections::HashSet<String> = (shown.iter().chain(&groups))
+            .flat_map(|group| group.items.iter().map(|item| item.key.clone()))
+            .collect();
+        let mut messages = messages;
+        let others = messages.split_off(phrases);
+        let in_messages = |mut items: Vec<Item>| {
+            items.retain(|item| !listed.contains(&item.key));
+            Group {
+                label: "In messages",
+                items,
+            }
+        };
+        shown.push(in_messages(messages));
+        shown.append(&mut groups);
+        shown.push(in_messages(others));
+        shown.retain(|group| !group.items.is_empty());
+        (shown, actions_only)
     }
 
     fn items(&self, cx: &App) -> Vec<Item> {
@@ -1982,6 +2065,16 @@ impl Palette {
             .and_then(|key| items.iter().position(|item| &item.key == key))
             .filter(|at| !items[*at].disabled)
             .or_else(|| items.iter().position(|item| !item.disabled))
+    }
+
+    fn open_picked(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
+        let typed = self.query(cx);
+        let searched = Query::new(&typed).filter(|_| !typed.starts_with('>'));
+        self.session.update(cx, |session, cx| {
+            session.picked_for = searched.map(|query| query.picked());
+            session.select_thread(thread, cx);
+            session.picked_for = None;
+        });
     }
 
     fn run(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
@@ -2094,14 +2187,13 @@ impl Palette {
                 return;
             }
             Act::Thread(thread) => {
-                let typed = self.query(cx);
-                let searched = Query::new(&typed).filter(|_| !typed.starts_with('>'));
-                self.session.update(cx, |session, cx| {
-                    session.picked_for = searched.map(|query| query.picked());
-                    session.select_thread(thread, cx);
-                    session.picked_for = None;
-                });
+                self.open_picked(thread, cx);
                 true
+            }
+            Act::Message(thread, find) => {
+                self.open_picked(thread, cx);
+                cx.emit(PaletteEvent::FindInThread(find));
+                return;
             }
             Act::Project(project) => {
                 self.session
@@ -2138,6 +2230,16 @@ impl Palette {
                     session.open_page(page, cx);
                 });
                 false
+            }
+            Act::Find => {
+                cx.emit(PaletteEvent::Close {
+                    focus_composer: false,
+                });
+                // The palette gives the focus back first.
+                window.defer(cx, |window, cx| {
+                    window.dispatch_action(Box::new(crate::FindInThread), cx);
+                });
+                return;
             }
             Act::Usage => {
                 self.session.update(cx, |_, cx| cx.emit(OpenUsage));
@@ -2383,6 +2485,7 @@ fn menu_rows(session: &Session, thread: &ThreadShell, of: Option<View>, cx: &App
                 secondary: false,
                 disabled: item.disabled,
                 pin: None,
+                whole_name: false,
                 act,
             })
         })
@@ -2482,6 +2585,7 @@ fn plain_item(
         secondary: false,
         disabled: false,
         pin: None,
+        whole_name: false,
         act,
     }
 }
@@ -2515,12 +2619,22 @@ pub(crate) fn recent_use(thread: &ThreadShell) -> i64 {
     activity.max(opened)
 }
 
+/// The name of a thread's project, unless it is the one for threads without a project.
+fn project_title<'a>(session: &'a Session, thread: &ThreadShell) -> Option<&'a str> {
+    let machine = session.machine(thread.server);
+    (session.shell.projects.iter())
+        .find(|project| project.id == thread.project_id)
+        .filter(|project| !machine.is_scratch_project(project))
+        .map(|project| project.title.as_str())
+}
+
 /// The groups that match, best first, each cut to its limit (`filterCommandPaletteGroups`).
 fn rank(
     session: &Session,
     groups: Vec<Group>,
     query: &Query,
     limit: impl Fn(&str, bool) -> usize,
+    in_messages: impl Fn(&Item) -> bool,
 ) -> Vec<Group> {
     let now = crate::time::now_ms();
     let several = session.has_several_machines();
@@ -2530,16 +2644,12 @@ fn rank(
         .unzip();
     let ranked = search::rank(&items, |item, typos| {
         let found = match &item.detail {
-            Detail::Thread { project, .. } => {
+            Detail::Thread { .. } => {
                 let Act::Thread(id) = &item.act else {
                     return None;
                 };
                 let thread = session.shell.threads.get(id)?;
-                let machine = session.machine(thread.server);
-                let project = (session.shell.projects.iter())
-                    .find(|shell| Some(&shell.id) == project.as_ref())
-                    .filter(|project| !machine.is_scratch_project(project))
-                    .map(|project| project.title.as_str());
+                let project = project_title(session, thread);
                 let place = several.then(|| location(session, thread.server).1);
                 search::score_thread(query, thread, project, place.as_deref(), now, typos)
             }
@@ -2552,7 +2662,12 @@ fn rank(
         .into_iter()
         .map(|group| {
             let label = labels[group.group];
-            let items = group.items.into_iter().take(limit(label, threads_match));
+            let items = (group.items.into_iter())
+                .filter_map(|(mut item, found)| {
+                    item.whole_name = !item.secondary && found.is_whole_name();
+                    (item.whole_name || !in_messages(&item)).then_some((item, found))
+                })
+                .take(limit(label, threads_match));
             Group {
                 label,
                 items: items
@@ -2568,25 +2683,6 @@ fn rank(
                     })
                     .collect(),
             }
-        })
-        .collect()
-}
-
-/// A shortcut's keys as the web labels them (`shortcutLabelForCommand`, split per key).
-fn shortcut_keys(spec: &str) -> Vec<String> {
-    let mac = cfg!(target_os = "macos");
-    spec.split('+')
-        .map(|part| {
-            match (part, mac) {
-                ("mod", true) => "⌘",
-                ("mod", false) => "Ctrl",
-                ("shift", true) => "⇧",
-                ("shift", false) => "Shift",
-                ("alt", true) => "⌥",
-                ("alt", false) => "Alt",
-                _ => return part.to_uppercase(),
-            }
-            .to_owned()
         })
         .collect()
 }
@@ -2896,7 +2992,11 @@ impl Palette {
                     (start + range.start..start + range.end, mark)
                 });
                 let label = HighlightStyle {
-                    color: Some(meta),
+                    color: Some(match hint.message {
+                        Some(true) => theme.info_foreground,
+                        Some(false) => theme.success_foreground,
+                        None => meta,
+                    }),
                     ..Default::default()
                 };
                 Some(
@@ -2957,7 +3057,7 @@ impl Palette {
             _ => None,
         };
         let (leading, trailing) = match &item.act {
-            Act::Thread(id) => self.thread_marks(id, &item.detail, theme, cx),
+            Act::Thread(id) | Act::Message(id, _) => self.thread_marks(id, &item.detail, theme, cx),
             _ => (None, None),
         };
         let key = item.key.clone();
@@ -3138,7 +3238,7 @@ impl Palette {
             })
             .when_some(item.shortcut.clone(), |row, spec| {
                 row.child(div().flex().flex_none().ml_auto().gap_1().children(
-                    shortcut_keys(&spec).into_iter().map(|key| {
+                    crate::keybindings::key_parts(&spec).into_iter().map(|key| {
                         kbd(key, theme.foreground.opacity(0.07), theme.muted_foreground)
                     }),
                 ))
@@ -3209,6 +3309,14 @@ impl Palette {
                         if self.finding() { "Back" } else { "Close" },
                     )),
             )
+            .when(self.messages.pending(), |footer| {
+                footer.child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::NORMAL)
+                        .child("Searching messages…"),
+                )
+            })
     }
 }
 
@@ -3318,6 +3426,10 @@ impl Render for Palette {
             "Press Enter to create this folder and add it as a project."
         } else if actions_only {
             "No matching actions."
+        } else if self.messages.pending() {
+            "Searching thread messages…"
+        } else if self.messages.failed() {
+            "Couldn't search thread messages."
         } else {
             "No matching commands, projects, or threads."
         };
@@ -3352,12 +3464,13 @@ impl Render for Palette {
         } else {
             "Ctrl"
         };
+        let refusal = self.refusal(cx);
         // `CommandPaletteSubmitButton`: Create / Add / Create & Add with its shortcut.
         let accessory = if self.view == View::NewProject {
             let highlighted = active.is_some();
             let label = if self.creating { "Creating" } else { "Create" };
             let enabled = !self.creating && !self.query(cx).trim().is_empty();
-            Some((label, highlighted, enabled))
+            Some((label, highlighted, enabled && refusal.is_none()))
         } else if browsing {
             let label = match (self.found.is_some(), will_create) {
                 (true, true) => "Create & Clone",
@@ -3365,7 +3478,8 @@ impl Render for Palette {
                 (false, true) => "Create & Add",
                 (false, false) => "Add",
             };
-            Some((label, browse_highlighted, !self.creating))
+            let enabled = !self.creating && refusal.is_none();
+            Some((label, browse_highlighted, enabled))
         } else if self.view == View::Repository {
             let url = (self.source.as_ref()).is_some_and(|source| source.kind == "url");
             let enabled = !self.creating && !self.query(cx).trim().is_empty();
@@ -3406,6 +3520,9 @@ impl Render for Palette {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .when(!enabled, |button| button.opacity(0.64))
+                .when_some(refusal.filter(|_| browsing), |button, reason| {
+                    button.tip(reason)
+                })
                 .when(enabled, |button| {
                     button
                         .cursor_pointer()
@@ -3681,17 +3798,5 @@ impl Render for Palette {
                     move |palette, delta| palette.opacity(if leaving { 1. - delta } else { delta })
                 },
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn labels_shortcuts_per_key() {
-        if !cfg!(target_os = "macos") {
-            assert_eq!(shortcut_keys("mod+shift+n"), ["Ctrl", "Shift", "N"]);
-        }
     }
 }

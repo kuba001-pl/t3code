@@ -22,8 +22,8 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ServerKey;
 use t3_client::{ConnectionStatus, StreamEvent};
 
-use crate::assets::{MONO_FONT, UI_FONT};
 use crate::bridge::{self, Pump};
+use crate::prefs::{mono_font, ui_font};
 use crate::session::Session;
 use crate::session::machine::Machine;
 use crate::settings::widgets::{self, fade, field, focus_ring, ghost_button, outline_button};
@@ -716,7 +716,7 @@ impl WorkflowsView {
         if let (true, Place::File(name)) = (editing, &self.place) {
             crumbs = crumbs.child(slash()).child(
                 crumb(name.clone().into(), true, "file-crumb")
-                    .font_family(MONO_FONT)
+                    .font_family(mono_font())
                     .min_w_0()
                     .truncate(),
             );
@@ -1066,8 +1066,8 @@ impl WorkflowsView {
             "{before}{directory} defines workflows. A change to one is picked up without a restart."
         );
         let path = before.len()..before.len() + directory.len();
-        let about = StyledText::new(about)
-            .with_font_family_overrides(vec![(path.clone(), SharedString::from(MONO_FONT))]);
+        let about =
+            StyledText::new(about).with_font_family_overrides(vec![(path.clone(), mono_font())]);
         let about = about.with_highlights(vec![(
             path,
             gpui_kit::HighlightStyle {
@@ -1198,7 +1198,7 @@ impl WorkflowsView {
                                 .child(
                                     div()
                                         .truncate()
-                                        .font_family(MONO_FONT)
+                                        .font_family(mono_font())
                                         .text_sm()
                                         .line_height(px(20.))
                                         .child(name),
@@ -1385,7 +1385,7 @@ fn code_editor(editor: &Entity<EditorState>, theme: &Theme, cx: &App) -> AnyElem
         } else {
             0xff_ff_ff
         }))
-        .font_family(MONO_FONT)
+        .font_family(mono_font())
         .text_size(px(CODE_SIZE))
         .line_height(px(LINE_HEIGHT))
         .pl(px(gutter.text_start() - EDITOR_PAD))
@@ -1443,7 +1443,7 @@ fn problem_list(title: &'static str, problems: &[Value], theme: &Theme) -> AnyEl
                         .children(problem["line"].as_u64().map(|line| {
                             div()
                                 .flex_none()
-                                .font_family(MONO_FONT)
+                                .font_family(mono_font())
                                 .text_color(theme.foreground)
                                 .child(format!("Line {line}:"))
                         }))
@@ -1551,7 +1551,7 @@ impl Render for WorkflowsView {
             .min_w_0()
             .h_full()
             .bg(theme.background)
-            .font_family(UI_FONT)
+            .font_family(ui_font())
             .text_color(theme.foreground)
             .child(self.header(&theme, window, cx))
             .child(body)

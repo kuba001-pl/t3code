@@ -11,7 +11,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 
 use super::{SettingsView, store, widgets};
 use crate::theme::Theme;
-use crate::ui::{Tipped, icon, popup};
+use crate::ui::{Tipped, icon};
 
 /// The row a mark waits for the pointer on.
 pub const ROW_GROUP: &str = "settings-row";
@@ -123,6 +123,7 @@ impl SettingsView {
         let hover = theme.accent;
         let mark = div()
             .id(menu.clone())
+            .map(|mark| widgets::tabbed(mark, theme))
             .flex()
             .size(px(20.))
             .items_center()
@@ -140,13 +141,10 @@ impl SettingsView {
         let sources = open.then(|| {
             deferred(
                 div().absolute().top(px(24.)).left_0().child(
-                    popup(theme)
+                    crate::menu::popover(theme)
                         .id(SharedString::from(format!("{id}-sources")))
                         .w(px(320.))
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.open_menu = None;
-                            cx.notify();
-                        }))
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                         .children(self.sources(id, key, targets, theme, cx)),
                 ),
             )

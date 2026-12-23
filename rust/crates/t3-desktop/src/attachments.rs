@@ -174,7 +174,7 @@ pub fn size_label(bytes: u64) -> String {
     if kilobytes < 1024 {
         return format!("{kilobytes} KB");
     }
-    format!("{:.1} MB", bytes as f64 / MIB as f64)
+    format!("{} MB", crate::locale::tenths(bytes as f64 / MIB as f64))
 }
 
 /// `fileAttachmentTooLargeMessage`.

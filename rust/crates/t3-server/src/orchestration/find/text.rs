@@ -7,7 +7,7 @@ use fancy_regex::Regex;
 
 use super::matches::is_space;
 use super::tree::{self, Document, Node, Style};
-use super::{codex, insights, legacy, links, plan};
+use super::{codex, insights, legacy, links};
 use crate::orchestration::composer_context::{parse_citation, parse_context_href};
 
 const BLOCKS: &[&str] = &[
@@ -77,13 +77,18 @@ pub struct Context {
 
 /// `searchablePlanSegments`: plans show `$skill` as written.
 pub fn of_plan(markdown: &str, context: &Context) -> Vec<String> {
-    let title = plan::title(markdown).unwrap_or_else(|| "Proposed plan".into());
+    let title = t3_protocol::plan::title(markdown).unwrap_or_else(|| "Proposed plan".into());
     let mut segments = vec![title];
     let style = Style::Reply {
         line_breaks: false,
         has_insights: false,
     };
-    segments.extend(segments_of(&plan::displayed(markdown), style, context, &[]));
+    segments.extend(segments_of(
+        &t3_protocol::plan::displayed(markdown),
+        style,
+        context,
+        &[],
+    ));
     segments
 }
 

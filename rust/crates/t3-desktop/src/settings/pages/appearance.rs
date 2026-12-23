@@ -34,10 +34,7 @@ fn details_items(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
             div().absolute().top(px(36.)).right_0().child(
                 crate::menu::surface(theme)
                     .id("thread-details-items-popup")
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        cx.notify();
-                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .child(rows),
             ),
         )
@@ -856,7 +853,7 @@ impl SettingsView {
                     .rounded(px(6.))
                     .bg(theme.muted)
                     .text_center()
-                    .font_family(crate::assets::MONO_FONT)
+                    .font_family(crate::prefs::mono_font())
                     .text_xs()
                     .line_height(px(16.))
                     .font_weight(FontWeight::MEDIUM)

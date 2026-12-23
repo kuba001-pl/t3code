@@ -152,7 +152,7 @@ pub fn about(
             .rounded(px(4.))
             .text_size(px(11.))
             .line_height(px(16.))
-            .font_family(crate::assets::MONO_FONT)
+            .font_family(crate::prefs::mono_font())
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
             .cursor_pointer()
@@ -664,7 +664,7 @@ fn license_row(
                                     div()
                                         .flex_none()
                                         .text_xs()
-                                        .font_family(crate::assets::MONO_FONT)
+                                        .font_family(crate::prefs::mono_font())
                                         .text_color(muted)
                                         .child(version)
                                 })),
@@ -692,7 +692,7 @@ fn license_row(
                         .max_w(px(76. * 7.2))
                         .text_xs()
                         .line_height(px(20.))
-                        .font_family(crate::assets::MONO_FONT)
+                        .font_family(crate::prefs::mono_font())
                         .text_color(widgets::fade(foreground, 0.8))
                         .child(entry["noticeText"].as_str().unwrap_or_default().to_owned()),
                 ),
@@ -922,13 +922,10 @@ fn store_button(
     let popover = open.then(|| {
         gpui_kit::deferred(
             div().absolute().top(px(32.)).right_0().child(
-                crate::ui::popup(theme)
+                crate::menu::popover(theme)
                     .id(SharedString::from(format!("mobile-{key}-popover")))
                     .p_4()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        cx.notify();
-                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .child(
                         div()
                             .flex()

@@ -26,7 +26,7 @@ pub fn option(value: &Value) -> Option<&str> {
 }
 
 /// `RedactedSensitiveText`: the account scrambled until clicked.
-pub(super) fn redact(account: &str) -> String {
+pub fn redact(account: &str) -> String {
     const ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     account
@@ -250,7 +250,7 @@ fn discovery_row(
                         .children(version.filter(|_| available).map(|version| {
                             div()
                                 .text_xs()
-                                .font_family(crate::assets::MONO_FONT)
+                                .font_family(crate::prefs::mono_font())
                                 .text_color(theme.muted_foreground)
                                 .child(version)
                         })),

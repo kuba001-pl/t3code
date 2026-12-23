@@ -17,8 +17,8 @@ use gpui_kit::{
 
 use super::patch::{Change, FileDiff, Kind, Line, Row};
 use super::{DiffPanel, Entry, Reveal};
-use crate::assets::{MONO_FONT, UI_FONT};
 use crate::highlight::{Palette, Syntax};
+use crate::prefs::{mono_font, ui_font};
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon};
 
@@ -126,6 +126,36 @@ fn hex(value: u32) -> Hsla {
 
 impl Colors {
     pub fn of(theme: &Theme) -> Self {
+        let colors = Self::red_green(theme);
+        if !crate::prefs::blue_orange() {
+            return colors;
+        }
+        // `--diffs-addition-color-override`, mixed into the page as the diff mixes its own.
+        let (add, del) = (addition_foreground(theme), deletion_foreground(theme));
+        let (dash, words) = if theme.is_dark() {
+            (0.2, 0.2)
+        } else {
+            (0.12, 0.15)
+        };
+        let over = |ink: Hsla, share| crate::theme::mix(ink, theme.background, share);
+        Self {
+            add_line: over(add, 0.08),
+            add_number_bg: over(add, 0.08),
+            add_base: add,
+            del_line: over(del, 0.08),
+            del_number_bg: over(del, 0.08),
+            del_base: del,
+            del_dash: over(del, dash),
+            add_emphasis: add.opacity(words),
+            del_emphasis: del.opacity(words),
+            icon_added: add,
+            icon_deleted: del,
+            icon_modified: theme.muted_foreground,
+            ..colors
+        }
+    }
+
+    fn red_green(theme: &Theme) -> Self {
         let bg = theme.background;
         let fg = theme.foreground;
         if theme.is_dark() {
@@ -176,8 +206,15 @@ impl Colors {
     }
 }
 
-/// `text-diff-addition-foreground`: emerald-700 / emerald-400.
+/// `text-diff-addition-foreground`: emerald-700 / emerald-400, or blue-600 / blue-400.
 pub fn addition_foreground(theme: &Theme) -> Hsla {
+    if crate::prefs::blue_orange() {
+        return hex(if theme.is_dark() {
+            0x51_a2_ff
+        } else {
+            0x15_5d_fc
+        });
+    }
     if theme.is_dark() {
         hex(0x00_d4_92)
     } else {
@@ -185,8 +222,15 @@ pub fn addition_foreground(theme: &Theme) -> Hsla {
     }
 }
 
-/// `text-diff-deletion-foreground`: red-700 / red-400.
+/// `text-diff-deletion-foreground`: red-700 / red-400, or orange-600 / orange-400.
 pub fn deletion_foreground(theme: &Theme) -> Hsla {
+    if crate::prefs::blue_orange() {
+        return hex(if theme.is_dark() {
+            0xff_89_04
+        } else {
+            0xf5_49_00
+        });
+    }
     if theme.is_dark() {
         hex(0xff_64_67)
     } else {
@@ -395,7 +439,7 @@ impl Snapshot {
                 .flex()
                 .flex_none()
                 .gap_2()
-                .font_family(MONO_FONT)
+                .font_family(mono_font())
                 .text_size(px(12.))
                 .child(
                     div()
@@ -417,7 +461,7 @@ impl Snapshot {
                 .flex()
                 .flex_none()
                 .gap(px(6.6))
-                .font_family(MONO_FONT)
+                .font_family(mono_font())
                 .text_size(px(11.))
                 .when(deletions > 0, |row| {
                     row.child(
@@ -531,7 +575,7 @@ impl Snapshot {
             .pl_2()
             .pr_3()
             .bg(colors.bg)
-            .font_family(UI_FONT)
+            .font_family(ui_font())
             .text_size(px(12.))
             .text_color(colors.fg)
             .cursor_pointer()
@@ -719,7 +763,7 @@ impl Snapshot {
                     content.rounded(px(6.))
                 }
             })
-            .font_family(UI_FONT)
+            .font_family(ui_font())
             .text_size(px(11.))
             .text_color(colors.separator_fg)
             .when(expandable, |content| {
@@ -916,7 +960,7 @@ impl Snapshot {
             .flex()
             .w_full()
             .min_h(px(LINE_HEIGHT))
-            .font_family(MONO_FONT)
+            .font_family(mono_font())
             .text_size(px(CODE_SIZE))
             .line_height(px(LINE_HEIGHT))
             .when(!wrap, |row| {

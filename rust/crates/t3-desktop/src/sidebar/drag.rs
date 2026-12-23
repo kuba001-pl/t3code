@@ -671,6 +671,15 @@ impl Sidebar {
         let labels = matches!(key, Key::Thread(_));
         let session = self.session.read(cx);
         let shell = &session.shell;
+        let is_read_only = |id: &ThreadId| {
+            let machine = session.machine_of_thread(id);
+            machine.grants.deny("orchestration:operate")
+        };
+        if let Key::Thread(id) = key
+            && is_read_only(id)
+        {
+            return None;
+        }
         let (members, is_pinned) = match &items[active] {
             Item::Thread {
                 section: Section::Working,

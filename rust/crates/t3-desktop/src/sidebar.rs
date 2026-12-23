@@ -8,6 +8,7 @@ mod drag;
 mod drop;
 mod groups;
 mod hover_card;
+mod pressure;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -34,7 +35,7 @@ use crate::theme::{TOPBAR_HEIGHT, Theme};
 use crate::thread_list::Shelves;
 use crate::thread_menu::Entry;
 use crate::thread_rename::Rename;
-use crate::ui::{Tipped, icon, indicator_style, popup, provider_icon, theme};
+use crate::ui::{Tipped, icon, indicator_style, provider_icon, theme};
 use crate::{ToggleSidebar, snooze, time};
 
 /// `rounded-md`.
@@ -49,7 +50,7 @@ pub struct Sidebar {
     /// The listed threads by shelf, sorted; rebuilt when the shell, the settings or the search
     /// change, or a snooze wakes.
     shelves: Shelves,
-    shelves_for: Option<(u64, u64, String, Grouping)>,
+    shelves_for: Option<(u64, u64, String, Grouping, bool)>,
     /// `project_groups::shared_names`, rebuilt with the shelves.
     project_names: HashMap<ProjectId, String>,
     /// Rebuilds the shelves at the next snooze wake.
@@ -67,6 +68,13 @@ pub struct Sidebar {
     /// hover style, because the swap changes layout.
     hovered: Option<ThreadId>,
     hover_card: hover_card::HoverCard,
+    /// The details of the notice about a strained machine.
+    pressure_open: bool,
+    pressure_focus: gpui_kit::FocusHandle,
+    /// The pointer is over the notice itself, which toggles its details.
+    over_pressure: bool,
+    /// Draws the notice again on the minute, while there is one.
+    pressure_clock: Option<Task<()>>,
     /// The session state cards show (shell, providers, selection); other changes don't redraw.
     seen: (u64, u64, Selection, crate::session::Page),
     scroll: gpui_kit::ScrollHandle,
@@ -135,6 +143,10 @@ impl Sidebar {
             group_buttons: Rc::default(),
             hovered: None,
             hover_card: hover_card::HoverCard::default(),
+            pressure_open: false,
+            pressure_focus: cx.focus_handle(),
+            over_pressure: false,
+            pressure_clock: None,
             seen,
             scroll: gpui_kit::ScrollHandle::new(),
             gesture: None,
@@ -411,6 +423,10 @@ impl Sidebar {
     }
 
     fn start_rename(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let machine = self.session.read(cx).machine_of_thread(&thread_id);
+        if machine.grants.deny("orchestration:operate") {
+            return;
+        }
         let save = |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
             if let Some(rename) = this.renaming.take() {
                 rename.save(&this.session, cx);
@@ -545,12 +561,13 @@ impl Sidebar {
                             .when(
                                 lifted.map_or(section == Section::Pinned, |row| row.shows_pin),
                                 |line| {
-                                    line.child(icon(
-                                        "pin",
-                                        px(12.),
-                                        theme.muted_foreground.opacity(0.65),
-                                    ))
+                                    line.child(self.pin_mark(thread, lifted.is_some(), theme, cx))
                                 },
+                            )
+                            .children(
+                                pressure::note(session.machine(thread.server), &thread.id).map(
+                                    |_| icon("triangle-alert", px(12.), theme.warning_foreground),
+                                ),
                             )
                             .child(
                                 div()
@@ -877,6 +894,52 @@ impl Sidebar {
 
     /// The status slot's hover controls (`SidebarThreadRow.tsx`): Snooze and Settle on listed
     /// rows, Wake on snoozed rows, Un-settle on settled rows. `compact` rows show icons alone.
+    /// The pin of a pinned row, which unpins it.
+    fn pin_mark(
+        &self,
+        thread: &ThreadShell,
+        lifted: bool,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let ink = theme.muted_foreground.opacity(0.65);
+        let machine = self.session.read(cx).machine(thread.server);
+        if lifted || machine.grants.deny("orchestration:operate") {
+            return icon("pin", px(12.), ink).into_any_element();
+        }
+        let (session, id) = (self.session.clone(), thread.id.clone());
+        let ring = crate::work_log::row::ring(theme);
+        let foreground = theme.foreground;
+        div()
+            .id("unpin")
+            .group("unpin")
+            .relative()
+            .flex_none()
+            .size(px(12.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(move |style| style.shadow(vec![ring]))
+            .child(icon("pin", px(12.), ink).group_hover("unpin", |pin| pin.opacity(0.)))
+            .child(
+                icon("pin-off", px(12.), foreground)
+                    .absolute()
+                    .inset_0()
+                    .opacity(0.)
+                    .group_hover("unpin", |pin| pin.opacity(1.)),
+            )
+            .tip("Unpin thread")
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let unpin = crate::thread_menu::ThreadAct::Pin(false);
+                crate::thread_menu::run(&session, id.clone(), unpin, cx);
+            })
+            .into_any_element()
+    }
+
     fn row_controls(
         &self,
         thread: &ThreadShell,
@@ -904,6 +967,8 @@ impl Sidebar {
         };
         let thread_id = thread.id.clone();
         let session = self.session.clone();
+        let machine = session.read(cx).machine(thread.server);
+        let read_only = machine.grants.deny("orchestration:operate");
         let buttons: Vec<AnyElement> = match section {
             Section::Snoozed => vec![
                 control("wake", "alarm-clock-off", 12.)
@@ -925,7 +990,7 @@ impl Sidebar {
             ],
             _ => {
                 let mut buttons = Vec::new();
-                if snooze::can_snooze(thread) {
+                if snooze::can_snooze(thread) && !read_only {
                     let menu_id = thread.id.clone();
                     buttons.push(
                         div()
@@ -993,49 +1058,23 @@ impl Sidebar {
             let session = self.session.read(cx);
             snooze::presets(session.snooze_presets.as_ref(), time::now_ms())
         };
-        let hover = theme.accent;
         let has_presets = !presets.is_empty();
         let custom_thread = thread.id.clone();
-        let custom = div()
-            .id("snooze-custom")
-            .flex()
-            .items_center()
-            .min_h(px(28.))
-            .px_2()
-            .py_1()
-            .rounded(px(4.))
-            .cursor_pointer()
-            .text_sm()
-            .line_height(px(20.))
-            .text_color(theme.foreground)
-            .hover(move |style| style.bg(hover))
-            .child("Custom…")
-            .on_click(cx.listener(move |this, _, _, cx| {
+        let custom = crate::menu::item("snooze-custom", "Custom…", theme).on_click(cx.listener(
+            move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.snooze_menu = None;
                 let thread_id = custom_thread.clone();
                 this.session.update(cx, |_, cx| {
                     cx.emit(crate::session::RequestCustomSnooze(vec![thread_id]));
                 });
-            }));
+            },
+        ));
         let separator = has_presets.then(|| div().mx_2().my_1().h(px(1.)).bg(theme.border));
         let rows = presets.into_iter().enumerate().map(|(index, preset)| {
             let thread_id = thread.id.clone();
-            div()
-                .id(("snooze-preset", index))
-                .flex()
-                .items_center()
-                .gap_2()
-                .min_h(px(28.))
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .cursor_pointer()
-                .text_sm()
-                .line_height(px(20.))
-                .text_color(theme.foreground)
-                .hover(move |style| style.bg(hover))
-                .child(preset.label)
+            crate::menu::row(("snooze-preset", index), theme)
+                .child(crate::menu::Name(preset.label.into()))
                 .child(
                     div()
                         .ml_auto()
@@ -1057,10 +1096,8 @@ impl Sidebar {
         // web's collision avoidance opens it from the trigger's left edge instead.
         deferred(
             div().absolute().top(px(24.)).left_0().child(
-                popup(theme)
+                crate::menu::surface(theme)
                     .id("snooze-menu")
-                    .min_w(px(160.))
-                    .p_1()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.snooze_menu = None;
                         cx.notify();
@@ -1263,7 +1300,7 @@ impl Sidebar {
                 .h(px(24.))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_size(px(10.))
+                .text_size(px(11.))
                 .line_height(px(24.))
                 .text_color(theme.sidebar_muted_foreground)
                 .child(
@@ -1277,6 +1314,11 @@ impl Sidebar {
                 )
                 .child(notice.summary())
         });
+        let hidden = crate::settings::store::client_read("hiddenNavigationEntries", cx);
+        let hides = |entry: &str| {
+            let entries = hidden.as_array();
+            entries.is_some_and(|entries| entries.iter().any(|hidden| hidden == entry))
+        };
         if session.page != crate::session::Page::Chat {
             // `isSidebarUtilityPage`: one Back button in place of the utility icons.
             let session = self.session.clone();
@@ -1326,16 +1368,18 @@ impl Sidebar {
                     });
                 }
             }))
-            .child({
+            .when(!hides("pullRequests"), |row| {
                 let session = self.session.clone();
-                item("git-pull-request-arrow", "Pull requests").on_click(move |_, _, cx| {
-                    session.update(cx, |session, cx| {
-                        session.open_page(crate::session::Page::PullRequests, cx);
-                    });
-                })
+                row.child(item("git-pull-request-arrow", "Pull requests").on_click(
+                    move |_, _, cx| {
+                        session.update(cx, |session, cx| {
+                            session.open_page(crate::session::Page::PullRequests, cx);
+                        });
+                    },
+                ))
             })
             // Issues only when the server advertises them (`useIssuesSupported`).
-            .when(issues, |row| {
+            .when(issues && !hides("issues"), |row| {
                 let session = self.session.clone();
                 row.child(item("circle-dot", "Issues").on_click(move |_, _, cx| {
                     session.update(cx, |session, cx| {
@@ -1343,11 +1387,13 @@ impl Sidebar {
                     });
                 }))
             })
-            .child({
+            .when(!hides("usage"), |row| {
                 let session = self.session.clone();
-                item("chart-no-axes-column", "Usage").on_click(move |_, _, cx| {
-                    session.update(cx, |_, cx| cx.emit(crate::session::OpenUsage));
-                })
+                row.child(
+                    item("chart-no-axes-column", "Usage").on_click(move |_, _, cx| {
+                        session.update(cx, |_, cx| cx.emit(crate::session::OpenUsage));
+                    }),
+                )
             })
             .children(undo)
     }
@@ -1360,12 +1406,13 @@ impl Sidebar {
             session.config_version,
             query,
             Grouping::current(cx),
+            crate::prefs::working_shelf(),
         );
         if self.shelves_for.as_ref() == Some(&key) {
             return;
         }
         let grouped = session.lists_groups();
-        self.shelves = Shelves::of(&session.shell, &key.2, time::now_ms(), grouped);
+        self.shelves = Shelves::of(&session.shell, &key.2, time::now_ms(), grouped, key.4);
         self.project_names = crate::project_groups::shared_names(session, cx);
         self.shelves_for = Some(key);
         let Some(wake) = self.shelves.next_wake_ms else {
@@ -1445,6 +1492,7 @@ impl Render for Sidebar {
         let query = self.search.read(cx).value().trim().to_lowercase();
         self.refresh_shelves(query.clone(), cx);
         let toggled = crate::thread_groups::toggled(cx);
+        let pressure = self.pressure_notice(&theme, cx);
         let session = self.session.read(cx);
         let issues = (session.machines.iter()).any(|machine| machine.supports("issues"));
         let now = time::now();
@@ -1617,6 +1665,7 @@ impl Render for Sidebar {
                     .child(list)
                     .child(crate::ui::scroll_fades(&self.scroll, 12., background)),
             )
+            .children(pressure)
             .child(self.footer(issues, &theme, cx))
             .child(div().absolute().top_0().child(drag::probe(
                 cx.entity(),

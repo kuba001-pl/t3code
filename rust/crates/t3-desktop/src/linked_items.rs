@@ -18,11 +18,11 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
-use crate::assets::MONO_FONT;
 use crate::branch_toolbar::pr_state_glyph;
 use crate::context_menu::{self, Item, KeyOutcome, MenuState};
 use crate::dialog::{self, Dismissed};
 use crate::pr_detail::{self, PrRef};
+use crate::prefs::mono_font;
 use crate::pull_requests::{RowLines, checks_icon, diff_stat, review_icon, row_lines};
 use crate::session::{Session, request};
 use crate::settings::widgets;
@@ -241,7 +241,7 @@ pub fn mini_row(
         .child(
             div()
                 .flex_none()
-                .font_family(MONO_FONT)
+                .font_family(mono_font())
                 .child(format!("#{number}")),
         )
         .child(
@@ -765,7 +765,7 @@ impl LinkedItems {
                     .flex()
                     .min_w_0()
                     .max_w(px(128.))
-                    .font_family(MONO_FONT)
+                    .font_family(mono_font())
                     .child(middle_truncate(repository.clone()))
                     .tip(repository.clone())
                     .into_any_element(),
@@ -776,7 +776,7 @@ impl LinkedItems {
                     .min_w_0()
                     .items_center()
                     .gap_1()
-                    .font_family(MONO_FONT)
+                    .font_family(mono_font())
                     .child(middle_truncate(text(snapshot, "headBranch").to_owned()))
                     .child(div().flex_none().child("\u{2192}"))
                     .child(
@@ -791,7 +791,7 @@ impl LinkedItems {
                 div()
                     .min_w_0()
                     .truncate()
-                    .font_family(MONO_FONT)
+                    .font_family(mono_font())
                     .child(format!("{}/{repository}", text(link, "host")))
                     .into_any_element(),
             );

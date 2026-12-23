@@ -12,8 +12,8 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use super::{Choice, DiffPanel, GitKind, Menu, Resolved};
-use crate::assets::MONO_FONT;
 use crate::bridge;
+use crate::prefs::mono_font;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon, popup};
 
@@ -231,6 +231,7 @@ fn scope_label(panel: &DiffPanel, cx: &gpui_kit::App) -> SharedString {
             ..
         } => "Uncommitted".into(),
         Resolved::Git { .. } => "Changes".into(),
+        Resolved::ToolCall(_) => "Tool call".into(),
     }
 }
 
@@ -514,7 +515,7 @@ fn scope_menu(
     let resolved = panel.resolved(cx);
     let value = match (&resolved, panel.choice(cx)) {
         (Resolved::Turn { latest: true, .. }, _) => "latest",
-        (Resolved::Turn { .. }, _) => "",
+        (Resolved::Turn { .. } | Resolved::ToolCall(_), _) => "",
         (_, Choice::Unstaged) => "unstaged",
         (_, Choice::Commit(_)) => "",
         _ => "branch",
@@ -586,7 +587,7 @@ fn scope_menu(
         Some(Menu::Turns) => {
             let selected = match &resolved {
                 Resolved::Turn { run, .. } => Some(run.clone()),
-                Resolved::Git { .. } => None,
+                Resolved::Git { .. } | Resolved::ToolCall(_) => None,
             };
             let rows: Vec<AnyElement> = panel
                 .turns()
@@ -666,7 +667,7 @@ fn scope_menu(
                         div()
                             .flex_none()
                             .px_2()
-                            .font_family(MONO_FONT)
+                            .font_family(mono_font())
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(sha.chars().take(7).collect::<String>()),
@@ -934,7 +935,7 @@ pub fn render(
     };
     let selected_base = match &resolved {
         Resolved::Git { base, .. } => base.clone(),
-        Resolved::Turn { .. } => None,
+        Resolved::Turn { .. } | Resolved::ToolCall(_) => None,
     };
     let can_pick_base = matches!(
         resolved,
@@ -1030,7 +1031,7 @@ pub fn render(
         left = left.child(
             div()
                 .flex_none()
-                .font_family(MONO_FONT)
+                .font_family(mono_font())
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(sha.chars().take(7).collect::<String>()),
@@ -1143,8 +1144,8 @@ pub fn render(
                 .items_center()
                 .gap_1()
                 .mr_1()
-                .font_family(MONO_FONT)
-                .text_size(px(10.))
+                .font_family(mono_font())
+                .text_size(px(11.))
                 .child(
                     div()
                         .text_color(view::addition_foreground(theme))

@@ -23,6 +23,20 @@ pub struct AddToMachine {
     pub destination: String,
     /// Ignored files to bring along, relative to the project.
     pub files: Vec<String>,
+    /// Answers once the clone and its files are there, and leaves the open thread open.
+    pub waits: bool,
+}
+
+type Ready = Box<dyn FnOnce(&mut Session, Result<ProjectId, String>, &mut Context<Session>)>;
+
+/// Who waits for a clone started at another time than `after` (`waitForClone`).
+pub(super) struct Waiting {
+    server: ServerKey,
+    project: ProjectId,
+    after: Option<String>,
+    seen: bool,
+    cloned: bool,
+    ready: Ready,
 }
 
 /// Files a cloned project still gets, or what became of them (`ProjectFileCopy`).
@@ -145,6 +159,7 @@ impl Session {
                     this.machine_mut(key).clones = clones;
                     this.tell_clones(cx);
                     this.copy_owed(cx);
+                    this.answer_waiting(cx);
                     cx.notify();
                 });
                 if applied.is_err() {
@@ -180,7 +195,8 @@ impl Session {
                 continue;
             }
             let settled_well = matches!(phase, "running" | "done");
-            if settled_well && self.quiet_clones.contains(project) {
+            let quiet = self.quiet_clones.contains(project) || self.held_clones.contains(project);
+            if settled_well && quiet {
                 continue;
             }
             let said = format!("{phase}:{}:{}", progress(clone), text(clone, "error"));
@@ -284,12 +300,12 @@ impl Session {
     }
 
     /// `addProjectToMachine`: clones the project there and opens it. The files are read first, so
-    /// they are copied as they were when this was asked.
+    /// they are copied as they were when this was asked. `done` gets the new project.
     pub fn add_to_machine(
         &mut self,
         request: AddToMachine,
         cx: &mut Context<Self>,
-        done: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
+        done: impl FnOnce(&mut Self, Result<ProjectId, String>, &mut Context<Self>) + 'static,
     ) {
         let AddToMachine {
             source,
@@ -297,6 +313,7 @@ impl Session {
             remote,
             destination,
             files,
+            waits,
         } = request;
         let reads: Vec<_> = (files.into_iter())
             .map(|path| {
@@ -310,8 +327,11 @@ impl Session {
         let folder = crate::project_groups::path_in_repository(&source)
             .unwrap_or_default()
             .to_owned();
+        // The clone can be listed before its start is answered.
+        let held = new_id();
+        self.held_clones.insert(held.clone());
         let mut input = json!({
-            "projectId": new_id(),
+            "projectId": held,
             "title": source.title,
             "createdAt": crate::time::iso_from_ms(crate::time::now_ms()),
             "remoteUrl": remote,
@@ -341,34 +361,86 @@ impl Session {
             let _ = this.update(cx, |this, cx| {
                 let started = match started {
                     Ok(started) => started,
-                    Err(error) => return done(this, Err(error), cx),
+                    Err(error) => {
+                        this.held_clones.remove(&held);
+                        return done(this, Err(error), cx);
+                    }
                 };
                 let project = text(&started, "projectId").to_owned();
+                let earlier = before.iter().find(|clone| text(clone, "projectId") == project);
+                let after = earlier.map(|clone| text(clone, "startedAt").to_owned());
                 if !files.is_empty() {
-                    let earlier = before.iter().find(|clone| text(clone, "projectId") == project);
                     let owed = Copy::Owed {
                         server: target,
                         cwd: text(&started, "cwd").to_owned(),
                         folder,
-                        after: earlier.map(|clone| text(clone, "startedAt").to_owned()),
+                        after: after.clone(),
                         seen: false,
                         files,
                     };
                     this.copies.insert(project.clone(), owed);
                     this.copy_owed(cx);
                 }
+                if waits {
+                    let ready = move |this: &mut Self, result, cx: &mut Context<Self>| {
+                        this.held_clones.remove(&held);
+                        done(this, result, cx);
+                        this.tell_clones(cx);
+                    };
+                    this.waiting.push(Waiting {
+                        server: target,
+                        project,
+                        after,
+                        seen: false,
+                        cloned: false,
+                        ready: Box::new(ready),
+                    });
+                    return this.answer_waiting(cx);
+                }
+                this.held_clones.remove(&held);
                 this.quiet_clones.insert(project.clone());
                 let on_source = matches!(&this.selection, Selection::Draft { project, .. } if *project == source.id);
                 if on_source {
-                    this.move_draft_to(target, Some(project), cx);
+                    this.move_draft_to(target, Some(project.clone()), cx);
                 } else {
-                    this.start_draft_on(target, project, cx);
+                    this.start_draft_on(target, project.clone(), cx);
                 }
-                done(this, Ok(()), cx);
+                done(this, Ok(project), cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Tells those who wait for a clone that it and its files are there, or what went wrong.
+    fn answer_waiting(&mut self, cx: &mut Context<Self>) {
+        for mut wait in std::mem::take(&mut self.waiting) {
+            let machine = (self.machines.iter()).find(|machine| machine.key == wait.server);
+            let clone = machine.and_then(|machine| {
+                (machine.clones.iter()).find(|clone| {
+                    text(clone, "projectId") == wait.project
+                        && wait.after.as_deref() != Some(text(clone, "startedAt"))
+                })
+            });
+            wait.seen |= clone.is_some();
+            wait.cloned |= clone.is_some_and(|clone| text(clone, "phase") == "done");
+            let answer = if wait.cloned {
+                match self.copies.get(&wait.project) {
+                    None => Some(Ok(wait.project.clone())),
+                    Some(Copy::Failed { failures, .. }) => Some(Err(failures.join("\n"))),
+                    Some(_) => None,
+                }
+            } else {
+                let error = clone.and_then(|clone| clone["error"].as_str());
+                let running = clone.is_some_and(|clone| text(clone, "phase") == "running");
+                (wait.seen && !running)
+                    .then(|| Err(error.unwrap_or("Could not start the clone.").to_owned()))
+            };
+            match answer {
+                Some(answer) => (wait.ready)(self, answer, cx),
+                None => self.waiting.push(wait),
+            }
+        }
     }
 
     /// Writes the files of the clones that are done; a clone that is gone needs none.
@@ -461,6 +533,7 @@ impl Session {
                     this.copies
                         .insert(project, Copy::Failed { title, failures });
                 }
+                this.answer_waiting(cx);
                 cx.notify();
             });
         })

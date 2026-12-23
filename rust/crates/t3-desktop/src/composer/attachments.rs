@@ -76,6 +76,8 @@ pub(super) struct Attachments {
     surface: Option<Surface>,
     /// Enter was pressed before everything was uploaded: the message goes once it is.
     pub held: bool,
+    /// It was the opposite of what Enter does (`submit_as`).
+    pub held_other: bool,
     menu: bool,
     offline: bool,
 }
@@ -269,7 +271,18 @@ pub fn draft_written(id: &str, cx: &App) -> bool {
     DraftStore::written(id, cx)
 }
 
-fn surface(session: &Session) -> Option<Surface> {
+/// Drops what an ended edit left behind.
+pub(super) fn forget_draft(key: &str, cx: &mut App) {
+    saved_drafts(cx).remove(key);
+}
+
+fn surface(session: &Session, editing: Option<&super::queued::Editing>) -> Option<Surface> {
+    if let Some(editing) = editing {
+        return Some(Surface {
+            key: editing.key(),
+            home: None,
+        });
+    }
     Some(Surface {
         key: session.surface_thread_id()?,
         home: session.open_draft_home().map(|(_, home)| home),
@@ -281,7 +294,7 @@ impl Composer {
     /// brings the new ones back.
     pub(super) fn switch_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         saved(cx);
-        let next = surface(self.session.read(cx));
+        let next = surface(self.session.read(cx), self.editing.as_ref());
         let previous = std::mem::replace(&mut self.attachments.surface, next.clone());
         if previous == next {
             return;
@@ -342,8 +355,36 @@ impl Composer {
         }
     }
 
+    /// A draft for the composer to open, with files that are uploaded already.
+    pub(super) fn put_draft(
+        &mut self,
+        key: &str,
+        message: &Outgoing,
+        terminal_contexts: HashMap<String, Value>,
+        cx: &mut App,
+    ) {
+        let draft = SavedDraft {
+            attached: message.attachments.len(),
+            text: message.text.clone(),
+            terminal_contexts,
+            reply: message.reply.clone(),
+            ..SavedDraft::default()
+        };
+        saved_drafts(cx).insert(key.to_owned(), draft);
+        self.attachments
+            .lists
+            .insert(key.to_owned(), message.attachments.clone());
+    }
+
+    pub(super) fn drop_files(&mut self, key: &str) -> Vec<Attachment> {
+        self.attachments.lists.remove(key).unwrap_or_default()
+    }
+
     /// The draft of `surface` as the composer holds it, for the disk.
     fn note(&self, surface: &Surface, cx: &mut App) {
+        if super::queued::is_queued_key(&surface.key) {
+            return;
+        }
         let picks = picks::of(&surface.key, cx).cloned();
         let text = match self.question_request {
             Some(_) => self.stashed_prompt.clone().unwrap_or_default().into(),
@@ -883,13 +924,18 @@ impl Composer {
     }
 
     /// The server deletes what was uploaded for a message that will not be sent.
-    fn discard(&mut self, attachment: &Attachment, cx: &mut Context<Self>) {
+    pub(super) fn discard(&mut self, attachment: &Attachment, cx: &mut Context<Self>) {
         let running = self.attachments.uploads.remove(&attachment.id);
         let stored = match &attachment.upload {
             Upload::Ready(id) => Some(id.clone()),
             _ => running.and_then(|running| running.minted.get().cloned()),
         };
-        if let Some(id) = stored {
+        // The queued message being edited still holds it.
+        let kept = |id: &String| {
+            let editing = self.editing.as_ref();
+            editing.is_some_and(|editing| editing.kept.contains(id))
+        };
+        if let Some(id) = stored.filter(|id| !kept(id)) {
             self.session.update(cx, |session, cx| {
                 session.rpc(
                     "attachments.delete",
@@ -972,7 +1018,7 @@ impl Composer {
     pub(super) fn send_held(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.attachments.held && self.attachments_ready(cx) {
             self.attachments.held = false;
-            self.submit(window, cx);
+            self.submit_as(self.attachments.held_other, window, cx);
         }
     }
 
@@ -1015,8 +1061,9 @@ impl Composer {
     }
 
     /// Holds a send whose attachments are still on their way, starting failed ones again.
-    pub(super) fn hold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn hold(&mut self, other: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.attachments.held = true;
+        self.attachments.held_other = other;
         let failed: Vec<String> = self
             .attached(cx)
             .iter()
@@ -1258,7 +1305,7 @@ impl Composer {
             let row = |id: &'static str, glyph: &'static str, label: &'static str| {
                 crate::menu::row(id, theme)
                     .child(crate::menu::glyph(glyph, theme.muted_foreground))
-                    .child(label)
+                    .child(crate::menu::Name(label.into()))
             };
             deferred(
                 div()

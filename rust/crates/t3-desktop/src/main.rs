@@ -3,6 +3,7 @@
 mod activity;
 mod add_project;
 mod add_to_machine;
+mod approval;
 mod assets;
 mod attachment_view;
 mod attachments;
@@ -32,6 +33,8 @@ mod environments;
 mod file_icons;
 mod file_link;
 mod files;
+mod find;
+mod force_stop;
 mod frames;
 mod guest_share;
 mod highlight;
@@ -39,6 +42,7 @@ mod issues;
 mod keybindings;
 mod linked_items;
 mod list_states;
+mod locale;
 mod mentions;
 mod menu;
 mod message_footer;
@@ -48,7 +52,10 @@ mod open_vsx;
 mod palette;
 mod peer_links;
 mod permissions;
+mod plan_card;
 mod pr_detail;
+mod prefs;
+mod preview;
 mod project_groups;
 mod project_icon;
 mod pull_requests;
@@ -58,6 +65,7 @@ mod reply;
 mod right_panel;
 mod saved_views;
 mod sent_attachments;
+mod sent_message;
 mod session;
 mod settings;
 mod side_chat;
@@ -73,6 +81,7 @@ mod theme_editor;
 mod theme_import;
 mod theme_palette;
 mod thread_details;
+mod thread_end;
 mod thread_groups;
 mod thread_list;
 mod thread_menu;
@@ -87,6 +96,7 @@ mod toast;
 mod ui;
 mod usage;
 mod welcome;
+mod work_log;
 mod workflows;
 mod workspace;
 
@@ -118,6 +128,8 @@ actions!(
         /// `usage.open`.
         OpenUsage,
         SettleThread,
+        /// `chat.find`.
+        FindInThread,
         PinThread,
         CopyReference,
         UndoThreadAction,
@@ -196,6 +208,7 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
     let pick = |mac_key: &'static str, other: &'static str| if mac { mac_key } else { other };
     let terminal = Some("Terminal");
     let not_terminal = Some("!Terminal");
+    let usage = Some(usage::CONTEXT);
     vec![
         (pick("cmd-b", "ctrl-b"), "sidebar.toggle", None),
         (pick("cmd-alt-b", "ctrl-alt-b"), "rightPanel.toggle", None),
@@ -204,6 +217,7 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
             "commandPalette.toggle",
             not_terminal,
         ),
+        (pick("cmd-f", "ctrl-f"), "chat.find", not_terminal),
         (pick("cmd-p", "ctrl-p"), "filePicker.toggle", not_terminal),
         (
             pick("cmd-shift-f", "ctrl-shift-f"),
@@ -267,6 +281,43 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
             "thread.undo",
             Some("!Terminal && !Input"),
         ),
+        ("c", "usage.cost", usage),
+        ("t", "usage.tokens", usage),
+        ("l", "usage.limits", usage),
+        (pick("cmd-shift-1", "ctrl-!"), "usage.period.day", usage),
+        (pick("cmd-shift-2", "ctrl-@"), "usage.period.week", usage),
+        (pick("cmd-shift-3", "ctrl-#"), "usage.period.month", usage),
+        (pick("cmd-shift-4", "ctrl-$"), "usage.period.quarter", usage),
+        (
+            pick("cmd-shift-m", "ctrl-shift-m"),
+            "modelPicker.toggle",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-h", "ctrl-shift-h"),
+            "composer.host",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-e", "ctrl-shift-e"),
+            "composer.effort",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-a", "ctrl-shift-a"),
+            "composer.mode",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-x", "ctrl-shift-x"),
+            "composer.workspace",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-g", "ctrl-shift-g"),
+            "composer.branch",
+            not_terminal,
+        ),
     ]
 }
 
@@ -302,13 +353,18 @@ fn open_main_window(cx: &mut App) {
     opened.detach_and_log_err(cx);
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    if std::env::args().nth(1).as_deref() == Some(preview::ARGUMENT) {
+        return t3_preview::run(&assets::INTER);
+    }
+    frames::launched();
     gpui_kit::application()
         .with_assets(assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
             assets::load_fonts(cx);
             dialog::init(cx);
+            prefs::apply(cx);
             set_appearance_mode(
                 match std::env::var("T3_DESKTOP_THEME").as_deref() {
                     Ok("light") => AppearanceMode::Light,
@@ -355,4 +411,5 @@ fn main() {
             open_main_window(cx);
             cx.activate(true);
         });
+    std::process::ExitCode::SUCCESS
 }

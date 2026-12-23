@@ -68,6 +68,10 @@ opt-level = 3
 debug-assertions = false
 overflow-checks = false
 
+# Per-pixel work and a JavaScript engine: a dev build's previews would take seconds.
+[profile.dev.package.t3-preview]
+opt-level = 3
+
 [profile.dev.package.fast_image_resize]
 opt-level = 3
 debug-assertions = false
@@ -85,3 +89,6 @@ fff-notify-debouncer-full = { path = "vendor/fff-notify-debouncer-full" }
 # The text system refuses fallback faces without a Latin `m`, which drops colour emoji fonts from
 # a font's fallback list (emoji then render monochrome in DejaVu Sans). See vendor/README.md.
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
+# Find in a thread draws a match in its own text colour, and never reads a phrase across two
+# paragraphs or table cells. See vendor/README.md.
+gpui-base = { path = "vendor/gpui-base" }

@@ -612,6 +612,11 @@ impl TerminalDrawer {
         self.thread_id(cx).is_some() && self.launch_location(cx).is_some()
     }
 
+    /// Without `terminal:operate` the terminals on the machine can only be watched.
+    pub fn is_read_only(&self, cx: &App) -> bool {
+        self.session.read(cx).grants.deny("terminal:operate")
+    }
+
     /// Follows the connection (metadata stream) and the selection (which panes are attached).
     fn sync(&mut self, cx: &mut Context<Self>) {
         let client = self.session.read(cx).client().cloned();
@@ -910,6 +915,9 @@ impl TerminalDrawer {
                 .find(|(_, summary)| summary.running_subprocess)
                 .or_else(|| listed.first())
                 .map(|((_, terminal), _)| terminal.clone());
+            if reuse.is_none() && self.is_read_only(cx) {
+                return;
+            }
             let id = reuse.unwrap_or_else(|| self.allocate_id(&thread_id));
             self.unsuppress(&thread_id, &id);
             self.threads.entry(thread_id).or_default().add_group(id);
@@ -925,7 +933,7 @@ impl TerminalDrawer {
         let Some(thread_id) = self.thread_id(cx) else {
             return;
         };
-        if !self.available(cx) {
+        if !self.available(cx) || self.is_read_only(cx) {
             return;
         }
         let id = self.allocate_id(&thread_id);
@@ -1086,6 +1094,9 @@ impl TerminalDrawer {
         let Some(thread_id) = self.thread_id(cx) else {
             return;
         };
+        if self.is_read_only(cx) {
+            return;
+        }
         let id = self.allocate_id(&thread_id);
         let placed = match &owner {
             Owner::Drawer => self
@@ -1160,6 +1171,9 @@ impl TerminalDrawer {
         let Some(thread_id) = self.thread_id(cx) else {
             return;
         };
+        if self.is_read_only(cx) {
+            return;
+        }
         let terminal_id = match (&owner, terminal_id) {
             (_, Some(id)) => id,
             (Owner::Drawer, None) => match self.threads.get(&thread_id) {
@@ -1436,8 +1450,11 @@ impl TerminalDrawer {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<TerminalPane>> {
+        let read_only = self.is_read_only(cx);
         if let Some((pane, _)) = self.panes.get(terminal_id) {
-            return Some(pane.clone());
+            let pane = pane.clone();
+            pane.update(cx, |pane, _| pane.read_only = read_only);
+            return Some(pane);
         }
         let client = self.session.read(cx).client().cloned()?;
         let launch = self.launch_location(cx)?;
@@ -1676,12 +1693,13 @@ impl TerminalDrawer {
         };
         let id = |name: &str| SharedString::from(format!("{scope}-{name}"));
         let (o1, o2, o3, o4) = (owner.clone(), owner.clone(), owner.clone(), owner.clone());
+        let read_only = self.is_read_only(cx);
         let buttons = [
             self.action_button(
                 id("terminal-split"),
                 "square-split-horizontal",
                 split_label("Split Terminal Horizontally", "Mod+D"),
-                at_limit,
+                at_limit || read_only,
                 sidebar,
                 cx,
                 move |this, window, cx| this.split(o1.clone(), Split::Horizontal, window, cx),
@@ -1690,7 +1708,7 @@ impl TerminalDrawer {
                 id("terminal-split-vertical"),
                 "square-split-vertical",
                 split_label("Split Terminal Vertically", "Mod+Shift+D"),
-                at_limit,
+                at_limit || read_only,
                 sidebar,
                 cx,
                 move |this, window, cx| this.split(o2.clone(), Split::Vertical, window, cx),
@@ -1699,7 +1717,7 @@ impl TerminalDrawer {
                 id("terminal-new"),
                 "plus",
                 suffix("New Terminal", "Mod+N"),
-                false,
+                read_only,
                 sidebar,
                 cx,
                 move |this, window, cx| this.new_terminal(o3.clone(), window, cx),
@@ -1708,7 +1726,7 @@ impl TerminalDrawer {
                 id("terminal-close"),
                 "trash-2",
                 suffix("Close Terminal", "Mod+W"),
-                false,
+                read_only,
                 sidebar,
                 cx,
                 move |this, _, cx| this.request_close(o4.clone(), None, cx),
@@ -1834,6 +1852,7 @@ impl TerminalDrawer {
                 let group_name = SharedString::from(format!("tab-group-{terminal_id}"));
                 let activate = terminal_id.clone();
                 let close = terminal_id.clone();
+                let read_only = self.is_read_only(cx);
                 let (activate_owner, close_owner) = (owner.clone(), owner.clone());
                 tabs = tabs.child(
                     div()
@@ -1877,15 +1896,19 @@ impl TerminalDrawer {
                                         .group_hover(group_name, Styled::visible)
                                         .child(icon("x", px(12.), fg)),
                                 )
-                                .tip(close_label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.request_close(
-                                        close_owner.clone(),
-                                        Some(close.clone()),
-                                        cx,
-                                    );
-                                })),
+                                .when(read_only, |button| button.opacity(0.64))
+                                .when(!read_only, |button| {
+                                    button.tip(close_label).on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.request_close(
+                                                close_owner.clone(),
+                                                Some(close.clone()),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                }),
                         )
                         .child(
                             div()

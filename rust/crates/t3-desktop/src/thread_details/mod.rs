@@ -10,7 +10,7 @@ mod gauges;
 pub mod git;
 pub mod git_logic;
 pub mod items;
-mod limits;
+pub mod limits;
 mod lineage;
 pub mod publish;
 pub mod pull_requests;
@@ -47,7 +47,7 @@ use git::Runner;
 use items::Block;
 
 /// `--thread-details-panel-width`.
-const WIDTH: f32 = 280.;
+pub const WIDTH: f32 = 280.;
 /// `THREAD_DETAILS_CARD_GAP`.
 const GAP: f32 = 12.;
 /// `DETAILS_CARD_CLEARANCE`, between the chat lane and the card.
@@ -81,6 +81,8 @@ pub enum Request {
     /// The scheduled tasks page, with this task's editor open.
     Automations(Option<Value>),
     Usage,
+    /// "Set up" of an agent's limits, which need its sign-in read.
+    UsageAccess(crate::usage::access::Prompt),
     /// Text for the composer (Fix and Resolve).
     Compose(String),
 }
@@ -124,6 +126,8 @@ pub struct ThreadDetails {
     container: Rc<Cell<Bounds<Pixels>>>,
     /// A device floating over the canvas: its left edge, right edge and top.
     obstacle: Option<(f32, f32, f32)>,
+    /// The room the find bar takes above the card.
+    above: f32,
     placed: Option<(CardSpan, bool)>,
     menu: Option<Menu>,
     submenus: menu::Submenus,
@@ -199,6 +203,7 @@ impl ThreadDetails {
             popovers: HashSet::new(),
             container: Rc::new(Cell::new(Bounds::default())),
             obstacle: None,
+            above: 0.,
             placed: None,
             menu: None,
             submenus: menu::Submenus::default(),
@@ -279,7 +284,7 @@ impl ThreadDetails {
             }
             _ => height,
         };
-        let room = bottom - GAP * 2.;
+        let room = bottom - GAP * 2. - self.above;
         (room >= 160.).then_some(room)
     }
 
@@ -350,13 +355,23 @@ impl ThreadDetails {
         let span = CardSpan {
             left,
             right: left + WIDTH,
-            bottom: GAP + self.heights.get()[0].min(f32::from(size.height) - GAP * 2.),
+            bottom: GAP
+                + self.above
+                + self.heights.get()[0].min(f32::from(size.height) - GAP * 2. - self.above),
         };
         let placed = (self.beside_chat() && self.selection(cx).is_some())
             .then(|| (span, self.inline_height().is_some() && self.is_open(cx)));
         if self.placed != placed {
             self.placed = placed;
             cx.emit(Placed(placed));
+        }
+    }
+
+    pub fn set_above(&mut self, above: f32, cx: &mut Context<Self>) {
+        if self.above != above {
+            self.above = above;
+            self.place(cx);
+            cx.notify();
         }
     }
 
@@ -439,6 +454,7 @@ impl ThreadDetails {
                             this.close_menu(cx);
                         }
                     }))
+                    .on_escape(cx.listener(|this, (), _, cx| this.close_menu(cx)))
                     .child(body),
             ),
         )
@@ -739,7 +755,7 @@ impl ThreadDetails {
                 // `gap-1.5` around a `size-3` glyph; only radio rows pull it out (`-mx-0.5`).
                 let content = |glyph: &'static str, pull: f32, label: gpui_kit::SharedString| {
                     let glyph = icon(glyph, px(12.), theme.foreground).mx(px(-pull));
-                    let label = div().flex_1().min_w_0().truncate().child(label);
+                    let label = div().flex_1().min_w_0().child(menu::Name(label));
                     let row = div().flex().flex_1().min_w_0().items_center();
                     row.gap(px(6.)).child(glyph).child(label)
                 };
@@ -1070,7 +1086,11 @@ impl Render for ThreadDetails {
             Some(Menu::Path(at)) => Some(self.path_menu(at, &theme, cx)),
             _ => None,
         };
-        let top = if inline.is_some() { GAP } else { 8. };
+        let top = if inline.is_some() {
+            GAP + self.above
+        } else {
+            8.
+        };
         root.child(div().absolute().top(px(top)).right(px(GAP)).child(card))
             .children(menu)
     }
