@@ -49,6 +49,7 @@ use crate::bridge::{self, Batch, Pump};
 use crate::environments;
 use crate::thread_list::Group;
 use crate::timeline::{self, Row, Timeline};
+use crate::work_log::detail::Details;
 pub use arrange::DropStep;
 pub use machine::Machine;
 
@@ -286,6 +287,8 @@ impl EventEmitter<RequestGuestShare> for Session {}
 pub struct RequestThreadGroup(pub crate::thread_groups::Request);
 
 impl EventEmitter<RequestThreadGroup> for Session {}
+
+impl EventEmitter<crate::subagents::OpenSubagent> for Session {}
 
 /// Opens "Move thread to project" (`openThreadWorkspaceDialog`).
 pub struct RequestThreadMove(pub ThreadId);
@@ -780,7 +783,9 @@ impl Session {
         let root = self.workspace_root_of_thread(&id);
         let kept_at = self.thread_file(&id);
         let away = !self.is_connected();
+        let streams_output = self.supports("commandOutputStreaming");
         self.thread.update(cx, |thread, cx| {
+            thread.details.streams_output = streams_output;
             thread.open(id, root, client, None, cx);
             thread.kept_at = kept_at;
             if away {
@@ -1022,7 +1027,9 @@ impl Session {
                             .unwrap_or_default();
                         this.open_visit = Some(launched.thread_id.clone());
                         let kept_at = this.thread_file(&launched.thread_id);
+                        let streams_output = this.supports("commandOutputStreaming");
                         this.thread.update(cx, |thread, cx| {
+                            thread.details.streams_output = streams_output;
                             thread.open(launched.thread_id, root, client, Some(seed), cx);
                             thread.kept_at = kept_at;
                         });
@@ -1744,6 +1751,20 @@ impl Session {
         .detach();
     }
 
+    /// `onOpenThread`: a thread this one started, beside it or in its place.
+    pub fn open_beside(
+        &mut self,
+        thread: ThreadId,
+        intent: crate::subagents::Intent,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(host) = &self.host {
+            host.update(cx, |host, cx| host.open_beside(thread, intent, cx));
+            return;
+        }
+        cx.emit(crate::subagents::OpenSubagent { thread, intent });
+    }
+
     pub fn show_workflow_run(&mut self, run_id: String, cx: &mut Context<Self>) {
         self.show_workflow_run_on(self.current, run_id, cx);
     }
@@ -2453,8 +2474,10 @@ pub struct ThreadModel {
     pub facts: u64,
     /// What the list shows, derived from `detail`.
     pub timeline: Timeline,
-    /// Expanded folds and work groups, by key.
+    /// Expanded folds, work groups and entries, by key.
     pub expanded: HashSet<String>,
+    /// What the open entries fetched.
+    pub details: Details,
     pub workspace_root: String,
     pub list: ListState,
     pub error: Option<SharedString>,
@@ -2469,13 +2492,13 @@ pub struct ThreadModel {
     resume: ResumeCursor,
     /// Text deltas that didn't line up with the held text, for this thread.
     delta_mismatches: u8,
-    /// Repaints the "Working for" row once a second, only while a run is live.
+    /// Repaints what counts seconds once a second, only while something is at work.
     ticker: Option<Task<()>>,
     /// The thread's file in the machine's cache.
     kept_at: Option<std::path::PathBuf>,
     /// Writes that file a while after a change; set while one waits.
     keep: Option<Task<()>>,
-    /// The "Working for" row was drawn since its last tick. A thread hidden behind another screen
+    /// What counts seconds was drawn since the last tick. A thread hidden behind another screen
     /// doesn't draw it, so its ticks repaint nothing.
     pub working_drawn: std::cell::Cell<bool>,
 }
@@ -2488,6 +2511,7 @@ impl ThreadModel {
             facts: 0,
             timeline: Timeline::default(),
             expanded: HashSet::new(),
+            details: Details::default(),
             workspace_root: String::new(),
             list: new_list_state(0),
             error: None,
@@ -2580,6 +2604,7 @@ impl ThreadModel {
         self.facts += 1;
         self.timeline = Timeline::default();
         self.expanded.clear();
+        self.details.clear();
         self.error = None;
         self.wanted = None;
         self.list = new_list_state(0);
@@ -2723,6 +2748,10 @@ impl ThreadModel {
         } else if let Some((old, new_len)) = splice {
             self.list.splice(old, new_len);
         }
+        if !self.expanded.is_empty() {
+            self.details
+                .follow(detail, &self.timeline.rows, self.client.as_ref(), cx);
+        }
         self.ensure_ticker(cx);
         if let Some(message) = self.wanted.take() {
             self.show_message(message, cx);
@@ -2757,33 +2786,63 @@ impl ThreadModel {
                 .position(|row| matches!(row, Row::User(at) | Row::Assistant(at) if *at == item))
         };
         if place(self.rows()).is_none()
-            && let Some(run) = &detail.rows[item].item.base.run_id
+            && let Some(fold) = self.timeline.fold_over(item).map(str::to_owned)
         {
-            let fold = format!("fold:{run}");
-            if !self.expanded.contains(&fold) {
-                self.toggle(fold, cx);
-            }
+            self.toggle(fold, cx);
         }
         if let Some(row) = place(self.rows()) {
             self.scroll_to_row(row, cx);
         }
     }
 
-    /// Opens or closes a fold or work group.
+    /// An entry's detail changed under it.
+    pub fn redraw_item(&mut self, item: &str, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else { return };
+        let is_item = |at: &usize| detail.rows[*at].item.base.id == item;
+        let row = self.timeline.rows.iter().position(|row| match row {
+            Row::Entry { item, .. } => is_item(item),
+            Row::Group { group, .. }
+            | Row::Live { group, .. }
+            | Row::Thinking {
+                group: Some(group), ..
+            } => group.open && group.entries.iter().any(is_item),
+            _ => false,
+        });
+        if let Some(row) = row {
+            self.list.remeasure_items(row..row + 1);
+            cx.notify();
+        }
+    }
+
+    /// Opens or closes a fold, a work group or an entry.
     pub fn toggle(&mut self, key: String, cx: &mut Context<Self>) {
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
         }
         self.rederive(None, false, cx);
+        if self.expanded.is_empty() {
+            self.details.clear();
+        }
         cx.notify();
     }
 
+    /// Something in the timeline counts seconds: the live run, or a subagent at work.
+    fn keeps_time(&self) -> bool {
+        self.detail.as_ref().is_some_and(|detail| {
+            detail.activity_run().is_some()
+                || (detail.subagents.iter().any(|agent| {
+                    let status = agent["status"].as_str().unwrap_or("");
+                    crate::subagents::logic::is_active(status)
+                }) && self
+                    .timeline
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row, Row::Subagents(_))))
+        })
+    }
+
     fn ensure_ticker(&mut self, cx: &mut Context<Self>) {
-        let live = self
-            .detail
-            .as_ref()
-            .is_some_and(|detail| detail.activity_run().is_some());
-        if !live {
+        if !self.keeps_time() {
             self.ticker = None;
             return;
         }
@@ -2797,18 +2856,12 @@ impl ThreadModel {
                     .await;
                 let keep = this
                     .update(cx, |this, cx| {
-                        let Some(ix) = this
-                            .timeline
-                            .rows
-                            .iter()
-                            .position(|row| matches!(row, Row::Working { .. }))
-                        else {
+                        if !this.keeps_time() {
                             // Let `ensure_ticker` start a new one when a run goes live again.
                             this.ticker = None;
                             return false;
-                        };
+                        }
                         if this.working_drawn.take() {
-                            this.list.splice(ix..ix + 1, 1);
                             cx.notify();
                         }
                         true

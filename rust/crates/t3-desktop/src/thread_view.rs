@@ -28,9 +28,10 @@ use crate::find::{Painting, ThreadFind, Within};
 use crate::session::rewind::Target;
 use crate::session::{Selection, Session, ThreadModel};
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, RADIUS_XL, TOPBAR_HEIGHT, Theme};
-use crate::timeline::{Row, answered_lines, entry_label, is_live};
+use crate::timeline::{Row, is_live};
 use crate::ui::Tipped as _;
 use crate::ui::{ButtonKind, button, icon, theme};
+use crate::work_log::{self, row::Place};
 use crate::{ToggleRightPanel, ToggleSidebar, time};
 
 /// `text-sm leading-relaxed`.
@@ -1009,15 +1010,19 @@ fn render_row(
         let id = text.id.clone();
         text.view(id, painting, &theme, window, cx)
     });
+    let work = model.read(cx).rows().get(ix).cloned().and_then(|row| {
+        let place = Place {
+            row: ix,
+            model: model.clone(),
+            session: session.clone(),
+            theme: theme.clone(),
+        };
+        work_log::row::render(&row, &place, window, cx)
+    });
     let model = model.read(cx);
     let (Some(detail), Some(row)) = (&model.detail, model.rows().get(ix)) else {
         return div().into_any_element();
     };
-    let next_is_work = matches!(
-        model.rows().get(ix + 1),
-        Some(Row::Entry(_) | Row::Group { .. } | Row::Interrupted(_) | Row::Approval(_))
-    );
-    let root = &model.workspace_root;
     let (content, bottom): (AnyElement, gpui_kit::Pixels) = match row {
         Row::User(item) => {
             let message = &detail.rows[*item].item;
@@ -1039,10 +1044,14 @@ fn render_row(
             )
         }
         Row::Assistant(item) => {
-            // Only a finished run's last reply carries the (hover) footer row.
+            // Only a finished run's last reply carries the (hover) footer row, unless work that
+            // follows it has the footer under it.
             let item_ref = &detail.rows[*item].item;
             let terminal = !is_live(item_ref, detail)
-                && matches!(model.rows().get(ix + 1), None | Some(Row::User(_)));
+                && !model.rows()[ix + 1..]
+                    .iter()
+                    .take_while(|row| !matches!(row, Row::User(_)))
+                    .any(|row| matches!(row, Row::Assistant(_) | Row::Meta(_)));
             (
                 assistant_message(item_ref, text, terminal, session, &theme, cx),
                 px(if terminal { 16. } else { 8. }),
@@ -1078,22 +1087,13 @@ fn render_row(
                 px(6.),
             )
         }
-        Row::Thinking => (
-            work_line(
-                "brain",
-                "Thinking".into(),
-                None,
-                theme.muted_foreground,
-                &theme,
-            ),
-            px(8.),
-        ),
         Row::Fold {
-            run_id,
+            key,
             label,
             expanded,
+            ..
         } => {
-            let key = format!("fold:{run_id}");
+            let key = key.clone();
             // The settled turn fold sits on the same rule as the live "Working for" row.
             (
                 div()
@@ -1115,125 +1115,43 @@ fn render_row(
                 px(6.),
             )
         }
-        Row::Entry(item)
-            if let Some(divider) = event_divider(&detail.rows[*item].item, session, &theme, cx) =>
-        {
-            (divider.into_any_element(), px(8.))
-        }
-        Row::Entry(item) => {
-            let item = &detail.rows[*item].item;
-            let live = is_live(item, detail);
-            let (icon_name, label, extra) = entry_label(item, live, root);
-            let color = if item.body.type_name() == "reasoning" {
-                theme.secondary_label
-            } else {
-                theme.foreground.opacity(0.8)
-            };
+        Row::Event(item) => {
+            let divider = event_divider(&detail.rows[*item].item, session, &theme, cx);
             (
-                work_line(icon_name, label, extra, color, &theme),
-                px(if next_is_work { 0. } else { 8. }),
+                divider.unwrap_or_else(div).into_any_element(),
+                px(
+                    if work_log::kind(&detail.rows[*item].item) == "compaction" {
+                        16.
+                    } else {
+                        8.
+                    },
+                ),
             )
         }
-        Row::Group {
-            key,
-            entries,
-            summary,
-            expanded,
-        } => {
-            let key = key.clone();
-            let mut column = div().flex().flex_col().child(toggle_line(
-                SharedString::from(key.clone()),
-                summary.clone(),
-                *expanded,
-                &theme,
-                move |cx| model_entity.update(cx, |model, cx| model.toggle(key.clone(), cx)),
-            ));
-            if *expanded {
-                let mut inner = div().flex().flex_col().pl_4();
-                for entry in entries {
-                    let item = &detail.rows[*entry].item;
-                    let (icon_name, label, extra) = entry_label(item, is_live(item, detail), root);
-                    inner = inner.child(work_line(
-                        icon_name,
-                        label,
-                        extra,
-                        theme.secondary_label,
-                        &theme,
-                    ));
-                }
-                column = column.child(inner);
-            }
-            (
-                column.into_any_element(),
-                px(if next_is_work { 0. } else { 8. }),
-            )
-        }
+        Row::Plan { .. } => (div().into_any_element(), px(0.)),
+        Row::Entry { .. }
+        | Row::Group { .. }
+        | Row::Live { .. }
+        | Row::Thinking { .. }
+        | Row::Subagents(_) => (
+            work.unwrap_or_else(|| div().into_any_element()),
+            px(match (model.rows().get(ix + 1), row) {
+                (Some(next), _) if is_work_log(next) && is_work_log(row) => 0.,
+                (
+                    _,
+                    Row::Group { group, .. }
+                    | Row::Live { group, .. }
+                    | Row::Thinking {
+                        group: Some(group), ..
+                    },
+                ) if group.open => 4.,
+                _ => 8.,
+            }),
+        ),
         Row::Approval(item) => (
             approval_card(&detail.rows[*item].item, detail, session, &theme, cx),
             px(16.),
         ),
-        Row::Answered(item) => {
-            let mut column = div().flex().flex_col();
-            for (question, answer) in answered_lines(&detail.rows[*item].item) {
-                column = column.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .min_h(px(24.))
-                        .py(px(2.))
-                        .px(px(2.))
-                        .text_sm()
-                        .line_height(BODY_LINE)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .w(px(24.))
-                                .justify_center()
-                                .child(icon("message-circle", px(16.), theme.icon_muted)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(theme.secondary_label)
-                                        .child(question),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(theme.foreground.opacity(0.9))
-                                        .child(answer),
-                                ),
-                        ),
-                );
-            }
-            (
-                column.into_any_element(),
-                px(if next_is_work { 0. } else { 8. }),
-            )
-        }
-        Row::Summarized { entry, summary } => {
-            let item = &detail.rows[*entry].item;
-            let (icon_name, _, _) = entry_label(item, false, root);
-            (
-                work_line(
-                    icon_name,
-                    summary.clone(),
-                    None,
-                    theme.foreground.opacity(0.8),
-                    &theme,
-                ),
-                px(if next_is_work { 0. } else { 8. }),
-            )
-        }
         Row::Meta(item) => (
             crate::message_footer::assistant(&detail.rows[*item].item, session, &theme, cx)
                 .mx_1()
@@ -1291,6 +1209,18 @@ fn render_row(
         .children(waiting)
         .pb(end)
         .into_any_element()
+}
+
+/// `timelineRowIsWorkLog`: rows without space between them.
+fn is_work_log(row: &Row) -> bool {
+    matches!(
+        row,
+        Row::Entry { .. }
+            | Row::Group { .. }
+            | Row::Live { .. }
+            | Row::Thinking { .. }
+            | Row::Approval(_)
+    )
 }
 
 /// What opening a thread's origin does.
@@ -1468,6 +1398,9 @@ fn event_divider(
         );
         return Some(system_divider(pill, theme));
     }
+    if item.body.type_name() == "compaction" {
+        return Some(compaction_divider(item, theme));
+    }
     if item.body.type_name() != "handoff" {
         return None;
     }
@@ -1539,6 +1472,79 @@ fn event_divider(
     let pill = divider_pill(id, Some("arrow-right-left"), label, None, theme).child(detail);
     let failed = item.base.status == t3_client::t3_protocol::thread::ItemStatus::Failed;
     Some(system_divider(pill, theme).when(failed, |row| row.text_color(theme.destructive)))
+}
+
+/// `ContextCompactionTimelineRow`: "Context compacted 120k → 20k tokens" in the middle of a rule.
+fn compaction_divider(item: &TurnItem, theme: &Theme) -> gpui_kit::Div {
+    use t3_client::t3_protocol::thread::ItemStatus;
+
+    let fields = work_log::fields(item);
+    let failed = item.base.status == ItemStatus::Failed;
+    let count = |name: &str| {
+        let count = fields.get(name).and_then(Value::as_f64)?;
+        Some(crate::usage::format_tokens(count))
+    };
+    let label = match item.base.status {
+        ItemStatus::Failed => "Context compaction failed",
+        ItemStatus::Cancelled | ItemStatus::Interrupted => "Context compaction stopped",
+        ItemStatus::Pending | ItemStatus::Running | ItemStatus::Waiting => "Compacting context",
+        ItemStatus::Completed | ItemStatus::Idle => "Context compacted",
+    };
+    let counts = (item.base.status != ItemStatus::Running)
+        .then(|| count("beforeTokenCount").zip(count("afterTokenCount")))
+        .flatten();
+    let ink = if failed {
+        theme.destructive
+    } else {
+        theme.muted_foreground
+    };
+    let line = if failed {
+        theme.destructive.opacity(0.3)
+    } else {
+        theme.border.opacity(0.7)
+    };
+    let rule = || div().flex_1().h(px(1.)).bg(line);
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_3()
+        .py_1()
+        .text_xs()
+        .line_height(px(16.))
+        .text_color(ink)
+        .child(rule())
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .child(icon(
+                    if failed { "circle-alert" } else { "minimize-2" },
+                    px(12.),
+                    ink,
+                ))
+                .child(div().flex_none().child(match &counts {
+                    Some((before, _)) if !failed => format!("Context compacted {before}"),
+                    _ => label.to_owned(),
+                }))
+                .when_some(counts.filter(|_| !failed), |line, (_, after)| {
+                    line.child(icon("arrow-right", px(12.), ink))
+                        .child(format!("{after} tokens"))
+                })
+                .children(
+                    work_log::text(item, "summary")
+                        .filter(|_| failed)
+                        .map(|reason| {
+                            div()
+                                .min_w_0()
+                                .opacity(0.8)
+                                .child(format!("\u{b7} {reason}"))
+                        }),
+                ),
+        )
+        .child(rule())
 }
 
 /// Above a user message: that it started a fresh session (`FreshSessionRow`), or changed the

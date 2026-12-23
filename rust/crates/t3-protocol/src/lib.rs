@@ -14,6 +14,8 @@ pub mod plan;
 pub mod rpc;
 pub mod serde_util;
 pub mod shell;
+pub mod terminal_output;
+mod terminal_output_width;
 pub mod thread;
 pub mod utf16;
 

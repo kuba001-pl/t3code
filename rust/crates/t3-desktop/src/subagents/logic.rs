@@ -760,7 +760,7 @@ pub fn prompt_title(prompt: &str) -> String {
 }
 
 /// `subagentCardDetail`: one line of plain text, without the note of a task that just ended.
-fn card_detail(raw: &str) -> Option<String> {
+pub fn card_detail(raw: &str) -> Option<String> {
     const ENDED: &str = "child task ended with status";
     if raw
         .get(..ENDED.len())

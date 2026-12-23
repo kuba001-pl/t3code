@@ -218,7 +218,7 @@ fn bucket_tokens(bucket: &Value) -> f64 {
 }
 
 /// `formatTokens`: 999, 1.2K, 3.4M.
-fn format_tokens(value: f64) -> String {
+pub fn format_tokens(value: f64) -> String {
     if value.round().abs() < 1e3 {
         return group_thousands(value.round() as i64);
     }

@@ -1,7 +1,6 @@
 //! Turns a thread's visible turn items into timeline rows the way the web app does
-//! (`apps/web/src/session-logic.ts`, `components/chat/MessagesTimeline.logic.ts`,
-//! `client-runtime/src/work-log/presentation.ts`): work entries of one run group under a
-//! summary, a finished run folds behind "Worked for …", and the live run shows "Working for …".
+//! (`components/chat/MessagesTimeline.logic.ts`): work entries of one run group under a summary,
+//! a finished run folds behind "Worked for …", and the live run's newest work is one row.
 //!
 //! Pure and cheap: rows hold indexes into `ThreadDetail::rows`, so re-deriving clones no text.
 //! [`Timeline`] re-derives only from the run an update touched (a streamed token re-derives the
@@ -11,12 +10,24 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
-use serde_json::Value;
 use t3_client::store::{ThreadDetail, item_request_id};
 use t3_client::t3_protocol::common::RunStatus;
-use t3_client::t3_protocol::thread::{ItemStatus, TurnItem, TurnItemBody};
+use t3_client::t3_protocol::thread::{Run, TurnItem, TurnItemBody};
 
 use crate::time;
+use crate::work_log::replies::{self, Entry, Reply};
+use crate::work_log::{self, Phase};
+
+/// Work entries behind one row.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Group {
+    /// The key it is open under.
+    pub key: String,
+    pub entries: Vec<usize>,
+    pub open: bool,
+    /// The entries whose own detail is open.
+    pub opened: Vec<usize>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Row {
@@ -28,34 +39,59 @@ pub enum Row {
     },
     /// A finished run's work, folded: "Worked for 5.2s".
     Fold {
-        run_id: String,
+        key: String,
         label: String,
         expanded: bool,
+        /// The stretch of detail rows with the ones it hides.
+        hides: Range<usize>,
     },
-    /// One work entry on its own line.
-    Entry(usize),
+    /// One work entry on its own line; `lone` when it is a call no group took.
+    Entry {
+        item: usize,
+        lone: bool,
+        open: bool,
+    },
     /// Several entries under a summary ("Ran 2 commands and read 1 file").
     Group {
-        key: String,
-        entries: Vec<usize>,
+        group: Group,
         summary: String,
-        expanded: bool,
+        icon: &'static str,
+    },
+    /// What the live run is doing, over everything since its last reply.
+    Live {
+        group: Group,
+        shown: usize,
+        thought: Option<usize>,
+        active: bool,
+    },
+    /// A divider: a fork, a handoff or a compaction.
+    Event(usize),
+    /// Subagents started together.
+    Subagents(Vec<usize>),
+    Plan {
+        item: usize,
+        open: bool,
     },
     /// A pending approval card.
     Approval(usize),
     /// "Run interrupted Stopped by user".
     Interrupted(usize),
-    /// An answered question: the question, then the answer.
-    Answered(usize),
-    /// One tool entry shown by its group's summary ("Ran 1 command"): its approval folded in.
-    Summarized {
-        entry: usize,
-        summary: String,
-    },
-    /// The footer (copy, fork, reply, time) of a stopped run's last reply, after its work rows.
+    /// The footer (copy, fork, reply, time) of a run's last reply, after its work rows.
     Meta(usize),
-    /// Brain row while the run has nothing else live to show.
-    Thinking,
+    /// Brain row while the run has nothing else live to show, with the work whose last call failed.
+    Thinking {
+        label: Option<String>,
+        group: Option<Group>,
+    },
+}
+
+/// The key an entry's detail is open under.
+pub fn entry_key(item: &TurnItem) -> String {
+    format!("entry:{}", item.base.id)
+}
+
+pub fn plan_key(item: &TurnItem) -> String {
+    format!("plan:{}", item.base.id)
 }
 
 /// What [`derive`] needs besides the detail.
@@ -71,38 +107,6 @@ fn is_workspace_preparation(item: &TurnItem) -> bool {
             input == "Preparing workspace" && !extra.contains_key("deferredWork")
         }
         _ => false,
-    }
-}
-
-fn is_work(item: &TurnItem) -> bool {
-    !is_workspace_preparation(item)
-        && !matches!(
-            item.body,
-            TurnItemBody::UserMessage { .. } | TurnItemBody::AssistantMessage { .. }
-        )
-        && !matches!(
-            item.body.type_name(),
-            "checkpoint" | "run_interrupt_request" | "run_interrupt_result"
-        )
-}
-
-/// Standalone work entries never join a group (`MessagesTimeline.logic.ts:2343`).
-fn is_standalone(item: &TurnItem, detail: &ThreadDetail) -> bool {
-    match &item.body {
-        TurnItemBody::ApprovalRequest { request_id, .. } => detail.is_pending(request_id),
-        _ => matches!(
-            item.body.type_name(),
-            "todo_list" | "error" | "system_notice" | "notification" | "handoff" | "fork"
-        ),
-    }
-}
-
-fn visible_in_group(item: &TurnItem, live: bool) -> bool {
-    match &item.body {
-        TurnItemBody::Reasoning { text, .. } => !text.trim().is_empty(),
-        // A settled approval leaves no row of its own; its command row tells the story.
-        TurnItemBody::ApprovalRequest { .. } => false,
-        _ => live || !matches!(item.base.status, ItemStatus::Running | ItemStatus::Idle),
     }
 }
 
@@ -123,6 +127,58 @@ fn segment_end(detail: &ThreadDetail, start: usize) -> usize {
         .map_or(detail.rows.len(), |len| start + len)
 }
 
+/// How an item takes part in the timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Prompt,
+    /// A message sent into the run while it worked.
+    Steer,
+    Reply,
+    /// Joins a group.
+    Work,
+    /// A row of its own.
+    Alone,
+    Pending,
+    Plan,
+    Subagent,
+    Event,
+    Interrupted,
+}
+
+fn kind_of(item: &TurnItem, detail: &ThreadDetail) -> Option<Kind> {
+    Some(match &item.body {
+        // The answer to a question shows in the question's row.
+        TurnItemBody::UserMessage { message_id, .. } if message_id.starts_with("async-answer:") => {
+            return None;
+        }
+        TurnItemBody::UserMessage { input_intent, .. } => {
+            if matches!(input_intent.as_str(), "steer" | "promoted_queued_to_steer") {
+                Kind::Steer
+            } else {
+                Kind::Prompt
+            }
+        }
+        TurnItemBody::AssistantMessage { .. } => Kind::Reply,
+        TurnItemBody::ProposedPlan { .. } => Kind::Plan,
+        TurnItemBody::ApprovalRequest { request_id, .. } if detail.is_pending(request_id) => {
+            Kind::Pending
+        }
+        TurnItemBody::UserInputRequest { extra, .. } if extra.contains_key("questionAnswer") => {
+            Kind::Alone
+        }
+        _ if is_workspace_preparation(item) => return None,
+        _ => match work_log::kind(item) {
+            "checkpoint" | "run_interrupt_request" => return None,
+            "run_interrupt_result" => Kind::Interrupted,
+            "fork" | "handoff" | "compaction" => Kind::Event,
+            "subagent" => Kind::Subagent,
+            "todo_list" | "system_notice" | "notification" => Kind::Alone,
+            "error" if work_log::phase(item) == Phase::Failed => Kind::Alone,
+            _ => Kind::Work,
+        },
+    })
+}
+
 /// One run's rows (`range` is a maximal stretch of `detail.rows` with one run id), appended to
 /// `out`. Runs derive independently, so an update re-derives only the runs it touched.
 fn derive_segment(
@@ -132,134 +188,569 @@ fn derive_segment(
     live_run: Option<&str>,
     out: &mut Vec<Row>,
 ) {
-    let mut seg: Vec<Row> = Vec::new();
-    let mut group: Vec<usize> = Vec::new();
-    let mut group_run: Option<String> = None;
-    // A settled approval in the group: a lone entry then reads as the group's summary.
-    let mut group_approved = false;
-    let mut last_reply: Option<usize> = None;
-    let flush =
-        |out: &mut Vec<Row>, group: &mut Vec<usize>, run: &Option<String>, approved: &mut bool| {
-            let had_approval = std::mem::take(approved);
-            if group.is_empty() {
-                return;
+    let run_id = detail.rows[range.start].item.base.run_id.as_deref();
+    let run = run_id.and_then(|id| detail.runs.iter().rev().find(|run| run.id == id));
+    let mut start = range.start;
+    // An imported thread's turns have no run: each prompt starts its own.
+    for end in range.start + 1..=range.end {
+        let next = (end < range.end).then(|| kind_of(&detail.rows[end].item, detail));
+        if matches!(next, None | Some(Some(Kind::Prompt))) {
+            Turn {
+                detail,
+                context,
+                run,
+                live: run_id.is_some() && run_id == live_run && end == range.end,
+                kinds: (start..end)
+                    .filter_map(|ix| Some((ix, kind_of(&detail.rows[ix].item, detail)?)))
+                    .collect(),
+                end,
             }
-            let entries = std::mem::take(group);
-            if entries.len() == 1 && had_approval {
-                out.push(Row::Summarized {
-                    entry: entries[0],
-                    summary: summarize(&entries, detail),
-                });
-            } else if entries.len() == 1 {
-                out.push(Row::Entry(entries[0]));
-            } else {
-                let key = format!("group:{}:{}", run.as_deref().unwrap_or(""), entries[0]);
-                let summary = summarize(&entries, detail);
-                out.push(Row::Group {
-                    expanded: context.expanded.contains(&key),
-                    key,
-                    entries,
-                    summary,
-                });
-            }
+            .derive(out);
+            start = end;
+        }
+    }
+}
+
+/// A prompt and what came of it.
+struct Turn<'a> {
+    detail: &'a ThreadDetail,
+    context: &'a Context<'a>,
+    run: Option<&'a Run>,
+    live: bool,
+    kinds: Vec<(usize, Kind)>,
+    end: usize,
+}
+
+struct Fold {
+    /// Where its row goes, in `Turn::kinds`.
+    at: usize,
+    key: String,
+    label: String,
+    /// The places in `Turn::kinds` it hides.
+    hidden: Vec<usize>,
+}
+
+impl Turn<'_> {
+    fn item(&self, at: usize) -> &TurnItem {
+        &self.detail.rows[at].item
+    }
+
+    fn newest(&self) -> bool {
+        self.end == self.detail.rows.len()
+    }
+
+    /// In progress in the live run. A thought that something followed is over.
+    fn running(&self, at: usize) -> bool {
+        self.live
+            && work_log::phase(self.item(at)) == Phase::Running
+            && !(work_log::is_reasoning(self.item(at)) && at + 1 != self.detail.rows.len())
+    }
+
+    fn group(&self, entries: Vec<usize>, first: usize) -> Group {
+        let key = format!("group:{}", self.item(first).base.id);
+        let open = self.context.expanded.contains(&key);
+        let opened = entries
+            .iter()
+            .copied()
+            .filter(|&at| open && self.is_open(at))
+            .collect();
+        Group {
+            key,
+            entries,
+            open,
+            opened,
+        }
+    }
+
+    fn is_open(&self, at: usize) -> bool {
+        // Building the key for every entry of a long thread would cost more than the look-up.
+        !self.context.expanded.is_empty()
+            && self.context.expanded.contains(&entry_key(self.item(at)))
+    }
+
+    fn derive(&self, out: &mut Vec<Row>) {
+        let start = out.len();
+        let terminal = self.kinds.iter().rposition(|&(at, kind)| {
+            kind == Kind::Reply && work_log::text(self.item(at), "delivery") != Some("async")
+        });
+        let folds = self.folds(terminal);
+        // The newest work of the live run is one row.
+        let tail = if self.live && self.newest() {
+            self.kinds
+                .iter()
+                .rposition(|&(_, kind)| kind != Kind::Work)
+                .map_or(0, |at| at + 1)
+        } else {
+            self.kinds.len()
+        };
+        let work: Vec<usize> = self.kinds[tail..]
+            .iter()
+            .map(|&(at, _)| at)
+            .filter(|&at| work_log::visible(self.item(at), true))
+            .collect();
+        let tail = if work.is_empty() {
+            self.kinds.len()
+        } else {
+            tail
         };
 
-    // A run that ended gets a fold right after its prompt; record where the prompt sits.
-    let run = detail.rows[range.start].item.base.run_id.clone();
-    let live = run.is_some() && run.as_deref() == live_run;
-    let mut fold_at: Option<(usize, String)> = None;
-    for ix in range {
-        let item = &detail.rows[ix].item;
-        match &item.body {
-            // The answer to a question folds into the question's row.
-            TurnItemBody::UserMessage { message_id, .. }
-                if message_id.starts_with("async-answer:") => {}
-            TurnItemBody::UserInputRequest { extra, .. }
-                if extra.contains_key("questionAnswer") =>
-            {
-                flush(&mut seg, &mut group, &group_run, &mut group_approved);
-                seg.push(Row::Answered(ix));
-            }
-            TurnItemBody::UserMessage { .. } => {
-                flush(&mut seg, &mut group, &group_run, &mut group_approved);
-                seg.push(Row::User(ix));
-                if let Some(run_id) = &run
-                    && live
-                {
-                    // The live run is among the newest.
-                    let started_at = detail
-                        .runs
-                        .iter()
-                        .rev()
-                        .find(|candidate| &candidate.id == run_id)
-                        .and_then(|candidate| {
-                            candidate
-                                .started_at
-                                .clone()
-                                .or_else(|| Some(candidate.requested_at.clone()))
-                        });
-                    seg.push(Row::Working { started_at });
-                } else if let Some(run_id) = &run {
-                    fold_at = Some((seg.len(), run_id.clone()));
-                }
-            }
-            TurnItemBody::AssistantMessage { .. } => {
-                flush(&mut seg, &mut group, &group_run, &mut group_approved);
-                seg.push(Row::Assistant(ix));
-                last_reply = Some(ix);
-            }
-            _ if item.body.type_name() == "run_interrupt_result" => {
-                flush(&mut seg, &mut group, &group_run, &mut group_approved);
-                seg.push(Row::Interrupted(ix));
-            }
-            _ if !is_work(item) => {}
-            _ if is_standalone(item, detail) => {
-                flush(&mut seg, &mut group, &group_run, &mut group_approved);
-                seg.push(match &item.body {
-                    TurnItemBody::ApprovalRequest { .. } => Row::Approval(ix),
-                    _ => Row::Entry(ix),
+        let header = matches!(
+            self.kinds.first(),
+            Some(&(at, kind)) if kind == Kind::Prompt
+                || work_log::kind(self.item(at)) == "notification"
+        );
+        if self.live && !header {
+            out.push(self.working());
+        }
+        let mut group: Vec<usize> = Vec::new();
+        for (place, &(at, kind)) in self.kinds[..tail].iter().enumerate() {
+            if let Some(fold) = folds.iter().find(|fold| fold.at == place) {
+                self.flush(&mut group, out);
+                let of = |at: Option<&usize>| at.map_or(place, |&at| self.kinds[at].0);
+                out.push(Row::Fold {
+                    key: fold.key.clone(),
+                    label: fold.label.clone(),
+                    expanded: self.context.expanded.contains(&fold.key),
+                    hides: of(fold.hidden.first())..of(fold.hidden.last()) + 1,
                 });
             }
-            _ => {
-                if visible_in_group(item, live) {
-                    group_run = run.clone();
-                    group.push(ix);
-                } else if matches!(item.body, TurnItemBody::ApprovalRequest { .. }) {
-                    group_approved = true;
+            let is_closed = |fold: &Fold| {
+                fold.hidden.contains(&place) && !self.context.expanded.contains(&fold.key)
+            };
+            if folds.iter().any(is_closed) {
+                self.flush(&mut group, out);
+            } else {
+                self.push(place, at, kind, terminal, &mut group, out);
+            }
+        }
+        self.flush(&mut group, out);
+        if self.live {
+            self.push_live(&work, start, out);
+        } else if let Some(terminal) = terminal {
+            push_meta(out, start, self.kinds[terminal].0, self.detail);
+        }
+    }
+
+    fn working(&self) -> Row {
+        Row::Working {
+            started_at: self
+                .run
+                .map(|run| run.started_at.as_ref().unwrap_or(&run.requested_at).clone()),
+        }
+    }
+
+    fn push(
+        &self,
+        place: usize,
+        at: usize,
+        kind: Kind,
+        terminal: Option<usize>,
+        group: &mut Vec<usize>,
+        out: &mut Vec<Row>,
+    ) {
+        let item = self.item(at);
+        if kind == Kind::Work {
+            // What outlived the reply, or failed after it, stays apart.
+            let apart = !self.live
+                && terminal.is_some_and(|terminal| place > terminal)
+                && !is_settled_work(item);
+            if apart {
+                self.flush(group, out);
+            }
+            group.push(at);
+            if apart {
+                self.flush(group, out);
+            }
+            return;
+        }
+        self.flush(group, out);
+        match kind {
+            Kind::Prompt | Kind::Steer => out.push(Row::User(at)),
+            Kind::Reply => out.push(Row::Assistant(at)),
+            Kind::Plan => out.push(Row::Plan {
+                item: at,
+                open: self.context.expanded.contains(&plan_key(item)),
+            }),
+            Kind::Pending => out.push(Row::Approval(at)),
+            Kind::Event => out.push(Row::Event(at)),
+            Kind::Interrupted => out.push(Row::Interrupted(at)),
+            Kind::Subagent => match out.last_mut() {
+                Some(Row::Subagents(with))
+                    if with.last().is_some_and(|&last| {
+                        self.item(last).base.provider_turn_id == item.base.provider_turn_id
+                    }) =>
+                {
+                    with.push(at);
                 }
+                _ => out.push(Row::Subagents(vec![at])),
+            },
+            Kind::Alone | Kind::Work => out.push(Row::Entry {
+                item: at,
+                lone: false,
+                open: self.is_open(at),
+            }),
+        }
+        if self.live
+            && place == 0
+            && (kind == Kind::Prompt || work_log::kind(item) == "notification")
+        {
+            out.push(self.working());
+        }
+    }
+
+    /// Ends the group: one row for what is visible of it.
+    fn flush(&self, group: &mut Vec<usize>, out: &mut Vec<Row>) {
+        let all = std::mem::take(group);
+        let Some(&first) = all.first() else { return };
+        let failed_run = self.run.is_some_and(|run| run.status == RunStatus::Failed);
+        let entries: Vec<usize> = all
+            .into_iter()
+            .filter(|&at| work_log::visible(self.item(at), self.live || failed_run))
+            .collect();
+        if let Some(shown) = entries.iter().copied().rfind(|&at| self.running(at)) {
+            out.push(Row::Live {
+                group: self.group(entries, first),
+                shown,
+                thought: None,
+                active: true,
+            });
+            return;
+        }
+        match entries[..] {
+            [] => {}
+            [item] if work_log::tool_like(self.item(item)) => out.push(Row::Entry {
+                item,
+                lone: true,
+                open: self.is_open(item),
+            }),
+            _ => {
+                let items: Vec<&TurnItem> = entries.iter().map(|&at| self.item(at)).collect();
+                let summary = match items[..] {
+                    [item] => work_log::label(item, ""),
+                    _ => work_log::summarize(&items),
+                };
+                let icon = work_log::summary_icon(&items);
+                out.push(Row::Group {
+                    group: self.group(entries, first),
+                    summary,
+                    icon,
+                });
             }
         }
     }
-    flush(&mut seg, &mut group, &group_run, &mut group_approved);
-    push_meta(&mut seg, last_reply.take(), run.as_deref() == live_run);
-    let folds: Vec<(usize, String, usize)> = fold_at
-        .into_iter()
-        .map(|(at, run_id)| (at, run_id, seg.len()))
-        .collect();
-    out.extend(apply_folds(seg, folds, detail, context));
+
+    /// The live run's newest work, or that it is thinking.
+    fn push_live(&self, work: &[usize], start: usize, out: &mut Vec<Row>) {
+        let waits = self
+            .detail
+            .pending_cards()
+            .any(|(request, _)| !request.is_question());
+        let mut failed = None;
+        if let Some(&latest) = work.last() {
+            let running = work.iter().copied().rfind(|&at| self.running(at));
+            let item = self.item(latest);
+            let went_wrong = work_log::failed(item);
+            let group = self.group(work.to_vec(), work[0]);
+            if running.is_none() && went_wrong && work_log::phase(item) != Phase::Declined {
+                failed = Some(group);
+            } else {
+                let done = work_log::tool_like(item)
+                    && !went_wrong
+                    && (work_log::phase(item) == Phase::Completed || work_log::is_reasoning(item));
+                out.push(Row::Live {
+                    group,
+                    shown: running.unwrap_or(latest),
+                    thought: work.iter().copied().rfind(|&at| {
+                        matches!(&self.item(at).body, TurnItemBody::Reasoning { text, .. }
+                            if !text.trim().is_empty())
+                    }),
+                    active: running.is_some() || (done && !waits),
+                });
+            }
+        }
+        if !self.newest() {
+            return;
+        }
+        let writes = self.kinds.last().is_some_and(|&(at, _)| {
+            matches!(
+                self.item(at).body,
+                TurnItemBody::AssistantMessage {
+                    streaming: true,
+                    ..
+                }
+            )
+        });
+        let compacts = self
+            .kinds
+            .iter()
+            .any(|&(at, _)| work_log::kind(self.item(at)) == "compaction" && self.running(at));
+        let busy = out[start..]
+            .iter()
+            .any(|row| matches!(row, Row::Live { active: true, .. }));
+        if writes || compacts || (failed.is_none() && (busy || waits)) {
+            return;
+        }
+        let waiting_on = match failed {
+            Some(_) => 0,
+            None => self.running_subagents(),
+        };
+        out.push(Row::Thinking {
+            label: (waiting_on > 0).then(|| match waiting_on {
+                1 => "Waiting on a subagent".to_owned(),
+                n => format!("Waiting on {n} subagents"),
+            }),
+            group: failed,
+        });
+    }
+
+    /// `runningSubagentsAtRunTail`: the children the run has nothing newer than.
+    fn running_subagents(&self) -> usize {
+        self.kinds
+            .iter()
+            .rev()
+            .take_while(|(_, kind)| matches!(kind, Kind::Reply | Kind::Subagent))
+            .filter(|&&(at, kind)| {
+                kind == Kind::Subagent && work_log::phase(self.item(at)) == Phase::Running
+            })
+            .count()
+    }
+
+    /// `deriveTurnFolds`: a finished run's work behind "Worked for …", split where the user
+    /// wrote into it.
+    fn folds(&self, terminal: Option<usize>) -> Vec<Fold> {
+        let stopped = self
+            .kinds
+            .iter()
+            .any(|(_, kind)| *kind == Kind::Interrupted);
+        let latest = self.run.is_some_and(|run| {
+            self.detail
+                .runs
+                .iter()
+                .all(|other| other.ordinal <= run.ordinal)
+        });
+        let streams = self.kinds.iter().any(|&(at, _)| {
+            matches!(
+                self.item(at).body,
+                TurnItemBody::AssistantMessage {
+                    streaming: true,
+                    ..
+                }
+            )
+        });
+        if self.live || streams || (stopped && latest) {
+            return Vec::new();
+        }
+        let hidden = self.hidden(terminal);
+        let compaction =
+            |place: usize| work_log::kind(self.item(self.kinds[place].0)) == "compaction";
+        if hidden.iter().all(|&place| compaction(place)) {
+            return Vec::new();
+        }
+        let first = usize::from(matches!(self.kinds.first(), Some((_, Kind::Prompt))));
+        let mut starts = vec![first];
+        for (place, (_, kind)) in self.kinds.iter().enumerate().skip(first) {
+            if *kind == Kind::Steer && place > first {
+                // Steers in a row split once, after the last of them.
+                if starts.last() == Some(&place) && starts.len() > 1 {
+                    starts.pop();
+                }
+                starts.push(place + 1);
+            }
+        }
+        let id = match (self.run, self.kinds.first()) {
+            (Some(run), _) => run.id.clone(),
+            (None, Some(&(at, _))) => self.item(at).base.id.clone(),
+            (None, None) => return Vec::new(),
+        };
+        let stopped_at = self
+            .kinds
+            .iter()
+            .rfind(|(_, kind)| *kind == Kind::Interrupted)
+            .and_then(|&(at, _)| created(self.item(at)));
+        starts
+            .iter()
+            .enumerate()
+            .filter_map(|(nth, &from)| {
+                let to = starts.get(nth + 1).copied().unwrap_or(self.kinds.len());
+                let hidden: Vec<usize> = hidden
+                    .iter()
+                    .copied()
+                    .filter(|place| (from..to).contains(place))
+                    .collect();
+                if nth > 0 && hidden.iter().all(|&place| compaction(place)) {
+                    return None;
+                }
+                let end_of = |places: Range<usize>| {
+                    self.kinds[places]
+                        .iter()
+                        .filter(|(_, kind)| *kind != Kind::Subagent)
+                        .filter_map(|&(at, _)| ended(self.item(at)))
+                        .max()
+                };
+                let (key, label) = if nth == 0 {
+                    let times = self.run.filter(|_| latest).and_then(run_times).or_else(|| {
+                        let start = created(self.item(self.kinds.first()?.0))?;
+                        let end = end_of(from..self.kinds.len())?;
+                        Some((start, end.max(stopped_at.unwrap_or(end))))
+                    });
+                    let label = match (stopped, times.map(took)) {
+                        (true, Some(took)) => format!("You stopped after {took}"),
+                        (true, None) => "You stopped this response".into(),
+                        (false, Some(took)) => format!("Worked for {took}"),
+                        (false, None) => "Worked".into(),
+                    };
+                    (format!("fold:{id}"), label)
+                } else {
+                    let steer = self.item(self.kinds[from - 1].0);
+                    let times = created(steer).map(|start| {
+                        let last = stopped_at.filter(|_| nth + 1 == starts.len());
+                        (start, end_of(from..to).max(last).unwrap_or(start))
+                    });
+                    let label = match times.map(took) {
+                        Some(took) => format!("Continued for {took}"),
+                        None => "Continued".into(),
+                    };
+                    (format!("fold:{id}:steer:{}", steer.base.id), label)
+                };
+                Some(Fold {
+                    at: from,
+                    key,
+                    label,
+                    hidden,
+                })
+            })
+            .collect()
+    }
+
+    /// The places in `kinds` a fold hides.
+    fn hidden(&self, terminal: Option<usize>) -> Vec<usize> {
+        let is_compaction = |at: usize| work_log::kind(self.item(at)) == "compaction";
+        let last_compaction = self.kinds.iter().rposition(|&(at, _)| is_compaction(at));
+        let entries: Vec<Entry<'_>> = self
+            .kinds
+            .iter()
+            .filter_map(|&(at, kind)| self.fold_entry(at, kind))
+            .collect();
+        let retained = replies::retained(&entries);
+        // Subagents started together stay in view while one of them works.
+        let working = |place: usize| {
+            let row = |(_, kind): &&(usize, Kind)| *kind == Kind::Subagent;
+            let runs = |&(at, _): &(usize, Kind)| work_log::phase(self.item(at)) == Phase::Running;
+            self.kinds[..place].iter().rev().take_while(row).any(runs)
+                || self.kinds[place..].iter().take_while(row).any(runs)
+        };
+        self.kinds
+            .iter()
+            .enumerate()
+            .filter(|&(place, &(at, kind))| {
+                let item = self.item(at);
+                let trails = terminal.is_some_and(|terminal| place > terminal);
+                match kind {
+                    Kind::Reply => Some(place) != terminal && !trails && !retained.contains(&at),
+                    Kind::Work => {
+                        work_log::kind(item) != "thread_created"
+                            && (!trails || is_settled_work(item))
+                    }
+                    Kind::Alone => {
+                        work_log::kind(item) == "todo_list" && (!trails || is_settled_work(item))
+                    }
+                    Kind::Subagent => !trails && !working(place),
+                    Kind::Event => is_compaction(at) && Some(place) != last_compaction,
+                    Kind::Prompt | Kind::Steer | Kind::Pending | Kind::Plan | Kind::Interrupted => {
+                        false
+                    }
+                }
+            })
+            .map(|(place, _)| place)
+            .collect()
+    }
+
+    fn fold_entry(&self, at: usize, kind: Kind) -> Option<Entry<'_>> {
+        let item = self.item(at);
+        Some(match kind {
+            Kind::Prompt => return None,
+            Kind::Steer => Entry::Steer,
+            Kind::Reply => {
+                let TurnItemBody::AssistantMessage { text, .. } = &item.body else {
+                    return None;
+                };
+                Entry::Reply(Reply {
+                    at,
+                    text,
+                    phase: work_log::text(item, "phase"),
+                    mid_run: work_log::text(item, "delivery") == Some("async"),
+                })
+            }
+            Kind::Pending => Entry::Pause,
+            _ => match work_log::kind(item) {
+                "reasoning" => Entry::Reasoning,
+                "user_input_request" if kind == Kind::Alone => Entry::Answer,
+                "user_input_request" | "approval_request" | "secret_request" | "link_request"
+                | "feedback_request" | "handoff_request" => Entry::Pause,
+                "system_notice" => return None,
+                _ => Entry::Work {
+                    tool: work_log::text(item, "toolName"),
+                },
+            },
+        })
+    }
 }
 
-/// The brain row while the live run has nothing else to show (`last` is the row before it).
-fn thinking_row(detail: &ThreadDetail, last: Option<&Row>, live_run: Option<&str>) -> bool {
-    let Some(live_run) = live_run else {
-        return false;
-    };
-    let has_live_activity =
-        last.is_some_and(|row| !matches!(row, Row::User(_) | Row::Working { .. }));
-    if has_live_activity || detail.pending_cards().next().is_some() {
-        return false;
+/// `workEntryIsFoldableTrailingActivity`.
+fn is_settled_work(item: &TurnItem) -> bool {
+    work_log::phase(item) != Phase::Running && !work_log::failed(item)
+}
+
+/// When an item came, in milliseconds.
+fn created(item: &TurnItem) -> Option<i64> {
+    let at = item.base.started_at.as_ref();
+    time::parse_iso_ms(at.unwrap_or(&item.base.updated_at))
+}
+
+/// When it was over: work that was cut short ran until then.
+fn ended(item: &TurnItem) -> Option<i64> {
+    if matches!(item.body, TurnItemBody::AssistantMessage { .. }) {
+        return time::parse_iso_ms(&item.base.updated_at);
     }
-    // The live run is the newest, so its rows sit after every other run's prompt.
-    let live_rows = detail
-        .rows
+    let cut = match work_log::phase(item) {
+        Phase::Stopped | Phase::Declined => item.base.completed_at.as_deref(),
+        _ => None,
+    };
+    created(item).max(cut.and_then(time::parse_iso_ms))
+}
+
+fn run_times(run: &Run) -> Option<(i64, i64)> {
+    Some((
+        time::parse_iso_ms(run.started_at.as_deref()?)?,
+        time::parse_iso_ms(run.completed_at.as_deref()?)?,
+    ))
+}
+
+fn took((start, end): (i64, i64)) -> String {
+    time::format_duration((end - start).max(0) as f64 / 1000.)
+}
+
+/// `attachTrailingToolGroupsToAssistant`: a run's last reply that work follows gets its footer
+/// after that work.
+fn push_meta(out: &mut Vec<Row>, start: usize, reply: usize, detail: &ThreadDetail) {
+    let Some(at) = out[start..]
         .iter()
-        .rev()
-        .take_while(|row| {
-            row.item.base.run_id.as_deref() == Some(live_run)
-                || !matches!(row.item.body, TurnItemBody::UserMessage { .. })
-        })
-        .any(|row| row.item.base.run_id.as_deref() == Some(live_run) && is_work(&row.item));
-    !live_rows
+        .rposition(|row| *row == Row::Assistant(reply))
+    else {
+        return;
+    };
+    let after = start + at + 1;
+    let trails = |row: &Row| match row {
+        Row::Group { .. } | Row::Interrupted(_) => true,
+        Row::Entry { item, .. } => {
+            let item = &detail.rows[*item].item;
+            work_log::tool_like(item) || (work_log::kind(item) == "error" && work_log::failed(item))
+        }
+        _ => false,
+    };
+    if let Some(last) = out[after..].iter().rposition(trails) {
+        out.insert(after + last + 1, Row::Meta(reply));
+    }
 }
 
 /// The derived rows, kept so an update re-derives only from the run it touched and splices just
@@ -307,8 +798,22 @@ impl Timeline {
             derive_segment(detail, context, start..end, live_run, &mut self.rows);
             start = end;
         }
-        if thinking_row(detail, self.rows.last(), live_run) {
-            self.rows.push(Row::Thinking);
+        // A run that has nothing of its own yet.
+        if let Some(run) = detail.activity_run()
+            && detail
+                .rows
+                .last()
+                .is_some_and(|row| row.item.base.run_id.as_deref() != Some(run.id.as_str()))
+        {
+            self.rows.push(Row::Working {
+                started_at: Some(run.started_at.as_ref().unwrap_or(&run.requested_at).clone()),
+            });
+            if detail.pending_cards().next().is_none() {
+                self.rows.push(Row::Thinking {
+                    label: None,
+                    group: None,
+                });
+            }
         }
         self.signatures.extend(
             self.rows[row_start..]
@@ -318,151 +823,18 @@ impl Timeline {
         diff(&old, &self.signatures[row_start..])
             .map(|(range, new_len)| (range.start + row_start..range.end + row_start, new_len))
     }
-}
 
-/// A finished run whose last reply is followed by work rows gets that reply's footer last.
-fn push_meta(out: &mut Vec<Row>, reply: Option<usize>, live: bool) {
-    if let Some(reply) = reply
-        && !live
-        && out.last() != Some(&Row::Assistant(reply))
-    {
-        out.push(Row::Meta(reply));
-    }
-}
-
-/// Replaces each finished run's rows (bar its last reply) with a fold row, unless expanded.
-fn apply_folds(
-    rows: Vec<Row>,
-    folds: Vec<(usize, String, usize)>,
-    detail: &ThreadDetail,
-    context: &Context<'_>,
-) -> Vec<Row> {
-    if folds.is_empty() {
-        return rows;
-    }
-    let mut out = Vec::with_capacity(rows.len());
-    let mut cursor = 0;
-    for (start, run_id, end) in folds {
-        out.extend(rows[cursor..start].iter().cloned());
-        let run = detail.runs.iter().find(|run| run.id == run_id);
-        let stopped = run
-            .is_some_and(|run| matches!(run.status, RunStatus::Interrupted | RunStatus::Cancelled));
-        let body = &rows[start..end];
-        let terminal = body
-            .iter()
-            .rposition(|row| matches!(row, Row::Assistant(_)));
-        // Answered questions stay out of the fold (`deriveTurnFolds`).
-        let kept = |row: &Row| matches!(row, Row::Assistant(_) | Row::Answered(_));
-        let foldable = !stopped && terminal.is_some() && body.iter().any(|row| !kept(row));
-        if !foldable {
-            out.extend(body.iter().cloned());
-            cursor = end;
-            continue;
-        }
-        let key = format!("fold:{run_id}");
-        let expanded = context.expanded.contains(&key);
-        let label = match run.and_then(run_duration) {
-            Some(duration) => format!("Worked for {}", time::format_duration(duration)),
-            None => "Worked".to_owned(),
-        };
-        out.push(Row::Fold {
-            run_id,
-            label,
-            expanded,
-        });
-        for (offset, row) in body.iter().enumerate() {
-            if expanded || Some(offset) == terminal || matches!(row, Row::Answered(_)) {
-                out.push(row.clone());
-            }
-        }
-        cursor = end;
-    }
-    out.extend(rows[cursor..].iter().cloned());
-    out
-}
-
-fn run_duration(run: &t3_client::t3_protocol::thread::Run) -> Option<f64> {
-    let started = time::parse_iso_ms(run.started_at.as_deref()?)?;
-    let completed = time::parse_iso_ms(run.completed_at.as_deref()?)?;
-    Some((completed - started).max(0) as f64 / 1000.)
-}
-
-fn plural(count: usize, one: &str, many: &str) -> String {
-    if count == 1 {
-        one.to_string()
-    } else {
-        many.replace("{n}", &count.to_string())
-    }
-}
-
-/// `summarizeToolGroup`: per-action counts, two clauses at most.
-fn summarize(entries: &[usize], detail: &ThreadDetail) -> String {
-    let mut commands = 0;
-    let mut reads = 0;
-    let mut changes = 0;
-    let mut searches = 0;
-    let mut tools = 0;
-    let mut thoughts = 0;
-    for &ix in entries {
-        let item = &detail.rows[ix].item;
-        match item.body.type_name() {
-            "command_execution" => commands += 1,
-            "file_change" => changes += 1,
-            "web_search" => searches += 1,
-            "reasoning" => thoughts += 1,
-            "approval_request" | "user_input_request" => {}
-            "dynamic_tool" if tool_name(item) == Some("Read") => reads += 1,
-            _ => tools += 1,
-        }
-    }
-    if commands + reads + changes + searches + tools == 0 {
-        return if thoughts > 1 {
-            format!("Thought (×{thoughts})")
-        } else {
-            "Thought".into()
-        };
-    }
-    let mut clauses: Vec<String> = Vec::new();
-    for (count, one, many) in [
-        (commands, "Ran 1 command", "Ran {n} commands"),
-        (reads, "Read 1 file", "Read {n} files"),
-        (changes, "Changed 1 file", "Changed {n} files"),
-        (searches, "Searched the web", "Searched the web {n} times"),
-        (tools, "Used 1 tool", "Used {n} tools"),
-    ] {
-        if count > 0 {
-            clauses.push(plural(count, one, many));
-        }
-    }
-    let other = clauses.len().saturating_sub(2);
-    clauses.truncate(2);
-    let mut text = clauses[0].clone();
-    if let Some(second) = clauses.get(1) {
-        text.push_str(" and ");
-        text.push_str(&lowercase_first(second));
-    }
-    if other > 0 {
-        text.push_str(&format!(", performed {other} other actions"));
-    }
-    text
-}
-
-fn lowercase_first(text: &str) -> String {
-    let mut chars = text.chars();
-    chars
-        .next()
-        .map(|first| first.to_lowercase().chain(chars).collect())
-        .unwrap_or_default()
-}
-
-fn str_field<'a>(fields: &'a serde_json::Map<String, Value>, name: &str) -> Option<&'a str> {
-    fields.get(name).and_then(Value::as_str)
-}
-
-fn tool_name(item: &TurnItem) -> Option<&str> {
-    match &item.body {
-        TurnItemBody::Other(fields) => str_field(fields, "toolName"),
-        _ => None,
+    /// The closed fold that hides a detail row.
+    pub fn fold_over(&self, item: usize) -> Option<&str> {
+        self.rows.iter().find_map(|row| match row {
+            Row::Fold {
+                key,
+                hides,
+                expanded: false,
+                ..
+            } if hides.contains(&item) => Some(key.as_str()),
+            _ => None,
+        })
     }
 }
 
@@ -480,160 +852,6 @@ pub fn display_path(path: &str, root: &str) -> String {
     } else {
         path.to_owned()
     }
-}
-
-/// The program a command line runs, for "Running printf".
-fn program(command: &str) -> Option<&str> {
-    let first = command.split_whitespace().next()?;
-    Some(first.rsplit('/').next().unwrap_or(first))
-}
-
-/// Icon, label and muted detail for one work entry (`workEntryDisplayLabel`).
-pub fn entry_label(
-    item: &TurnItem,
-    live: bool,
-    root: &str,
-) -> (&'static str, String, Option<String>) {
-    let running = matches!(
-        item.base.status,
-        ItemStatus::Running | ItemStatus::Pending | ItemStatus::Waiting
-    );
-    match &item.body {
-        TurnItemBody::Reasoning { text, .. } => {
-            let preview = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let label = if preview.is_empty() {
-                if running { "Thinking" } else { "Thought" }.to_owned()
-            } else {
-                preview
-            };
-            ("brain", label, None)
-        }
-        TurnItemBody::CommandExecution { input, .. } => {
-            let verb = match item.base.status {
-                ItemStatus::Failed => "Failed",
-                ItemStatus::Cancelled | ItemStatus::Interrupted => "Stopped",
-                _ if running => "Running",
-                _ => "Ran",
-            };
-            // Live rows name the program; settled ones show the command line.
-            let label = if live || running {
-                match program(input) {
-                    Some(program) => format!("{verb} {program}"),
-                    None => format!("{verb} command"),
-                }
-            } else {
-                input.clone()
-            };
-            ("terminal", label, None)
-        }
-        TurnItemBody::ApprovalRequest { .. } => {
-            ("message-circle", "Approval requested".into(), None)
-        }
-        TurnItemBody::UserInputRequest { .. } => {
-            let label = if running {
-                "Input requested"
-            } else {
-                "Answered questions"
-            };
-            ("message-circle", label.into(), None)
-        }
-        TurnItemBody::Other(fields) => match str_field(fields, "type").unwrap_or("") {
-            "file_change" => {
-                let label = match str_field(fields, "fileName") {
-                    Some(path) if live => display_path(path, root),
-                    _ => "Changed 1 file".into(),
-                };
-                ("square-pen", label, None)
-            }
-            "dynamic_tool" => {
-                let name = str_field(fields, "toolName").unwrap_or("");
-                let input = fields.get("input");
-                let path = input
-                    .and_then(|input| input.get("path").or_else(|| input.get("file_path")))
-                    .and_then(Value::as_str);
-                match (name, path) {
-                    ("Read", Some(path)) => {
-                        ("eye", format!("Read {}", display_path(path, root)), None)
-                    }
-                    _ => (
-                        "wrench",
-                        item.base.title.clone().unwrap_or_else(|| {
-                            if name.is_empty() {
-                                "Tool call".into()
-                            } else {
-                                name.to_owned()
-                            }
-                        }),
-                        None,
-                    ),
-                }
-            }
-            "todo_list" => {
-                let steps = fields.get("steps").and_then(Value::as_array);
-                let status = |step: &Value, wanted: &str| {
-                    step.get("status").and_then(Value::as_str) == Some(wanted)
-                };
-                let total = steps.map_or(0, Vec::len);
-                let done = steps.map_or(0, |steps| {
-                    steps
-                        .iter()
-                        .filter(|step| status(step, "completed"))
-                        .count()
-                });
-                let current = steps.and_then(|steps| {
-                    steps
-                        .iter()
-                        .find(|step| status(step, "running"))
-                        .or_else(|| steps.iter().find(|step| status(step, "pending")))
-                        .and_then(|step| step.get("text").and_then(Value::as_str))
-                });
-                let label = match current {
-                    Some(current) => format!("Tasks {done}/{total} · {current}"),
-                    None => format!("Tasks {done}/{total}"),
-                };
-                ("list-todo", label, None)
-            }
-            "web_search" => ("globe", "Searched the web".into(), None),
-            other => (
-                "circle-alert",
-                item.base.title.clone().unwrap_or_else(|| other.to_owned()),
-                str_field(fields, "message").map(str::to_owned),
-            ),
-        },
-        _ => ("circle-dot", item.body.type_name().to_owned(), None),
-    }
-}
-
-/// `(question, answer)` lines for an answered question row.
-pub fn answered_lines(item: &TurnItem) -> Vec<(String, String)> {
-    let TurnItemBody::UserInputRequest {
-        questions, extra, ..
-    } = &item.body
-    else {
-        return Vec::new();
-    };
-    let answers = extra
-        .get("questionAnswer")
-        .and_then(|answer| answer.get("answers"))
-        .and_then(Value::as_object);
-    questions
-        .iter()
-        .map(|question| {
-            let answer = answers
-                .and_then(|answers| answers.get(&question.id))
-                .map(|answer| match answer {
-                    Value::String(text) => text.clone(),
-                    Value::Array(values) => values
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    other => other.to_string(),
-                })
-                .unwrap_or_default();
-            (question.question.clone(), answer)
-        })
-        .collect()
 }
 
 /// Whether a row's item belongs to the live run.
@@ -657,14 +875,19 @@ fn signature(row: &Row, detail: &ThreadDetail) -> u64 {
     match row {
         Row::User(ix)
         | Row::Assistant(ix)
-        | Row::Entry(ix)
+        | Row::Entry { item: ix, .. }
+        | Row::Plan { item: ix, .. }
+        | Row::Event(ix)
         | Row::Approval(ix)
         | Row::Interrupted(ix)
-        | Row::Answered(ix)
-        | Row::Meta(ix)
-        | Row::Summarized { entry: ix, .. } => item(*ix),
-        Row::Group { entries, .. } => entries.iter().for_each(|ix| item(*ix)),
-        Row::Working { .. } | Row::Fold { .. } | Row::Thinking => {}
+        | Row::Meta(ix) => item(*ix),
+        Row::Group { group, .. }
+        | Row::Live { group, .. }
+        | Row::Thinking {
+            group: Some(group), ..
+        } => group.entries.iter().for_each(|ix| item(*ix)),
+        Row::Subagents(items) => items.iter().for_each(|ix| item(*ix)),
+        Row::Working { .. } | Row::Fold { .. } | Row::Thinking { group: None, .. } => {}
     }
     hasher.finish()
 }
@@ -686,6 +909,8 @@ pub fn diff<T: PartialEq>(old: &[T], new: &[T]) -> Option<(Range<usize>, usize)>
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
     use t3_client::store::RowsChange;
     use t3_client::t3_protocol::thread::ThreadStreamItem;
@@ -742,7 +967,7 @@ mod tests {
         let open: HashSet<String> = rows
             .iter()
             .filter_map(|row| match row {
-                Row::Fold { run_id, .. } => Some(format!("fold:{run_id}")),
+                Row::Fold { key, .. } => Some(key.clone()),
                 _ => None,
             })
             .collect();
@@ -751,7 +976,7 @@ mod tests {
         assert!(
             unfolded
                 .iter()
-                .any(|row| matches!(row, Row::Group { .. } | Row::Entry(_)))
+                .any(|row| matches!(row, Row::Group { .. } | Row::Entry { .. }))
         );
     }
 

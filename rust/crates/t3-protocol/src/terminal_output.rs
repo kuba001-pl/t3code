@@ -1492,8 +1492,8 @@ pub fn normalize_terminal_output(text: &str, max_chars: usize) -> (String, bool)
 }
 
 // Only nightlies 20261003.2610 to 20261004.2644 stored raw Claude Bash envelopes; rows carry no
-// build stamp, so start time is the only discriminator. 2026-10-08T00:00:00Z in epoch millis.
-const CLAUDE_RAW_BASH_RESULT_CUTOFF_MS: i64 = 1_791_417_600_000;
+// build stamp, so start time is the only discriminator. ISO times in UTC sort as text.
+const CLAUDE_RAW_BASH_RESULT_CUTOFF: &str = "2026-10-08";
 
 fn stores_raw_claude_bash_result(item: &Value) -> bool {
     if item
@@ -1508,8 +1508,7 @@ fn stores_raw_claude_bash_result(item: &Value) -> bool {
         .filter(|value| !value.is_null())
         .or_else(|| item.get("updatedAt"));
     at.and_then(Value::as_str)
-        .and_then(crate::time::parse_iso)
-        .is_some_and(|ms| ms < CLAUDE_RAW_BASH_RESULT_CUTOFF_MS)
+        .is_some_and(|at| at < CLAUDE_RAW_BASH_RESULT_CUTOFF)
 }
 
 /// JS `String.prototype.trim` whitespace (WhiteSpace and LineTerminator).

@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ThreadId;
-use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
+use t3_client::t3_protocol::thread::{ProjectedTurnItem, TurnItem, TurnItemBody};
 
 use paint::Spot;
 pub use paint::{Painting, Within, card_text, is_selected, message_text};
@@ -416,21 +416,16 @@ impl ThreadFind {
         if self.row_of(entry, cx).is_some() {
             return;
         }
-        let run = self.model.read(cx).detail.as_ref().and_then(|detail| {
-            let row = detail
-                .rows
-                .iter()
-                .find(|row| entry_id(&row.item) == entry)?;
-            row.item.base.run_id.clone()
-        });
-        if let Some(run) = run {
-            let fold = format!("fold:{run}");
-            self.model.update(cx, |model, cx| {
-                if !model.expanded.contains(&fold) {
-                    model.toggle(fold, cx);
-                }
+        self.model.update(cx, |model, cx| {
+            let place = model.detail.as_ref().and_then(|detail| {
+                let is_entry = |row: &ProjectedTurnItem| entry_id(&row.item) == entry;
+                detail.rows.iter().position(is_entry)
             });
-        }
+            let fold = place.and_then(|item| model.timeline.fold_over(item));
+            if let Some(fold) = fold.map(str::to_owned) {
+                model.toggle(fold, cx);
+            }
+        });
     }
 
     /// `readThreadFindPosition`: the first match in or below what is in view.
@@ -446,16 +441,12 @@ impl ThreadFind {
                     Some((entry_id(&detail.rows[*item].item).to_owned(), at == 0))
                 }
                 Row::Fold {
-                    run_id,
+                    hides,
                     expanded: false,
                     ..
-                } => detail
-                    .rows
+                } => detail.rows[hides.clone()]
                     .iter()
-                    .find(|row| {
-                        row.item.base.run_id.as_ref() == Some(run_id)
-                            && matches!(row.item.body, TurnItemBody::AssistantMessage { .. })
-                    })
+                    .find(|row| matches!(row.item.body, TurnItemBody::AssistantMessage { .. }))
                     .map(|row| (entry_id(&row.item).to_owned(), false)),
                 _ => None,
             })?;

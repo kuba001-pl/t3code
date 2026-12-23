@@ -597,6 +597,10 @@ impl RightPanel {
             this.sync(cx);
         })
         .detach();
+        cx.subscribe(&session, |this, _, event: &OpenSubagent, cx| {
+            this.open_subagent(event, cx);
+        })
+        .detach();
         cx.subscribe(&session, |this, _, event: &SideChatDeleted, cx| {
             let surface = Surface::thread(&event.0);
             for state in this.threads.values_mut() {

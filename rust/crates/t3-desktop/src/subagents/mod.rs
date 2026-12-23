@@ -4,6 +4,7 @@
 //! Not ported: opening a task on a linked environment.
 
 pub mod bar;
+pub mod card;
 pub mod lineage;
 pub mod logic;
 
@@ -40,6 +41,17 @@ pub enum Intent {
     Main,
 }
 
+impl Intent {
+    /// What a click with these modifiers asks for.
+    pub fn of(event: &ClickEvent, cx: &App) -> Self {
+        if event.modifiers().secondary(cx) {
+            Self::Alternate
+        } else {
+            Self::Primary
+        }
+    }
+}
+
 pub struct OpenSubagent {
     pub thread: ThreadId,
     pub intent: Intent,
@@ -69,6 +81,35 @@ fn dot_ink(status: &str, theme: &Theme) -> Hsla {
         "failed" => theme.destructive,
         _ => theme.muted_foreground.opacity(0.45),
     }
+}
+
+fn avatar(driver: Option<&str>, status: &str, theme: &Theme) -> gpui_kit::Div {
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(24.))
+        .rounded_full()
+        .border_1()
+        .border_color(theme.border.opacity(0.7))
+        .bg(theme.muted)
+        .child(match driver {
+            Some(driver) => driver_icon(driver, px(14.), theme),
+            None => icon("bot", px(14.), theme.muted_foreground).into_any_element(),
+        })
+        .child(
+            div()
+                .absolute()
+                .right(px(-3.))
+                .bottom(px(-3.))
+                .size(px(12.))
+                .rounded_full()
+                .border_2()
+                .border_color(theme.background)
+                .bg(dot_ink(status, theme)),
+        )
 }
 
 pub struct Subagents {
@@ -457,35 +498,6 @@ impl Subagents {
         }
     }
 
-    fn avatar(driver: Option<&str>, status: &str, theme: &Theme) -> gpui_kit::Div {
-        div()
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(px(24.))
-            .rounded_full()
-            .border_1()
-            .border_color(theme.border.opacity(0.7))
-            .bg(theme.muted)
-            .child(match driver {
-                Some(driver) => driver_icon(driver, px(14.), theme),
-                None => icon("bot", px(14.), theme.muted_foreground).into_any_element(),
-            })
-            .child(
-                div()
-                    .absolute()
-                    .right(px(-3.))
-                    .bottom(px(-3.))
-                    .size(px(12.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(theme.background)
-                    .bg(dot_ink(status, theme)),
-            )
-    }
-
     /// `SubagentRowLayout`, opening `thread` when there is one.
     fn layout(
         &self,
@@ -837,7 +849,7 @@ impl Subagents {
             key: row.key.clone(),
             depth,
             rail: false,
-            avatar: Self::avatar(driver.as_deref(), row.status, theme),
+            avatar: avatar(driver.as_deref(), row.status, theme),
             card,
             title,
             badges,
@@ -998,7 +1010,7 @@ impl Subagents {
                 key: format!("{}-{}-{index}", row.key, member.title),
                 depth: depth + 1,
                 rail: true,
-                avatar: Self::avatar(driver, member.status, theme),
+                avatar: avatar(driver, member.status, theme),
                 title: member.title.clone(),
                 badges: self
                     .open_dot(member.thread.as_ref(), theme)

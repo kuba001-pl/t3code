@@ -178,6 +178,18 @@ pub fn local_offset() -> i64 {
     })
 }
 
+/// The local time zone's name ("Europe/Warsaw").
+pub fn zone() -> String {
+    let named = std::env::var("TZ").ok().filter(|zone| zone.contains('/'));
+    let linked = || {
+        let path = std::fs::read_link("/etc/localtime").ok()?;
+        let path = path.to_str()?;
+        path.split_once("zoneinfo/")
+            .map(|(_, zone)| zone.to_owned())
+    };
+    named.or_else(linked).unwrap_or_else(|| "UTC".to_owned())
+}
+
 /// Whether the system locale writes times on a 12-hour clock. The desktop web app formats times
 /// with the host's locale (`timestampFormat: "locale"`), so `pl_PL` reads "9:00" and `en_US`
 /// "9:00 AM". The list is CLDR's locales whose default hour cycle is `h12`.

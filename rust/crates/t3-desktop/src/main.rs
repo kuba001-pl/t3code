@@ -89,6 +89,7 @@ mod toast;
 mod ui;
 mod usage;
 mod welcome;
+mod work_log;
 mod workflows;
 mod workspace;
 

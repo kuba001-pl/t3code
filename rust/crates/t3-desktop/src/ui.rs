@@ -585,11 +585,21 @@ pub fn scroll_fades(
     background: Hsla,
 ) -> impl gpui_kit::IntoElement {
     let handle = handle.clone();
+    let edges = move || (-handle.offset().y, handle.max_offset().y);
+    edge_fades(edges, size, background)
+}
+
+/// [`scroll_fades`] of an area whose `edges` say how far it is scrolled and how far it can be.
+pub fn edge_fades(
+    edges: impl Fn() -> (Pixels, Pixels) + 'static,
+    size: f32,
+    background: Hsla,
+) -> impl gpui_kit::IntoElement {
     gpui_kit::canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
-            let max = handle.max_offset().y;
-            let scrolled = (-handle.offset().y).clamp(px(0.), max.max(px(0.)));
+            let (scrolled, max) = edges();
+            let scrolled = scrolled.clamp(px(0.), max.max(px(0.)));
             let mut paint = |angle: f32, y: Pixels, height: Pixels| {
                 if height > px(0.) {
                     window.paint_quad(gpui_kit::fill(
@@ -723,12 +733,21 @@ pub fn split_for_middle_truncate(value: &str) -> Option<(String, String)> {
 
 /// The width of one line of Inter at `size`.
 pub fn text_width(text: &str, size: Pixels, window: &gpui_kit::Window) -> Pixels {
+    font_width(text, crate::assets::UI_FONT, size, window)
+}
+
+/// The width of one line of the code font at `size`.
+pub fn mono_width(text: &str, size: Pixels, window: &gpui_kit::Window) -> Pixels {
+    font_width(text, crate::assets::MONO_FONT, size, window)
+}
+
+fn font_width(text: &str, font: &'static str, size: Pixels, window: &gpui_kit::Window) -> Pixels {
     if text.is_empty() {
         return px(0.);
     }
     let run = gpui_kit::TextRun {
         len: text.len(),
-        font: gpui_kit::font(crate::assets::UI_FONT),
+        font: gpui_kit::font(font),
         color: gpui_kit::black(),
         background_color: None,
         underline: None,
