@@ -691,10 +691,7 @@ fn task_row(
                 crate::menu::surface(theme)
                     .id(SharedString::from(format!("scheduled-popup-{id}")))
                     .min_w(px(160.))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        cx.notify();
-                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .child(item("edit", "pencil", "Edit").on_click(cx.listener({
                         let task = task.clone();
                         move |this, _, _, cx| {

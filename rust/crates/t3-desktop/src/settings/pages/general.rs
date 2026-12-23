@@ -285,10 +285,7 @@ fn navigation_entries(
                 crate::menu::surface(theme)
                     .id("navigation-entries-popup")
                     .min_w(px(176.))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        cx.notify();
-                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .children(rows),
             ),
         )

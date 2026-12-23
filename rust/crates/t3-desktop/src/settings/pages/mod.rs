@@ -470,7 +470,8 @@ impl SettingsView {
                     }
                 },
             ));
-        } else if !input.read(cx).focus_handle(cx).is_focused(window)
+        } else if !id.ends_with("-search")
+            && !input.read(cx).focus_handle(cx).is_focused(window)
             && input.read(cx).value().as_ref() != value
         {
             let value = value.to_owned();
@@ -846,10 +847,7 @@ impl SettingsView {
                 .id(SharedString::from(format!("{id}-popup")))
                 .min_w(px(width))
                 .p_1()
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.open_menu = None;
-                    cx.notify();
-                }))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                 .children(rows);
             // Above the trigger where there is no room below it.
             let trigger = gpui_kit::size(px(width), px(if tall { 32. } else { 28. }));

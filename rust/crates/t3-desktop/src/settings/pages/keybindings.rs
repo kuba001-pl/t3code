@@ -528,7 +528,9 @@ pub fn render(
         .as_str()
         .map(str::to_owned);
     let adding = view.scratch.contains_key(&draft_key("new"));
-    let locked = view.session.read(cx).grants.deny("settings:write");
+    let grants = &view.session.read(cx).grants;
+    let locked = grants.deny("settings:write");
+    let opens = config_path.is_some() && !grants.deny("orchestration:operate");
     let toolbar = div()
         .flex()
         .items_center()
@@ -580,10 +582,13 @@ pub fn render(
             .h(px(32.))
             .px_0()
             .tip("Open keybindings.json")
-            .on_click(move |_, _, cx| {
-                if let Some(path) = &config_path {
-                    cx.open_with_system(std::path::Path::new(path));
-                }
+            .when(!opens, |button| button.opacity(0.64))
+            .when(opens, |button| {
+                button.on_click(move |_, _, cx| {
+                    if let Some(path) = &config_path {
+                        cx.open_with_system(std::path::Path::new(path));
+                    }
+                })
             }),
         );
     let warning = div()
@@ -838,10 +843,7 @@ fn new_row(
                     .flex()
                     .flex_col()
                     .w(px(384.))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        cx.notify();
-                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .child(
                         div()
                             .flex()
@@ -1143,10 +1145,7 @@ fn keybinding_row(
                     menu::surface(theme)
                         .id(SharedString::from(format!("{id}-actions-popup")))
                         .min_w(px(160.))
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.open_menu = None;
-                            cx.notify();
-                        }))
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                         .children(actions),
                 ),
             )

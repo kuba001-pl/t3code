@@ -566,10 +566,7 @@ fn access_picker(
             div().absolute().top(px(32.)).left_0().child(
                 crate::menu::surface(theme)
                     .id("access-environment-popup")
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        cx.notify();
-                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .children(rows),
             ),
         )

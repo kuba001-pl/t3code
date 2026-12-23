@@ -712,10 +712,7 @@ fn popup(rows: Vec<Stateful<Div>>, theme: &Theme, cx: &mut Context<SettingsView>
             menu::surface(theme)
                 .id("environments-map-popup")
                 .whitespace_nowrap()
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.open_menu = None;
-                    cx.notify();
-                }))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                 .children(rows),
         ),
     )
@@ -765,10 +762,7 @@ fn help(view: &SettingsView, graph: &Graph, theme: &Theme, cx: &mut Context<Sett
             .text_xs()
             .line_height(px(16.))
             .text_color(theme.muted_foreground)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.open_menu = None;
-                cx.notify();
-            }))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
             .children(lines.into_iter().map(line));
         gpui_kit::deferred(div().absolute().top(px(28.)).right_0().child(card)).with_priority(1)
     });

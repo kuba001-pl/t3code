@@ -1268,7 +1268,8 @@ fn editor(
             ));
         }
     }
-    if !setup_rows.is_empty() {
+    let read_only = view.session.read(cx).grants.deny("providers:manage");
+    if !setup_rows.is_empty() && !read_only {
         sections.push(flat_section(
             heading("Setup", theme).into_any_element(),
             setup_rows,
@@ -1678,10 +1679,7 @@ pub fn popover(
             .child(
                 crate::menu::popover(theme)
                     .id(id)
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        cx.notify();
-                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .child(content),
             ),
     )

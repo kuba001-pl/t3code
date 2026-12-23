@@ -292,6 +292,13 @@ impl Workspace {
                 .update(cx, |float, cx| float.set_card(event.0, cx));
         })
         .detach();
+        // What had the focus is gone; without it no key would reach the shortcuts.
+        cx.on_focus_lost(window, |this, window, cx| {
+            if !this.is_covered() {
+                window.focus(&this.focus, cx);
+            }
+        })
+        .detach();
         let find = thread_view.read(cx).find.clone();
         cx.subscribe(&find, |this, find, _: &crate::find::FindChanged, cx| {
             let above = if find.read(cx).is_open() {

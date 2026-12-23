@@ -51,9 +51,10 @@ pub fn overlay(
         "theme-remove" => super::theme_collection::remove_dialog(view, theme, cx),
         other => super::dialogs::render(other, view, theme, window, cx)?,
     };
+    let root = div().id("settings-dialog");
+    let id = SharedString::from(format!("settings-dialog:{kind}"));
     Some(
-        div()
-            .id("settings-dialog")
+        crate::dialog::hold_focus(root, id, window, cx)
             .absolute()
             .inset_0()
             .flex()

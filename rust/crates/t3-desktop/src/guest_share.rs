@@ -24,6 +24,7 @@ use crate::{thread_view, time};
 /// "Share with guest" is offered: the Guest links beta is on (Settings → Labs).
 pub fn available(session: &Session) -> bool {
     session.server_settings["guestSharingEnabled"] == Value::Bool(true)
+        && !session.grants.deny("access:write")
 }
 
 /// A thread's `guestShare`, from its projection's extra fields.

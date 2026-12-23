@@ -289,7 +289,7 @@ impl UsageView {
             }
             rows
         });
-        let hover = theme.accent;
+        let (hover, ink) = (theme.accent, theme.foreground);
         let trigger = div()
             .id(id)
             .flex()
@@ -298,8 +298,8 @@ impl UsageView {
             .gap_1()
             .px(px(10.))
             .rounded(px(8.))
-            .font_weight(FontWeight::MEDIUM)
-            .hover(move |style| style.bg(hover))
+            .text_color(theme.secondary_label)
+            .hover(move |style| style.bg(hover).text_color(ink))
             .child(current.unwrap_or_default())
             .child(icon("chevron-down", px(14.), fade(theme.icon_muted, 0.7)));
         let popup = rows.map(|rows| self.list(id, rows, true, theme, cx));

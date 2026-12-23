@@ -199,6 +199,8 @@ pub struct BranchToolbar {
     strip_width: std::rc::Rc<std::cell::Cell<f32>>,
     /// The labels are hidden (`data-compact`), kept for the expand hysteresis.
     compact: bool,
+    /// What the link badges on the strip say, whose width the labels must leave.
+    badges: std::cell::RefCell<Vec<String>>,
     /// The project root the branch stream and ref list follow.
     cwd: Option<String>,
     /// The open thread, or `None` on a draft.
@@ -297,6 +299,7 @@ impl BranchToolbar {
             session,
             strip_width: std::rc::Rc::new(std::cell::Cell::new(f32::MAX)),
             compact: false,
+            badges: std::cell::RefCell::default(),
             cwd: None,
             thread: None,
             surface: None,
@@ -1179,6 +1182,7 @@ impl BranchToolbar {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        self.badges.borrow_mut().push(text.clone());
         let hover = theme.accent;
         let tip = (self.tip == Some(kind)).then(|| {
             let card = popup(theme)
@@ -1848,6 +1852,9 @@ impl Render for BranchToolbar {
         };
         let offers_workspaces = self.offers_workspaces(cx);
         let offers_branches = self.cwd.is_some() && self.is_repo();
+        self.badges.borrow_mut().clear();
+        let pr_badge = self.pr_badge(&theme, cx);
+        let issue_badge = self.issue_badge(&theme, cx);
         // `labelsOverflow`: every label hides (icons only) when the strip can't hold them all,
         // and comes back only with 16px to spare.
         let label_width = |label: &str| f32::from(crate::ui::text_width(label, px(12.), window));
@@ -1868,6 +1875,7 @@ impl Render for BranchToolbar {
         if !started {
             needed.push(label_width(mode_label));
         }
+        needed.extend(self.badges.borrow().iter().map(|text| label_width(text)));
         let needed = needed
             .iter()
             .map(|label| CONTROL_CHROME + label.min(240.))
@@ -1931,8 +1939,6 @@ impl Render for BranchToolbar {
                 )
                 .with_priority(1)
             }));
-        let pr_badge = self.pr_badge(&theme, cx);
-        let issue_badge = self.issue_badge(&theme, cx);
         let permissions = div()
             .relative()
             .flex_none()

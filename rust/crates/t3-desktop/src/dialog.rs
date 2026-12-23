@@ -92,6 +92,62 @@ fn trap_focus<E: InteractiveElement>(root: E, stops: Vec<FocusHandle>) -> E {
         .on_action(move |_: &FocusPrevious, window, cx| previous(true, window, cx))
 }
 
+/// The same for a dialog that does not list its controls: whatever takes the focus inside it.
+/// The first control has it when the dialog opens.
+pub fn hold_focus(
+    root: Stateful<Div>,
+    id: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let focus = window.use_keyed_state(id, cx, |window, cx| {
+        let focus = cx.focus_handle();
+        let first = focus.clone();
+        window.defer(cx, move |window, cx| {
+            if !first.contains_focused(window, cx) {
+                window.focus(&first, cx);
+                window.focus_next(cx);
+            }
+        });
+        focus
+    });
+    let focus = focus.read(cx).clone();
+    let (next, previous) = (focus.clone(), focus.clone());
+    root.track_focus(&focus)
+        .tab_group()
+        .key_context(CONTEXT)
+        .on_action(move |_: &FocusNext, window, cx| {
+            window.focus_next(cx);
+            if !next.contains_focused(window, cx) {
+                window.focus(&next, cx);
+                window.focus_next(cx);
+            }
+        })
+        .on_action(move |_: &FocusPrevious, window, cx| {
+            window.focus_prev(cx);
+            let left = !previous.contains_focused(window, cx) || previous.is_focused(window);
+            if left && let Some(last) = last_inside(&previous, window, cx) {
+                window.focus(&last, cx);
+            }
+        })
+}
+
+fn last_inside(root: &FocusHandle, window: &mut Window, cx: &mut App) -> Option<FocusHandle> {
+    let mut last: Option<FocusHandle> = None;
+    window.focus(root, cx);
+    for _ in 0..1000 {
+        window.focus_next(cx);
+        let Some(focused) = window.focused(cx).filter(|to| root.contains(to, window)) else {
+            break;
+        };
+        if focused == *root || last.as_ref() == Some(&focused) {
+            break;
+        }
+        last = Some(focused);
+    }
+    last
+}
+
 /// `DIALOG_POPUP_CLASS`: the rounded, bordered, shadowed surface. A press on it is not one on the
 /// backdrop.
 pub fn card(theme: &Theme) -> Div {

@@ -829,10 +829,7 @@ impl SettingsView {
                         .min_w(px(224.))
                         .max_h(px(320.))
                         .overflow_y_scroll()
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.open_menu = None;
-                            cx.notify();
-                        }))
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                         .children(rows),
                 ),
             )

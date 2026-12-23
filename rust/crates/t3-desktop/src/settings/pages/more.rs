@@ -925,10 +925,7 @@ fn store_button(
                 crate::menu::popover(theme)
                     .id(SharedString::from(format!("mobile-{key}-popover")))
                     .p_4()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        cx.notify();
-                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .child(
                         div()
                             .flex()

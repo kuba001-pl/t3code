@@ -705,6 +705,9 @@ impl UsageView {
                             .flex()
                             .items_center()
                             .gap_2()
+                            // Its line shares the number's baseline in a browser.
+                            .relative()
+                            .top(px(-2.))
                             .text_sm()
                             .line_height(px(20.))
                             .text_color(theme.muted_foreground)
@@ -1443,8 +1446,8 @@ fn legend_row(
         .h(px(28.))
         .px_2()
         .rounded(crate::theme::RADIUS)
-        .text_xs()
-        .line_height(px(16.))
+        .text_sm()
+        .line_height(px(20.))
         .hover(move |style| style.bg(hover))
         .child(
             number(index, theme)

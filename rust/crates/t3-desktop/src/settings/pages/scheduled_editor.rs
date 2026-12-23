@@ -884,7 +884,7 @@ fn default_model(view: &SettingsView, project: Option<&ProjectEntry>, cx: &gpui_
                     .models
                     .iter()
                     .find(|model| selection["model"].as_str() == Some(model.slug.as_str()))
-                    .is_some_and(|model| !legacy(model))
+                    .is_none_or(|model| !legacy(model))
         }) {
             return selection;
         }
@@ -1387,10 +1387,7 @@ pub(super) fn select(
                         .id(SharedString::from(format!("{id}-popup")))
                         .max_h(px(320.))
                         .overflow_y_scroll()
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.open_menu = None;
-                            cx.notify();
-                        }))
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                         .children(rows),
                 ),
         )
@@ -1537,10 +1534,7 @@ fn combo_popup(
                 .flex()
                 .flex_col()
                 .w(px(320.))
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.open_menu = None;
-                    cx.notify();
-                }))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                 .child(
                     div().px_3().pt(px(10.)).child(
                         div()
@@ -2470,10 +2464,7 @@ fn model_picker(
                     .min_w(px(224.))
                     .max_h(px(320.))
                     .overflow_y_scroll()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        cx.notify();
-                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .children(rows),
             ),
         )

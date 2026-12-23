@@ -1305,7 +1305,7 @@ impl Palette {
                 crate::keybindings::shortcut("chat.newWithoutProject", "mod+alt+n", cx);
             items.push(scratch);
         }
-        if session.supports("triage") {
+        if session.supports("triage") && !session.grants.deny("orchestration:operate") {
             items.push(plain_item(
                 "action:triage",
                 "bug",
@@ -3057,7 +3057,7 @@ impl Palette {
             _ => None,
         };
         let (leading, trailing) = match &item.act {
-            Act::Thread(id) => self.thread_marks(id, &item.detail, theme, cx),
+            Act::Thread(id) | Act::Message(id, _) => self.thread_marks(id, &item.detail, theme, cx),
             _ => (None, None),
         };
         let key = item.key.clone();
