@@ -32,7 +32,7 @@ pub use more::LICENSES_SEARCH_OPEN;
 mod provider_models;
 mod provider_sections;
 mod provider_setup;
-mod providers;
+pub mod providers;
 pub mod source_control;
 mod source_control_hosts;
 mod theme_collection;

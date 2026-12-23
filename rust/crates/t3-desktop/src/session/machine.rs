@@ -132,6 +132,13 @@ impl Machine {
         matches!(self.status, ConnectionStatus::Connected { .. })
     }
 
+    pub fn is_connecting(&self) -> bool {
+        matches!(
+            self.status,
+            ConnectionStatus::Connecting | ConnectionStatus::Reconnecting { .. }
+        )
+    }
+
     /// Why the machine can't be reached, as far as is known.
     pub fn failure(&self) -> Option<SharedString> {
         match &self.status {

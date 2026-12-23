@@ -1172,7 +1172,7 @@ impl Workspace {
 
     /// The Usage modal; Escape, the close button or the backdrop close it.
     pub fn open_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.usage.is_some() || self.session.read(cx).client().is_none() {
+        if self.usage.is_some() || self.session.read(cx).machines.is_empty() {
             return;
         }
         if self.settings.is_some() {

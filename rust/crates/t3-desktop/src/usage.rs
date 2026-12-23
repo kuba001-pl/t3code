@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ServerKey;
 
 use crate::menu;
-use crate::session::Session;
+use crate::session::{Machine, Session};
 use crate::settings::widgets::{fade, shadow_xs};
 use crate::theme::Theme;
 use crate::ui::{icon, theme};
@@ -44,6 +44,19 @@ pub struct UsageView {
     picked: Option<HashSet<ServerKey>>,
     hidden: HashSet<&'static str>,
     filter: Option<Filter>,
+    /// The machines' order while their list is open: pinning one keeps the rows in place.
+    listed: Vec<ServerKey>,
+}
+
+/// How a machine's part of the totals stands (`EnvironmentUsageStatus`).
+struct Report {
+    key: ServerKey,
+    label: String,
+    pinned: bool,
+    error: Option<String>,
+    /// Left out for its version: newer than this app understands, else older.
+    newer: Option<bool>,
+    status: &'static str,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,22 +80,34 @@ const PROVIDERS: [&str; 8] = [
 /// `USAGE_MERGE_COMPATIBLE_SINCE` to `USAGE_CONTRACT_VERSION`.
 const CONTRACT_VERSIONS: std::ops::RangeInclusive<u64> = 4..=6;
 
-/// What the summaries of several machines add up to: a provider's folder that two of them read
-/// counts once, from the better and then the newer reading (`mergeUsage`).
-fn merged(summaries: &[&Value], hidden: &HashSet<&'static str>) -> (Vec<Value>, i64) {
-    let mut ordered: Vec<&Value> = (summaries.iter().copied())
-        .filter(|summary| {
-            (summary["contractVersion"].as_u64())
-                .is_some_and(|version| CONTRACT_VERSIONS.contains(&version))
-        })
+/// What the summaries of several machines add up to.
+#[derive(Default)]
+struct Merged {
+    buckets: Vec<Value>,
+    sessions: i64,
+    /// The readings left out, as "machine: folder".
+    duplicates: Vec<String>,
+}
+
+fn is_compatible(summary: &Value) -> bool {
+    (summary["contractVersion"].as_u64())
+        .is_some_and(|version| CONTRACT_VERSIONS.contains(&version))
+}
+
+/// A provider's folder that two machines read counts once, from the better and then the newer
+/// reading (`mergeUsage`).
+fn merged(summaries: &[(&str, &Value)], hidden: &HashSet<&'static str>) -> Merged {
+    let mut ordered: Vec<(&str, &Value)> = (summaries.iter().copied())
+        .filter(|(_, summary)| is_compatible(summary))
         .collect();
-    ordered.sort_by(|a, b| b["readAt"].as_str().cmp(&a["readAt"].as_str()));
+    ordered.sort_by(|(_, a), (_, b)| b["readAt"].as_str().cmp(&a["readAt"].as_str()));
     let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
     let mut seen: HashSet<String> = HashSet::new();
     let mut owned: Vec<HashSet<(String, String)>> = vec![HashSet::new(); ordered.len()];
     let mut sessions = 0;
+    let mut duplicates = Vec::new();
     for status in ["ok", "partial", "failed"] {
-        for (summary, owned) in ordered.iter().zip(&mut owned) {
+        for ((label, summary), owned) in ordered.iter().zip(&mut owned) {
             for source in list(&summary["sources"]) {
                 let print = &source["fingerprint"];
                 let text = |name: &str| print[name].as_str().unwrap_or_default().to_owned();
@@ -96,6 +121,7 @@ fn merged(summaries: &[&Value], hidden: &HashSet<&'static str>) -> (Vec<Value>, 
                         .map(|id| format!("{}\n{id}", text("provider"))),
                 );
                 if keys.iter().any(|key| seen.contains(key)) {
+                    duplicates.push(format!("{label}: {}", text("resolvedHomePath")));
                     continue;
                 }
                 seen.extend(keys);
@@ -104,16 +130,23 @@ fn merged(summaries: &[&Value], hidden: &HashSet<&'static str>) -> (Vec<Value>, 
             }
         }
     }
-    let buckets = ordered.iter().zip(&owned).flat_map(|(summary, owned)| {
-        list(&summary["buckets"]).into_iter().filter(|bucket| {
-            let provider = bucket["provider"].as_str().unwrap_or_default();
-            match bucket["sourcePath"].as_str() {
-                Some(path) => owned.contains(&(provider.to_owned(), path.to_owned())),
-                None => owned.iter().any(|(owner, _)| owner == provider),
-            }
-        })
-    });
-    (buckets.collect(), sessions)
+    let buckets = ordered
+        .iter()
+        .zip(&owned)
+        .flat_map(|((_, summary), owned)| {
+            list(&summary["buckets"]).into_iter().filter(|bucket| {
+                let provider = bucket["provider"].as_str().unwrap_or_default();
+                match bucket["sourcePath"].as_str() {
+                    Some(path) => owned.contains(&(provider.to_owned(), path.to_owned())),
+                    None => owned.iter().any(|(owner, _)| owner == provider),
+                }
+            })
+        });
+    Merged {
+        buckets: buckets.collect(),
+        sessions,
+        duplicates,
+    }
 }
 
 impl EventEmitter<UsageEvent> for UsageView {}
@@ -129,14 +162,45 @@ fn provider(kind: &str) -> (&'static str, Option<u32>) {
     match kind {
         "codex" => ("Codex", None),
         "claude" => ("Claude Code", Some(0xd97757)),
-        "grok" => ("Grok", None),
-        "cursor" => ("Cursor", None),
-        "opencode" => ("OpenCode", None),
-        "antigravity" => ("Antigravity", Some(0x3186ff)),
-        "pi" => ("Pi", None),
-        "muse" => ("Muse Code", None),
+        "grok" => ("Grok Build (legacy ACP)", None),
+        "cursor" => ("Grok Build", Some(0x8b8b8b)),
+        "opencode" => ("OpenCode", Some(0x5b9bbd)),
+        "antigravity" => ("Antigravity", Some(0x8c7bd1)),
+        "pi" => ("Pi", Some(0x4d9f8a)),
+        "muse" => ("Muse Code", Some(0x0866ff)),
         _ => ("Other", None),
     }
+}
+
+fn provider_color(kind: &str, theme: &Theme) -> Hsla {
+    match provider(kind).1 {
+        Some(color) => rgb(color).into(),
+        None if kind == "grok" => crate::theme::mix(theme.foreground, theme.background, 0.72),
+        None => theme.foreground,
+    }
+}
+
+/// `ProviderMark`: Grok has no logo, only its initials.
+fn provider_mark(kind: &str, size: f32, theme: &Theme) -> AnyElement {
+    let driver = match kind {
+        "claude" => "claudeAgent",
+        "grok" => {
+            return div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(size))
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(crate::settings::pages::providers::initials(
+                    provider(kind).0,
+                ))
+                .into_any_element();
+        }
+        other => other,
+    };
+    crate::ui::driver_icon(driver, px(size), theme)
 }
 
 /// `bucketTokens`: reasoning tokens are part of output and are not added again.
@@ -268,13 +332,42 @@ impl UsageView {
             picked: None,
             hidden: HashSet::new(),
             filter: None,
+            listed: Vec::new(),
         };
+        let session = view.session.clone();
+        cx.observe(&session, |view, _, cx| view.fetch_missing(cx))
+            .detach();
         view.fetch(cx);
         view
     }
 
-    /// `server.getUsageSummary` for the last `window_days` local days (hourly for one day).
     fn fetch(&mut self, cx: &mut Context<Self>) {
+        self.asked += 1;
+        self.waiting.clear();
+        let connected = self.connected(cx);
+        self.answers.retain(|key, _| connected.contains(key));
+        self.ask(connected, cx);
+        cx.notify();
+    }
+
+    fn connected(&self, cx: &Context<Self>) -> Vec<ServerKey> {
+        (self.session.read(cx).machines.iter())
+            .filter(|machine| machine.is_connected())
+            .map(|machine| machine.key)
+            .collect()
+    }
+
+    /// Asks the machines that connected since.
+    fn fetch_missing(&mut self, cx: &mut Context<Self>) {
+        let mut missing = self.connected(cx);
+        missing.retain(|key| !self.answers.contains_key(key) && !self.waiting.contains(key));
+        if !missing.is_empty() {
+            self.ask(missing, cx);
+        }
+    }
+
+    /// `server.getUsageSummary` for the last `window_days` local days (hourly for one day).
+    fn ask(&mut self, machines: Vec<ServerKey>, cx: &mut Context<Self>) {
         let zone = time_zone();
         let days = i64::from(self.window_days);
         let mut input = json!({
@@ -289,15 +382,10 @@ impl UsageView {
             input["sinceTime"] = Value::from(crate::time::iso_from_ms(now - 86_400_000));
             input["untilTime"] = Value::from(crate::time::iso_from_ms(now));
         }
-        self.asked += 1;
         let asked = self.asked;
         let view = cx.entity().downgrade();
-        self.waiting = self.session.update(cx, |session, cx| {
-            let connected: Vec<ServerKey> = (session.machines.iter())
-                .filter(|machine| machine.is_connected())
-                .map(|machine| machine.key)
-                .collect();
-            for key in &connected {
+        self.session.update(cx, |session, cx| {
+            for key in &machines {
                 let (key, view) = (*key, view.clone());
                 let done = move |_: &mut Session, result, cx: &mut Context<Session>| {
                     let _ = view.update(cx, |view, cx| {
@@ -310,9 +398,8 @@ impl UsageView {
                 };
                 session.rpc_on(key, "server.getUsageSummary", input.clone(), cx, done);
             }
-            connected.into_iter().collect()
         });
-        self.answers.retain(|key, _| self.waiting.contains(key));
+        self.waiting.extend(machines);
         cx.notify();
     }
 
@@ -322,23 +409,60 @@ impl UsageView {
             .is_none_or(|picked| picked.contains(&key))
     }
 
+    /// Every machine, pinned ones first, or in the order the open list had.
+    fn reports(&self, cx: &Context<Self>) -> Vec<Report> {
+        let session = self.session.read(cx);
+        let mut machines = session.listed_machines();
+        if self.filter == Some(Filter::Machines) {
+            machines.sort_by_key(|machine| self.listed.iter().position(|key| *key == machine.key));
+        }
+        let report = |machine: &Machine| {
+            let answer = self.answers.get(&machine.key);
+            let error = match answer {
+                Some(Err(error)) => Some(error.clone()),
+                _ if machine.is_connected() || machine.is_connecting() => None,
+                _ => Some("This environment is not connected.".to_owned()),
+            };
+            let outdated = matches!(answer, Some(Ok(summary)) if !is_compatible(summary));
+            let status = match self.waiting.contains(&machine.key) {
+                _ if error.is_some() => "Unavailable",
+                _ if outdated => "Update required",
+                _ if !machine.is_connected() => "Connecting…",
+                true if answer.is_some() => "Refreshing…",
+                true => "Scanning…",
+                false => "Ready",
+            };
+            let excluded = answer
+                .and_then(|answer| answer.as_ref().ok())
+                .filter(|_| outdated);
+            Report {
+                key: machine.key,
+                label: machine.saved.label.clone(),
+                pinned: machine.saved.pinned,
+                newer: excluded.map(|summary| {
+                    summary["contractVersion"].as_u64() > Some(*CONTRACT_VERSIONS.end())
+                }),
+                error,
+                status,
+            }
+        };
+        machines.into_iter().map(report).collect()
+    }
+
     /// The path's "All environments" and "All providers", each opening its checklist.
     fn filters(&self, theme: &Theme, cx: &mut Context<Self>) -> [gpui_kit::Div; 2] {
-        let machines: Vec<(ServerKey, String, bool)> = (self.session.read(cx).machines.iter())
-            .filter(|machine| machine.saved.enabled)
-            .map(|machine| {
-                let label = machine.saved.label.clone();
-                (machine.key, label, machine.is_connected())
-            })
-            .collect();
-        let counted: Vec<ServerKey> = (machines.iter().map(|(key, ..)| *key))
+        let machines = self.reports(cx);
+        let counted: Vec<ServerKey> = (machines.iter().map(|report| report.key))
             .filter(|key| self.counts(*key))
             .collect();
+        let issue = self.metric != Metric::Limits
+            && (machines.iter().filter(|report| self.counts(report.key)))
+                .any(|report| report.error.is_some() || report.newer.is_some());
         let machine_label = match (&self.picked, &counted[..]) {
             (None, _) => "All environments".to_owned(),
             (_, [only]) => (machines.iter())
-                .find(|(key, ..)| key == only)
-                .map(|(_, label, _)| label.clone())
+                .find(|report| report.key == *only)
+                .map(|report| report.label.clone())
                 .unwrap_or_default(),
             (_, several) => format!("{} environments", several.len()),
         };
@@ -370,41 +494,46 @@ impl UsageView {
                 menu::separator(theme).into_any_element(),
             ];
             let total = machines.len();
-            for (index, (key, label, connected)) in machines.into_iter().enumerate() {
-                let answer = self.answers.get(&key);
-                let failed = matches!(answer, Some(Err(_)));
-                let outdated = answer
-                    .and_then(|answer| answer.as_ref().ok())
-                    .is_some_and(|it| {
-                        !(it["contractVersion"].as_u64())
-                            .is_some_and(|version| CONTRACT_VERSIONS.contains(&version))
-                    });
-                let status = match self.waiting.contains(&key) {
-                    _ if !connected => "Connecting…",
-                    true if answer.is_some() => "Refreshing…",
-                    true => "Scanning…",
-                    false if failed => "Unavailable",
-                    false if outdated => "Update required",
-                    false => "Ready",
-                };
+            let mut pinned_above = false;
+            for (index, report) in machines.iter().enumerate() {
+                if pinned_above && !report.pinned {
+                    rows.push(menu::separator(theme).into_any_element());
+                }
+                pinned_above = report.pinned;
+                let key = report.key;
                 let status = (self.metric != Metric::Limits).then(|| {
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(if failed {
-                            theme.destructive
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .child(status)
+                    let ink = match report.error {
+                        Some(_) => theme.destructive,
+                        None => theme.muted_foreground,
+                    };
+                    let status = div().flex_none().text_xs().text_color(ink);
+                    status.child(report.status)
                 });
+                let group = SharedString::from(format!("usage-machine-{key}"));
+                let pin = crate::ui::pin_button(
+                    SharedString::from(format!("usage-pin-{key}")),
+                    group.clone(),
+                    &report.label,
+                    report.pinned,
+                    false,
+                    theme,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.session.update(cx, |session, cx| {
+                        session.edit_machine(key, cx, |saved| saved.pinned = !saved.pinned);
+                    });
+                }));
+                let name = div().flex_1().min_w_0().truncate();
                 let content = div()
                     .flex()
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                    .children(status);
+                    .child(name.child(report.label.clone()))
+                    .children(status)
+                    .child(pin);
                 let mut next: HashSet<ServerKey> = counted.iter().copied().collect();
                 if !next.remove(&key) {
                     next.insert(key);
@@ -412,12 +541,16 @@ impl UsageView {
                 let id = ("usage-machine", index);
                 rows.push(
                     menu::checkbox(id, self.counts(key), content, theme)
+                        .group(group)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.picked = (next.len() < total).then(|| next.clone());
                             cx.notify();
                         }))
                         .into_any_element(),
                 );
+            }
+            if self.metric != Metric::Limits {
+                rows.extend(self.coverage(&machines, theme));
             }
             rows
         });
@@ -437,16 +570,11 @@ impl UsageView {
                 cx.notify();
             }));
             let kinds = PROVIDERS.into_iter().enumerate().map(|(index, kind)| {
-                let driver = if kind == "claude" {
-                    "claudeAgent"
-                } else {
-                    kind
-                };
                 let content = div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(crate::ui::driver_icon(driver, px(14.), theme))
+                    .child(provider_mark(kind, 14., theme))
                     .child(provider(kind).0);
                 let id = ("usage-provider", index);
                 menu::checkbox(id, !self.hidden.contains(kind), content, theme)
@@ -470,6 +598,7 @@ impl UsageView {
             self.crumb(
                 "usage-machines",
                 machine_label,
+                issue,
                 Filter::Machines,
                 machine_rows,
                 theme,
@@ -478,6 +607,7 @@ impl UsageView {
             self.crumb(
                 "usage-providers",
                 provider_label,
+                false,
                 Filter::Providers,
                 provider_rows,
                 theme,
@@ -486,10 +616,67 @@ impl UsageView {
         ]
     }
 
+    /// What the totals leave out (`UsageCoverageNotice`).
+    fn coverage(&self, machines: &[Report], theme: &Theme) -> Vec<AnyElement> {
+        let counted = || machines.iter().filter(|report| self.counts(report.key));
+        let mut lines: Vec<String> = counted()
+            .filter_map(|report| Some(format!("{}: {}", report.label, report.error.as_ref()?)))
+            .collect();
+        lines.extend(counted().filter_map(|Report { label, newer, .. }| {
+            Some(if (*newer)? {
+                format!("This client is older than the server on {label}; its usage is excluded from totals.")
+            } else {
+                format!("{label} runs an older server version and is excluded from totals.")
+            })
+        }));
+        let duplicates = merged(&self.summaries(machines), &self.hidden).duplicates;
+        if !duplicates.is_empty() {
+            lines.push(format!(
+                "Counted once across environments sharing a transcript directory: {}",
+                duplicates.join(", ")
+            ));
+        }
+        let note = || {
+            div()
+                .p_2()
+                .text_xs()
+                .line_height(px(16.))
+                .text_color(theme.muted_foreground)
+        };
+        let partial = counted().any(|report| self.waiting.contains(&report.key));
+        let partial = partial.then(|| {
+            note()
+                .child("Totals are partial while selected environments scan.")
+                .into_any_element()
+        });
+        let missing = (!lines.is_empty()).then(|| {
+            note()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .border_t_1()
+                .border_color(theme.border)
+                .children(lines.into_iter().map(|line| div().child(line)))
+                .into_any_element()
+        });
+        partial.into_iter().chain(missing).collect()
+    }
+
+    fn summaries<'a>(&'a self, machines: &'a [Report]) -> Vec<(&'a str, &'a Value)> {
+        (machines.iter().filter(|report| self.counts(report.key)))
+            .filter_map(|report| {
+                let summary = self.answers.get(&report.key)?.as_ref().ok()?;
+                Some((report.label.as_str(), summary))
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn crumb(
         &self,
         id: &'static str,
         label: String,
+        issue: bool,
         filter: Filter,
         rows: Option<Vec<AnyElement>>,
         theme: &Theme,
@@ -522,13 +709,30 @@ impl UsageView {
                     .text_color(theme.foreground)
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
+                    .hover(|crumb| crumb.underline())
                     .child(label)
-                    .child(icon("chevron-down", px(14.), theme.muted_foreground))
+                    .group(id)
+                    .child(if issue {
+                        icon("circle-alert", px(14.), theme.warning_foreground)
+                    } else {
+                        let ink = theme.muted_foreground;
+                        icon(
+                            "chevron-down",
+                            px(14.),
+                            fade(ink, if open { 1. } else { 0.6 }),
+                        )
+                        .group_hover(id, move |style| style.text_color(ink))
+                    })
                     // On press, as the press also closes the open list from outside it.
                     .on_mouse_down(
                         gpui_kit::MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            this.filter = (!open).then_some(filter);
+                            this.filter = None;
+                            if !open {
+                                let listed = this.session.read(cx).listed_machines();
+                                this.listed = listed.iter().map(|machine| machine.key).collect();
+                                this.filter = Some(filter);
+                            }
                             cx.notify();
                         }),
                     ),
@@ -650,20 +854,22 @@ impl UsageView {
                 .child("No provider on the selected environments reports subscription limits.")
                 .into_any_element();
         }
-        let answers: Vec<_> = (self.answers.iter())
-            .filter(|(key, _)| self.counts(**key))
-            .collect();
-        let summaries: Vec<&Value> = (answers.iter())
-            .filter_map(|(_, answer)| answer.as_ref().ok())
-            .collect();
-        if let (Some((_, Err(error))), true) = (answers.first(), summaries.is_empty()) {
+        let machines = self.reports(cx);
+        let summaries = self.summaries(&machines);
+        let mut answers = machines.iter().filter(|report| self.counts(report.key));
+        if let (Some(Some(Err(error))), true) = (
+            answers.next().map(|report| self.answers.get(&report.key)),
+            summaries.is_empty(),
+        ) {
             return div()
                 .text_sm()
                 .text_color(theme.error_foreground)
                 .child(error.clone())
                 .into_any_element();
         }
-        let (buckets, sessions) = merged(&summaries, &self.hidden);
+        let Merged {
+            buckets, sessions, ..
+        } = merged(&summaries, &self.hidden);
         let mut totals = Totals::default();
         let mut models: BTreeMap<(String, String), Totals> = BTreeMap::new();
         let mut daily: BTreeMap<String, BTreeMap<String, Totals>> = BTreeMap::new();
@@ -710,12 +916,6 @@ impl UsageView {
                     .map_or(0., |kinds| kinds.values().map(value_of).sum())
             })
             .fold(0., f64::max);
-        let foreground = theme.foreground;
-        let bar_color = move |kind: &str| -> Hsla {
-            provider(kind)
-                .1
-                .map_or(foreground, |color| rgb(color).into())
-        };
         let bars = div()
             .absolute()
             .inset_0()
@@ -736,7 +936,7 @@ impl UsageView {
                                 } else {
                                     0.
                                 }))
-                                .bg(bar_color(kind))
+                                .bg(provider_color(kind, theme))
                         }),
                 )
             }));
@@ -965,7 +1165,7 @@ impl UsageView {
                                                 .rounded_full()
                                                 .min_w(px(8.))
                                                 .w(gpui_kit::relative((value / model_peak) as f32))
-                                                .bg(bar_color(kind)),
+                                                .bg(provider_color(kind, theme)),
                                         ),
                                     )
                                 }),
@@ -1008,7 +1208,7 @@ impl UsageView {
             .flex()
             .flex_col()
             .gap_6()
-            .when(answers.is_empty() && !self.waiting.is_empty(), |body| {
+            .when(summaries.is_empty() && !self.waiting.is_empty(), |body| {
                 body.opacity(0.5)
             })
             .child(
@@ -1251,10 +1451,13 @@ mod tests {
         let older = summary("2026-01-01T00:00:00Z", "a", "ok", 5);
         let newer = summary("2026-01-02T00:00:00Z", "a", "partial", 7);
         let other = summary("2026-01-02T00:00:00Z", "b", "ok", 11);
-        let (buckets, sessions) = merged(&[&newer, &older, &other], &HashSet::new());
-        let mut tokens: Vec<f64> = buckets.iter().map(bucket_tokens).collect();
+        let all = [("New", &newer), ("Old", &older), ("Other", &other)];
+        let sum = merged(&all, &HashSet::new());
+        let mut tokens: Vec<f64> = sum.buckets.iter().map(bucket_tokens).collect();
         tokens.sort_by(f64::total_cmp);
-        assert_eq!((tokens, sessions), (vec![5., 11.], 4));
-        assert_eq!(merged(&[&other], &["codex"].into()), (Vec::new(), 0));
+        assert_eq!((tokens, sum.sessions), (vec![5., 11.], 4));
+        assert_eq!(sum.duplicates, ["New: /home/a/.codex"]);
+        let none = merged(&[("Other", &other)], &["codex"].into());
+        assert!(none.buckets.is_empty() && none.sessions == 0);
     }
 }
