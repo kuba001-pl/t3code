@@ -453,13 +453,14 @@ pub struct Recovery {
     pub turn_item: Value,
 }
 
-pub fn prepare_recovery(
+/// The summary itself and the id of its transfer.
+pub fn recovery_handoff(
     connection: &Connection,
     records: &Records,
     run: &Value,
     provider_thread: &Value,
     now: &str,
-) -> rusqlite::Result<Recovery> {
+) -> rusqlite::Result<(Value, String)> {
     let thread_id = str_field(run, "threadId").unwrap_or_default();
     let run_id = str_field(run, "id").unwrap_or_default();
     let run_ordinal = run["ordinal"].as_i64().unwrap_or(0);
@@ -505,6 +506,24 @@ pub fn prepare_recovery(
         &items,
         &records.runs,
     );
+    Ok((handoff, transfer))
+}
+
+/// `recoveryRecords`: the summary of the whole conversation for a fresh native session.
+pub fn prepare_recovery(
+    connection: &Connection,
+    records: &Records,
+    run: &Value,
+    provider_thread: &Value,
+    now: &str,
+) -> rusqlite::Result<Recovery> {
+    let (handoff, transfer) = recovery_handoff(connection, records, run, provider_thread, now)?;
+    let thread_id = str_field(run, "threadId").unwrap_or_default();
+    let run_id = str_field(run, "id").unwrap_or_default();
+    let run_ordinal = run["ordinal"].as_i64().unwrap_or(0);
+    let provider_thread_id = str_field(provider_thread, "id").unwrap_or_default();
+    let from_instance = str_field(provider_thread, "providerInstanceId").unwrap_or_default();
+    let to_instance = str_field(run, "providerInstanceId").unwrap_or_default();
     let previous = records.runs.iter().rev().find(|candidate| {
         str_field(candidate, "providerThreadId") == Some(provider_thread_id)
             && candidate["ordinal"].as_i64().unwrap_or(0) < run_ordinal

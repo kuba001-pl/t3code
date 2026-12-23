@@ -1336,6 +1336,9 @@ impl Sessions {
             return;
         }
         session.apply_title(title).await;
+        if let Some(active) = lock(&session.active).as_ref() {
+            lock(&active.provider_thread)["nativeMetadata"]["title"] = session.shown_title();
+        }
     }
 
     /// Server shutdown: every CLI is stopped and its session recorded stopped.

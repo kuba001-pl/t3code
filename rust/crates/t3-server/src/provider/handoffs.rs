@@ -354,8 +354,9 @@ pub(super) fn outgrows_native_session(
     if fits(&resumed, Some(native), model, is_command)? {
         return Ok(false);
     }
-    let recovery = turn::prepare_recovery(connection, records, run, provider_thread, &now_iso())?;
-    let fresh = turn::with_recovery(handoffs, recovery.handoff, run_id);
+    let (recovery, _) =
+        turn::recovery_handoff(connection, records, run, provider_thread, &now_iso())?;
+    let fresh = turn::with_recovery(handoffs, recovery, run_id);
     fits(&fresh, None, model, false)
 }
 

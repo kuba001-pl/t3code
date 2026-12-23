@@ -4875,10 +4875,17 @@ async fn run_turn(
     };
     let mut failure = match &outcome {
         _ if turn.interrupted => None,
-        Ok(result) if result["stopReason"] == "end_turn" => match kimi {
-            Some(kimi) => kimi.failure().await,
-            None => None,
-        },
+        Ok(result) if result["stopReason"] == "end_turn" => {
+            let hidden = match kimi {
+                Some(kimi) => kimi.failure().await,
+                None => None,
+            };
+            if hidden.is_some() {
+                // The next turn starts a new process and loads the session there.
+                client.kill().await;
+            }
+            hidden
+        }
         Ok(result) => acp_adapter::stop_reason_failure(kind, result),
         Err(error) => Some(acp_adapter::prompt_failure(kind, error, &exit_reason)),
     };
