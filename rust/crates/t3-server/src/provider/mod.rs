@@ -1174,6 +1174,9 @@ struct TurnStart {
     compact_command: Option<String>,
 }
 
+/// How long Codex may take to answer `turn/start` and still have its turn interrupted by a detach.
+const SHARED_START_TIMEOUT: Duration = Duration::from_secs(120);
+
 impl Providers {
     pub fn new(engine: Arc<Engine>) -> Self {
         let status = status::Status::new(engine.config.clone());
@@ -3186,11 +3189,79 @@ impl Providers {
         }
     }
 
+    /// A session that serves other threads stays open, so what the detached thread still runs in
+    /// it is interrupted first.
+    async fn end_shared_turns(&self, thread_id: &str, provider_session_id: &str) {
+        if !self.codex.live_ids().await.contains(&provider_session_id.to_owned())
+            && !self
+                .opencode
+                .live_ids()
+                .await
+                .contains(&provider_session_id.to_owned())
+        {
+            return;
+        }
+        // A start returns before Codex names its turn; Node's detach waits for that start.
+        let deadline = tokio::time::Instant::now() + SHARED_START_TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
+            let id = thread_id.to_owned();
+            let starting = self
+                .engine
+                .read(move |connection| {
+                    connection.query_row(
+                        "SELECT EXISTS (
+                           SELECT 1 FROM orchestration_v2_projection_runs run
+                           WHERE run.thread_id = ?1 AND run.status = 'running' AND NOT EXISTS (
+                             SELECT 1 FROM orchestration_v2_projection_provider_turns turn
+                             WHERE turn.run_attempt_id = json_extract(run.payload_json, '$.activeAttemptId')))",
+                        [&id],
+                        |row| row.get::<_, bool>(0),
+                    )
+                })
+                .await
+                .unwrap_or(false);
+            if !starting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let keys = (thread_id.to_owned(), provider_session_id.to_owned());
+        let turns = self
+            .engine
+            .read(move |connection| {
+                connection
+                    .prepare(
+                        "SELECT turn.provider_thread_id, turn.provider_turn_id
+                         FROM orchestration_v2_projection_provider_turns turn
+                         JOIN orchestration_v2_projection_provider_threads thread
+                           ON thread.provider_thread_id = turn.provider_thread_id
+                         WHERE turn.thread_id = ?1 AND turn.status = 'running'
+                           AND json_extract(thread.payload_json, '$.providerSessionId') = ?2",
+                    )?
+                    .query_map([&keys.0, &keys.1], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .unwrap_or_default();
+        for (provider_thread_id, turn_id) in turns {
+            if let Err(error) = self
+                .stop_turn(provider_session_id, &provider_thread_id, &turn_id)
+                .await
+            {
+                eprintln!("provider: a detached thread's turn was not interrupted: {error}");
+            }
+        }
+    }
+
+
     /// The `provider-session.detach` effect. A Claude or ACP session serves one thread, so
     /// detaching releases its process; a thread detached from Codex's shared app-server is
     /// unloaded from it. Nothing is recorded for the detached thread. Archiving or deleting the
     /// thread also revokes its MCP credential (`revokeMcpCredential`).
     pub async fn detach(&self, thread_id: &str, provider_session_id: &str, revoke_mcp: bool) {
+        self.end_shared_turns(thread_id, provider_session_id).await;
         let released_at = now_iso();
         let threads = vec![thread_id.to_owned()];
         let released = released_work(&self.engine, threads, provider_session_id, false).await;

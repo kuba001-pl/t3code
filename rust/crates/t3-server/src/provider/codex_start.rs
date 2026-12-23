@@ -530,6 +530,39 @@ impl Starting {
         }
     }
 
+    /// `turn/start`, given up when Stop ends the run before Codex answers. The turn Codex may
+    /// still start for it is interrupted as soon as it is known.
+    async fn start_unless_stopped(&self, request: Value) -> Result<Value, Refused> {
+        let client = self.client();
+        let mut answer = tokio::spawn(async move {
+            tokio::time::timeout(DEADLINE, client.request("turn/start", request)).await
+        });
+        let stopped = super::settled_by_command(self.providers.engine(), &self.started.run_id);
+        let answered = tokio::select! {
+            answered = &mut answer => answered,
+            () = stopped => {
+                let (client, native) = (self.client(), self.native.clone());
+                tokio::spawn(async move {
+                    if let Ok(Ok(Ok(late))) = answer.await
+                        && let Some(turn) = native_turn_id(&late)
+                    {
+                        let turn = json!({"threadId": native, "turnId": turn});
+                        if let Err(error) = client.request("turn/interrupt", turn).await {
+                            eprintln!("codex: a turn that started after Stop was not interrupted: {error}");
+                        }
+                    }
+                });
+                return Err(Refused::Other("Stop arrived before Codex started the turn.".to_owned()));
+            }
+        };
+        match answered {
+            Ok(Ok(answer)) => answer.map_err(|error| Refused::Request("turn/start", error)),
+            _ => Err(Refused::Known(
+                "Codex app-server did not answer turn/start within 2 minutes.".to_owned(),
+            )),
+        }
+    }
+
     /// `startNativeTurn`. `continues` keeps an active goal going for a run a restart cut off.
     async fn native_turn(&mut self, input: Value, continues: bool) -> Result<Opening, Refused> {
         let mut request = self.turn_request().await?;
@@ -545,7 +578,7 @@ impl Starting {
             ))?,
             None => input,
         };
-        let answer = self.request("turn/start", request.clone()).await?;
+        let answer = self.start_unless_stopped(request.clone()).await?;
         let Some(id) = native_turn_id(&answer) else {
             return Err(Refused::Other(
                 "Codex turn/start returned no turn id.".to_owned(),
