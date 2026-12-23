@@ -12,7 +12,7 @@ use super::preview_tabs::own_thread;
 use super::{failure, ok};
 use crate::SharedState;
 use crate::host::assets::store::safe_thread_segment;
-use crate::host::preview::base36;
+use crate::host::preview::{base36, in_schema_order};
 use crate::host::server_browser::broker::Call;
 use crate::host::server_browser::text::{prefix, utf16_len};
 use crate::mcp::schema::check_with;
@@ -126,24 +126,26 @@ pub async fn call(state: &SharedState, caller: &Caller, name: &str, args: &Value
     let timeout = args["timeoutMs"].as_u64();
     let input = args.clone();
     ok(match name {
-        "preview_dialog" => tab.fields("dialog", input, None).await?,
-        "preview_status" => tab.fields("status", input, None).await?,
-        "preview_open" => open(&tab, input).await?,
-        "preview_navigate" => tab.fields("navigate", input, timeout).await?,
+        "preview_dialog" => status(tab.run("dialog", input, None).await?.0),
+        "preview_status" => status(tab.run("status", input, None).await?.0),
+        "preview_open" => status(open(&tab, input).await?),
+        "preview_navigate" => status(tab.run("navigate", input, timeout).await?.0),
         "preview_resize" => tab.fields("resize", input, timeout).await?,
         "preview_set_appearance" => tab.fields("setColorScheme", input, None).await?,
         "preview_wait_for" => tab.fields("waitFor", input, timeout).await?,
         "preview_evaluate" => {
             let (value, icon) = tab.run("evaluate", input, None).await?;
-            let mut answer = json!({"value": value});
-            if let Some(icon) = icon {
-                answer["toolIcon"] = icon;
-            }
-            answer
+            icon.map_or_else(
+                || json!({"value": value}),
+                |icon| json!({"toolIcon": icon, "value": value}),
+            )
         }
         "preview_recording_start" => {
-            let mut status = tab.fields("recordingStart", input, None).await?;
+            let (mut status, icon) = tab.run("recordingStart", input, None).await?;
             status["maxSizeBytes"] = json!(MAX_RECORDING_BYTES);
+            if let Some(icon) = icon {
+                status["toolIcon"] = icon;
+            }
             status
         }
         "preview_recording_stop" => {
@@ -178,6 +180,33 @@ pub(super) async fn close(state: &SharedState, caller: &Caller, tab: &str) -> Re
     let call = Tab::of(state, caller)?.call("close", json!({}), Some(tab.to_owned()));
     let browser = &state.host.browser;
     browser.broker.invoke(browser, call).await.map(|_| ())
+}
+
+/// `PreviewAutomationStatus` as its schema encodes it.
+fn status(mut status: Value) -> Value {
+    in_schema_order(
+        &mut status,
+        &[
+            "available",
+            "visible",
+            "notVisibleReason",
+            "tabId",
+            "url",
+            "title",
+            "loading",
+            "loadError",
+            "control",
+            "dialog",
+            "viewportSetting",
+            "viewport",
+            "fileChooser",
+            "downloads",
+            "tabs",
+            "profiles",
+            "defaultProfileId",
+        ],
+    );
+    status
 }
 
 /// Models often pass a dev server as both `url` and `target`; the target knows the environment.
@@ -419,7 +448,8 @@ pub async fn snapshot(state: &SharedState, caller: &Caller, args: &Value) -> Too
         fields.insert("pixelsRequired".into(), json!(false));
     }
     let tab = Tab::of(state, caller)?;
-    let mut page = tab.fields("snapshot", input, None).await?;
+    let mut page = tab.run("snapshot", input, None).await?.0;
+    in_schema_order(&mut page, &["url", "title", "loading", "loadError"]);
     let page = page.as_object_mut().expect("a snapshot is an object");
     let screenshot = page.shift_remove("screenshot").unwrap_or_default();
     let full = page.shift_remove("fullScreenshot");

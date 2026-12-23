@@ -1437,9 +1437,9 @@ impl Page {
         paths: &[String],
         timeout: Duration,
     ) -> Result<()> {
+        all_exist(paths).await?;
         let progress = &Progress::new(timeout);
         limited("locator.setInputFiles", progress, async {
-            all_exist(paths).await?;
             self.on_element(progress, selector, false, true, |element| async move {
                 match element.file_input(paths.len()).await? {
                     None => Ok(Step::Again(Blocked::NotConnected)),
@@ -1631,9 +1631,9 @@ impl FileChooser {
     }
 
     pub async fn set_paths(&self, paths: &[String], timeout: Duration) -> Result<()> {
+        all_exist(paths).await?;
         let progress = &Progress::new(timeout);
         limited("fileChooser.setFiles", progress, async {
-            all_exist(paths).await?;
             let object = self
                 .element
                 .file_input(paths.len())

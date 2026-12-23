@@ -200,10 +200,29 @@ impl Page {
         .await
     }
 
-    pub async fn title(&self) -> Result<String> {
-        self.evaluate_in(World::Utility, "document.title")
-            .await
-            .map(|title| title.as_str().unwrap_or_default().to_owned())
-            .map_err(|error| error.named("page.title"))
+    /// The title, or what is on its way while the page cannot answer.
+    pub async fn title(&self) -> String {
+        let stalled = self.wait(|state| {
+            let loading = state
+                .tree
+                .main_frame()
+                .is_some_and(|main| main.pending.is_some());
+            (state.closed || loading || !state.dialogs.is_empty()).then_some(())
+        });
+        let title = tokio::select! {
+            biased;
+            () = stalled => None,
+            title = self.evaluate_in(World::Utility, "document.title") => title.ok(),
+        };
+        if let Some(title) = title {
+            return title.as_str().unwrap_or_default().to_owned();
+        }
+        let state = lock(&self.state);
+        state
+            .tree
+            .main_frame()
+            .and_then(|main| main.pending.as_ref()?.request.as_ref())
+            .and_then(|id| state.requests.get(id))
+            .map_or_else(String::new, |request| format!("Loading {}", request.url))
     }
 }

@@ -105,7 +105,7 @@ pub(super) struct State {
     /// By target id; the page's own under the page's target id.
     sessions: HashMap<String, FrameSession>,
     contexts: HashMap<(String, i64), (String, Option<World>)>,
-    requests: HashMap<String, Arc<Request>>,
+    pub(super) requests: HashMap<String, Arc<Request>>,
     pub dialogs: Vec<Dialog>,
     popup_features: VecDeque<Vec<String>>,
     initialized: Option<Result<()>>,
@@ -1246,6 +1246,7 @@ impl Page {
         browser
             .attach(target)
             .await
+            .map(|session| session.reported_as("cdpSession.send"))
             .map_err(|error| error.named("browserContext.newCDPSession"))
     }
 

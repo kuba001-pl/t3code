@@ -4,6 +4,8 @@
 mod decode;
 mod profiles;
 mod sessions;
+
+pub(crate) use sessions::in_schema_order;
 mod url;
 
 use serde_json::Value;

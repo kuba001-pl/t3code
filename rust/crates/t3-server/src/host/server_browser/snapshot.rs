@@ -52,15 +52,6 @@ fn frame_unanswered() -> Failure {
 #[derive(Default)]
 struct Stages(Mutex<Vec<(&'static str, usize, bool)>>);
 
-/// Leaves its stage when dropped, also when nobody waits for it any more.
-struct Running<'a>(&'a Stages, &'static str);
-
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        self.0.change(self.1, |stage| stage.1 -= 1);
-    }
-}
-
 impl Stages {
     fn change(&self, name: &'static str, change: impl FnOnce(&mut (&'static str, usize, bool))) {
         let mut stages = lock(&self.0);
@@ -83,13 +74,15 @@ impl Stages {
         work: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         self.change(name, |stage| stage.1 += 1);
-        let running = Running(self, name);
+        // Dropped here, it stays listed: nothing answered it.
         let result = work.await;
         let timed_out = result.as_ref().is_err_and(Failure::is_timeout);
-        if result.is_ok() || timed_out {
-            self.change(name, |stage| stage.2 = timed_out);
-        }
-        drop(running);
+        self.change(name, |stage| {
+            stage.1 -= 1;
+            if result.is_ok() || timed_out {
+                stage.2 = timed_out;
+            }
+        });
         result
     }
 

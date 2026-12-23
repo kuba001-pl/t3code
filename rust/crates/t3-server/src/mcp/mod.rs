@@ -1043,9 +1043,25 @@ async fn answer_request(
                 Some(args @ Value::Object(_)) => args.clone(),
                 Some(_) => return Err((-32602, "Invalid method parameters".into())),
             };
-            call_tool(state, caller, name, args)
-                .await
-                .map_err(|message| (-32602, message))
+            match call_tool(state, caller, name, args).await {
+                Ok(result) => Ok(result),
+                Err(message)
+                    if caller.input.is_stateless()
+                        && tools_for(caller).any(|tool| tool.name == name) =>
+                {
+                    let kind = if caller.input.is_continuation() {
+                        "internal"
+                    } else {
+                        "invalidInput"
+                    };
+                    Ok(json!({
+                        "_meta": {TOOL_ERROR_META: {"kind": kind}},
+                        "content": [{"type": "text", "text": message}],
+                        "isError": true,
+                    }))
+                }
+                Err(message) => Err((-32602, message)),
+            }
         }
         _ => Err((-32601, format!("Method not found: {method}"))),
     }
@@ -1444,13 +1460,19 @@ async fn run_tool(
     {
         *options = Value::Object(serde_json::Map::new());
     }
-    schema::check_with(
+    let checked = schema::check_with(
         &tool.tool["inputSchema"],
         &advertised_fields,
         string_rules::for_tool(name),
     )
     .and_then(|()| refine(name, &fields))
-    .map_err(|message| format!("Invalid parameters for tool '{name}': {message}"))?;
+    .map_err(|message| format!("Invalid parameters for tool '{name}': {message}"));
+    // An image tool answers its own failures, whatever they are.
+    if let (Err(message), Some(operation)) = (&checked, image_tool_operation(name)) {
+        let failure = json!({"_tag": "AiError", "message": message});
+        return Ok(image_tool_failure(name, operation, &failure));
+    }
+    checked?;
     // Optional arguments sent as null are absent (`McpClientInput`'s decoding).
     let mut fields: serde_json::Map<String, Value> =
         fields.into_iter().filter(|(_, v)| !v.is_null()).collect();

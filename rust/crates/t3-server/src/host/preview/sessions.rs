@@ -30,6 +30,39 @@ pub enum PreviewError {
     InvalidUrl(url::InvalidUrl),
 }
 
+/// `PreviewSessionSnapshot`'s fields, in the order they are sent.
+const SNAPSHOT_KEYS: [&str; 15] = [
+    "threadId",
+    "tabId",
+    "navStatus",
+    "canGoBack",
+    "canGoForward",
+    "viewport",
+    "colorScheme",
+    "zoomFactor",
+    "profileId",
+    "runtime",
+    "headless",
+    "automationOwner",
+    "reveal",
+    "revealRequest",
+    "openerTabId",
+];
+
+/// Puts an object's `keys` first and in this order, as a struct schema encodes them.
+pub(crate) fn in_schema_order(value: &mut Value, keys: &[&str]) {
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    let mut rest = std::mem::take(fields);
+    for key in keys {
+        if let Some(value) = rest.shift_remove(*key) {
+            fields.insert((*key).to_owned(), value);
+        }
+    }
+    fields.extend(rest);
+}
+
 impl PreviewError {
     pub fn to_wire(&self) -> Value {
         match self {
@@ -144,6 +177,7 @@ impl Previews {
             }
         }
         snapshot["updatedAt"] = json!(now_iso());
+        in_schema_order(&mut snapshot, &SNAPSHOT_KEYS);
         before(&snapshot);
         state
             .sessions
@@ -176,6 +210,7 @@ impl Previews {
         let mut next = session.clone();
         let mut event = change(&mut next)?;
         next["updatedAt"] = json!(now_iso());
+        in_schema_order(&mut next, &SNAPSHOT_KEYS);
         session.clone_from(&next);
         event["threadId"] = json!(thread_id);
         event["tabId"] = json!(tab_id);

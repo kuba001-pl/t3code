@@ -102,6 +102,17 @@ impl InputSlot {
         self.0.as_deref()
     }
 
+    /// Whether the call came over the sessionless protocol, which reports a call's bad arguments in
+    /// its result.
+    pub fn is_stateless(&self) -> bool {
+        self.0.is_some() && self.1.is_none()
+    }
+
+    pub fn is_continuation(&self) -> bool {
+        self.input()
+            .is_some_and(|input| input.responses.is_some() || input.request_state.is_some())
+    }
+
     fn session_id(&self) -> &str {
         self.1.as_deref().unwrap_or_default()
     }

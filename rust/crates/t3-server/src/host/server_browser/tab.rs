@@ -457,7 +457,8 @@ impl Tab {
             }
             PageEvent::FileChooser(chooser) => {
                 let tab = self.clone();
-                self.choosers
+                let _ = self
+                    .choosers
                     .push(async move { tab.offer_chooser(chooser).await });
             }
             PageEvent::Popup(popup) => {
@@ -685,7 +686,7 @@ impl Tab {
             let state = self.state();
             (state.generation, state.load_error.clone())
         };
-        let title = self.page.title().await.unwrap_or_default();
+        let title = self.page.title().await;
         let title = truncate_title(&title).to_owned();
         {
             let state = self.state();

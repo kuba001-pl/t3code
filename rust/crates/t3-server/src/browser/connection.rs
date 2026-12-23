@@ -69,6 +69,8 @@ pub struct Connection {
 pub struct Session {
     shared: Arc<Shared>,
     state: Arc<SessionState>,
+    /// The call its failures are reported under.
+    api: Option<&'static str>,
 }
 
 impl SessionState {
@@ -207,6 +209,7 @@ impl Connection {
         Session {
             shared: self.shared.clone(),
             state: self.shared.root.clone(),
+            api: None,
         }
     }
 
@@ -232,7 +235,9 @@ impl Connection {
     pub async fn browser_session(&self) -> Result<Session> {
         let root = self.root();
         let answer = root.send("Target.attachToBrowserTarget", json!({})).await?;
-        Ok(root.child(answer["sessionId"].as_str().unwrap_or_default()))
+        Ok(root
+            .child(answer["sessionId"].as_str().unwrap_or_default())
+            .reported_as("cdpSession.send"))
     }
 }
 
@@ -248,7 +253,13 @@ impl Session {
         Self {
             shared: self.shared.clone(),
             state,
+            api: None,
         }
+    }
+
+    pub fn reported_as(mut self, api: &'static str) -> Self {
+        self.api = Some(api);
+        self
     }
 
     pub fn id(&self) -> Option<&str> {
@@ -299,7 +310,14 @@ impl Session {
     pub fn post(&self, method: &str, params: Value) -> impl Future<Output = Result<Value>> + use<> {
         let (answer, received) = oneshot::channel();
         self.dispatch(method, params, Answer::Later(answer));
-        async move { received.await.unwrap_or_else(|_| Err(Error::closed())) }
+        let api = self.api;
+        async move {
+            let answer = received.await.unwrap_or_else(|_| Err(Error::closed()));
+            match api {
+                Some(api) => answer.map_err(|error| error.named(api)),
+                None => answer,
+            }
+        }
     }
 
     /// Sends now and handles the answer on the connection's task, before any later event.
@@ -347,6 +365,7 @@ impl Session {
             let parent = Self {
                 shared: self.shared.clone(),
                 state: parent,
+                api: None,
             };
             let _ = parent
                 .send("Target.detachFromTarget", json!({"sessionId": self.id()}))

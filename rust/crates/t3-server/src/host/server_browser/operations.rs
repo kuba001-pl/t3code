@@ -465,8 +465,7 @@ impl ServerBrowser {
             Value::Null
         } else {
             let read = tokio::time::timeout(STATUS_READ, tab.page.title()).await;
-            let title = read.ok().and_then(std::result::Result::ok);
-            json!(title.filter(|title| !title.is_empty()))
+            json!(read.ok().filter(|title| !title.is_empty()))
         };
         let visible = tab.is_visible();
         let is_own = |tab: &Tab| tab.control.agent_id() == request.agent.as_deref();

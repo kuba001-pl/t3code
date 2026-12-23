@@ -103,7 +103,7 @@ async fn a_real_browser_waits_acts_and_reports_as_playwright_does() {
     page.goto(&format!("{site}/actions"), Lifecycle::Load, LONG)
         .await
         .unwrap();
-    assert_eq!(page.title().await.unwrap(), "Actions");
+    assert_eq!(page.title().await, "Actions");
     assert_eq!(*lock(&console), ["hello 1 {a: 2}"]);
 
     page.click("#late", Button::Left, 1, LONG).await.unwrap();
@@ -170,7 +170,7 @@ async fn a_real_browser_waits_acts_and_reports_as_playwright_does() {
         .wait_for_load_state(Lifecycle::Load, LONG)
         .await
         .unwrap();
-    assert_eq!(popup.title().await.unwrap(), "Other");
+    assert_eq!(popup.title().await, "Other");
     popup.close().await.unwrap();
 
     page.click("#away", Button::Left, 1, LONG).await.unwrap();
