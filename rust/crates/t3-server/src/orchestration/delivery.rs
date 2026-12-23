@@ -117,6 +117,17 @@ pub fn background_holds(tasks: &Value) -> bool {
     })
 }
 
+/// The background tasks of a provider thread that hold its result back.
+pub fn holding_task_ids(provider_thread: &Value) -> std::collections::HashSet<String> {
+    provider_thread["pendingBackgroundTasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|task| background_holds(&json!([task])))
+        .filter_map(|task| str_field(task, "taskId").map(str::to_owned))
+        .collect()
+}
+
 /// `wakeWorkStartedAt`: a run a wake (a notice, a delegated result, a continuation, or a child's
 /// message) starts continues the thread's work, so it keeps when that work started.
 /// `delivery` is `immediate`, `automatic-queue` or `explicit-queue`.
@@ -869,6 +880,141 @@ pub struct Finalized {
     pub released_runs: Vec<String>,
     /// Parent runs whose wake should be offered.
     pub offers: Vec<String>,
+    /// Questions of a cancelled child nobody will answer.
+    pub dismissed_questions: Vec<String>,
+}
+
+/// `cancelCoversRun`: `run` is a task's latest work run. A cancel also covers it when the run the
+/// cancel stopped can never be a result: it ended before starting, or it completed as a monitor
+/// acknowledgement.
+fn cancel_covers_run(controls: &ChildControls, task: &Value, run: &Value) -> bool {
+    let Some(cancelled_id) = str_field(task, "cancelledRunId") else {
+        return false;
+    };
+    if run["id"] == cancelled_id {
+        return true;
+    }
+    let Some(cancelled) = controls
+        .runs
+        .iter()
+        .find(|candidate| candidate["id"] == cancelled_id && !candidate["completedAt"].is_null())
+    else {
+        return false;
+    };
+    let never_result = cancelled["startedAt"].is_null()
+        || (status(cancelled) == "completed"
+            && !monitor_update_run_ids(&controls.messages, &[cancelled]).is_empty());
+    never_result && ran_after(cancelled, run)
+}
+
+/// Where a follow-up's run stands, for the task its parent shows.
+fn open_task_status(run: &Value) -> &'static str {
+    match status(run) {
+        "queued" if run["queueHeld"] == true => "idle",
+        "queued" => "pending",
+        "waiting" => "waiting",
+        _ => "running",
+    }
+}
+
+/// A follow-up's run moved without ending: the parent's task, node and item follow it.
+fn sync_open_task(
+    connection: &Connection,
+    parent_id: &str,
+    task: &Value,
+    run: &Value,
+) -> Result<Vec<Event>, Refusal> {
+    let next = open_task_status(run);
+    if !task["result"].is_null() || status(task) == next {
+        return Ok(Vec::new());
+    }
+    let task_id = str_field(task, "id").unwrap_or_default();
+    let now = crate::time::now_iso();
+    let event = |kind: &'static str, mut payload: Value, touched: bool| {
+        payload["status"] = json!(next);
+        payload["completedAt"] = Value::Null;
+        if touched {
+            payload["updatedAt"] = json!(now);
+        }
+        Event::new(parent_id, kind, &now, payload)
+            .run(str_field(task, "runId"))
+            .node(Some(task_id))
+            .instance(str_field(task, "providerInstanceId"))
+    };
+    let node = read_payload(
+        connection,
+        "orchestration_v2_projection_nodes",
+        "node_id",
+        task_id,
+    )
+    .map_err(sql)?;
+    let item = one_json(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items
+         WHERE thread_id = ?1 AND node_id = ?2 AND type = 'subagent'",
+        parent_id,
+        task_id,
+    );
+    Ok([
+        Some(event("subagent.updated", task.clone(), true)),
+        node.map(|node| event("node.updated", node, false)),
+        item.map(|item| event("turn-item.updated", item, true)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect())
+}
+
+/// Pending message-mode questions of the cancelled run `result_run`, or of a run it continued.
+fn unanswerable_questions(
+    connection: &Connection,
+    child_id: &str,
+    controls: &ChildControls,
+    result_run: &Value,
+) -> Result<Vec<String>, Refusal> {
+    let pending: Vec<Value> = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ?1",
+        child_id,
+    )?
+    .into_iter()
+    .filter(|request| {
+        status(request) == "pending"
+            && request["kind"] == "user_input"
+            && request["responseCapability"]["type"] == "message"
+    })
+    .collect();
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut run_ids: Vec<&str> = Vec::new();
+    let mut next = str_field(result_run, "id");
+    while let Some(id) = next.filter(|id| !run_ids.contains(id)) {
+        run_ids.push(id);
+        next = controls
+            .runs
+            .iter()
+            .find(|run| run["id"] == id)
+            .and_then(|run| str_field(run, "restartContinuationOfRunId"));
+    }
+    let mut out = Vec::new();
+    for request in &pending {
+        let node = read_payload(
+            connection,
+            "orchestration_v2_projection_nodes",
+            "node_id",
+            str_field(request, "nodeId").unwrap_or_default(),
+        )
+        .map_err(sql)?;
+        if node
+            .as_ref()
+            .and_then(|node| str_field(node, "runId"))
+            .is_some_and(|run| run_ids.contains(&run))
+        {
+            out.extend(str_field(request, "id").map(str::to_owned));
+        }
+    }
+    Ok(out)
 }
 
 fn one_json(connection: &Connection, query: &str, a: &str, b: &str) -> Option<Value> {
@@ -912,10 +1058,12 @@ fn child_awaits_restart_continuation(
     Ok(false)
 }
 
+/// `finalizeAppOwnedSubagent`. `sync_run_id` is the run whose update asks for this.
 pub fn finalize(
     connection: &Connection,
     child_id: &str,
     settled_continuation_of: Option<&str>,
+    sync_run_id: Option<&str>,
 ) -> Result<Option<Finalized>, Refusal> {
     let Ok(child) = load_thread(connection, child_id) else {
         return Ok(None);
@@ -961,7 +1109,36 @@ pub fn finalize(
         events: Vec::new(),
         released_runs: Vec::new(),
         offers: Vec::new(),
+        dismissed_questions: Vec::new(),
     };
+    if let Some(result_run) = &progress.result_run {
+        let result_task_id = str_field(result_run, "delegatedTaskId").unwrap_or(&forked_node);
+        let cancelled = parent_tasks
+            .iter()
+            .find(|task| task["id"] == result_task_id)
+            .is_some_and(|task| cancel_covers_run(&controls, task, result_run));
+        let settled = if cancelled {
+            !cancel_awaits_work
+        } else {
+            progress.state == "result_available"
+        };
+        let ended = matches!(
+            task_terminal_status(&run_outcome(result_run)),
+            Some("interrupted" | "cancelled")
+        );
+        if settled
+            && (cancelled || ended)
+            && !child_awaits_restart_continuation(
+                connection,
+                &controls.runs,
+                result_run,
+                settled_continuation_of,
+            )?
+        {
+            out.dismissed_questions =
+                unanswerable_questions(connection, child_id, &controls, result_run)?;
+        }
+    }
     for task in open_tasks {
         let cancelled = task.get("cancelledRunId").is_some();
         let waits = if cancelled {
@@ -988,6 +1165,12 @@ pub fn finalize(
         };
         let mut outcome = run_outcome(&child_run);
         let Some(mut terminal) = task_terminal_status(&outcome) else {
+            if child_run.get("delegatedTaskId").is_some()
+                && str_field(&child_run, "id") == sync_run_id
+            {
+                out.events
+                    .extend(sync_open_task(connection, &parent_id, task, &child_run)?);
+            }
             continue;
         };
         let threads: &[Value] = if cancelled {
@@ -1014,8 +1197,7 @@ pub fn finalize(
         report_from["status"] = json!(outcome);
         let reports = report_runs(&controls, &report_from);
         let child_run_id = str_field(&child_run, "id").unwrap_or_default().to_owned();
-        let cancelled_run =
-            task.get("cancelledRunId").and_then(Value::as_str) == Some(child_run_id.as_str());
+        let cancelled_run = cancel_covers_run(&controls, task, &child_run);
         let (_, items) = run_records(connection, child_id, &child_run_id)?;
         let stopped = delivery_state(task) == Some("disposed")
             && items.iter().any(|item| {
@@ -1845,8 +2027,8 @@ fn settle_tasks(
     events.push(
         Event::new(thread_id, "run.updated", now, updated_run)
             .run(Some(parent_run_id))
-            .node(str_field(&parent_run, "rootNodeId"))
-            .instance(str_field(&parent_run, "providerInstanceId")),
+            .node(str_field(parent_run, "rootNodeId"))
+            .instance(str_field(parent_run, "providerInstanceId")),
     );
     Ok((events, reserve.then(|| parent_run_id.to_owned())))
 }

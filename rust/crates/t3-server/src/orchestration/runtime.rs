@@ -19,7 +19,7 @@ use super::{ids, mutations, parse_payload, recovery, str_field, worker};
 use crate::config::ServerConfig;
 use crate::persistence::Db;
 use crate::provider::Providers;
-use crate::provider::continuations::Offer;
+use crate::provider::continuations::{Announced, Offer};
 use crate::schema::under;
 use crate::server_config::read_settings;
 use crate::time::now_iso;
@@ -80,15 +80,17 @@ impl Orchestrator {
         self.reconcile(recovery::Trigger::Startup).await?;
         self.recover_delegated_tasks().await;
         self.recover_unread_steers().await;
+        // Subscribed before the worker commits anything a reaction must see.
+        let updates = self.engine.subscribe();
         tokio::spawn(worker::run(self.clone()));
-        tokio::spawn(self.clone().react_to_delegation());
+        tokio::spawn(self.clone().react_to_delegation(updates));
         tokio::spawn(self.clone().recover_limited_threads());
         if let Some(mut requests) = self.providers.continuations.take_receiver() {
             let orchestrator = self.clone();
             tokio::spawn(async move {
                 // One can wait on its parent's lock, so only its own thread's later ones follow it.
                 let mut threads: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-                while let Some(offer) = requests.recv().await {
+                while let Some((offer, announced)) = requests.recv().await {
                     threads.retain(|_, last| !last.is_finished());
                     let thread = str_field(&offer.command, "threadId").unwrap_or_default();
                     let thread = thread.to_owned();
@@ -98,7 +100,7 @@ impl Orchestrator {
                         if let Some(before) = before {
                             let _ = before.await;
                         }
-                        orchestrator.continue_thread(offer).await;
+                        orchestrator.continue_thread(offer, announced).await;
                     });
                     threads.insert(thread, handled);
                 }
@@ -108,7 +110,7 @@ impl Orchestrator {
     }
 
     /// `ProviderContinuationService.dispatchContinuation`.
-    async fn continue_thread(self: Arc<Self>, offer: Offer) {
+    async fn continue_thread(self: Arc<Self>, offer: Offer, announced: Announced) {
         let Offer { command, work } = offer;
         let message_id = command["messageId"].as_str().unwrap_or_default().to_owned();
         let dispatch = Box::pin(self.dispatch_server_json(command));
@@ -119,6 +121,7 @@ impl Orchestrator {
             },
             None => dispatch.await,
         };
+        drop(announced);
         if let Err(error) = &dispatched {
             eprintln!("provider continuation dispatch failed: {error}");
         }
@@ -856,8 +859,12 @@ impl Orchestrator {
 
     /// `handleRunUpdate`'s delegation reactions: a child's ended run settles its parent's task
     /// (`updateDelegatedParentTask`), and an ended wake settles its delivery.
-    pub async fn react_to_delegation(self: Arc<Self>) {
-        let mut updates = self.engine.subscribe();
+    async fn react_to_delegation(
+        self: Arc<Self>,
+        mut updates: tokio::sync::broadcast::Receiver<Arc<Published>>,
+    ) {
+        // Provider thread to the background tasks its last roster had holding a result.
+        let mut holding: HashMap<String, HashSet<String>> = HashMap::new();
         loop {
             let published = match updates.recv().await {
                 Ok(published) => published,
@@ -869,21 +876,49 @@ impl Orchestrator {
             };
             for stored in events {
                 let event = &stored.event;
-                if event.kind != "run.updated"
-                    || super::delivery::task_terminal_status(
-                        str_field(&event.payload, "status").unwrap_or_default(),
-                    )
-                    .is_none()
-                {
-                    continue;
+                let status = str_field(&event.payload, "status").unwrap_or_default();
+                let id = str_field(&event.payload, "id").unwrap_or_default();
+                match event.kind {
+                    "run.updated" if super::delivery::task_terminal_status(status).is_some() => {
+                        self.settle_run_wakes(thread_id, id).await;
+                        self.finalize_child(thread_id, None, Some(id)).await;
+                    }
+                    "run.updated"
+                        if matches!(status, "queued" | "starting" | "waiting")
+                            && event.payload.get("delegatedTaskId").is_some() =>
+                    {
+                        self.finalize_child(thread_id, None, Some(id)).await;
+                    }
+                    // A child whose run ended while its own work went on has no result yet, and
+                    // no run update follows when that work settles.
+                    "subagent.updated" if !super::delivery::work_active(status) => {
+                        self.finalize_after_wake(thread_id);
+                    }
+                    "provider-thread.updated" => {
+                        let now = super::delivery::holding_task_ids(&event.payload);
+                        let previous = if now.is_empty() {
+                            holding.remove(id)
+                        } else {
+                            holding.insert(id.to_owned(), now.clone())
+                        };
+                        if previous.is_some_and(|previous| !previous.is_subset(&now)) {
+                            self.finalize_after_wake(thread_id);
+                        }
+                    }
+                    _ => {}
                 }
-                let run_id = str_field(&event.payload, "id")
-                    .unwrap_or_default()
-                    .to_owned();
-                self.settle_run_wakes(thread_id, &run_id).await;
-                self.finalize_child(thread_id, None).await;
             }
         }
+    }
+
+    /// The wake that work's end brings continues the child's task, so it is dispatched first.
+    fn finalize_after_wake(self: &Arc<Self>, child_id: &str) {
+        let (orchestrator, child_id) = (self.clone(), child_id.to_owned());
+        tokio::spawn(async move {
+            let continuations = &orchestrator.providers.continuations;
+            continuations.dispatched(&child_id).await;
+            orchestrator.finalize_child(&child_id, None, None).await;
+        });
     }
 
     /// `recoverDelegatedTasks`: results and completion wakes the last process ended before
@@ -898,7 +933,7 @@ impl Orchestrator {
                 Vec::new()
             });
         for child in children {
-            self.finalize_child(&child, None).await;
+            self.finalize_child(&child, None, None).await;
         }
         let threads = self
             .engine
@@ -1005,6 +1040,7 @@ impl Orchestrator {
         &self,
         child_id: &str,
         settled_continuation_of: Option<&str>,
+        sync_run_id: Option<&str>,
     ) {
         let id = child_id.to_owned();
         let parent = self
@@ -1028,11 +1064,13 @@ impl Orchestrator {
             .engine
             .read({
                 let settled = settled_continuation_of.map(str::to_owned);
+                let sync_run = sync_run_id.map(str::to_owned);
                 move |connection| {
                     Ok(super::delivery::finalize(
                         connection,
                         &id,
                         settled.as_deref(),
+                        sync_run.as_deref(),
                     ))
                 }
             })
@@ -1087,6 +1125,18 @@ impl Orchestrator {
         for parent_run in &finalized.offers {
             self.offer_wake(&finalized.parent_thread_id, parent_run)
                 .await;
+        }
+        for request in &finalized.dismissed_questions {
+            let dismissed = Box::pin(self.dispatch_server_json(json!({
+                "type": "thread.user-input.dismiss",
+                "commandId": format!("command:system:delegated-task-question:{request}"),
+                "threadId": child_id,
+                "requestId": request,
+            })))
+            .await;
+            if let Err(error) = dismissed {
+                eprintln!("dismissing the question {request} of {child_id} failed: {error}");
+            }
         }
     }
 

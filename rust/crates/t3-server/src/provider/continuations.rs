@@ -1,11 +1,12 @@
 //! `ProviderContinuationRequests`: runs an adapter asks for when its agent starts work on its own
 //! (a wake after background work), dispatched by the orchestrator as they arrive.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::orchestration::engine::CommitError;
 
@@ -42,9 +43,32 @@ impl From<Value> for Offer {
     }
 }
 
+/// Threads with a wake on its way, and how many.
+type Coming = watch::Sender<HashMap<String, usize>>;
+
+/// A wake that is about to be offered, or was and is not dispatched yet.
+pub struct Announced {
+    coming: Arc<Coming>,
+    thread_id: String,
+}
+
+impl Drop for Announced {
+    fn drop(&mut self) {
+        self.coming.send_modify(|coming| {
+            if let Some(count) = coming.get_mut(&self.thread_id) {
+                *count -= 1;
+                if *count == 0 {
+                    coming.remove(&self.thread_id);
+                }
+            }
+        });
+    }
+}
+
 pub struct Continuations {
-    tx: mpsc::UnboundedSender<Offer>,
-    rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Offer>>>,
+    tx: mpsc::UnboundedSender<(Offer, Announced)>,
+    rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<(Offer, Announced)>>>,
+    coming: Arc<Coming>,
 }
 
 impl Default for Continuations {
@@ -53,6 +77,7 @@ impl Default for Continuations {
         Self {
             tx,
             rx: std::sync::Mutex::new(Some(rx)),
+            coming: Arc::new(watch::Sender::new(HashMap::new())),
         }
     }
 }
@@ -60,11 +85,33 @@ impl Default for Continuations {
 impl Continuations {
     /// Queues a `message.dispatch` command for the orchestrator.
     pub fn offer(&self, offer: impl Into<Offer>) {
-        let _ = self.tx.send(offer.into());
+        let offer = offer.into();
+        let announced = self.announce(offer.command["threadId"].as_str().unwrap_or_default());
+        let _ = self.tx.send((offer, announced));
+    }
+
+    /// Says that the events about to be written may bring a wake: whoever reads from them that a
+    /// thread's work is over waits for it ([`Self::dispatched`]).
+    pub fn announce(&self, thread_id: &str) -> Announced {
+        self.coming
+            .send_modify(|coming| *coming.entry(thread_id.to_owned()).or_default() += 1);
+        Announced {
+            coming: self.coming.clone(),
+            thread_id: thread_id.to_owned(),
+        }
+    }
+
+    /// Waits until no wake of the thread is on its way.
+    pub async fn dispatched(&self, thread_id: &str) {
+        let _ = self
+            .coming
+            .subscribe()
+            .wait_for(|coming| !coming.contains_key(thread_id))
+            .await;
     }
 
     /// The queue's one consumer, taken once by the orchestrator.
-    pub fn take_receiver(&self) -> Option<mpsc::UnboundedReceiver<Offer>> {
+    pub fn take_receiver(&self) -> Option<mpsc::UnboundedReceiver<(Offer, Announced)>> {
         self.rx.lock().ok()?.take()
     }
 }

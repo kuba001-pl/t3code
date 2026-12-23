@@ -851,7 +851,7 @@ pub async fn continue_restarted_run(
     // Declined child continuations still owe parent results; existing continuation runs settle
     // them instead (`recoverDelegatedTask` with `sourceRunId`).
     let source = str_field(request, "sourceRunId").unwrap_or_default();
-    Box::pin(orchestrator.finalize_child(thread_id, Some(source))).await;
+    Box::pin(orchestrator.finalize_child(thread_id, Some(source), None)).await;
     Ok(())
 }
 

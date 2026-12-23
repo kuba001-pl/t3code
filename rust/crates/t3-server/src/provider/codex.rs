@@ -1057,9 +1057,13 @@ impl Sessions {
             .iter()
             .find(|(_, app)| *app == thread_id)
             .map(|(native, _)| native.clone());
-        if let Some(native) = native {
-            let archive = child_archive(engine, thread_id).await == Some(ChildArchive::Ready);
-            session.unload(&native, thread_id, archive).await;
+        let Some(native) = native else {
+            return true;
+        };
+        lock(&session.bound).retain(|bound| bound != thread_id);
+        session.unload_unattached(engine, thread_id, false).await;
+        if lock(&session.phase).app_by_native.contains_key(&native) {
+            session.unload(&native, thread_id, false).await;
         }
         true
     }
@@ -1497,11 +1501,21 @@ async fn settled_item(
         }
         (events, wake)
     };
+    let _announced = announce(providers, wake.as_ref());
     let _ = write_by_thread(providers.engine(), events).await;
     if let Some(wake) = wake {
         providers.continuations.offer(wake);
     }
     true
+}
+
+/// Holds back whoever reads the end of the work this wake is about.
+fn announce(
+    providers: &Providers,
+    wake: Option<&Value>,
+) -> Option<super::continuations::Announced> {
+    let thread = wake?["threadId"].as_str()?;
+    Some(providers.continuations.announce(thread))
 }
 
 fn command_wake(thread_id: &str, item: &Value) -> Option<Value> {
@@ -1821,6 +1835,10 @@ pub(super) async fn late_notification(
             events.extend(lock(&session.subagents).flush_text());
         }
         let engine = providers.engine().clone();
+        let wake = (child_turn_ended && ended == Some("completed"))
+            .then(|| lock(&session.subagents).completion_wake(thread))
+            .flatten();
+        let _announced = announce(providers, wake.as_ref());
         let _ = write_by_thread(&engine, events).await;
         for native in unknown {
             spawn_model_lookup(&engine, session, native, tag.clone());
@@ -1828,10 +1846,7 @@ pub(super) async fn late_notification(
         if child_turn_ended && let Some(turn) = params["turn"]["id"].as_str() {
             lock(&session.late_pending).retain(|_, (_, asked_by)| asked_by != turn);
         }
-        if child_turn_ended
-            && ended == Some("completed")
-            && let Some(wake) = lock(&session.subagents).completion_wake(thread)
-        {
+        if let Some(wake) = wake {
             providers.continuations.offer(wake);
         }
     }
@@ -2503,6 +2518,9 @@ async fn detach_idle(
     if let Err(error) = providers.engine().write(vec![event], Vec::new()).await {
         eprintln!("codex: failed to record the idle detach: {error}");
     }
+    session
+        .unload_unattached(providers.engine(), thread_id, true)
+        .await;
 }
 
 impl CodexSession {
@@ -2512,6 +2530,31 @@ impl CodexSession {
             settled.turn.has_background_work()
                 && native_thread_id.is_none_or(|native| native == settled.native_thread_id)
         }) || lock(&self.subagents).has_running(native_thread_id)
+    }
+
+    /// `unloadUnattachedProviderThreads`: a thread that is let go takes the native subagents it
+    /// started with it, which hold their own MCP servers until unloaded. A child someone opened
+    /// is attached and stays loaded, and `keep_busy` keeps one that still works.
+    async fn unload_unattached(&self, engine: &Engine, thread_id: &str, keep_busy: bool) {
+        let id = thread_id.to_owned();
+        let threads = engine
+            .read(move |connection| crate::orchestration::thread::provider_threads(connection, &id))
+            .await
+            .unwrap_or_default();
+        for thread in threads {
+            let Some(native) = thread["nativeThreadRef"]["nativeId"].as_str() else {
+                continue;
+            };
+            let owner = thread["appThreadId"].as_str().unwrap_or(thread_id);
+            if thread["providerSessionId"] != self.provider_session_id.as_str()
+                || lock(&self.bound).iter().any(|bound| bound == owner)
+                || (keep_busy && (owner == thread_id || self.has_pending_work(Some(native))))
+            {
+                continue;
+            }
+            let archive = child_archive(engine, owner).await == Some(ChildArchive::Ready);
+            self.unload(native, owner, archive).await;
+        }
     }
 
     /// Unloads a thread from the app-server (`thread/unsubscribe`, or `thread/archive`, which

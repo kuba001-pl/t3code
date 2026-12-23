@@ -1398,3 +1398,51 @@ pub(super) fn stop_for_queued_command(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A finished delegated task joins the turn its parent is on, except where steering would
+    /// interrupt the turn's tools or the parent only wants the result once it settles.
+    #[test]
+    fn a_finished_task_joins_the_running_turn() {
+        let joins = |wake: &str, interrupts_tools: bool| {
+            let connection = Connection::open_in_memory().unwrap();
+            let run = json!({"id": "run", "threadId": "thread", "status": "running",
+                "activeAttemptId": "attempt", "providerThreadId": "pt", "userMessageId": "m"});
+            let turn = json!({"id": "turn", "status": "running"});
+            let task = json!({"id": "task", "completionWake": wake});
+            let thread = json!({"id": "pt", "providerSessionId": "session"});
+            let session = json!({"id": "session", "capabilities": {"turns": {
+                "supportsActiveSteering": true, "activeSteeringInterruptsTools": interrupts_tools}}});
+            connection
+                .execute_batch(&format!(
+                    "CREATE TABLE orchestration_v2_projection_runs (thread_id, ordinal, payload_json);
+                     CREATE TABLE orchestration_v2_projection_provider_turns (thread_id, run_attempt_id, status, ordinal, payload_json);
+                     CREATE TABLE orchestration_v2_projection_subagents (thread_id, subagent_id, started_at, payload_json);
+                     CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id, payload_json);
+                     CREATE TABLE orchestration_v2_projection_provider_sessions (provider_session_id, payload_json);
+                     CREATE TABLE orchestration_v2_projection_messages (message_id, payload_json);
+                     CREATE TABLE orchestration_v2_projection_turn_items (thread_id, run_id, type, status);
+                     INSERT INTO orchestration_v2_projection_runs VALUES ('thread', 1, '{run}');
+                     INSERT INTO orchestration_v2_projection_provider_turns VALUES ('thread', 'attempt', 'running', 1, '{turn}');
+                     INSERT INTO orchestration_v2_projection_subagents VALUES ('thread', 'task', NULL, '{task}');
+                     INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt', '{thread}');
+                     INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('session', '{session}');"
+                ))
+                .unwrap();
+            let mut command = MessageDispatch::new("thread", "Delegated task finished");
+            let completion = json!({"parentRunId": "run", "generation": 1, "taskIds": ["task"]});
+            command
+                .extra
+                .insert("delegatedCompletion".into(), completion);
+            wake_target(&connection, &command, &["session".into()])
+                .ok()
+                .unwrap()
+        };
+        assert_eq!(joins("always", false).as_deref(), Some("run"));
+        assert_eq!(joins("always", true), None);
+        assert_eq!(joins("settled_only", false), None);
+    }
+}

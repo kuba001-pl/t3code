@@ -1351,6 +1351,12 @@ impl Graph {
 
     /// Hands what this step produced to the commit queue of each event's run.
     pub(super) async fn flush(&mut self, providers: &Arc<Providers>) {
+        let _announced: Vec<_> = self
+            .offers
+            .iter()
+            .filter_map(|(_, command)| command["threadId"].as_str())
+            .map(|thread| providers.continuations.announce(thread))
+            .collect();
         let mut events = std::mem::take(&mut self.first);
         events.append(&mut self.out);
         let mut batch: Vec<Event> = Vec::new();
