@@ -6,16 +6,17 @@ use std::time::Duration;
 use gpui_kit::{
     App, ClipboardItem, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
     RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use t3_client::t3_protocol::thread::{ItemStatus, TurnItem, TurnItemBody};
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::reply::ReplyRequested;
 use crate::session::Session;
 use crate::session::rewind::Target;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::time;
 use crate::ui::{Tipped, icon, theme};
 
@@ -33,13 +34,13 @@ fn action(id: ElementId, glyph: &'static str, theme: &Theme) -> Stateful<gpui_ki
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(24.))
-        .rounded(RADIUS)
+        .size(dp(24.))
+        .rounded(radius())
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .child(icon(
             glyph,
-            px(12.),
+            dp(12.),
             if glyph == "check" {
                 theme.primary
             } else {
@@ -85,13 +86,15 @@ impl RenderOnce for CopyAction {
     }
 }
 
-fn sent_at(iso: &str, theme: &Theme) -> gpui_kit::Div {
+pub fn sent_at(iso: &str, theme: &Theme) -> Stateful<gpui_kit::Div> {
     div()
+        .id(SharedString::from(format!("sent-at/{iso}")))
         .flex_none()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .child(time::day_clock(iso))
+        .tip(time::full(iso))
 }
 
 /// `promptLinkFor`: a link that opens a new thread with this prompt.
@@ -133,7 +136,7 @@ pub fn user(
     let link = prompt_link(&text, &[]);
     div()
         .flex()
-        .h(px(24.))
+        .h(dp(24.))
         .items_center()
         .gap_2()
         .opacity(0.)
@@ -142,7 +145,7 @@ pub fn user(
         .child(
             div()
                 .flex()
-                .gap(px(2.))
+                .gap(dp(2.))
                 .children(rewind.map(|target| {
                     let state = session.read(cx);
                     let busy = state.rewinding.is_some()
@@ -197,7 +200,7 @@ pub fn assistant(
         .filter(|_| completed && !session.read(cx).is_hosted());
     div()
         .flex()
-        .h(px(24.))
+        .h(dp(24.))
         .items_center()
         .gap_2()
         .when(!completed, |row| row.child(status_badge(item, theme)))
@@ -249,11 +252,11 @@ fn status_badge(item: &TurnItem, theme: &Theme) -> gpui_kit::Div {
         .rounded_full()
         .border_1()
         .border_color(theme.border.opacity(0.7))
-        .px(px(6.))
-        .py(px(2.))
+        .px(dp(6.))
+        .py(dp(2.))
         .font_family(mono_font())
-        .text_size(px(10.))
-        .line_height(px(14.))
+        .text_size(dp(10.))
+        .line_height(dp(14.))
         .text_color(theme.muted_foreground)
         .child(SharedString::from(status))
 }

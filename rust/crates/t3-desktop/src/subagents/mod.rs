@@ -23,6 +23,7 @@ use t3_client::t3_protocol::shell::ThreadShell;
 use self::logic::{Member, Overview, Row, Stop, Timing, is_active, text};
 use crate::context_menu::{self, Item, KeyOutcome, MenuState};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::session::{Session, request};
 use crate::settings::widgets::ghost_button;
@@ -88,9 +89,9 @@ fn avatar(driver: Option<&str>, status: &str, theme: &Theme) -> gpui_kit::Div {
     portrait(driver, theme).child(
         div()
             .absolute()
-            .right(px(-3.))
-            .bottom(px(-3.))
-            .size(px(12.))
+            .right(dp(-3.))
+            .bottom(dp(-3.))
+            .size(dp(12.))
             .rounded_full()
             .border_2()
             .border_color(theme.background)
@@ -106,14 +107,14 @@ fn portrait(driver: Option<&str>, theme: &Theme) -> gpui_kit::Div {
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(24.))
+        .size(dp(24.))
         .rounded_full()
         .border_1()
         .border_color(theme.border.opacity(0.7))
         .bg(theme.muted)
         .child(match driver {
-            Some(driver) => driver_icon(driver, px(14.), theme),
-            None => icon("bot", px(14.), theme.muted_foreground).into_any_element(),
+            Some(driver) => driver_icon(driver, dp(14.), theme),
+            None => icon("bot", dp(14.), theme.muted_foreground).into_any_element(),
         })
 }
 
@@ -263,17 +264,17 @@ impl Subagents {
         let glyph = div()
             .relative()
             .flex_none()
-            .size(px(16.))
+            .size(dp(16.))
             .child(match &driver {
-                Some(driver) => driver_icon(driver, px(16.), theme),
-                None => icon("bot", px(16.), theme.muted_foreground).into_any_element(),
+                Some(driver) => driver_icon(driver, dp(16.), theme),
+                None => icon("bot", dp(16.), theme.muted_foreground).into_any_element(),
             })
             .child(
                 div()
                     .absolute()
-                    .right(px(-4.))
-                    .bottom(px(-4.))
-                    .size(px(8.))
+                    .right(dp(-4.))
+                    .bottom(dp(-4.))
+                    .size(dp(8.))
                     .rounded_full()
                     .border_2()
                     .border_color(theme.background)
@@ -289,8 +290,8 @@ impl Subagents {
             .flex_none()
             .items_center()
             .gap_1()
-            .text_size(px(11.))
-            .line_height(px(16.))
+            .text_size(dp(11.))
+            .line_height(dp(16.))
             .text_color(theme.muted_foreground)
             .child(div().text_color(ink).child(logic::status_label(status)))
             .children(
@@ -306,7 +307,7 @@ impl Subagents {
             let key = format!("thread:{thread}");
             let idle = self.stopping.is_none();
             ghost_button("subagent-tab-stop", None, None, 24., theme)
-                .child(div().size(px(10.)).rounded(px(1.)).bg(theme.destructive))
+                .child(div().size(dp(10.)).rounded(px(1.)).bg(theme.destructive))
                 .tip(label)
                 .when(!idle, |button| button.opacity(0.64))
                 .on_click(cx.listener(move |this, _, _, cx| this.stop(key.clone(), &stop, cx)))
@@ -528,8 +529,8 @@ impl Subagents {
             .flex()
             .min_w_0()
             .items_center()
-            .gap(px(6.))
-            .h(px(20.))
+            .gap(dp(6.))
+            .h(dp(20.))
             .child(
                 div()
                     .min_w_0()
@@ -548,8 +549,8 @@ impl Subagents {
                         .flex_none()
                         .items_center()
                         .gap_1()
-                        .text_size(px(11.))
-                        .line_height(px(16.)),
+                        .text_size(dp(11.))
+                        .line_height(dp(16.)),
                 )
                 .children(parts.trailing)
             }));
@@ -558,10 +559,10 @@ impl Subagents {
                 .flex()
                 .min_w_0()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .overflow_hidden()
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .text_size(dp(11.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .children(parts.meta)
                 .children(parts.updated.map(|updated| {
@@ -575,18 +576,18 @@ impl Subagents {
             .flex()
             .w_full()
             .items_center()
-            .gap(px(10.))
-            .rounded(px(6.))
-            .py(px(6.))
-            .pr(px(6.))
-            .pl(px(8. + level * 20.))
+            .gap(dp(10.))
+            .rounded(dp(6.))
+            .py(dp(6.))
+            .pr(dp(6.))
+            .pl(dp(8. + level * 20.))
             .hover(move |style| style.bg(hover))
             .when(parts.rail, |row| {
                 row.child(
                     div()
                         .flex_none()
-                        .ml(px(-8.))
-                        .h(px(28.))
+                        .ml(dp(-8.))
+                        .h(dp(28.))
                         .w(px(1.))
                         .bg(theme.border.opacity(0.7)),
                 )
@@ -596,10 +597,10 @@ impl Subagents {
                     div()
                         .absolute()
                         .top_0()
-                        .left(px(20. + (level - 1.) * 20.))
+                        .left(dp(20. + (level - 1.) * 20.))
                         .h(gpui_kit::relative(0.5))
-                        .w(px(8.))
-                        .rounded_bl(px(4.))
+                        .w(dp(8.))
+                        .rounded_bl(dp(4.))
                         .border_l_1()
                         .border_b_1()
                         .border_color(theme.border.opacity(0.7)),
@@ -614,10 +615,10 @@ impl Subagents {
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .right(px(if parts.expandable { 36. } else { 4. }))
+                        .right(dp(if parts.expandable { 36. } else { 4. }))
                         .flex()
                         .items_center()
-                        .gap(px(2.))
+                        .gap(dp(2.))
                         .invisible()
                         .group_hover(group, Styled::visible)
                         .children(parts.actions),
@@ -634,11 +635,11 @@ impl Subagents {
                         div()
                             .absolute()
                             .top(gpui_kit::relative(0.5))
-                            .left(px(4. + level * 20.))
+                            .left(dp(4. + level * 20.))
                             .child(gpui_kit::deferred(
                                 gpui_kit::anchored()
                                     .anchor(gpui_kit::Anchor::RightCenter)
-                                    .snap_to_window_with_margin(px(4.))
+                                    .snap_to_window_with_margin(dp(4.))
                                     .child(parts.card.render(parts.title, theme)),
                             )),
                     )
@@ -691,7 +692,7 @@ impl Subagents {
             .map(|_| {
                 div()
                     .flex_none()
-                    .size(px(6.))
+                    .size(dp(6.))
                     .rounded_full()
                     .bg(theme.primary.opacity(0.7))
                     .into_any_element()
@@ -795,10 +796,10 @@ impl Subagents {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(2.))
-                    .max_w(px(112.))
+                    .gap(dp(2.))
+                    .max_w(dp(112.))
                     .font_family(mono_font())
-                    .child(icon("git-branch", px(10.), theme.muted_foreground))
+                    .child(icon("git-branch", dp(10.), theme.muted_foreground))
                     .child(middle_truncate(branch))
                     .into_any_element(),
             );
@@ -828,11 +829,11 @@ impl Subagents {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(2.))
-                    .text_size(px(11.))
-                    .line_height(px(16.))
+                    .gap(dp(2.))
+                    .text_size(dp(11.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
-                    .child(icon("git-fork", px(12.), theme.muted_foreground))
+                    .child(icon("git-fork", dp(12.), theme.muted_foreground))
                     .child(row.children.to_string())
                     .into_any_element(),
             );
@@ -841,7 +842,7 @@ impl Subagents {
             badges.push(
                 div()
                     .flex_none()
-                    .text_size(px(11.))
+                    .text_size(dp(11.))
                     .text_color(theme.muted_foreground)
                     .child(tr!("on {}", _ = remote))
                     .into_any_element(),
@@ -945,7 +946,7 @@ impl Subagents {
         };
         let elapsed = logic::phase_timing(phase).label(crate::time::now_ms());
         #[allow(clippy::cast_precision_loss)]
-        let indent = px(8. + depth.min(3) as f32 * 20.);
+        let indent = dp(8. + depth.min(3) as f32 * 20.);
         div()
             .id(SharedString::from(format!(
                 "subagent-phase-{}-{}",
@@ -953,14 +954,14 @@ impl Subagents {
             )))
             .flex()
             .w_full()
-            .h(px(28.))
+            .h(dp(28.))
             .items_center()
-            .gap(px(6.))
-            .rounded(px(6.))
+            .gap(dp(6.))
+            .rounded(dp(6.))
             .pl(indent)
             .pr_2()
-            .text_size(px(11.))
-            .line_height(px(16.))
+            .text_size(dp(11.))
+            .line_height(dp(16.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
             .cursor_pointer()
@@ -972,12 +973,12 @@ impl Subagents {
             .child(
                 div()
                     .flex_none()
-                    .ml(px(-8.))
-                    .h(px(20.))
+                    .ml(dp(-8.))
+                    .h(dp(20.))
                     .w(px(1.))
                     .bg(theme.border.opacity(0.7)),
             )
-            .child(icon(glyph, px(12.), theme.muted_foreground))
+            .child(icon(glyph, dp(12.), theme.muted_foreground))
             .child(
                 div()
                     .flex_1()
@@ -1090,7 +1091,7 @@ impl Subagents {
                     20.,
                     theme,
                 )
-                .child(div().size(px(10.)).rounded(px(2.)).bg(theme.destructive))
+                .child(div().size(dp(10.)).rounded(dp(2.)).bg(theme.destructive))
                 .when(busy, |button| button.opacity(0.64))
                 .tip(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1229,8 +1230,8 @@ impl Card {
         let mark = match &driver {
             Some(driver) => div()
                 .opacity(0.6)
-                .child(driver_icon(driver, px(12.), theme)),
-            None => div().child(icon("bot", px(12.), muted)),
+                .child(driver_icon(driver, dp(12.), theme)),
+            None => div().child(icon("bot", dp(12.), muted)),
         };
         let model = if model.is_empty() {
             t("Not reported").to_owned()
@@ -1261,7 +1262,7 @@ impl Card {
                         .gap_1()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ink)
-                        .child(icon(glyph, px(12.), ink))
+                        .child(icon(glyph, dp(12.), ink))
                         .child(word),
                 )
                 .children(elapsed)
@@ -1276,7 +1277,7 @@ impl Card {
                 .min_w_0()
                 .items_center()
                 .gap_2()
-                .child(icon(glyph, px(12.), muted))
+                .child(icon(glyph, dp(12.), muted))
                 .child(middle_truncate(value))
                 .into_any_element()
         }));
@@ -1350,11 +1351,11 @@ impl Render for Subagents {
                 .justify_center()
                 .gap_2()
                 .p_6()
-                .child(icon("bot", px(24.), theme.muted_foreground.opacity(0.6)))
+                .child(icon("bot", dp(24.), theme.muted_foreground.opacity(0.6)))
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .child(t("No subagents yet")),
                 )
@@ -1379,7 +1380,7 @@ impl Render for Subagents {
                         .track_scroll(&self.scroll)
                         .size_full()
                         .overflow_y_scroll()
-                        .p(px(6.))
+                        .p(dp(6.))
                         .children(rows),
                 )
                 .child(crate::ui::scrollbar(&self.scroll, "subagents", &theme)),
@@ -1387,12 +1388,12 @@ impl Render for Subagents {
         .child(
             div()
                 .flex_none()
-                .px(px(10.))
-                .py(px(6.))
+                .px(dp(10.))
+                .py(dp(6.))
                 .border_t_1()
                 .border_color(theme.border.opacity(0.6))
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .text_size(dp(11.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .truncate()
                 .child(format!(

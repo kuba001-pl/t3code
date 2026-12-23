@@ -3,12 +3,13 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ServerKey;
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Machine;
 use crate::session::grants::Grants;
 use crate::settings::widgets::{self, Row};
@@ -137,7 +138,7 @@ pub(super) fn permissions(
 ) -> AnyElement {
     let muted = theme.muted_foreground;
     let machine = view.host.read(cx).machine(key);
-    let panel = div().py_3().text_xs().line_height(px(16.));
+    let panel = div().py_3().text_xs().line_height(dp(16.));
     let refusal = if !machine.is_connected() {
         Some(t(
             "Connect to this environment to view this session’s permissions.",
@@ -291,7 +292,7 @@ pub fn access(
                 .control(
                     div()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(t("Up to date")),
                 )
@@ -328,7 +329,7 @@ pub fn access(
                     .flex()
                     .items_center()
                     .gap_1()
-                    .h(px(44.))
+                    .h(dp(44.))
                     .px_4()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
@@ -344,7 +345,7 @@ pub fn access(
                         } else {
                             "chevron-right"
                         },
-                        px(12.),
+                        dp(12.),
                         theme.muted_foreground,
                     )),
             )
@@ -386,7 +387,7 @@ pub fn access(
         .flex()
         .items_center()
         .gap_2()
-        .h(px(44.))
+        .h(dp(44.))
         .px_4()
         .cursor_pointer()
         .on_click(cx.listener(|this, _, _, cx| this.toggle_fold("access-clients", cx)))
@@ -396,7 +397,7 @@ pub fn access(
             } else {
                 "chevron-right"
             },
-            px(16.),
+            dp(16.),
             theme.muted_foreground,
         ))
         .child(
@@ -457,16 +458,16 @@ pub fn access(
                     .flex()
                     .items_center()
                     .gap_1()
-                    .h(px(24.))
+                    .h(dp(24.))
                     .px_2()
-                    .rounded(px(8.))
+                    .rounded(dp(8.))
                     .bg(theme.primary)
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.primary_foreground)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .child(icon("plus", px(12.), theme.primary_foreground))
+                    .child(icon("plus", dp(12.), theme.primary_foreground))
                     .child(t("Create link"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
@@ -494,7 +495,7 @@ pub fn access(
     let authorized = div()
         .flex()
         .flex_col()
-        .rounded(px(12.))
+        .rounded(dp(12.))
         .border_1()
         .border_color(widgets::fade(theme.border, 0.6))
         .bg(widgets::fade(theme.card, 0.4))
@@ -540,13 +541,13 @@ fn access_picker(
     let label = host.distinct_label(host.machine(shown));
     let trigger = widgets::select_trigger(ID, None, label, 0., theme)
         .w_auto()
-        .max_w(px(288.))
+        .max_w(dp(288.))
         .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(ID, cx)));
     let open = view.open_menu.as_deref() == Some(ID);
     let popup = open.then(|| {
         let rows = machines.into_iter().map(|machine| {
             let key = machine.key;
-            let lead = icon(machine.icon(), px(14.), theme.foreground).into_any_element();
+            let lead = icon(machine.icon(), dp(14.), theme.foreground).into_any_element();
             let label = host.distinct_label(machine);
             widgets::menu_item(
                 ("access-of", key as usize),
@@ -570,7 +571,7 @@ fn access_picker(
             }))
         });
         gpui_kit::deferred(
-            div().absolute().top(px(32.)).left_0().child(
+            div().absolute().top(dp(32.)).left_0().child(
                 crate::menu::surface(theme)
                     .id("access-environment-popup")
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
@@ -583,7 +584,7 @@ fn access_picker(
         div()
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(dp(6.))
             .px_4()
             .text_sm()
             .text_color(muted)
@@ -652,10 +653,10 @@ fn status_dot(color: gpui_kit::Hsla) -> gpui_kit::Div {
     div()
         .flex()
         .flex_none()
-        .size(px(12.))
+        .size(dp(12.))
         .items_center()
         .justify_center()
-        .child(div().size(px(8.)).rounded_full().bg(color))
+        .child(div().size(dp(8.)).rounded_full().bg(color))
 }
 
 fn meta_line(bits: Vec<String>, record: &Value, theme: &Theme) -> gpui_kit::Div {
@@ -834,8 +835,8 @@ fn pairing_link_row(
     let copied = view.scratch.get(COPIED).and_then(Value::as_str);
     let note = |text: &'static str| {
         div()
-            .text_size(px(11.))
-            .line_height(px(16.))
+            .text_size(dp(11.))
+            .line_height(dp(16.))
             .text_color(theme.muted_foreground.opacity(0.7))
             .child(text)
     };
@@ -901,7 +902,7 @@ fn pairing_link_row(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .child(status_dot(theme.warning))
                 .child(label),
         )
@@ -955,9 +956,9 @@ fn pairing_link_row(
                         .items_center()
                         .gap_2()
                         .w_full()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(8.))
+                        .px(dp(10.))
+                        .py(dp(6.))
+                        .rounded(dp(8.))
                         .border_1()
                         .border_color(widgets::fade(theme.border, 0.6))
                         .bg(theme.muted.opacity(0.3))
@@ -967,8 +968,8 @@ fn pairing_link_row(
                                 .min_w_0()
                                 .truncate()
                                 .font_family(crate::prefs::mono_font())
-                                .text_size(px(11.))
-                                .line_height(px(16.))
+                                .text_size(dp(11.))
+                                .line_height(dp(16.))
                                 .text_color(theme.muted_foreground)
                                 .child(url),
                         )
@@ -998,7 +999,7 @@ fn pairing_link_row(
             div()
                 .flex_none()
                 .p_3()
-                .rounded(px(12.))
+                .rounded(dp(12.))
                 .bg(gpui_kit::white())
                 .child(crate::qr::element(code, 168., 1, gpui_kit::black()))
         }));
@@ -1069,7 +1070,7 @@ fn access_rows(
         let title = div()
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(dp(6.))
             .child(status_dot(if live {
                 success
             } else {
@@ -1080,13 +1081,13 @@ fn access_rows(
                 title.child(
                     div()
                         .px_1()
-                        .py(px(2.))
-                        .rounded(px(6.))
+                        .py(dp(2.))
+                        .rounded(dp(6.))
                         .border_1()
                         .border_color(widgets::fade(theme.border, 0.5))
                         .bg(theme.muted.opacity(0.5))
-                        .text_size(px(10.))
-                        .line_height(px(12.))
+                        .text_size(dp(10.))
+                        .line_height(dp(12.))
                         .font_weight(FontWeight::NORMAL)
                         .text_color(theme.muted_foreground.opacity(0.8))
                         .child(t("This device")),

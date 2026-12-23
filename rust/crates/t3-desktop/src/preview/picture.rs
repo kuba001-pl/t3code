@@ -19,6 +19,7 @@ use crate::attachment_view::{Item, OpenAttachments};
 use crate::files::view::action;
 use crate::i18n::t;
 use crate::locale;
+use crate::prefs::dp;
 use crate::ui::theme;
 
 /// The widest a drawing is drawn; more is stretched.
@@ -207,7 +208,7 @@ impl Render for PictureView {
             )
             .child(
                 div()
-                    .min_w(px(40.))
+                    .min_w(dp(40.))
                     .flex()
                     .justify_center()
                     .child(format!("{}%", (scale * 100.).round())),
@@ -248,7 +249,7 @@ impl Render for PictureView {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .min_h(px(40.))
+                    .min_h(dp(40.))
                     .px_3()
                     .py_1()
                     .border_b_1()

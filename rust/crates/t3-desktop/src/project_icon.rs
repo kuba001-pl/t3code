@@ -15,7 +15,7 @@ use serde_json::Value;
 use t3_client::t3_protocol::shell::ProjectShell;
 
 use crate::i18n::t;
-use crate::prefs::mono_font;
+use crate::prefs::{dp, mono_font};
 use crate::theme::Theme;
 use crate::ui::icon;
 
@@ -199,7 +199,9 @@ pub fn project_icon_with(
 }
 
 /// `px(16.)` re-exported for callers that only need the default size.
-pub const ICON_SIZE: Pixels = px(16.);
+pub fn icon_size() -> Pixels {
+    dp(16.)
+}
 
 #[cfg(test)]
 mod tests {

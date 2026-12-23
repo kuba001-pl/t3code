@@ -4,13 +4,14 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, div,
 };
 use serde_json::{Value, json};
 
 use super::{Menu, Request, ThreadDetails, rows};
 use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::session::{Session, request};
 use crate::settings::store;
 use crate::theme::Theme;
@@ -264,8 +265,8 @@ impl ThreadDetails {
         if scripts.is_empty() && imports.is_empty() {
             return Some(
                 rows::row("details-add-script", theme)
-                    .child(icon("plus", px(14.), theme.foreground.opacity(0.64)))
-                    .child(rows::label(t("Add project script")).ml(px(2.)))
+                    .child(icon("plus", dp(14.), theme.foreground.opacity(0.64)))
+                    .child(rows::label(t("Add project script")).ml(dp(2.)))
                     .tip(t("Add project script"))
                     .on_click(cx.listener(|this, _, _, cx| this.edit_script(None, cx)))
                     .into_any_element(),
@@ -277,7 +278,7 @@ impl ThreadDetails {
         let (half, hint) = match primary {
             Some(script) => (
                 rows::primary("details-run-script", theme)
-                    .child(icon(glyph(script["icon"].as_str()), px(16.), ink))
+                    .child(icon(glyph(script["icon"].as_str()), dp(16.), ink))
                     .child(rows::label(name(&script).to_owned()))
                     .tip(tr!("Run {name}", name = name(&script)))
                     .when_else(
@@ -293,7 +294,7 @@ impl ThreadDetails {
             ),
             None => (
                 rows::primary("details-run-script", theme)
-                    .child(icon("wrench", px(16.), ink))
+                    .child(icon("wrench", dp(16.), ink))
                     .child(rows::label(crate::i18n::meaning(
                         0xb611_78c8_78fa_19de,
                         "Actions",
@@ -327,8 +328,8 @@ impl ThreadDetails {
         let ink = theme.muted_foreground.opacity(0.8);
         let lead = |kind: &'static str| {
             div()
-                .mx(px(-2.))
-                .child(icon(kind, px(16.), ink))
+                .mx(dp(-2.))
+                .child(icon(kind, dp(16.), ink))
                 .into_any_element()
         };
         let label = |text: String| div().flex_1().min_w_0().child(menu::Name(text.into()));
@@ -351,9 +352,9 @@ impl ThreadDetails {
                             .flex_none()
                             .items_center()
                             .justify_end()
-                            .h(px(24.))
-                            .min_w(px(24.))
-                            .my(px(-2.))
+                            .h(dp(24.))
+                            .min_w(dp(24.))
+                            .my(dp(-2.))
                             .children(chord.map(|spec| {
                                 div()
                                     .text_xs()
@@ -370,12 +371,12 @@ impl ThreadDetails {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .size(px(24.))
-                                    .rounded(px(6.))
+                                    .size(dp(24.))
+                                    .rounded(dp(6.))
                                     .opacity(0.)
                                     .group_hover(group, |style| style.opacity(1.))
                                     .hover(move |style| style.bg(hover))
-                                    .child(icon("settings", px(14.), theme.foreground))
+                                    .child(icon("settings", dp(14.), theme.foreground))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.edit_script(Some(edit.clone()), cx);
@@ -397,7 +398,7 @@ impl ThreadDetails {
                     menu::row(("details-import", index), theme)
                         .child(lead(glyph(script["icon"].as_str())))
                         .child(label(name(&script).to_owned()))
-                        .child(icon("download", px(14.), theme.muted_foreground))
+                        .child(icon("download", dp(14.), theme.muted_foreground))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.import_script(&script, cx);
                         })),

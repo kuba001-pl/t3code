@@ -29,9 +29,10 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ServerKey;
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::session::machine::Machine;
-use crate::theme::{RADIUS, RADIUS_2XL, Theme};
+use crate::theme::{Theme, radius, radius_2xl};
 use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 use widgets::{fade, nav_bg};
@@ -1207,13 +1208,13 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap_2()
-            .h(px(32.))
+            .h(dp(32.))
             .px_2()
-            .rounded(RADIUS)
+            .rounded(radius())
             .hover(move |style| style.bg(row_hover))
             .child(icon(
                 "search",
-                px(16.),
+                dp(16.),
                 fade(theme.sidebar_muted_foreground, 0.8),
             ))
             .child(
@@ -1221,7 +1222,7 @@ impl SettingsView {
                     Input::new(&self.search)
                         .appearance(false)
                         .px_0()
-                        .h(px(21.))
+                        .h(dp(21.))
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM),
                 ),
@@ -1232,11 +1233,11 @@ impl SettingsView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(20.))
-                    .rounded(px(4.))
+                    .size(dp(20.))
+                    .rounded(dp(4.))
                     .cursor_pointer()
                     .hover(move |style| style.bg(row_hover))
-                    .child(icon("x", px(12.), theme.sidebar_muted_foreground))
+                    .child(icon("x", dp(12.), theme.sidebar_muted_foreground))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.search
                             .update(cx, |search, cx| search.set_value("", window, cx));
@@ -1256,7 +1257,7 @@ impl SettingsView {
                         .py_6()
                         .text_center()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.sidebar_muted_foreground)
                         .child(t("No settings found"))
                         .into_any_element(),
@@ -1271,10 +1272,10 @@ impl SettingsView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .min_h(px(40.))
+                    .min_h(dp(40.))
                     .px_2()
                     .py_1()
-                    .rounded(RADIUS)
+                    .rounded(radius())
                     .when(index == selected, |row| row.bg(theme.sidebar_row_active))
                     .cursor_pointer()
                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
@@ -1286,7 +1287,7 @@ impl SettingsView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_result(item_ref, window, cx);
                     }))
-                    .child(icon(page.icon(), px(16.), theme.sidebar_icon))
+                    .child(icon(page.icon(), dp(16.), theme.sidebar_icon))
                     .child(
                         div()
                             .flex()
@@ -1295,7 +1296,7 @@ impl SettingsView {
                             .child(
                                 div()
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.sidebar_foreground)
                                     .overflow_hidden()
@@ -1305,8 +1306,8 @@ impl SettingsView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
-                                    .line_height(px(14.))
+                                    .text_size(dp(11.))
+                                    .line_height(dp(14.))
                                     .text_color(fade(theme.sidebar_muted_foreground, 0.75))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
@@ -1325,7 +1326,7 @@ impl SettingsView {
                         div()
                             .px_2()
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(muted)
                             .child(heading),
@@ -1340,11 +1341,11 @@ impl SettingsView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .h(px(32.))
-                            .px(px(10.))
-                            .rounded(RADIUS)
+                            .h(dp(32.))
+                            .px(dp(10.))
+                            .rounded(radius())
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .font_weight(FontWeight::MEDIUM)
                             .cursor_pointer()
                             .when(is_active, |row| {
@@ -1359,7 +1360,7 @@ impl SettingsView {
                                 window.focus(&this.focus, cx);
                                 this.navigate(page, cx);
                             }))
-                            .child(icon(page.icon(), px(16.), theme.sidebar_icon))
+                            .child(icon(page.icon(), dp(16.), theme.sidebar_icon))
                             .child(
                                 div()
                                     .overflow_hidden()
@@ -1379,7 +1380,7 @@ impl SettingsView {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(240.))
+            .w(dp(240.))
             .h_full()
             .border_r_1()
             .border_color(theme.border)
@@ -1410,7 +1411,7 @@ impl SettingsView {
                     )),
             )
             // `SidebarFooter`: the T3 Connect sign-in needs a cloud config this client lacks.
-            .child(div().flex_none().h(px(12.)))
+            .child(div().flex_none().h(dp(12.)))
             .into_any_element()
     }
 
@@ -1419,7 +1420,7 @@ impl SettingsView {
         let crumb = |text: &'static str, current: bool| {
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if current { theme.foreground } else { muted })
                 .overflow_hidden()
@@ -1448,7 +1449,7 @@ impl SettingsView {
             .flex_none()
             .items_center()
             .gap_3()
-            .h(px(48.))
+            .h(dp(48.))
             .pl_5()
             .pr_2()
             .border_b_1()
@@ -1463,7 +1464,7 @@ impl SettingsView {
                     .child(
                         div()
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .text_color(muted)
                             .child("/"),
                     )
@@ -1510,7 +1511,7 @@ impl SettingsView {
             div()
                 .flex_none()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(muted)
                 .child(text)
         };
@@ -1553,10 +1554,10 @@ impl SettingsView {
                     })
                     .collect();
                 gpui_kit::deferred(
-                    div().absolute().top(px(32.)).left_0().child(
+                    div().absolute().top(dp(32.)).left_0().child(
                         crate::menu::surface(theme)
                             .id(SharedString::from(format!("{id}-popup")))
-                            .w(px(320.))
+                            .w(dp(320.))
                             .on_mouse_down_out(
                                 cx.listener(|this, _, _, cx| this.pressed_outside(cx)),
                             )
@@ -1583,7 +1584,7 @@ impl SettingsView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_x(px(6.))
+            .gap_x(dp(6.))
             .gap_y_1()
             .px_4()
             .child(word("Applying settings for"))
@@ -1623,7 +1624,7 @@ impl SettingsView {
                 rows.push(
                     crate::menu::radio(
                         "scope-environment-all",
-                        Some(icon("layers", px(14.), theme.foreground).into_any_element()),
+                        Some(icon("layers", dp(14.), theme.foreground).into_any_element()),
                         t("All environments"),
                         picked.is_none(),
                         theme,
@@ -1652,10 +1653,10 @@ impl SettingsView {
         }
         let popup = (!rows.is_empty()).then(|| {
             gpui_kit::deferred(
-                div().absolute().top(px(32.)).left_0().child(
+                div().absolute().top(dp(32.)).left_0().child(
                     crate::menu::surface(theme)
                         .id("scope-environment-popup")
-                        .w(px(298.))
+                        .w(dp(298.))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                         .children(rows),
                 ),
@@ -1680,15 +1681,15 @@ fn scope_trigger(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     // `[&_svg]:-mx-0.5` on a `size-3.5` icon.
     let leading = leading.map(|name| {
-        icon(name, px(14.), theme.muted_foreground)
-            .ml(px(-2.))
+        icon(name, dp(14.), theme.muted_foreground)
+            .ml(dp(-2.))
             .into_any_element()
     });
     widgets::outline_button_with(id, leading, label, false, theme)
         .gap_1()
         .child(icon(
             "chevron-down",
-            px(14.),
+            dp(14.),
             fade(theme.muted_foreground, 0.7),
         ))
         .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(id, cx)))
@@ -1711,7 +1712,7 @@ fn scope_environment(
         div()
             .truncate()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(muted)
             .child(text)
     };
@@ -1722,9 +1723,9 @@ fn scope_environment(
         .min_w_0()
         .items_start()
         .gap_2()
-        .child(div().flex().h(px(20.)).items_center().child(icon(
+        .child(div().flex().h(dp(20.)).items_center().child(icon(
             machine.icon(),
-            px(14.),
+            dp(14.),
             theme.foreground,
         )))
         .child(
@@ -1743,16 +1744,16 @@ fn scope_environment(
                 .id("pin")
                 .flex()
                 .flex_none()
-                .size(px(24.))
+                .size(dp(24.))
                 .items_center()
                 .justify_center()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .hover(move |style| style.bg(hover))
                 .when(!pinned, |pin| {
                     pin.opacity(0.)
                         .group_hover(group, |style| style.opacity(1.))
                 })
-                .child(icon("pin", px(14.), muted))
+                .child(icon("pin", dp(14.), muted))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.host.update(cx, |host, cx| {
@@ -1789,9 +1790,9 @@ impl Render for SettingsView {
         let viewport = window.viewport_size();
         // `sm:p-6 lg:p-10`; the popup stops at 80rem x 60rem.
         let inset = if viewport.width >= px(1024.) {
-            px(40.)
+            dp(40.)
         } else if viewport.width >= px(640.) {
-            px(24.)
+            dp(24.)
         } else {
             px(0.)
         };
@@ -1830,7 +1831,7 @@ impl Render for SettingsView {
                     .max_w(px(1280.))
                     .max_h(px(960.))
                     .overflow_hidden()
-                    .rounded(if inset > px(0.) { RADIUS_2XL } else { px(0.) })
+                    .rounded(if inset > px(0.) { radius_2xl() } else { px(0.) })
                     .when(inset > px(0.), |popup| {
                         popup
                             .border_1()
@@ -1875,13 +1876,13 @@ impl Render for SettingsView {
                                             .overflow_y_scroll()
                                             .track_scroll(&self.scroll)
                                             // `scrollbar-gutter-both` + `px-6`.
-                                            .px(px(30.))
+                                            .px(dp(30.))
                                             .child(
                                                 div()
                                                     .flex()
                                                     .flex_col()
                                                     .w_full()
-                                                    .max_w(px(848.))
+                                                    .max_w(dp(848.))
                                                     .mx_auto()
                                                     .pt_6()
                                                     .pb_12()

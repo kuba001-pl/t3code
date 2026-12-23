@@ -2,12 +2,13 @@
 
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    StatefulInteractiveElement, Styled, Window, deferred, div,
 };
 use serde_json::Value;
 
 use super::choices;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, store, title};
 use crate::theme::Theme;
@@ -222,9 +223,9 @@ fn navigation_entries(
         false,
         theme,
     )
-    .w(px(176.))
+    .w(dp(176.))
     .justify_between()
-    .child(icon("chevron-down", px(16.), theme.muted_foreground))
+    .child(icon("chevron-down", dp(16.), theme.muted_foreground))
     .on_click(cx.listener({
         let menu_id = menu_id.clone();
         move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
@@ -243,26 +244,26 @@ fn navigation_entries(
                     .items_center()
                     .justify_between()
                     .gap_4()
-                    .h(px(32.))
+                    .h(dp(32.))
                     .px_2()
-                    .rounded(px(6.))
+                    .rounded(dp(6.))
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .text_color(theme.foreground)
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(icon(icon_name, px(14.), theme.muted_foreground))
+                            .child(icon(icon_name, dp(14.), theme.muted_foreground))
                             .child(*label),
                     )
                     .child(
                         div()
-                            .size(px(16.))
-                            .children(checked.then(|| icon("check", px(16.), theme.foreground))),
+                            .size(dp(16.))
+                            .children(checked.then(|| icon("check", dp(16.), theme.foreground))),
                     )
                     .on_click(cx.listener(move |_, _, _, cx| {
                         let mut next: Vec<Value> = hidden
@@ -283,10 +284,10 @@ fn navigation_entries(
             })
             .collect();
         deferred(
-            div().absolute().top(px(32.)).right_0().child(
+            div().absolute().top(dp(32.)).right_0().child(
                 crate::menu::surface(theme)
                     .id("navigation-entries-popup")
-                    .min_w(px(176.))
+                    .min_w(dp(176.))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .children(rows),
             ),

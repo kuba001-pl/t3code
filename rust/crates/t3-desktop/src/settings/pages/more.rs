@@ -9,6 +9,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, Page, SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -164,9 +165,9 @@ pub fn about(
             div()
                 .id("app-version-copy")
                 .px_1()
-                .rounded(px(4.))
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .rounded(dp(4.))
+                .text_size(dp(11.))
+                .line_height(dp(16.))
                 .font_family(crate::prefs::mono_font())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
@@ -262,9 +263,9 @@ fn tile(icon_name: &'static str, heading: &str, description: &str, theme: &Theme
         .flex()
         .flex_col()
         .gap_1()
-        .w(px(204.))
-        .p(px(12.))
-        .rounded(px(12.))
+        .w(dp(204.))
+        .p(dp(12.))
+        .rounded(dp(12.))
         .border_1()
         .border_color(widgets::fade(theme.border, 0.6))
         .bg(if theme.is_dark() {
@@ -278,15 +279,15 @@ fn tile(icon_name: &'static str, heading: &str, description: &str, theme: &Theme
                 .items_center()
                 .gap_2()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.foreground)
-                .child(icon(icon_name, px(14.), theme.muted_foreground))
+                .child(icon(icon_name, dp(14.), theme.muted_foreground))
                 .child(heading.to_owned()),
         )
         .child(
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(description.to_owned()),
         )
@@ -306,8 +307,8 @@ fn page_empty(
             .absolute()
             .left(px(offset))
             .top_0()
-            .size(px(35.))
-            .rounded(px(6.))
+            .size(dp(35.))
+            .rounded(dp(6.))
             .border_1()
             .border_color(theme.border)
             .bg(theme.card)
@@ -317,11 +318,11 @@ fn page_empty(
         .flex()
         .flex_col()
         .items_center()
-        .pt(px(207.))
+        .pt(dp(207.))
         .child(
             div()
                 .relative()
-                .size(px(36.))
+                .size(dp(36.))
                 .child(card(-7., true))
                 .child(card(8., true))
                 .child(
@@ -331,31 +332,31 @@ fn page_empty(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(6.))
+                        .rounded(dp(6.))
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.card)
-                        .child(icon(icon_name, px(18.), theme.foreground)),
+                        .child(icon(icon_name, dp(18.), theme.foreground)),
                 ),
         )
         .child(
             div()
-                .mt(px(28.))
+                .mt(dp(28.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .child(heading.to_owned()),
         )
         .child(
             div()
-                .mt(px(6.))
+                .mt(dp(6.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(description.to_owned()),
         )
-        .child(div().mt(px(28.)).flex().gap_3().children(tiles))
+        .child(div().mt(dp(28.)).flex().gap_3().children(tiles))
         .into_any_element()
 }
 
@@ -466,8 +467,8 @@ fn archived_row(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(28.))
-                .rounded(px(8.))
+                .size(dp(28.))
+                .rounded(dp(8.))
                 .border_1()
                 .border_color(if destructive {
                     widgets::fade(theme.destructive, 0.32)
@@ -479,7 +480,7 @@ fn archived_row(
                 .hover(move |style| style.bg(hover))
                 .child(icon(
                     icon_name,
-                    px(14.),
+                    dp(14.),
                     if destructive {
                         theme.error_foreground
                     } else {
@@ -601,11 +602,11 @@ fn micro_icon_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(20.))
-        .rounded(px(4.))
+        .size(dp(20.))
+        .rounded(dp(4.))
         .cursor_pointer()
         .hover(move |style| style.bg(accent))
-        .child(icon(name, px(12.), theme.muted_foreground))
+        .child(icon(name, dp(12.), theme.muted_foreground))
 }
 
 const LICENSES_SEARCH: &str = "licenses-search";
@@ -639,7 +640,7 @@ fn license_row(
             div()
                 .flex()
                 .items_center()
-                .min_h(px(36.))
+                .min_h(dp(36.))
                 .hover(move |style| style.bg(hover))
                 .child(
                     div()
@@ -648,8 +649,8 @@ fn license_row(
                         .flex_1()
                         .min_w_0()
                         .items_center()
-                        .gap(px(10.))
-                        .min_h(px(36.))
+                        .gap(dp(10.))
+                        .min_h(dp(36.))
                         .px_4()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -666,7 +667,7 @@ fn license_row(
                             } else {
                                 "chevron-right"
                             },
-                            px(14.),
+                            dp(14.),
                             muted,
                         ))
                         .child(
@@ -712,11 +713,11 @@ fn license_row(
         )
         .when(open, |row| {
             row.child(
-                div().px(px(40.)).pt_1().pb_4().child(
+                div().px(dp(40.)).pt_1().pb_4().child(
                     div()
-                        .max_w(px(76. * 7.2))
+                        .max_w(dp(76. * 7.2))
                         .text_xs()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_family(crate::prefs::mono_font())
                         .text_color(widgets::fade(foreground, 0.8))
                         .child(entry["noticeText"].as_str().unwrap_or_default().to_owned()),
@@ -790,7 +791,7 @@ pub fn licenses(
             .px_4()
             .py_5()
             .text_sm()
-            .line_height(px(24.))
+            .line_height(dp(24.))
             .text_color(theme.muted_foreground)
             .child(t("Loading open-source notices…"))
             .into_any_element(),
@@ -822,7 +823,7 @@ pub fn licenses(
             )
             .child(
                 widgets::outline_button("licenses-retry", None, t("Try again"), false, theme)
-                    .w(px(96.))
+                    .w(dp(96.))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.data.remove("licenses");
                         super::opened(this, cx);
@@ -849,7 +850,7 @@ pub fn licenses(
                     .py_8()
                     .text_center()
                     .text_sm()
-                    .line_height(px(24.))
+                    .line_height(dp(24.))
                     .text_color(theme.muted_foreground)
                     .child(t("No licenses match that search."))
                     .into_any_element()
@@ -874,7 +875,7 @@ pub fn licenses(
         None => div()
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(dp(6.))
             .child(count)
             .child(
                 micro_icon_button("licenses-search-button", "search", theme).on_click(cx.listener(
@@ -893,9 +894,9 @@ pub fn licenses(
             .child(count)
             .child(
                 widgets::field(theme, Some(176.))
-                    .h(px(26.))
-                    .px(px(9.))
-                    .gap(px(5.))
+                    .h(dp(26.))
+                    .px(dp(9.))
+                    .gap(dp(5.))
                     // `has-focus-visible:border-ring ring-[3px] ring-inset ring-ring/24`.
                     .when(search_focused, |field| {
                         field
@@ -904,13 +905,13 @@ pub fn licenses(
                                 color: theme.ring.opacity(0.24),
                                 offset: gpui_kit::point(px(0.), px(0.)),
                                 blur_radius: px(0.),
-                                spread_radius: px(4.),
+                                spread_radius: dp(4.),
                                 inset: true,
                             }])
                     })
                     .child(icon(
                         "search",
-                        px(12.),
+                        dp(12.),
                         widgets::fade(theme.muted_foreground, 0.8),
                     ))
                     .child(div().flex_1().min_w_0().child(search)),
@@ -946,7 +947,7 @@ fn store_button(
     let open = view.open_menu.as_ref() == Some(&menu_id);
     let popover = open.then(|| {
         gpui_kit::deferred(
-            div().absolute().top(px(32.)).right_0().child(
+            div().absolute().top(dp(32.)).right_0().child(
                 crate::menu::popover(theme)
                     .id(SharedString::from(format!("mobile-{key}-popover")))
                     .p_4()
@@ -961,7 +962,7 @@ fn store_button(
                             .child(
                                 div()
                                     .text_sm()
-                                    .line_height(px(14.))
+                                    .line_height(dp(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
                                     .child(store),
@@ -969,14 +970,14 @@ fn store_button(
                             .child(
                                 div()
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .text_color(theme.muted_foreground)
                                     .child(t("Scan with your phone camera.")),
                             )
                             .child(
                                 div()
-                                    .p(px(6.))
-                                    .rounded(px(10.))
+                                    .p(dp(6.))
+                                    .rounded(dp(10.))
                                     .bg(gpui_kit::white())
                                     .children(
                                         crate::qr::encode_text(url, crate::qr::Ecc::Medium).map(

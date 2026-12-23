@@ -9,6 +9,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
@@ -173,8 +174,8 @@ fn empty_state(theme: &Theme) -> AnyElement {
             .absolute()
             .top_0()
             .left(px(left))
-            .size(px(35.))
-            .rounded(px(6.))
+            .size(dp(35.))
+            .rounded(dp(6.))
             .border_1()
             .border_color(theme.border)
             .bg(theme.card)
@@ -183,29 +184,29 @@ fn empty_state(theme: &Theme) -> AnyElement {
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(28.))
+        .gap(dp(28.))
         .py_8()
         .child(
             div()
                 .relative()
-                .w(px(50.))
-                .h(px(36.))
+                .w(dp(50.))
+                .h(dp(36.))
                 .child(card(0.))
                 .child(card(15.))
                 .child(
                     div()
                         .absolute()
                         .top_0()
-                        .left(px(7.))
+                        .left(dp(7.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(36.))
-                        .rounded(px(6.))
+                        .size(dp(36.))
+                        .rounded(dp(6.))
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.card)
-                        .child(icon("calendar-clock", px(18.), theme.foreground)),
+                        .child(icon("calendar-clock", dp(18.), theme.foreground)),
                 ),
         )
         .child(
@@ -213,13 +214,13 @@ fn empty_state(theme: &Theme) -> AnyElement {
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(6.))
-                .max_w(px(480.))
+                .gap(dp(6.))
+                .max_w(dp(480.))
                 .text_center()
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .child(t("No scheduled tasks yet")),
@@ -227,7 +228,7 @@ fn empty_state(theme: &Theme) -> AnyElement {
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(theme.muted_foreground)
                         .child(t(
                             "A task runs a prompt on a schedule, in a project checkout or a new \
@@ -248,9 +249,9 @@ fn tiles(title: &'static str, tiles: Vec<AnyElement>, theme: &Theme) -> AnyEleme
             div()
                 .flex()
                 .items_center()
-                .min_h(px(28.))
+                .min_h(dp(28.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(title),
         )
@@ -267,7 +268,7 @@ fn tile_frame(theme: &Theme) -> gpui_kit::Div {
         .flex_1()
         .min_w_0()
         .p_3()
-        .rounded(px(12.))
+        .rounded(dp(12.))
         .border_1()
         .border_color(widgets::fade(theme.border, 0.6))
         .bg(if theme.is_dark() {
@@ -281,11 +282,11 @@ fn tile_text(description: &'static str, theme: &Theme) -> [gpui_kit::Div; 2] {
     [
         div()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .text_color(theme.foreground),
         div()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(theme.muted_foreground)
             .child(description),
     ]
@@ -304,7 +305,7 @@ fn tile(
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(icon(icon_name, px(14.), theme.muted_foreground))
+                .child(icon(icon_name, dp(14.), theme.muted_foreground))
                 .child(title),
         )
         .child(text)
@@ -334,13 +335,13 @@ fn template_tile(
                 .justify_between()
                 .gap_2()
                 .mb_1()
-                .child(icon(icon_name, px(14.), theme.muted_foreground))
+                .child(icon(icon_name, dp(14.), theme.muted_foreground))
                 .child(badge_label(badge, badge_fg, badge_bg)),
         )
         .child(heading.child(title))
         .child(text)
         .child(
-            div().flex().mt_auto().pt_2().ml(px(-8.)).child(
+            div().flex().mt_auto().pt_2().ml(dp(-8.)).child(
                 widgets::ghost_button(
                     SharedString::from(format!("scheduled-template-{title}")),
                     None,
@@ -348,7 +349,7 @@ fn template_tile(
                     24.,
                     theme,
                 )
-                .child(icon("arrow-right", px(14.), theme.muted_foreground))
+                .child(icon("arrow-right", dp(14.), theme.muted_foreground))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     super::scheduled_editor::open(this, None, Some(index), cx);
                 })),
@@ -363,12 +364,12 @@ pub(super) fn badge_label(label: impl Into<SharedString>, color: Hsla, bg: Hsla)
         .flex()
         .flex_none()
         .items_center()
-        .h(px(18.))
-        .px(px(4.))
-        .rounded(px(4.))
+        .h(dp(18.))
+        .px(dp(4.))
+        .rounded(dp(4.))
         .bg(bg)
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(color)
         .child(label.into())
@@ -405,20 +406,20 @@ fn skeleton(theme: &Theme) -> AnyElement {
                         .gap_2()
                         .flex_1()
                         .min_w_0()
-                        .child(pill(px(160.).into(), 16.))
-                        .child(pill(gpui_kit::relative(1.), 12.).max_w(px(384.)))
-                        .child(pill(px(192.).into(), 12.)),
+                        .child(pill(dp(160.).into(), 16.))
+                        .child(pill(gpui_kit::relative(1.), 12.).max_w(dp(384.)))
+                        .child(pill(dp(192.).into(), 12.)),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(pill(px(36.).into(), 20.))
+                        .child(pill(dp(36.).into(), 20.))
                         .child(
                             div()
-                                .size(px(28.))
-                                .rounded(px(8.))
+                                .size(dp(28.))
+                                .rounded(dp(8.))
                                 .bg(theme.muted.opacity(0.6)),
                         ),
                 )
@@ -690,22 +691,22 @@ fn task_row(
     let item = |key: &str, icon_name: &'static str, label: &'static str| {
         widgets::menu_item(
             SharedString::from(format!("scheduled-{key}-{id}")),
-            Some(icon(icon_name, px(16.), theme.foreground.opacity(0.8)).into_any_element()),
+            Some(icon(icon_name, dp(16.), theme.foreground.opacity(0.8)).into_any_element()),
             label,
             false,
             false,
             theme,
         )
-        .h(px(28.))
+        .h(dp(28.))
     };
     let popup = open.then(|| {
         let (run_id, delete_id) = (id.clone(), id.clone());
         let delete_title = title.clone();
         deferred(
-            div().absolute().top(px(32.)).right_0().child(
+            div().absolute().top(dp(32.)).right_0().child(
                 crate::menu::surface(theme)
                     .id(SharedString::from(format!("scheduled-popup-{id}")))
-                    .min_w(px(160.))
+                    .min_w(dp(160.))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .child(
                         item(

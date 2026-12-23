@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::device_panel::{DevicePanel, DeviceState, Host};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::settings::pages::wizard;
 use crate::settings::widgets::{ghost_button, outline_button, switch};
@@ -198,7 +199,7 @@ pub fn success() -> Hsla {
 fn heading(text: &'static str, theme: &Theme) -> Div {
     div()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .child(text)
@@ -207,7 +208,7 @@ fn heading(text: &'static str, theme: &Theme) -> Div {
 fn note(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .child(text.into())
 }
@@ -215,15 +216,15 @@ fn note(text: impl Into<SharedString>, theme: &Theme) -> Div {
 fn status_line(pending: bool, text: &'static str, theme: &Theme) -> Div {
     div()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .flex()
         .items_center()
         .gap_2()
         .child(if pending {
-            icon("loader-circle", px(12.), theme.muted_foreground)
+            icon("loader-circle", dp(12.), theme.muted_foreground)
         } else {
-            icon("check", px(12.), success())
+            icon("check", dp(12.), success())
         })
         .child(text)
 }
@@ -231,7 +232,7 @@ fn status_line(pending: bool, text: &'static str, theme: &Theme) -> Div {
 /// `Button` at its default size: 32px tall.
 fn tall(button: Stateful<Div>, pad: f32, disabled: bool) -> Stateful<Div> {
     button
-        .h(px(32.))
+        .h(dp(32.))
         .px(px(pad))
         .when(disabled, |button| button.opacity(0.64).cursor_default())
 }
@@ -390,13 +391,13 @@ impl DeviceSetup {
                         .flex()
                         .flex_col()
                         .mb_2()
-                        .px(px(11.))
-                        .py(px(7.))
-                        .rounded(px(8.))
+                        .px(dp(11.))
+                        .py(dp(7.))
+                        .rounded(dp(8.))
                         .border_1()
                         .border_color(theme.border.opacity(0.6))
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .child(
                             div()
                                 .font_weight(FontWeight::MEDIUM)
@@ -441,7 +442,7 @@ impl DeviceSetup {
                     .flex_1()
                     .min_w_0()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .text_color(theme.muted_foreground)
                     .child(text),
             )
@@ -480,15 +481,15 @@ impl DeviceSetup {
                         .flex()
                         .w_full()
                         .gap_2()
-                        .px(px(11.))
-                        .py(px(7.))
-                        .rounded(px(8.))
+                        .px(dp(11.))
+                        .py(dp(7.))
+                        .rounded(dp(8.))
                         .border_1()
                         .border_color(theme.border.opacity(0.6))
-                        .child(div().flex_none().mt(px(2.)).child(if ready {
-                            icon("check", px(16.), success())
+                        .child(div().flex_none().mt(dp(2.)).child(if ready {
+                            icon("check", dp(16.), success())
                         } else {
-                            icon("circle-alert", px(16.), theme.muted_foreground)
+                            icon("circle-alert", dp(16.), theme.muted_foreground)
                         }))
                         .child(
                             div()
@@ -497,7 +498,7 @@ impl DeviceSetup {
                                 .child(
                                     div()
                                         .text_sm()
-                                        .line_height(px(20.))
+                                        .line_height(dp(20.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .child(name),
@@ -532,10 +533,10 @@ impl DeviceSetup {
                     true,
                     theme,
                 )
-                .h(px(28.))
-                .gap(px(6.))
+                .h(dp(28.))
+                .gap(dp(6.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .when(disabled, |button| button.opacity(0.64).cursor_default())
                 .when(!disabled, |button| {
                     button.on_click(

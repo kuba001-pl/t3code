@@ -10,7 +10,8 @@ use gpui_kit::{
 use t3_client::store::ThreadIndicator;
 
 use crate::i18n::t;
-use crate::theme::{RADIUS, Theme};
+use crate::prefs::dp;
+use crate::theme::{Theme, radius};
 
 pub fn theme(cx: &App) -> &Theme {
     cx.global::<Theme>()
@@ -111,7 +112,7 @@ pub fn link(id: impl Into<SharedString>, label: &str, muted: bool, theme: &Theme
         .text_color(if muted { ink } else { hover })
         .tab_index(0)
         .hover(move |style| style.underline().text_color(hover))
-        .focus_visible(move |style| style.rounded(px(2.)).shadow(vec![ring]))
+        .focus_visible(move |style| style.rounded(dp(2.)).shadow(vec![ring]))
         .child(label.to_owned())
 }
 
@@ -134,13 +135,13 @@ pub fn icon_button(
         .items_center()
         .justify_center()
         .gap_1p5()
-        .h(px(28.))
-        .px(px(if kind == ButtonKind::Outline { 9. } else { 10. }))
-        .rounded(RADIUS)
+        .h(dp(28.))
+        .px(dp(if kind == ButtonKind::Outline { 9. } else { 10. }))
+        .rounded(radius())
         .text_sm()
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .children(glyph.map(|glyph| icon(glyph, px(16.), ink)))
+        .children(glyph.map(|glyph| icon(glyph, dp(16.), ink)))
         .child(label.into());
     match kind {
         ButtonKind::Primary => {
@@ -190,7 +191,7 @@ pub fn pin_button(
         .map(|spec| format!(" ({})", crate::keybindings::label(&spec)));
     let ink = theme.foreground;
     let accent = theme.accent;
-    let glyph = |name| icon(name, px(14.), theme.muted_foreground);
+    let glyph = |name| icon(name, dp(14.), theme.muted_foreground);
     div()
         .id(id)
         .group("pin")
@@ -198,10 +199,10 @@ pub fn pin_button(
         .flex()
         .flex_none()
         .ml_auto()
-        .size(px(24.))
+        .size(dp(24.))
         .items_center()
         .justify_center()
-        .rounded(RADIUS)
+        .rounded(radius())
         .when(!pinned && !active, |button| {
             button
                 .opacity(0.)
@@ -215,7 +216,7 @@ pub fn pin_button(
             }
             let off = glyph("pin-off")
                 .absolute()
-                .inset(px(5.))
+                .inset(dp(5.))
                 .opacity(0.)
                 .group_hover("pin", move |style| style.opacity(1.).text_color(ink));
             button
@@ -408,7 +409,7 @@ impl gpui_kit::Render for Tip {
             None => (
                 gpui_kit::Anchor::TopCenter,
                 gpui_kit::Anchor::BottomCenter,
-                gpui_kit::point(px(0.), px(-4.)),
+                gpui_kit::point(px(0.), dp(-4.)),
             ),
         };
         gpui_kit::anchored()
@@ -417,7 +418,7 @@ impl gpui_kit::Render for Tip {
             .offset(offset)
             .children(self.content.clone().map(|content| {
                 let theme = theme(cx);
-                tip_box(content.text, theme).max_w(px(320.)).children(
+                tip_box(content.text, theme).max_w(dp(320.)).children(
                     content
                         .details
                         .iter()
@@ -433,7 +434,7 @@ pub fn outline(theme: &Theme) -> gpui_kit::BoxShadow {
         color: theme.ring,
         offset: gpui_kit::point(px(0.), px(0.)),
         blur_radius: px(0.),
-        spread_radius: px(2.),
+        spread_radius: dp(2.),
         inset: false,
     }
 }
@@ -444,7 +445,7 @@ pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> Div {
         .font_family(crate::prefs::ui_font())
         .px_2()
         .py_1()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .border_1()
         .border_color(theme.border)
         .bg(theme.popover)
@@ -458,18 +459,18 @@ pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> Div {
 /// `ThreadHoverCard`: a thread's title over a few lines about it.
 pub fn thread_card(title: String, lines: Vec<gpui_kit::AnyElement>, theme: &Theme) -> Div {
     popup(theme)
-        .max_w(px(320.))
+        .max_w(dp(320.))
         .p_3()
         .flex()
         .flex_col()
         .gap_2()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .child(
             div()
                 .min_w_0()
                 .truncate()
-                .line_height(px(15.))
+                .line_height(dp(15.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(title),
@@ -478,8 +479,8 @@ pub fn thread_card(title: String, lines: Vec<gpui_kit::AnyElement>, theme: &Them
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
-                .pl(px(2.))
+                .gap(dp(6.))
+                .pl(dp(2.))
                 .text_color(theme.muted_foreground)
                 .children(lines),
         )
@@ -557,7 +558,7 @@ pub fn top_fade(background: Hsla) -> Div {
         .absolute()
         .top_0()
         .left_0()
-        .right(px(8.))
+        .right(dp(8.))
         .child(piece(1., 0.4, 10.))
         .child(piece(0.4, 0., 12.))
 }
@@ -592,10 +593,10 @@ pub fn popup(theme: &Theme) -> Div {
         )
     };
     div()
-        .rounded(RADIUS)
+        .rounded(radius())
         .border_1()
         .border_color(border)
-        .bg(theme.popover)
+        .bg(theme.glass)
         .shadow(vec![shadow])
         .overflow_hidden()
         .occlude()
@@ -663,10 +664,10 @@ pub fn scrollbar(handle: &gpui_kit::ScrollHandle, group: &'static str, theme: &T
     let handle = handle.clone();
     div()
         .absolute()
-        .top(px(4.))
-        .bottom(px(4.))
+        .top(dp(4.))
+        .bottom(dp(4.))
         .right(px(1.))
-        .w(px(6.))
+        .w(dp(6.))
         .opacity(0.)
         .group_hover(group, |style| style.opacity(1.))
         .child(
@@ -680,7 +681,7 @@ pub fn scrollbar(handle: &gpui_kit::ScrollHandle, group: &'static str, theme: &T
                     }
                     let track = bounds.size.height;
                     let length = (track * (viewport / (viewport + max)))
-                        .max(px(24.))
+                        .max(dp(24.))
                         .min(track);
                     let scrolled = (-handle.offset().y).clamp(px(0.), max);
                     let top = (track - length) * (scrolled / max);
@@ -692,7 +693,7 @@ pub fn scrollbar(handle: &gpui_kit::ScrollHandle, group: &'static str, theme: &T
                             },
                             thumb,
                         )
-                        .corner_radii(px(3.)),
+                        .corner_radii(dp(3.)),
                     );
                 },
             )

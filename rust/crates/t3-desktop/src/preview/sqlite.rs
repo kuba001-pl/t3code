@@ -15,6 +15,7 @@ use super::{border, failure_text, loading, notice, plural, scroll_key, stopped_t
 use crate::attachments::size_label;
 use crate::i18n::t;
 use crate::locale;
+use crate::prefs::dp;
 use crate::settings::widgets::{menu_item, select_row_fill, select_step, select_trigger};
 use crate::theme::Theme;
 use crate::ui::theme;
@@ -148,9 +149,9 @@ impl SqliteView {
         let busy = self.busy();
         let trigger = select_trigger("sqlite-table", None, Self::label(table), 0., theme)
             .w_full()
-            .h(px(24.))
+            .h(dp(24.))
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .track_focus(&self.trigger_focus)
             .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)));
         let popup = self.picker.then(|| {
@@ -172,7 +173,7 @@ impl SqliteView {
                 .on_click(cx.listener(move |this, _, window, cx| this.pick(index, window, cx)))
             });
             deferred(
-                div().absolute().top(px(28.)).left_0().child(
+                div().absolute().top(dp(28.)).left_0().child(
                     crate::ui::popup(theme)
                         .id("sqlite-tables")
                         .track_focus(&self.picker_focus)
@@ -181,10 +182,10 @@ impl SqliteView {
                             this.picker = false;
                             cx.notify();
                         }))
-                        .max_h(px(320.))
+                        .max_h(dp(320.))
                         .overflow_y_scroll()
                         .p_1()
-                        .min_w(px(160.))
+                        .min_w(dp(160.))
                         .children(rows),
                 ),
             )
@@ -210,7 +211,7 @@ impl SqliteView {
             .flex_none()
             .items_center()
             .gap_2()
-            .min_h(px(40.))
+            .min_h(dp(40.))
             .px_3()
             .py_1()
             .border_b_1()
@@ -220,7 +221,7 @@ impl SqliteView {
                 div()
                     .relative()
                     .flex_1()
-                    .min_w(px(128.))
+                    .min_w(dp(128.))
                     .child(trigger)
                     .children(popup),
             )
@@ -288,7 +289,7 @@ impl SqliteView {
                     row.iter()
                         .take(widths.len())
                         .enumerate()
-                        .map(|(index, text)| cell(index, text).py(px(6.))),
+                        .map(|(index, text)| cell(index, text).py(dp(6.))),
                 )
         });
         let width: f32 = widths.iter().sum();
@@ -304,11 +305,11 @@ impl SqliteView {
             }))
             .flex_1()
             .min_h_0()
-            .px(px(6.))
+            .px(dp(6.))
             .overflow_scroll()
             .track_scroll(&self.scroll)
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .child(
                 div()
                     .flex()
@@ -413,7 +414,7 @@ impl Render for SqliteView {
                     .border_b_1()
                     .border_color(border(&theme))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(status),
             )

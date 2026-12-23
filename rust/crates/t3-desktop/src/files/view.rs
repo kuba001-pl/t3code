@@ -20,6 +20,7 @@ use super::table::{TablePreview, delimiter};
 use super::{FileState, FilesPanel, Text};
 use crate::i18n::t;
 use crate::prefs::mono_font;
+use crate::prefs::{code_size, dp};
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon, popup, theme};
 
@@ -30,8 +31,10 @@ const LEVEL: f32 = 18.7;
 const ICON_GAP: f32 = 4.4;
 /// Pierre's editor: 13px code on 20px lines, `1ch` of the code font.
 pub const LINE_HEIGHT: f32 = 20.;
-pub const CODE_SIZE: f32 = 13.;
-const CH: f32 = 7.8;
+/// `1ch` of the code font.
+fn ch() -> f32 {
+    f32::from(code_size()) * 0.6
+}
 
 /// The code view's colours: `--code-background` and Pierre's line numbers and caret line.
 struct CodeColors {
@@ -58,7 +61,7 @@ impl CodeGutter {
         let digits = lines.max(1).to_string().len() as f32;
         let colors = CodeColors::of(theme);
         Self {
-            width: 25.4 + CH * digits,
+            width: 25.4 + ch() * digits,
             number: colors.number,
             active: colors.active_number,
             band: colors.active_number_bg,
@@ -67,7 +70,7 @@ impl CodeGutter {
 
     /// Where the code starts, from the gutter's left edge.
     pub fn text_start(self) -> f32 {
-        self.width + CH
+        self.width + ch()
     }
 
     /// Paints the number of `line` (0-based) in the gutter's `bounds`, its row starting at `y`.
@@ -84,7 +87,7 @@ impl CodeGutter {
             window.paint_quad(gpui_kit::fill(
                 gpui_kit::Bounds::new(
                     gpui_kit::point(bounds.left(), y),
-                    gpui_kit::size(bounds.size.width - px(2.), px(LINE_HEIGHT)),
+                    gpui_kit::size(bounds.size.width - dp(2.), px(LINE_HEIGHT)),
                 ),
                 self.band,
             ));
@@ -100,8 +103,8 @@ impl CodeGutter {
         };
         let shaped = window
             .text_system()
-            .shape_line(text, px(CODE_SIZE), &[run], None);
-        let x = bounds.right() - px(CH) - shaped.width;
+            .shape_line(text, code_size(), &[run], None);
+        let x = bounds.right() - px(ch()) - shaped.width;
         let _ = shaped.paint(
             gpui_kit::point(x, y),
             px(LINE_HEIGHT),
@@ -153,14 +156,14 @@ pub(crate) fn action(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(28.))
-        .rounded(px(8.))
+        .size(dp(28.))
+        .rounded(dp(8.))
         .cursor_pointer()
         .when(on, |button| button.bg(theme.foreground.opacity(0.04)))
         .hover(move |style| style.bg(hover))
         .child(icon(
             glyph,
-            px(14.),
+            dp(14.),
             if pressed.is_some() {
                 theme.foreground.opacity(0.8)
             } else {
@@ -184,11 +187,11 @@ fn small_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(24.))
-        .rounded(px(8.))
+        .size(dp(24.))
+        .rounded(dp(8.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .child(icon(glyph, px(14.), theme.muted_foreground))
+        .child(icon(glyph, dp(14.), theme.muted_foreground))
         .tip(label)
 }
 
@@ -237,7 +240,7 @@ pub(crate) fn source_preview(
         let widths = text.lines.iter().map(|line| line.chars().count());
         widths.max().unwrap_or(0)
     }) as f32
-        * CH;
+        * ch();
     let (on_line, on_scroll_x) = (Rc::new(on_line), Rc::new(on_scroll_x));
     div()
         .flex_1()
@@ -245,7 +248,7 @@ pub(crate) fn source_preview(
         .min_h_0()
         .overflow_hidden()
         .font_family(mono_font())
-        .text_size(px(CODE_SIZE))
+        .text_size(code_size())
         .line_height(px(LINE_HEIGHT))
         .child(
             list(state, move |index, _, _| {
@@ -296,8 +299,8 @@ pub(crate) fn source_preview(
                                 div()
                                     .flex_none()
                                     .w(px(number_w - 2.))
-                                    .mr(px(2.))
-                                    .pr(px(CH - 2.))
+                                    .mr(dp(2.))
+                                    .pr(px(ch() - 2.))
                                     .text_right()
                                     .when(is_active, |n| n.bg(number_bg))
                                     .text_color(if is_active {
@@ -311,7 +314,7 @@ pub(crate) fn source_preview(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .pl(px(CH))
+                                    .pl(px(ch()))
                                     .when(is_active, |cell| cell.bg(row_bg))
                                     .when(scroll_x.is_some(), |cell| {
                                         cell.overflow_hidden().whitespace_nowrap()
@@ -360,7 +363,7 @@ impl FilesPanel {
             .flex_none()
             .items_center()
             .gap_1()
-            .h(px(36.))
+            .h(dp(36.))
             .mb_1()
             .px_2()
             .child(
@@ -384,8 +387,8 @@ impl FilesPanel {
                     .items_center()
                     .flex_1()
                     .min_w_0()
-                    .h(px(28.))
-                    .rounded(px(8.))
+                    .h(dp(28.))
+                    .rounded(dp(8.))
                     .border_1()
                     .text_sm()
                     // `InputGroup variant="ghost"`: no chrome until hovered or focused, then the
@@ -396,8 +399,8 @@ impl FilesPanel {
                                 div()
                                     .absolute()
                                     .inset_0()
-                                    .rounded(px(7.))
-                                    .border(px(3.))
+                                    .rounded(dp(7.))
+                                    .border(dp(3.))
                                     .border_color(theme.ring.opacity(0.24)),
                             )
                         } else {
@@ -425,7 +428,7 @@ impl FilesPanel {
                         Input::new(&self.search)
                             .appearance(false)
                             .small()
-                            .px(px(9.)),
+                            .px(dp(9.)),
                     ),
             )
             .when(has_folders, |header| {
@@ -452,7 +455,7 @@ impl FilesPanel {
                 .px_3()
                 .py_1()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(color)
                 .child(text)
         };
@@ -463,7 +466,7 @@ impl FilesPanel {
                     .id("files-error")
                     .p_4()
                     .text_xs()
-                    .line_height(px(19.5))
+                    .line_height(dp(19.5))
                     .text_color(theme.destructive)
                     .cursor_pointer()
                     .child(tr!("{error} Click to retry.", error))
@@ -618,9 +621,9 @@ impl FilesPanel {
                 let item = div().flex().flex_none().items_center().min_w_0();
                 let label_el: AnyElement = if index == current {
                     div()
-                        .max_w(px(160.))
+                        .max_w(dp(160.))
                         .truncate()
-                        .px(px(2.))
+                        .px(dp(2.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(label)
@@ -629,10 +632,10 @@ impl FilesPanel {
                     let target = crumb.clone();
                     div()
                         .id(SharedString::from(format!("crumb-{crumb}")))
-                        .max_w(px(160.))
+                        .max_w(dp(160.))
                         .truncate()
-                        .px(px(2.))
-                        .rounded(px(4.))
+                        .px(dp(2.))
+                        .rounded(dp(4.))
                         .cursor_pointer()
                         .text_color(if index > current {
                             theme.muted_foreground.opacity(0.7)
@@ -663,16 +666,16 @@ impl FilesPanel {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .mx(px(2.))
-                                .w(px(16.))
-                                .h(px(20.))
-                                .rounded(px(4.))
+                                .mx(dp(2.))
+                                .w(dp(16.))
+                                .h(dp(20.))
+                                .rounded(dp(4.))
                                 .cursor_pointer()
                                 .when(open, |button| button.bg(hover))
                                 .hover(move |style| style.bg(hover))
                                 .child(icon(
                                     "chevron-right",
-                                    px(14.),
+                                    dp(14.),
                                     if open {
                                         theme.foreground
                                     } else {
@@ -688,8 +691,8 @@ impl FilesPanel {
                                 deferred(
                                     div()
                                         .absolute()
-                                        .top(px(24.))
-                                        .left(px(2.))
+                                        .top(dp(24.))
+                                        .left(dp(2.))
                                         .child(self.crumb_menu_popup(theme, cx)),
                                 )
                                 .with_priority(1),
@@ -723,7 +726,7 @@ impl FilesPanel {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(px(28.))
+            .h(dp(28.))
             .mb_3()
             .px_3()
             .bg(theme.background)
@@ -824,14 +827,14 @@ impl FilesPanel {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(25.))
-                    .h(px(24.))
+                    .w(dp(25.))
+                    .h(dp(24.))
                     .border_1()
                     .border_r_0()
                     .border_color(border)
-                    .rounded_l(px(8.))
+                    .rounded_l(dp(8.))
                     .bg(bg)
-                    .child(crate::editors::mark(choice.preferred, px(14.), theme))
+                    .child(crate::editors::mark(choice.preferred, dp(14.), theme))
                     .when(!enabled, |button| button.opacity(0.64))
                     .when(enabled, |button| {
                         button
@@ -843,24 +846,24 @@ impl FilesPanel {
                             }))
                     }),
             )
-            .child(div().w(px(1.)).h(px(24.)).bg(border))
+            .child(div().w(px(1.)).h(dp(24.)).bg(border))
             .child(
                 div()
                     .id("files-choose-editor")
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(24.))
-                    .h(px(24.))
+                    .w(dp(24.))
+                    .h(dp(24.))
                     .border_1()
                     .border_l_0()
                     .border_color(border)
-                    .rounded_r(px(8.))
+                    .rounded_r(dp(8.))
                     .bg(bg)
                     .cursor_pointer()
                     .when(menu_open, |button| button.bg(hover))
                     .hover(move |style| style.bg(hover))
-                    .child(icon("chevron-down", px(16.), theme.muted_foreground))
+                    .child(icon("chevron-down", dp(16.), theme.muted_foreground))
                     .when(!menu_open, |button| button.tip(t("Choose editor")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.editor_menu = !this.editor_menu;
@@ -873,7 +876,7 @@ impl FilesPanel {
                 });
                 anchor.child(
                     deferred(
-                        div().absolute().top(px(28.)).right_0().child(
+                        div().absolute().top(dp(28.)).right_0().child(
                             crate::menu::surface(theme)
                                 .id("files-editor-menu")
                                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -905,9 +908,9 @@ impl FilesPanel {
                 .flex()
                 .items_center()
                 .gap_2()
-                .h(px(28.))
+                .h(dp(28.))
                 .px_2()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .text_sm()
                 .text_color(theme.foreground)
         };
@@ -922,7 +925,7 @@ impl FilesPanel {
                 item("crumb-back".into())
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .child(icon("arrow-left", px(16.), theme.muted_foreground))
+                    .child(icon("arrow-left", dp(16.), theme.muted_foreground))
                     .child(div().truncate().child(tr!("Back to {}", _ = label)))
                     .on_click(cx.listener(move |this, _, _, cx| this.crumb_menu_dir(&parent, cx)))
                     .into_any_element(),
@@ -940,7 +943,7 @@ impl FilesPanel {
             None => rows.push(
                 item("crumb-loading".into())
                     .opacity(0.64)
-                    .child(icon("loader-circle", px(16.), theme.muted_foreground))
+                    .child(icon("loader-circle", dp(16.), theme.muted_foreground))
                     .child(t("Loading folder…"))
                     .into_any_element(),
             ),
@@ -950,7 +953,7 @@ impl FilesPanel {
                     item("crumb-retry".into())
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover))
-                        .child(icon("refresh-cw", px(16.), theme.muted_foreground))
+                        .child(icon("refresh-cw", dp(16.), theme.muted_foreground))
                         .child(t("Retry loading folder"))
                         .on_click(cx.listener(move |this, _, _, cx| this.crumb_menu_dir(&dir, cx)))
                         .into_any_element(),
@@ -968,12 +971,12 @@ impl FilesPanel {
                     let dir = entry.dir;
                     let is_current = !dir && entry.path == current;
                     let entry_icon: AnyElement = if dir {
-                        icon("folder", px(16.), theme.muted_foreground).into_any_element()
+                        icon("folder", dp(16.), theme.muted_foreground).into_any_element()
                     } else {
                         let (glyph, light, dark) = crate::file_icons::file_icon(&entry.path);
                         icon(
                             glyph,
-                            px(16.),
+                            dp(16.),
                             rgb(if theme.is_dark() { dark } else { light }).into(),
                         )
                         .into_any_element()
@@ -995,10 +998,10 @@ impl FilesPanel {
                                     .child(entry.name().to_owned()),
                             )
                             .when(dir, |row| {
-                                row.child(icon("chevron-right", px(16.), theme.muted_foreground))
+                                row.child(icon("chevron-right", dp(16.), theme.muted_foreground))
                             })
                             .when(is_current, |row| {
-                                row.child(div().size(px(6.)).rounded_full().bg(theme.foreground))
+                                row.child(div().size(dp(6.)).rounded_full().bg(theme.foreground))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if dir {
@@ -1020,8 +1023,8 @@ impl FilesPanel {
                     cx.stop_propagation();
                 }
             }))
-            .min_w(px(160.))
-            .max_h(px(360.))
+            .min_w(dp(160.))
+            .max_h(dp(360.))
             .p_1()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.crumb_menu = None;
@@ -1164,7 +1167,7 @@ impl FilesPanel {
                 div()
                     .id("files-read-error")
                     // `scrollbar-gutter: stable both-edges` keeps 6px clear on each side.
-                    .px(px(6.))
+                    .px(dp(6.))
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -1179,7 +1182,7 @@ impl FilesPanel {
                             .p_6()
                             .text_center()
                             .text_xs()
-                            .line_height(px(19.5))
+                            .line_height(dp(19.5))
                             .child(div().text_color(theme.destructive).child(message))
                             .children(attempted.map(|attempted| {
                                 div()
@@ -1201,7 +1204,7 @@ impl FilesPanel {
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .child(icon("loader-circle", px(24.), theme.muted_foreground))
+                .child(icon("loader-circle", dp(24.), theme.muted_foreground))
                 .into_any_element(),
         }
     }
@@ -1225,7 +1228,7 @@ impl FilesPanel {
 
     fn explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx).clone();
-        let row = f32::from(self.panel_width.get().unwrap_or(px(540.)));
+        let row = f32::from(self.panel_width.get().unwrap_or(dp(540.)));
         let width = self
             .explorer_drag_width
             .unwrap_or_else(|| self.explorer_width(row));
@@ -1253,8 +1256,8 @@ impl FilesPanel {
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(-3.))
-                    .w(px(6.))
+                    .left(dp(-3.))
+                    .w(dp(6.))
                     .cursor_col_resize()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1401,7 +1404,7 @@ pub(crate) fn rendered_markdown(text: &Text, gutter: f32, theme: &Theme) -> AnyE
         .child(
             div()
                 .mx_auto()
-                .max_w(px(896.))
+                .max_w(dp(896.))
                 .px_6()
                 .pb_5()
                 .text_sm()
@@ -1468,7 +1471,7 @@ fn row_element(
         };
         icon(
             name,
-            px(16.),
+            dp(16.),
             if state.selected {
                 fg
             } else {
@@ -1481,7 +1484,7 @@ fn row_element(
         let (glyph, light, dark) = crate::file_icons::file_icon(&row.path);
         icon(
             glyph,
-            px(16.),
+            dp(16.),
             rgb(if theme.is_dark() { dark } else { light }).into(),
         )
         .into_any_element()
@@ -1501,8 +1504,8 @@ fn row_element(
         .h(px(ROW_HEIGHT))
         .pl(px(indent))
         .pr(px(ROW_PAD))
-        .rounded(px(6.))
-        .text_size(px(12.))
+        .rounded(dp(6.))
+        .text_size(dp(12.))
         .text_color(if row.ignored {
             theme.muted_foreground
         } else {
@@ -1538,12 +1541,12 @@ fn row_element(
         .child(glyph)
         .child(
             // A merged chain's segments, `" / "` apart with Pierre's 2px gaps.
-            div().flex().flex_1().min_w_0().gap(px(2.)).children(
+            div().flex().flex_1().min_w_0().gap(dp(2.)).children(
                 row.label.split('/').enumerate().map(|(index, segment)| {
                     div()
                         .flex()
                         .min_w_0()
-                        .gap(px(2.))
+                        .gap(dp(2.))
                         .when(index > 0, |part| part.child(div().flex_none().child("/")))
                         .child(div().min_w_0().truncate().child(segment.to_owned()))
                 }),
@@ -1598,7 +1601,7 @@ impl Render for FilesPanel {
                     return;
                 }
                 entity.update(cx, |this, cx| {
-                    let row = f32::from(this.panel_width.get().unwrap_or(px(540.)));
+                    let row = f32::from(this.panel_width.get().unwrap_or(dp(540.)));
                     let max = (row - 256.).clamp(160., 560.);
                     let next =
                         (start_width + (start_x - f32::from(event.position.x))).clamp(160., max);

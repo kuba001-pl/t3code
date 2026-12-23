@@ -18,8 +18,9 @@ use t3_client::t3_protocol::shell::ThreadShell;
 
 use super::drop::{Item, Marker, Plan, Sections, Target, block_len, target};
 use super::groups::{Rows, fold_key};
-use super::{ROW_RADIUS, Section, Sidebar};
+use super::{Section, Sidebar};
 use crate::i18n::t;
+use crate::prefs::{dp, scaled};
 use crate::session::{DropStep, Session};
 use crate::theme::Theme;
 use crate::thread_list::{self, Group, group, is_pinned};
@@ -128,22 +129,22 @@ fn heights(items: &[Item], labels: bool, skip: &Range<usize>) -> Vec<Option<f32>
             Item::Marker(marker) => {
                 heading = None;
                 Some(match marker {
-                    Marker::PinnedLabel | Marker::ActiveLabel if labels => LABEL,
-                    Marker::Shelf(_) => SHELF,
+                    Marker::PinnedLabel | Marker::ActiveLabel if labels => scaled(LABEL),
+                    Marker::Shelf(_) => scaled(SHELF),
                     _ => 0.,
                 })
             }
             Item::Group { group, .. } => {
                 heading = Some(group.clone());
-                Some(HEADING)
+                Some(scaled(HEADING))
             }
             Item::Thread { hidden: true, .. } => None,
             Item::Thread { section, group, .. } => Some(if group.is_some() && *group == heading {
-                OUTLINE
+                scaled(OUTLINE)
             } else if is_card(*section) {
-                CARD
+                scaled(CARD)
             } else {
-                SLIM
+                scaled(SLIM)
             }),
         }
     };
@@ -240,9 +241,9 @@ impl Drag {
         let gap = if self.source() == target.section {
             self.block_height()
         } else if self.own_group().is_none() && is_card(target.section) {
-            CARD
+            scaled(CARD)
         } else {
-            SLIM
+            scaled(SLIM)
         };
         let mut shown = Vec::with_capacity(target.items.len());
         for (at, item) in target.items.iter().enumerate() {
@@ -283,7 +284,7 @@ impl Drag {
                     if !self.labels() || listed || lands {
                         continue;
                     }
-                    shown.push((Shown::Item(item), HINT));
+                    shown.push((Shown::Item(item), scaled(HINT)));
                     continue;
                 }
                 _ => {}
@@ -300,7 +301,7 @@ impl Drag {
     /// it can drop in.
     fn ceiling(&self) -> f32 {
         if self.labels() {
-            return LABEL;
+            return scaled(LABEL);
         }
         let active = Item::Marker(Marker::ActiveLabel);
         let label = self.list.items.iter().position(|item| *item == active);
@@ -529,18 +530,18 @@ impl Lifted {
         div()
             .flex()
             .flex_none()
-            .h(px(20.))
+            .h(dp(20.))
             .items_center()
             .gap_1()
-            .px(px(5.))
-            .rounded(px(4.))
+            .px(dp(5.))
+            .rounded(dp(4.))
             .border_1()
             .border_color(theme.primary.opacity(0.4))
             .bg(theme.primary.opacity(0.1))
-            .text_size(px(11.))
+            .text_size(dp(11.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.primary)
-            .child(icon(glyph, px(12.), theme.primary))
+            .child(icon(glyph, dp(12.), theme.primary))
             .child(label)
             .into_any_element()
     }
@@ -559,14 +560,14 @@ fn boundary(label: &'static str, lit: bool, theme: &Theme) -> AnyElement {
     div()
         .flex()
         .flex_none()
-        .h(px(LABEL))
+        .h(dp(LABEL))
         .pt_1()
-        .pb(px(3.))
-        .mx(px(10.))
+        .pb(dp(3.))
+        .mx(dp(10.))
         .items_center()
         .gap_2()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(ink)
         .child(label)
@@ -582,10 +583,10 @@ fn hint(label: &'static str, lit: bool, theme: &Theme) -> AnyElement {
         .flex_none()
         .items_center()
         .justify_center()
-        .h(px(HINT - 1.))
+        .h(dp(HINT - 1.))
         .mb(px(1.))
-        .mx(px(2.))
-        .rounded(ROW_RADIUS)
+        .mx(dp(2.))
+        .rounded(dp(6.))
         .border_1()
         .border_dashed()
         .text_xs()
@@ -777,7 +778,11 @@ impl Sidebar {
         drag.in_pinned = drag.source() == Section::Pinned;
         // The labels appear above the row; the list scrolls by as much, so it stays in place.
         if drag.labels() {
-            drag.scrolled = if drag.in_pinned { LABEL } else { 2. * LABEL };
+            drag.scrolled = if drag.in_pinned {
+                scaled(LABEL)
+            } else {
+                2. * scaled(LABEL)
+            };
             let offset = self.scroll.offset();
             self.scroll
                 .set_offset(point(offset.x, offset.y - px(drag.scrolled)));
@@ -1161,7 +1166,7 @@ impl Sidebar {
                         .as_ref()
                         .filter(|outline| of == Some(&outline.group.id))
                     {
-                        Some(outline) if height == OUTLINE => {
+                        Some(outline) if height == scaled(OUTLINE) => {
                             self.outline_row(thread, outline, rows, cx)
                         }
                         _ => self.row(thread, *section, rows, cx),
@@ -1171,7 +1176,7 @@ impl Sidebar {
             list.push(row);
         }
         // Kept from the pickup, so a row that lands elsewhere does not move the end.
-        let extra = if labels { EXTRA_RANGE } else { 0. };
+        let extra = if labels { scaled(EXTRA_RANGE) } else { 0. };
         let end = (drag.list.total + extra - bottom).max(0.);
         list.push(div().flex_none().h(px(end)).into_any_element());
         list
@@ -1188,7 +1193,7 @@ impl Sidebar {
                 let members = drag.members(group, *section, rows.session);
                 let outline = self.outline(&members, *section, rows)?;
                 let heading = div()
-                    .rounded(ROW_RADIUS)
+                    .rounded(dp(6.))
                     .bg(theme.sidebar)
                     .shadow_lg()
                     .map(crate::ui::css_blur)
@@ -1212,7 +1217,10 @@ impl Sidebar {
                 id, section, group, ..
             } => {
                 let thread = threads.get(id)?;
-                match group.as_deref().filter(|_| drag.height() == OUTLINE) {
+                match group
+                    .as_deref()
+                    .filter(|_| drag.height() == scaled(OUTLINE))
+                {
                     Some(group) => {
                         let members = drag.members(group, *section, rows.session);
                         let outline = self.outline(&members, *section, rows)?;
@@ -1236,8 +1244,8 @@ impl Sidebar {
                     div()
                         .absolute()
                         .top(px(view.start + drag.lift(view) - view.top))
-                        .left(px(8.))
-                        .right(px(8.))
+                        .left(dp(8.))
+                        .right(dp(8.))
                         .child(block),
                 )
                 .into_any_element(),

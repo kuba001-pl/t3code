@@ -24,14 +24,16 @@ use crate::diff::OpenToolDiff;
 use crate::highlight;
 use crate::i18n::t;
 use crate::prefs::mono_font;
+use crate::prefs::{code_size, dp};
 use crate::settings::widgets::outline_button;
 use crate::theme::Theme;
 use crate::timeline::display_path;
 use crate::ui::icon;
 
 /// `--font-size-code` with `leading-relaxed`.
-pub(super) const LINE: Pixels = px(21.125);
-pub(super) const CODE: Pixels = px(13.);
+pub(super) fn line_height() -> Pixels {
+    code_size() * 1.625
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Frame {
@@ -525,7 +527,7 @@ fn path(path: &str, theme: &Theme) -> Div {
 
 fn framed(theme: &Theme) -> Div {
     div()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .border_1()
         .border_color(theme.border.opacity(0.7))
         .bg(theme.muted.opacity(0.45))
@@ -533,7 +535,7 @@ fn framed(theme: &Theme) -> Div {
 
 /// Digits the last line number of a column takes.
 fn number_width(last: u64, window: &Window) -> Pixels {
-    crate::ui::mono_width(&"0".repeat(last.to_string().len()), CODE, window)
+    crate::ui::mono_width(&"0".repeat(last.to_string().len()), code_size(), window)
 }
 
 fn read(
@@ -621,20 +623,20 @@ fn read(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .min_h(LINE)
+                        .min_h(line_height())
                         .child(StyledText::new(line.clone()).with_highlights(styles)),
                 )
         });
     let rows: Vec<Div> = rows.collect();
     let body = scroller(id, 256., None, place, window, cx)
-        .px(px(10.))
-        .py(px(6.))
+        .px(dp(10.))
+        .py(dp(6.))
         .text_color(theme.foreground.opacity(0.9))
         .children(rows);
     framed(theme)
         .font_family(mono_font())
-        .text_size(CODE)
-        .line_height(LINE)
+        .text_size(code_size())
+        .line_height(line_height())
         .child(
             div()
                 .flex()
@@ -644,8 +646,8 @@ fn read(
                 .gap_2()
                 .border_b_1()
                 .border_color(theme.border.opacity(0.6))
-                .px(px(10.))
-                .py(px(6.))
+                .px(dp(10.))
+                .py(dp(6.))
                 .child(path(&display_path(&excerpt.path, root), theme))
                 .children(range.map(|range| {
                     div()
@@ -659,8 +661,8 @@ fn read(
             div()
                 .border_t_1()
                 .border_color(theme.border.opacity(0.6))
-                .px(px(10.))
-                .py(px(6.))
+                .px(dp(10.))
+                .py(dp(6.))
                 .text_color(theme.muted_foreground)
                 .child(note)
         }))
@@ -701,8 +703,8 @@ fn matches(
     let text = |element: gpui_kit::Stateful<Div>| {
         element
             .font_family(mono_font())
-            .text_size(CODE)
-            .line_height(LINE)
+            .text_size(code_size())
+            .line_height(line_height())
     };
     let list = text(scroller(id, 384., None, place, window, cx));
     if found.files.iter().all(|(_, hits)| hits.is_empty()) {
@@ -726,8 +728,8 @@ fn matches(
         let width = number_width(last, window);
         div()
             .min_w_0()
-            .px(px(10.))
-            .py(px(6.))
+            .px(dp(10.))
+            .py(dp(6.))
             .when(at > 0, |file| {
                 file.border_t_1().border_color(theme.border.opacity(0.6))
             })
@@ -753,7 +755,7 @@ fn matches(
                     })),
             )
             .when(!lines.is_empty(), |file| {
-                file.child(div().mt(px(2.)).children(lines.iter().map(|hit| {
+                file.child(div().mt(dp(2.)).children(lines.iter().map(|hit| {
                     let styles = marks(&hit.text, found.pattern.as_ref(), ink, mark);
                     div()
                         .flex()
@@ -780,7 +782,7 @@ fn matches(
             .when(inline.is_none() && !notes.is_empty(), |file| {
                 file.child(
                     div()
-                        .mt(px(2.))
+                        .mt(dp(2.))
                         .text_color(theme.muted_foreground)
                         .child(notes.join("\n")),
                 )
@@ -806,13 +808,13 @@ impl Panel {
             Frame::Thoughts => {
                 let follows = self.follows.then_some(4.);
                 div()
-                    .ml(px(28.))
+                    .ml(dp(28.))
                     .child(
                         scroller(id, 384., follows, place, window, cx)
-                            .px(px(2.))
+                            .px(dp(2.))
                             .py_1()
                             .text_sm()
-                            .line_height(px(22.75))
+                            .line_height(dp(22.75))
                             .child(div().flex().flex_col().gap_3().children(parts)),
                     )
                     .into_any_element()
@@ -821,23 +823,23 @@ impl Panel {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .ml(px(30.))
+                .ml(dp(30.))
                 .mt_2()
                 .children(parts)
                 .into_any_element(),
             frame => div()
                 .flex()
                 .flex_col()
-                .gap(px(if frame == Frame::Compact { 4. } else { 6. }))
-                .ml(px(30.))
+                .gap(dp(if frame == Frame::Compact { 4. } else { 6. }))
+                .ml(dp(30.))
                 .map(|panel| match frame {
-                    Frame::Compact => panel.my(px(2.)),
-                    _ => panel.mt(px(2.)).mb(px(6.)).pb_2(),
+                    Frame::Compact => panel.my(dp(2.)),
+                    _ => panel.mt(dp(2.)).mb(dp(6.)).pb_2(),
                 })
                 .when(count == 0, Styled::hidden)
                 .font_family(mono_font())
-                .text_size(CODE)
-                .line_height(LINE)
+                .text_size(code_size())
+                .line_height(line_height())
                 .children(parts)
                 .into_any_element(),
         }
@@ -1003,7 +1005,7 @@ impl Part {
                 .flex_col()
                 .gap_1()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(question)
                 .when(!answer.is_empty(), |pair| {
@@ -1049,7 +1051,7 @@ fn links_of(
                 title
                     .cursor_pointer()
                     .hover(Styled::underline)
-                    .child(icon("external-link", px(12.), theme.foreground))
+                    .child(icon("external-link", dp(12.), theme.foreground))
                     .on_click(move |_, _, cx| cx.open_url(&url))
             });
         div().child(div().flex().child(title)).children(
@@ -1059,10 +1061,10 @@ fn links_of(
     div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(dp(6.))
         .font_family(crate::prefs::ui_font())
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .children(links.into_iter().enumerate().map(one))
         .into_any_element()
 }

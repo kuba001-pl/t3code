@@ -4,7 +4,7 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    StatefulInteractiveElement, Styled, Window, div, rgb,
 };
 use serde_json::{Value, json};
 
@@ -12,6 +12,7 @@ use super::scheduled_editor::{label, panel, text_sm};
 use super::scheduled_tasks::badge_label;
 use super::wizard;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::{SettingsView, widgets};
 use crate::theme::Theme;
 
@@ -164,14 +165,14 @@ fn block(id: &str, title: &str, body: String, theme: &Theme) -> AnyElement {
         .child(
             div()
                 .id(SharedString::from(format!("sched-delivery-{id}")))
-                .max_h(px(256.))
+                .max_h(dp(256.))
                 .overflow_y_scroll()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .bg(theme.muted)
                 .p_2()
                 .font_family("monospace")
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.foreground)
                 .child(body),
         )
@@ -220,7 +221,7 @@ fn detail(delivery: &Value, theme: &Theme) -> AnyElement {
                 .items_center()
                 .gap_2()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .child(outcome_badge(delivery, theme))
                 .child(div().text_color(theme.foreground).child(format!(
                     "{} · {}",
@@ -296,7 +297,7 @@ fn rows(deliveries: &[Value], theme: &Theme, cx: &mut Context<SettingsView>) -> 
                 .py_2()
                 .when(index > 0, |row| row.border_t_1().border_color(theme.border))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.foreground)
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))

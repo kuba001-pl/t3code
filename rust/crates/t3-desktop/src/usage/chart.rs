@@ -14,6 +14,7 @@ use super::format;
 use super::merge::{Period, Usage};
 use super::{Range, UsageView, provider, provider_color, provider_mark, tabular};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::{css_blur, text_width};
 
@@ -109,7 +110,7 @@ impl Series {
         let tangents = tangents(&points);
         let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
         let mut path = if line {
-            PathBuilder::stroke(px(2.))
+            PathBuilder::stroke(dp(2.))
         } else {
             PathBuilder::fill()
         };
@@ -225,13 +226,13 @@ impl Chart<'_> {
                         div()
                             .relative()
                             .flex_none()
-                            .w(px(56.))
+                            .w(dp(56.))
                             .h(px(HEIGHT))
                             .children(labels),
                     )
                     .child(plot),
             )
-            .child(div().flex().justify_between().pl(px(64.)).children(axis))
+            .child(div().flex().justify_between().pl(dp(64.)).children(axis))
             .into_any_element()
     }
 
@@ -322,7 +323,7 @@ impl Chart<'_> {
     ) -> AnyElement {
         const GAP: f32 = 12.;
         let muted = theme.muted_foreground;
-        let measure = |text: &str| f32::from(text_width(text, px(12.), window)).ceil();
+        let measure = |text: &str| f32::from(text_width(text, dp(12.), window)).ceil();
         let total: f64 = self.kinds.iter().map(|kind| self.value(key, kind)).sum();
         let partial = !self.loading.is_empty();
         let title = self.range.tip(key);
@@ -347,7 +348,7 @@ impl Chart<'_> {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(dp(6.))
                             .text_color(muted)
                             .child(provider_mark(kind, 12., theme))
                             .child(name),
@@ -370,15 +371,15 @@ impl Chart<'_> {
             .left(px(beside(pointer.x.into(), width, plot)))
             .top(px(beside(pointer.y.into(), height, HEIGHT)))
             .w(px(width))
-            .px(px(10.))
+            .px(dp(10.))
             .py_2()
-            .rounded(crate::theme::RADIUS_XL)
+            .rounded(crate::theme::radius_xl())
             .border_1()
             .border_color(theme.border.opacity(0.5))
             .bg(theme.popover)
             .shadow_lg()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .child(div().mb_1().text_color(muted).child(title))
             .children(rows)
             .child(
@@ -405,7 +406,7 @@ impl Chart<'_> {
 /// `text-3xs text-muted-foreground`.
 fn tick_label(theme: &Theme) -> gpui_kit::Div {
     div()
-        .text_size(px(10.))
-        .line_height(px(14.))
+        .text_size(dp(10.))
+        .line_height(dp(14.))
         .text_color(theme.muted_foreground)
 }

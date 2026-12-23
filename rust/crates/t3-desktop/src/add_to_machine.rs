@@ -17,6 +17,7 @@ use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 use crate::clone_url::{self, Protocol};
 use crate::dialog::{self, Dismissed};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::project_groups;
 use crate::session::Session;
@@ -316,12 +317,12 @@ impl AddToMachineDialog {
             .flex()
             .min_w_0()
             .items_center()
-            .gap(px(6.))
+            .gap(dp(6.))
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.foreground)
-            .child(icon(glyph, px(14.), theme.foreground))
+            .child(icon(glyph, dp(14.), theme.foreground))
             .child(div().min_w_0().truncate().child(name))
     }
 
@@ -336,7 +337,7 @@ impl AddToMachineDialog {
                 .min_w_0()
                 .font_family(mono_font())
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(muted)
                 .child(middle_truncate(path))
         };
@@ -357,12 +358,12 @@ impl AddToMachineDialog {
         let middle = div()
             .flex()
             .flex_none()
-            .w(px(112.))
+            .w(dp(112.))
             .flex_col()
             .items_center()
-            .gap(px(2.))
+            .gap(dp(2.))
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(muted)
             .child("git clone")
             .child(
@@ -371,7 +372,7 @@ impl AddToMachineDialog {
                     .w_full()
                     .items_center()
                     .child(div().h(px(1.)).flex_1().bg(theme.border))
-                    .child(div().ml(px(-4.)).child(icon("arrow-right", px(14.), muted))),
+                    .child(div().ml(dp(-4.)).child(icon("arrow-right", dp(14.), muted))),
             )
             .child(files);
         let targets = self.targets(cx);
@@ -383,14 +384,14 @@ impl AddToMachineDialog {
                 Self::place(machine.icon(), machine.saved.label.clone(), theme).into_any_element()
             }
             Some(machine) => {
-                let lead = icon(machine.icon(), px(14.), theme.muted_foreground);
+                let lead = icon(machine.icon(), dp(14.), theme.muted_foreground);
                 let label = machine.saved.label.clone();
                 let rows = targets.iter().map(|key| {
                     let (key, machine) = (*key, session.machine(*key));
                     crate::menu::radio(
                         ("add-to-machine", key),
                         Some(
-                            icon(machine.icon(), px(12.), theme.muted_foreground)
+                            icon(machine.icon(), dp(12.), theme.muted_foreground)
                                 .into_any_element(),
                         ),
                         machine.saved.label.clone(),
@@ -413,7 +414,7 @@ impl AddToMachineDialog {
                             cx.notify();
                         }))
                         .children(rows);
-                    deferred(div().absolute().top(px(32.)).left_0().w_full().child(menu))
+                    deferred(div().absolute().top(dp(32.)).left_0().w_full().child(menu))
                         .with_priority(1)
                 });
                 let trigger = "add-to-machine-trigger";
@@ -456,9 +457,9 @@ impl AddToMachineDialog {
                 .id(id)
                 .flex()
                 .items_center()
-                .h(px(24.))
-                .px(px(11.))
-                .rounded(px(6.))
+                .h(dp(24.))
+                .px(dp(11.))
+                .rounded(dp(6.))
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if on {
@@ -484,9 +485,9 @@ impl AddToMachineDialog {
             div().flex().child(
                 div()
                     .flex()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .rounded(px(8.))
+                    .gap(dp(2.))
+                    .p(dp(2.))
+                    .rounded(dp(8.))
                     .bg(crate::diff::header::segmented_track(theme))
                     .child(toggle(Protocol::Ssh, "clone-over-ssh", "SSH"))
                     .child(toggle(Protocol::Https, "clone-over-https", "HTTPS")),
@@ -500,7 +501,7 @@ impl AddToMachineDialog {
         let note = |text: String| {
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(muted)
                 .child(text)
         };
@@ -525,9 +526,9 @@ impl AddToMachineDialog {
             .id("ignored-files-all")
             .flex()
             .items_center()
-            .h(px(24.))
-            .px(px(8.))
-            .rounded(px(6.))
+            .h(dp(24.))
+            .px(dp(8.))
+            .rounded(dp(6.))
             .text_xs()
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.foreground)
@@ -583,8 +584,8 @@ impl AddToMachineDialog {
                     .flex_none()
                     .items_center()
                     .gap_2()
-                    .px(px(10.))
-                    .py(px(6.))
+                    .px(dp(10.))
+                    .py(dp(6.))
                     .when(index < last, |row| {
                         row.border_b_1().border_color(theme.border)
                     })
@@ -606,7 +607,7 @@ impl AddToMachineDialog {
                             .truncate()
                             .font_family(mono_font())
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_color(theme.foreground)
                             .child(path.clone()),
                     )
@@ -620,9 +621,9 @@ impl AddToMachineDialog {
                 .id("ignored-files")
                 .flex()
                 .flex_col()
-                .max_h(px(208.))
+                .max_h(dp(208.))
                 .overflow_y_scroll()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .border_1()
                 .border_color(theme.border)
                 .children(rows)
@@ -653,13 +654,13 @@ impl AddToMachineDialog {
 }
 
 fn stack() -> Div {
-    div().flex().flex_col().gap(px(6.))
+    div().flex().flex_col().gap(dp(6.))
 }
 
 fn label(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .text_sm()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .child(text.into())
@@ -672,7 +673,7 @@ fn boxed(input: &Entity<InputState>, tall: bool, theme: &Theme, window: &Window,
     field(theme, None)
         .w_full()
         .h(px(height))
-        .when(tall, |frame| frame.px(px(11.)))
+        .when(tall, |frame| frame.px(dp(11.)))
         .when(focused, |frame| focus_ring(frame, theme))
         .child(
             div().flex_1().min_w_0().child(
@@ -708,7 +709,7 @@ impl Render for AddToMachineDialog {
                             .truncate()
                             .font_family(mono_font())
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_color(theme.muted_foreground)
                             .child(self.remote_url()),
                     ),
@@ -731,7 +732,7 @@ impl Render for AddToMachineDialog {
             .children(self.error.clone().map(|error| {
                 div()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .text_color(theme.destructive)
                     .child(error)
             }));

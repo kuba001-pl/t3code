@@ -23,11 +23,12 @@ use serde_json::Value;
 use crate::bridge::{self, Pump};
 use crate::i18n::t;
 use crate::open_vsx::{self, Extension, Sort};
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::settings::widgets::{
     fade, field, focus_ring, ghost_button, outline_button, select_trigger, shadow_xs,
 };
-use crate::theme::{Appearance, RADIUS, RADIUS_2XL, RADIUS_XL, Theme};
+use crate::theme::{Appearance, Theme, radius, radius_2xl, radius_xl};
 use crate::theme_import::{self as import, label};
 use crate::theme_palette as palette;
 use crate::toast::{Kind, Toast};
@@ -811,19 +812,19 @@ fn wide_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .gap(px(6.))
-        .h(px(32.))
-        .px(px(if glyph.is_some() { 10. } else { 12. }))
-        .rounded(RADIUS)
+        .gap(dp(6.))
+        .h(dp(32.))
+        .px(dp(if glyph.is_some() { 10. } else { 12. }))
+        .rounded(radius())
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(ink)
         .when(primary, |button| button.bg(faded(theme.primary)))
         .when(enabled, |button| {
             button.cursor_pointer().hover(move |style| style.bg(hover))
         })
-        .children(glyph.map(|glyph| icon(glyph, px(16.), ink)))
+        .children(glyph.map(|glyph| icon(glyph, dp(16.), ink)))
         .child(text)
 }
 
@@ -831,14 +832,14 @@ fn wide_button(
 fn alert(message: String, soft: bool, theme: &Theme) -> Div {
     let line = theme.destructive;
     div()
-        .rounded(RADIUS_XL)
+        .rounded(radius_xl())
         .border_1()
         .border_color(line.opacity(0.32))
         .bg(line.opacity(if theme.is_dark() { 0.16 } else { 0.08 }))
-        .px(px(14.))
+        .px(dp(14.))
         .py_3()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(if soft {
             theme.error_foreground.opacity(0.8)
         } else {
@@ -850,7 +851,7 @@ fn alert(message: String, soft: bool, theme: &Theme) -> Div {
 fn note(text: impl IntoElement, theme: &Theme) -> Div {
     div()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .child(text)
 }
@@ -858,7 +859,7 @@ fn note(text: impl IntoElement, theme: &Theme) -> Div {
 fn strong(text: impl IntoElement, theme: &Theme) -> Div {
     div()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .child(text)
@@ -874,7 +875,7 @@ fn card(id: &'static str, width: f32, theme: &Theme) -> Stateful<Div> {
         .w_full()
         .max_w(px(width))
         .max_h_full()
-        .rounded(RADIUS_2XL)
+        .rounded(radius_2xl())
         .border_1()
         .border_color(if theme.is_dark() {
             gpui_kit::white().opacity(0.08)
@@ -894,7 +895,7 @@ fn card(id: &'static str, width: f32, theme: &Theme) -> Stateful<Div> {
 fn title(text: impl IntoElement, theme: &Theme) -> Div {
     div()
         .text_xl()
-        .line_height(px(27.5))
+        .line_height(dp(27.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.foreground)
         .child(text)
@@ -911,17 +912,17 @@ impl ThemeAdd {
             "search"
         };
         let box_ = field(theme, None)
-            .h(px(36.))
+            .h(dp(36.))
             .w_full()
-            .pl(px(9.))
-            .gap(px(6.))
-            .child(icon(glyph, px(16.), theme.foreground.opacity(0.8)));
+            .pl(dp(9.))
+            .gap(dp(6.))
+            .child(icon(glyph, dp(16.), theme.foreground.opacity(0.8)));
         let box_ = box_.child(
             div().flex_1().min_w_0().child(
                 Input::new(&self.search)
                     .appearance(false)
                     .px_0()
-                    .h(px(34.))
+                    .h(dp(34.))
                     .text_sm(),
             ),
         );
@@ -938,7 +939,7 @@ impl ThemeAdd {
             .child(
                 div()
                     .child(strong(t("Search community themes"), theme))
-                    .child(note(t("Find open-source themes from Open VSX."), theme).mt(px(2.))),
+                    .child(note(t("Find open-source themes from Open VSX."), theme).mt(dp(2.))),
             )
             .child(
                 div()
@@ -987,14 +988,14 @@ impl ThemeAdd {
                 section.child(
                     div()
                         .flex()
-                        .min_h(px(80.))
+                        .min_h(dp(80.))
                         .items_center()
                         .justify_center()
                         .gap_2()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(theme.muted_foreground)
-                        .child(icon("loader-circle", px(24.), theme.muted_foreground))
+                        .child(icon("loader-circle", dp(24.), theme.muted_foreground))
                         .child(t("Searching themes...")),
                 )
             })
@@ -1003,10 +1004,10 @@ impl ThemeAdd {
                     return div()
                         .flex()
                         .flex_col()
-                        .min_h(px(160.))
+                        .min_h(dp(160.))
                         .items_center()
                         .justify_center()
-                        .rounded(RADIUS_2XL)
+                        .rounded(radius_2xl())
                         .border_1()
                         .border_dashed()
                         .border_color(theme.border)
@@ -1063,10 +1064,10 @@ impl ThemeAdd {
                     .when(self.sort_open, |select| {
                         select.child(
                             deferred(
-                                div().absolute().top(px(32.)).right_0().child(
+                                div().absolute().top(dp(32.)).right_0().child(
                                     popup(theme)
                                         .id("theme-sort-popup")
-                                        .w(px(160.))
+                                        .w(dp(160.))
                                         .p_1()
                                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                             this.sort_open = false;
@@ -1078,11 +1079,11 @@ impl ThemeAdd {
                                                 .id(sort.label())
                                                 .flex()
                                                 .items_center()
-                                                .h(px(28.))
+                                                .h(dp(28.))
                                                 .px_2()
-                                                .rounded(px(6.))
+                                                .rounded(dp(6.))
                                                 .text_sm()
-                                                .line_height(px(20.))
+                                                .line_height(dp(20.))
                                                 .text_color(theme.foreground)
                                                 .cursor_pointer()
                                                 .when(sort == self.sort, |row| row.bg(hover))
@@ -1151,7 +1152,7 @@ impl ThemeAdd {
             .min_w_0()
             .gap_3()
             .p_3()
-            .rounded(RADIUS_XL)
+            .rounded(radius_xl())
             .border_1()
             .border_color(fade(theme.border, 0.7))
             .bg(fade(theme.card, 0.6))
@@ -1167,19 +1168,19 @@ impl ThemeAdd {
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .size(px(40.))
+                            .size(dp(40.))
                             .overflow_hidden()
-                            .rounded(RADIUS)
+                            .rounded(radius())
                             .bg(theme.muted)
                             .map(|frame| match picture {
                                 Some(picture) => frame.child(
                                     img(picture)
                                         .size_full()
-                                        .rounded(RADIUS)
+                                        .rounded(radius())
                                         .object_fit(gpui_kit::ObjectFit::Cover),
                                 ),
                                 None => {
-                                    frame.child(icon("palette", px(16.), theme.muted_foreground))
+                                    frame.child(icon("palette", dp(16.), theme.muted_foreground))
                                 }
                             }),
                     )
@@ -1193,7 +1194,7 @@ impl ThemeAdd {
             )
             .child(
                 note(about, theme)
-                    .min_h(px(32.))
+                    .min_h(dp(32.))
                     .line_clamp(2)
                     .text_ellipsis(),
             )
@@ -1207,9 +1208,9 @@ impl ThemeAdd {
                     .child(div().children(found.source_url.clone().map(|url| {
                         let glyph = match crate::ui::host_of_url(&url) {
                             Some(host) => {
-                                crate::ui::host_mark(host, px(14.), theme.muted_foreground)
+                                crate::ui::host_mark(host, dp(14.), theme.muted_foreground)
                             }
-                            None => icon("external-link", px(14.), theme.muted_foreground)
+                            None => icon("external-link", dp(14.), theme.muted_foreground)
                                 .into_any_element(),
                         };
                         div()
@@ -1217,8 +1218,8 @@ impl ThemeAdd {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(20.))
-                            .rounded(px(6.))
+                            .size(dp(20.))
+                            .rounded(dp(6.))
                             .cursor_pointer()
                             .hover(move |style| style.bg(accent))
                             .child(glyph)
@@ -1250,15 +1251,15 @@ impl ThemeAdd {
                 .flex()
                 .w_full()
                 .overflow_hidden()
-                .rounded(RADIUS_XL)
+                .rounded(radius_xl())
                 .border_1()
                 .border_color(theme.input)
                 .bg(theme.background)
                 .shadow(shadow_xs(&theme))
-                .h(height.unwrap_or(px(178.)))
+                .h(height.unwrap_or(dp(178.)))
                 .font_family(mono_font())
                 .text_xs()
-                .line_height(px(LINE))
+                .line_height(dp(LINE))
                 .text_color(theme.foreground);
             let frame = if focused {
                 focus_ring(frame, &theme)
@@ -1266,7 +1267,7 @@ impl ThemeAdd {
                 frame
             };
             frame
-                .py(px(4.))
+                .py(dp(4.))
                 .child(
                     Editor::new(&editor)
                         .appearance(false)
@@ -1314,7 +1315,7 @@ impl ThemeAdd {
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .rounded(RADIUS_XL)
+                    .rounded(radius_xl())
                     .border_1()
                     .border_dashed()
                     .border_color(fade(theme.border, 0.8))
@@ -1395,9 +1396,9 @@ impl ThemeAdd {
         let names: Vec<&str> = conflicts.themes.iter().map(label).collect();
         let quiet = |id: &'static str, text: &'static str| {
             ghost_button(id, None, Some(text.into()), 28., theme)
-                .px(px(10.))
+                .px(dp(10.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
         };
         div()
             .flex()
@@ -1405,7 +1406,7 @@ impl ThemeAdd {
             .gap_3()
             .child(
                 div()
-                    .rounded(RADIUS_XL)
+                    .rounded(radius_xl())
                     .border_1()
                     .border_color(fade(theme.border, 0.7))
                     .bg(fade(theme.muted, 0.2))
@@ -1468,7 +1469,7 @@ impl ThemeAdd {
                             .child(
                                 div()
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .text_color(theme.muted_foreground)
                                     .child(t("This replaces its installed variants, including any local edits. Variants no longer in the extension will be removed.")),
                             ),
@@ -1483,11 +1484,11 @@ impl ThemeAdd {
                             .border_t_1()
                             .border_color(theme.border)
                             .bg(fade(theme.muted, 0.72))
-                            .rounded_b(RADIUS_2XL - px(1.))
+                            .rounded_b(radius_2xl() - px(1.))
                             .child(
                                 outline_button("theme-update-cancel", None, t("Cancel"), false, theme)
-                                    .h(px(32.))
-                                    .px(px(11.))
+                                    .h(dp(32.))
+                                    .px(dp(11.))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.updating = None;
                                         cx.notify();
@@ -1580,8 +1581,8 @@ impl Render for ThemeAdd {
                                                     .child(line())
                                                     .child(
                                                         div()
-                                                            .text_size(px(11.))
-                                                            .line_height(px(16.))
+                                                            .text_size(dp(11.))
+                                                            .line_height(dp(16.))
                                                             .text_color(theme.muted_foreground)
                                                             .child(crate::settings::tracked(
                                                                 "OR IMPORT A FILE",

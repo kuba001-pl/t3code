@@ -1,10 +1,11 @@
 //! `WorktreesSettingsPanel`: creation, branches (`BranchNamingSettings`), cleanup.
 
-use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div};
 use serde_json::Value;
 
 use super::choices;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -99,7 +100,7 @@ pub fn render(
                     "For example, t3 or t3/ produces t3/add-search. Leave empty for no prefix.",
                 ))
                 .reset(view.reset_for("branch-prefix", "branchNamePrefix", theme, cx))
-                .control(div().h(px(32.)).flex().items_center().child(field))
+                .control(div().h(dp(32.)).flex().items_center().child(field))
                 .render(theme),
         );
     }
@@ -146,13 +147,13 @@ pub fn render(
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(theme.muted_foreground)
                         .child(
                             t("Update the selected environments to use storage cleanup, or choose a machine that supports it."),
                         ),
                 )
-                .child(widgets::group(Vec::new(), theme).h(px(2.))),
+                .child(widgets::group(Vec::new(), theme).h(dp(2.))),
             theme,
         )
         .into_any_element()

@@ -20,6 +20,7 @@ use super::worker::{REQUEST_TIME, Worker};
 use super::{border, notice, pager, plural, redraw, scroll_list, texture, tool};
 use crate::attachments::size_label;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::theme;
 
@@ -105,7 +106,7 @@ impl DocumentView {
             size,
             pictures: Arc::default(),
             worker,
-            list: ListState::new(0, ListAlignment::Top, px(400.)),
+            list: ListState::new(0, ListAlignment::Top, dp(400.)),
             room: Rc::default(),
             font: installed(&SYSTEM_FONTS, cx),
             focus: cx.focus_handle(),
@@ -233,13 +234,13 @@ pub fn reading_tools<V: 'static>(
         .flex_none()
         .items_center()
         .gap_1()
-        .min_h(px(40.))
+        .min_h(dp(40.))
         .px_3()
         .py_1()
         .border_b_1()
         .border_color(border(theme))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .child(div().flex_1().min_w_0().child(details))
         .child(step(
@@ -251,7 +252,7 @@ pub fn reading_tools<V: 'static>(
         ))
         .child(
             div()
-                .min_w(px(40.))
+                .min_w(dp(40.))
                 .text_center()
                 .child(format!("{}%", (zoom * 100.).round())),
         )
@@ -312,12 +313,12 @@ impl Render for DocumentView {
             let last = index + 1 >= pieces.len();
             let narrow = bounds.width <= px(420.);
             let (margin, side, inset) = if narrow {
-                (px(12.), px(12.), px(20.))
+                (dp(12.), dp(12.), dp(20.))
             } else {
-                (px(20.), px(20.), px(32.))
+                (dp(20.), dp(20.), dp(32.))
             };
             // The margin of the first and the last paragraph.
-            let block = px(15. * zoom);
+            let block = dp(15. * zoom);
             let html = pieces.get(index).cloned().unwrap_or_default();
             let apart = index > 0 && (!joined || html.starts_with("<hr>"));
             let pictures = pictures.clone();
@@ -337,17 +338,17 @@ impl Render for DocumentView {
                     div()
                         .w_full()
                         .min_w_0()
-                        .max_w(px(860. * zoom))
+                        .max_w(dp(860. * zoom))
                         .px(inset)
                         .when(index == 0, |card| card.pt(inset + block))
-                        .when(apart, |card| card.pt(px(15. * zoom)))
+                        .when(apart, |card| card.pt(dp(15. * zoom)))
                         .when(last, |card| card.pb(inset + block))
                         .when(pieces.len() <= 1, |card| {
                             card.min_h(bounds.height - margin * 2.)
                         })
                         .bg(shades.card)
-                        .text_size(px(15. * zoom))
-                        .line_height(px(24.75 * zoom))
+                        .text_size(dp(15. * zoom))
+                        .line_height(dp(24.75 * zoom))
                         .text_color(shades.foreground)
                         .child(text),
                 )

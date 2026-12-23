@@ -17,8 +17,9 @@ use super::{Menu, Request, ThreadDetails, rows};
 use crate::i18n::t;
 use crate::pr_detail::render::{amber, check_glyph, emerald};
 use crate::pr_detail::{self, PrRef, logic};
+use crate::prefs::dp;
 use crate::session::{Selection, request};
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::toast::{Kind, Toast};
 use crate::ui::{Tipped, host_mark, host_of_url, icon, popup};
 
@@ -511,7 +512,7 @@ impl ThreadDetails {
         let (glyph, tone) = crate::branch_toolbar::pr_state_glyph(state, theme);
         let watching = row.watching && matches!(state, "open" | "draft");
         let number = row.reference.number;
-        let mark = icon(glyph, px(16.), tone);
+        let mark = icon(glyph, dp(16.), tone);
         let url = row.url.clone();
         let reference = row.reference.clone();
         let open = cx.listener(
@@ -542,9 +543,9 @@ impl ThreadDetails {
         {
             let title = rows::row(("details-pr", index), theme)
                 .h_auto()
-                .min_h(px(32.))
+                .min_h(dp(32.))
                 .items_start()
-                .pt(px(7.))
+                .pt(dp(7.))
                 .pb(px(1.))
                 .child(mark.mt(px(1.)))
                 .child(
@@ -560,13 +561,13 @@ impl ThreadDetails {
                 div()
                     .flex()
                     .items_center()
-                    .h(px(20.))
+                    .h(dp(20.))
                     .min_w_0()
-                    .gap(px(2.))
-                    .pl(px(36.))
-                    .pr(px(10.))
+                    .gap(dp(2.))
+                    .pl(dp(36.))
+                    .pr(dp(10.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(div().flex_none().mr_1().child(format!("#{number}")))
                     .children(rollup.map(|state| self.checks(index, state, &checks, theme, cx)))
@@ -580,7 +581,7 @@ impl ThreadDetails {
                     .children(action.map(|action| {
                         self.action_pill(index, action, row, detail, &key, theme, cx)
                     }));
-            return div().pb(px(6.)).child(title).child(meta).into_any_element();
+            return div().pb(dp(6.)).child(title).child(meta).into_any_element();
         }
         let title = detail
             .as_ref()
@@ -666,15 +667,15 @@ impl ThreadDetails {
             .id(("details-checks", index))
             .flex()
             .items_center()
-            .h(px(24.))
+            .h(dp(24.))
             .gap_1()
-            .px(px(7.))
-            .rounded(px(6.))
+            .px(dp(7.))
+            .rounded(dp(6.))
             .font_weight(FontWeight::MEDIUM)
             .cursor_pointer()
             .when(open, |button| button.bg(fill))
             .hover(move |style| style.bg(fill))
-            .child(icon(glyph, px(14.), tone))
+            .child(icon(glyph, dp(14.), tone))
             .children(checks_count(checks))
             .on_hover(cx.listener(|this, hovered: &bool, _, _| this.over_trigger = *hovered))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -687,10 +688,10 @@ impl ThreadDetails {
             .when(open, |anchor| {
                 anchor.child(
                     gpui_kit::deferred(
-                        div().absolute().top(px(28.)).left_0().child(
+                        div().absolute().top(dp(28.)).left_0().child(
                             popup(theme)
                                 .id("details-checks-popover")
-                                .w(px(320.))
+                                .w(dp(320.))
                                 .p_4()
                                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                     if !this.over_trigger {
@@ -701,7 +702,7 @@ impl ThreadDetails {
                                     div()
                                         .mb_2()
                                         .text_sm()
-                                        .line_height(px(20.))
+                                        .line_height(dp(20.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .child(label),
@@ -710,7 +711,7 @@ impl ThreadDetails {
                                     div()
                                         .mb_2()
                                         .text_xs()
-                                        .line_height(px(16.))
+                                        .line_height(dp(16.))
                                         .text_color(theme.muted_foreground)
                                         .child(logic::checks_summary(checks)),
                                 )
@@ -748,8 +749,8 @@ impl ThreadDetails {
                 .items_center()
                 .gap_2()
                 .text_xs()
-                .line_height(px(16.))
-                .child(icon(glyph, px(14.), tone))
+                .line_height(dp(16.))
+                .child(icon(glyph, dp(14.), tone))
                 .child(
                     div()
                         .id(("details-check", index))
@@ -785,7 +786,7 @@ impl ThreadDetails {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(px(256.))
+                    .max_h(dp(256.))
                     .overflow_y_scroll()
                     .children(list),
             )
@@ -902,15 +903,15 @@ impl ThreadDetails {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(20.))
+            .h(dp(20.))
             .gap_1()
-            .px(px(7.))
-            .rounded(px(6.))
+            .px(dp(7.))
+            .rounded(dp(6.))
             .bg(fill)
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink)
             .child(label)
-            .children(suffix.map(|name| icon(name, px(12.), ink)))
+            .children(suffix.map(|name| icon(name, dp(12.), ink)))
             .tip(hint)
             .map(|pill| {
                 if busy {
@@ -1131,15 +1132,15 @@ impl ThreadDetails {
         let muted = theme.muted_foreground;
         let open = link.clone();
         div()
-            .pb(px(6.))
+            .pb(dp(6.))
             .child(
                 rows::row(("details-issue", index), theme)
                     .h_auto()
-                    .min_h(px(32.))
+                    .min_h(dp(32.))
                     .items_start()
-                    .pt(px(7.))
+                    .pt(dp(7.))
                     .pb(px(1.))
-                    .child(icon(glyph, px(16.), tone).mt(px(1.)))
+                    .child(icon(glyph, dp(16.), tone).mt(px(1.)))
                     .child(
                         div()
                             .flex_1()
@@ -1156,15 +1157,15 @@ impl ThreadDetails {
                 div()
                     .flex()
                     .items_center()
-                    .h(px(20.))
-                    .gap(px(6.))
-                    .pl(px(36.))
-                    .pr(px(10.))
+                    .h(dp(20.))
+                    .gap(dp(6.))
+                    .pl(dp(36.))
+                    .pr(dp(10.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(muted)
                     .child(div().flex_none().child(text(link, "displayKey").to_owned()))
-                    .child(host_mark(text(link, "tracker"), px(12.), muted))
+                    .child(host_mark(text(link, "tracker"), dp(12.), muted))
                     .children(
                         detail
                             .and_then(|detail| detail["assignees"].as_array())
@@ -1174,8 +1175,8 @@ impl ThreadDetails {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(2.))
-                            .child(icon("message-square", px(12.), muted))
+                            .gap(dp(2.))
+                            .child(icon("message-square", dp(12.), muted))
                             .child(count.to_string())
                     })),
             )
@@ -1202,7 +1203,7 @@ fn watch_eye(
         .items_center()
         .justify_center()
         .size(px(size))
-        .rounded(if size < 32. { px(6.) } else { RADIUS })
+        .rounded(if size < 32. { dp(6.) } else { radius() })
         .cursor_pointer()
         .hover(move |style| style.bg(fill))
         .child(
@@ -1268,7 +1269,7 @@ impl gpui_kit::Render for PrTip {
                 .items_center()
                 .gap_2()
                 .min_w_0()
-                .child(icon(glyph, px(12.), tone))
+                .child(icon(glyph, dp(12.), tone))
                 .child(content)
         };
         let words = |words: String| div().min_w_0().truncate().child(words).into_any_element();
@@ -1312,19 +1313,19 @@ impl gpui_kit::Render for PrTip {
             );
         popup(theme)
             .font_family(crate::prefs::ui_font())
-            .max_w(px(320.))
-            .px(px(12.))
-            .py(px(12.))
+            .max_w(dp(320.))
+            .px(dp(12.))
+            .py(dp(12.))
             .flex()
             .flex_col()
             .gap_2()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(ink)
             .child(
                 div()
                     .flex()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .min_w_0()
                     .child(
                         div()
@@ -1345,8 +1346,8 @@ impl gpui_kit::Render for PrTip {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
-                    .pl(px(2.))
+                    .gap(dp(6.))
+                    .pl(dp(2.))
                     .child(line(glyph, tone, words(label.into())))
                     .child(line(
                         "git-branch",

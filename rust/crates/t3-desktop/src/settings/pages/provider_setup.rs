@@ -5,12 +5,13 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, px,
+    Styled, Window, div,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::config::ServerProvider;
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
@@ -163,7 +164,7 @@ fn setup_section(
                     .items_end()
                     .gap_2()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .child(
                         div()
                             .text_color(theme.muted_foreground)
@@ -339,7 +340,7 @@ fn setup_section(
         let fraction = (downloaded / total.unwrap_or(1.)).clamp(0., 1.) as f32;
         div()
             .w_full()
-            .h(px(4.))
+            .h(dp(4.))
             .rounded_full()
             .bg(theme.muted)
             .child(
@@ -362,17 +363,17 @@ fn setup_section(
                 .gap_2()
                 .w_full()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
-                .child(div().min_h(px(16.)).child(message))
-                .child(div().h(px(4.)).children(progress))
+                .child(div().min_h(dp(16.)).child(message))
+                .child(div().h(dp(4.)).children(progress))
                 .children(detail_message)
                 .child(
                     div()
                         .flex()
-                        .min_h(px(28.))
+                        .min_h(dp(28.))
                         .gap_2()
-                        .child(div().w(px(28.)).flex_none())
+                        .child(div().w(dp(28.)).flex_none())
                         .child(div().flex_1().min_w_0().children(action)),
                 ),
         );
@@ -394,7 +395,7 @@ fn setup_section(
                 .px_4()
                 .py_3()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .child(div().text_color(theme.destructive).child(error))
                 .when(query_error, |block| {
                     block.child(
@@ -533,7 +534,7 @@ fn authentication(
         .scratch
         .contains_key(&format!("provider-{id}-auth-pending"));
     let disabled = pending || query_error || discovering;
-    let mut controls = div().flex().flex_wrap().items_center().gap(px(6.));
+    let mut controls = div().flex().flex_wrap().items_center().gap(dp(6.));
     let url = auth["interaction"]["url"]
         .as_str()
         .or(auth["authorizationUrl"].as_str())
@@ -706,7 +707,7 @@ fn authentication(
                     div()
                         .pt_2()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.destructive)
                         .child(error)
                 })),

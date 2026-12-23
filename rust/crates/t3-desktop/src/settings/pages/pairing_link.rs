@@ -4,7 +4,7 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 
@@ -12,9 +12,10 @@ use super::connections::{SCOPES, held_scopes};
 use super::dialogs;
 use super::wizard;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::SettingsView;
 use crate::settings::widgets;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::icon;
 
 const LABEL: &str = "dialog-pairing-label";
@@ -144,14 +145,14 @@ pub fn checkbox(checked: bool, disabled: bool, theme: &Theme) -> AnyElement {
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(16.))
-        .rounded(px(4.))
+        .size(dp(16.))
+        .rounded(dp(4.))
         .border_1()
         .map(|mark| {
             if checked {
                 mark.bg(theme.primary)
                     .border_color(theme.primary)
-                    .child(icon("checkbox-check", px(12.), theme.primary_foreground))
+                    .child(icon("checkbox-check", dp(12.), theme.primary_foreground))
             } else {
                 mark.border_color(theme.input).bg(if dark {
                     widgets::fade(theme.input, 0.32)
@@ -167,7 +168,7 @@ pub fn checkbox(checked: bool, disabled: bool, theme: &Theme) -> AnyElement {
 fn xs_text(text: impl Into<SharedString>, color: gpui_kit::Hsla) -> gpui_kit::Div {
     div()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(color)
         .child(text.into())
 }
@@ -252,7 +253,7 @@ pub fn render(
                 .items_start()
                 .gap_3()
                 .px_3()
-                .py(px(10.))
+                .py(dp(10.))
                 .when(index > 0, |row| row.border_t_1().border_color(divider))
                 .when(!busy, |row| {
                     row.cursor_pointer()
@@ -263,7 +264,7 @@ pub fn render(
                             cx.notify();
                         }))
                 })
-                .child(div().mt(px(2.)).child(checkbox(checked, busy, theme)))
+                .child(div().mt(dp(2.)).child(checkbox(checked, busy, theme)))
                 .child(
                     div()
                         .flex()
@@ -275,7 +276,7 @@ pub fn render(
                         .child(
                             div()
                                 .text_xs()
-                                .line_height(px(16.5))
+                                .line_height(dp(16.5))
                                 .text_color(theme.muted_foreground)
                                 .child(description),
                         )
@@ -334,7 +335,7 @@ pub fn render(
             div()
                 .flex()
                 .flex_col()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.input)
                 .bg(widgets::fade(theme.muted, 0.25))
@@ -371,7 +372,7 @@ pub fn render(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .child(
                             xs_text(t("Client label (optional)"), theme.foreground)
                                 .font_weight(FontWeight::MEDIUM),

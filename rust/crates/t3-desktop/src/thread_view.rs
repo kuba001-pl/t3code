@@ -25,10 +25,11 @@ use crate::find::{Painting, ThreadFind, Within};
 use crate::i18n::t;
 use crate::prefs::chat_width;
 use crate::prefs::mono_font;
+use crate::prefs::{code_size, dp};
 use crate::sent_message::Sender;
 use crate::session::rewind::Target;
 use crate::session::{Selection, Session, ThreadModel};
-use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, TOPBAR_HEIGHT, Theme};
+use crate::theme::{TOPBAR_HEIGHT, Theme, radius, radius_2xl, radius_xl};
 use crate::timeline::{Row, is_live};
 use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
@@ -36,9 +37,13 @@ use crate::work_log::{self, row::Place};
 use crate::{ToggleRightPanel, ToggleSidebar, time};
 
 /// `text-sm leading-relaxed`.
-const BODY_LINE: gpui_kit::Pixels = px(22.75);
+fn body_line() -> gpui_kit::Pixels {
+    dp(22.75)
+}
 /// The chat column's side gutter at `sm` and up (`--workspace-gutter`, 3rem).
-const GUTTER: gpui_kit::Pixels = px(48.);
+fn gutter() -> gpui_kit::Pixels {
+    dp(48.)
+}
 
 pub struct ThreadView {
     session: Entity<Session>,
@@ -203,9 +208,9 @@ impl ThreadView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(28.))
-                .rounded(RADIUS)
-                .child(icon(name, px(16.), glyph))
+                .size(dp(28.))
+                .rounded(radius())
+                .child(icon(name, dp(16.), glyph))
         };
         div()
             .relative()
@@ -213,23 +218,23 @@ impl ThreadView {
             .flex_none()
             .items_center()
             .h(TOPBAR_HEIGHT)
-            .pl(px(20.))
-            .pr(px(20.))
+            .pl(dp(20.))
+            .pr(dp(20.))
             .text_sm()
             .font_weight(FontWeight::MEDIUM)
             .when(!self.sidebar_open, |header| {
-                header.pl(px(10.)).child(
+                header.pl(dp(10.)).child(
                     div()
                         .id("show-sidebar")
-                        .mr(px(10.))
+                        .mr(dp(10.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(28.))
-                        .rounded(px(6.))
+                        .size(dp(28.))
+                        .rounded(dp(6.))
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover))
-                        .child(icon("panel-left", px(16.), theme.muted_foreground))
+                        .child(icon("panel-left", dp(16.), theme.muted_foreground))
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(ToggleSidebar), cx);
                         }),
@@ -243,8 +248,8 @@ impl ThreadView {
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .pr(px(if self.right_panel_open { 40. } else { 96. }))
-                    .gap(px(12.))
+                    .pr(dp(if self.right_panel_open { 40. } else { 96. }))
+                    .gap(dp(12.))
                     .h_full()
                     .child(crumbs.clone())
                     .children(self.guest_indicator(cx)),
@@ -254,7 +259,7 @@ impl ThreadView {
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .right(px(13.))
+                    .right(dp(13.))
                     .flex()
                     .items_center()
                     .gap_1()
@@ -299,12 +304,12 @@ impl ThreadView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(28.))
-                                .rounded(RADIUS)
+                                .size(dp(28.))
+                                .rounded(radius())
                                 .when(self.terminal_open, |button| button.bg(hover))
                                 .child(icon(
                                     "panel-bottom",
-                                    px(16.),
+                                    dp(16.),
                                     if available {
                                         glyph
                                     } else {
@@ -356,13 +361,13 @@ impl ThreadView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(36.))
+                    .size(dp(36.))
                     .mb_3()
-                    .rounded(RADIUS_XL)
+                    .rounded(radius_xl())
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.card)
-                    .child(icon("message-square", px(16.), theme.foreground)),
+                    .child(icon("message-square", dp(16.), theme.foreground)),
             )
             .child(
                 div()
@@ -387,13 +392,13 @@ impl ThreadView {
         let foreground = theme.foreground;
         let copied = self.triage_copied.clone();
         let view = self.view.clone();
-        row.gap(px(6.))
+        row.gap(dp(6.))
             .child(
                 div()
                     .id("triage-machine")
                     .flex()
                     .min_w_0()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .text_color(theme.foreground)
                     .child(div().min_w_0().truncate().child(machine))
                     .children(version.map(|version| {
@@ -412,7 +417,7 @@ impl ThreadView {
                     .id("triage-command")
                     .flex()
                     .items_baseline()
-                    .gap(px(4.))
+                    .gap(dp(4.))
                     .cursor_pointer()
                     .text_color(theme.muted_foreground)
                     .hover(move |style| style.text_color(foreground).underline())
@@ -473,20 +478,20 @@ impl ThreadView {
             width if width > 0. => px(width),
             _ => viewport - sidebar,
         };
-        let lane = (column - GUTTER * 2.).min(chat_width());
+        let lane = (column - gutter() * 2.).min(chat_width());
         let heading_width = name.as_ref().map(|name| {
             f32::from(crate::ui::text_width(
                 &tr!("What should we build in {project}?", project = name),
-                px(30.),
+                dp(30.),
                 window,
             ))
         });
         let inline =
             viewport >= px(1024.) && heading_width.is_none_or(|width| width <= f32::from(lane));
         let headline_size = if viewport >= px(640.) {
-            px(30.)
+            dp(30.)
         } else {
-            px(24.)
+            dp(24.)
         };
         let is_scratch = project
             .zip(scratch_root)
@@ -495,7 +500,7 @@ impl ThreadView {
             .flex()
             .justify_center()
             .text_size(headline_size)
-            .line_height(px(36.))
+            .line_height(dp(36.))
             .text_color(theme.foreground);
         let triage = is_scratch && self.seen.triage;
         let headline = if triage {
@@ -520,7 +525,7 @@ impl ThreadView {
                         .w_full()
                         .text_center()
                         .text_base()
-                        .line_height(px(24.))
+                        .line_height(dp(24.))
                         .font_weight(FontWeight::MEDIUM)
                         .child(name)
                 }))
@@ -530,8 +535,8 @@ impl ThreadView {
                 .children(name.map(|name| {
                     div()
                         .flex()
-                        .child(div().ml(px(8.)).child("in"))
-                        .child(div().ml(px(8.)).font_weight(FontWeight::MEDIUM).child(name))
+                        .child(div().ml(dp(8.)).child("in"))
+                        .child(div().ml(dp(8.)).font_weight(FontWeight::MEDIUM).child(name))
                 }))
                 .child("?")
         };
@@ -539,12 +544,12 @@ impl ThreadView {
             let row = div()
                 .mt_2()
                 .flex()
-                .h(px(24.))
+                .h(dp(24.))
                 .w_full()
                 .items_center()
                 .justify_center()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM);
             if triage {
                 return self.triage_line(row, theme, cx);
@@ -577,11 +582,11 @@ impl ThreadView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .text_color(theme.muted_foreground)
-                    .child(icon("list-tree", px(16.), theme.muted_foreground))
+                    .child(icon("list-tree", dp(16.), theme.muted_foreground))
                     .child(
                         div()
                             .min_w_0()
@@ -595,7 +600,7 @@ impl ThreadView {
             div()
                 .flex()
                 .flex_col()
-                .pb(px(16.))
+                .pb(dp(16.))
                 .child(headline)
                 .children(subline)
                 .children(group),
@@ -605,7 +610,7 @@ impl ThreadView {
             move |bounds, window, cx| {
                 let width = f32::from(bounds.size.width);
                 let lane =
-                    |column: f32| (column - f32::from(GUTTER) * 2.).min(f32::from(chat_width()));
+                    |column: f32| (column - f32::from(gutter()) * 2.).min(f32::from(chat_width()));
                 let fits = |column: f32| heading_width.is_none_or(|w| w <= lane(column));
                 let before = measured.replace(width);
                 // A notify mid-draw is dropped; the next turn of the loop takes it.
@@ -630,7 +635,7 @@ impl ThreadView {
             .child(
                 div()
                     .relative()
-                    .mt(px(-80.))
+                    .mt(dp(-80.))
                     .child(probe)
                     .child(
                         div()
@@ -673,7 +678,7 @@ impl ThreadView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(RADIUS_2XL)
+                    .rounded(radius_2xl())
                     .border_2()
                     .border_dashed()
                     .border_color(theme.primary.opacity(0.6))
@@ -693,14 +698,14 @@ impl ThreadView {
                             .border_color(theme.primary.opacity(0.25))
                             .bg(theme.background.opacity(0.95))
                             .px_4()
-                            .py(px(10.))
+                            .py(dp(10.))
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .shadow_lg()
                             .map(crate::ui::css_blur)
-                            .child(icon("paperclip", px(16.), theme.primary))
+                            .child(icon("paperclip", dp(16.), theme.primary))
                             .child(t("Drop files to attach")),
                     ),
             )
@@ -809,21 +814,21 @@ fn no_projects_hero(session: &Entity<Session>, scratch: bool, theme: &Theme) -> 
         .flex_1()
         .items_center()
         .justify_center()
-        .p(px(48.))
+        .p(dp(48.))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .items_center()
                 .w_full()
-                .max_w(px(512.))
+                .max_w(dp(512.))
                 .px_8()
                 .py_12()
                 .text_center()
                 .child(
                     div()
                         .text_3xl()
-                        .line_height(px(36.))
+                        .line_height(dp(36.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .child(t("What should we work on?")),
@@ -832,7 +837,7 @@ fn no_projects_hero(session: &Entity<Session>, scratch: bool, theme: &Theme) -> 
                     div()
                         .mt_1()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(theme.muted_foreground)
                         .child(if scratch {
                             t("Add a project, or start without one.")
@@ -851,10 +856,10 @@ fn no_projects_hero(session: &Entity<Session>, scratch: bool, theme: &Theme) -> 
                                 .id("hero-add-project")
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
-                                .h(px(28.))
-                                .px(px(9.))
-                                .rounded(RADIUS)
+                                .gap(dp(6.))
+                                .h(dp(28.))
+                                .px(dp(9.))
+                                .rounded(radius())
                                 .border_1()
                                 .border_color(theme.primary)
                                 .bg(theme.primary)
@@ -863,7 +868,7 @@ fn no_projects_hero(session: &Entity<Session>, scratch: bool, theme: &Theme) -> 
                                 .font_weight(FontWeight::MEDIUM)
                                 .cursor_pointer()
                                 .hover(move |style| style.bg(hover))
-                                .child(icon("plus", px(16.), theme.primary_foreground))
+                                .child(icon("plus", dp(16.), theme.primary_foreground))
                                 .child(t("Add project"))
                                 .on_click(move |_, _, cx| {
                                     add_session.update(cx, |_, cx| {
@@ -959,7 +964,7 @@ impl Render for ThreadView {
                                     .child(
                                         div()
                                             .w_full()
-                                            .max_w(px(crate::thread_details::WIDTH))
+                                            .max_w(dp(crate::thread_details::WIDTH))
                                             .child(self.find.clone()),
                                     ),
                             )
@@ -1000,7 +1005,7 @@ pub fn content_lane(child: impl IntoElement) -> gpui_kit::Div {
         .flex()
         .w_full()
         .justify_center()
-        .px(GUTTER)
+        .px(gutter())
         .child(div().w_full().max_w(chat_width()).child(child))
 }
 
@@ -1090,7 +1095,7 @@ fn render_row(
                     .children(context_change(message, session, &theme, cx))
                     .child(content)
                     .into_any_element(),
-                px(if place.before { 4. } else { 16. }),
+                dp(if place.before { 4. } else { 16. }),
             )
         }
         Row::Assistant(item) => {
@@ -1104,7 +1109,7 @@ fn render_row(
                     .any(|row| matches!(row, Row::Assistant(_) | Row::Meta(_)));
             (
                 assistant_message(item_ref, text, terminal, session, &theme, cx),
-                px(if terminal { 16. } else { 8. }),
+                dp(if terminal { 16. } else { 8. }),
             )
         }
         Row::Working { started_at } => {
@@ -1127,17 +1132,17 @@ fn render_row(
                         div()
                             .flex()
                             .items_center()
-                            .h(px(24.))
+                            .h(dp(24.))
                             .px_1()
                             .text_sm()
                             .text_color(theme.muted_foreground)
                             .child(label),
                     )
                     .into_any_element(),
-                px(6.),
+                dp(6.),
             )
         }
-        Row::Fold { .. } => (fold.unwrap_or_else(|| div().into_any_element()), px(6.)),
+        Row::Fold { .. } => (fold.unwrap_or_else(|| div().into_any_element()), dp(6.)),
         Row::Event(item) => {
             let divider = event_divider(&detail.rows[*item].item, session, &theme, cx);
             (
@@ -1151,7 +1156,7 @@ fn render_row(
                 ),
             )
         }
-        Row::Plan { .. } => (plan.unwrap_or_else(|| div().into_any_element()), px(16.)),
+        Row::Plan { .. } => (plan.unwrap_or_else(|| div().into_any_element()), dp(16.)),
         Row::Entry { .. }
         | Row::Group { .. }
         | Row::Live { .. }
@@ -1174,13 +1179,13 @@ fn render_row(
         Row::Approval(item) => (
             crate::approval::Card::of(&detail.rows[*item].item, detail, session)
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
-            px(16.),
+            dp(16.),
         ),
         Row::Meta(item) => (
             crate::message_footer::assistant(&detail.rows[*item].item, session, &theme, cx)
                 .mx_1()
                 .into_any_element(),
-            px(16.),
+            dp(16.),
         ),
         Row::Interrupted(item) => {
             let item = &detail.rows[*item].item;
@@ -1199,7 +1204,7 @@ fn render_row(
                     theme.foreground.opacity(0.8),
                     &theme,
                 ),
-                px(16.),
+                dp(16.),
             )
         }
     };
@@ -1228,7 +1233,7 @@ fn render_row(
         .flatten();
     let lane = match origin {
         Some(origin) => content_lane(div().pt_2().child(origin).child(content)),
-        None => content_lane(content).when(ix == 0, |lane| lane.pt(px(24.))),
+        None => content_lane(content).when(ix == 0, |lane| lane.pt(dp(24.))),
     };
     div()
         .child(lane.pb(bottom))
@@ -1324,7 +1329,7 @@ fn origin_divider(
     let session = session.clone();
     let detail = div()
         .min_w_0()
-        .max_w(px(320.))
+        .max_w(dp(320.))
         .truncate()
         .opacity(0.7)
         .child(format!("·\u{a0}{detail}"));
@@ -1360,12 +1365,12 @@ fn divider_pill(
         .flex()
         .min_w_0()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .px_2()
         .py_1()
         .rounded_full()
         .when_some(open, |pill, (action, open)| {
-            pill.px(px(10.))
+            pill.px(dp(10.))
                 .border_1()
                 .border_color(theme.border.opacity(0.7))
                 .bg(theme.background)
@@ -1379,9 +1384,9 @@ fn divider_pill(
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .font_weight(FontWeight::MEDIUM)
-                .children(glyph.map(|glyph| icon(glyph, px(12.), theme.muted_foreground)))
+                .children(glyph.map(|glyph| icon(glyph, dp(12.), theme.muted_foreground)))
                 .child(label),
         )
 }
@@ -1395,8 +1400,8 @@ fn system_divider(label: impl IntoElement, theme: &Theme) -> gpui_kit::Div {
         .items_center()
         .gap_2()
         .py_2()
-        .text_size(px(11.))
-        .line_height(px(16.))
+        .text_size(dp(11.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .child(rule())
         .child(label)
@@ -1471,8 +1476,8 @@ fn event_divider(
             .flex()
             .min_w_0()
             .items_center()
-            .gap(px(6.))
-            .child(crate::ui::driver_icon(driver, px(12.), theme))
+            .gap(dp(6.))
+            .child(crate::ui::driver_icon(driver, dp(12.), theme))
             .child(
                 div()
                     .truncate()
@@ -1503,12 +1508,12 @@ fn event_divider(
         fields.get("toProviderInstanceId")?.as_str()?,
         fields.get("toModel").and_then(Value::as_str),
     );
-    let arrow = (!from.is_empty()).then(|| icon("arrow-right", px(12.), theme.muted_foreground));
+    let arrow = (!from.is_empty()).then(|| icon("arrow-right", dp(12.), theme.muted_foreground));
     let detail = div()
         .flex()
         .min_w_0()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .opacity(0.7)
         .children(from)
         .children(arrow)
@@ -1547,8 +1552,8 @@ fn moved_divider(
             .flex()
             .min_w_0()
             .items_center()
-            .gap(px(6.))
-            .child(icon(machine.icon(), px(12.), theme.muted_foreground))
+            .gap(dp(6.))
+            .child(icon(machine.icon(), dp(12.), theme.muted_foreground))
             .child(
                 div()
                     .truncate()
@@ -1565,11 +1570,11 @@ fn moved_divider(
         .flex()
         .min_w_0()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .opacity(0.7)
         .child(from.map_or_else(|| div().child(t("from another machine")), endpoint))
         .when(arrives, |line| {
-            line.child(icon("arrow-right", px(12.), theme.muted_foreground))
+            line.child(icon("arrow-right", dp(12.), theme.muted_foreground))
                 .child(endpoint(to))
         });
     let id = SharedString::from(format!("moved-{}", item.base.id));
@@ -1614,7 +1619,7 @@ fn compaction_divider(item: &TurnItem, theme: &Theme) -> gpui_kit::Div {
         .gap_3()
         .py_1()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(ink)
         .child(rule())
         .child(
@@ -1622,10 +1627,10 @@ fn compaction_divider(item: &TurnItem, theme: &Theme) -> gpui_kit::Div {
                 .flex()
                 .min_w_0()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .child(icon(
                     if failed { "circle-alert" } else { "minimize-2" },
-                    px(12.),
+                    dp(12.),
                     ink,
                 ))
                 .child(div().flex_none().child(match &counts {
@@ -1633,7 +1638,7 @@ fn compaction_divider(item: &TurnItem, theme: &Theme) -> gpui_kit::Div {
                     _ => label.to_owned(),
                 }))
                 .when_some(counts.filter(|_| !failed), |line, (_, after)| {
-                    line.child(icon("arrow-right", px(12.), ink))
+                    line.child(icon("arrow-right", dp(12.), ink))
                         .child(tr!("{used} tokens", used = after))
                 })
                 .children(
@@ -1732,7 +1737,7 @@ fn status_line(
             .pb_2()
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child(icon(glyph, px(14.), theme.muted_foreground))
+            .child(icon(glyph, dp(14.), theme.muted_foreground))
             .child(div().min_w_0().truncate().child(label))
             .child("·")
             .child(back),
@@ -1934,18 +1939,18 @@ fn user_message(
                             .absolute()
                             .right(gpui_kit::relative(1.))
                             .top(gpui_kit::relative(0.5))
-                            .mt(px(-12.))
+                            .mt(dp(-12.))
                             .mr_2()
                             .child(footer.flex_none())
                     }))
                     .max_w(gpui_kit::relative(0.8))
-                    .rounded(RADIUS_2XL)
-                    .when(above || place.after, |bubble| bubble.rounded_tr(px(6.)))
-                    .when(place.before, |bubble| bubble.rounded_br(px(6.)))
+                    .rounded(radius_2xl())
+                    .when(above || place.after, |bubble| bubble.rounded_tr(dp(6.)))
+                    .when(place.before, |bubble| bubble.rounded_br(dp(6.)))
                     .bg(surface)
                     .p_3()
                     .text_sm()
-                    .line_height(BODY_LINE)
+                    .line_height(body_line())
                     .text_color(theme.foreground)
                     .when(inside, |bubble| bubble.child(attached.inline(theme)))
                     .children(record.map(|record| {
@@ -1970,7 +1975,7 @@ fn user_message(
 /// `.chat-markdown blockquote`: `border-inline-start: 2px solid color-mix(currentcolor 35%)` and
 /// `color: inherit` (the kit's quotes are muted).
 pub fn blockquote_style(theme: &Theme) -> StyleRefinement {
-    let ink = theme.foreground.opacity(0.9);
+    let ink = reading_ink(theme);
     StyleRefinement::default()
         .border_color(ink.opacity(0.35))
         .text_color(ink)
@@ -2020,7 +2025,7 @@ pub fn dress(
     view.style(chat_markdown_style(theme))
         .inline_code_style(inline_code_style(theme))
         .blockquote_style(blockquote_style(theme))
-        .when(first_heading, |view| view.mt(px(-HEADING_TOP)))
+        .when(first_heading, |view| view.mt(dp(-HEADING_TOP)))
         // Hides the tables' outer 12px, so their rules end with the text column.
         .overflow_x_hidden()
 }
@@ -2034,8 +2039,8 @@ pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
     let mut table = StyleRefinement::default()
         .bg(gpui_kit::transparent_black())
         .w_auto()
-        .ml(px(-12.))
-        .mr(px(-12.));
+        .ml(dp(-12.))
+        .mr(dp(-12.));
     table.border_widths.top = Some(px(0.).into());
     // Every body row has a rule, the last one included (`tbody td { border-bottom }`).
     table.border_widths.bottom = Some(px(1.).into());
@@ -2048,21 +2053,21 @@ pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
         .py(px(1.35))
         .bg(gpui_kit::transparent_black())
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.foreground.opacity(0.9));
+        .text_color(reading_ink(theme));
     // No column rules: the web draws only row rules.
     // The kit sets tables a step smaller than the body; the web keeps them at 14px.
     let table_cell = StyleRefinement::default()
         // `vertical-align: top`.
         .justify_start()
-        .py(px(7.2))
-        .text_size(px(14.))
+        .py(dp(7.2))
+        .text_size(dp(14.))
         .border_color(gpui_kit::transparent_black());
     let code_block = StyleRefinement::default()
         .bg(theme.code_background)
-        .px(px(14.4))
-        .py(px(12.8))
-        .text_size(px(13.))
-        .line_height(px(17.875))
+        .px(dp(14.4))
+        .py(dp(12.8))
+        .text_size(code_size())
+        .line_height(code_size() * 1.375)
         .font_family(mono_font());
     let heading_color = theme.foreground;
     let muted = theme.muted_foreground;
@@ -2087,18 +2092,25 @@ pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
                 _ => 14.,
             };
             StyleRefinement::default()
-                .text_size(px(size))
+                .text_size(dp(size))
                 .line_height(gpui_kit::relative(1.3))
-                .pt(px(HEADING_TOP))
-                .pb(px(PARAGRAPH_GAP))
+                .pt(dp(HEADING_TOP))
+                .pb(dp(PARAGRAPH_GAP))
                 .text_color(if level >= 6 { muted } else { heading_color })
         })
         .with_code_block(code_block)
-        .with_list_style(StyleRefinement::default().text_color(theme.foreground.opacity(0.9)))
+        .with_list_style(StyleRefinement::default().text_color(reading_ink(theme)))
         .with_table(table)
         .with_table_head(table_head)
         .with_table_cell(table_cell)
         .with_dark(theme.is_dark())
+}
+
+/// `text-foreground/[calc(90%+var(--appearance-contrast-boost)/10)]`.
+fn reading_ink(theme: &Theme) -> gpui_kit::Hsla {
+    theme
+        .foreground
+        .opacity(0.9 + crate::prefs::contrast_boost() / 10.)
 }
 
 /// `color-mix(in srgb, var(--contrast-border) 60%, transparent)`; the text view draws its row
@@ -2110,10 +2122,10 @@ pub fn table_rule(theme: &Theme) -> gpui_kit::Hsla {
 pub fn inline_code_style(theme: &Theme) -> StyleRefinement {
     StyleRefinement::default()
         .bg(theme.foreground.opacity(0.1))
-        .rounded(px(4.))
-        .px(px(4.165))
+        .rounded(dp(4.))
+        .px(dp(4.165))
         .py(px(1.19))
-        .text_size(px(11.9))
+        .text_size(dp(11.9))
         .font_family(mono_font())
 }
 
@@ -2128,15 +2140,15 @@ fn assistant_message(
     div()
         .group(crate::message_footer::GROUP)
         .px_1()
-        .py(px(2.))
+        .py(dp(2.))
         .text_sm()
-        .line_height(BODY_LINE)
-        .text_color(theme.foreground.opacity(0.9))
+        .line_height(body_line())
+        .text_color(reading_ink(theme))
         .children(markdown)
         .when(terminal, |message| {
             message.child(
                 crate::message_footer::assistant(item, session, theme, cx)
-                    .mt(px(6.))
+                    .mt(dp(6.))
                     .opacity(0.)
                     .group_hover(crate::message_footer::GROUP, |style| style.opacity(1.)),
             )
@@ -2155,19 +2167,19 @@ fn work_line(
     div()
         .flex()
         .items_center()
-        .gap(px(6.))
-        .min_h(px(24.))
-        .py(px(2.))
-        .px(px(2.))
+        .gap(dp(6.))
+        .min_h(dp(24.))
+        .py(dp(2.))
+        .px(dp(2.))
         .text_sm()
-        .line_height(BODY_LINE)
+        .line_height(body_line())
         .child(
             div()
                 .flex()
                 .flex_none()
-                .w(px(24.))
+                .w(dp(24.))
                 .justify_center()
-                .child(icon(icon_name, px(16.), theme.icon_muted)),
+                .child(icon(icon_name, dp(16.), theme.icon_muted)),
         )
         .child(
             div()
@@ -2216,7 +2228,7 @@ fn fold_row(
         .items_center()
         .pt_1()
         .pb_2()
-        .pr(px(2.))
+        .pr(dp(2.))
         .border_b_1()
         .border_color(theme.border.opacity(0.6))
         .child(
@@ -2227,10 +2239,10 @@ fn fold_row(
                 .items_center()
                 .gap_1()
                 .px_1()
-                .h(BODY_LINE)
-                .rounded(px(6.))
+                .h(body_line())
+                .rounded(dp(6.))
                 .text_sm()
-                .line_height(BODY_LINE)
+                .line_height(body_line())
                 .text_color(theme.muted_foreground)
                 .cursor_pointer()
                 .hover(move |style| style.text_color(foreground))
@@ -2238,7 +2250,7 @@ fn fold_row(
                 .focus_visible(move |style| style.shadow(vec![ring]))
                 .child(label.to_owned())
                 .child(
-                    icon(chevron, px(14.), theme.muted_foreground)
+                    icon(chevron, dp(14.), theme.muted_foreground)
                         .group_hover(group, move |style| style.text_color(foreground)),
                 )
                 .on_click(move |_, _, cx| {

@@ -4,7 +4,7 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    StatefulInteractiveElement, Styled, Window, deferred, div,
 };
 use serde_json::{Map, Value, json};
 
@@ -12,6 +12,7 @@ use super::dialogs::{self, put, text};
 use super::source_control::status_mark;
 use super::source_control_hosts::{Piece, flow};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
@@ -207,7 +208,7 @@ fn row(
                         .child(status_mark(
                             crate::ui::host_mark(
                                 str_of(tracker, "tracker"),
-                                px(18.),
+                                dp(18.),
                                 widgets::fade(theme.foreground, 0.8),
                             ),
                             usable.then_some(crate::device_setup::success()),
@@ -216,7 +217,7 @@ fn row(
                         .child(
                             div()
                                 .text_sm()
-                                .line_height(px(20.))
+                                .line_height(dp(20.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
                                 .child(str_of(tracker, "displayName").to_owned()),
@@ -240,16 +241,16 @@ fn row(
                                         0.08
                                     }),
                                 )
-                                .h(px(16.))
+                                .h(dp(16.))
                                 .px_1()
-                                .text_size(px(10.)),
+                                .text_size(dp(10.)),
                             )
                         }),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .line_height(px(18.))
+                        .line_height(dp(18.))
                         .text_color(widgets::fade(theme.muted_foreground, 0.8))
                         .child(summary(tracker, bindings)),
                 ),
@@ -312,15 +313,15 @@ fn details(
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(28.))
-            .rounded(crate::theme::RADIUS)
+            .size(dp(28.))
+            .rounded(crate::theme::radius())
             .cursor_pointer()
             .hover(move |style| style.bg(widgets::fade(destructive, 0.1)))
             .tip(tr!(
                 "Disconnect {tracker}",
                 tracker = str_of(&tracker, "displayName")
             ))
-            .child(icon("x", px(14.), destructive))
+            .child(icon("x", dp(14.), destructive))
             .on_click(
                 cx.listener(move |view, _, _, cx| submit(view, &id, &tracker, None, false, cx)),
             )
@@ -336,7 +337,7 @@ fn details(
             .control(
                 div()
                     .flex()
-                    .w(px(224.))
+                    .w(dp(224.))
                     .items_center()
                     .gap_2()
                     .child(secret)
@@ -430,7 +431,7 @@ fn credential_rows(
                 cx,
             );
             Row::new(str_of(field, "label").to_owned())
-                .control(div().w(px(224.)).child(input))
+                .control(div().w(dp(224.)).child(input))
                 .render(theme)
         })
         .collect()
@@ -549,7 +550,7 @@ fn add_account(
                 &text(view, &format!("{form}-error")),
                 theme,
             ))
-            .control(div().flex().w(px(224.)).child(secret))
+            .control(div().flex().w(dp(224.)).child(secret))
             .render(theme),
     );
     rows
@@ -667,11 +668,11 @@ fn scope_picker(
         });
         let rows: Vec<_> = rows.collect();
         deferred(
-            div().absolute().top(px(32.)).right_0().child(
+            div().absolute().top(dp(32.)).right_0().child(
                 crate::menu::surface(theme)
                     .id(SharedString::from(format!("{id}-popup")))
-                    .min_w(px(224.))
-                    .max_h(px(320.))
+                    .min_w(dp(224.))
+                    .max_h(dp(320.))
                     .overflow_y_scroll()
                     .on_mouse_down_out(cx.listener(|view, _, _, cx| {
                         view.open_menu = None;

@@ -14,10 +14,11 @@ use super::rows::{self, action, heading};
 use super::{Request, ThreadDetails};
 use crate::bridge;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Selection;
 use crate::settings::pages::scheduled_tasks::schedule_line;
 use crate::settings::widgets::{nested_scroll, switch};
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::toast::{Kind, Toast};
 use crate::ui::{Tipped, icon};
 
@@ -183,30 +184,30 @@ impl ThreadDetails {
                 let group = gpui_kit::SharedString::from(format!("details-server-{index}"));
                 let row = rows::row(("details-server", index), theme)
                     .h_auto()
-                    .py(px(7.))
-                    .child(icon("globe", px(16.), theme.muted_foreground))
+                    .py(dp(7.))
+                    .child(icon("globe", dp(16.), theme.muted_foreground))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(2.))
-                            .line_height(px(16.))
+                            .gap(dp(2.))
+                            .line_height(dp(16.))
                             .when(pid.is_some(), Styled::pr_6)
                             .child(
                                 div()
                                     .truncate()
                                     .text_sm()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .text_color(theme.foreground.opacity(0.85))
                                     .child(format!("localhost:{port}")),
                             )
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(11.))
-                                    .line_height(px(16.))
+                                    .text_size(dp(11.))
+                                    .line_height(dp(16.))
                                     .font_weight(FontWeight::NORMAL)
                                     .text_color(theme.muted_foreground)
                                     .child(about),
@@ -228,10 +229,10 @@ impl ThreadDetails {
                 let stop = pid.map(|pid| {
                     let ink = theme.destructive;
                     let glyph = if stopping {
-                        icon("loader-circle", px(12.), ink).into_any_element()
+                        icon("loader-circle", dp(12.), ink).into_any_element()
                     } else {
                         div()
-                            .size(px(9.))
+                            .size(dp(9.))
                             .rounded(px(1.5))
                             .bg(ink)
                             .into_any_element()
@@ -303,7 +304,7 @@ impl ThreadDetails {
         let ink = theme.muted_foreground;
         let manage = action(
             "details-automations-manage",
-            icon("settings-2", px(14.), ink),
+            icon("settings-2", dp(14.), ink),
             true,
             theme,
         )
@@ -326,7 +327,7 @@ impl ThreadDetails {
                 let enabled = !busy && !running;
                 let button = action(
                     ("details-automation-run", index),
-                    icon("play", px(14.), theme.foreground.opacity(0.8)),
+                    icon("play", dp(14.), theme.foreground.opacity(0.8)),
                     enabled,
                     theme,
                 )
@@ -345,7 +346,7 @@ impl ThreadDetails {
             });
             let edit = action(
                 ("details-automation-edit", index),
-                icon("pencil", px(14.), theme.foreground.opacity(0.8)),
+                icon("pencil", dp(14.), theme.foreground.opacity(0.8)),
                 true,
                 theme,
             )
@@ -357,21 +358,21 @@ impl ThreadDetails {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(10.))
-                .px(px(10.))
-                .py(px(6.))
-                .rounded(RADIUS)
+                .gap(dp(10.))
+                .px(dp(10.))
+                .py(dp(6.))
+                .rounded(radius())
                 .child(
                     div()
                         .relative()
                         .flex_none()
-                        .child(icon("calendar-clock", px(16.), ink))
+                        .child(icon("calendar-clock", dp(16.), ink))
                         .child(
                             div()
                                 .absolute()
-                                .top(px(-4.))
-                                .right(px(-4.))
-                                .size(px(6.))
+                                .top(dp(-4.))
+                                .right(dp(-4.))
+                                .size(dp(6.))
                                 .rounded_full()
                                 .bg(dot),
                         ),
@@ -385,7 +386,7 @@ impl ThreadDetails {
                             div()
                                 .truncate()
                                 .text_sm()
-                                .line_height(px(20.))
+                                .line_height(dp(20.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground.opacity(0.8))
                                 .child(title.clone()),
@@ -393,8 +394,8 @@ impl ThreadDetails {
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(11.))
-                                .line_height(px(16.))
+                                .text_size(dp(11.))
+                                .line_height(dp(16.))
                                 .text_color(ink)
                                 .child(schedule.clone()),
                         )
@@ -424,7 +425,7 @@ impl ThreadDetails {
                 .id("details-automations")
                 .flex()
                 .flex_col()
-                .max_h(px(216.))
+                .max_h(dp(216.))
                 .children(list),
             &self.automations_scroll,
         );
@@ -438,10 +439,10 @@ impl ThreadDetails {
                 .child(rows)
                 .children(failure.map(|error| {
                     div()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .text_size(px(11.))
-                        .line_height(px(16.))
+                        .px(dp(10.))
+                        .py(dp(6.))
+                        .text_size(dp(11.))
+                        .line_height(dp(16.))
                         .text_color(theme.destructive)
                         .child(tr!("Could not load automations: {}", _ = error))
                 }))

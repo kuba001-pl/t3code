@@ -38,10 +38,11 @@ use crate::device_float::CardSpan;
 use crate::i18n::t;
 use crate::menu;
 use crate::pr_detail::PrRef;
+use crate::prefs::{dp, scaled};
 use crate::session::{Page, Selection, Session};
 use crate::settings::store::ClientSettings;
 use crate::subagents::Intent;
-use crate::theme::{RADIUS_2XL, Theme};
+use crate::theme::{Theme, radius_2xl};
 use crate::ui::{Tipped, icon, popup, theme};
 
 use git::Runner;
@@ -268,7 +269,7 @@ impl ThreadDetails {
     /// The canvas has room for the card next to the narrowest chat.
     fn beside_chat(&self) -> bool {
         let width = f32::from(self.container.get().size.width);
-        width - WIDTH - GAP - CLEARANCE - LANE_PADDING >= MIN_CHAT
+        width - scaled(WIDTH + GAP + CLEARANCE + LANE_PADDING) >= MIN_CHAT
     }
 
     /// `resolveThreadDetailsCardLayout`: the card's height beside the chat, if it fits there.
@@ -278,14 +279,15 @@ impl ThreadDetails {
         }
         let size = self.container.get().size;
         let (width, height) = (f32::from(size.width), f32::from(size.height));
-        let left = width - WIDTH - GAP;
+        let (card, gap) = (scaled(WIDTH), scaled(GAP));
+        let left = width - card - gap;
         let bottom = match self.obstacle {
-            Some((start, end, top)) if end > left - GAP && start < left + WIDTH + GAP => {
+            Some((start, end, top)) if end > left - gap && start < left + card + gap => {
                 height.min(top)
             }
             _ => height,
         };
-        let room = bottom - GAP * 2. - self.above;
+        let room = bottom - gap * 2. - self.above;
         (room >= 160.).then_some(room)
     }
 
@@ -352,13 +354,14 @@ impl ThreadDetails {
             return;
         }
         let size = self.container.get().size;
-        let left = f32::from(size.width) - WIDTH - GAP;
+        let (card, gap) = (scaled(WIDTH), scaled(GAP));
+        let left = f32::from(size.width) - card - gap;
         let span = CardSpan {
             left,
-            right: left + WIDTH,
-            bottom: GAP
+            right: left + card,
+            bottom: gap
                 + self.above
-                + self.heights.get()[0].min(f32::from(size.height) - GAP * 2. - self.above),
+                + self.heights.get()[0].min(f32::from(size.height) - gap * 2. - self.above),
         };
         let placed = (self.beside_chat() && self.selection(cx).is_some())
             .then(|| (span, self.inline_height().is_some() && self.is_open(cx)));
@@ -443,7 +446,7 @@ impl ThreadDetails {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         gpui_kit::deferred(
-            div().absolute().top(px(36.)).left_0().right_0().child(
+            div().absolute().top(dp(36.)).left_0().right_0().child(
                 menu::surface(theme)
                     .id("details-menu")
                     .when(self.menu != Some(Menu::Repositories), Styled::w_full)
@@ -493,7 +496,7 @@ impl ThreadDetails {
             if group != Some(block.group()) || block.group().is_none() || section.is_none() {
                 sections.extend(section.take());
                 let first = !any;
-                section = Some(div().flex().flex_col().px_2().pt_2().pb(px(10.)).when(
+                section = Some(div().flex().flex_col().px_2().pt_2().pb(dp(10.)).when(
                     !first,
                     |section| {
                         section
@@ -513,7 +516,7 @@ impl ThreadDetails {
             content = content.child(
                 div().p_2().child(
                     rows::row("details-choose", theme)
-                        .child(icon("sliders-horizontal", px(16.), theme.muted_foreground))
+                        .child(icon("sliders-horizontal", dp(16.), theme.muted_foreground))
                         .child(rows::label(t("Choose what to show")))
                         .on_click(
                             cx.listener(|this, event: &gpui_kit::ClickEvent, window, cx| {
@@ -573,9 +576,9 @@ impl ThreadDetails {
                 }))
             })
             .occlude()
-            .w(px(WIDTH))
+            .w(dp(WIDTH))
             .max_h(px(room))
-            .rounded(RADIUS_2XL)
+            .rounded(radius_2xl())
             .flex()
             .flex_col()
             .group("thread-details")
@@ -713,14 +716,14 @@ impl ThreadDetails {
         let ink = theme.muted_foreground;
         let content = |row: gpui_kit::Stateful<gpui_kit::Div>| {
             row.child(
-                icon(machine, px(18.), ink).mx(px(-1.)), // `-mx-px size-4.5`
+                icon(machine, dp(18.), ink).mx(px(-1.)), // `-mx-px size-4.5`
             )
             .child(rows::label(label.clone()))
             .child(
                 div()
                     .id("details-workspace")
                     .flex_none()
-                    .child(icon(workspace, px(16.), ink))
+                    .child(icon(workspace, dp(16.), ink))
                     .tip(hint.clone()),
             )
         };
@@ -755,10 +758,10 @@ impl ThreadDetails {
             .when(open, |anchor| {
                 // `gap-1.5` around a `size-3` glyph; only radio rows pull it out (`-mx-0.5`).
                 let content = |glyph: &'static str, pull: f32, label: gpui_kit::SharedString| {
-                    let glyph = icon(glyph, px(12.), theme.foreground).mx(px(-pull));
+                    let glyph = icon(glyph, dp(12.), theme.foreground).mx(px(-pull));
                     let label = div().flex_1().min_w_0().child(menu::Name(label));
                     let row = div().flex().flex_1().min_w_0().items_center();
-                    row.gap(px(6.)).child(glyph).child(label)
+                    row.gap(dp(6.)).child(glyph).child(label)
                 };
                 let leave_submenu = |this: &mut Self, hovered: &bool, cx: &mut Context<Self>| {
                     if *hovered && this.submenus.open.is_some() {
@@ -881,7 +884,7 @@ impl ThreadDetails {
         let open = self.menu == Some(Menu::Editors);
         let enabled = choice.can_open() && folder.is_some();
         let primary = rows::primary("details-open-in", theme)
-            .child(crate::editors::mark(choice.preferred, px(16.), theme))
+            .child(crate::editors::mark(choice.preferred, dp(16.), theme))
             .child(rows::label(label.clone()))
             .when(!enabled, |row| row.opacity(0.64).cursor_default())
             .when(enabled && !open, |row| row.tip(label))
@@ -920,7 +923,7 @@ impl ThreadDetails {
             return None;
         }
         let selector = selector.map(|(label, open)| {
-            let glyph = icon("git-branch", px(16.), theme.muted_foreground);
+            let glyph = icon("git-branch", dp(16.), theme.muted_foreground);
             let toolbar = self.toolbar.clone();
             div()
                 .relative()
@@ -957,7 +960,7 @@ impl ThreadDetails {
                         gpui_kit::deferred(
                             div()
                                 .absolute()
-                                .top(px(36.))
+                                .top(dp(36.))
                                 .left_0()
                                 .occlude()
                                 .child(picker),
@@ -1088,11 +1091,11 @@ impl Render for ThreadDetails {
             _ => None,
         };
         let top = if inline.is_some() {
-            GAP + self.above
+            scaled(GAP) + self.above
         } else {
-            8.
+            scaled(8.)
         };
-        root.child(div().absolute().top(px(top)).right(px(GAP)).child(card))
+        root.child(div().absolute().top(px(top)).right(dp(GAP)).child(card))
             .children(menu)
     }
 }

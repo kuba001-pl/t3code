@@ -52,6 +52,7 @@ use serde_json::Value;
 use super::widgets::{self, Row};
 use super::{Page, SettingsView, store};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::Tipped as _;
 
@@ -60,7 +61,7 @@ pub fn unavailable(message: &str, rows: Vec<AnyElement>, theme: &Theme) -> AnyEl
     div()
         .flex()
         .flex_col()
-        .py(px(6.))
+        .py(dp(6.))
         .bg(widgets::fade(theme.muted, 0.2))
         .child(
             div()
@@ -70,12 +71,12 @@ pub fn unavailable(message: &str, rows: Vec<AnyElement>, theme: &Theme) -> AnyEl
                 .px_4()
                 .py_2()
                 .text_xs()
-                .line_height(px(19.5))
+                .line_height(dp(19.5))
                 .text_color(theme.muted_foreground)
                 .child(
                     div()
-                        .mt(px(2.))
-                        .child(crate::ui::icon("info", px(14.), theme.warning)),
+                        .mt(dp(2.))
+                        .child(crate::ui::icon("info", dp(14.), theme.warning)),
                 )
                 .child(message.to_owned()),
         )
@@ -249,7 +250,7 @@ pub fn render(
 fn unported(page: Page, theme: &Theme) -> AnyElement {
     div()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.muted_foreground)
         .child(format!(
             "{} is not available in this client yet.",
@@ -299,7 +300,7 @@ fn swatch_row(swatches: &[gpui_kit::Hsla]) -> impl IntoElement {
     div().flex().flex_none().items_center().gap_1().children(
         swatches
             .iter()
-            .map(|color| div().size(px(8.)).rounded_full().bg(*color)),
+            .map(|color| div().size(dp(8.)).rounded_full().bg(*color)),
     )
 }
 
@@ -481,7 +482,7 @@ impl SettingsView {
         gpui_kit::component::input::Input::new(&input)
             .appearance(false)
             .px_0()
-            .h(px(26.))
+            .h(dp(26.))
             .text_sm()
             .into_any_element()
     }
@@ -525,11 +526,11 @@ impl SettingsView {
                     .id(SharedString::from(format!("{id}-advanced")))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .min_h(px(40.))
+                    .gap(dp(6.))
+                    .min_h(dp(40.))
                     .px_4()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(muted)
                     .cursor_pointer()
@@ -541,7 +542,7 @@ impl SettingsView {
                         } else {
                             "chevron-right"
                         },
-                        px(14.),
+                        dp(14.),
                         muted,
                     ))
                     .child(t("Advanced")),
@@ -587,7 +588,7 @@ impl SettingsView {
         });
         let source = self.value_source(id, key, theme, cx);
         let marks = (reset.is_some() || source.is_some()).then(|| {
-            let marks = div().flex().gap(px(6.));
+            let marks = div().flex().gap(dp(6.));
             marks.children(reset).children(source).into_any_element()
         });
         super::lock::Saved { marks, locked }
@@ -724,12 +725,12 @@ impl SettingsView {
             Some(swatch_row(&swatches).into_any_element())
         } else {
             picked_icon.map(|name| {
-                crate::ui::icon(name, px(14.), theme.muted_foreground).into_any_element()
+                crate::ui::icon(name, dp(14.), theme.muted_foreground).into_any_element()
             })
         };
         let placeholder = picked.is_some_and(|choice| choice.disabled);
         let trigger = widgets::select_trigger(menu_id.clone(), lead, label, width, theme)
-            .when(tall, |trigger| trigger.h(px(32.)).pl(px(11.)).pr(px(7.)))
+            .when(tall, |trigger| trigger.h(dp(32.)).pl(dp(11.)).pr(dp(7.)))
             .when(placeholder, |trigger| {
                 trigger.text_color(theme.muted_foreground)
             })
@@ -784,31 +785,31 @@ impl SettingsView {
                             .id(SharedString::from(format!("{id}-option-{index}")))
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
-                            .min_w(px(256.))
+                            .gap(dp(2.))
+                            .min_w(dp(256.))
                             .px_2()
-                            .py(px(6.))
-                            .rounded(px(6.))
+                            .py(dp(6.))
+                            .rounded(dp(6.))
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
+                                    .gap(dp(6.))
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
                                     .children(choice.icon.map(|name| {
-                                        crate::ui::icon(name, px(14.), theme.muted_foreground)
+                                        crate::ui::icon(name, dp(14.), theme.muted_foreground)
                                     }))
                                     .child(choice.label.clone()),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .text_color(theme.muted_foreground)
                                     .child(description),
                             )
@@ -817,7 +818,7 @@ impl SettingsView {
                             SharedString::from(format!("{id}-option-{index}")),
                             lead.or_else(|| {
                                 choice.icon.map(|name| {
-                                    crate::ui::icon(name, px(14.), theme.muted_foreground)
+                                    crate::ui::icon(name, dp(14.), theme.muted_foreground)
                                         .into_any_element()
                                 })
                             }),
@@ -851,7 +852,7 @@ impl SettingsView {
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                 .children(rows);
             // Above the trigger where there is no room below it.
-            let trigger = gpui_kit::size(px(width), px(if tall { 32. } else { 28. }));
+            let trigger = gpui_kit::size(px(width), dp(if tall { 32. } else { 28. }));
             let trigger = gpui_kit::Bounds::new(gpui_kit::Point::default(), trigger);
             // `align="end"` in a settings row, else `align="start"`.
             let (anchor, corner) = match tall {
@@ -864,8 +865,8 @@ impl SettingsView {
                         .position_mode(gpui_kit::AnchoredPositionMode::Local)
                         .anchor(anchor)
                         .attach(trigger, corner)
-                        .offset(gpui_kit::point(px(0.), px(4.)))
-                        .snap_to_window_with_margin(px(4.))
+                        .offset(gpui_kit::point(px(0.), dp(4.)))
+                        .snap_to_window_with_margin(dp(4.))
                         .child(list),
                 ),
             )
@@ -953,7 +954,7 @@ impl SettingsView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .w(px(34.))
+                .w(dp(34.))
                 .h_full()
                 .when(disabled, |button| button.opacity(0.64))
                 .when(!disabled, |button| {
@@ -961,7 +962,7 @@ impl SettingsView {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| commit(this, next, cx)))
                 })
-                .child(crate::ui::icon(name, px(16.), theme.foreground))
+                .child(crate::ui::icon(name, dp(16.), theme.foreground))
         };
         let minus = button("minus", "minus", (value - step).max(min), value <= min);
         let plus = button("plus", "plus", value + step, false);
@@ -969,9 +970,9 @@ impl SettingsView {
             .flex()
             .flex_none()
             .items_center()
-            .w(px(128.))
-            .h(px(28.))
-            .rounded(px(8.))
+            .w(dp(128.))
+            .h(dp(28.))
+            .rounded(dp(8.))
             .border_1()
             .border_color(theme.input)
             .bg(widgets::field_bg(&theme))

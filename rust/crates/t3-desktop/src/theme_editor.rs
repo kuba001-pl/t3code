@@ -19,10 +19,11 @@ use gpui_kit::{
 use serde_json::Value;
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::settings::widgets::{fade, field, focus_ring, ghost_button, shadow_xs, switch};
 use crate::settings::{hex_to_hsv, hsv_to_hex};
-use crate::theme::{Appearance, RADIUS, RADIUS_XL, Theme};
+use crate::theme::{Appearance, Theme, radius, radius_xl};
 use crate::theme_palette::{self as palette, Colors};
 use crate::ui::{ButtonKind, Tipped, icon_button, popup, theme};
 
@@ -458,7 +459,8 @@ impl ThemeEditor {
         if self.shown.as_ref() == Some(&next) {
             return;
         }
-        let shown = Theme::from_roles(&next.1, next.0);
+        let shown = Theme::from_roles(&next.1, next.0)
+            .settled(crate::prefs::contrast(), crate::prefs::glass());
         let syntax = self
             .editing
             .as_ref()
@@ -848,13 +850,13 @@ impl ThemeEditor {
         let picker = open.then(|| self.picker_panel(label, theme, cx));
         div()
             .flex()
-            .min_h(px(44.))
+            .min_h(dp(44.))
             .min_w_0()
             .items_center()
             .gap_2()
-            .rounded(RADIUS)
+            .rounded(radius())
             .px_2()
-            .py(px(6.))
+            .py(dp(6.))
             .when(selected, |row| {
                 row.bg(theme.accent.opacity(0.6))
                     .shadow(vec![gpui_kit::BoxShadow {
@@ -888,7 +890,7 @@ impl ThemeEditor {
                     .child(
                         div()
                             .id(SharedString::from(format!("theme-swatch-{role}")))
-                            .size(px(24.))
+                            .size(dp(24.))
                             .rounded_full()
                             .border_1()
                             .border_color(theme.foreground.opacity(0.3))
@@ -905,7 +907,7 @@ impl ThemeEditor {
                 field(theme, Some(112.))
                     .font_family(mono_font())
                     .text_xs()
-                    .px(px(9.))
+                    .px(dp(9.))
                     .when(focused, |field| focus_ring(field, theme))
                     .when(invalid, |field| {
                         field.border_color(theme.destructive.opacity(0.64))
@@ -915,7 +917,7 @@ impl ThemeEditor {
                             Input::new(&input)
                                 .appearance(false)
                                 .px_0()
-                                .h(px(26.))
+                                .h(dp(26.))
                                 .text_xs(),
                         ),
                     ),
@@ -959,8 +961,8 @@ impl ThemeEditor {
         };
         let plane = div()
             .relative()
-            .h(px(144.))
-            .rounded(RADIUS)
+            .h(dp(144.))
+            .rounded(radius())
             .bg(hue_color)
             .cursor_crosshair()
             .child(measure(&self.plane))
@@ -968,7 +970,7 @@ impl ThemeEditor {
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(RADIUS)
+                    .rounded(radius())
                     .bg(linear_gradient(
                         90.,
                         linear_color_stop(gpui_kit::white(), 0.),
@@ -979,7 +981,7 @@ impl ThemeEditor {
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(RADIUS)
+                    .rounded(radius())
                     .bg(linear_gradient(
                         0.,
                         linear_color_stop(gpui_kit::black(), 0.),
@@ -990,8 +992,8 @@ impl ThemeEditor {
                 thumb(12.)
                     .left(gpui_kit::relative(saturation))
                     .top(gpui_kit::relative(1. - value))
-                    .ml(px(-6.))
-                    .mt(px(-6.)),
+                    .ml(dp(-6.))
+                    .mt(dp(-6.)),
             )
             .on_mouse_down(
                 MouseButton::Left,
@@ -1008,14 +1010,14 @@ impl ThemeEditor {
             .relative()
             .flex()
             .items_center()
-            .h(px(24.))
+            .h(dp(24.))
             .cursor_pointer()
             .child(measure(&self.hue))
             .child(
                 div()
                     .flex()
                     .w_full()
-                    .h(px(10.))
+                    .h(dp(10.))
                     .rounded_full()
                     .overflow_hidden()
                     .children(stops.windows(2).enumerate().map(|(index, pair)| {
@@ -1034,7 +1036,7 @@ impl ThemeEditor {
             .child(
                 thumb(16.)
                     .left(gpui_kit::relative(hue / 360.))
-                    .ml(px(-8.))
+                    .ml(dp(-8.))
                     .bg(hue_color),
             )
             .on_mouse_down(
@@ -1055,8 +1057,8 @@ impl ThemeEditor {
                 .child(
                     div()
                         .px_1()
-                        .text_size(px(10.))
-                        .line_height(px(15.))
+                        .text_size(dp(10.))
+                        .line_height(dp(15.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
                         .child(name),
@@ -1066,28 +1068,28 @@ impl ThemeEditor {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .h(px(34.))
+                        .h(dp(34.))
                         .px_2()
-                        .rounded(RADIUS)
+                        .rounded(radius())
                         .border_1()
                         .border_color(theme.input)
                         .bg(theme.background)
                         .when(dot, |field| {
-                            field.child(div().flex_none().size(px(14.)).rounded_full().bg(current))
+                            field.child(div().flex_none().size(dp(14.)).rounded_full().bg(current))
                         })
                         .child(
                             div().flex_1().min_w_0().font_family(mono_font()).child(
                                 Input::new(input)
                                     .appearance(false)
                                     .px_0()
-                                    .h(px(32.))
+                                    .h(dp(32.))
                                     .text_xs(),
                             ),
                         ),
                 )
         };
         let panel = popup(theme)
-            .w(px(288.))
+            .w(dp(288.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 // A drag that began inside may end outside.
@@ -1112,14 +1114,14 @@ impl ThemeEditor {
                                 div()
                                     .truncate()
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(label),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
-                                    .line_height(px(16.5))
+                                    .text_size(dp(11.))
+                                    .line_height(dp(16.5))
                                     .text_color(theme.muted_foreground)
                                     .child(t("Choose a color")),
                             ),
@@ -1127,7 +1129,7 @@ impl ThemeEditor {
                     .child(
                         div()
                             .flex_none()
-                            .size(px(28.))
+                            .size(dp(28.))
                             .rounded_full()
                             .shadow(shadow_xs(theme))
                             .bg(current),
@@ -1150,10 +1152,10 @@ impl ThemeEditor {
                     ),
             );
         deferred(
-            div().absolute().top(px(34.)).right_0().size_0().child(
+            div().absolute().top(dp(34.)).right_0().size_0().child(
                 gpui_kit::anchored()
                     .anchor(gpui_kit::Anchor::TopRight)
-                    .snap_to_window_with_margin(px(8.))
+                    .snap_to_window_with_margin(dp(8.))
                     .child(panel),
             ),
         )
@@ -1260,17 +1262,17 @@ impl ThemeEditor {
                         div()
                             .w_full()
                             .overflow_hidden()
-                            .rounded(RADIUS)
+                            .rounded(radius())
                             .border_1()
                             .border_color(theme.input)
                             .bg(theme.code_background)
                             .font_family(mono_font())
                             .child(
-                                div().text_xs().line_height(px(20.)).child(
+                                div().text_xs().line_height(dp(20.)).child(
                                     Textarea::new(&self.css)
                                         .appearance(false)
-                                        .h(px(208.))
-                                        .p(px(4.))
+                                        .h(dp(208.))
+                                        .p(dp(4.))
                                         .text_xs(),
                                 ),
                             )
@@ -1442,9 +1444,9 @@ impl ThemeEditor {
                 .id(label)
                 .flex()
                 .items_center()
-                .h(px(24.))
-                .px(px(10.))
-                .rounded(px(6.))
+                .h(dp(24.))
+                .px(dp(10.))
+                .rounded(dp(6.))
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if on {
@@ -1474,9 +1476,9 @@ impl ThemeEditor {
         let segments = div().flex().child(
             div()
                 .flex()
-                .gap(px(2.))
-                .p(px(2.))
-                .rounded(RADIUS)
+                .gap(dp(2.))
+                .p(dp(2.))
+                .rounded(radius())
                 .bg(theme.input.opacity(0.4))
                 .child(appearance_button(Appearance::Light, t("Light"), cx))
                 .child(appearance_button(Appearance::Dark, t("Dark"), cx)),
@@ -1489,7 +1491,7 @@ impl ThemeEditor {
                     block.child(
                         div()
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_color(theme.muted_foreground)
                             .child(t("Two colors, rest derived")),
                     )
@@ -1506,7 +1508,7 @@ impl ThemeEditor {
                                 Input::new(&self.filter)
                                     .appearance(false)
                                     .px_0()
-                                    .h(px(26.))
+                                    .h(dp(26.))
                                     .text_sm(),
                             ),
                         ),
@@ -1542,7 +1544,7 @@ impl ThemeEditor {
                     .gap_3()
                     .py_3()
                     .pl_3()
-                    .pr(px(6.))
+                    .pr(dp(6.))
                     .child(row(
                         title(t("Theme name")).into_any_element(),
                         field(theme, None)
@@ -1552,7 +1554,7 @@ impl ThemeEditor {
                                     Input::new(&self.name)
                                         .appearance(false)
                                         .px_0()
-                                        .h(px(26.))
+                                        .h(dp(26.))
                                         .text_sm(),
                                 ),
                             )
@@ -1605,7 +1607,7 @@ impl ThemeEditor {
             .child(
                 ghost_button("theme-cancel", None, Some(t("Cancel").into()), 28., theme)
                     .text_sm()
-                    .px(px(10.))
+                    .px(dp(10.))
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
             )
             .child(
@@ -1733,7 +1735,7 @@ impl Render for ThemeEditor {
             })
             .flex()
             .flex_col()
-            .rounded(RADIUS_XL)
+            .rounded(radius_xl())
             .border_1()
             .border_color(border)
             // `dialog-glass`.
@@ -1804,7 +1806,7 @@ impl Render for ThemeEditor {
                         .absolute()
                         .bottom_0()
                         .right_0()
-                        .size(px(20.))
+                        .size(dp(20.))
                         .cursor(CursorStyle::ResizeUpLeftDownRight)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1828,7 +1830,7 @@ impl Render for ThemeEditor {
                                     // `M7 1 1 7M7 4.5 4.5 7` in a 10px box, 4px from the corner.
                                     let at = |x: f32, y: f32| {
                                         bounds.origin
-                                            + gpui_kit::point(px(6. + x * 1.25), px(6. + y * 1.25))
+                                            + gpui_kit::point(dp(6. + x * 1.25), dp(6. + y * 1.25))
                                     };
                                     for (from, to) in [((7., 1.), (1., 7.)), ((7., 4.5), (4.5, 7.))]
                                     {

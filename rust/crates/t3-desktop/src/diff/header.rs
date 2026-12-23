@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use super::{Choice, DiffPanel, GitKind, Menu, Resolved};
 use crate::bridge;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon, popup};
@@ -67,11 +68,11 @@ fn xs_button(
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(6.))
-        .h(px(24.))
+        .gap(dp(6.))
+        .h(dp(24.))
         .min_w_0()
-        .px(px(8.))
-        .rounded(px(8.))
+        .px(dp(8.))
+        .rounded(dp(8.))
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
@@ -85,7 +86,7 @@ fn xs_button(
         .when(open, |button| button.bg(hover).text_color(theme.foreground))
         .hover(move |style| style.bg(hover))
         .child(div().min_w_0().truncate().child(label))
-        .child(icon("chevron-down", px(14.), fg).opacity(0.7).mx(px(-2.)))
+        .child(icon("chevron-down", dp(14.), fg).opacity(0.7).mx(dp(-2.)))
 }
 
 /// `Toggle variant="ghost" size="sm"` or `Button size="icon-sm" variant="ghost"`: 28px, a 14px icon.
@@ -110,7 +111,7 @@ fn ghost_button(
 /// `RefreshIcon`: spins (`animate-spin`, 1s linear) only while a refresh is in flight, so an
 /// idle panel schedules no frames.
 fn refresh_button(refreshing: bool, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let glyph = icon("refresh-cw", px(14.), theme.muted_foreground);
+    let glyph = icon("refresh-cw", dp(14.), theme.muted_foreground);
     let hover = theme.accent;
     div()
         .id("diff-refresh")
@@ -118,8 +119,8 @@ fn refresh_button(refreshing: bool, theme: &Theme) -> gpui_kit::Stateful<gpui_ki
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(28.))
-        .rounded(px(8.))
+        .size(dp(28.))
+        .rounded(dp(8.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .map(|button| {
@@ -153,12 +154,12 @@ fn tool_colored(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(28.))
-        .rounded(px(8.))
+        .size(dp(28.))
+        .rounded(dp(8.))
         .cursor_pointer()
         .when(pressed, |button| button.bg(pressed_bg(theme)))
         .hover(move |style| style.bg(hover))
-        .child(icon(glyph, px(14.), color))
+        .child(icon(glyph, dp(14.), color))
 }
 
 /// `MenuRadioItem`: 28px, `px-2`, text-sm; the checked row tinted.
@@ -174,11 +175,11 @@ fn radio_item(
         .flex()
         .items_center()
         .gap_2()
-        .h(px(28.))
+        .h(dp(28.))
         .px_2()
-        .rounded(px(4.))
+        .rounded(dp(4.))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.foreground)
         .cursor_pointer()
         .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
@@ -190,7 +191,7 @@ fn disabled_item(text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
     div()
         .flex()
         .items_center()
-        .min_h(px(28.))
+        .min_h(dp(28.))
         .px_2()
         .py_1()
         .text_sm()
@@ -539,7 +540,7 @@ fn scope_menu(
         let open = panel.menu == Some(menu);
         radio_item(id, false, open || highlight(row), theme)
             .child(div().flex_1().child(label))
-            .child(icon("chevron-right", px(16.), theme.muted_foreground).opacity(0.8))
+            .child(icon("chevron-right", dp(16.), theme.muted_foreground).opacity(0.8))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered && this.menu != Some(menu) {
                     this.menu = Some(menu);
@@ -553,7 +554,7 @@ fn scope_menu(
     };
     let mut menu = popup(theme)
         .id("diff-scope-menu")
-        .min_w(px(160.))
+        .min_w(dp(160.))
         .p_1()
         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
             if !this.over_trigger {
@@ -619,7 +620,7 @@ fn scope_menu(
             Some(
                 popup(theme)
                     .id("diff-turns")
-                    .min_w(px(160.))
+                    .min_w(dp(160.))
                     .p_1()
                     .children(rows)
                     .into_any_element(),
@@ -698,8 +699,8 @@ fn scope_menu(
             Some(
                 popup(theme)
                     .id("diff-commits")
-                    .w(px(384.))
-                    .max_h(px(320.))
+                    .w(dp(384.))
+                    .max_h(dp(320.))
                     .p_1()
                     .overflow_y_scroll()
                     .children(rows)
@@ -730,8 +731,8 @@ fn scope_menu(
             div()
                 .absolute()
                 .top(px(top))
-                .when(!right, |anchor| anchor.right(px(156.)))
-                .when(right, |anchor| anchor.left(px(156.)))
+                .when(!right, |anchor| anchor.right(dp(156.)))
+                .when(right, |anchor| anchor.left(dp(156.)))
                 .child(submenu)
         }))
         .into_any_element()
@@ -770,9 +771,9 @@ fn base_picker(
                 .id("base-automatic")
                 .flex()
                 .items_center()
-                .h(px(28.))
+                .h(dp(28.))
                 .px_2()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .text_sm()
                 .cursor_pointer()
                 .when(selected.is_none(), |row| row.bg(theme.accent))
@@ -811,7 +812,7 @@ fn base_picker(
                 .id(("remote-only", index))
                 .flex()
                 .justify_end()
-                .child(icon("check", px(12.), theme.muted_foreground))
+                .child(icon("check", dp(12.), theme.muted_foreground))
                 .tip(t("Remote only"))
                 .into_any_element()
         } else {
@@ -822,15 +823,15 @@ fn base_picker(
                 .id(("base", index))
                 .flex()
                 .items_center()
-                .h(px(28.))
+                .h(dp(28.))
                 .px_2()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .text_sm()
                 .cursor_pointer()
                 .when(is_selected, |row| row.bg(theme.accent))
                 .hover(move |style| style.bg(hover))
                 .child(div().flex_1().min_w_0().truncate().pr_2().child(label))
-                .child(div().w(px(32.)).flex().justify_end().child(trailing))
+                .child(div().w(dp(32.)).flex().justify_end().child(trailing))
                 .on_click(cx.listener(move |this, _, _, cx| this.select_base(value.clone(), cx)))
                 .into_any_element(),
         );
@@ -838,7 +839,7 @@ fn base_picker(
     let empty = rows.is_empty() && panel.refs.loaded;
     popup(theme)
         .id("diff-base-picker")
-        .w(px(288.))
+        .w(dp(288.))
         .flex()
         .flex_col()
         .text_sm()
@@ -856,24 +857,24 @@ fn base_picker(
             }
         }))
         .child(
-            div().flex_none().px_3().pt(px(8.)).child(
+            div().flex_none().px_3().pt(dp(8.)).child(
                 div()
                     .relative()
                     .top(px(-1.))
-                    .pb(px(6.))
+                    .pb(dp(6.))
                     .border_b_1()
                     .border_color(underline)
-                    .child(div().absolute().top(px(6.)).left_0().child(icon(
+                    .child(div().absolute().top(dp(6.)).left_0().child(icon(
                         "search",
-                        px(16.),
+                        dp(16.),
                         theme.muted_foreground.opacity(0.55),
                     )))
                     .child(
-                        div().h(px(26.)).pl(px(20.)).text_sm().child(
+                        div().h(dp(26.)).pl(dp(20.)).text_sm().child(
                             Input::new(&panel.ref_query)
                                 .appearance(false)
                                 .px_0()
-                                .h(px(26.)),
+                                .h(dp(26.)),
                         ),
                     ),
             ),
@@ -887,13 +888,13 @@ fn base_picker(
                 .border_b_1()
                 .border_color(theme.border.opacity(0.7))
                 .pl_3()
-                .pr(px(26.))
+                .pr(dp(26.))
                 .pt_2()
-                .pb(px(6.))
-                .text_size(px(10.))
+                .pb(dp(6.))
+                .text_size(dp(10.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
-                .child(div().w(px(16.)))
+                .child(div().w(dp(16.)))
                 .child(div().flex_1().child("BRANCH"))
                 .child("REMOTE"),
         )
@@ -902,7 +903,7 @@ fn base_picker(
                 .id("base-list")
                 .flex()
                 .flex_col()
-                .max_h(px(256.))
+                .max_h(dp(256.))
                 .overflow_y_scroll()
                 .p_1()
                 .children(rows)
@@ -996,7 +997,7 @@ pub fn render(
                 deferred(
                     div()
                         .absolute()
-                        .top(px(28.))
+                        .top(dp(28.))
                         .left_0()
                         .track_focus(&panel.menu_focus)
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -1070,7 +1071,7 @@ pub fn render(
                                 menu == Some(Menu::Base),
                                 theme,
                             )
-                            .max_w(px(192.))
+                            .max_w(dp(192.))
                             .on_hover(track)
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
@@ -1085,7 +1086,7 @@ pub fn render(
                             )),
                         )
                         .children((menu == Some(Menu::Base)).then(|| {
-                            deferred(div().absolute().top(px(28.)).left_0().child(base_picker(
+                            deferred(div().absolute().top(dp(28.)).left_0().child(base_picker(
                                 panel,
                                 &head,
                                 selected_base.as_deref(),
@@ -1119,15 +1120,15 @@ pub fn render(
             .flex()
             .items_center()
             .justify_center()
-            .h(px(24.))
-            .w(px(32.))
-            .rounded(px(6.))
+            .h(dp(24.))
+            .w(dp(32.))
+            .rounded(dp(6.))
             .cursor_pointer()
             .when(active, |seg| seg.bg(segmented_active(theme)))
             .when(!active, |seg| seg.hover(move |style| style.bg(seg_hover)))
             .child(icon(
                 glyph,
-                px(14.),
+                dp(14.),
                 if active {
                     theme.muted_foreground
                 } else {
@@ -1145,7 +1146,7 @@ pub fn render(
                 .gap_1()
                 .mr_1()
                 .font_family(mono_font())
-                .text_size(px(11.))
+                .text_size(dp(11.))
                 .child(
                     div()
                         .text_color(view::addition_foreground(theme))
@@ -1194,9 +1195,9 @@ pub fn render(
             div()
                 .flex()
                 .flex_none()
-                .gap(px(2.))
-                .p(px(2.))
-                .rounded(px(10.))
+                .gap(dp(2.))
+                .p(dp(2.))
+                .rounded(dp(10.))
                 .bg(segmented_track(theme))
                 .child(
                     segment("diff-stacked", "rows-3", !split, t("Stacked diff view"))
@@ -1256,12 +1257,12 @@ pub fn render(
         .gap_2()
         .map(|row| {
             if pr_mode {
-                row.h(px(40.))
+                row.h(dp(40.))
                     .px_4()
                     .border_b_1()
                     .border_color(theme.border.opacity(0.6))
             } else {
-                row.h(px(28.)).mb_3().px_2()
+                row.h(dp(28.)).mb_3().px_2()
             }
         })
         .child(left)

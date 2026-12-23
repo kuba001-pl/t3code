@@ -282,6 +282,29 @@ pub fn day_clock(iso: &str) -> String {
     }
 }
 
+/// `formatChatTimestampTooltip`: "16:49, 3rd January 2026" in English, and the language's own long
+/// date in the others.
+pub fn full(iso: &str) -> String {
+    let Some(at) = parse_iso(iso) else {
+        return String::new();
+    };
+    let date = civil_from_days((at + local_offset()).div_euclid(86_400));
+    let time = clock(iso);
+    if crate::i18n::language() != "en" {
+        return tr!("{time}, {date}", time, date = crate::i18n::long_date(date));
+    }
+    let (year, month, day) = date;
+    let suffix = match (day % 10, day % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    let month = crate::i18n::month_name(month);
+    format!("{time}, {day}{suffix} {month} {year}")
+}
+
 /// `formatUpcomingTimestamp`: the time alone today, "tomorrow at 16:49", then "12/25 16:49".
 pub fn upcoming(iso: &str) -> String {
     let Some(at) = parse_iso(iso) else {

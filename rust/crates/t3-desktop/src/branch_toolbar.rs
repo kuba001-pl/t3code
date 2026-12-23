@@ -26,9 +26,10 @@ use crate::bridge::{self, Pump};
 use crate::composer::Composer;
 use crate::i18n::t;
 use crate::permissions::{Closed, PermissionsMenu};
+use crate::prefs::dp;
 use crate::session::picks::Workspace;
 use crate::session::{Selection, Session};
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::{icon, middle_truncate, popup, theme};
 
 /// `VCS_REF_LIST_LIMIT`.
@@ -1149,10 +1150,10 @@ impl BranchToolbar {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(6.))
-            .h(px(24.))
-            .px(px(7.))
-            .rounded(RADIUS)
+            .gap(dp(6.))
+            .h(dp(24.))
+            .px(dp(7.))
+            .rounded(radius())
             .border_1()
             .border_color(gpui_kit::transparent_black())
             .cursor_pointer()
@@ -1160,14 +1161,14 @@ impl BranchToolbar {
             .text_color(color)
             .when(open, |control| control.bg(hover))
             .hover(move |style| style.bg(hover))
-            .child(icon(icon_name, px(12.), color))
+            .child(icon(icon_name, dp(12.), color))
             // `ComposerContextLabel`: at most 240px; the branch's `MiddleTruncate`.
             .when(!compact, |control| {
                 control.child(
                     div()
                         .flex()
                         .min_w_0()
-                        .max_w(px(240.))
+                        .max_w(dp(240.))
                         .child(middle_truncate(label)),
                 )
             })
@@ -1189,7 +1190,7 @@ impl BranchToolbar {
             let card = popup(theme)
                 .id("branch-badge-list")
                 .font_family(crate::prefs::ui_font())
-                .w(px(320.))
+                .w(dp(320.))
                 .px_1()
                 .py_1()
                 .text_xs()
@@ -1209,7 +1210,7 @@ impl BranchToolbar {
                     deferred(
                         gpui_kit::anchored()
                             .anchor(gpui_kit::Anchor::BottomCenter)
-                            .snap_to_window_with_margin(px(5.))
+                            .snap_to_window_with_margin(dp(5.))
                             .child(card),
                     )
                     .with_priority(3),
@@ -1220,21 +1221,21 @@ impl BranchToolbar {
             .relative()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .h(px(24.))
-            .px(px(7.))
-            .rounded(RADIUS)
+            .gap(dp(6.))
+            .h(dp(24.))
+            .px(dp(7.))
+            .rounded(radius())
             .border_1()
             .border_color(gpui_kit::transparent_black())
             .cursor_pointer()
             .text_xs()
             .text_color(tone)
             .hover(move |style| style.bg(hover))
-            .child(icon(glyph, px(12.), tone))
+            .child(icon(glyph, dp(12.), tone))
             .child(
                 div()
                     .min_w_0()
-                    .when(kind == Badge::PullRequest, |text| text.max_w(px(64.)))
+                    .when(kind == Badge::PullRequest, |text| text.max_w(dp(64.)))
                     .truncate()
                     .child(text),
             )
@@ -1361,7 +1362,7 @@ impl BranchToolbar {
         Some(
             control
                 .min_w_0()
-                .max_w(px(112.))
+                .max_w(dp(112.))
                 .on_click(cx.listener(move |this, _, _, cx| this.open_list(id.clone(), cx)))
                 .into_any_element(),
         )
@@ -1430,10 +1431,10 @@ impl BranchToolbar {
                 .id(("workspace-option", index))
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .h(px(29.))
+                .gap(dp(6.))
+                .h(dp(29.))
                 .px_2()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .cursor_pointer()
                 .text_sm()
                 .text_color(theme.foreground)
@@ -1448,7 +1449,7 @@ impl BranchToolbar {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_new_worktree(index == 1, cx);
                 }))
-                .child(icon(icon_name, px(12.), theme.muted_foreground))
+                .child(icon(icon_name, dp(12.), theme.muted_foreground))
                 .child(label)
         };
         popup(theme)
@@ -1467,9 +1468,9 @@ impl BranchToolbar {
             .child(
                 div()
                     .px_2()
-                    .py(px(6.))
+                    .py(dp(6.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
                     .child(t("Workspace")),
@@ -1507,13 +1508,13 @@ impl BranchToolbar {
                         // The row's label column, less the badge and its gap.
                         let room = px(width - 36.)
                             - badge.map_or(px(0.), |badge| {
-                                crate::ui::text_width(badge, px(10.), window) + px(8.)
+                                crate::ui::text_width(badge, dp(10.), window) + dp(8.)
                             });
                         (
                             div().whitespace_nowrap().child(crate::ui::fit_middle(
                                 &entry.name,
                                 room,
-                                px(14.),
+                                dp(14.),
                                 window,
                             )),
                             badge,
@@ -1539,9 +1540,9 @@ impl BranchToolbar {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .h(px(28.))
+                    .h(dp(28.))
                     .px_2()
-                    .rounded(px(4.))
+                    .rounded(dp(4.))
                     .map(|row| {
                         if blocked || denied {
                             row.opacity(0.64)
@@ -1564,8 +1565,8 @@ impl BranchToolbar {
                     .children(badge.map(|badge| {
                         div()
                             .flex_none()
-                            .text_size(px(10.))
-                            .line_height(px(14.))
+                            .text_size(dp(10.))
+                            .line_height(dp(14.))
                             .text_color(theme.muted_foreground.opacity(0.45))
                             .child(badge)
                     }))
@@ -1601,7 +1602,7 @@ impl BranchToolbar {
         popup(theme)
             .id("ref-picker")
             .w(px(width))
-            .max_h(px(368.))
+            .max_h(dp(368.))
             .flex()
             .flex_col()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -1614,25 +1615,25 @@ impl BranchToolbar {
                 }
             }))
             .child(
-                div().flex_none().px_3().pt(px(10.)).child(
+                div().flex_none().px_3().pt(dp(10.)).child(
                     // `-translate-y-px`: drawn 1px up without moving the list.
                     div()
                         .relative()
                         .top(px(-1.))
-                        .pb(px(6.))
+                        .pb(dp(6.))
                         .border_b_1()
                         .border_color(underline)
-                        .child(div().absolute().top(px(6.)).left_0().child(icon(
+                        .child(div().absolute().top(dp(6.)).left_0().child(icon(
                             "search",
-                            px(16.),
+                            dp(16.),
                             theme.muted_foreground.opacity(0.55),
                         )))
                         .child(
-                            div().flex().items_center().h(px(26.)).child(
+                            div().flex().items_center().h(dp(26.)).child(
                                 Input::new(&self.search)
                                     .appearance(false)
                                     .xsmall()
-                                    .pl(px(20.))
+                                    .pl(dp(20.))
                                     .pr_0()
                                     .text_sm(),
                             ),
@@ -1670,7 +1671,7 @@ impl BranchToolbar {
             .child(
                 div()
                     .id("ref-list")
-                    .max_h(px(216.))
+                    .max_h(dp(216.))
                     .overflow_y_scroll()
                     .track_scroll(&self.list_scroll)
                     .on_scroll(cx.listener(|this, _, _, cx| {
@@ -1678,17 +1679,13 @@ impl BranchToolbar {
                         cx.notify();
                     }))
                     .pl_1()
-                    .pr(px(6.))
+                    .pr(dp(6.))
                     .py_2()
                     .flex()
                     .flex_col()
                     .children(rows),
             )
-            .child(crate::ui::scroll_fades(
-                &self.list_scroll,
-                24.,
-                theme.popover,
-            ))
+            .child(crate::ui::scroll_fades(&self.list_scroll, 24., theme.glass))
             .into_any_element()
     }
 
@@ -1723,10 +1720,10 @@ impl BranchToolbar {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
-                    .child(icon("refresh-cw", px(12.), theme.muted_foreground))
+                    .child(icon("refresh-cw", dp(12.), theme.muted_foreground))
                     .child(t("Start from remote")),
             )
             .child(
@@ -1734,13 +1731,13 @@ impl BranchToolbar {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .w(px(26.))
-                    .h(px(16.))
-                    .p(px(2.))
+                    .w(dp(26.))
+                    .h(dp(16.))
+                    .p(dp(2.))
                     .rounded_full()
                     .bg(track)
                     .when(checked, Styled::justify_end)
-                    .child(div().size(px(12.)).rounded_full().bg(thumb)),
+                    .child(div().size(dp(12.)).rounded_full().bg(thumb)),
             )
             .into_any_element()
     }
@@ -1781,7 +1778,7 @@ fn pr_line(
         .id(("badge-pr", index))
         .px_1()
         .py_1()
-        .rounded(px(4.))
+        .rounded(dp(4.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .child(row)
@@ -1848,7 +1845,7 @@ impl Render for BranchToolbar {
             None => t("Local checkout").to_owned(),
         };
         // `ComposerContextLabel` caps it at 240px; `MiddleTruncate` keeps the last segment.
-        let branch_label = crate::ui::fit_middle(&self.trigger_label(), px(240.), px(12.), window);
+        let branch_label = crate::ui::fit_middle(&self.trigger_label(), dp(240.), dp(12.), window);
         let track_trigger = |this: &mut Self, hovered: &bool, cx: &mut Context<Self>| {
             this.over_trigger = *hovered;
             cx.notify();
@@ -1860,7 +1857,7 @@ impl Render for BranchToolbar {
         let issue_badge = self.issue_badge(&theme, cx);
         // `labelsOverflow`: every label hides (icons only) when the strip can't hold them all,
         // and comes back only with 16px to spare.
-        let label_width = |label: &str| f32::from(crate::ui::text_width(label, px(12.), window));
+        let label_width = |label: &str| f32::from(crate::ui::text_width(label, dp(12.), window));
         let mut needed = Vec::new();
         if let Some((label, ..)) = self.run_on_label(cx) {
             needed.push(label_width(&label));
@@ -1910,9 +1907,9 @@ impl Render for BranchToolbar {
                 deferred(
                     div()
                         .absolute()
-                        .top(px(28.))
+                        .top(dp(28.))
                         .left_0()
-                        .min_w(px(133.))
+                        .min_w(dp(133.))
                         .child(self.workspace_menu(&theme, cx)),
                 )
                 .with_priority(1)
@@ -1936,7 +1933,7 @@ impl Render for BranchToolbar {
                 deferred(
                     div()
                         .absolute()
-                        .bottom(px(28.))
+                        .bottom(dp(28.))
                         .right_0()
                         .child(self.picker(320., &theme, window, cx)),
                 )
@@ -1965,7 +1962,7 @@ impl Render for BranchToolbar {
                 deferred(
                     div()
                         .absolute()
-                        .bottom(px(28.))
+                        .bottom(dp(28.))
                         .right_0()
                         .child(self.permissions.clone()),
                 )
@@ -1974,7 +1971,7 @@ impl Render for BranchToolbar {
         let run_on = self.run_on_control(compact, &theme, cx);
         // `Separator`: `h-3.5 mx-0.5`.
         let divider = (run_on.is_some() && offers_workspaces)
-            .then(|| div().mx(px(2.)).h(px(14.)).w(px(1.)).bg(theme.border));
+            .then(|| div().mx(dp(2.)).h(dp(14.)).w(px(1.)).bg(theme.border));
         let wide = self.strip_width.get() >= XL_SURFACE;
         let measured = self.strip_width.clone();
         let toolbar = cx.entity().downgrade();

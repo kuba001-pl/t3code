@@ -16,6 +16,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 use super::ThreadDetails;
 use super::rows::hover_fill;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::machine::Machine;
 use crate::settings::pages::diagnostics::bytes;
 use crate::theme::Theme;
@@ -75,10 +76,10 @@ pub(super) fn rows(
 ) -> AnyElement {
     let widest = |text: fn(&Gauge) -> &str| {
         (gauges.iter())
-            .map(|gauge| text_width(text(gauge), px(12.), window))
+            .map(|gauge| text_width(text(gauge), dp(12.), window))
             .fold(px(0.), gpui_kit::Pixels::max)
     };
-    let labels = widest(|gauge| &gauge.label).min(px(112.)) + px(1.);
+    let labels = widest(|gauge| &gauge.label).min(dp(112.)) + px(1.);
     // Medium weight runs a little wider than what is measured.
     let values = widest(|gauge| &gauge.value) * 1.04 + px(1.);
     let fill = hover_fill(theme);
@@ -103,7 +104,7 @@ pub(super) fn rows(
                 div()
                     .relative()
                     .flex_1()
-                    .h(px(3.))
+                    .h(dp(3.))
                     .rounded_full()
                     .bg(track)
                     .when(percent > 0., |bar| {
@@ -114,7 +115,7 @@ pub(super) fn rows(
                                 .bottom_0()
                                 .left_0()
                                 .w(relative(percent / 100.))
-                                .min_w(px(6.))
+                                .min_w(dp(6.))
                                 .rounded_full()
                                 .bg(color),
                         )
@@ -122,10 +123,10 @@ pub(super) fn rows(
                     .children(gauge.tick.map(|at| {
                         div()
                             .absolute()
-                            .top(px(-3.))
+                            .top(dp(-3.))
                             .left(relative(at / 100.))
                             .w(px(1.))
-                            .h(px(9.))
+                            .h(dp(9.))
                             .bg(theme.foreground.opacity(0.75))
                     }))
             });
@@ -147,9 +148,9 @@ pub(super) fn rows(
                 .flex()
                 .items_center()
                 .gap_3()
-                .h(px(24.))
-                .px(px(10.))
-                .rounded(crate::theme::RADIUS)
+                .h(dp(24.))
+                .px(dp(10.))
+                .rounded(crate::theme::radius())
                 .hover(move |style| style.bg(fill))
                 .child(
                     div()

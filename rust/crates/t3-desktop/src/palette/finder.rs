@@ -9,7 +9,7 @@ use std::time::Duration;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Task, div, point, px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Task, div, point, px,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::errors::RpcError;
@@ -19,6 +19,7 @@ use super::{Act, Detail, Group, Item, ItemIcon, Palette, PaletteEvent, View, pla
 use crate::diff::view::{LineNames, highlighted, line_names};
 use crate::i18n::t;
 use crate::prefs::mono_font;
+use crate::prefs::{dp, units};
 use crate::theme::Theme;
 use crate::ui::{Tipped as _, icon};
 
@@ -380,8 +381,8 @@ impl Palette {
 
     /// The part of the list on screen, from its top, and a little around it.
     fn on_screen(&self) -> Range<f32> {
-        let top = -f32::from(self.scroll.offset().y);
-        let height = f32::from(self.scroll.bounds().size.height);
+        let top = -units(self.scroll.offset().y);
+        let height = units(self.scroll.bounds().size.height);
         let height = if height > 0. {
             height
         } else {
@@ -401,7 +402,7 @@ impl Palette {
     pub(super) fn file_spacer(rows: usize) -> AnyElement {
         div()
             .flex_none()
-            .h(px(FILE_ROW * rows as f32))
+            .h(dp(FILE_ROW * rows as f32))
             .into_any_element()
     }
 
@@ -409,10 +410,10 @@ impl Palette {
     fn reveal(&self, top: f32, bottom: f32, above: f32, below: f32) {
         let height = self.scroll.bounds().size.height;
         let at = -self.scroll.offset().y;
-        let next = if px(top - above) < at {
-            px(top - above).max(px(0.))
+        let next = if dp(top - above) < at {
+            dp(top - above).max(px(0.))
         } else {
-            at.max(px(bottom + below) - height)
+            at.max(dp(bottom + below) - height)
         };
         self.scroll.set_offset(point(px(0.), -next));
     }
@@ -485,9 +486,9 @@ impl Palette {
                 .id(id)
                 .flex()
                 .items_center()
-                .h(px(24.))
-                .px(px(10.))
-                .rounded(px(6.))
+                .h(dp(24.))
+                .px(dp(10.))
+                .rounded(dp(6.))
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
                 .font_family(mono_font())
@@ -554,13 +555,13 @@ impl Palette {
         ];
         div()
             .absolute()
-            .right(px(2.))
-            .top(px(3.))
+            .right(dp(2.))
+            .top(dp(3.))
             .flex()
             .items_center()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded(crate::theme::RADIUS)
+            .gap(dp(2.))
+            .p(dp(2.))
+            .rounded(crate::theme::radius())
             .border_1()
             .border_color(theme.border)
             .bg(theme.muted.opacity(0.3))
@@ -606,15 +607,15 @@ impl Palette {
                 .flex_none()
                 .items_center()
                 .gap_2()
-                .h(px(36.))
+                .h(dp(36.))
                 .px_3()
                 .border_b_1()
                 .border_color(theme.border)
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(color)
                 .when(finder.pending, |row| {
-                    row.child(icon("loader-circle", px(14.), muted))
+                    row.child(icon("loader-circle", dp(14.), muted))
                 })
                 .child(text)
         });
@@ -633,7 +634,7 @@ impl Palette {
                 .justify_center()
                 .px_6()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(muted)
                 .child(text)
                 .into_any_element()
@@ -654,7 +655,7 @@ impl Palette {
     fn lines(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let found = self.finder.found.clone();
         let shown = self.on_screen();
-        let scrolled = -f32::from(self.scroll.offset().y);
+        let scrolled = -units(self.scroll.offset().y);
         let colors = crate::highlight::palette();
         let mut rows = Vec::new();
         let mut headings = Vec::new();
@@ -691,7 +692,7 @@ impl Palette {
                         div()
                             .relative()
                             .w_full()
-                            .h(px(end + PAD))
+                            .h(dp(end + PAD))
                             .children(rows)
                             .children(headings),
                     ),
@@ -720,7 +721,7 @@ impl Palette {
             .gap_3()
             .font_family(mono_font())
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .when(index == self.finder.selected, |row| row.bg(theme.accent))
             .when(self.can_open_lines(), |row| {
                 row.cursor_pointer()
@@ -736,7 +737,7 @@ impl Palette {
             .child(
                 div()
                     .flex_none()
-                    .w(px(40.))
+                    .w(dp(40.))
                     .text_right()
                     .text_color(theme.muted_foreground.opacity(0.7))
                     .child(line.number.to_string()),
@@ -758,22 +759,21 @@ fn placed(y: f32, height: f32) -> gpui_kit::Div {
         .absolute()
         .left_0()
         .right_0()
-        .top(px(y))
-        .h(px(height))
+        .top(dp(y))
+        .h(dp(height))
         .flex()
         .items_center()
         .px_3()
 }
 
 fn heading(file: &InFile, y: f32, theme: &Theme) -> AnyElement {
-    const ICON: Pixels = px(14.);
     let (directory, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
     placed(y, HEADING)
         .gap_2()
         .bg(theme.popover)
         .text_xs()
-        .line_height(px(16.))
-        .child(crate::file_icons::entry_icon(&file.path, ICON, theme))
+        .line_height(dp(16.))
+        .child(crate::file_icons::entry_icon(&file.path, dp(14.), theme))
         .child(
             div()
                 .flex_none()
@@ -796,10 +796,10 @@ fn heading(file: &InFile, y: f32, theme: &Theme) -> AnyElement {
                 .ml_auto()
                 .rounded_full()
                 .bg(theme.muted)
-                .px(px(6.))
-                .py(px(2.))
-                .text_size(px(10.))
-                .line_height(px(15.))
+                .px(dp(6.))
+                .py(dp(2.))
+                .text_size(dp(10.))
+                .line_height(dp(15.))
                 .text_color(theme.muted_foreground)
                 .child(file.lines.len().to_string()),
         )

@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::config::{ProviderStatus, ServerProvider};
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::lock::area;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
@@ -346,7 +347,7 @@ fn status_dot(key: StatusKey, theme: &Theme) -> Option<AnyElement> {
     Some(
         div()
             .flex_none()
-            .size(px(6.))
+            .size(dp(6.))
             .rounded_full()
             .bg(color)
             .into_any_element(),
@@ -493,12 +494,12 @@ pub fn render(
         .px_4()
         .py_3()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(muted)
         .cursor_pointer()
         .hover(move |style| style.bg(hover).text_color(foreground))
         .on_click(cx.listener(|this, _, _, cx| super::add_provider::open(this, cx)))
-        .child(icon("plus", px(16.), muted))
+        .child(icon("plus", dp(16.), muted))
         .child(t("Add provider"))
         .into_any_element();
     list.extend((!read_only).then_some(add_row));
@@ -549,11 +550,11 @@ pub fn render(
         .flex_none()
         .items_center()
         .gap_1()
-        .h(px(24.))
+        .h(dp(24.))
         .px_2()
-        .rounded(crate::theme::RADIUS)
+        .rounded(crate::theme::radius())
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.muted_foreground)
         .cursor_pointer()
@@ -563,7 +564,7 @@ pub fn render(
             move |style| style.bg(hover).text_color(foreground)
         })
         .tip(t("Refresh provider status"))
-        .child(icon("refresh-cw", px(14.), theme.muted_foreground))
+        .child(icon("refresh-cw", dp(14.), theme.muted_foreground))
         .child(refresh_label)
         .on_click(cx.listener(|this, _, _, cx| {
             if this.scratch.contains_key("providers-refreshing") {
@@ -596,7 +597,7 @@ pub fn render(
         .flex()
         .items_center()
         .justify_between()
-        .min_h(px(28.))
+        .min_h(dp(28.))
         .px_4()
         .child(
             div()
@@ -606,14 +607,14 @@ pub fn render(
                 .child(
                     div()
                         .text_base()
-                        .line_height(px(24.))
+                        .line_height(dp(24.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .child(t("Providers")),
                 )
                 .when(!read_only, |title| title.child(add)),
         )
-        .child(div().mr(px(-8.)).child(refresh));
+        .child(div().mr(dp(-8.)).child(refresh));
     let limited = read_only.then(|| {
         let text = tr!(
             "This session can view {environment}'s providers but can't change their settings.",
@@ -635,7 +636,7 @@ pub fn render(
     let group = div()
         .flex()
         .h(px(card_height(window)))
-        .rounded(px(12.))
+        .rounded(dp(12.))
         .border_1()
         .border_color(widgets::fade(theme.border, 0.6))
         .bg(if theme.is_dark() {
@@ -651,7 +652,7 @@ pub fn render(
                     .id("providers-list")
                     .flex()
                     .flex_col()
-                    .w(px(272.))
+                    .w(dp(272.))
                     .h_full()
                     .flex_none()
                     .border_r_1()
@@ -689,9 +690,9 @@ pub fn render(
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(dp(10.))
             .child(header)
-            .children(limited.map(|note| note.mb(px(-5.))))
+            .children(limited.map(|note| note.mb(dp(-5.))))
             .child(group)
             .into_any_element(),
     ];
@@ -762,7 +763,7 @@ fn list_row(
         .flex_none()
         .items_center()
         .gap_3()
-        .min_h(px(72.))
+        .min_h(dp(72.))
         .px_4()
         .py_3()
         .cursor_pointer()
@@ -809,7 +810,7 @@ fn list_row(
                                         .whitespace_nowrap()
                                         .text_ellipsis()
                                         .text_sm()
-                                        .line_height(px(20.))
+                                        .line_height(dp(20.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .child(name),
@@ -817,7 +818,7 @@ fn list_row(
                                 .children(version.map(|version| {
                                     div()
                                         .flex_none()
-                                        .max_w(px(96.))
+                                        .max_w(dp(96.))
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
@@ -829,16 +830,16 @@ fn list_row(
                         )
                         .child(
                             div()
-                                .mt(px(2.))
+                                .mt(dp(2.))
                                 .flex()
                                 .items_start()
-                                .gap(px(6.))
+                                .gap(dp(6.))
                                 .text_xs()
-                                .line_height(px(18.))
+                                .line_height(dp(18.))
                                 .text_color(widgets::fade(theme.muted_foreground, 0.8))
                                 .children(
                                     status_dot(key, theme).map(|dot| {
-                                        div().flex().h(px(17.4)).items_center().child(dot)
+                                        div().flex().h(dp(17.4)).items_center().child(dot)
                                     }),
                                 )
                                 .child(div().min_w_0().child(match inline_detail {
@@ -855,7 +856,7 @@ fn list_row(
                 .flex()
                 .flex_none()
                 .items_center()
-                .h(px(20.))
+                .h(dp(20.))
                 .when(grok, |cell| cell.opacity(0.64))
                 .child(switch),
         )
@@ -883,19 +884,19 @@ fn instance_icon(
         .children(accent.map(|accent| {
             div()
                 .absolute()
-                .right(px(-2.))
-                .bottom(px(-2.))
+                .right(dp(-2.))
+                .bottom(dp(-2.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .h(px(12.))
-                .min_w(px(12.))
-                .px(px(2.))
+                .h(dp(12.))
+                .min_w(dp(12.))
+                .px(dp(2.))
                 .rounded_full()
                 .border_1()
                 .border_color(theme.card)
                 .bg(accent)
-                .text_size(px(7.))
+                .text_size(dp(7.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(accent_foreground(accent))
                 .child(initials(&name))
@@ -947,7 +948,7 @@ fn flat_section(heading: AnyElement, rows: Vec<AnyElement>, theme: &Theme) -> An
     div()
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(dp(10.))
         .child(heading)
         .child(
             div()
@@ -970,11 +971,11 @@ fn heading(title: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
         .justify_between()
         .gap_2()
         .px_4()
-        .min_h(px(28.))
+        .min_h(dp(28.))
         .child(
             div()
                 .text_base()
-                .line_height(px(24.))
+                .line_height(dp(24.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .child(title.into()),
@@ -1004,7 +1005,7 @@ fn editor(
     let badge = meta(&driver).and_then(|meta| meta["badgeLabel"].as_str());
 
     // Header: icon, name; badge, version, reset / delete on the right.
-    let mut actions = div().flex().flex_none().items_center().gap(px(6.));
+    let mut actions = div().flex().flex_none().items_center().gap(dp(6.));
     if let Some(badge) = badge {
         actions = actions.child(widgets::badge(
             badge,
@@ -1063,11 +1064,11 @@ fn editor(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(24.))
-                .rounded(crate::theme::RADIUS)
+                .size(dp(24.))
+                .rounded(crate::theme::radius())
                 .cursor_pointer()
                 .hover(move |style| style.bg(widgets::fade(destructive, 0.1)))
-                .child(icon("trash-2", px(14.), theme.destructive))
+                .child(icon("trash-2", dp(14.), theme.destructive))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let id = id.clone();
                     let instance = instance.clone();
@@ -1110,7 +1111,7 @@ fn editor(
         .justify_between()
         .gap_2()
         .px_4()
-        .min_h(px(28.))
+        .min_h(dp(28.))
         .child(
             div()
                 .flex()
@@ -1118,7 +1119,7 @@ fn editor(
                 .gap_2()
                 .min_w_0()
                 .text_base()
-                .line_height(px(24.))
+                .line_height(dp(24.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .child(instance_icon(&driver, &instance, 20., 16., theme))
@@ -1134,7 +1135,7 @@ fn editor(
         .filter(|email| !email.is_empty())
         .map(str::to_owned);
     let authenticated = enabled && live.is_some_and(|live| live.auth.status == "authenticated");
-    let mut status = div().flex().flex_wrap().items_baseline().gap_x(px(6.));
+    let mut status = div().flex().flex_wrap().items_baseline().gap_x(dp(6.));
     if let (true, Some(email)) = (authenticated, email) {
         if needs_attention {
             status = status.children(status_dot(key, theme));
@@ -1533,7 +1534,7 @@ pub fn field_row(
                     .flex()
                     .items_center()
                     .gap_2()
-                    .w(px(if secret { 320. } else { 224. }))
+                    .w(dp(if secret { 320. } else { 224. }))
                     .child(input)
                     .children(clear)
                     .into_any_element()
@@ -1559,11 +1560,11 @@ fn clear_button(id: String, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Div> 
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(28.))
-        .rounded(crate::theme::RADIUS)
+        .size(dp(28.))
+        .rounded(crate::theme::radius())
         .cursor_pointer()
         .hover(move |style| style.bg(widgets::fade(destructive, 0.1)))
-        .child(icon("x", px(14.), destructive))
+        .child(icon("x", dp(14.), destructive))
 }
 
 /// `ProviderEnvironmentFieldRow`: a dedicated environment variable (an API key).

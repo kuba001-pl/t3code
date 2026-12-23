@@ -5,7 +5,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Div, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
-    px,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ServerKey;
@@ -15,6 +14,7 @@ use super::{dialogs, wizard};
 use crate::environments::{self, route_label};
 use crate::i18n::t;
 use crate::menu::{self, HasSubmenus, Submenus};
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::session::diagnosis::{Diagnosis, Hop};
 use crate::session::machine::{MACHINE_KINDS, Machine, kind_icon};
@@ -70,7 +70,7 @@ pub fn render(
     let machines = div()
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(dp(10.))
         .child(header(list, theme, cx))
         .child(widgets::group(content, theme))
         .into_any_element();
@@ -88,11 +88,11 @@ fn header(list: bool, theme: &Theme, cx: &Context<SettingsView>) -> Div {
             .id(text)
             .flex()
             .items_center()
-            .h(px(24.))
-            .px(px(10.))
-            .rounded(px(6.))
+            .h(dp(24.))
+            .px(dp(10.))
+            .rounded(dp(6.))
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .font_weight(FontWeight::MEDIUM)
             .cursor_pointer()
             .when(active, |toggle| {
@@ -114,15 +114,15 @@ fn header(list: bool, theme: &Theme, cx: &Context<SettingsView>) -> Div {
     };
     let title = div()
         .text_base()
-        .line_height(px(24.))
+        .line_height(dp(24.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.foreground)
         .child(t("Environments"));
     let views = div()
         .flex()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(px(8.))
+        .gap(dp(2.))
+        .p(dp(2.))
+        .rounded(dp(8.))
         .bg(widgets::fade(theme.input, 0.4))
         .child(toggle(t("Map"), false))
         .child(toggle(t("List"), true));
@@ -171,8 +171,8 @@ pub(super) fn plain_row(machine: &Machine, theme: &Theme) -> AnyElement {
         .items_center()
         .gap_3()
         .px_4()
-        .py(px(10.))
-        .child(icon(machine.icon(), px(16.), theme.muted_foreground))
+        .py(dp(10.))
+        .child(icon(machine.icon(), dp(16.), theme.muted_foreground))
         .child(
             div()
                 .flex_1()
@@ -181,7 +181,7 @@ pub(super) fn plain_row(machine: &Machine, theme: &Theme) -> AnyElement {
                     div()
                         .truncate()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(machine.saved.label.clone()),
@@ -190,7 +190,7 @@ pub(super) fn plain_row(machine: &Machine, theme: &Theme) -> AnyElement {
                     div()
                         .truncate()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(parts.join(" · ")),
                 ),
@@ -207,10 +207,10 @@ fn rows(view: &mut SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) 
     let heading = |text: &'static str| {
         div()
             .px_4()
-            .py(px(6.))
+            .py(dp(6.))
             .bg(widgets::fade(theme.muted, 0.2))
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
             .child(text)
@@ -301,7 +301,7 @@ fn disclosure(id: String, label: String, open: bool, theme: &Theme) -> Stateful<
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(2.))
+        .gap(dp(2.))
         .cursor_pointer()
         .hover(move |style| style.text_color(ink))
         .child(label)
@@ -311,7 +311,7 @@ fn disclosure(id: String, label: String, open: bool, theme: &Theme) -> Stateful<
             } else {
                 "chevron-right"
             },
-            px(12.),
+            dp(12.),
             theme.muted_foreground,
         ))
 }
@@ -391,14 +391,14 @@ pub(super) fn row(
         .flex_1()
         .min_w_0()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(muted)
         .when(!enabled, |text| text.opacity(0.6))
         .child(
             div()
                 .truncate()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(label),
@@ -434,7 +434,7 @@ pub(super) fn row(
     div()
         .group(group.clone())
         .px_4()
-        .py(px(10.))
+        .py(dp(10.))
         .child(
             div()
                 .flex()
@@ -444,7 +444,7 @@ pub(super) fn row(
                     div()
                         .flex_none()
                         .when(!enabled, |glyph| glyph.opacity(0.6))
-                        .child(icon(machine.icon(), px(16.), muted)),
+                        .child(icon(machine.icon(), dp(16.), muted)),
                 )
                 .child(text)
                 .child(
@@ -481,7 +481,7 @@ pub(super) fn row(
                         .child(more(view, &machine, true, theme, cx)),
                 ),
         )
-        .children((!detail.is_empty()).then(|| div().pl(px(28.)).children(detail)))
+        .children((!detail.is_empty()).then(|| div().pl(dp(28.)).children(detail)))
         .into_any_element()
 }
 
@@ -494,7 +494,7 @@ fn pin(
 ) -> Stateful<Div> {
     let (key, pinned) = (machine.key, machine.saved.pinned);
     let group = SharedString::from(format!("env-pin-{key}"));
-    let glyph = |name, ink| icon(name, px(14.), ink).absolute().top(px(5.)).left(px(5.));
+    let glyph = |name, ink| icon(name, dp(14.), ink).absolute().top(dp(5.)).left(dp(5.));
     let ink = theme.foreground;
     let quiet = theme.muted_foreground;
     let marks = if pinned {
@@ -580,7 +580,7 @@ fn menu_popup(
         }))
     };
     let item = |glyph: Option<&'static str>, label: &'static str, pick: Pick| {
-        let glyph = glyph.map(|name| icon(name, px(16.), ink).mx(px(-2.)));
+        let glyph = glyph.map(|name| icon(name, dp(16.), ink).mx(dp(-2.)));
         act(
             menu::row(label, theme)
                 .children(glyph)
@@ -625,7 +625,7 @@ fn menu_popup(
         confirm_remove,
     );
     gpui_kit::deferred(
-        div().absolute().top(px(28.)).right_0().child(
+        div().absolute().top(dp(28.)).right_0().child(
             menu::surface(theme)
                 .id("env-menu-popup")
                 .whitespace_nowrap()
@@ -687,8 +687,8 @@ fn icon_menu(
     menu::sub(
         "environment-icon",
         &view.submenus,
-        icon(machine.icon(), px(16.), ink)
-            .mx(px(-2.))
+        icon(machine.icon(), dp(16.), ink)
+            .mx(dp(-2.))
             .into_any_element(),
         menu::Name(t("Icon").into()),
         None,
@@ -708,7 +708,7 @@ fn icon_menu(
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .child(icon(kind_icon(kind), px(14.), theme.foreground))
+                    .child(icon(kind_icon(kind), dp(14.), theme.foreground))
                     .child(div().flex_1().child(t(label)))
                     .children(is_detected.then(|| menu::value(note, theme)));
                 let row = menu::radio_row(kind, content, kind == current, theme);
@@ -815,7 +815,7 @@ fn diagnosis_panel(
             .flex()
             .gap_2()
             .text_color(ink)
-            .child(div().w(px(12.)).text_center().child(mark))
+            .child(div().w(dp(12.)).text_center().child(mark))
             .child(label.clone())
             .child(note)
     });
@@ -824,7 +824,7 @@ fn diagnosis_panel(
             .flex()
             .child(
                 div()
-                    .w(px(16.))
+                    .w(dp(16.))
                     .flex_none()
                     .child(format!("{}.", index + 1)),
             )
@@ -839,7 +839,7 @@ fn diagnosis_panel(
                 div()
                     .flex()
                     .gap_3()
-                    .child(div().w(px(87.)).flex_none().child(label))
+                    .child(div().w(dp(87.)).flex_none().child(label))
                     .child(
                         div()
                             .flex_1()
@@ -866,9 +866,9 @@ fn diagnosis_panel(
         .border_t_1()
         .border_color(widgets::fade(theme.border, 0.5))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(muted)
-        .child(div().flex().flex_col().gap(px(2.)).children(hops))
+        .child(div().flex().flex_col().gap(dp(2.)).children(hops))
         .child(
             div()
                 .child(
@@ -918,7 +918,7 @@ impl Render for DraggedRoute {
             .font_family(crate::prefs::ui_font())
             .px_2()
             .py_2()
-            .rounded(px(6.))
+            .rounded(dp(6.))
             .bg(theme.background)
             .shadow_md()
             .text_xs()
@@ -938,10 +938,10 @@ fn routes_list(machine: &Machine, theme: &Theme, cx: &Context<SettingsView>) -> 
     let chip = |text: &'static str, ink, fill| {
         div()
             .px_1()
-            .rounded(px(4.))
+            .rounded(dp(4.))
             .bg(fill)
-            .text_size(px(11.))
-            .line_height(px(16.))
+            .text_size(dp(11.))
+            .line_height(dp(16.))
             .font_weight(FontWeight::NORMAL)
             .text_color(ink)
             .child(text)
@@ -949,8 +949,8 @@ fn routes_list(machine: &Machine, theme: &Theme, cx: &Context<SettingsView>) -> 
     let small = |text: String| {
         div()
             .truncate()
-            .text_size(px(11.))
-            .line_height(px(16.))
+            .text_size(dp(11.))
+            .line_height(dp(16.))
             .text_color(muted)
             .child(text)
     };
@@ -967,9 +967,9 @@ fn routes_list(machine: &Machine, theme: &Theme, cx: &Context<SettingsView>) -> 
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .child(label.clone())
@@ -989,13 +989,13 @@ fn routes_list(machine: &Machine, theme: &Theme, cx: &Context<SettingsView>) -> 
                 .id("grip")
                 .flex()
                 .flex_none()
-                .size(px(24.))
+                .size(dp(24.))
                 .items_center()
                 .justify_center()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .cursor_grab()
                 .child(
-                    icon("grip-vertical", px(14.), widgets::fade(muted, 0.7))
+                    icon("grip-vertical", dp(14.), widgets::fade(muted, 0.7))
                         .hover(move |style| style.text_color(ink)),
                 )
                 .on_drag(
@@ -1050,7 +1050,7 @@ fn routes_list(machine: &Machine, theme: &Theme, cx: &Context<SettingsView>) -> 
                         24.,
                         theme,
                     )
-                    .child(icon("x", px(12.), muted))
+                    .child(icon("x", dp(12.), muted))
                     .tip(t("Remove route"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let removed = url.clone();
@@ -1076,7 +1076,7 @@ fn routes_list(machine: &Machine, theme: &Theme, cx: &Context<SettingsView>) -> 
         .border_color(widgets::fade(theme.border, 0.5))
         .children(rows)
         .child(
-            div().flex().ml(px(-6.)).pt_1().child(
+            div().flex().ml(dp(-6.)).pt_1().child(
                 widgets::ghost_muted_button(
                     SharedString::from(format!("env-add-route-{key}")),
                     None,
@@ -1086,7 +1086,7 @@ fn routes_list(machine: &Machine, theme: &Theme, cx: &Context<SettingsView>) -> 
                 )
                 .w_auto()
                 .px_2()
-                .child(icon("plus", px(12.), muted))
+                .child(icon("plus", dp(12.), muted))
                 .child(t("Add route"))
                 .on_click(cx.listener(move |this, _, _, cx| open_add(this, Some(key), cx))),
             ),
@@ -1155,9 +1155,9 @@ pub(super) fn add_dialog(
     let code = dialogs::input(view, CODE, t("PAIRCODE"), false, busy, theme, window, cx);
     let label = |text: &'static str| {
         div()
-            .mb(px(6.))
+            .mb(dp(6.))
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.foreground)
             .child(text)
@@ -1166,25 +1166,25 @@ pub(super) fn add_dialog(
         .flex()
         .items_start()
         .gap_3()
-        .min_h(px(96.))
-        .p(px(16.))
-        .rounded(px(10.))
+        .min_h(dp(96.))
+        .p(dp(16.))
+        .rounded(dp(10.))
         .border_1()
         .border_color(widgets::fade(theme.primary, 0.5))
         .bg(widgets::fade(theme.primary, 0.05))
         .child(
             div()
-                .mt(px(2.))
+                .mt(dp(2.))
                 .flex()
                 .flex_none()
-                .size(px(32.))
+                .size(dp(32.))
                 .items_center()
                 .justify_center()
-                .rounded(px(8.))
+                .rounded(dp(8.))
                 .border_1()
                 .border_color(widgets::fade(theme.primary, 0.3))
                 .bg(widgets::fade(theme.primary, 0.1))
-                .child(icon("chevrons-left-right-ellipsis", px(16.), theme.primary)),
+                .child(icon("chevrons-left-right-ellipsis", dp(16.), theme.primary)),
         )
         .child(
             div()
@@ -1192,7 +1192,7 @@ pub(super) fn add_dialog(
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(t("Remote link")),
@@ -1201,7 +1201,7 @@ pub(super) fn add_dialog(
                     div()
                         .mt_1()
                         .text_xs()
-                        .line_height(px(19.5))
+                        .line_height(dp(19.5))
                         .text_color(theme.muted_foreground)
                         .child(t("Enter a backend host and pairing code.")),
                 ),
@@ -1219,7 +1219,7 @@ pub(super) fn add_dialog(
         theme,
     )
     .w_full()
-    .h(px(32.))
+    .h(dp(32.))
     .when(busy, |button| button.opacity(0.64))
     .when(!busy, |button| {
         button.on_click(cx.listener(|this, _, _, cx| add(this, cx)))
@@ -1240,7 +1240,7 @@ pub(super) fn add_dialog(
                         .child(div().flex_1().min_w_0().child(label(t("Host"))).child(host))
                         .child(
                             div()
-                                .w(px(160.))
+                                .w(dp(160.))
                                 .flex_none()
                                 .child(label(t("Pairing code")))
                                 .child(code),
@@ -1248,8 +1248,8 @@ pub(super) fn add_dialog(
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .line_height(px(16.))
+                        .text_size(dp(11.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(t(
                             "Paste a full pairing URL here to fill both fields automatically.",
@@ -1259,7 +1259,7 @@ pub(super) fn add_dialog(
         .children(error.map(|error| {
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.destructive)
                 .child(error)
         }))
@@ -1431,7 +1431,7 @@ pub(super) fn rename_dialog(
     let body = div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(dp(6.))
         .px_6()
         .pt_1()
         .pb_6()
@@ -1439,7 +1439,7 @@ pub(super) fn rename_dialog(
         .children(blocked.map(|blocked| {
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(blocked)
         }))

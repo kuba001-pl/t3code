@@ -32,6 +32,7 @@ use self::limits_view::Limits;
 use self::merge::{CONTRACT_VERSIONS, Reading, Usage, is_compatible, merge};
 use self::prices::PriceDialog;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::{Machine, Session};
 use crate::settings::store::{client_value, set_client};
 use crate::theme::Theme;
@@ -356,7 +357,7 @@ fn provider_mark(kind: &str, size: f32, theme: &Theme) -> AnyElement {
             .items_center()
             .justify_center()
             .size(px(size))
-            .text_size(px(10.))
+            .text_size(dp(10.))
             .font_weight(FontWeight::SEMIBOLD)
             .child(crate::settings::pages::providers::initials(
                 provider(kind).0,
@@ -375,7 +376,7 @@ fn tabular<E: Styled>(element: E) -> E {
 fn heading(text: impl Into<SharedString>) -> gpui_kit::Div {
     div()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .child(text.into())
 }
@@ -976,7 +977,7 @@ impl UsageView {
         let note = |text: String| {
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(text)
         };
@@ -1021,7 +1022,7 @@ impl UsageView {
                 .flex_col()
                 .items_center()
                 .gap_2()
-                .py(px(48.))
+                .py(dp(48.))
                 .children(lines.map(note))
                 .into_any_element();
         }
@@ -1034,9 +1035,9 @@ impl Render for UsageView {
         let theme = theme(cx).clone();
         let viewport = window.viewport_size();
         let inset = if viewport.width >= px(1024.) {
-            px(40.)
+            dp(40.)
         } else if viewport.width >= px(640.) {
-            px(24.)
+            dp(24.)
         } else {
             px(0.)
         };
@@ -1076,7 +1077,7 @@ impl Render for UsageView {
                     .max_w(px(1280.))
                     .max_h(px(960.))
                     .overflow_hidden()
-                    .rounded(if inset > px(0.) { px(16.) } else { px(0.) })
+                    .rounded(if inset > px(0.) { dp(16.) } else { px(0.) })
                     .when(inset > px(0.), |popup| {
                         popup
                             .border_1()
@@ -1107,7 +1108,7 @@ impl Render for UsageView {
                                     .flex_none()
                                     .w(px(width))
                                     .pt_6()
-                                    .pb(px(48.))
+                                    .pb(dp(48.))
                                     .child(body),
                             ),
                     ),

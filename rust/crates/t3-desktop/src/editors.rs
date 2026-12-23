@@ -6,12 +6,13 @@ use std::sync::OnceLock;
 
 use gpui_kit::{
     AnyElement, App, Context, Div, IntoElement, ParentElement, Pixels, SharedString,
-    StatefulInteractiveElement, Styled, div, img, px,
+    StatefulInteractiveElement, Styled, div, img,
 };
 use serde_json::Value;
 
 use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::right_panel::encode_component;
 use crate::session::Session;
 use crate::session::machine::Machine;
@@ -353,7 +354,7 @@ pub fn rows<T: 'static>(
         let picked = picked.clone();
         let chord = chord.clone().filter(|_| preferred == Some(editor));
         menu::row(("editor", index), theme)
-            .child(div().mx(px(-2.)).child(mark(Some(editor), px(16.), theme)))
+            .child(div().mx(dp(-2.)).child(mark(Some(editor), dp(16.), theme)))
             .child(menu::Name(label(editor).into()))
             .children(chord.map(|chord| {
                 div()

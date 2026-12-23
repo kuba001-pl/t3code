@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, ClipboardEntry, Context, InteractiveElement, IntoElement,
     ObjectFit, ParentElement, PathPromptOptions, StatefulInteractiveElement, Styled, StyledImage,
-    Task, Window, deferred, div, img, px,
+    Task, Window, deferred, div, img,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::{ProjectId, RuntimeMode, ThreadId};
@@ -21,8 +21,9 @@ use crate::attachment_view::AttachFile;
 use crate::attachments::{self, Attachment, Kind, Source, Upload};
 use crate::bridge::{self, Pump};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::{DraftHome, Outgoing, Selection, Session, picks};
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::toast::{self, Toast};
 use crate::ui::{Tipped, icon, theme};
 
@@ -1320,7 +1321,7 @@ impl Composer {
                 div()
                     .occlude()
                     .absolute()
-                    .bottom(px(32.))
+                    .bottom(dp(32.))
                     .left_0()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.attachments.menu = false;
@@ -1347,12 +1348,12 @@ impl Composer {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(28.))
-                        .rounded(RADIUS)
+                        .size(dp(28.))
+                        .rounded(radius())
                         .cursor_pointer()
                         .when(open, |button| button.bg(hover))
                         .hover(move |style| style.bg(hover))
-                        .child(icon("paperclip", px(16.), theme.muted_foreground).mt(px(2.)))
+                        .child(icon("paperclip", dp(16.), theme.muted_foreground).mt(dp(2.)))
                         .when(!open, |button| {
                             button.tip(if local {
                                 t("Attach files or a folder")
@@ -1507,14 +1508,14 @@ fn tile_button(id: String, glyph: &'static str) -> gpui_kit::Stateful<gpui_kit::
         .flex()
         .items_center()
         .justify_center()
-        .size(px(24.))
-        .rounded(RADIUS)
+        .size(dp(24.))
+        .rounded(radius())
         .border_1()
         .border_color(gpui_kit::white().opacity(0.2))
         .bg(gpui_kit::black().opacity(0.65))
         .cursor_pointer()
         .hover(|style| style.bg(gpui_kit::black().opacity(0.8)))
-        .child(icon(glyph, px(14.), gpui_kit::white()))
+        .child(icon(glyph, dp(14.), gpui_kit::white()))
 }
 
 fn tile(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElement {
@@ -1527,12 +1528,12 @@ fn tile(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElement 
     let picture = match &file.thumbnail {
         Some(image) => img(image.clone())
             .size_full()
-            .rounded(RADIUS)
+            .rounded(radius())
             .object_fit(ObjectFit::Cover)
             .into_any_element(),
         None => icon(
             if file.image { "image" } else { "play" },
-            px(16.),
+            dp(16.),
             if file.image {
                 theme.secondary_label
             } else {
@@ -1548,8 +1549,8 @@ fn tile(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElement 
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(64.))
-        .rounded(RADIUS)
+        .size(dp(64.))
+        .rounded(radius())
         .overflow_hidden()
         .border_1()
         .border_color(theme.border.opacity(0.8))
@@ -1571,8 +1572,8 @@ fn tile(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElement 
                 .bottom_0()
                 .px_1()
                 .bg(theme.background.opacity(0.85))
-                .text_size(px(10.))
-                .line_height(px(14.))
+                .text_size(dp(10.))
+                .line_height(dp(14.))
                 .text_center()
                 .text_color(theme.foreground)
                 .child(status)
@@ -1580,8 +1581,8 @@ fn tile(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElement 
         .children(match &file.upload {
             Upload::Failed(reason) => Some(
                 tile_button(format!("retry-{}", file.id), "refresh-cw")
-                    .left(px(4.))
-                    .bottom(px(4.))
+                    .left(dp(4.))
+                    .bottom(dp(4.))
                     .tip(reason.clone())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
@@ -1592,8 +1593,8 @@ fn tile(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElement 
         })
         .child(
             tile_button(format!("remove-{}", file.id), "x")
-                .right(px(4.))
-                .top(px(4.))
+                .right(dp(4.))
+                .top(dp(4.))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.remove_attachment(&remove, window, cx);
@@ -1612,11 +1613,11 @@ fn file_row(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElem
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(24.))
-            .rounded(RADIUS)
+            .size(dp(24.))
+            .rounded(radius())
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
-            .child(icon(glyph, px(14.), theme.muted_foreground))
+            .child(icon(glyph, dp(14.), theme.muted_foreground))
     };
     div()
         .flex()
@@ -1625,9 +1626,9 @@ fn file_row(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElem
         .gap_2()
         .py_1()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.foreground)
-        .child(crate::file_icons::entry_icon(&file.name, px(16.), theme))
+        .child(crate::file_icons::entry_icon(&file.name, dp(16.), theme))
         .child(
             div()
                 .id(gpui_kit::SharedString::from(format!("file-{}", file.id)))

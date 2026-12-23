@@ -29,12 +29,13 @@ use crate::issues::{avatar, label_chip, page_button};
 use crate::list_states;
 use crate::menu;
 use crate::pr_detail::render::{amber, emerald};
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::project_groups;
 use crate::saved_views::SavedViewsHost as _;
 use crate::session::{CallFailure, Machine, OpenAddProject, Page, Session};
 use crate::settings::widgets::{field_bg, outline_button};
-use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
+use crate::theme::{TOPBAR_HEIGHT, Theme, radius};
 use crate::ui::{ButtonKind, Tipped, icon, icon_button, theme};
 
 const PAGE_SIZE: u64 = 99;
@@ -807,7 +808,7 @@ impl PullRequestsView {
     fn panel_width(&self, window: &Window) -> gpui_kit::Pixels {
         let total = window.viewport_size().width;
         let available = total - crate::theme::sidebar_width(window);
-        (total / 2.).min(available - px(360.)).max(px(280.))
+        (total / 2.).min(available - dp(360.)).max(dp(280.))
     }
 
     fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
@@ -893,11 +894,11 @@ impl PullRequestsView {
                         .when(menu == Menu::Filters && filter_count > 0, |button| {
                             button.child(
                                 div()
-                                    .px(px(6.))
+                                    .px(dp(6.))
                                     .rounded_full()
                                     .bg(theme.muted)
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .font_weight(FontWeight::NORMAL)
                                     .text_color(theme.muted_foreground)
                                     .child(filter_count.to_string()),
@@ -905,7 +906,7 @@ impl PullRequestsView {
                         })
                         .when(chevron, |button| {
                             button.child(
-                                icon("chevron-down", px(14.), theme.muted_foreground).mx(px(-2.)),
+                                icon("chevron-down", dp(14.), theme.muted_foreground).mx(dp(-2.)),
                             )
                         })
                         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -920,7 +921,7 @@ impl PullRequestsView {
                     deferred(
                         div()
                             .absolute()
-                            .top(px(36.))
+                            .top(dp(36.))
                             // `align="end"` for Filters; Host turns over at the window's edge.
                             .map(|popup| {
                                 let last = menu == Menu::Host && !narrow;
@@ -948,9 +949,9 @@ impl PullRequestsView {
                         search.flex_1().flex_basis(px(0.)).min_w_0()
                     })
                     .items_center()
-                    .h(px(34.))
-                    .pl(px(12.))
-                    .rounded(RADIUS)
+                    .h(dp(34.))
+                    .pl(dp(12.))
+                    .rounded(radius())
                     .border_1()
                     .border_color(if search_focused {
                         theme.ring
@@ -960,14 +961,14 @@ impl PullRequestsView {
                     .bg(field_bg(theme))
                     .shadow(crate::issues::field_shadow(search_focused, theme))
                     .text_sm()
-                    .child(icon("search", px(16.), theme.muted_foreground))
+                    .child(icon("search", dp(16.), theme.muted_foreground))
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.search)
                                 .appearance(false)
-                                .h(px(32.))
-                                .pl(px(4.))
-                                .pr(px(11.)),
+                                .h(dp(32.))
+                                .pl(dp(4.))
+                                .pr(dp(11.)),
                         ),
                     ),
             )
@@ -1048,7 +1049,7 @@ impl PullRequestsView {
             let mark = div()
                 .id(("pr-elsewhere", index))
                 .flex()
-                .min_w(px(24.))
+                .min_w(dp(24.))
                 .items_center()
                 .gap_1()
                 .overflow_hidden()
@@ -1056,10 +1057,10 @@ impl PullRequestsView {
                 .border_1()
                 .border_color(theme.border.opacity(0.6))
                 .px_1()
-                .text_size(px(10.))
-                .line_height(px(14.))
+                .text_size(dp(10.))
+                .line_height(dp(14.))
                 .tip(t("Matched in the description"))
-                .child(icon("search", px(12.), theme.muted_foreground))
+                .child(icon("search", dp(12.), theme.muted_foreground))
                 .child(div().truncate().child(t("matched in the description")));
             meta.push(mark.into_any_element());
         }
@@ -1091,8 +1092,8 @@ impl PullRequestsView {
             .items_center()
             .gap_2()
             .px_3()
-            .py(px(10.))
-            .rounded(px(6.))
+            .py(dp(10.))
+            .rounded(dp(6.))
             .cursor_pointer()
             .when(selected, |row| row.bg(theme.accent))
             .when(!selected, |row| row.hover(move |style| style.bg(hover)))
@@ -1104,10 +1105,10 @@ impl PullRequestsView {
                 div()
                     .flex()
                     .flex_none()
-                    .w(px(16.))
+                    .w(dp(16.))
                     .self_start()
-                    .mt(px(3.))
-                    .child(icon(glyph, px(16.), ink)),
+                    .mt(dp(3.))
+                    .child(icon(glyph, dp(16.), ink)),
             )
             .child(row_lines(
                 RowLines {
@@ -1147,8 +1148,8 @@ pub fn row_lines(lines: RowLines, theme: &Theme) -> Div {
                 .flex()
                 .min_w_0()
                 .items_center()
-                .gap(px(6.))
-                .h(px(20.))
+                .gap(dp(6.))
+                .h(dp(20.))
                 .child(
                     div()
                         .flex_none()
@@ -1181,8 +1182,8 @@ pub fn row_lines(lines: RowLines, theme: &Theme) -> Div {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .text_size(px(11.))
-                        .line_height(px(16.))
+                        .text_size(dp(11.))
+                        .line_height(dp(16.))
                         .child(status)
                 })),
         )
@@ -1191,10 +1192,10 @@ pub fn row_lines(lines: RowLines, theme: &Theme) -> Div {
                 .flex()
                 .min_w_0()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .overflow_hidden()
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .text_size(dp(11.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .children(lines.meta)
                 .when(!lines.updated.is_empty(), |line| {
@@ -1256,7 +1257,7 @@ fn signal(
     div()
         .id(id)
         .flex_none()
-        .child(icon(glyph, px(14.), tone))
+        .child(icon(glyph, dp(14.), tone))
         .tip(label)
         .into_any_element()
 }
@@ -1323,7 +1324,7 @@ pub fn machine_name(entry: &Value, session: &Session) -> Option<AnyElement> {
     }
     let machine = session.machine_of_project(entry["projectId"].as_str()?);
     let name = machine.saved.label.clone();
-    let name = div().min_w_0().max_w(px(128.)).truncate().child(name);
+    let name = div().min_w_0().max_w(dp(128.)).truncate().child(name);
     Some(name.into_any_element())
 }
 
@@ -1388,7 +1389,7 @@ impl Render for PullRequestsView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(dp(2.))
                     .child(
                         div()
                             .flex()
@@ -1396,12 +1397,12 @@ impl Render for PullRequestsView {
                             .gap_2()
                             .px_3()
                             .pb_1()
-                            .h(px(20.))
+                            .h(dp(20.))
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(tone)
-                            .child(icon(icon_name, px(14.), tone))
+                            .child(icon(icon_name, dp(14.), tone))
                             .child(label)
                             .child(
                                 div()
@@ -1428,7 +1429,7 @@ impl Render for PullRequestsView {
                     .flex_none()
                     .items_center()
                     .h(TOPBAR_HEIGHT)
-                    .px(px(20.))
+                    .px(dp(20.))
                     .child(
                         div()
                             .flex_1()
@@ -1446,8 +1447,8 @@ impl Render for PullRequestsView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(28.))
-                                .rounded(RADIUS)
+                                .size(dp(28.))
+                                .rounded(radius())
                                 .when(available, |button| {
                                     button
                                         .cursor_pointer()
@@ -1464,7 +1465,7 @@ impl Render for PullRequestsView {
                                 })
                                 .child(icon(
                                     "panel-right",
-                                    px(16.),
+                                    dp(16.),
                                     if available {
                                         theme.muted_foreground
                                     } else {
@@ -1486,8 +1487,8 @@ impl Render for PullRequestsView {
                             .flex()
                             .flex_col()
                             .gap_4()
-                            .px(px(30.))
-                            .pt(px(24.))
+                            .px(dp(30.))
+                            .pt(dp(24.))
                             .pb_8()
                             .child(self.toolbar(&theme, narrow, facet_focused, search_focused, cx))
                             .child(self.list_body(sections, &theme, cx)),
@@ -2036,7 +2037,7 @@ impl PullRequestsView {
                         .items_center()
                         .gap_2()
                         .min_w_0()
-                        .child(div().flex_none().size(px(10.)).rounded_full().bg(dot))
+                        .child(div().flex_none().size(dp(10.)).rounded_full().bg(dot))
                         .child(div().flex_1().min_w_0().truncate().child(text.clone()))
                         .when(count > 0, |row| {
                             row.child(
@@ -2098,7 +2099,7 @@ impl PullRequestsView {
                 value: Some(id),
                 label: title.clone().into(),
                 mark: Box::new(move |_| {
-                    crate::project_icon::project_icon(Some(&project), &title, px(14.), &theme)
+                    crate::project_icon::project_icon(Some(&project), &title, dp(14.), &theme)
                 }),
                 unavailable,
             }
@@ -2152,7 +2153,7 @@ impl PullRequestsView {
             menu::PickRow {
                 value: Some(host.clone()),
                 label: label.into(),
-                mark: Box::new(move |ink| crate::ui::host_mark(&kind, px(14.), ink)),
+                mark: Box::new(move |ink| crate::ui::host_mark(&kind, dp(14.), ink)),
                 unavailable: unavailable.clone(),
             }
         });

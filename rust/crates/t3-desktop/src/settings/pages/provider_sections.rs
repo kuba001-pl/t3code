@@ -5,11 +5,12 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::SettingsView;
 use crate::settings::widgets::{self, Row};
 use crate::theme::Theme;
@@ -229,29 +230,29 @@ fn generator_icon(config: &Value, name: &str, theme: &Theme) -> AnyElement {
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(20.))
-            .rounded(px(6.))
+            .size(dp(20.))
+            .rounded(dp(6.))
             .border_1()
             .border_color(theme.border)
             .bg(theme.card)
-            .text_size(px(8.))
+            .text_size(dp(8.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.foreground)
             .child(super::providers::initials(name))
             .child(
                 div()
                     .absolute()
-                    .right(px(-5.))
-                    .bottom(px(-5.))
+                    .right(dp(-5.))
+                    .bottom(dp(-5.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(12.))
+                    .size(dp(12.))
                     .rounded_full()
                     .border_1()
                     .border_color(theme.card)
                     .bg(theme.card)
-                    .child(crate::ui::driver_icon("openai", px(8.), theme)),
+                    .child(crate::ui::driver_icon("openai", dp(8.), theme)),
             )
             .into_any_element(),
     }
@@ -299,11 +300,11 @@ fn text_generators(
             .flex()
             .items_center()
             .justify_center()
-            .size(px(28.))
-            .rounded(crate::theme::RADIUS)
+            .size(dp(28.))
+            .rounded(crate::theme::radius())
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
-            .child(icon("ellipsis-vertical", px(16.), theme.muted_foreground))
+            .child(icon("ellipsis-vertical", dp(16.), theme.muted_foreground))
             .on_click(cx.listener({
                 let menu_id = menu_id.clone();
                 move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
@@ -319,9 +320,9 @@ fn text_generators(
                     .id(SharedString::from(format!("text-generator-{id}-{suffix}")))
                     .flex()
                     .items_center()
-                    .h(px(32.))
+                    .h(dp(32.))
                     .px_2()
-                    .rounded(px(6.))
+                    .rounded(dp(6.))
                     .text_sm()
                     .text_color(if destructive {
                         theme.error_foreground
@@ -346,7 +347,7 @@ fn text_generators(
             let content = div()
                 .flex()
                 .flex_col()
-                .min_w(px(128.))
+                .min_w(dp(128.))
                 .child(item("edit", crate::i18n::meaning(0xb0d6_a54d_a63a_a886, "Edit"), false, false).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.open_menu = None;
@@ -418,14 +419,14 @@ fn text_generators(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.))
-                        .pt(px(2.))
+                        .gap(dp(10.))
+                        .pt(dp(2.))
                         .child(generator_icon(&config, &name, theme))
                         .child(name.clone()),
                 )
                 .description_element(
                     div()
-                        .pl(px(30.))
+                        .pl(dp(30.))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -509,8 +510,8 @@ fn advanced(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(16.))
-        .child(icon("info", px(14.), theme.muted_foreground))
+        .size(dp(16.))
+        .child(icon("info", dp(14.), theme.muted_foreground))
         .tip(
             t("This interval is configured here, then the shared Background activity policy decides whether provider probes may run when the timer fires. Custom intervals appear as Advanced in Maintenance settings."),
         );
@@ -519,7 +520,7 @@ fn advanced(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .child(crate::settings::title("provider-health-check-interval"))
                 .child(info),
         )

@@ -9,12 +9,13 @@ use std::sync::LazyLock;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, deferred, div,
 };
 use serde_json::{Value, json};
 
 use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::settings::lock::area;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section};
@@ -353,10 +354,10 @@ fn conflict_warning(id: &str, labels: &[String], theme: &Theme) -> Option<AnyEle
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(20.))
-            .rounded(px(4.))
+            .size(dp(20.))
+            .rounded(dp(4.))
             .hover(|style| style.bg(theme.warning.opacity(0.1)))
-            .child(icon("triangle-alert", px(14.), theme.warning))
+            .child(icon("triangle-alert", dp(14.), theme.warning))
             .tip(format!(
                 "{description} {}",
                 t("The most recent matching binding wins when both conditions can apply.")
@@ -550,12 +551,12 @@ pub fn render(
         .child(
             widgets::field(theme, None)
                 .flex_1()
-                .h(px(34.))
-                .pl(px(10.))
-                .gap(px(8.))
+                .h(dp(34.))
+                .pl(dp(10.))
+                .gap(dp(8.))
                 .child(icon(
                     "search",
-                    px(14.),
+                    dp(14.),
                     widgets::fade(theme.muted_foreground, 0.8),
                 ))
                 .child(div().flex_1().min_w_0().child(search)),
@@ -568,7 +569,7 @@ pub fn render(
                 false,
                 theme,
             )
-            .h(px(32.))
+            .h(dp(32.))
             .when(adding || locked, |button| button.opacity(0.64))
             .when(!adding && !locked, |button| {
                 button.on_click(cx.listener(|this, _, _, cx| {
@@ -588,8 +589,8 @@ pub fn render(
                 false,
                 theme,
             )
-            .w(px(32.))
-            .h(px(32.))
+            .w(dp(32.))
+            .h(dp(32.))
             .px_0()
             .tip(t("Open keybindings.json"))
             .when(!opens, |button| button.opacity(0.64))
@@ -606,8 +607,8 @@ pub fn render(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(20.))
-        .child(icon("triangle-alert", px(14.), theme.warning))
+        .size(dp(20.))
+        .child(icon("triangle-alert", dp(14.), theme.warning))
         .tip(t(
             "The browser may claim some shortcuts first. The desktop app receives them all.",
         ))
@@ -627,7 +628,7 @@ pub fn render(
         sections.push(
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(t(
                     "This connection can view keybindings but cannot change them.",
@@ -810,11 +811,11 @@ fn new_row(
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .min_h(px(28.))
+                    .min_h(dp(28.))
                     .px_2()
                     .py_1()
-                    .line_height(px(20.))
-                    .rounded(px(6.))
+                    .line_height(dp(20.))
+                    .rounded(dp(6.))
                     .text_sm()
                     .text_color(theme.foreground)
                     .cursor_pointer()
@@ -850,13 +851,13 @@ fn new_row(
             .collect();
         let empty = options.is_empty();
         deferred(
-            div().absolute().top(px(32.)).left_0().child(
+            div().absolute().top(dp(32.)).left_0().child(
                 menu::panel(theme)
                     .when_some(field, |popup, field| popup.searched_by(field, picks))
                     .id("kb-new-command-popup")
                     .flex()
                     .flex_col()
-                    .w(px(384.))
+                    .w(dp(384.))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .child(
                         div()
@@ -864,12 +865,12 @@ fn new_row(
                             .items_center()
                             .gap_2()
                             .mx_3()
-                            .h(px(40.))
+                            .h(dp(40.))
                             .border_b_1()
                             .border_color(theme.primary)
                             .child(icon(
                                 "search",
-                                px(14.),
+                                dp(14.),
                                 widgets::fade(theme.muted_foreground, 0.8),
                             ))
                             .child(div().flex_1().min_w_0().child(search)),
@@ -878,7 +879,7 @@ fn new_row(
                         menu::List::new("kb-new-command-list")
                             .flex()
                             .flex_col()
-                            .max_h(px(320.))
+                            .max_h(dp(320.))
                             .p_1()
                             .when(empty, |list| {
                                 list.child(
@@ -923,7 +924,7 @@ fn new_row(
         },
     );
     let cancel = widgets::ghost_button("kb-new-cancel", None, None, 28., theme)
-        .child(icon("x", px(14.), theme.muted_foreground))
+        .child(icon("x", dp(14.), theme.muted_foreground))
         .tip(t("Cancel"))
         .on_click(cx.listener(|this, _, _, cx| {
             this.scratch.remove(&draft_key("new"));
@@ -945,12 +946,12 @@ fn new_row(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
-                        .h(px(24.))
+                        .gap(dp(6.))
+                        .h(dp(24.))
                         .child(
                             div()
                                 .text_xs()
-                                .line_height(px(12.))
+                                .line_height(dp(12.))
                                 .text_color(widgets::fade(theme.muted_foreground, 0.7))
                                 .child(t("When")),
                         )
@@ -1006,13 +1007,13 @@ fn keybinding_row(
         .when(row.source != "Default", |title| {
             title.child(
                 div()
-                    .h(px(18.))
-                    .px(px(5.))
-                    .rounded(px(4.))
+                    .h(dp(18.))
+                    .px(dp(5.))
+                    .rounded(dp(4.))
                     .border_1()
                     .border_color(theme.border)
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .child(if row.source == "Project" {
@@ -1042,12 +1043,12 @@ fn keybinding_row(
         div()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .h(px(24.))
+            .gap(dp(6.))
+            .h(dp(24.))
             .child(
                 div()
                     .text_xs()
-                    .line_height(px(12.))
+                    .line_height(dp(12.))
                     .text_color(widgets::fade(theme.muted_foreground, 0.7))
                     .child(t("When")),
             )
@@ -1149,7 +1150,7 @@ fn keybinding_row(
         })
         .child(
             widgets::ghost_button(menu_id.clone(), None, None, 28., theme)
-                .child(icon("ellipsis", px(14.), theme.muted_foreground))
+                .child(icon("ellipsis", dp(14.), theme.muted_foreground))
                 .on_click(cx.listener({
                     let menu_id = menu_id.clone();
                     move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
@@ -1157,10 +1158,10 @@ fn keybinding_row(
         )
         .children((open && !actions.is_empty()).then(|| {
             deferred(
-                div().absolute().top(px(32.)).right_0().child(
+                div().absolute().top(dp(32.)).right_0().child(
                     menu::surface(theme)
                         .id(SharedString::from(format!("{id}-actions-popup")))
-                        .min_w(px(160.))
+                        .min_w(dp(160.))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                         .children(actions),
                 ),
@@ -1207,10 +1208,10 @@ fn keybinding_row(
             .flex()
             .items_center()
             .gap_1()
-            .h(px(28.))
-            .px(px(6.))
-            .mr(px(-6.))
-            .rounded(px(6.))
+            .h(dp(28.))
+            .px(dp(6.))
+            .mr(dp(-6.))
+            .rounded(dp(6.))
             .border_1()
             .border_color(gpui_kit::transparent_black())
             .cursor_pointer()
@@ -1251,7 +1252,7 @@ fn keybinding_row(
                         .flex_wrap()
                         .justify_end()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .children(conflict_warning(&id, &conflicts, theme))
                         .child(actions_trigger)
                         .children(save)

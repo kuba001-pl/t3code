@@ -20,9 +20,10 @@ use crate::files::Text;
 use crate::files::table::TablePreview;
 use crate::files::view::{self as files_view, Rendered};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::preview::{self, DocumentPreview};
 use crate::settings::widgets::outline_button;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 
@@ -416,7 +417,7 @@ impl Lightbox {
             .w(px(full_w.min(max_w)))
             .h(px(full_h.min(max_h)))
             .overflow_hidden()
-            .rounded(RADIUS)
+            .rounded(radius())
             .bg(theme.background)
             .shadow(vec![
                 BoxShadow {
@@ -445,7 +446,7 @@ impl Lightbox {
             .child(
                 img(image.clone())
                     .absolute()
-                    .rounded(if self.zoom <= 1. { RADIUS } else { px(0.) })
+                    .rounded(if self.zoom <= 1. { radius() } else { px(0.) })
                     .left(-self.pan.x)
                     .top(-self.pan.y)
                     .w(px(full_w))
@@ -461,7 +462,7 @@ impl Lightbox {
             )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 cx.stop_propagation();
-                let delta = event.delta.pixel_delta(px(16.));
+                let delta = event.delta.pixel_delta(dp(16.));
                 if event.modifiers.control {
                     let zoom = this.zoom * (f32::from(delta.y) * 0.01).exp();
                     this.zoom_to(zoom, Some(event.position), window, cx);
@@ -486,8 +487,8 @@ fn media_button(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(32.))
-        .rounded(RADIUS)
+        .size(dp(32.))
+        .rounded(radius())
         .cursor_pointer()
         .map(|button| {
             if filled {
@@ -523,10 +524,10 @@ impl Render for Lightbox {
                 .flex()
                 .items_center()
                 .justify_center()
-                .w(px(384.))
-                .min_h(px(160.))
+                .w(dp(384.))
+                .min_h(dp(160.))
                 .p_6()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .bg(theme.background)
                 .text_sm()
                 .text_color(theme.muted_foreground)
@@ -545,12 +546,12 @@ impl Render for Lightbox {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(20.))
-                .rounded(px(6.))
+                .size(dp(20.))
+                .rounded(dp(6.))
                 .bg(gpui_kit::black().opacity(0.7))
                 .child(icon(
                     "message-square-plus",
-                    px(12.),
+                    dp(12.),
                     gpui_kit::white().opacity(0.65),
                 ))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -615,12 +616,12 @@ impl Render for Lightbox {
                         div().flex().flex_col().items_center().child(body).child(
                             div()
                                 .mt_2()
-                                .max_w(px(640.))
+                                .max_w(dp(640.))
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
                                 .text_xs()
-                                .line_height(px(16.))
+                                .line_height(dp(16.))
                                 .text_color(gpui_kit::white().opacity(0.8))
                                 .child(div().min_w_0().truncate().child(caption))
                                 .children(attach_button),
@@ -641,7 +642,7 @@ impl Render for Lightbox {
                                     .left_0()
                                     .top_0()
                                     .bottom_0()
-                                    .w(px(32.))
+                                    .w(dp(32.))
                                     .flex()
                                     .items_center()
                                     .child(
@@ -667,7 +668,7 @@ impl Render for Lightbox {
                                     .right_0()
                                     .top_0()
                                     .bottom_0()
-                                    .w(px(32.))
+                                    .w(dp(32.))
                                     .flex()
                                     .items_center()
                                     .child(
@@ -781,7 +782,7 @@ impl FilePreview {
             wrap: None,
             scroll_x: 0.,
             copied: false,
-            lines: ListState::new(0, ListAlignment::Top, px(400.)),
+            lines: ListState::new(0, ListAlignment::Top, dp(400.)),
             focus: cx.focus_handle(),
             _task: task,
             copy_task: None,
@@ -830,9 +831,9 @@ impl FilePreview {
             .px_3()
             .map(|row| {
                 if inline {
-                    row.h(px(28.)).mb_3()
+                    row.h(dp(28.)).mb_3()
                 } else {
-                    row.h(px(40.))
+                    row.h(dp(40.))
                         .border_b_1()
                         .border_color(theme.border.opacity(0.6))
                 }
@@ -847,7 +848,7 @@ impl FilePreview {
                     .child(
                         div()
                             .flex_none()
-                            .px(px(2.))
+                            .px(dp(2.))
                             .text_color(theme.muted_foreground)
                             .child(if draft.is_some() {
                                 crate::i18n::meaning(0xb253_66e1_da67_a99e, "Draft")
@@ -858,7 +859,7 @@ impl FilePreview {
                     .child(
                         icon(
                             "chevron-right",
-                            px(14.),
+                            dp(14.),
                             theme.muted_foreground.opacity(0.6),
                         )
                         .mx_1(),
@@ -867,7 +868,7 @@ impl FilePreview {
                         div()
                             .min_w_0()
                             .truncate()
-                            .px(px(2.))
+                            .px(dp(2.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .child(item.name.clone()),
@@ -964,16 +965,16 @@ impl FilePreview {
             .child(
                 div()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .child(title),
             )
             .child(
                 div()
-                    .max_w(px(384.))
+                    .max_w(dp(384.))
                     .text_xs()
-                    .line_height(px(19.5))
+                    .line_height(dp(19.5))
                     .text_color(theme.muted_foreground)
                     .child(detail),
             )
@@ -990,7 +991,7 @@ impl Render for FilePreview {
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .child(icon("loader-circle", px(24.), theme.muted_foreground))
+                .child(icon("loader-circle", dp(24.), theme.muted_foreground))
                 .into_any_element(),
             Contents::Text(text) if self.rendered => match &self.table {
                 Some(table) => table.clone().into_any_element(),
@@ -1090,7 +1091,7 @@ pub fn dialog(preview: &Entity<FilePreview>, window: &Window, theme: &Theme) -> 
         })
         .child(
             crate::dialog::card(theme)
-                .max_w(px(896.))
+                .max_w(dp(896.))
                 .h(px(height))
                 .overflow_hidden()
                 .child(preview.clone()),

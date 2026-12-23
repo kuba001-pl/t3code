@@ -17,6 +17,7 @@ use super::detail::Fetched;
 use super::panel::{Panel, panel};
 use super::{Phase, body, fields, kind, phase, text};
 use crate::i18n::t;
+use crate::prefs::{code_size, dp};
 use crate::session::{Session, ThreadModel};
 use crate::subagents::Intent;
 use crate::subagents::card::{Card, Cards};
@@ -26,7 +27,9 @@ use crate::timeline::{Group, Row, entry_key, subagents_key};
 use crate::ui::icon;
 
 /// `text-sm leading-relaxed`.
-const LINE: Pixels = px(22.75);
+fn line_height() -> Pixels {
+    dp(22.75)
+}
 /// `groupedWorkEntryHeight`.
 const GROUPED_ROW: f32 = 28.;
 /// `min(18rem, 50dvh)`, and how much more is let out before a group scrolls.
@@ -56,7 +59,7 @@ pub fn ring(theme: &Theme) -> BoxShadow {
         color: theme.ring.opacity(0.7),
         offset: point(px(0.), px(0.)),
         blur_radius: px(0.),
-        spread_radius: px(2.),
+        spread_radius: dp(2.),
         inset: true,
     }
 }
@@ -95,9 +98,9 @@ impl Line {
     fn draw(self) -> Div {
         div()
             .flex()
-            .min_h(px(24.))
+            .min_h(dp(24.))
             .min_w_0()
-            .gap(px(6.))
+            .gap(dp(6.))
             .map(|line| {
                 if self.wraps {
                     line.items_start()
@@ -106,15 +109,15 @@ impl Line {
                 }
             })
             .text_sm()
-            .line_height(LINE)
+            .line_height(line_height())
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(24.))
-                    .child(icon(self.icon, px(16.), self.icon_ink)),
+                    .size(dp(24.))
+                    .child(icon(self.icon, dp(16.), self.icon_ink)),
             )
             .child(div().flex().flex_1().min_w_0().child(self.label))
             .children(self.trailing)
@@ -123,12 +126,8 @@ impl Line {
 
 /// When a row's work was, while the pointer is on it.
 pub fn timestamp(iso: &str, theme: &Theme) -> AnyElement {
-    div()
-        .flex_none()
+    crate::message_footer::sent_at(iso, theme)
         .mr_1()
-        .text_xs()
-        .text_color(theme.muted_foreground)
-        .child(time::day_clock(iso))
         .into_any_element()
 }
 
@@ -163,7 +162,7 @@ fn disclosure(
 ) -> Stateful<Div> {
     let ring = ring(theme);
     line.id(ElementId::from(id.clone()))
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .cursor_pointer()
         .tab_index(0)
         .focus_visible(move |style| style.shadow(vec![ring]))
@@ -330,7 +329,7 @@ impl Entry {
             .flex()
             .flex_1()
             .min_w_0()
-            .gap(px(6.))
+            .gap(dp(6.))
             .child(
                 div()
                     .min_w_0()
@@ -395,12 +394,12 @@ impl Entry {
                 div()
                     .flex()
                     .flex_none()
-                    .size(px(16.))
+                    .size(dp(16.))
                     .items_center()
                     .justify_center()
                     .when(self.wraps, Styled::mt_1)
                     .when(self.open || is_hovered, |slot| {
-                        slot.child(icon(glyph, px(12.), theme.icon_muted.opacity(0.7)))
+                        slot.child(icon(glyph, dp(12.), theme.icon_muted.opacity(0.7)))
                     })
                     .into_any_element(),
             );
@@ -425,8 +424,8 @@ impl Entry {
         div()
             .w_full()
             .min_w_0()
-            .px(px(2.))
-            .when(!inside, |row| row.py(px(2.)))
+            .px(dp(2.))
+            .when(!inside, |row| row.py(dp(2.)))
             .child(track(header, hover))
             .children(error)
             .children(panel)
@@ -437,12 +436,12 @@ impl Entry {
 /// What a run failed with, under its row.
 fn failure(id: &SharedString, error: Failure, theme: &Theme) -> Div {
     div()
-        .ml(px(30.))
+        .ml(dp(30.))
         .children(error.message.map(|message| {
             div()
                 .py_1()
                 .text_sm()
-                .line_height(LINE)
+                .line_height(line_height())
                 .text_color(theme.foreground.opacity(0.8))
                 .child(message)
         }))
@@ -456,7 +455,7 @@ fn failure(id: &SharedString, error: Failure, theme: &Theme) -> Div {
                     true,
                     theme,
                 )
-                .child(icon("external-link", px(14.), theme.foreground))
+                .child(icon("external-link", dp(14.), theme.foreground))
                 .on_click(move |_, _, cx| cx.open_url(&url)),
             )
         }))
@@ -500,8 +499,8 @@ pub fn render(row: &Row, place: &Place, window: &mut Window, cx: &mut App) -> Op
                 wraps: false,
             }
             .draw()
-            .px(px(2.))
-            .py(px(2.));
+            .px(dp(2.))
+            .py(dp(2.));
             let header = disclosure(line, &id, theme, place.toggle(group.key.clone()));
             div()
                 .child(track(header, hover))
@@ -529,8 +528,8 @@ pub fn render(row: &Row, place: &Place, window: &mut Window, cx: &mut App) -> Op
                 wraps: false,
             }
             .draw()
-            .px(px(2.))
-            .py(px(2.));
+            .px(dp(2.))
+            .py(dp(2.));
             match group {
                 None => line.into_any_element(),
                 Some(group) => {
@@ -635,15 +634,15 @@ fn live(
             wraps: true,
         }
         .draw()
-        .px(px(2.))
-        .py(px(2.))
+        .px(dp(2.))
+        .py(dp(2.))
     });
     let id = SharedString::from(group.key.clone());
     let button = div()
         .flex()
         .flex_col()
         .children(thought)
-        .child(line.draw().px(px(2.)).py(px(2.)));
+        .child(line.draw().px(dp(2.)).py(dp(2.)));
     Some(
         div()
             .child(disclosure(
@@ -690,7 +689,7 @@ fn entries(group: &Group, place: &Place, window: &mut Window, cx: &mut App) -> O
             let entry = Entry::read(place.model.read(cx), at, false, open);
             column = column.child(
                 div()
-                    .min_h(px(GROUPED_ROW))
+                    .min_h(dp(GROUPED_ROW))
                     .children(entry.map(|entry| entry.draw(true, place, window, cx))),
             );
         }
@@ -716,7 +715,7 @@ fn scrolling(
     let key = SharedString::from(format!("{}/list", group.key));
     let count = group.entries.len();
     let scrolled = window.use_keyed_state(key.clone(), cx, |_, _| Scrolled {
-        state: ListState::new(count, ListAlignment::Top, px(240.)),
+        state: ListState::new(count, ListAlignment::Top, dp(240.)),
         entries: group.entries.clone(),
         opened: group.opened.clone(),
     });
@@ -769,7 +768,7 @@ fn scrolling(
             div()
                 .relative()
                 .pb(px(0.))
-                .min_h(px(GROUPED_ROW))
+                .min_h(dp(GROUPED_ROW))
                 .children(entry.map(|entry| entry.draw(true, &place, window, cx)))
                 .when(open, |row| row.child(measure(at, &place)))
                 .into_any_element()
@@ -889,8 +888,8 @@ pub(super) fn bare_code(ink: Hsla) -> StyleRefinement {
     let mut style = StyleRefinement::default()
         .bg(gpui_kit::transparent_black())
         .p_0()
-        .text_size(super::panel::CODE)
-        .line_height(super::panel::LINE)
+        .text_size(code_size())
+        .line_height(super::panel::line_height())
         .text_color(ink)
         .font_family(crate::prefs::mono_font());
     style.border_widths.top = Some(px(0.).into());

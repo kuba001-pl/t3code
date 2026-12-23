@@ -19,8 +19,9 @@ use super::scheduled_tasks::{KEY, TEMPLATES, zone_label};
 use super::{dialogs, wizard};
 use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::settings::{Load, SettingsView, widgets};
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::icon;
 
 pub const DIALOG: &str = "scheduled-editor";
@@ -1237,7 +1238,7 @@ pub fn save(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
 pub(super) fn label(text: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
     div()
         .text_sm()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .child(text.into())
@@ -1246,7 +1247,7 @@ pub(super) fn label(text: impl Into<SharedString>, theme: &Theme) -> gpui_kit::D
 pub(super) fn text_sm(text: impl Into<SharedString>, color: Hsla) -> gpui_kit::Div {
     div()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(color)
         .child(text.into())
 }
@@ -1254,7 +1255,7 @@ pub(super) fn text_sm(text: impl Into<SharedString>, color: Hsla) -> gpui_kit::D
 pub(super) fn text_xs(text: impl Into<SharedString>, color: Hsla) -> gpui_kit::Div {
     div()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(color)
         .child(text.into())
 }
@@ -1269,7 +1270,7 @@ fn field(
     div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(dp(6.))
         .child(
             label(label_text.to_owned(), theme)
                 .flex()
@@ -1278,7 +1279,7 @@ fn field(
                 .children(hint.map(|hint| {
                     div()
                         .font_weight(FontWeight::NORMAL)
-                        .text_size(px(11.))
+                        .text_size(dp(11.))
                         .text_color(widgets::fade(theme.muted_foreground, 0.8))
                         .child(hint.to_owned())
                 })),
@@ -1291,7 +1292,7 @@ fn field(
 /// leaves 6px under the trigger too.
 fn select_field(label_text: &str, control: impl IntoElement, theme: &Theme) -> AnyElement {
     div()
-        .pb(px(6.))
+        .pb(dp(6.))
         .child(field(label_text, None, control, theme))
         .into_any_element()
 }
@@ -1355,12 +1356,12 @@ pub(super) fn select(
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .min_h(px(28.))
+                    .min_h(dp(28.))
                     .px_2()
                     .py_1()
-                    .rounded(px(4.))
+                    .rounded(dp(4.))
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .text_color(theme.foreground)
                     .whitespace_nowrap()
                     .cursor_pointer()
@@ -1369,11 +1370,11 @@ pub(super) fn select(
                     .child(label.clone())
                     .children(detail.map(|detail| {
                         div()
-                            .max_w(px(288.))
+                            .max_w(dp(288.))
                             .overflow_hidden()
                             .text_ellipsis()
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_color(theme.muted_foreground)
                             .child(detail)
                     }))
@@ -1388,13 +1389,13 @@ pub(super) fn select(
         deferred(
             div()
                 .absolute()
-                .top(px(-5. - 28. * at as f32))
-                .left(px(-3.))
-                .right(px(-27.))
+                .top(dp(-5. - 28. * at as f32))
+                .left(dp(-3.))
+                .right(dp(-27.))
                 .child(
                     menu::surface(theme)
                         .id(SharedString::from(format!("{id}-popup")))
-                        .max_h(px(320.))
+                        .max_h(dp(320.))
                         .overflow_y_scroll()
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                         .children(rows),
@@ -1428,26 +1429,26 @@ fn combo_trigger(
         .id(SharedString::from(id.to_owned()))
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .w_full()
-        .h(px(28.))
-        .px(px(10.))
-        .rounded(RADIUS)
+        .h(dp(28.))
+        .px(dp(10.))
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(widgets::field_bg(theme))
         .shadow(widgets::shadow_xs(theme))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .when(disabled, |trigger| trigger.opacity(0.64))
         .when(!disabled, |trigger| {
             trigger.cursor_pointer().hover(move |style| style.bg(hover))
         })
-        .child(icon(icon_name, px(14.), theme.muted_foreground).flex_none())
+        .child(icon(icon_name, dp(14.), theme.muted_foreground).flex_none())
         .child(crate::ui::middle_truncate(label.into()).flex_1().min_w_0())
-        .child(icon("chevron-down", px(14.), theme.muted_foreground).flex_none())
+        .child(icon("chevron-down", dp(14.), theme.muted_foreground).flex_none())
 }
 
 /// `ComboboxPopup className="w-80"` with `ComboboxSearchInput`, rows and an optional footer.
@@ -1500,12 +1501,12 @@ fn combo_popup(
                 .id(SharedString::from(format!("{id}-row-{index}")))
                 .flex()
                 .items_center()
-                .min_h(px(28.))
+                .min_h(dp(28.))
                 .px_2()
                 .py_1()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.foreground)
                 .cursor_pointer()
                 .when(selected, |row| row.bg(theme.foreground.opacity(0.06)))
@@ -1534,7 +1535,7 @@ fn combo_popup(
             .child(text_sm(empty.to_owned(), theme.muted_foreground))
     });
     deferred(
-        div().absolute().top(px(32.)).left_0().child(
+        div().absolute().top(dp(32.)).left_0().child(
             menu::panel(theme)
                 .when_some(field, |popup, (field, typed)| {
                     popup.searched_by(field, typed)
@@ -1542,20 +1543,20 @@ fn combo_popup(
                 .id(SharedString::from(format!("{id}-popup")))
                 .flex()
                 .flex_col()
-                .w(px(320.))
+                .w(dp(320.))
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                 .child(
-                    div().px_3().pt(px(10.)).child(
+                    div().px_3().pt(dp(10.)).child(
                         div()
                             .relative()
                             .flex()
                             .items_center()
-                            .pb(px(6.))
+                            .pb(dp(6.))
                             .border_b_1()
                             .border_color(widgets::fade(theme.border, 0.7))
                             .child(icon(
                                 "search",
-                                px(16.),
+                                dp(16.),
                                 widgets::fade(theme.muted_foreground, 0.55),
                             ))
                             .child(div().flex_1().min_w_0().pl_1().child(search)),
@@ -1565,7 +1566,7 @@ fn combo_popup(
                 .when(!list.is_empty(), |popup| {
                     popup.child(
                         menu::List::new(SharedString::from(format!("{id}-list")))
-                            .max_h(px(288.))
+                            .max_h(dp(288.))
                             .p_1()
                             .children(list),
                     )
@@ -1601,9 +1602,9 @@ fn segmented(
     let foreground = theme.foreground;
     div()
         .flex()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(RADIUS)
+        .gap(dp(2.))
+        .p(dp(2.))
+        .rounded(radius())
         .bg(widgets::fade(theme.input, 0.4))
         .children(options.into_iter().map(|(value, label, disabled)| {
             let active = value == current;
@@ -1612,9 +1613,9 @@ fn segmented(
                 .id(SharedString::from(format!("sched-mode-{value}")))
                 .flex()
                 .items_center()
-                .h(px(24.))
-                .px(px(10.))
-                .rounded(px(6.))
+                .h(dp(24.))
+                .px(dp(10.))
+                .rounded(dp(6.))
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .whitespace_nowrap()
@@ -1675,14 +1676,14 @@ fn weekday_group(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
                         .flex()
                         .items_center()
                         .justify_center()
-                        .h(px(28.))
-                        .min_w(px(28.))
-                        .px(px(5.))
+                        .h(dp(28.))
+                        .min_w(dp(28.))
+                        .px(dp(5.))
                         .border_t_1()
                         .border_b_1()
-                        .when(index == 0, |toggle| toggle.border_l_1().rounded_l(RADIUS))
+                        .when(index == 0, |toggle| toggle.border_l_1().rounded_l(radius()))
                         .when(index == last, |toggle| {
-                            toggle.border_r_1().rounded_r(RADIUS)
+                            toggle.border_r_1().rounded_r(radius())
                         })
                         .border_color(theme.input)
                         .bg(if on { pressed_bg } else { rest_bg })
@@ -1754,7 +1755,7 @@ fn focus_ring(focused: bool, theme: &Theme) -> impl Fn(gpui_kit::Div) -> gpui_ki
             color: ring.opacity(0.24),
             offset: gpui_kit::point(px(0.), px(0.)),
             blur_radius: px(0.),
-            spread_radius: px(4.),
+            spread_radius: dp(4.),
             inset: true,
         }])
     }
@@ -1816,8 +1817,8 @@ fn endpoint_field(
     let url_box = widgets::field(theme, None)
         .flex_1()
         .min_w_0()
-        .h(px(32.))
-        .px(px(11.))
+        .h(dp(32.))
+        .px(dp(11.))
         .child(
             div()
                 .flex_1()
@@ -1830,7 +1831,7 @@ fn endpoint_field(
     div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(dp(6.))
         .child(
             div()
                 .flex()
@@ -2067,7 +2068,7 @@ fn filters_field(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().w(px(176.)).flex_none().child(op_select))
+                        .child(div().w(dp(176.)).flex_none().child(op_select))
                         .children(value),
                 ),
         );
@@ -2185,7 +2186,7 @@ fn destination(
         }
         _ => t("Each run starts a fresh session in this thread, without earlier runs' context."),
     };
-    let mut column = div().flex().flex_col().gap(px(6.));
+    let mut column = div().flex().flex_col().gap(dp(6.));
     if ctx.offers_thread_modes {
         let label = THREAD_MODES
             .iter()
@@ -2350,10 +2351,10 @@ fn base_branch(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
-                    .child(icon("refresh-cw", px(12.), theme.muted_foreground))
+                    .child(icon("refresh-cw", dp(12.), theme.muted_foreground))
                     .child(t("Start from remote")),
             )
             .child(
@@ -2361,13 +2362,13 @@ fn base_branch(
                     .flex()
                     .flex_none()
                     .items_center()
-                    .w(px(26.))
-                    .h(px(16.))
-                    .p(px(2.))
+                    .w(dp(26.))
+                    .h(dp(16.))
+                    .p(dp(2.))
                     .rounded_full()
                     .bg(track)
                     .when(origin, Styled::justify_end)
-                    .child(div().size(px(12.)).rounded_full().bg(thumb)),
+                    .child(div().size(dp(12.)).rounded_full().bg(thumb)),
             )
             .into_any_element();
         combo_popup(
@@ -2430,13 +2431,13 @@ fn model_picker(
     };
     let lead = shown["instanceId"]
         .as_str()
-        .map(|instance| crate::ui::provider_icon(instance, view.session.read(cx), px(16.), theme));
+        .map(|instance| crate::ui::provider_icon(instance, view.session.read(cx), dp(16.), theme));
     let menu_id = SharedString::from("sched-model");
     let open = !disabled && view.open_menu.as_ref() == Some(&menu_id);
     let trigger = widgets::field(theme, None)
         .id(menu_id.clone())
-        .gap(px(6.))
-        .px(px(8.))
+        .gap(dp(6.))
+        .px(dp(8.))
         .when(disabled, |trigger| trigger.opacity(0.64))
         .when(!disabled, |trigger| {
             trigger
@@ -2444,7 +2445,7 @@ fn model_picker(
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_menu("sched-model", cx)))
         })
         .children(lead)
-        .child(div().line_height(px(22.)).child(label));
+        .child(div().line_height(dp(22.)).child(label));
     let popup = open.then(|| {
         let rows: Vec<AnyElement> = entries
             .into_iter()
@@ -2454,7 +2455,7 @@ fn model_picker(
                 let mark = crate::ui::provider_icon(
                     &entry.instance,
                     view.session.read(cx),
-                    px(16.),
+                    dp(16.),
                     theme,
                 );
                 let selection = entry.selection.clone();
@@ -2476,11 +2477,11 @@ fn model_picker(
             })
             .collect();
         deferred(
-            div().absolute().top(px(32.)).left_0().child(
+            div().absolute().top(dp(32.)).left_0().child(
                 menu::surface(theme)
                     .id("sched-model-popup")
-                    .min_w(px(224.))
-                    .max_h(px(320.))
+                    .min_w(dp(224.))
+                    .max_h(dp(320.))
                     .overflow_y_scroll()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .children(rows),
@@ -2495,7 +2496,7 @@ fn model_picker(
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.))
+            .gap(dp(6.))
             .child(div().relative().child(trigger).children(popup)),
         theme,
     )
@@ -2544,7 +2545,7 @@ fn schedule_section(
             .items_center()
             .gap_2()
             .child(label(t("Run on"), theme))
-            .child(div().w(px(224.)).child(dialogs::input(
+            .child(div().w(dp(224.)).child(dialogs::input(
                 view,
                 RUN_AT,
                 "YYYY-MM-DD HH:MM",
@@ -2566,7 +2567,7 @@ fn schedule_section(
                 .items_center()
                 .gap_2()
                 .child(label(t("Run every"), theme))
-                .child(div().w(px(96.)).child(dialogs::input(
+                .child(div().w(dp(96.)).child(dialogs::input(
                     view, INTERVAL, "", false, false, theme, window, cx,
                 )))
                 .child(text_xs(unit, theme.muted_foreground))
@@ -2588,13 +2589,13 @@ fn schedule_section(
                         .child(
                             div()
                                 .relative()
-                                .w(px(128.))
+                                .w(dp(128.))
                                 .child(dialogs::input(
                                     view, TIME, "09:00", false, false, theme, window, cx,
                                 ))
-                                .child(div().absolute().right(px(11.)).top(px(9.)).child(icon(
+                                .child(div().absolute().right(dp(11.)).top(dp(9.)).child(icon(
                                     "clock",
-                                    px(14.),
+                                    dp(14.),
                                     theme.foreground,
                                 ))),
                         )
@@ -2791,7 +2792,7 @@ pub fn render(
     let runs_on = select(
         view,
         "sched-environment",
-        Some(icon(machine, px(16.), theme.muted_foreground).into_any_element()),
+        Some(icon(machine, dp(16.), theme.muted_foreground).into_any_element()),
         environment.clone().into(),
         vec![("this".into(), environment.into(), None)],
         "this",
@@ -2915,13 +2916,13 @@ pub fn render(
     let prompt_state = prompt_state(view, window, cx);
     let prompt_focused = prompt_state.read(cx).focus_handle(cx).is_focused(window);
     let prompt = div()
-        .rounded(RADIUS)
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(widgets::field_bg(theme))
         .shadow(widgets::shadow_xs(theme))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .map(focus_ring(prompt_focused, theme))
         .relative()
         .when(prompt_state.read(cx).value().is_empty(), |field| {
@@ -2939,8 +2940,8 @@ pub fn render(
                 Textarea::new(&prompt_state)
                     .appearance(false)
                     .small()
-                    .px(px(3.))
-                    .py(px(3.))
+                    .px(dp(3.))
+                    .py(dp(3.))
                     .when_some(height, Textarea::h)
                     .into_any_element()
             },

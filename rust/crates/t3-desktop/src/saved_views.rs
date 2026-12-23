@@ -16,8 +16,9 @@ use gpui_kit::Focusable as _;
 
 use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
-use crate::theme::{RADIUS, RADIUS_2XL, Theme};
+use crate::theme::{Theme, radius, radius_2xl};
 use crate::ui::Tipped as _;
 use crate::ui::icon;
 
@@ -385,12 +386,12 @@ pub fn dialog<T: SavedViewsHost>(
             .flex_none()
             .items_center()
             .justify_center()
-            .h(px(32.))
-            .px(px(11.))
-            .rounded(RADIUS)
+            .h(dp(32.))
+            .px(dp(11.))
+            .rounded(radius())
             .border_1()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .font_weight(FontWeight::MEDIUM)
             .cursor_pointer()
     };
@@ -398,8 +399,8 @@ pub fn dialog<T: SavedViewsHost>(
         .flex()
         .items_center()
         .w_full()
-        .h(px(32.))
-        .rounded(RADIUS)
+        .h(dp(32.))
+        .rounded(radius())
         .border_1()
         .border_color(if error.is_some() && !name.is_empty() {
             theme.destructive.opacity(0.36)
@@ -414,7 +415,7 @@ pub fn dialog<T: SavedViewsHost>(
                 color: theme.ring.opacity(0.24),
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(0.),
-                spread_radius: px(4.),
+                spread_radius: dp(4.),
                 inset: true,
             }]
         } else {
@@ -425,8 +426,8 @@ pub fn dialog<T: SavedViewsHost>(
         .child(
             Input::new(&saved.name)
                 .appearance(false)
-                .h(px(30.))
-                .px(px(11.)),
+                .h(dp(30.))
+                .px(dp(11.)),
         );
     let card = div()
         .id("saved-view-dialog-card")
@@ -434,8 +435,8 @@ pub fn dialog<T: SavedViewsHost>(
         .flex()
         .flex_col()
         .w_full()
-        .max_w(px(512.))
-        .rounded(RADIUS_2XL)
+        .max_w(dp(512.))
+        .rounded(radius_2xl())
         .border_1()
         .border_color(border)
         .bg(theme.background)
@@ -458,7 +459,7 @@ pub fn dialog<T: SavedViewsHost>(
                 .child(
                     div()
                         .text_xl()
-                        .line_height(px(28.))
+                        .line_height(dp(28.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .child(title),
@@ -466,7 +467,7 @@ pub fn dialog<T: SavedViewsHost>(
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(theme.muted_foreground)
                         .child(t(
                             "Save your search, filters, and sort order on this device.",
@@ -484,7 +485,7 @@ pub fn dialog<T: SavedViewsHost>(
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(t("View name")),
@@ -515,7 +516,7 @@ pub fn dialog<T: SavedViewsHost>(
                 .border_t_1()
                 .border_color(theme.border)
                 .bg(theme.muted.opacity(0.72))
-                .rounded_b(RADIUS_2XL - px(1.))
+                .rounded_b(radius_2xl() - px(1.))
                 .child(
                     button("saved-view-cancel")
                         .border_color(theme.input)
@@ -551,11 +552,11 @@ pub fn dialog<T: SavedViewsHost>(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(32.))
-                .rounded(RADIUS)
+                .size(dp(32.))
+                .rounded(radius())
                 .cursor_pointer()
                 .hover(move |style| style.bg(accent))
-                .child(icon("x", px(16.), theme.muted_foreground))
+                .child(icon("x", dp(16.), theme.muted_foreground))
                 .on_click(cx.listener(|this, _, _, cx| close(this, cx))),
         );
     let viewport = window.viewport_size();

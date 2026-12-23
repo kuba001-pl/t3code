@@ -11,6 +11,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 
 use super::{SettingsView, store, widgets};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon};
 
@@ -138,14 +139,14 @@ impl SettingsView {
             .id(menu.clone())
             .map(|mark| widgets::tabbed(mark, theme))
             .flex()
-            .size(px(20.))
+            .size(dp(20.))
             .items_center()
             .justify_center()
-            .rounded(px(6.))
+            .rounded(dp(6.))
             .cursor_pointer()
             .when(open, |mark| mark.bg(hover))
             .hover(move |style| style.bg(hover))
-            .child(icon("layers", px(12.), ink))
+            .child(icon("layers", dp(12.), ink))
             .when(!open, |mark| mark.tip(summary))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -153,10 +154,10 @@ impl SettingsView {
             }));
         let sources = open.then(|| {
             deferred(
-                div().absolute().top(px(24.)).left_0().child(
+                div().absolute().top(dp(24.)).left_0().child(
                     crate::menu::popover(theme)
                         .id(SharedString::from(format!("{id}-sources")))
-                        .w(px(320.))
+                        .w(dp(320.))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                         .children(self.sources(id, key, targets, theme, cx)),
                 ),
@@ -236,14 +237,14 @@ impl SettingsView {
                             theme,
                         ))
                 };
-                let section = div().px_3().py(px(10.)).when(index > 0, |section| {
+                let section = div().px_3().py(dp(10.)).when(index > 0, |section| {
                     section.border_t_1().border_color(divider)
                 });
                 if !several {
                     let name = machines(&members, 14., cx).into_iter().map(|name| {
-                        name.pb(px(6.))
+                        name.pb(dp(6.))
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(muted)
                     });
@@ -253,9 +254,9 @@ impl SettingsView {
                     return section.child(layers()).child(
                         div()
                             .px_2()
-                            .pt(px(6.))
+                            .pt(dp(6.))
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_color(muted)
                             .child(t("Same on all machines")),
                     );
@@ -268,9 +269,9 @@ impl SettingsView {
                     .flex()
                     .flex_col()
                     .min_w_0()
-                    .px(px(10.))
-                    .py(px(4.))
-                    .rounded(px(8.))
+                    .px(dp(10.))
+                    .py(dp(4.))
+                    .rounded(dp(8.))
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&fold, cx)))
@@ -287,14 +288,14 @@ impl SettingsView {
                                     .min_w_0()
                                     .truncate()
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .text_color(theme.foreground)
                                     .child(shown(key, &value)),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .text_color(muted)
                                     .child(if set {
                                         t("Environment")
@@ -308,7 +309,7 @@ impl SettingsView {
                                 } else {
                                     "chevron-right"
                                 },
-                                px(12.),
+                                dp(12.),
                                 muted,
                             )),
                     )
@@ -316,16 +317,16 @@ impl SettingsView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap(dp(2.))
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(muted)
                             .children(machines(&members, 12., cx)),
                     );
                 section
                     .child(trigger)
-                    .when(unfolded, |section| section.child(layers().pt(px(6.))))
+                    .when(unfolded, |section| section.child(layers().pt(dp(6.))))
             });
         sections.map(IntoElement::into_any_element).collect()
     }
@@ -346,9 +347,9 @@ fn layer(name: &'static str, value: String, wins: bool, set: bool, theme: &Theme
         .gap_3()
         .px_2()
         .py_1()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .when(wins, |row| row.bg(widgets::fade(theme.foreground, 0.06)))
         .child(
             div()
@@ -363,11 +364,11 @@ fn layer(name: &'static str, value: String, wins: bool, set: bool, theme: &Theme
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .text_color(ink)
-                .child(div().max_w(px(128.)).truncate().child(value))
-                .child(div().size(px(14.)).when(wins, |mark| {
-                    mark.child(icon("check", px(14.), theme.primary))
+                .child(div().max_w(dp(128.)).truncate().child(value))
+                .child(div().size(dp(14.)).when(wins, |mark| {
+                    mark.child(icon("check", dp(14.), theme.primary))
                 })),
         )
         .into_any_element()

@@ -3,16 +3,17 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    StatefulInteractiveElement, Styled, Window, deferred, div,
 };
 use serde_json::{Value, json};
 
 use super::dialogs::{button, input, put};
 use super::{devices, wizard};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::SettingsView;
 use crate::settings::widgets::{self, fade};
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::icon;
 
 const FROM_THREAD_PROJECT: &str = "thread-project";
@@ -34,11 +35,11 @@ fn ghost(id: &str, label: &str, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::D
         .flex_none()
         .items_center()
         .justify_center()
-        .h(px(32.))
-        .px(px(11.))
-        .rounded(RADIUS)
+        .h(dp(32.))
+        .px(dp(11.))
+        .rounded(radius())
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .cursor_pointer()
@@ -62,7 +63,7 @@ fn field(label: &str, control: AnyElement, theme: &Theme) -> AnyElement {
         .child(
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.foreground)
                 .child(label.to_owned()),
         )
@@ -73,7 +74,7 @@ fn field(label: &str, control: AnyElement, theme: &Theme) -> AnyElement {
 fn note(content: impl Into<SharedString>, destructive: bool, theme: &Theme) -> AnyElement {
     div()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(if destructive {
             theme.destructive
         } else {
@@ -98,12 +99,12 @@ fn disclosure(
         .flex()
         .items_center()
         .cursor_pointer()
-        .when(small, |row| row.text_xs().line_height(px(16.)))
-        .when(!small, |row| row.text_sm().line_height(px(20.)))
+        .when(small, |row| row.text_xs().line_height(dp(16.)))
+        .when(!small, |row| row.text_sm().line_height(dp(20.)))
         .text_color(theme.muted_foreground)
         .child(
             div()
-                .w(px(if small { 12. } else { 15. }))
+                .w(dp(if small { 12. } else { 15. }))
                 .flex_none()
                 .child(icon(
                     if open {
@@ -111,7 +112,7 @@ fn disclosure(
                     } else {
                         "disclosure-closed"
                     },
-                    px(if small { 6. } else { 8. }),
+                    dp(if small { 6. } else { 8. }),
                     theme.muted_foreground,
                 )),
         )
@@ -134,7 +135,7 @@ fn check_box(
     div()
         .flex()
         .flex_col()
-        .rounded(px(10.))
+        .rounded(dp(10.))
         .border_1()
         .border_color(fade(theme.border, 0.6))
         .child(
@@ -144,12 +145,12 @@ fn check_box(
                 .justify_between()
                 .gap_3()
                 .px_3()
-                .py(px(10.))
+                .py(dp(10.))
                 .child(
                     div()
                         .min_w_0()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(status.into()),
                 )
@@ -248,7 +249,7 @@ fn availability(platforms: &[Value], theme: &Theme) -> AnyElement {
         .gap_x_4()
         .gap_y_1()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .children(platforms.iter().map(|platform| {
             let name = if platform["platform"] == "ios" {
@@ -263,7 +264,7 @@ fn availability(platforms: &[Value], theme: &Theme) -> AnyElement {
                 .gap_1()
                 .child(icon(
                     if available { "check" } else { "minus" },
-                    px(12.),
+                    dp(12.),
                     theme.muted_foreground,
                 ))
                 .child(if available {
@@ -370,7 +371,7 @@ pub fn ssh(
                     )))
                     .child(
                         div()
-                            .w(px(112.))
+                            .w(dp(112.))
                             .flex_none()
                             .child(field(t("Port"), port, theme)),
                     ),
@@ -385,7 +386,7 @@ pub fn ssh(
     let test =
         widgets::outline_button("device-host-test", None, t("Test connection"), false, theme)
             .when(checking, |button| {
-                button.child(icon("loader-circle", px(12.), theme.foreground))
+                button.child(icon("loader-circle", dp(12.), theme.foreground))
             })
             .when(!valid || checking, |button| button.opacity(0.64))
             .when(valid && !checking, |button| {
@@ -415,9 +416,9 @@ pub fn ssh(
             .border_t_1()
             .border_color(fade(theme.border, 0.6))
             .px_3()
-            .py(px(10.))
+            .py(dp(10.))
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .child(
                 div()
                     .flex()
@@ -436,20 +437,20 @@ pub fn ssh(
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(dp(6.))
                             .text_color(color)
-                            .child(icon(glyph, px(12.), color))
+                            .child(icon(glyph, dp(12.), color))
                             .child(label),
                     ),
             )
             .when(status == "connected", |item| {
                 let platforms = check["platforms"].as_array().cloned().unwrap_or_default();
-                item.child(div().mt(px(6.)).child(availability(&platforms, theme)))
+                item.child(div().mt(dp(6.)).child(availability(&platforms, theme)))
             })
             .when(failed, |item| {
                 item.child(
                     div()
-                        .mt(px(6.))
+                        .mt(dp(6.))
                         .flex()
                         .flex_col()
                         .child(disclosure(
@@ -769,8 +770,8 @@ pub fn eas(
     let token = widgets::field(theme, None)
         .flex_1()
         .min_w_0()
-        .h(px(32.))
-        .px(px(11.))
+        .h(dp(32.))
+        .px(dp(11.))
         .child(div().flex_1().min_w_0().child(token_field));
     let clear = (!token_cleared).then(|| {
         let hover = fade(theme.destructive, 0.1);
@@ -780,11 +781,11 @@ pub fn eas(
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(28.))
-            .rounded(RADIUS)
+            .size(dp(28.))
+            .rounded(radius())
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
-            .child(icon("x", px(14.), theme.destructive))
+            .child(icon("x", dp(14.), theme.destructive))
             .on_click(cx.listener(|this, _, _, cx| {
                 put(this, "dialog-token-state", "cleared");
                 this.scratch.remove("dialog-token");
@@ -850,7 +851,7 @@ pub fn eas(
         .unwrap_or_else(|| FROM_THREAD_PROJECT.to_owned());
     let project_popup = menu_open.then(|| {
         deferred(
-            div().absolute().top(px(32.)).left_0().right_0().child(
+            div().absolute().top(dp(32.)).left_0().right_0().child(
                 crate::menu::surface(theme)
                     .id("device-eas-project-popup")
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
@@ -892,7 +893,7 @@ pub fn eas(
             .when(account_status == "checking", |button| {
                 button
                     .opacity(0.64)
-                    .child(icon("loader-circle", px(12.), theme.foreground))
+                    .child(icon("loader-circle", dp(12.), theme.foreground))
             })
             .when(account_status != "checking", |button| {
                 button.on_click(cx.listener(|this, _, _, cx| check_account(this, cx)))
@@ -941,8 +942,8 @@ pub fn eas(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
-                .child(div().text_sm().line_height(px(20.)).text_color(theme.foreground).child(t("Expo project")))
+                .gap(dp(6.))
+                .child(div().text_sm().line_height(dp(20.)).text_color(theme.foreground).child(t("Expo project")))
                 .child(project)
                 .child(note(
                     t("Sessions bill the project's Expo account. \"From the thread's project\" reads extra.eas.projectId from the project's app config."),

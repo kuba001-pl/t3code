@@ -10,7 +10,7 @@ pub mod model;
 pub mod table;
 pub(crate) mod view;
 
-pub use view::{CODE_SIZE, CodeGutter, LINE_HEIGHT};
+pub use view::{CodeGutter, LINE_HEIGHT};
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -30,6 +30,7 @@ use t3_preview::protocol::Kind;
 use crate::bridge;
 use crate::diff::view::LineNames;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::preview::{self, DocumentPreview};
 use crate::session::{Selection, Session};
 use model::{Entry, Listings, Row};
@@ -238,7 +239,7 @@ impl FilesPanel {
             table: None,
             active_line: 1,
             revealed: None,
-            code: ListState::new(0, ListAlignment::Top, px(800.)),
+            code: ListState::new(0, ListAlignment::Top, dp(800.)),
             tree_scroll: UniformListScrollHandle::new(),
             crumb_menu: None,
             editor_menu: false,

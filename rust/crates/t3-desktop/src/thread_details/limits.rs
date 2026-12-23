@@ -2,13 +2,14 @@
 
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::Value;
 
 use super::gauges::{Gauge, Tone, rows};
 use super::{Request, ThreadDetails};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::store::client_value;
 use crate::settings::widgets;
 use crate::theme::Theme;
@@ -215,10 +216,10 @@ impl ThreadDetails {
 fn set_up(prompt: Prompt, theme: &Theme, cx: &Context<ThreadDetails>) -> AnyElement {
     let ring = crate::dialog::focus_ring(theme);
     let button = widgets::outline_button("usage-set-up", None, t("Set up"), true, theme)
-        .h(px(20.))
-        .px(px(5.))
-        .rounded(px(4.))
-        .text_size(px(11.))
+        .h(dp(20.))
+        .px(dp(5.))
+        .rounded(dp(4.))
+        .text_size(dp(11.))
         .tab_index(0)
         .focus_visible(move |style| style.shadow(vec![ring]))
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(Request::UsageAccess(prompt.clone()))));
@@ -227,7 +228,7 @@ fn set_up(prompt: Prompt, theme: &Theme, cx: &Context<ThreadDetails>) -> AnyElem
         .h_6()
         .items_center()
         .justify_between()
-        .px(px(10.))
+        .px(dp(10.))
         .text_xs()
         .child(div().text_color(theme.muted_foreground).child(t("Limits")))
         .child(button)

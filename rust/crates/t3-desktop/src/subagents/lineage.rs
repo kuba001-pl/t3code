@@ -14,6 +14,7 @@ use t3_client::t3_protocol::common::ThreadId;
 use super::logic::{self, Row, Stop, Timing, Workflow, is_terminal};
 use super::{Card, Intent, OpenSubagent, Subagents, dot_ink};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::theme::Theme;
 use crate::thread_details::rows;
@@ -25,14 +26,14 @@ pub fn mark(glyph: AnyElement, status: &str, theme: &Theme) -> Div {
         .relative()
         .flex()
         .flex_none()
-        .size(px(16.))
+        .size(dp(16.))
         .child(glyph)
         .child(
             div()
                 .absolute()
-                .right(px(-4.))
-                .bottom(px(-4.))
-                .size(px(8.))
+                .right(dp(-4.))
+                .bottom(dp(-4.))
+                .size(dp(8.))
                 .rounded_full()
                 .border_2()
                 .border_color(theme.popover)
@@ -46,7 +47,7 @@ pub fn title(text: impl Into<SharedString>, theme: &Theme) -> Div {
         .min_w_0()
         .truncate()
         .text_sm()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground.opacity(0.85))
         .child(text.into())
@@ -56,8 +57,8 @@ pub fn title(text: impl Into<SharedString>, theme: &Theme) -> Div {
 pub fn trailing(text: impl Into<SharedString>, failed: bool, theme: &Theme) -> Div {
     div()
         .flex_none()
-        .text_size(px(11.))
-        .line_height(px(16.))
+        .text_size(dp(11.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::NORMAL)
         .text_color(if failed {
             theme.destructive
@@ -71,8 +72,8 @@ pub fn trailing(text: impl Into<SharedString>, failed: bool, theme: &Theme) -> D
 pub fn section_status(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .flex_none()
-        .text_size(px(10.))
-        .line_height(px(10.))
+        .text_size(dp(10.))
+        .line_height(dp(10.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.error_foreground)
         .child(text.into())
@@ -134,8 +135,8 @@ impl Subagents {
 
     fn line(&self, line: Line, end: f32, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let glyph = match &line.driver {
-            Some(driver) => driver_icon(driver, px(16.), theme),
-            None => icon("bot", px(16.), theme.muted_foreground).into_any_element(),
+            Some(driver) => driver_icon(driver, dp(16.), theme),
+            None => icon("bot", dp(16.), theme.muted_foreground).into_any_element(),
         };
         let key = line.key.clone();
         let row = rows::row(SharedString::from(format!("lineage-{key}")), theme)
@@ -152,11 +153,11 @@ impl Subagents {
                     div()
                         .absolute()
                         .top(gpui_kit::relative(0.5))
-                        .left(px(-12.))
+                        .left(dp(-12.))
                         .child(gpui_kit::deferred(
                             gpui_kit::anchored()
                                 .anchor(gpui_kit::Anchor::RightCenter)
-                                .snap_to_window_with_margin(px(4.))
+                                .snap_to_window_with_margin(dp(4.))
                                 .child(line.card.render(line.title, theme)),
                         )),
                 )
@@ -215,10 +216,10 @@ impl Subagents {
         };
         let ink = theme.destructive;
         let glyph = if self.stopping.as_ref() == Some(&key) {
-            icon("loader-circle", px(12.), ink).into_any_element()
+            icon("loader-circle", dp(12.), ink).into_any_element()
         } else {
             div()
-                .size(px(9.))
+                .size(dp(9.))
                 .rounded(px(1.5))
                 .bg(ink)
                 .into_any_element()
@@ -245,7 +246,7 @@ impl Subagents {
                 .items_center()
                 .invisible()
                 .group_hover(group.clone(), Styled::visible)
-                .child(div().rounded(px(6.)).bg(theme.popover).child(button))
+                .child(div().rounded(dp(6.)).bg(theme.popover).child(button))
                 .into_any_element(),
         )
     }
@@ -330,7 +331,7 @@ impl Subagents {
             .phases
             .iter()
             .filter(|phase| !phase.members.is_empty());
-        let mut list = div().flex().flex_col().pl(px(26.));
+        let mut list = div().flex().flex_col().pl(dp(26.));
         for phase in phases {
             let at = (row.key.clone(), phase.index);
             let open = self.phases.get(&at).copied().unwrap_or(phase.running);
@@ -363,7 +364,7 @@ impl Subagents {
                     } else {
                         "chevron-right"
                     },
-                    px(14.),
+                    dp(14.),
                     ink,
                 ))
                 .on_click(cx.listener(move |this, _, _, cx| {

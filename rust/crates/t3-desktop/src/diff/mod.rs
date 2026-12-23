@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 
 use crate::bridge;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::{Selection, Session, ThreadModel};
 use crate::ui::theme;
 use patch::{Change, FileDiff, Row};
@@ -376,7 +377,7 @@ impl DiffPanel {
             commits: Commits::default(),
             refs: Refs::default(),
             ref_query,
-            list: ListState::new(0, ListAlignment::Top, px(600.)),
+            list: ListState::new(0, ListAlignment::Top, dp(600.)),
             rows: Vec::new(),
             scroll_x: HashMap::new(),
             expansions: HashMap::new(),
@@ -1803,8 +1804,8 @@ fn recorded_content<'a>(
                     .id(*label)
                     .overflow_x_scroll()
                     .font_family(crate::prefs::mono_font())
-                    .text_size(px(11.))
-                    .line_height(px(16.))
+                    .text_size(dp(11.))
+                    .line_height(dp(16.))
                     .map(|block| {
                         if wraps {
                             block
@@ -1965,9 +1966,9 @@ impl DiffPanel {
                 .border_color(theme.border.opacity(0.7))
                 .bg(theme.muted.opacity(0.4))
                 .px_3()
-                .py(px(6.))
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .py(dp(6.))
+                .text_size(dp(11.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(text)
         };
@@ -2004,7 +2005,7 @@ impl DiffPanel {
                     div().px_3().child(
                         div()
                             .mb_2()
-                            .text_size(px(11.))
+                            .text_size(dp(11.))
                             .text_color(theme.error_foreground.opacity(0.8))
                             .child(error.clone()),
                     ),

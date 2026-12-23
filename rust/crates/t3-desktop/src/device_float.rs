@@ -21,9 +21,10 @@ use t3_client::t3_protocol::shell::ServerKey;
 use crate::device_panel::{self, Device};
 use crate::device_stream::{DeviceStream, Phase, Status};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::right_panel::{RightPanel, RightPanelEvent};
 use crate::session::{Page, Session};
-use crate::theme::RADIUS;
+use crate::theme::radius;
 use crate::ui::{Tipped, icon, theme};
 
 use crate::thread_details::CLEARANCE;
@@ -929,12 +930,12 @@ impl DeviceFloat {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(24.))
-                .rounded(px(6.))
+                .size(dp(24.))
+                .rounded(dp(6.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .tip(label)
-                .child(icon(glyph, px(14.), theme.muted_foreground))
+                .child(icon(glyph, dp(14.), theme.muted_foreground))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
         div()
@@ -962,11 +963,11 @@ impl DeviceFloat {
                 if open {
                     handle
                         .flex()
-                        .h(px(32.))
+                        .h(dp(32.))
                         .items_center()
-                        .gap(px(2.))
-                        .p(px(2.))
-                        .rounded(RADIUS)
+                        .gap(dp(2.))
+                        .p(dp(2.))
+                        .rounded(radius())
                         .border_1()
                         .border_color(theme.border.opacity(0.8))
                         .bg(theme.popover.opacity(0.92))
@@ -981,12 +982,12 @@ impl DeviceFloat {
                                 .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                         )
                 } else {
-                    handle.size(px(12.)).child(
+                    handle.size(dp(12.)).child(
                         div()
                             .absolute()
                             .top(px(-1.))
                             .right(px(-1.))
-                            .size(px(10.))
+                            .size(dp(10.))
                             .rounded_full()
                             .border_1()
                             .border_color(theme.background.opacity(0.7))

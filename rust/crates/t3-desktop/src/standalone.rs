@@ -6,8 +6,9 @@ use gpui_kit::{
 };
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
-use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, Theme};
+use crate::theme::{Theme, radius, radius_2xl, radius_xl};
 
 /// The page: `bg-background px-4 py-10`, the card `max-w-xl rounded-2xl border p-6` in
 /// `dialog-glass` (background/80 over the background, drawn opaque here).
@@ -27,9 +28,9 @@ pub fn page(theme: &Theme, children: Vec<AnyElement>) -> Div {
                 .flex()
                 .flex_col()
                 .w_full()
-                .max_w(px(576.))
+                .max_w(dp(576.))
                 .p_6()
-                .rounded(RADIUS_2XL)
+                .rounded(radius_2xl())
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.background)
@@ -65,19 +66,19 @@ pub fn header(title: impl Into<String>, description: impl Into<String>, theme: &
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .h(px(28.))
+                .gap(dp(6.))
+                .h(dp(28.))
                 .child(
                     svg()
                         .path("icons/t3-wordmark.svg")
-                        .w(px(20.))
-                        .h(px(12.))
+                        .w(dp(20.))
+                        .h(dp(12.))
                         .text_color(theme.foreground),
                 )
                 .child(
                     div()
-                        .text_size(px(18.))
-                        .line_height(px(28.))
+                        .text_size(dp(18.))
+                        .line_height(dp(28.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
                         .child(t("Code")),
@@ -87,7 +88,7 @@ pub fn header(title: impl Into<String>, description: impl Into<String>, theme: &
             div()
                 .mt_6()
                 .text_xl()
-                .line_height(px(25.))
+                .line_height(dp(25.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title.into()),
         )
@@ -95,7 +96,7 @@ pub fn header(title: impl Into<String>, description: impl Into<String>, theme: &
             div()
                 .mt_2()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(description.into()),
         )
@@ -104,14 +105,14 @@ pub fn header(title: impl Into<String>, description: impl Into<String>, theme: &
 /// `Alert variant="error"`: `rounded-xl`, destructive/16 fill, destructive/32 border, text-sm.
 pub fn error_alert(message: impl Into<String>, theme: &Theme) -> Div {
     div()
-        .px(px(15.))
-        .py(px(12.))
-        .rounded(RADIUS_XL)
+        .px(dp(15.))
+        .py(dp(12.))
+        .rounded(radius_xl())
         .border_1()
         .border_color(theme.destructive.opacity(0.32))
         .bg(theme.destructive.opacity(0.16))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(fade(theme.error_foreground, 0.8))
         .child(message.into())
 }
@@ -121,12 +122,12 @@ pub fn note(theme: &Theme) -> Div {
     div()
         .px_3()
         .py_3()
-        .rounded(RADIUS)
+        .rounded(radius())
         .border_1()
         .border_color(fade(theme.border, 0.7))
         .bg(theme.background)
         .text_xs()
-        .line_height(px(19.5))
+        .line_height(dp(19.5))
         .text_color(theme.muted_foreground)
 }
 
@@ -135,9 +136,9 @@ pub fn field(input: impl IntoElement, theme: &Theme) -> Div {
     div()
         .flex()
         .items_center()
-        .h(px(32.))
-        .px(px(11.))
-        .rounded(RADIUS)
+        .h(dp(32.))
+        .px(dp(11.))
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(field_bg(theme))
@@ -155,7 +156,7 @@ pub fn labelled(label: &'static str, field: Div, theme: &Theme) -> Div {
         .child(
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(label),

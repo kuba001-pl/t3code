@@ -23,6 +23,7 @@ use crate::attachments::size_label;
 use crate::files::Text;
 use crate::files::view::source_preview;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::{icon, theme};
 
@@ -220,7 +221,7 @@ impl ArchiveView {
                             let lines = gpui_kit::ListState::new(
                                 text.lines.len(),
                                 gpui_kit::ListAlignment::Top,
-                                px(400.),
+                                dp(400.),
                             );
                             Opened::Text(Arc::new(text), lines)
                         }
@@ -283,7 +284,7 @@ impl ArchiveView {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(px(40.))
+            .h(dp(40.))
             .px_3()
             .border_b_1()
             .border_color(border(theme))
@@ -320,8 +321,8 @@ impl ArchiveView {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(32.))
-            .px(px(6.))
+            .h(dp(32.))
+            .px(dp(6.))
             .text_color(theme.muted_foreground)
             .child(div().flex_1().px_3().child(t("Name")))
             .child(cell(80.).child(t("Size")))
@@ -342,7 +343,7 @@ impl ArchiveView {
                     .flex()
                     .w_full()
                     .items_center()
-                    .h(px(ROW))
+                    .h(dp(ROW))
                     .border_b_1()
                     .border_color(border(theme))
                     .hover(move |style| style.bg(hover))
@@ -351,7 +352,7 @@ impl ArchiveView {
                             color: theme.ring,
                             offset: gpui_kit::Point::default(),
                             blur_radius: px(0.),
-                            spread_radius: px(2.),
+                            spread_radius: dp(2.),
                             inset: true,
                         }])
                     })
@@ -369,7 +370,7 @@ impl ArchiveView {
                             .gap_2()
                             .px_3()
                             .hover(move |style| style.text_color(primary))
-                            .child(icon(glyph, px(16.), theme.muted_foreground).flex_none())
+                            .child(icon(glyph, dp(16.), theme.muted_foreground).flex_none())
                             .child(
                                 div()
                                     .min_w_0()
@@ -380,7 +381,7 @@ impl ArchiveView {
                     .child(
                         div()
                             .flex_none()
-                            .w(px(80.))
+                            .w(dp(80.))
                             .px_3()
                             .text_right()
                             .text_color(theme.muted_foreground)
@@ -389,7 +390,7 @@ impl ArchiveView {
                     .child(
                         div()
                             .flex_none()
-                            .w(px(112.))
+                            .w(dp(112.))
                             .px_3()
                             .text_right()
                             .whitespace_nowrap()
@@ -408,7 +409,7 @@ impl ArchiveView {
             .flex_1()
             .min_h_0()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .child(head)
             .child(if self.rows.is_empty() {
                 div()
@@ -419,7 +420,7 @@ impl ArchiveView {
             } else {
                 list.flex_1()
                     .min_h_0()
-                    .px(px(6.))
+                    .px(dp(6.))
                     .track_scroll(&self.scroll)
                     .into_any_element()
             })

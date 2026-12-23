@@ -15,6 +15,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 use super::Sidebar;
 use crate::force_stop::{force_stop, is_stopping};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Machine;
 use crate::settings::pages::diagnostics::bytes;
 use crate::theme::Theme;
@@ -285,10 +286,10 @@ impl Sidebar {
             .flex()
             .items_center()
             .w_full()
-            .h(px(28.))
-            .gap(px(6.))
-            .px(px(7.))
-            .rounded(px(6.))
+            .h(dp(28.))
+            .gap(dp(6.))
+            .px(dp(7.))
+            .rounded(dp(6.))
             .border_1()
             .border_color(warning.opacity(if is_open { 0.4 } else { 0.32 }))
             .bg(if is_open { hover } else { rest })
@@ -299,8 +300,8 @@ impl Sidebar {
             .text_sm()
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink)
-            .child(icon("triangle-alert", px(14.), ink).flex_none())
-            .child(div().mr(px(20.)).min_w_0().truncate().child(label.clone()))
+            .child(icon("triangle-alert", dp(14.), ink).flex_none())
+            .child(div().mr(dp(20.)).min_w_0().truncate().child(label.clone()))
             .on_hover(cx.listener(|this, over: &bool, _, _| this.over_pressure = *over))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.pressure_open = !this.pressure_open;
@@ -319,20 +320,20 @@ impl Sidebar {
             div()
                 .id("host-pressure-dismiss")
                 .absolute()
-                .top(px(6.))
+                .top(dp(6.))
                 .right_1()
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(16.))
-                .rounded(px(6.))
+                .size(dp(16.))
+                .rounded(dp(6.))
                 .tab_index(0)
                 .opacity(0.)
                 .group_hover("host-pressure", |style| style.opacity(1.))
                 .focus_visible(|style| style.opacity(1.))
                 .hover(move |style| style.bg(warning.opacity(0.24)))
                 .cursor_pointer()
-                .child(icon("x", px(12.), ink.opacity(0.64)))
+                .child(icon("x", dp(12.), ink.opacity(0.64)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.hide_pressure(default, cx);
@@ -344,7 +345,7 @@ impl Sidebar {
                 .group("host-pressure")
                 .relative()
                 .flex_none()
-                .mx(px(18.))
+                .mx(dp(18.))
                 .pt_1()
                 .child(
                     div()
@@ -356,8 +357,8 @@ impl Sidebar {
                                 deferred(
                                     anchored()
                                         .anchor(Anchor::BottomLeft)
-                                        .offset(point(px(0.), px(-4.)))
-                                        .snap_to_window_with_margin(px(5.))
+                                        .offset(point(px(0.), dp(-4.)))
+                                        .snap_to_window_with_margin(dp(5.))
                                         .child(details),
                                 )
                                 .with_priority(1),
@@ -422,12 +423,12 @@ impl Sidebar {
                         div()
                             .truncate()
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .child(entry.label.clone()),
                     )
                     .when(kinds.len() > 1, |section| {
-                        section.child(small(names.join(" · "), theme).mt(px(2.)))
+                        section.child(small(names.join(" · "), theme).mt(dp(2.)))
                     })
                     .children(self.agents(entry, theme, cx));
                 parts.push(section.into_any_element());
@@ -448,7 +449,7 @@ impl Sidebar {
             .border_color(theme.border.opacity(0.6))
             .pt_2()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .child(
                 div()
                     .text_color(theme.muted_foreground)
@@ -548,7 +549,7 @@ impl Sidebar {
                 .items_center()
                 .gap_2()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .child(div().flex().flex_1().min_w_0().child(label))
                 .child(
                     div()
@@ -573,8 +574,8 @@ impl Sidebar {
 /// `text-2xs text-muted-foreground`.
 fn small(text: String, theme: &Theme) -> Div {
     div()
-        .text_size(px(11.))
-        .line_height(px(16.))
+        .text_size(dp(11.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .child(text)
 }
@@ -594,7 +595,7 @@ fn explanations(
                 block.child(
                     div()
                         .text_sm()
-                        .line_height(px(14.))
+                        .line_height(dp(14.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title(kind, name)),
                 )
@@ -602,7 +603,7 @@ fn explanations(
             .child(
                 small(explanation(kind, pressure), theme)
                     .mt_1()
-                    .max_w(px(256.)),
+                    .max_w(dp(256.)),
             )
             .into_any_element()
     };

@@ -7,7 +7,8 @@ use gpui_kit::{
 };
 
 use crate::i18n::t;
-use crate::theme::{RADIUS, Theme};
+use crate::prefs::dp;
+use crate::theme::{Theme, radius};
 use crate::ui::icon;
 
 /// `hover:bg-black/[0.035] dark:hover:bg-white/[0.08]`.
@@ -26,12 +27,12 @@ pub fn plain(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .flex()
         .items_center()
         .w_full()
-        .h(px(32.))
-        .gap(px(10.))
-        .px(px(11.))
-        .rounded(RADIUS)
-        .text_size(px(13.))
-        .line_height(px(18.))
+        .h(dp(32.))
+        .gap(dp(10.))
+        .px(dp(11.))
+        .rounded(radius())
+        .text_size(dp(13.))
+        .line_height(dp(18.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground.opacity(0.8))
 }
@@ -51,15 +52,15 @@ pub fn heading(title: impl Into<SharedString>, actions: Option<AnyElement>, them
         .items_center()
         .justify_between()
         .gap_2()
-        .min_h(px(32.))
+        .min_h(dp(32.))
         .mb_1()
-        .px(px(10.))
+        .px(dp(10.))
         .child(
             div()
                 .min_w_0()
                 .truncate()
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .text_size(dp(11.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
                 .child(title.into()),
@@ -81,8 +82,8 @@ pub fn action(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(24.))
-        .rounded(px(6.))
+        .size(dp(24.))
+        .rounded(dp(6.))
         .map(|button| {
             if enabled {
                 button.cursor_pointer().hover(move |style| style.bg(fill))
@@ -117,10 +118,10 @@ pub fn secondary(
         .flex_none()
         .items_center()
         .justify_center()
-        .w(px(32.))
-        .min_h(px(32.))
+        .w(dp(32.))
+        .min_h(dp(32.))
         .self_stretch()
-        .rounded_r(RADIUS)
+        .rounded_r(radius())
         .when(open, |half| half.bg(fill))
         .map(|half| {
             if enabled {
@@ -129,7 +130,7 @@ pub fn secondary(
                 half.opacity(0.64)
             }
         })
-        .child(icon("chevron-down", px(16.), theme.muted_foreground))
+        .child(icon("chevron-down", dp(16.), theme.muted_foreground))
 }
 
 /// The hairline between two halves, shown while the row is in use.
@@ -138,7 +139,7 @@ fn hairline(open: bool, theme: &Theme) -> Div {
     div()
         .flex_none()
         .w(px(1.))
-        .h(px(16.))
+        .h(dp(16.))
         .when(open, |rule| rule.bg(line))
         .group_hover("details-split", move |style| style.bg(line))
 }
@@ -152,7 +153,7 @@ pub fn split(primary: impl IntoElement, open: bool, theme: &Theme) -> Div {
         .flex()
         .items_center()
         .w_full()
-        .rounded(RADIUS)
+        .rounded(radius())
         .when(open, |row| row.bg(fill))
         .hover(move |style| style.bg(fill))
         .child(primary)
@@ -176,8 +177,8 @@ pub fn select(
         .flex()
         .items_center()
         .w_full()
-        .h(px(32.))
-        .rounded(RADIUS)
+        .h(dp(32.))
+        .rounded(radius())
         .cursor_pointer()
         .when(open, |row| row.bg(fill))
         .hover(move |style| style.bg(fill))
@@ -207,7 +208,7 @@ pub fn more(id: &'static str, expanded: bool, remaining: usize, theme: &Theme) -
             } else {
                 "chevron-down"
             },
-            px(16.),
+            dp(16.),
             theme.muted_foreground,
         ))
         .child(if expanded {

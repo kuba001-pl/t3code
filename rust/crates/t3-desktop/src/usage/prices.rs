@@ -24,6 +24,7 @@ use super::tabular;
 use crate::dialog::{self, Dismissed};
 use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::settings::widgets;
 use crate::theme::Theme;
@@ -506,11 +507,11 @@ impl PriceDialog {
         let invalid = place.1 == MODEL && matches!(sheet.errors.get(&place.0), Some(Some(_)));
         let mono = place.1 >= PRICE;
         let field = widgets::field(&theme, None)
-            .h(px(30.))
+            .h(dp(30.))
             .w_full()
             .min_w_0()
             .px(px(1.))
-            .rounded(px(6.))
+            .rounded(dp(6.))
             .when(invalid, |field| {
                 field.border_color(theme.destructive.opacity(0.36))
             })
@@ -573,9 +574,9 @@ impl PriceDialog {
                 .id(("usage-price-offer", index))
                 .px_2()
                 .py_1()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .cursor_pointer()
                 .when(on == Some(index), |row| row.bg(accent).text_color(ink))
                 .hover(move |style| style.bg(accent).text_color(ink))
@@ -591,11 +592,11 @@ impl PriceDialog {
         });
         Some(
             deferred(
-                div().absolute().top(px(32.)).left_0().child(
+                div().absolute().top(dp(32.)).left_0().child(
                     crate::ui::popup(&theme)
                         .id("usage-price-offers")
-                        .min_w(px(180.))
-                        .max_h(px(208.))
+                        .min_w(dp(180.))
+                        .max_h(dp(208.))
                         .p_1()
                         .overflow_y_scroll()
                         .children(rows),
@@ -653,12 +654,12 @@ impl PriceDialog {
         let ring = dialog::focus_ring(theme);
         let open = self.list_open && !locked;
         let trigger = widgets::outline_button("usage-prices-apply", None, label, false, theme)
-            .h(px(28.))
-            .px(px(9.))
-            .gap(px(6.))
+            .h(dp(28.))
+            .px(dp(9.))
+            .gap(dp(6.))
             .track_focus(&self.list)
             .focus_visible(move |style| style.shadow(vec![ring]))
-            .child(icon("chevron-down", px(14.), muted))
+            .child(icon("chevron-down", dp(14.), muted))
             .map(|trigger| {
                 if locked {
                     return trigger.opacity(0.64).cursor_default();
@@ -702,7 +703,7 @@ impl PriceDialog {
             });
             let rows: Vec<AnyElement> = rows.collect();
             deferred(
-                div().absolute().top(px(32.)).left_0().child(
+                div().absolute().top(dp(32.)).left_0().child(
                     menu::surface(theme)
                         .id("usage-prices-machines")
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -736,7 +737,7 @@ impl PriceDialog {
                         div()
                             .flex_none()
                             .text_sm()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .child(t("Apply to")),
                     )
@@ -745,7 +746,7 @@ impl PriceDialog {
             .child(
                 div()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(muted)
                     .child(t("USD / million tokens")),
             )
@@ -772,7 +773,7 @@ impl PriceDialog {
         });
         let head = div()
             .flex()
-            .h(px(40.))
+            .h(dp(40.))
             .items_center()
             .border_b_1()
             .border_color(theme.border)
@@ -781,7 +782,7 @@ impl PriceDialog {
                 (labels.zip(widths))
                     .map(|(label, width)| div().flex_none().w(px(width)).px_2().child(label)),
             )
-            .child(div().flex_none().w(px(40.)).px_2().child(add));
+            .child(div().flex_none().w(dp(40.)).px_2().child(add));
         let last = sheet.rows.len().saturating_sub(1);
         let rows: Vec<Div> = (sheet.rows.iter().enumerate())
             .map(|(index, row)| {
@@ -807,7 +808,7 @@ impl PriceDialog {
                 })
         });
         div()
-            .rounded(crate::theme::RADIUS)
+            .rounded(crate::theme::radius())
             .border_1()
             .border_color(theme.border)
             .child(
@@ -815,7 +816,7 @@ impl PriceDialog {
                     .id("usage-price-table")
                     .overflow_x_scroll()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .child(
                         div()
                             .w(px(whole))
@@ -943,9 +944,9 @@ impl PriceDialog {
             };
             let button = widgets::ghost_button("usage-prices-discard", None, None, 32., theme)
                 .w_auto()
-                .px(px(11.))
+                .px(dp(11.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .child(label);
             let button = dialog::focusable(button, &self.stops[0], theme);
             if pending {
@@ -976,7 +977,7 @@ impl PriceDialog {
                 div()
                     .flex_1()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .children(note),
             )
@@ -1007,8 +1008,8 @@ fn small_button(
         .items_center()
         .justify_center()
         .size_6()
-        .rounded(crate::theme::RADIUS)
-        .child(icon(glyph, px(14.), theme.foreground.opacity(0.8)));
+        .rounded(crate::theme::radius())
+        .child(icon(glyph, dp(14.), theme.foreground.opacity(0.8)));
     if disabled {
         return button.opacity(0.64);
     }
@@ -1024,11 +1025,11 @@ impl Render for PriceDialog {
         let theme = theme(cx).clone();
         let muted = theme.muted_foreground;
         let sheet = self.sheet(cx);
-        let width = f32::from(window.viewport_size().width - px(32.)).min(WIDTH) - 50.;
+        let width = f32::from(window.viewport_size().width - dp(32.)).min(WIDTH) - 50.;
         let note = |text: String| {
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(muted)
                 .child(text)
         };
@@ -1041,7 +1042,7 @@ impl Render for PriceDialog {
             vec![
                 note(text.into())
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .into_any_element(),
             ]
         } else {
@@ -1071,7 +1072,7 @@ impl Render for PriceDialog {
                     .justify_between()
                     .gap_3()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .child(
                         div()
                             .min_w_0()

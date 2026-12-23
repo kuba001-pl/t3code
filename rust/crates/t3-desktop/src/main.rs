@@ -103,6 +103,7 @@ mod workflows;
 mod workspace;
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use gpui_kit::{
     App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowAppearance, WindowBounds,
     WindowOptions, actions, px, size,
@@ -172,10 +173,18 @@ pub fn set_appearance(appearance: Appearance, cx: &mut App) {
                 Some(Theme::from_roles(&roles, appearance))
             })
         })
-        .unwrap_or_else(|| Theme::new(appearance));
+        .unwrap_or_else(|| Theme::new(appearance))
+        .settled(prefs::contrast(), prefs::glass());
     theme.apply_to_components(syntax.as_ref(), cx);
     cx.set_global(theme);
     cx.refresh_windows();
+}
+
+/// The shown theme again, after a setting that its colours depend on changed.
+pub fn repaint_theme(cx: &mut App) {
+    if let Some(theme) = cx.try_global::<Theme>() {
+        set_appearance(theme.appearance, cx);
+    }
 }
 
 fn system_appearance(cx: &App) -> Appearance {
@@ -333,7 +342,7 @@ fn open_main_window(cx: &mut App) {
         app_id: Some(std::env::var("T3_DESKTOP_APP_ID").unwrap_or_else(|_| "t3code".into())),
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(1200.), px(800.)),
+            size(px(1200.), dp(800.)),
             cx,
         ))),
         ..Default::default()

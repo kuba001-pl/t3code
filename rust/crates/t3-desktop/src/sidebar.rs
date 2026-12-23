@@ -29,8 +29,9 @@ use t3_client::t3_protocol::shell::{ProjectShell, ThreadShell};
 use crate::composer::SavedDrafts;
 use crate::context_menu::{KeyOutcome, MenuState};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::project_groups::Grouping;
-use crate::project_icon::{ICON_SIZE, project_icon, project_icon_with};
+use crate::project_icon::{icon_size, project_icon, project_icon_with};
 use crate::session::{Selection, Session};
 use crate::theme::{TOPBAR_HEIGHT, Theme};
 use crate::thread_list::Shelves;
@@ -40,7 +41,6 @@ use crate::ui::{Tipped, icon, indicator_style, provider_icon, theme};
 use crate::{ToggleSidebar, snooze, time};
 
 /// `rounded-md`.
-const ROW_RADIUS: Pixels = px(6.);
 
 pub struct Sidebar {
     session: Entity<Session>,
@@ -188,7 +188,7 @@ impl Sidebar {
                         .top_0()
                         .left_0()
                         .right_0()
-                        .h(px(80.))
+                        .h(dp(80.))
                         .overflow_hidden()
                         .child(
                             gpui_kit::img(if theme.is_dark() {
@@ -197,19 +197,19 @@ impl Sidebar {
                                 "images/stage-dev-light.png"
                             })
                             .w(px(2000.))
-                            .h(px(80.)),
+                            .h(dp(80.)),
                         ),
                 )
             })
             .child(
                 div()
                     .id("toggle-sidebar")
-                    .ml(px(10.))
+                    .ml(dp(10.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(28.))
-                    .rounded(ROW_RADIUS)
+                    .size(dp(28.))
+                    .rounded(dp(6.))
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .track_focus(&self.toggle_focus)
@@ -221,14 +221,14 @@ impl Sidebar {
                         }
                         style.shadow(vec![ring])
                     })
-                    .child(icon("panel-left-close", px(16.), control))
+                    .child(icon("panel-left-close", dp(16.), control))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx)),
             )
             // `SidebarBrand` is `hidden md:flex`.
             .when(!mobile, |header| {
                 header.child(
                     div()
-                        .ml(px(4.))
+                        .ml(dp(4.))
                         .flex()
                         .items_center()
                         .gap_1()
@@ -237,8 +237,8 @@ impl Sidebar {
                         .child(
                             svg()
                                 .path("icons/t3-wordmark.svg")
-                                .w(px(16.6))
-                                .h(px(10.))
+                                .w(dp(16.6))
+                                .h(dp(10.))
                                 .text_color(brand),
                         )
                         .child(div().text_color(brand_muted).child(t("Code"))),
@@ -254,20 +254,20 @@ impl Sidebar {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(28.))
-                .rounded(ROW_RADIUS)
+                .size(dp(28.))
+                .rounded(dp(6.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
-                .child(icon(name, px(16.), theme.sidebar_icon))
+                .child(icon(name, dp(16.), theme.sidebar_icon))
         };
         div()
             .flex()
             .flex_none()
             .items_center()
-            .h(px(32.))
-            .mx(px(8.))
-            .mt(px(8.))
-            .gap(px(12.))
+            .h(dp(32.))
+            .mx(dp(8.))
+            .mt(dp(8.))
+            .gap(dp(12.))
             .child(
                 div()
                     .flex()
@@ -275,12 +275,12 @@ impl Sidebar {
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .h(px(32.))
+                    .h(dp(32.))
                     .px_2()
-                    .rounded(ROW_RADIUS)
+                    .rounded(dp(6.))
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(icon("search", px(16.), theme.sidebar_icon))
+                    .child(icon("search", dp(16.), theme.sidebar_icon))
                     .child(
                         div()
                             .flex_1()
@@ -453,12 +453,12 @@ impl Sidebar {
             div()
                 .flex_1()
                 .min_w_0()
-                .h(px(20.))
-                .rounded(px(4.))
+                .h(dp(20.))
+                .rounded(dp(4.))
                 .bg(theme.card)
                 .border_1()
                 .border_color(theme.foreground)
-                .px(px(3.))
+                .px(dp(3.))
                 .flex()
                 .items_center()
                 .text_sm()
@@ -478,7 +478,7 @@ impl Sidebar {
                     Input::new(&rename.input)
                         .appearance(false)
                         .px_0()
-                        .h(px(18.)),
+                        .h(dp(18.)),
                 ),
         )
     }
@@ -501,7 +501,7 @@ impl Sidebar {
                 .gap_1()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(color)
-                .child(icon(icon_name, px(14.), color))
+                .child(icon(icon_name, dp(14.), color))
                 .child(label)
                 .into_any_element(),
             None => div()
@@ -523,7 +523,7 @@ impl Sidebar {
                 .relative()
                 .flex()
                 .flex_none()
-                .h(px(20.))
+                .h(dp(20.))
                 .items_stretch()
                 .justify_end()
                 .text_xs()
@@ -534,29 +534,29 @@ impl Sidebar {
                 })
                 .children(controls);
         self.row_shell(thread, cx)
-            .py(px(2.))
+            .py(dp(2.))
             .mb(px(1.))
             .when(lifted.is_some_and(|row| row.in_group), |row| {
-                row.pl(px(20.))
+                row.pl(dp(20.))
             })
             .child(
                 self.surface(look.active, look.draft, menu_open, lifted, theme)
                     .flex()
                     .flex_col()
-                    .h(px(78.))
-                    .px(px(10.))
-                    .py(px(8.))
+                    .h(dp(78.))
+                    .px(dp(10.))
+                    .py(dp(8.))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
-                            .h(px(20.))
+                            .gap(dp(6.))
+                            .h(dp(20.))
                             .children(look.draft.then(|| draft_mark(theme)))
                             .child(project_icon(
                                 look.project,
                                 look.project.map_or("", |project| &project.title),
-                                ICON_SIZE,
+                                icon_size(),
                                 theme,
                             ))
                             .when(
@@ -567,7 +567,7 @@ impl Sidebar {
                             )
                             .children(
                                 pressure::note(session.machine(thread.server), &thread.id).map(
-                                    |_| icon("triangle-alert", px(12.), theme.warning_foreground),
+                                    |_| icon("triangle-alert", dp(12.), theme.warning_foreground),
                                 ),
                             )
                             .child(
@@ -585,10 +585,10 @@ impl Sidebar {
                         Some(input) => input.mt_1().flex_none().w_full(),
                         None => div()
                             .mt_1()
-                            .h(px(20.))
+                            .h(dp(20.))
                             .truncate()
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .font_weight(look.weight)
                             .text_color(look.color)
                             .child(look.title),
@@ -665,7 +665,7 @@ impl Sidebar {
             let hover = lifted.hovered.then_some(theme.sidebar_row_hover);
             let base = theme.sidebar.blend(hover.unwrap_or_default());
             return div()
-                .rounded(ROW_RADIUS)
+                .rounded(dp(6.))
                 .bg(base.blend(theme.sidebar_row_active))
                 .shadow_lg()
                 .map(crate::ui::css_blur);
@@ -675,7 +675,7 @@ impl Sidebar {
         } else {
             (gpui_kit::transparent_black(), theme.sidebar_row_hover)
         };
-        div().rounded(ROW_RADIUS).cursor_pointer().when_else(
+        div().rounded(dp(6.)).cursor_pointer().when_else(
             active,
             |row| {
                 row.bg(theme.sidebar_row_active)
@@ -685,7 +685,7 @@ impl Sidebar {
                             div()
                                 .absolute()
                                 .inset_0()
-                                .rounded(ROW_RADIUS)
+                                .rounded(dp(6.))
                                 .border_1()
                                 .border_color(theme.sidebar_border.opacity(0.7)),
                         )
@@ -775,14 +775,14 @@ impl Sidebar {
             badges.reverse();
         }
         div()
-            .mt(px(2.))
+            .mt(dp(2.))
             .flex()
             .items_center()
-            .gap(px(6.))
-            .h(px(16.))
+            .gap(dp(6.))
+            .h(dp(16.))
             .text_xs()
             .text_color(theme.secondary_label)
-            .child(icon(machine.icon(), px(14.), theme.icon_muted))
+            .child(icon(machine.icon(), dp(14.), theme.icon_muted))
             .child(
                 div()
                     .flex_1()
@@ -794,7 +794,7 @@ impl Sidebar {
             .child(div().opacity(0.6).child(provider_icon(
                 &thread.provider_instance_id,
                 machine,
-                px(14.),
+                dp(14.),
                 theme,
             )))
     }
@@ -847,31 +847,31 @@ impl Sidebar {
         self.row_shell(thread, cx)
             .mb(px(1.))
             .when(lifted.is_some_and(|row| row.in_group), |row| {
-                row.pl(px(20.))
+                row.pl(dp(20.))
             })
             .child(
                 self.surface(active, draft, false, lifted, theme)
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .h(px(36.))
-                    .px(px(10.))
+                    .gap(dp(10.))
+                    .h(dp(36.))
+                    .px(dp(10.))
                     .child(project_icon_with(
                         project,
                         project.map_or("", |project| &project.title),
-                        ICON_SIZE,
+                        icon_size(),
                         theme,
                         !hovered && (section == Section::Settled || !active),
                     ))
                     .children(draft.then(|| draft_mark(theme)))
                     .child(match self.rename_input(thread, theme, cx) {
-                        Some(input) => input.mx(px(-4.)),
+                        Some(input) => input.mx(dp(-4.)),
                         None => div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .text_color(if lit {
                                 theme.sidebar_foreground
                             } else {
@@ -883,8 +883,8 @@ impl Sidebar {
                         div()
                             .flex()
                             .flex_none()
-                            .h(px(24.))
-                            .min_w(px(32.))
+                            .h(dp(24.))
+                            .min_w(dp(32.))
                             .items_center()
                             .justify_end()
                             .child(trailing),
@@ -906,7 +906,7 @@ impl Sidebar {
         let ink = theme.muted_foreground.opacity(0.65);
         let machine = self.session.read(cx).machine(thread.server);
         if lifted || machine.grants.deny("orchestration:operate") {
-            return icon("pin", px(12.), ink).into_any_element();
+            return icon("pin", dp(12.), ink).into_any_element();
         }
         let (session, id) = (self.session.clone(), thread.id.clone());
         let ring = crate::work_log::row::ring(theme);
@@ -916,14 +916,14 @@ impl Sidebar {
             .group("unpin")
             .relative()
             .flex_none()
-            .size(px(12.))
-            .rounded(px(4.))
+            .size(dp(12.))
+            .rounded(dp(4.))
             .cursor_pointer()
             .tab_index(0)
             .focus_visible(move |style| style.shadow(vec![ring]))
-            .child(icon("pin", px(12.), ink).group_hover("unpin", |pin| pin.opacity(0.)))
+            .child(icon("pin", dp(12.), ink).group_hover("unpin", |pin| pin.opacity(0.)))
             .child(
-                icon("pin-off", px(12.), foreground)
+                icon("pin-off", dp(12.), foreground)
                     .absolute()
                     .inset_0()
                     .opacity(0.)
@@ -958,8 +958,8 @@ impl Sidebar {
                 .flex()
                 .items_center()
                 .gap_1()
-                .px(px(6.))
-                .rounded(ROW_RADIUS)
+                .px(dp(6.))
+                .rounded(dp(6.))
                 .cursor_pointer()
                 .text_xs()
                 .text_color(muted)
@@ -1019,8 +1019,8 @@ impl Sidebar {
                     control("settle", "check", if compact { 12. } else { 14. })
                         .when_else(
                             compact,
-                            |button| button.px_2().mr(px(-8.)),
-                            |button| button.mr(px(-4.)).child(t("Settle")),
+                            |button| button.px_2().mr(dp(-8.)),
+                            |button| button.mr(dp(-4.)).child(t("Settle")),
                         )
                         .tip(t("Settle thread"))
                         .on_click(move |_, _, cx| {
@@ -1096,7 +1096,7 @@ impl Sidebar {
         // `side="bottom" align="end"`; the sidebar's left edge leaves no room for that, so the
         // web's collision avoidance opens it from the trigger's left edge instead.
         deferred(
-            div().absolute().top(px(24.)).left_0().child(
+            div().absolute().top(dp(24.)).left_0().child(
                 crate::menu::surface(theme)
                     .id("snooze-menu")
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -1140,24 +1140,24 @@ impl Sidebar {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(32.))
-            .mx(px(2.))
-            .px(px(8.))
-            .rounded(ROW_RADIUS)
+            .h(dp(32.))
+            .mx(dp(2.))
+            .px(dp(8.))
+            .rounded(dp(6.))
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
             .text_xs()
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.sidebar_muted_foreground)
             .child(div().flex_1().child(label))
-            .child(div().mr(px(8.)).child(count.to_string()))
+            .child(div().mr(dp(8.)).child(count.to_string()))
             .child(icon(
                 if open {
                     "chevron-down"
                 } else {
                     "chevron-right"
                 },
-                px(12.),
+                dp(12.),
                 theme.sidebar_muted_foreground,
             ))
     }
@@ -1179,7 +1179,7 @@ impl Sidebar {
                 .gap_1()
                 .text_xs()
                 .text_color(tone)
-                .child(icon(glyph, px(12.), tone))
+                .child(icon(glyph, dp(12.), tone))
                 .child(text)
                 .into_any_element()
         };
@@ -1276,12 +1276,12 @@ impl Sidebar {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(32.))
-                .rounded(ROW_RADIUS)
+                .size(dp(32.))
+                .rounded(dp(6.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .tip(label)
-                .child(icon(name, px(16.), theme.sidebar_icon))
+                .child(icon(name, dp(16.), theme.sidebar_icon))
         };
         let session = self.session.read(cx);
         let undo = session.undo.as_ref().map(|notice| {
@@ -1301,11 +1301,11 @@ impl Sidebar {
                 .flex_row_reverse()
                 .flex_wrap()
                 .gap_x_1()
-                .h(px(24.))
+                .h(dp(24.))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_size(px(11.))
-                .line_height(px(24.))
+                .text_size(dp(11.))
+                .line_height(dp(24.))
                 .text_color(theme.sidebar_muted_foreground)
                 .child(
                     crate::ui::inline_button("undo-thread-action", label, theme).on_click(
@@ -1330,8 +1330,8 @@ impl Sidebar {
                 .flex()
                 .flex_none()
                 .items_center()
-                .px(px(8.))
-                .pb(px(8.))
+                .px(dp(8.))
+                .pb(dp(8.))
                 .pt_1()
                 .child(
                     div()
@@ -1340,9 +1340,9 @@ impl Sidebar {
                         .flex_1()
                         .items_center()
                         .gap_2()
-                        .h(px(32.))
+                        .h(dp(32.))
                         .px_2()
-                        .rounded(ROW_RADIUS)
+                        .rounded(dp(6.))
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover))
                         .text_sm()
@@ -1352,7 +1352,7 @@ impl Sidebar {
                                 session.open_page(crate::session::Page::Chat, cx);
                             });
                         })
-                        .child(icon("arrow-left", px(16.), theme.sidebar_icon))
+                        .child(icon("arrow-left", dp(16.), theme.sidebar_icon))
                         .child(t("Back")),
                 );
         }
@@ -1361,8 +1361,8 @@ impl Sidebar {
             .flex_none()
             .items_center()
             .gap_1()
-            .px(px(8.))
-            .pb(px(8.))
+            .px(dp(8.))
+            .pb(dp(8.))
             .pt_1()
             .child(item("settings", t("Settings")).on_click({
                 let session = self.session.clone();
@@ -1458,7 +1458,7 @@ fn draft_mark(theme: &Theme) -> impl IntoElement {
         .id("draft-mark")
         .flex_none()
         .tip(t("Unsent draft"))
-        .child(icon("square-pen", px(12.), theme.warning_foreground))
+        .child(icon("square-pen", dp(12.), theme.warning_foreground))
 }
 
 /// When a snoozed thread wakes.
@@ -1469,7 +1469,7 @@ fn snooze_label(until: &str, theme: &Theme) -> AnyElement {
         .gap_1()
         .text_xs()
         .text_color(theme.info_foreground)
-        .child(icon("alarm-clock", px(12.), theme.info_foreground))
+        .child(icon("alarm-clock", dp(12.), theme.info_foreground))
         .child(snooze::wake_label(until, time::now_ms()))
         .into_any_element()
 }
@@ -1525,8 +1525,8 @@ impl Render for Sidebar {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .px(px(8.))
-            .pb(px(8.));
+            .px(dp(8.))
+            .pb(dp(8.));
         let drafts = if searching {
             Vec::new()
         } else {
@@ -1542,7 +1542,7 @@ impl Render for Sidebar {
                     .px_2()
                     .py_6()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground.opacity(0.6))
                     .child(if session.shell.projects.is_empty() {
                         t("No projects yet")
@@ -1557,21 +1557,21 @@ impl Render for Sidebar {
                                 .id("sidebar-add-project")
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
-                                .px(px(10.))
+                                .gap(dp(6.))
+                                .px(dp(10.))
                                 .py_1()
-                                .rounded(px(6.))
+                                .rounded(dp(6.))
                                 .border_1()
                                 .border_color(theme.sidebar_border)
-                                .text_size(px(11.))
-                                .line_height(px(16.))
+                                .text_size(dp(11.))
+                                .line_height(dp(16.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.sidebar_muted_foreground)
                                 .cursor_pointer()
                                 .hover(move |style| style.bg(hover).text_color(lit))
-                                .child(div().mx(px(-2.)).child(icon(
+                                .child(div().mx(dp(-2.)).child(icon(
                                     "plus",
-                                    px(12.),
+                                    dp(12.),
                                     theme.sidebar_muted_foreground,
                                 )))
                                 .child(t("Add project"))
@@ -1658,7 +1658,7 @@ impl Render for Sidebar {
             .border_color(theme.sidebar_border)
             .child(self.header(&theme, crate::theme::is_mobile(window)))
             .child(self.search_row(&theme, cx))
-            .child(div().h(px(8.)).flex_none())
+            .child(div().h(dp(8.)).flex_none())
             .child(
                 div()
                     .relative()

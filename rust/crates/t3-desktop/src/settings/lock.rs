@@ -3,13 +3,13 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
-    div, px,
+    AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div,
 };
 use serde_json::Value;
 
 use super::{SettingsView, store};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::Tipped;
 
@@ -111,7 +111,7 @@ pub fn inert(
                 .absolute()
                 .inset_0()
                 .occlude()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .tab_index(0)
                 .focus_visible(move |style| style.border_2().border_color(ring))
                 .tip(reason),

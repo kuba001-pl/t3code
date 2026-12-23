@@ -20,10 +20,11 @@ use crate::bridge::{self, Pump};
 use crate::dialog::{self, Dismissed};
 use crate::diff::view::compact_count;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::settings::pages::pairing_link::checkbox;
 use crate::settings::widgets;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::{Tipped, icon, theme};
 
 pub struct CommitDialog {
@@ -231,7 +232,7 @@ impl CommitDialog {
                 .gap_2()
                 .px_2()
                 .py_1()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .hover(move |style| style.bg(hover))
                 .when(self.editing, |row| {
                     row.child(
@@ -303,8 +304,8 @@ impl CommitDialog {
             .child(
                 div()
                     .relative()
-                    .h(px(176.))
-                    .rounded(RADIUS)
+                    .h(dp(176.))
+                    .rounded(radius())
                     .border_1()
                     .border_color(ring)
                     .bg(fill)
@@ -316,7 +317,7 @@ impl CommitDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .p(px(3.))
+                            .p(dp(3.))
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
                             .children(rows),
@@ -421,7 +422,7 @@ impl Render for CommitDialog {
         let list = if loading {
             div()
                 .py_2()
-                .child(icon("loader-circle", px(16.), muted))
+                .child(icon("loader-circle", dp(16.), muted))
                 .into_any_element()
         } else if let Some(error) = &self.error {
             let red = theme.destructive;
@@ -432,7 +433,7 @@ impl Render for CommitDialog {
                 .gap_2()
                 .px_3()
                 .py_2()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(red.opacity(0.2))
                 .bg(red.opacity(0.05))
@@ -460,12 +461,12 @@ impl Render for CommitDialog {
             .flex_col()
             .gap_3()
             .p_3()
-            .rounded(px(12.))
+            .rounded(dp(12.))
             .border_1()
             .border_color(ring)
             .bg(fill)
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .text_color(theme.foreground)
             .child(
                 div()
@@ -527,7 +528,7 @@ impl Render for CommitDialog {
                         .small()
                         .px(px(1.))
                         .py(px(1.))
-                        .min_h(px(64.))
+                        .min_h(dp(64.))
                         .when_some(height, Textarea::h)
                         .into_any_element()
                 },
@@ -540,7 +541,7 @@ impl Render for CommitDialog {
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(t("Commit message (optional)")),
@@ -605,13 +606,13 @@ impl Render for CommitDialog {
 pub fn textarea_box(focused: bool, theme: &Theme) -> gpui_kit::Div {
     let field = div()
         .relative()
-        .rounded(RADIUS)
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(widgets::field_bg(theme))
         .shadow(widgets::shadow_xs(theme))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.foreground);
     if focused {
         widgets::focus_ring(field, theme)
@@ -626,9 +627,9 @@ fn mixed_checkbox(theme: &Theme) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .size(px(16.))
-        .rounded(px(4.))
+        .size(dp(16.))
+        .rounded(dp(4.))
         .bg(theme.primary)
-        .child(icon("minus", px(12.), theme.primary_foreground))
+        .child(icon("minus", dp(12.), theme.primary_foreground))
         .into_any_element()
 }

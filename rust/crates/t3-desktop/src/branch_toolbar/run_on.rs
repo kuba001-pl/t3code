@@ -5,13 +5,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, deferred,
-    div, px,
+    div,
 };
 use t3_client::t3_protocol::common::ProjectId;
 use t3_client::t3_protocol::shell::ServerKey;
 
 use super::BranchToolbar;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::{RequestAddToMachine, Selection};
 use crate::theme::Theme;
 use crate::ui::Tipped as _;
@@ -171,10 +172,10 @@ impl BranchToolbar {
             .group(group)
             .flex()
             .items_center()
-            .gap(px(6.))
-            .h(px(32.))
+            .gap(dp(6.))
+            .h(dp(32.))
             .px_2()
-            .rounded(px(4.))
+            .rounded(dp(4.))
             .cursor_pointer()
             .text_sm()
             .text_color(ink)
@@ -187,7 +188,7 @@ impl BranchToolbar {
                 }
             }))
             .on_click(cx.listener(move |this, _, _, cx| this.pick_machine(index, cx)))
-            .child(icon(machine.icon(), px(12.), muted))
+            .child(icon(machine.icon(), dp(12.), muted))
             .child(
                 div()
                     .flex_1()
@@ -221,10 +222,10 @@ impl BranchToolbar {
                     .id("run-on-add")
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .h(px(28.))
+                    .gap(dp(6.))
+                    .h(dp(28.))
                     .px_2()
-                    .rounded(px(4.))
+                    .rounded(dp(4.))
                     .cursor_pointer()
                     .text_sm()
                     .text_color(ink)
@@ -238,7 +239,7 @@ impl BranchToolbar {
                     .on_click(cx.listener(move |this, _, _, cx| this.pick_machine(index, cx)))
                     .child(icon(
                         "plus",
-                        px(12.),
+                        dp(12.),
                         theme.muted_foreground.opacity(if here { 1. } else { 0.55 }),
                     ))
                     .child(t("Add to another machine"))
@@ -268,9 +269,9 @@ impl BranchToolbar {
             .child(
                 div()
                     .px_2()
-                    .py(px(6.))
+                    .py(dp(6.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
                     .child(t("Run on")),
@@ -302,10 +303,10 @@ impl BranchToolbar {
             deferred(
                 div()
                     .absolute()
-                    .top(px(28.))
+                    .top(dp(28.))
                     .left_0()
-                    .min_w(px(160.))
-                    .max_w(px(320.))
+                    .min_w(dp(160.))
+                    .max_w(dp(320.))
                     .child(self.run_on_menu(theme, cx)),
             )
             .with_priority(1)
@@ -336,18 +337,18 @@ pub(super) fn resting(
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(6.))
-        .h(px(24.))
-        .px(px(8.))
+        .gap(dp(6.))
+        .h(dp(24.))
+        .px(dp(8.))
         .text_xs()
         .text_color(color)
-        .child(icon(glyph, px(12.), color))
+        .child(icon(glyph, dp(12.), color))
         .when(!compact, |row| {
             row.child(
                 div()
                     .flex()
                     .min_w_0()
-                    .max_w(px(240.))
+                    .max_w(dp(240.))
                     .child(middle_truncate(label.clone())),
             )
         })

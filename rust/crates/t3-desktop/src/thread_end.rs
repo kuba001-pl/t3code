@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Task, Window, div, px,
+    StatefulInteractiveElement, Styled, Task, Window, div,
 };
 use serde_json::{Value, json};
 use t3_client::store::ThreadDetail;
@@ -16,11 +16,12 @@ use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 
 use crate::force_stop;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::queue::{self, Queue, Queued};
 use crate::session::{Session, ThreadModel};
 use crate::settings::widgets::{ghost_button, ghost_muted_button, kbd};
 use crate::subagents::{Intent, logic::display_title};
-use crate::theme::{RADIUS_2XL, Theme};
+use crate::theme::{Theme, radius_2xl};
 use crate::thread_view::content_lane;
 use crate::time;
 use crate::ui::{Tipped, icon, link};
@@ -121,14 +122,14 @@ impl Line {
                 .px_1()
                 .pb_2()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(muted)
-                .child(icon(self.glyph, px(14.), self.ink.unwrap_or(muted)))
+                .child(icon(self.glyph, dp(14.), self.ink.unwrap_or(muted)))
                 .child(
                     div()
                         .flex()
                         .min_w_0()
-                        .gap(px(5.))
+                        .gap(dp(5.))
                         .overflow_hidden()
                         .child(div().flex_none().max_w_full().truncate().child(self.title))
                         .children(self.description.map(|description| {
@@ -145,7 +146,7 @@ impl Line {
                             .flex()
                             .flex_none()
                             .ml_1p5()
-                            .gap(px(10.))
+                            .gap(dp(10.))
                             .children(actions),
                     )
                 }),
@@ -466,8 +467,8 @@ impl End<'_> {
                     .items_center()
                     .gap_1()
                     .text_xs()
-                    .line_height(px(16.))
-                    .child(icon(glyph, px(14.), theme.muted_foreground))
+                    .line_height(dp(16.))
+                    .child(icon(glyph, dp(14.), theme.muted_foreground))
                     .on_click(move |_, _, cx| {
                         model.update(cx, |model, cx| {
                             model.end.show_all = !model.end.show_all;
@@ -523,32 +524,31 @@ impl End<'_> {
             .gap_2()
             .min_w_0()
             .max_w(gpui_kit::relative(0.8))
-            .rounded(RADIUS_2XL)
+            .rounded(radius_2xl())
             .border_1()
             .border_dashed()
             .border_color(edge)
             .px_3()
             .py_2()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .text_color(if editing { theme.foreground } else { muted })
             .children(images)
             .children(text);
         let sent = queued.message.map(|message| {
-            div()
+            crate::message_footer::sent_at(&message.created_at, theme)
                 .mr_1()
                 .px_1()
                 .invisible()
                 .group_hover(GROUP, Styled::visible)
-                .child(time::day_clock(&message.created_at))
         });
         let mut controls = div()
             .flex()
             .items_center()
-            .gap(px(2.))
+            .gap(dp(2.))
             .pr_1()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(muted)
             .children(sent);
         if self.may_operate(cx) {
@@ -1094,7 +1094,7 @@ impl WorkDialog {
             .items_start()
             .gap_2()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .child(
                 div()
                     .flex()
@@ -1106,7 +1106,7 @@ impl WorkDialog {
                         div()
                             .flex_none()
                             .text_xs()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .text_color(theme.muted_foreground)
                             .child(if holds(task) {
                                 t("Waiting")
@@ -1118,14 +1118,14 @@ impl WorkDialog {
             .children(ran.map(|ran| {
                 div()
                     .w_full()
-                    .rounded(px(6.))
+                    .rounded(dp(6.))
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.muted.opacity(0.2))
                     .p_3()
                     .font_family(crate::prefs::mono_font())
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .child(ran)
             }))
             .children(child)

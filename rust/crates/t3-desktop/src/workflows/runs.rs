@@ -21,10 +21,11 @@ use super::{WorkflowsEvent, WorkflowsView};
 use crate::i18n::t;
 use crate::issues::IssuesView;
 use crate::pr_detail::PrDetail;
+use crate::prefs::dp;
 use crate::settings::widgets::{
     fade, field, field_bg, focus_ring, ghost_button, kbd, outline_button, select_trigger, shadow_xs,
 };
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::thread_pane::ThreadPane;
 use crate::time;
 use crate::ui::Tipped as _;
@@ -172,12 +173,12 @@ pub(super) fn prose(id: String, text: &str, theme: &Theme) -> AnyElement {
 
 /// Text at `text-xs`.
 pub(super) fn xs(color: Hsla) -> gpui_kit::Div {
-    div().text_xs().line_height(px(16.)).text_color(color)
+    div().text_xs().line_height(dp(16.)).text_color(color)
 }
 
 /// Text at `text-sm`.
 pub(super) fn sm(color: Hsla) -> gpui_kit::Div {
-    div().text_sm().line_height(px(20.)).text_color(color)
+    div().text_sm().line_height(dp(20.)).text_color(color)
 }
 
 /// `Button size="compact" variant="ghost"` with an optional glyph and key.
@@ -194,17 +195,17 @@ pub(super) fn compact_ghost(
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(6.))
-        .h(px(28.))
+        .gap(dp(6.))
+        .h(dp(28.))
         .px_2()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .children(glyph.map(|glyph| icon(glyph, px(14.), theme.muted_foreground).mx(px(-2.))))
+        .children(glyph.map(|glyph| icon(glyph, dp(14.), theme.muted_foreground).mx(dp(-2.))))
         .child(label.into())
         .children(key.map(|key| kbd(key, theme)))
 }
@@ -219,14 +220,14 @@ fn external_link(index: usize, label: &str, url: &str, theme: &Theme) -> AnyElem
         .items_center()
         .gap_1()
         .px_1()
-        .rounded(px(4.))
+        .rounded(dp(4.))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .cursor_pointer()
         .hover(move |style| style.text_color(hover))
         .child(label.to_owned())
-        .child(icon("external-link", px(12.), theme.muted_foreground))
+        .child(icon("external-link", dp(12.), theme.muted_foreground))
         .on_click(move |_, _, cx| cx.open_url(&url))
         .into_any_element()
 }
@@ -247,12 +248,12 @@ fn run_track(node: &Node, theme: &Theme) -> AnyElement {
         .flex_none()
         .items_center()
         .justify_between()
-        .w(px(56.))
+        .w(dp(56.))
         .child(
             div()
                 .absolute()
-                .left(px(2.))
-                .right(px(2.))
+                .left(dp(2.))
+                .right(dp(2.))
                 .top_1_2()
                 .h(px(1.))
                 .bg(theme.border),
@@ -262,12 +263,12 @@ fn run_track(node: &Node, theme: &Theme) -> AnyElement {
             if !ended && index == filled {
                 // `size-2 bg-clip-content p-px ring-2`: a filled 4px core in a 1px ring, with the
                 // text colour's 2px ring around it.
-                dot.size(px(8.)).child(
+                dot.size(dp(8.)).child(
                     div()
                         .absolute()
-                        .left(px(-2.))
-                        .top(px(-2.))
-                        .size(px(12.))
+                        .left(dp(-2.))
+                        .top(dp(-2.))
+                        .size(dp(12.))
                         .rounded_full()
                         .bg(theme.foreground)
                         .flex()
@@ -278,12 +279,12 @@ fn run_track(node: &Node, theme: &Theme) -> AnyElement {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(8.))
+                                .size(dp(8.))
                                 .rounded_full()
                                 .border_1()
                                 .border_color(tone)
                                 .bg(theme.background)
-                                .child(div().size(px(4.)).rounded_full().bg(tone)),
+                                .child(div().size(dp(4.)).rounded_full().bg(tone)),
                         ),
                 )
             } else if index < filled {
@@ -292,9 +293,9 @@ fn run_track(node: &Node, theme: &Theme) -> AnyElement {
                 } else {
                     theme.foreground.opacity(0.7)
                 };
-                dot.size(px(6.)).bg(ink)
+                dot.size(dp(6.)).bg(ink)
             } else {
-                dot.size(px(6.))
+                dot.size(dp(6.))
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
@@ -1232,7 +1233,7 @@ impl WorkflowsView {
             px(0.)
         };
         let page = window.viewport_size().width - sidebar;
-        let list_width = (page * 0.42).clamp(px(340.), px(620.));
+        let list_width = (page * 0.42).clamp(dp(340.), dp(620.));
         let missing = self
             .runs
             .named
@@ -1331,7 +1332,7 @@ impl WorkflowsView {
             .justify_center()
             .gap_2()
             .p_6()
-            .child(icon("check", px(24.), success()))
+            .child(icon("check", dp(24.), success()))
             .child(
                 sm(theme.foreground)
                     .font_weight(FontWeight::MEDIUM)
@@ -1387,9 +1388,9 @@ impl WorkflowsView {
             deferred(
                 crate::menu::surface(theme)
                     .absolute()
-                    .left(px(-3.))
-                    .top(px(-5. - 28. * at as f32))
-                    .min_w(px(174.))
+                    .left(dp(-3.))
+                    .top(dp(-5. - 28. * at as f32))
+                    .min_w(dp(174.))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.runs.picker = None;
                         cx.notify();
@@ -1402,9 +1403,9 @@ impl WorkflowsView {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .min_h(px(28.))
+                                .min_h(dp(28.))
                                 .px_2()
-                                .rounded(px(4.))
+                                .rounded(dp(4.))
                                 .whitespace_nowrap()
                                 .cursor_pointer()
                                 .when(on, |row| row.bg(theme.foreground.opacity(0.08)))
@@ -1448,15 +1449,15 @@ impl WorkflowsView {
             let empty = state.value().is_empty();
             field(theme, None)
                 .flex_1()
-                .min_w(px(144.))
-                .pr(px(5.))
+                .min_w(dp(144.))
+                .pr(dp(5.))
                 .when(focused, |field| focus_ring(field, theme))
                 .child(
                     div().flex_1().min_w_0().child(
                         Input::new(filter)
                             .appearance(false)
                             .px_0()
-                            .h(px(26.))
+                            .h(dp(26.))
                             .text_sm(),
                     ),
                 )
@@ -1466,11 +1467,11 @@ impl WorkflowsView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(6.))
+            .gap(dp(6.))
             .border_b_1()
             .border_color(theme.border)
             .px_2()
-            .py(px(6.))
+            .py(dp(6.))
             .children(filter);
         if self.queue {
             let mut kinds = vec![(
@@ -1688,7 +1689,7 @@ impl WorkflowsView {
                     .border_t_1()
                     .border_color(theme.border)
                     .px_3()
-                    .py(px(6.))
+                    .py(dp(6.))
                     .child(
                         xs(theme.muted_foreground)
                             .flex_1()
@@ -1801,7 +1802,7 @@ impl WorkflowsView {
             .child(
                 div()
                     // `max-w-[72ch]` of the 16px body font.
-                    .max_w(px(733.))
+                    .max_w(dp(733.))
                     .px_4()
                     .py_3()
                     .child(
@@ -1810,7 +1811,7 @@ impl WorkflowsView {
                             .child(ask.view.title.clone()),
                     )
                     .children(ask.view.body.as_ref().map(|body| {
-                        div().mt(px(6.)).child(prose(
+                        div().mt(dp(6.)).child(prose(
                             format!("workflow-body-{}", ask.key),
                             body,
                             theme,
@@ -1851,11 +1852,11 @@ impl WorkflowsView {
         let muted = theme.muted_foreground;
         let links = (!in_app.is_empty() || !external.is_empty()).then(|| {
             div()
-                .mt(px(6.))
+                .mt(dp(6.))
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .children(in_app.iter().enumerate().map(|(index, reference)| {
                     div()
                         .flex()
@@ -1879,7 +1880,7 @@ impl WorkflowsView {
             .border_b_1()
             .border_color(theme.border)
             .px_4()
-            .py(px(10.))
+            .py(dp(10.))
             .child(
                 div()
                     .flex_1()
@@ -1891,7 +1892,7 @@ impl WorkflowsView {
                     )
                     .child(
                         div()
-                            .mt(px(2.))
+                            .mt(dp(2.))
                             .flex()
                             .flex_wrap()
                             .items_center()
@@ -1936,12 +1937,12 @@ impl WorkflowsView {
         let muted = theme.muted_foreground;
         let asks = (ask.view.title.trim() != node.run.title.trim()).then(|| ask.view.title.clone());
         div()
-            .mb(px(8.))
+            .mb(dp(8.))
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(dp(2.))
             .child(
-                div().ml(px(-10.)).flex().child(
+                div().ml(dp(-10.)).flex().child(
                     compact_ghost(
                         "workflow-back",
                         Some("arrow-left"),
@@ -1957,7 +1958,7 @@ impl WorkflowsView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_x(px(6.))
+                    .gap_x(dp(6.))
                     .child(
                         xs(theme.warning_foreground)
                             .font_weight(FontWeight::MEDIUM)
@@ -2008,7 +2009,7 @@ impl WorkflowsView {
                     .flex_none()
                     .items_center()
                     .gap_1()
-                    .h(px(36.))
+                    .h(dp(36.))
                     .border_b_1()
                     .border_color(theme.border)
                     .px_2()
@@ -2072,7 +2073,7 @@ impl WorkflowsView {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(icon("check", px(16.), success()))
+                        .child(icon("check", dp(16.), success()))
                         .child(tr!("Answered {}. The run goes on without you.", _ = answer)),
                 )
                 .into_any_element();
@@ -2110,10 +2111,10 @@ impl WorkflowsView {
                 .flex()
                 .flex_col()
                 .items_start()
-                .gap(px(2.))
-                .rounded(RADIUS)
+                .gap(dp(2.))
+                .rounded(radius())
                 .border_1()
-                .px(px(10.))
+                .px(dp(10.))
                 .py_2()
                 .map(|button| {
                     if on {
@@ -2123,8 +2124,8 @@ impl WorkflowsView {
                             .child(
                                 div()
                                     .absolute()
-                                    .inset(px(-2.))
-                                    .rounded(px(9.))
+                                    .inset(dp(-2.))
+                                    .rounded(dp(9.))
                                     .border_1()
                                     .border_color(theme.primary),
                             )
@@ -2156,10 +2157,10 @@ impl WorkflowsView {
                                 .flex_none()
                                 .items_center()
                                 .justify_center()
-                                .h(px(20.))
-                                .min_w(px(20.))
-                                .px(px(5.))
-                                .rounded(px(4.))
+                                .h(dp(20.))
+                                .min_w(dp(20.))
+                                .px(dp(5.))
+                                .rounded(dp(4.))
                                 .border_1()
                                 .border_b_2()
                                 .border_color(theme.foreground.opacity(0.15))
@@ -2177,7 +2178,7 @@ impl WorkflowsView {
                                 .child(choice.value.clone()),
                         )
                         .when(pending == Some(&choice.value), |line| {
-                            line.child(icon("loader-circle", px(14.), muted))
+                            line.child(icon("loader-circle", dp(14.), muted))
                         }),
                 )
                 .children(
@@ -2192,13 +2193,13 @@ impl WorkflowsView {
             let input = input.clone();
             div()
                 .mt_2()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.input)
                 .bg(field_bg(theme))
                 .shadow(shadow_xs(theme))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .when(pending.is_some(), |field| field.opacity(0.64))
                 .when(focused, |field| focus_ring(field, theme))
                 .relative()
@@ -2229,7 +2230,7 @@ impl WorkflowsView {
             .reason
             .as_ref()
             .is_some_and(|(_, input)| input.focus_handle(cx).is_focused(window));
-        let hint = div().mt_2().flex().min_h(px(20.)).items_center().gap_2();
+        let hint = div().mt_2().flex().min_h(dp(20.)).items_center().gap_2();
         let hint = if let Some(choice) = pending {
             hint.child(xs(muted).child(tr!("Sending {}…", _ = choice)))
         } else if let Some(error) = self.runs.errors.get(&ask.key) {
@@ -2265,7 +2266,7 @@ impl WorkflowsView {
                     24.,
                     theme,
                 )
-                .gap(px(6.))
+                .gap(dp(6.))
                 .child(kbd("Esc", theme))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.runs.armed = None;
@@ -2350,9 +2351,9 @@ impl WorkflowsView {
             .border_t_1()
             .border_color(theme.border)
             .px_3()
-            .py(px(6.))
+            .py(dp(6.))
             // One row of `Kbd`s, kept while no key applies so the page above does not jump.
-            .min_h(px(33.))
+            .min_h(dp(33.))
             .children(hints.into_iter().map(|(keys, label)| {
                 div()
                     .flex()
@@ -2409,8 +2410,8 @@ fn scroll_by_key(handle: &ScrollHandle, key: &str, shift: bool) {
     let max = handle.max_offset().y;
     let mut offset = handle.offset();
     let by = match key {
-        "down" => px(40.),
-        "up" => px(-40.),
+        "down" => dp(40.),
+        "up" => dp(-40.),
         "pageup" => -page,
         "space" if shift => -page,
         "home" => -max,
@@ -2443,11 +2444,11 @@ fn row_item(
     let hover = fade(theme.accent, 0.5);
     let done = state.answered.is_some();
     let mark = if done {
-        icon("check", px(14.), success())
+        icon("check", dp(14.), success())
     } else if state.pending.is_some() {
-        icon("loader-circle", px(14.), muted)
+        icon("loader-circle", dp(14.), muted)
     } else {
-        icon(row.glyph(), px(14.), muted)
+        icon(row.glyph(), dp(14.), muted)
     };
     let (phase, ink, since) = match node {
         Some(node) if !done && state.pending.is_none() && !state.asks => {
@@ -2481,11 +2482,11 @@ fn row_item(
         .relative()
         .flex()
         .w_full()
-        .h(px(ROW))
+        .h(dp(ROW))
         .items_center()
         .gap_2()
         .border_l_2()
-        .pl(px(10.))
+        .pl(dp(10.))
         .pr_3()
         .cursor_pointer()
         .map(|item| {
@@ -2515,10 +2516,10 @@ fn row_item(
                 .child(row.title()),
         )
         .children(node.map(|node| run_track(node, theme)))
-        .child(xs(ink).w(px(112.)).flex_none().truncate().child(phase))
+        .child(xs(ink).w(dp(112.)).flex_none().truncate().child(phase))
         .child(
             xs(muted)
-                .w(px(64.))
+                .w(dp(64.))
                 .flex_none()
                 .text_right()
                 .whitespace_nowrap()
@@ -2546,7 +2547,7 @@ fn evidence(steps: &[model::Step], theme: &Theme) -> Option<AnyElement> {
             )
             .child(
                 div()
-                    .mt(px(6.))
+                    .mt(dp(6.))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -2574,7 +2575,7 @@ fn evidence(steps: &[model::Step], theme: &Theme) -> Option<AnyElement> {
                             .gap_2()
                             .child(
                                 xs(ink)
-                                    .w(px(96.))
+                                    .w(dp(96.))
                                     .flex_none()
                                     .truncate()
                                     .font_weight(FontWeight::MEDIUM)

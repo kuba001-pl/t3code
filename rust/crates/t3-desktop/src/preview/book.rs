@@ -22,6 +22,7 @@ use super::worker::{REQUEST_TIME, Worker};
 use super::{border, loading, no_preview, picker, scroll_list, stopped_text, tool};
 use crate::attachments::size_label;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::theme;
 
@@ -86,7 +87,7 @@ impl BookView {
             picking: false,
             pictures: Arc::default(),
             worker,
-            list: ListState::new(0, ListAlignment::Top, px(400.)),
+            list: ListState::new(0, ListAlignment::Top, dp(400.)),
             room: Rc::default(),
             serif: installed(&SERIFS, cx),
             focus: cx.focus_handle(),
@@ -244,12 +245,12 @@ impl BookView {
             .flex_none()
             .items_center()
             .gap_2()
-            .min_h(px(40.))
+            .min_h(dp(40.))
             .px_3()
             .border_b_1()
             .border_color(border(theme))
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .child(turn(
                 "chapter-back",
                 back,
@@ -305,11 +306,11 @@ impl BookView {
                 .image_source(picture_source(pictures.clone()));
             div()
                 .w_full()
-                .px(px(8. * zoom))
-                .pt(px(if index == 0 { 16. } else { 16. * zoom }))
-                .when(last, |piece| piece.pb(px(16. * zoom)))
-                .text_size(px(16. * zoom))
-                .line_height(px(18.4 * zoom))
+                .px(dp(8. * zoom))
+                .pt(dp(if index == 0 { 16. } else { 16. * zoom }))
+                .when(last, |piece| piece.pb(dp(16. * zoom)))
+                .text_size(dp(16. * zoom))
+                .line_height(dp(18.4 * zoom))
                 .child(text)
                 .into_any_element()
         });
@@ -321,7 +322,7 @@ impl BookView {
             .font_family(self.serif.clone())
             .text_color(ink)
             // The reading frame keeps a scrollbar's room free on both sides.
-            .mx(px(6.))
+            .mx(dp(6.))
             .when(!paper.is_dark(), |page| page.bg(gpui_kit::white()))
             .child(body.flex_1().min_h_0())
             .into_any_element()
@@ -357,7 +358,7 @@ impl BookView {
             .flex()
             .flex_1()
             .min_h_0()
-            .mx(px(6.))
+            .mx(dp(6.))
             .child(measured(&self.room, cx))
             .child(
                 div()

@@ -9,9 +9,10 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
+use crate::prefs::dp;
 use crate::settings::SettingsView;
 use crate::settings::widgets;
-use crate::theme::{RADIUS, RADIUS_2XL, Theme};
+use crate::theme::{Theme, radius, radius_2xl};
 use crate::ui::icon;
 
 /// Opens a dialog by kind, kept in `view.scratch["dialog"]`.
@@ -136,7 +137,7 @@ pub fn alert_card(
         .w_full()
         .max_w(px(max_width))
         .max_h_full()
-        .rounded(RADIUS_2XL)
+        .rounded(radius_2xl())
         .border_1()
         .border_color(border)
         // `dialog-glass` over the dimmed page reads as the background.
@@ -169,7 +170,7 @@ pub fn header(
         .child(
             div()
                 .text_xl()
-                .line_height(px(27.5))
+                .line_height(dp(27.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .child(title.to_owned()),
@@ -177,7 +178,7 @@ pub fn header(
         .children(description.map(|description| {
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(description)
         }))
@@ -206,8 +207,8 @@ pub fn steps<T: 'static>(
         .flex()
         .gap_1()
         // `ring-1` draws inside the box; the 1px border takes it out of the padding.
-        .p(px(3.))
-        .rounded(px(12.))
+        .p(dp(3.))
+        .rounded(dp(12.))
         .border_1()
         .border_color(ring)
         .bg(if dark {
@@ -223,7 +224,7 @@ pub fn steps<T: 'static>(
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(20.))
+                .size(dp(20.))
                 .rounded_full()
                 .border_1()
                 .text_sm()
@@ -233,7 +234,7 @@ pub fn steps<T: 'static>(
                         badge
                             .bg(theme.primary)
                             .border_color(theme.primary)
-                            .child(icon("check", px(16.), theme.primary_foreground))
+                            .child(icon("check", dp(16.), theme.primary_foreground))
                     } else if active {
                         badge
                             .bg(widgets::fade(theme.primary, 0.1))
@@ -265,9 +266,9 @@ pub fn steps<T: 'static>(
                 .min_w_0()
                 .items_center()
                 .gap_2()
-                .px(px(9.))
-                .py(px(7.))
-                .rounded(px(8.))
+                .px(dp(9.))
+                .py(dp(7.))
+                .rounded(dp(8.))
                 .border_1()
                 .when(active, |step| step.bg(theme.card).border_color(ring))
                 .when(!active, |step| {
@@ -286,7 +287,7 @@ pub fn steps<T: 'static>(
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if active {
                             theme.foreground
@@ -348,7 +349,7 @@ pub fn bordered_footer(buttons: Vec<AnyElement>, theme: &Theme) -> AnyElement {
         .border_t_1()
         .border_color(theme.border)
         .bg(theme.muted.opacity(0.72))
-        .rounded_b(RADIUS_2XL - px(1.))
+        .rounded_b(radius_2xl() - px(1.))
         .children(buttons)
         .into_any_element()
 }
@@ -367,13 +368,13 @@ pub fn primary_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .gap(px(6.))
-        .h(px(28.))
-        .px(px(10.))
-        .rounded(RADIUS)
+        .gap(dp(6.))
+        .h(dp(28.))
+        .px(dp(10.))
+        .rounded(radius())
         .bg(theme.primary)
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.primary_foreground)
         .when(disabled, |button| button.opacity(0.64))
@@ -397,11 +398,11 @@ pub fn muted_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .h(px(28.))
-        .px(px(10.))
-        .rounded(RADIUS)
+        .h(dp(28.))
+        .px(dp(10.))
+        .rounded(radius())
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.muted_foreground)
         .cursor_pointer()

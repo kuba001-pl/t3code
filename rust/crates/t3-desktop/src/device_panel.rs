@@ -26,8 +26,9 @@ use crate::bridge::{self, Pump};
 use crate::device_phone;
 use crate::device_stream::{self, DeviceStream, Phase, Status};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
-use crate::theme::{RADIUS, RADIUS_XL, Theme};
+use crate::theme::{Theme, radius, radius_xl};
 use crate::ui::{ButtonKind, Tipped, button, icon, theme};
 
 #[path = "device_tools.rs"]
@@ -1139,12 +1140,12 @@ pub fn notice_pill(text: String, theme: &Theme) -> gpui_kit::Div {
         .bottom_0()
         .flex()
         .justify_center()
-        .p(px(8.))
+        .p(dp(8.))
         .child(
             div()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .bg(theme.background.opacity(0.85))
-                .px(px(8.))
+                .px(dp(8.))
                 .py_1()
                 .text_xs()
                 .text_color(theme.muted_foreground)
@@ -1236,13 +1237,13 @@ fn icon_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(28.))
-        .rounded(RADIUS)
+        .size(dp(28.))
+        .rounded(radius())
         .when(disabled, |b| b.opacity(0.64))
         .when(!disabled, |b| {
             b.cursor_pointer().hover(move |style| style.bg(hover))
         })
-        .child(icon(name, px(16.), color))
+        .child(icon(name, dp(16.), color))
 }
 
 /// `DeviceLoadingView.tsx`, with a still glyph where the web spins (nothing repaints on idle).
@@ -1256,7 +1257,7 @@ pub fn loading_view(
     theme: &Theme,
 ) -> gpui_kit::Div {
     let bar = |on: bool| {
-        div().h(px(4.)).flex_1().rounded_full().bg(if on {
+        div().h(dp(4.)).flex_1().rounded_full().bg(if on {
             theme.foreground.opacity(0.6)
         } else {
             theme.muted
@@ -1268,26 +1269,26 @@ pub fn loading_view(
         .items_center()
         .justify_center()
         .bg(theme.background)
-        .px(px(24.))
-        .py(px(40.))
+        .px(dp(24.))
+        .py(dp(40.))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(12.))
-                .max_w(px(384.))
+                .gap(dp(12.))
+                .max_w(dp(384.))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(48.))
-                        .rounded(RADIUS_XL)
+                        .size(dp(48.))
+                        .rounded(radius_xl())
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.muted.opacity(0.3))
-                        .child(icon("smartphone", px(24.), theme.muted_foreground)),
+                        .child(icon("smartphone", dp(24.), theme.muted_foreground)),
                 )
                 .child(
                     div()
@@ -1318,7 +1319,7 @@ pub fn loading_view(
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .when(!error, |d| {
-                            d.child(icon("circle-dashed", px(12.), theme.muted_foreground))
+                            d.child(icon("circle-dashed", dp(12.), theme.muted_foreground))
                         })
                         .child(message.to_owned()),
                 )
@@ -1326,7 +1327,7 @@ pub fn loading_view(
                     d.child(
                         div()
                             .flex()
-                            .w(px(96.))
+                            .w(dp(96.))
                             .gap_1()
                             .child(bar(true))
                             .child(bar(stage_two)),
@@ -1347,15 +1348,15 @@ impl DevicePanel {
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.destructive.opacity(0.05))
-            .px(px(12.))
-            .py(px(8.))
+            .px(dp(12.))
+            .py(dp(8.))
             .text_xs()
             .text_color(color)
-            .child(div().mt(px(2.)).child(icon("circle-alert", px(14.), color)))
+            .child(div().mt(dp(2.)).child(icon("circle-alert", dp(14.), color)))
             .child(div().flex_1().min_w_0().child(text))
             .child(
                 icon_button("dismiss-error", "x", color, false, theme)
-                    .size(px(24.))
+                    .size(dp(24.))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.error = None;
                         cx.notify();
@@ -1395,9 +1396,9 @@ impl DevicePanel {
         let mut column = div()
             .flex()
             .flex_col()
-            .gap(px(24.))
+            .gap(dp(24.))
             .w_full()
-            .max_w(px(576.))
+            .max_w(dp(576.))
             .mx_auto();
         if groups.is_empty() {
             column = column
@@ -1405,10 +1406,10 @@ impl DevicePanel {
                 .my_auto()
                 .child(icon(
                     "smartphone",
-                    px(24.),
+                    dp(24.),
                     theme.muted_foreground.opacity(0.6),
                 ))
-                .child(div().max_w(px(384.)).text_center().child(
+                .child(div().max_w(dp(384.)).text_center().child(
                     if state.host_status == "failed" {
                         state
                             .host_status_detail
@@ -1424,7 +1425,7 @@ impl DevicePanel {
             let mut list = div()
                 .flex()
                 .flex_col()
-                .rounded(RADIUS_XL)
+                .rounded(radius_xl())
                 .border_1()
                 .border_color(theme.border)
                 .overflow_hidden();
@@ -1447,9 +1448,9 @@ impl DevicePanel {
                 let row = div()
                     .flex()
                     .items_center()
-                    .gap(px(12.))
-                    .px(px(12.))
-                    .py(px(12.))
+                    .gap(dp(12.))
+                    .px(dp(12.))
+                    .py(dp(12.))
                     .when(index > 0, |r| r.border_t_1().border_color(theme.border))
                     .child(
                         div()
@@ -1457,11 +1458,11 @@ impl DevicePanel {
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .size(px(32.))
-                            .rounded(RADIUS)
+                            .size(dp(32.))
+                            .rounded(radius())
                             .border_1()
                             .border_color(theme.border.opacity(0.6))
-                            .child(icon("smartphone", px(16.), theme.foreground)),
+                            .child(icon("smartphone", dp(16.), theme.foreground)),
                     )
                     .child(
                         div()
@@ -1493,15 +1494,15 @@ impl DevicePanel {
                                 .flex_none()
                                 .items_center()
                                 .justify_center()
-                                .size(px(28.))
-                                .rounded(RADIUS)
+                                .size(dp(28.))
+                                .rounded(radius())
                                 .border_1()
                                 .border_color(theme.input)
                                 .when(stopping || is_pending, |b| b.opacity(0.5))
                                 .cursor_pointer()
                                 .child(icon(
                                     if stopping { "circle-dashed" } else { "square" },
-                                    px(14.),
+                                    dp(14.),
                                     theme.foreground,
                                 ))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1529,7 +1530,7 @@ impl DevicePanel {
                             } else {
                                 "play"
                             },
-                            px(14.),
+                            dp(14.),
                             theme.foreground,
                         ))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1544,7 +1545,7 @@ impl DevicePanel {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(12.))
+                    .gap(dp(12.))
                     .child(
                         div()
                             .flex()
@@ -1552,7 +1553,7 @@ impl DevicePanel {
                             .gap_2()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child(icon("smartphone", px(16.), theme.muted_foreground))
+                            .child(icon("smartphone", dp(16.), theme.muted_foreground))
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
@@ -1578,7 +1579,7 @@ impl DevicePanel {
             && !android_unavailable
             && !state.devices.iter().any(|d| d.platform == "android")
         {
-            column = column.child(div().max_w(px(384.)).text_xs().child(
+            column = column.child(div().max_w(dp(384.)).text_xs().child(
                 t("No Android virtual devices found. Create one in Android Studio's Device Manager, then refresh."),
             ));
         }
@@ -1625,8 +1626,8 @@ impl DevicePanel {
             .flex_col()
             .size_full()
             .overflow_y_scroll()
-            .px(px(20.))
-            .py(px(32.))
+            .px(dp(20.))
+            .py(dp(32.))
             .text_sm()
             .text_color(theme.muted_foreground)
             .child(column)
@@ -1671,7 +1672,7 @@ impl DevicePanel {
             div()
                 .my_1()
                 .h(px(1.))
-                .w(px(20.))
+                .w(dp(20.))
                 .flex_none()
                 .bg(theme.border.opacity(0.7))
         };
@@ -1686,18 +1687,18 @@ impl DevicePanel {
                 .flex()
                 .items_center()
                 .gap_2()
-                .h(px(28.))
-                .px(px(8.))
-                .rounded(px(6.))
+                .h(dp(28.))
+                .px(dp(8.))
+                .rounded(dp(6.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(color)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .children(glyph.map(|glyph| {
-                    icon(glyph, px(16.), ink.opacity(0.8))
-                        .ml(px(-2.))
-                        .mr(px(-2.))
+                    icon(glyph, dp(16.), ink.opacity(0.8))
+                        .ml(dp(-2.))
+                        .mr(dp(-2.))
                 }))
                 .child(div().flex_1().whitespace_nowrap().child(label.to_owned()))
         };
@@ -1715,9 +1716,9 @@ impl DevicePanel {
         let beside = |menu: crate::menu::Surface, rows: Option<u8>| {
             div()
                 .absolute()
-                .right(px(32.))
+                .right(dp(32.))
                 .map(|place| match rows {
-                    Some(rows) => place.top(px(9. - 14. * f32::from(rows))),
+                    Some(rows) => place.top(dp(9. - 14. * f32::from(rows))),
                     None => place.bottom_0(),
                 })
                 .child(menu)
@@ -1749,7 +1750,7 @@ impl DevicePanel {
             .flex_none()
             .items_center()
             .gap_1()
-            .p(px(8.))
+            .p(dp(8.))
             .rounded_full()
             .border_1()
             .border_color(theme.border.opacity(0.5))
@@ -1829,7 +1830,7 @@ impl DevicePanel {
                     item(format!("text-size-{value}").into(), None, t(label), false)
                         .justify_between()
                         .when(checked, |row| {
-                            row.child(icon("check", px(14.), theme.foreground))
+                            row.child(icon("check", dp(14.), theme.foreground))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.act(json!({"type": "setTextSize", "value": value}), cx);
@@ -2011,14 +2012,14 @@ impl DevicePanel {
             .top_0()
             .bottom_0()
             .right_0()
-            .w(px(56.))
+            .w(dp(56.))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
             .gap_2()
-            .py(px(12.))
-            .pr(px(8.))
+            .py(dp(12.))
+            .pr(dp(8.))
             .child(pill)
             .into_any_element()
     }
@@ -2459,7 +2460,7 @@ impl DevicePanel {
             .top_0()
             .bottom_0()
             .left_0()
-            .right(px(56.))
+            .right(dp(56.))
             // Painted directly: one sprite upload per new frame, nothing else. Frames arrive at
             // the drawn size in device pixels and are placed on whole pixels, so they paint 1:1.
             .child(
@@ -2537,15 +2538,15 @@ impl DevicePanel {
                             frame.child(
                                 div()
                                     .absolute()
-                                    .top(px(-14.))
+                                    .top(dp(-14.))
                                     .left_0()
                                     .max_w_full()
                                     .truncate()
-                                    .rounded(px(2.))
+                                    .rounded(dp(2.))
                                     .bg(info)
                                     .px_1()
-                                    .text_size(px(10.))
-                                    .line_height(px(14.))
+                                    .text_size(dp(10.))
+                                    .line_height(dp(14.))
                                     .text_color(gpui_kit::white())
                                     .child(element.label.clone()),
                             )
@@ -2724,8 +2725,8 @@ impl DevicePanel {
                             })
                             .map(|error| {
                                 div()
-                                    .px(px(12.))
-                                    .py(px(8.))
+                                    .px(dp(12.))
+                                    .py(dp(8.))
                                     .text_xs()
                                     .text_color(theme.error_foreground)
                                     .child(error)
@@ -2809,8 +2810,8 @@ impl Render for DevicePanel {
                 div()
                     .border_b_1()
                     .border_color(theme.border)
-                    .px(px(12.))
-                    .py(px(8.))
+                    .px(dp(12.))
+                    .py(dp(8.))
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(tr!(

@@ -18,9 +18,10 @@ use super::{ComposerMode, Menu, PrDetail, PrDetailEvent, Tab};
 use crate::i18n::t;
 use crate::issues::{actor, avatar, label_chip, markdown};
 use crate::menu;
+use crate::prefs::dp;
 use crate::prefs::{mono_font, ui_font};
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
-use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
+use crate::theme::{TOPBAR_HEIGHT, Theme, radius};
 use crate::ui::{Tipped, icon, popup, theme};
 
 /// The Summary scrolls this far past the header before it condenses (`foldHeight + 32`).
@@ -92,11 +93,11 @@ pub(super) fn xs_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .gap(px(6.))
-        .h(px(24.))
-        .when(label.is_some(), |b| b.px(px(7.)))
-        .when(label.is_none(), |b| b.w(px(24.)))
-        .rounded(RADIUS)
+        .gap(dp(6.))
+        .h(dp(24.))
+        .when(label.is_some(), |b| b.px(dp(7.)))
+        .when(label.is_none(), |b| b.w(dp(24.)))
+        .rounded(radius())
         .border_1()
         .border_color(border)
         .when_some(bg, Styled::bg)
@@ -105,13 +106,13 @@ pub(super) fn xs_button(
             |b| b.shadow(shadow_xs(theme)),
         )
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .children(icon_name.map(|name| icon(name, px(14.), icon_color).mx(px(-2.))))
+        .children(icon_name.map(|name| icon(name, dp(14.), icon_color).mx(dp(-2.))))
         .children(label)
 }
 
@@ -167,9 +168,9 @@ fn outcome_badge(outcome: Outcome, theme: &Theme) -> gpui_kit::Div {
         .flex_none()
         .items_center()
         .gap_1()
-        .h(px(16.))
-        .px(px(3.))
-        .rounded(px(4.))
+        .h(dp(16.))
+        .px(dp(3.))
+        .rounded(dp(4.))
         .border_1()
         .border_color(if outcome == Outcome::Dismissed {
             theme.border
@@ -177,17 +178,17 @@ fn outcome_badge(outcome: Outcome, theme: &Theme) -> gpui_kit::Div {
             gpui_kit::transparent_black()
         })
         .bg(bg.opacity(if dark { 0.16 } else { 0.08 }))
-        .text_size(px(10.))
-        .line_height(px(10.))
+        .text_size(dp(10.))
+        .line_height(dp(10.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
-        .child(icon(glyph, px(12.), fg))
+        .child(icon(glyph, dp(12.), fg))
         .child(outcome.label())
 }
 
 /// `PullRequestMetaLine`: segments split by a faded middle dot.
 pub(super) fn meta_line(segments: Vec<AnyElement>, theme: &Theme) -> gpui_kit::Div {
-    let mut line = div().flex().min_w_0().items_center().gap(px(6.));
+    let mut line = div().flex().min_w_0().items_center().gap(dp(6.));
     for (index, segment) in segments.into_iter().enumerate() {
         if index > 0 {
             line = line.child(
@@ -212,13 +213,13 @@ impl PrDetail {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(28.))
-                .rounded(RADIUS)
+                .size(dp(28.))
+                .rounded(radius())
                 .cursor_pointer()
                 .when(on, |b| b.bg(theme.accent))
                 .hover(move |style| style.bg(hover))
                 .tip(label)
-                .child(icon(name, px(16.), theme.muted_foreground))
+                .child(icon(name, dp(16.), theme.muted_foreground))
         };
         div()
             .flex()
@@ -227,20 +228,20 @@ impl PrDetail {
             .gap_1()
             .h(TOPBAR_HEIGHT)
             .pl_2()
-            .pr(px(12.))
+            .pr(dp(12.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .h(px(24.))
-                    .px(px(6.))
-                    .rounded(px(6.))
+                    .h(dp(24.))
+                    .px(dp(6.))
+                    .rounded(dp(6.))
                     .bg(theme.accent)
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.foreground)
-                    .child(div().p(px(2.)).child(icon(glyph, px(12.), ink)))
+                    .child(div().p(dp(2.)).child(icon(glyph, dp(12.), ink)))
                     .child(format!("#{}", self.reference.number)),
             )
             .child(div().flex_1())
@@ -293,7 +294,7 @@ impl PrDetail {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(2.))
+            .gap(dp(2.))
             .cursor_pointer()
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink)
@@ -301,7 +302,7 @@ impl PrDetail {
             .tip(tr!("Open on {provider}", provider = "GitHub"))
             .on_click(move |_, _, cx| cx.open_url(&url))
             .child(format!("#{}", self.reference.number))
-            .child(icon("external-link", px(10.), ink))
+            .child(icon("external-link", dp(10.), ink))
     }
 
     /// The crumbs row (`PullRequestDetailCrumbs`) with the header's actions on its right.
@@ -318,7 +319,7 @@ impl PrDetail {
             .items_center()
             .gap_1()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .when(!self.condensed, |row| {
                 row.child(
                     div()
@@ -345,7 +346,7 @@ impl PrDetail {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(px(28.))
+            .h(dp(28.))
             .pl_4()
             .pr_4()
             .child(crumbs)
@@ -413,9 +414,9 @@ impl PrDetail {
                     .flex_none()
                     .items_center()
                     .gap_1()
-                    .h(px(24.))
-                    .px(px(7.))
-                    .rounded(RADIUS)
+                    .h(dp(24.))
+                    .px(dp(7.))
+                    .rounded(radius())
                     .bg(
                         Hsla::from(gpui_kit::rgb(0x00bc7d)).opacity(if theme.is_dark() {
                             0.16
@@ -426,7 +427,7 @@ impl PrDetail {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tone)
-                    .child(icon("check", px(14.), tone))
+                    .child(icon("check", dp(14.), tone))
                     .child(t("Approved"))
                     .into_any_element()
             } else {
@@ -515,9 +516,9 @@ impl PrDetail {
                 .flex()
                 .items_center()
                 .gap_1()
-                .h(px(24.))
-                .px(px(7.))
-                .rounded(RADIUS)
+                .h(dp(24.))
+                .px(dp(7.))
+                .rounded(radius())
                 .bg(
                     Hsla::from(gpui_kit::rgb(0x2b7fff)).opacity(if theme.is_dark() {
                         0.16
@@ -528,7 +529,7 @@ impl PrDetail {
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.info_foreground)
-                .child(icon("git-merge", px(14.), theme.info_foreground))
+                .child(icon("git-merge", dp(14.), theme.info_foreground))
                 .child(t("Auto-merge"))
                 .into_any_element(),
             Primary::Resolve => xs_button(
@@ -547,15 +548,15 @@ impl PrDetail {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .h(px(24.))
-                    .px(px(7.))
-                    .rounded(RADIUS)
+                    .h(dp(24.))
+                    .px(dp(7.))
+                    .rounded(radius())
                     .border_1()
                     .border_color(theme.border)
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ink)
-                    .child(icon(glyph, px(14.), ink))
+                    .child(icon(glyph, dp(14.), ink))
                     .child(if primary == Primary::Merged {
                         t("Merged")
                     } else {
@@ -578,7 +579,7 @@ impl PrDetail {
                     theme,
                 )
                 .when(checkout_open, |b| b.bg(theme.accent))
-                .child(icon("chevron-down", px(14.), theme.muted_foreground).mx(px(-2.)))
+                .child(icon("chevron-down", dp(14.), theme.muted_foreground).mx(dp(-2.)))
                 .tip(t("Check out this pull request"))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     this.over_trigger = *hovered;
@@ -590,7 +591,7 @@ impl PrDetail {
                 deferred(
                     div()
                         .absolute()
-                        .top(px(28.))
+                        .top(dp(28.))
                         .right_0()
                         .child(self.checkout_menu(theme, cx)),
                 )
@@ -605,8 +606,8 @@ impl PrDetail {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(24.))
-                    .rounded(RADIUS)
+                    .size(dp(24.))
+                    .rounded(radius())
                     .cursor_pointer()
                     .when(actions_open, |b| b.bg(theme.accent))
                     .hover({
@@ -621,13 +622,13 @@ impl PrDetail {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_menu(Menu::Actions, cx);
                     }))
-                    .child(icon("ellipsis", px(16.), theme.muted_foreground)),
+                    .child(icon("ellipsis", dp(16.), theme.muted_foreground)),
             )
             .children(actions_open.then(|| {
                 deferred(
                     div()
                         .absolute()
-                        .top(px(28.))
+                        .top(dp(28.))
                         .right_0()
                         .child(self.actions_menu(theme, cx)),
                 )
@@ -668,7 +669,7 @@ impl PrDetail {
             }))
             .p_1()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .text_color(theme.foreground)
     }
 
@@ -678,21 +679,21 @@ impl PrDetail {
                 .flex()
                 .items_start()
                 .gap_2()
-                .min_h(px(28.))
+                .min_h(dp(28.))
                 .px_2()
                 .py_1()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .opacity(0.64)
                 .child(
-                    icon(icon_name, px(14.), theme.muted_foreground)
-                        .mt(px(3.))
-                        .mx(px(-2.)),
+                    icon(icon_name, dp(14.), theme.muted_foreground)
+                        .mt(dp(3.))
+                        .mx(dp(-2.)),
                 )
                 .child(
                     div().flex().flex_col().child(title).child(
                         div()
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_color(theme.muted_foreground)
                             .child(hint),
                     ),
@@ -728,14 +729,14 @@ impl PrDetail {
                 .flex()
                 .items_center()
                 .gap_2()
-                .min_h(px(28.))
+                .min_h(dp(28.))
                 .px_2()
                 .py_1()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .cursor_pointer()
                 .text_color(fg)
                 .hover(move |style| style.bg(hover))
-                .child(icon(icon_name, px(14.), tone.unwrap_or(theme.muted_foreground)).mx(px(-2.)))
+                .child(icon(icon_name, dp(14.), tone.unwrap_or(theme.muted_foreground)).mx(dp(-2.)))
                 .child(
                     div()
                         .flex_1()
@@ -844,10 +845,10 @@ impl PrDetail {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .min_h(px(28.))
+                    .min_h(dp(28.))
                     .px_2()
                     .py_1()
-                    .rounded(px(4.))
+                    .rounded(dp(4.))
                     .cursor_pointer()
                     .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
                     .hover(move |style| style.bg(hover))
@@ -856,7 +857,7 @@ impl PrDetail {
                         this.menu = None;
                         cx.notify();
                     }))
-                    .child(icon("git-merge", px(14.), theme.muted_foreground).mx(px(-2.)))
+                    .child(icon("git-merge", dp(14.), theme.muted_foreground).mx(dp(-2.)))
                     .child(label);
                 group.push(menu::reachable(row, label, hover).into_any_element());
             }
@@ -933,7 +934,7 @@ impl PrDetail {
             );
         }
         self.menu_surface("pr-actions-menu", cx, theme)
-            .min_w(px(220.))
+            .min_w(dp(220.))
             .children(rows)
             .into_any_element()
     }
@@ -969,7 +970,7 @@ impl PrDetail {
                 .gap_1()
                 .font_family(mono_font())
                 .text_size(px(size))
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .when(additions > 0 || deletions > 0, |stat| {
                     stat.child(div().text_color(addition).child(format!("+{additions}")))
                         .child(div().text_color(deletion).child(format!("-{deletions}")))
@@ -986,14 +987,14 @@ impl PrDetail {
                 .pt_1()
                 .pb_2()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(
                     div()
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .child(avatar(&author, 16., theme))
                         .child(updated),
                 )
@@ -1001,7 +1002,7 @@ impl PrDetail {
                     div()
                         .flex_none()
                         .w(px(1.))
-                        .h(px(12.))
+                        .h(dp(12.))
                         .bg(theme.border.opacity(0.7)),
                 )
                 .child(
@@ -1010,13 +1011,13 @@ impl PrDetail {
                         .flex_1()
                         .min_w_0()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .font_family(mono_font())
-                        .text_size(px(11.))
+                        .text_size(dp(11.))
                         .text_color(faint)
-                        .child(icon("layers", px(12.), faint))
+                        .child(icon("layers", dp(12.), faint))
                         .child(div().flex_none().child(base))
-                        .child(icon("arrow-left", px(12.), faint).opacity(0.6))
+                        .child(icon("arrow-left", dp(12.), faint).opacity(0.6))
                         .child(div().min_w_0().truncate().child(head)),
                 )
                 .child(
@@ -1025,13 +1026,13 @@ impl PrDetail {
                         .flex_none()
                         .items_center()
                         .gap_2()
-                        .text_size(px(11.))
+                        .text_size(dp(11.))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(icon("file-diff", px(12.), theme.muted_foreground))
+                                .child(icon("file-diff", dp(12.), theme.muted_foreground))
                                 .child(files.to_string()),
                         )
                         .child(stat(11.)),
@@ -1049,9 +1050,9 @@ impl PrDetail {
                 div()
                     .flex()
                     .items_center()
-                    .min_h(px(24.))
+                    .min_h(dp(24.))
                     .text_base()
-                    .line_height(px(22.))
+                    .line_height(dp(22.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.foreground)
                     .child(detail["title"].as_str().unwrap_or_default().to_owned()),
@@ -1063,9 +1064,9 @@ impl PrDetail {
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .h(px(20.))
+                    .h(dp(20.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(meta_line(
                         vec![
@@ -1083,8 +1084,8 @@ impl PrDetail {
                             .ml_auto()
                             .flex_none()
                             .px_1()
-                            .py(px(2.))
-                            .rounded(px(4.))
+                            .py(dp(2.))
+                            .rounded(dp(4.))
                             .font_family(mono_font())
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
@@ -1105,9 +1106,9 @@ impl PrDetail {
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .h(px(20.))
+                    .h(dp(20.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(
                         div()
@@ -1115,7 +1116,7 @@ impl PrDetail {
                             .flex_1()
                             .min_w_0()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(dp(6.))
                             .font_family(mono_font())
                             .text_color(faint)
                             .child(
@@ -1124,17 +1125,17 @@ impl PrDetail {
                                     .flex_none()
                                     .items_center()
                                     .gap_1()
-                                    .child(icon("layers", px(14.), faint))
+                                    .child(icon("layers", dp(14.), faint))
                                     .child(base),
                             )
-                            .child(icon("arrow-left", px(14.), faint).opacity(0.6))
+                            .child(icon("arrow-left", dp(14.), faint).opacity(0.6))
                             .child(
                                 div()
                                     .id("pr-head-branch")
                                     .min_w_0()
                                     .px_1()
-                                    .py(px(2.))
-                                    .rounded(px(4.))
+                                    .py(dp(2.))
+                                    .rounded(dp(4.))
                                     .truncate()
                                     .cursor_pointer()
                                     .hover(move |style| style.bg(hover))
@@ -1157,11 +1158,11 @@ impl PrDetail {
                             .child(
                                 div()
                                     .flex()
-                                    .min_w(px(64.))
+                                    .min_w(dp(64.))
                                     .justify_end()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .child(icon("file-diff", px(14.), theme.muted_foreground))
+                                    .gap(dp(6.))
+                                    .child(icon("file-diff", dp(14.), theme.muted_foreground))
                                     .child(format!(
                                         "{files} {}",
                                         if files == 1 { "file" } else { "files" }
@@ -1187,11 +1188,11 @@ impl PrDetail {
                 .id(ElementId::Name(format!("pr-tab-{}", tab.label()).into()))
                 .flex()
                 .items_center()
-                .h(px(24.))
-                .px(px(10.))
-                .rounded(px(6.))
+                .h(dp(24.))
+                .px(dp(10.))
+                .rounded(dp(6.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .when(active, |t| {
@@ -1232,16 +1233,16 @@ impl PrDetail {
                     .min_w_0()
                     .justify_end()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.checks_open = true;
                         this.select_tab(Tab::Summary, window, cx);
                     }))
-                    .child(icon(glyph, px(14.), tone))
+                    .child(icon(glyph, dp(14.), tone))
                     .child(div().truncate().child(logic::checks_summary(checks)))
                     .into_any_element()
             }
@@ -1263,9 +1264,9 @@ impl PrDetail {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .rounded(RADIUS)
+                    .gap(dp(2.))
+                    .p(dp(2.))
+                    .rounded(radius())
                     .bg(crate::diff::header::segmented_track(theme))
                     .children(toggles),
             )
@@ -1297,12 +1298,12 @@ impl PrDetail {
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .px_4()
                     .py_3()
                     .cursor_pointer()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
                     .hover(move |style| style.text_color(hover))
@@ -1317,7 +1318,7 @@ impl PrDetail {
                         } else {
                             "chevron-right"
                         },
-                        px(14.),
+                        dp(14.),
                         theme.muted_foreground.opacity(0.6),
                     )),
             )
@@ -1357,18 +1358,18 @@ impl PrDetail {
                 .flex()
                 .items_center()
                 .gap_2()
-                .min_h(px(24.))
+                .min_h(dp(24.))
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .child(
                     div()
                         .flex()
                         .flex_none()
-                        .w(px(96.))
+                        .w(dp(96.))
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .text_color(theme.muted_foreground)
-                        .child(icon(icon_name, px(14.), theme.muted_foreground))
+                        .child(icon(icon_name, dp(14.), theme.muted_foreground))
                         .child(label),
                 )
                 .child(
@@ -1419,9 +1420,9 @@ impl PrDetail {
                                 .flex_none()
                                 .items_center()
                                 .justify_center()
-                                .size(px(20.))
+                                .size(dp(20.))
                                 .rounded_full()
-                                .when(index > 0, |a| a.ml(px(-6.)))
+                                .when(index > 0, |a| a.ml(dp(-6.)))
                                 .when_some(ring, Styled::bg)
                                 .tip(label)
                                 .child(avatar(&login, 16., theme).bg(
@@ -1436,16 +1437,16 @@ impl PrDetail {
                                     };
                                     div()
                                         .absolute()
-                                        .right(px(-2.))
-                                        .bottom(px(-2.))
+                                        .right(dp(-2.))
+                                        .bottom(dp(-2.))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .size(px(12.))
+                                        .size(dp(12.))
                                         .rounded_full()
                                         .bg(fill)
                                         .when(stale, |b| b.opacity(0.5))
-                                        .child(icon(glyph, px(8.), theme.background))
+                                        .child(icon(glyph, dp(8.), theme.background))
                                 }))
                         }),
                 );
@@ -1461,7 +1462,7 @@ impl PrDetail {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .when(reviewers.is_empty(), |row| {
                         row.child(
                             div()
@@ -1475,8 +1476,8 @@ impl PrDetail {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(20.))
-                            .child(icon("user-plus", px(14.), theme.muted_foreground)),
+                            .size(dp(20.))
+                            .child(icon("user-plus", dp(14.), theme.muted_foreground)),
                     )
                     .into_any_element(),
             ))
@@ -1508,8 +1509,8 @@ impl PrDetail {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .size(px(20.))
-                                    .child(icon("tag", px(14.), theme.muted_foreground)),
+                                    .size(dp(20.))
+                                    .child(icon("tag", dp(14.), theme.muted_foreground)),
                             )
                             .into_any_element(),
                     ))
@@ -1572,15 +1573,15 @@ impl PrDetail {
                                 .gap_2()
                                 .px_2()
                                 .py_2()
-                                .rounded(px(6.))
+                                .rounded(dp(6.))
                                 .text_xs()
-                                .line_height(px(20.))
+                                .line_height(dp(20.))
                                 .hover(move |style| style.bg(hover))
                                 .when_some(url, |row, url| {
                                     row.cursor_pointer()
                                         .on_click(move |_, _, cx| cx.open_url(&url))
                                 })
-                                .child(icon(glyph, px(14.), tone).mt(px(3.)))
+                                .child(icon(glyph, dp(14.), tone).mt(dp(3.)))
                                 .child(
                                     div().flex_1().min_w_0().text_color(theme.foreground).child(
                                         check["name"].as_str().unwrap_or_default().to_owned(),
@@ -1601,7 +1602,7 @@ impl PrDetail {
             .flex_col()
             .child(
                 div()
-                    .pt(px(10.))
+                    .pt(dp(10.))
                     .px_4()
                     .pb_1()
                     .child(meta)
@@ -1671,18 +1672,18 @@ impl PrDetail {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .min_h(px(28.))
+                            .min_h(dp(28.))
                             .pl_2()
                             .pr_4()
-                            .rounded(px(4.))
+                            .rounded(dp(4.))
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 flip(this);
                                 cx.notify();
                             }))
-                            .child(div().flex().w(px(16.)).children(
-                                checked.then(|| icon("check", px(14.), theme.foreground)),
+                            .child(div().flex().w(dp(16.)).children(
+                                checked.then(|| icon("check", dp(14.), theme.foreground)),
                             ))
                             .child(label);
                         menu::reachable(row, label, hover)
@@ -1702,13 +1703,13 @@ impl PrDetail {
                     |this| this.show_resolved = !this.show_resolved,
                 );
                 deferred(
-                    div().absolute().top(px(28.)).right_0().child(
+                    div().absolute().top(dp(28.)).right_0().child(
                         self.menu_surface("pr-filter-menu", cx, theme)
-                            .min_w(px(200.))
+                            .min_w(dp(200.))
                             .child(
                                 div()
                                     .px_2()
-                                    .py(px(6.))
+                                    .py(dp(6.))
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.muted_foreground)
@@ -1829,7 +1830,7 @@ impl PrDetail {
             .items_center()
             .gap_2()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .child(actor(&login, theme))
             .child(
                 div()
@@ -1933,7 +1934,7 @@ impl PrDetail {
                     .items_center()
                     .gap_2()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(
                         div()
@@ -1959,7 +1960,7 @@ impl PrDetail {
             let hover = theme.muted;
             let toggle_key = key.clone();
             return div()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.border.opacity(0.6))
                 .child(
@@ -1994,12 +1995,12 @@ impl PrDetail {
                                         .flex()
                                         .flex_none()
                                         .items_center()
-                                        .gap(px(6.))
+                                        .gap(dp(6.))
                                         .px_2()
                                         .py_1()
-                                        .rounded(px(6.))
+                                        .rounded(dp(6.))
                                         .text_xs()
-                                        .line_height(px(16.))
+                                        .line_height(dp(16.))
                                         .text_color(theme.muted_foreground)
                                         .cursor_pointer()
                                         .hover(move |style| style.bg(hover))
@@ -2012,7 +2013,7 @@ impl PrDetail {
                                         .child(label)
                                         .child(icon(
                                             if open { "chevron-up" } else { "chevron-down" },
-                                            px(14.),
+                                            dp(14.),
                                             theme.muted_foreground,
                                         )),
                                 )
@@ -2127,7 +2128,7 @@ impl PrDetail {
             });
         let id = comment["id"].as_str().unwrap_or_default().to_owned();
         div()
-            .rounded(RADIUS)
+            .rounded(radius())
             .border_1()
             .border_color(theme.border.opacity(0.6))
             .bg(theme.background)
@@ -2137,10 +2138,10 @@ impl PrDetail {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .rounded_t(RADIUS)
+                    .rounded_t(radius())
                     .bg(theme.muted.opacity(0.25))
                     .px_3()
-                    .py(px(10.))
+                    .py(dp(10.))
                     .child(
                         div()
                             .flex()
@@ -2215,16 +2216,16 @@ impl PrDetail {
             .child(
                 div()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .child(title),
             )
             .child(
                 div()
-                    .max_w(px(448.))
+                    .max_w(dp(448.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(hint),
             )
@@ -2276,11 +2277,11 @@ impl PrDetail {
             .id("pr-composer-toggle")
             .absolute()
             .right_4()
-            .bottom(px(12.))
+            .bottom(dp(12.))
             .flex()
             .items_center()
             .justify_center()
-            .size(px(32.))
+            .size(dp(32.))
             .rounded_full()
             .border_1()
             .border_color(theme.border.opacity(0.6))
@@ -2306,7 +2307,7 @@ impl PrDetail {
                 }
                 cx.notify();
             }))
-            .child(icon("message-square", px(16.), theme.muted_foreground));
+            .child(icon("message-square", dp(16.), theme.muted_foreground));
         if !self.composer_open {
             return button.into_any_element();
         }
@@ -2320,9 +2321,9 @@ impl PrDetail {
                     .id(id)
                     .flex()
                     .items_center()
-                    .h(px(24.))
-                    .px(px(10.))
-                    .rounded(px(6.))
+                    .h(dp(24.))
+                    .px(dp(10.))
+                    .rounded(dp(6.))
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
@@ -2347,9 +2348,9 @@ impl PrDetail {
             div()
                 .flex()
                 .items_center()
-                .gap(px(2.))
-                .p(px(2.))
-                .rounded(RADIUS)
+                .gap(dp(2.))
+                .p(dp(2.))
+                .rounded(radius())
                 .bg(crate::diff::header::segmented_track(theme))
                 .child(toggle(
                     "pr-composer-comment",
@@ -2393,11 +2394,11 @@ impl PrDetail {
                                     Kind::Outline,
                                     theme,
                                 )
-                                .gap(px(6.))
+                                .gap(dp(6.))
                                 .child(
-                                    icon("chevron-down", px(14.), theme.muted_foreground)
+                                    icon("chevron-down", dp(14.), theme.muted_foreground)
                                         .opacity(0.7)
-                                        .mx(px(-2.)),
+                                        .mx(dp(-2.)),
                                 )
                                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                     this.over_trigger = *hovered;
@@ -2418,10 +2419,10 @@ impl PrDetail {
                                         .id(ElementId::Name(format!("pr-verdict-{verdict}").into()))
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.))
-                                        .min_h(px(28.))
+                                        .gap(dp(6.))
+                                        .min_h(dp(28.))
                                         .px_2()
-                                        .rounded(px(4.))
+                                        .rounded(dp(4.))
                                         .cursor_pointer()
                                         .hover(move |style| style.bg(hover))
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2429,15 +2430,15 @@ impl PrDetail {
                                             this.menu = None;
                                             cx.notify();
                                         }))
-                                        .child(icon(glyph, px(12.), theme.foreground))
+                                        .child(icon(glyph, dp(12.), theme.foreground))
                                         .child(label);
                                     menu::reachable(row, label, hover)
                                 });
                                 let rows: Vec<_> = rows.collect();
                                 deferred(
-                                    div().absolute().bottom(px(28.)).right_0().child(
+                                    div().absolute().bottom(dp(28.)).right_0().child(
                                         self.menu_surface("pr-verdict-menu", cx, theme)
-                                            .min_w(px(160.))
+                                            .min_w(dp(160.))
                                             .children(rows),
                                     ),
                                 )
@@ -2536,8 +2537,8 @@ impl PrDetail {
         let popover = div()
             .absolute()
             .right_4()
-            .bottom(px(52.))
-            .w(px(384.))
+            .bottom(dp(52.))
+            .w(dp(384.))
             .child(
                 popup(theme)
                     .id("pr-composer")
@@ -2562,8 +2563,8 @@ impl PrDetail {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .size(px(24.))
-                                    .rounded(RADIUS)
+                                    .size(dp(24.))
+                                    .rounded(radius())
                                     .cursor_pointer()
                                     .hover({
                                         let hover = theme.accent;
@@ -2573,17 +2574,17 @@ impl PrDetail {
                                         this.composer_open = false;
                                         cx.notify();
                                     }))
-                                    .child(icon("x", px(14.), theme.muted_foreground)),
+                                    .child(icon("x", dp(14.), theme.muted_foreground)),
                             ),
                     )
                     .child(
                         div()
-                            .rounded(RADIUS)
+                            .rounded(radius())
                             .border_1()
                             .border_color(theme.ring)
                             .bg(field_bg(theme))
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .relative()
                             .when(field.read(cx).value().is_empty(), |parent| {
                                 parent.child(crate::ui::textarea_hint(
@@ -2603,8 +2604,8 @@ impl PrDetail {
                                 move |height| {
                                     Textarea::new(&field)
                                         .appearance(false)
-                                        .px(px(10.))
-                                        .py(px(4.))
+                                        .px(dp(10.))
+                                        .py(dp(4.))
                                         .when_some(height, Textarea::h)
                                         .into_any_element()
                                 }
@@ -2686,7 +2687,7 @@ impl Render for PrDetail {
                 )
                 .child(
                     div()
-                        .max_w(px(448.))
+                        .max_w(dp(448.))
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(error.clone()),

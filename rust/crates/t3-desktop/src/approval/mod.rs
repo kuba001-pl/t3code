@@ -23,9 +23,10 @@ use t3_client::t3_protocol::thread::{
 
 use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::session::{Selection, Session};
-use crate::theme::{RADIUS, RADIUS_XL, Theme};
+use crate::theme::{Theme, radius, radius_xl};
 use crate::ui::{ButtonKind, Tipped as _, button, icon, theme};
 use crate::work_log::{Span, selectable};
 
@@ -154,11 +155,11 @@ fn push_hooks(hooks: &Value, theme: &Theme) -> Div {
         let name = hook["name"].as_str().map(str::to_owned);
         (t("Configured hook"), name, hook["command"].clone())
     }));
-    let column = || div().flex().flex_col().gap(px(2.));
-    let label_width = if rows.len() > 1 { px(94.) } else { px(38.) };
+    let column = || div().flex().flex_col().gap(dp(2.));
+    let label_width = if rows.len() > 1 { dp(94.) } else { dp(38.) };
     column()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .children(rows.into_iter().map(|(label, name, code)| {
             let code = code.as_str().unwrap_or_default().to_owned();
             div()
@@ -197,7 +198,7 @@ fn approval_text(
     let note = |text: String| {
         div()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(theme.warning_foreground)
             .child(text)
     };
@@ -250,8 +251,8 @@ fn text_box(
     let mut style = StyleRefinement::default()
         .bg(gpui_kit::transparent_black())
         .p_0()
-        .text_size(px(12.))
-        .line_height(px(20.))
+        .text_size(dp(12.))
+        .line_height(dp(20.))
         .text_color(ink)
         .font_family(if sans {
             crate::prefs::ui_font()
@@ -282,7 +283,7 @@ fn text_box(
     let (known, measured) = (clipped.clone(), handle.clone());
     let element = div()
         .id(key)
-        .max_h(px(160.))
+        .max_h(dp(160.))
         .overflow_y_scroll()
         .track_scroll(&handle)
         .child(shown);
@@ -375,7 +376,7 @@ impl RenderOnce for Actions {
             )
             .when(warned, |button| {
                 button
-                    .child(icon("triangle-alert", px(12.), ink))
+                    .child(icon("triangle-alert", dp(12.), ink))
                     .child(choice.label)
             })
             .when_some(choice.warning, crate::ui::Tipped::tip)
@@ -394,8 +395,8 @@ impl RenderOnce for Actions {
             .flex()
             .items_center()
             .justify_center()
-            .size(px(28.))
-            .rounded(RADIUS)
+            .size(dp(28.))
+            .rounded(radius())
             .border_1()
             .border_color(theme.input)
             .bg(crate::settings::widgets::outline_bg(theme))
@@ -414,14 +415,14 @@ impl RenderOnce for Actions {
                         });
                     })
             })
-            .child(icon("ellipsis", px(16.), theme.muted_foreground));
+            .child(icon("ellipsis", dp(16.), theme.muted_foreground));
         let popup = is_open.then(|| {
             let close = open.clone();
             let rows = more.iter().cloned().enumerate().map(|(index, choice)| {
                 let respond = respond.clone();
                 menu::row(("approval-option", index), theme)
                     .when(choice.warning.is_some(), |row| {
-                        row.child(icon("triangle-alert", px(12.), theme.warning))
+                        row.child(icon("triangle-alert", dp(12.), theme.warning))
                     })
                     .child(menu::Name(choice.label))
                     .when_some(choice.warning, crate::ui::Tipped::tip)
@@ -431,8 +432,8 @@ impl RenderOnce for Actions {
                 div().absolute().top_0().right_0().size_0().child(
                     anchored()
                         .anchor(gpui_kit::Anchor::BottomRight)
-                        .offset(point(px(0.), px(-4.)))
-                        .snap_to_window_with_margin(px(4.))
+                        .offset(point(px(0.), dp(-4.)))
+                        .snap_to_window_with_margin(dp(4.))
                         .child(
                             menu::surface(theme)
                                 .id(named("approval-popup"))
@@ -507,15 +508,15 @@ impl RenderOnce for Card {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .my(px(6.))
-            .rounded(RADIUS_XL)
+            .gap(dp(10.))
+            .my(dp(6.))
+            .rounded(radius_xl())
             .border_1()
             .border_color(theme.border.opacity(0.6))
             .bg(theme.card)
             .p_3()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .child(
                 div()
                     .flex()
@@ -530,25 +531,25 @@ impl RenderOnce for Card {
                             .gap_2()
                             .child(
                                 div()
-                                    .mt(px(2.))
-                                    .child(icon("shield", px(16.), theme.warning)),
+                                    .mt(dp(2.))
+                                    .child(icon("shield", dp(16.), theme.warning)),
                             )
                             .child(
                                 div()
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
                                     .child(heading),
                             )
-                            .children(app.map(|app| muted(app).truncate().pt(px(3.)))),
+                            .children(app.map(|app| muted(app).truncate().pt(dp(3.)))),
                     )
                     .children(approval.override_reason().map(|why| {
                         let foreground = theme.foreground;
                         div()
                             .id("why-asked")
                             .flex_none()
-                            .pt(px(2.))
+                            .pt(dp(2.))
                             .cursor_pointer()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
@@ -560,11 +561,11 @@ impl RenderOnce for Card {
             .child(
                 div()
                     .min_w_0()
-                    .rounded(RADIUS)
+                    .rounded(radius())
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
-                    .px(px(10.))
+                    .px(dp(10.))
                     .py_2()
                     .child(asked),
             )
@@ -738,13 +739,13 @@ impl Render for ChildApprovals {
                 let app = approval.text("appName").map(|app| app.to_owned().into());
                 let reason = approval.text("reason").map(|why| why.to_owned().into());
                 let card = div()
-                    .rounded(RADIUS)
+                    .rounded(radius())
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
                     .p_3()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.foreground)
                     .child(
                         div()
@@ -773,7 +774,7 @@ impl Render for ChildApprovals {
                 div()
                     .id("child-approvals")
                     .mb_2()
-                    .max_h(px(320.))
+                    .max_h(dp(320.))
                     .flex()
                     .flex_col()
                     .gap_2()

@@ -4,7 +4,7 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::Value;
 use t3_client::t3_protocol::shell::ServerKey;
@@ -13,6 +13,7 @@ use super::feed::{state_word, workflow_chip};
 use super::model::{self, Node, Snapshot};
 use super::runs::xs;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::ui::theme;
 
@@ -101,11 +102,11 @@ impl Render for RunsAbout {
                     .flex()
                     .min_w_0()
                     .items_center()
-                    .gap(px(6.))
-                    .when(at > 0, |row| row.mt(px(2.)))
-                    .px(px(6.))
+                    .gap(dp(6.))
+                    .when(at > 0, |row| row.mt(dp(2.)))
+                    .px(dp(6.))
                     .py_1()
-                    .rounded(px(6.))
+                    .rounded(dp(6.))
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| {

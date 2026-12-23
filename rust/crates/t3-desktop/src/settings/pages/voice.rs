@@ -5,12 +5,13 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::Value;
 
 use super::Choice;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -22,7 +23,7 @@ fn inert_select(icon_name: &'static str, label: &str, theme: &Theme) -> AnyEleme
         .child(widgets::select_trigger(
             SharedString::from(format!("voice-{label}")),
             Some(
-                icon(icon_name, px(16.), theme.foreground)
+                icon(icon_name, dp(16.), theme.foreground)
                     .opacity(0.8)
                     .into_any_element(),
             ),
@@ -113,14 +114,14 @@ fn dictionary_editor(
                 .flex()
                 .items_center()
                 .gap_1()
-                .h(px(24.))
+                .h(dp(24.))
                 .px_2()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .bg(theme.foreground.opacity(0.04))
                 .text_xs()
                 .text_color(theme.foreground)
                 .child(word.clone())
-                .child(icon("x", px(12.), theme.muted_foreground))
+                .child(icon("x", dp(12.), theme.muted_foreground))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.update(vec![(key, Value::Array(remaining.clone()))], cx);
@@ -138,7 +139,7 @@ fn dictionary_editor(
                 .child(
                     widgets::field(theme, None)
                         .flex_1()
-                        .h(px(32.))
+                        .h(dp(32.))
                         .child(div().flex_1().child(input)),
                 )
                 .child(
@@ -149,8 +150,8 @@ fn dictionary_editor(
                         false,
                         theme,
                     )
-                    .h(px(32.))
-                    .w(px(72.))
+                    .h(dp(32.))
+                    .w(dp(72.))
                     .when(can_add, |button| {
                         button.on_click(cx.listener(move |this, _, window, cx| {
                             add_words(this, window, cx);
@@ -175,7 +176,7 @@ fn group(heading: &'static str, rows: Vec<AnyElement>, theme: &Theme) -> AnyElem
                 .pt_4()
                 .pb_1()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted_foreground)
                 .child(heading),
@@ -198,14 +199,14 @@ fn microphone_list(theme: &Theme) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap_3()
-                .h(px(38.))
+                .h(dp(38.))
                 .px_3()
-                .rounded(px(8.))
+                .rounded(dp(8.))
                 .border_1()
                 .border_color(widgets::fade(theme.border, 0.6))
                 .child(
                     div()
-                        .w(px(12.))
+                        .w(dp(12.))
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child("1"),
@@ -219,10 +220,10 @@ fn microphone_list(theme: &Theme) -> AnyElement {
                 .child(
                     div()
                         .px_1()
-                        .rounded(px(4.))
+                        .rounded(dp(4.))
                         .bg(success.opacity(0.12))
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(success)
                         .child(t("In use")),
                 )
@@ -232,22 +233,22 @@ fn microphone_list(theme: &Theme) -> AnyElement {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(2.))
+                        .gap(dp(2.))
                         .opacity(0.64)
-                        .child(div().mr(px(10.)).child(icon(
+                        .child(div().mr(dp(10.)).child(icon(
                             "grip-vertical",
-                            px(14.),
+                            dp(14.),
                             theme.muted_foreground,
                         )))
                         .children(["arrow-up", "arrow-down"].map(|name| {
                             div()
                                 .flex()
-                                .size(px(24.))
+                                .size(dp(24.))
                                 .items_center()
                                 .justify_center()
-                                .child(icon(name, px(14.), theme.muted_foreground))
+                                .child(icon(name, dp(14.), theme.muted_foreground))
                         }))
-                        .child(div().size(px(24.))),
+                        .child(div().size(dp(24.))),
                 ),
         )
         .into_any_element()
@@ -333,9 +334,9 @@ pub fn render(
                                 false,
                                 theme,
                             )
-                            .w(px(28.))
+                            .w(dp(28.))
                             .opacity(0.64)
-                            .child(icon("refresh-cw", px(14.), theme.foreground))
+                            .child(icon("refresh-cw", dp(14.), theme.foreground))
                             .into_any_element(),
                         )
                         .children(div().pb_2().child(microphone_list(theme)))

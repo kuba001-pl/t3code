@@ -3,11 +3,12 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement, Styled, Window, div, px,
+    Render, StatefulInteractiveElement, Styled, Window, div,
 };
 use t3_client::t3_protocol::common::ThreadId;
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::{RequestThreadExit, Session, ThreadExit};
 use crate::settings::widgets::ghost_button;
 use crate::subagents::logic::display_title;
@@ -76,10 +77,10 @@ impl SideChatPane {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(6.))
-            .h(px(36.))
+            .gap(dp(6.))
+            .h(dp(36.))
             .pl_2()
-            .pr(px(6.))
+            .pr(dp(6.))
             .border_b_1()
             .border_color(theme.border.opacity(0.6))
             .child(
@@ -131,7 +132,7 @@ impl SideChatPane {
             .flex_none()
             .items_center()
             .gap_1()
-            .h(px(36.))
+            .h(dp(36.))
             .pl_3()
             .pr_1()
             .border_b_1()
@@ -206,7 +207,7 @@ impl Render for SideChatPane {
             div()
                 .p_3()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .when(synchronized, |note| note.child(missing))
                 .into_any_element()

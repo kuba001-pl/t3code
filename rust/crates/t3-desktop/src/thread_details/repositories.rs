@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Task, div, px, relative,
+    StatefulInteractiveElement, Styled, Task, div, relative,
 };
 use serde_json::{Value, json};
 use t3_client::StreamEvent;
@@ -19,6 +19,7 @@ use crate::bridge;
 use crate::diff::view::{addition_foreground, compact_count, deletion_foreground};
 use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::session::Selection;
 use crate::theme::Theme;
 use crate::toast::{Kind, Toast};
@@ -371,10 +372,10 @@ impl ThreadDetails {
         let in_task_folder = self.task_folder().is_some();
         let empty = (sections.is_empty() && reaches && !self.folder_is_repo(cx)).then(|| {
             div()
-                .px(px(10.))
+                .px(dp(10.))
                 .py_2()
                 .text_xs()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(if in_task_folder {
                     t("This thread has no repository worktrees yet.")
@@ -393,7 +394,7 @@ impl ThreadDetails {
                     } else {
                         tr!("Show {} more", _ = total - VISIBLE)
                     })
-                    .ml(px(26.)),
+                    .ml(dp(26.)),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.repositories.show_all = !this.repositories.show_all;
@@ -478,14 +479,14 @@ impl ThreadDetails {
             "chevron-right"
         };
         let content = |row: gpui_kit::Stateful<gpui_kit::Div>| {
-            row.child(icon(chevron, px(16.), muted).when(!expandable, Styled::invisible))
+            row.child(icon(chevron, dp(16.), muted).when(!expandable, Styled::invisible))
                 .child(
                     div()
                         .flex()
                         .flex_1()
                         .min_w_0()
                         .items_baseline()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .child(
                             div()
                                 .flex_none()
@@ -540,7 +541,7 @@ impl ThreadDetails {
         let key = section.key.clone();
         let remove = (unfolded && section.pinned).then(|| {
             rows::muted("details-repository-remove", theme)
-                .child(icon("pin-off", px(16.), muted))
+                .child(icon("pin-off", dp(16.), muted))
                 .child(rows::label(t("Remove from this thread")))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let selection = this.session.read(cx).selection.clone();
@@ -577,7 +578,7 @@ impl ThreadDetails {
         };
         let open = self.menu == Some(Menu::Repositories);
         let trigger = rows::muted("details-repositories-add", theme)
-            .child(icon("plus", px(16.), theme.muted_foreground))
+            .child(icon("plus", dp(16.), theme.muted_foreground))
             .child(rows::label(label))
             .when(adding.is_some(), |row| row.opacity(0.64))
             .when(adding.is_none(), |row| {

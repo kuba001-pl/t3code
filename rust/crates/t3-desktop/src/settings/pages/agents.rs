@@ -3,11 +3,12 @@
 
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView, page_section};
 use crate::theme::Theme;
@@ -47,34 +48,34 @@ pub fn projects(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(36.))
-                .rounded(px(6.))
+                .size(dp(36.))
+                .rounded(dp(6.))
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.card)
-                .child(icon("folder-open", px(18.), theme.foreground)),
+                .child(icon("folder-open", dp(18.), theme.foreground)),
         )
         .child(
             div()
-                .mt(px(28.))
+                .mt(dp(28.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .child(t("Choose a project")),
         )
         .child(
             div()
-                .mt(px(6.))
+                .mt(dp(6.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(t(
                     "Choose a project to manage its name, icon, checkouts and actions.",
                 )),
         )
         .child(
-            div().mt(px(28.)).child(
+            div().mt(dp(28.)).child(
                 widgets::outline_button(
                     "projects-add",
                     Some("folder-plus"),
@@ -129,14 +130,14 @@ pub fn projects(
                 .flex()
                 .items_center()
                 .gap_3()
-                .h(px(44.))
+                .h(dp(44.))
                 .px_4()
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .child(crate::project_icon::project_icon(
                     Some(&project),
                     &title,
-                    px(16.),
+                    dp(16.),
                     theme,
                 ))
                 .child(
@@ -157,7 +158,7 @@ pub fn projects(
                         .text_color(theme.muted_foreground)
                         .child(root),
                 )
-                .child(icon("chevron-right", px(16.), theme.muted_foreground))
+                .child(icon("chevron-right", dp(16.), theme.muted_foreground))
                 .into_any_element()
         })
         .collect();
@@ -167,7 +168,7 @@ pub fn projects(
                 .px_4()
                 .py_2()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(t("No actions configured."))
                 .into_any_element(),
@@ -294,7 +295,7 @@ fn project_page(
                         .child(crate::project_icon::project_icon(
                             Some(project),
                             &title,
-                            px(24.),
+                            dp(24.),
                             theme,
                         ))
                         .child(inert("project-icon-choose", None, t("Choose icon"), theme))
@@ -320,9 +321,9 @@ fn project_page(
                     false,
                     theme,
                 )
-                .w(px(160.))
+                .w(dp(160.))
                 .justify_between()
-                .child(icon("chevron-down", px(16.), theme.foreground))
+                .child(icon("chevron-down", dp(16.), theme.foreground))
                 .opacity(0.64),
             )
             .render(theme),
@@ -332,7 +333,7 @@ fn project_page(
             .px_4()
             .py_2()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .text_color(theme.muted_foreground)
             .child(t("No actions configured."))
             .into_any_element(),
@@ -351,7 +352,7 @@ fn project_page(
                 .px_4()
                 .py_2()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(
                     t("Repositories inside this folder are part of the project as soon as they are there. Add a folder to bring in one from somewhere else."),
@@ -363,7 +364,7 @@ fn project_page(
                 .px_4()
                 .py_2()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(
                     t("Grouping rule decides how each checkout joins project groups in the sidebar. Changing it can move a checkout to a different project."),
@@ -379,9 +380,9 @@ fn project_page(
                         false,
                         theme,
                     )
-                    .w(px(288.))
+                    .w(dp(288.))
                     .justify_between()
-                    .child(icon("chevron-down", px(16.), theme.foreground))
+                    .child(icon("chevron-down", dp(16.), theme.foreground))
                     .opacity(0.64),
                 )
                 .render(theme),
@@ -466,8 +467,8 @@ fn add_action_row(id: &'static str, description: &str, theme: &Theme) -> AnyElem
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .child(icon("plus", px(14.), theme.muted_foreground))
+                .gap(dp(8.))
+                .child(icon("plus", dp(14.), theme.muted_foreground))
                 .child(t("Add action")),
         )
         .description(description.to_owned())
@@ -507,7 +508,7 @@ pub fn tools(
                     .into_any_element()
             }
         }
-        _ => div().h(px(66.)).into_any_element(),
+        _ => div().h(dp(66.)).into_any_element(),
     };
     let add = widgets::outline_button(
         "mcp-add-server",
@@ -525,12 +526,12 @@ pub fn tools(
                 div()
                     .flex()
                     .items_center()
-                    .h(px(33.))
+                    .h(dp(33.))
                     .px_4()
                     .text_xs()
                     .text_color(widgets::fade(theme.muted_foreground, 0.75))
-                    .child(div().w(px(200.)).child(t("Server")))
-                    .child(div().w(px(352.)).child(t("Address or command")))
+                    .child(div().w(dp(200.)).child(t("Server")))
+                    .child(div().w(dp(352.)).child(t("Address or command")))
                     .child(div().child(crate::i18n::meaning(0xe9f4_c03a_60bb_16e0, "From")))
                     .into_any_element(),
             ];
@@ -561,17 +562,17 @@ pub fn tools(
                 div()
                     .flex()
                     .items_center()
-                    .h(px(43.))
+                    .h(dp(43.))
                     .px_4()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .w(px(200.))
+                            .w(dp(200.))
                             .child(icon(
                                 if http { "globe" } else { "terminal" },
-                                px(16.),
+                                dp(16.),
                                 theme.foreground,
                             ))
                             .child(
@@ -584,7 +585,7 @@ pub fn tools(
                     )
                     .child(
                         div()
-                            .w(px(336.))
+                            .w(dp(336.))
                             .mr_4()
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -623,7 +624,7 @@ pub fn tools(
                 .description(error.clone())
                 .render(theme),
         ],
-        _ => vec![div().h(px(66.)).into_any_element()],
+        _ => vec![div().h(dp(66.)).into_any_element()],
     };
     let source = view.select(
         "agent-mcp-source",

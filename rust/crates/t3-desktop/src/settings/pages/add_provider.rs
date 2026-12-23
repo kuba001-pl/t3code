@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::wizard;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
@@ -406,15 +407,15 @@ fn option_grid(
                 .gap_3()
                 .px_3()
                 .py_3()
-                .rounded(px(8.))
+                .rounded(dp(8.))
                 .cursor_pointer()
                 .map(|cell| {
                     if checked {
                         cell.bg(widgets::fade(theme.primary, if dark { 0.15 } else { 0.08 }))
                             .border_2()
                             .border_color(theme.primary)
-                            .px(px(11.))
-                            .py(px(11.))
+                            .px(dp(11.))
+                            .py(dp(11.))
                     } else {
                         cell.bg(if dark {
                             gpui_kit::white().opacity(0.03)
@@ -431,7 +432,7 @@ fn option_grid(
                     this.scratch.remove("dialog-attempted");
                     cx.notify();
                 }))
-                .child(crate::ui::driver_icon(driver, px(16.), theme))
+                .child(crate::ui::driver_icon(driver, dp(16.), theme))
                 .child(
                     div()
                         .flex_1()
@@ -440,7 +441,7 @@ fn option_grid(
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(label),
@@ -452,10 +453,10 @@ fn option_grid(
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .size(px(20.))
+                            .size(dp(20.))
                             .rounded_full()
                             .bg(theme.primary)
-                            .child(icon("check", px(14.), theme.primary_foreground)),
+                            .child(icon("check", dp(14.), theme.primary_foreground)),
                     )
                 })
                 .children(badge)
@@ -495,17 +496,17 @@ fn provider_step(
             .flex_none()
             .items_center()
             .gap_1()
-            .h(px(24.))
+            .h(dp(24.))
             .px_2()
-            .rounded(crate::theme::RADIUS)
+            .rounded(crate::theme::radius())
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
             .cursor_pointer()
             .hover(move |style| style.bg(hover).text_color(foreground))
             .child(label.to_owned())
-            .children(trailing.map(|name| icon(name, px(14.), theme.muted_foreground)))
+            .children(trailing.map(|name| icon(name, dp(14.), theme.muted_foreground)))
     };
     let mut column = div()
         .flex()
@@ -514,7 +515,7 @@ fn provider_step(
         .child(
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(t("Provider")),
@@ -572,12 +573,12 @@ fn provider_step(
             Some(Load::Failed(_)) => div()
                 .px_4()
                 .py_3()
-                .rounded(px(8.))
+                .rounded(dp(8.))
                 .border_1()
                 .border_color(widgets::fade(theme.destructive, 0.32))
                 .bg(widgets::fade(theme.destructive, 0.08))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.error_foreground)
                 .child(t("The environment request failed."))
                 .into_any_element(),
@@ -608,7 +609,7 @@ fn provider_step(
                     .children(agents.iter().take(20).map(|agent| {
                         div()
                             .px_2()
-                            .py(px(6.))
+                            .py(dp(6.))
                             .text_sm()
                             .text_color(theme.foreground)
                             .child(agent["name"].as_str().unwrap_or_default().to_owned())
@@ -729,7 +730,7 @@ fn identity_step(
     );
     let mut id_row = Row::new(t("Instance ID"))
         .description(t("Letters, digits, '-', or '_'."))
-        .control(div().w(px(224.)).child(id_field));
+        .control(div().w(dp(224.)).child(id_field));
     if let Some(error) = error {
         id_row.status = Some(
             div()
@@ -741,11 +742,11 @@ fn identity_step(
     div()
         .flex()
         .flex_col()
-        .mx(px(-16.))
+        .mx(dp(-16.))
         .child(
             Row::new(t("Label"))
                 .description(t("Shown in the provider list."))
-                .control(div().w(px(224.)).child(label_field))
+                .control(div().w(dp(224.)).child(label_field))
                 .render(theme),
         )
         .child(id_row.render(theme))
@@ -802,7 +803,7 @@ fn config_step(
     div()
         .flex()
         .flex_col()
-        .mx(px(-16.))
+        .mx(dp(-16.))
         .children(rows)
         .into_any_element()
 }

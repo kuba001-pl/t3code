@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement, IntoElement,
     ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Task, div, px,
+    Task, div,
 };
 use serde_json::{Value, json};
 use t3_client::store::ThreadDetail;
@@ -21,6 +21,7 @@ use super::rows::{self, action, heading};
 use super::{Menu, Request, ThreadDetails};
 use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::session::{Selection, request};
 use crate::settings::widgets::nested_scroll;
 use crate::subagents::lineage::{mark, section_status, title, trailing};
@@ -378,7 +379,7 @@ impl ThreadDetails {
                 let failed = previous.iter().filter(|row| row.status == "failed").count();
                 let ink = theme.muted_foreground;
                 let toggle = rows::row("lineage-previous", theme)
-                    .child(icon("bot", px(16.), ink))
+                    .child(icon("bot", dp(16.), ink))
                     .child(rows::label(t("Previous agents")))
                     .children(
                         (failed > 0).then(|| section_status(tr!("{failed} failed", failed), theme)),
@@ -399,7 +400,7 @@ impl ThreadDetails {
                         } else {
                             "chevron-right"
                         },
-                        px(16.),
+                        dp(16.),
                         ink,
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -440,8 +441,8 @@ impl ThreadDetails {
             let section = div()
                 .when(lineage, |section| {
                     section
-                        .mt(px(10.))
-                        .mx(px(-8.))
+                        .mt(dp(10.))
+                        .mx(dp(-8.))
                         .px_2()
                         .pt_2()
                         .border_t_1()
@@ -472,7 +473,7 @@ impl ThreadDetails {
                 .id(name)
                 .flex()
                 .flex_col()
-                .max_h(px(216.))
+                .max_h(dp(216.))
                 .children(rows.into_iter().map(|row| div().flex_none().child(row))),
             scroll,
         );
@@ -481,7 +482,7 @@ impl ThreadDetails {
             rows::row(SharedString::from(format!("lineage-more-{name}")), theme)
                 .text_sm()
                 .text_color(ink)
-                .child(icon("plus", px(16.), ink))
+                .child(icon("plus", dp(16.), ink))
                 .child(tr!("Show {} more", _ = hidden.min(PAGE)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(held) = &mut this.relations {
@@ -504,7 +505,7 @@ impl ThreadDetails {
         let panel = subagents.then(|| {
             action(
                 "lineage-panel",
-                icon("panel-right", px(14.), ink),
+                icon("panel-right", dp(14.), ink),
                 true,
                 theme,
             )
@@ -517,7 +518,7 @@ impl ThreadDetails {
             .is_some_and(|held| held.working.is_none());
         let open = self.menu == Some(Menu::Lineage);
         let more = detach.then(|| {
-            let button = action("lineage-more", icon("ellipsis", px(14.), ink), idle, theme)
+            let button = action("lineage-more", icon("ellipsis", dp(14.), ink), idle, theme)
                 .on_hover(cx.listener(|this, hovered: &bool, _, _| this.over_trigger = *hovered))
                 .when(idle, |button| {
                     button.on_click(cx.listener(|this, _, window, cx| {
@@ -526,7 +527,7 @@ impl ThreadDetails {
                 });
             div().relative().child(button).when(open, |anchor| {
                 let detach = menu::row("lineage-detach", theme)
-                    .child(icon("unplug", px(14.), theme.muted_foreground))
+                    .child(icon("unplug", dp(14.), theme.muted_foreground))
                     .child(menu::Name(t("Disconnect agent session").into()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.close_menu(cx);
@@ -534,10 +535,10 @@ impl ThreadDetails {
                     }));
                 anchor.child(
                     gpui_kit::deferred(
-                        div().absolute().top(px(28.)).right_0().child(
+                        div().absolute().top(dp(28.)).right_0().child(
                             menu::surface(theme)
                                 .id("lineage-menu")
-                                .w(px(240.))
+                                .w(dp(240.))
                                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                     if !this.over_trigger {
                                         this.close_menu(cx);
@@ -556,7 +557,7 @@ impl ThreadDetails {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(2.))
+                .gap(dp(2.))
                 .children(panel)
                 .children(more)
                 .into_any_element()
@@ -583,13 +584,13 @@ impl ThreadDetails {
             Kind::Transfer => ("git-fork", t("Open context transfer in this chat")),
         };
         let status = normalize(&relation.status);
-        let glyph = icon(glyph, px(16.), ink).into_any_element();
+        let glyph = icon(glyph, dp(16.), ink).into_any_element();
         let group: SharedString = format!("{}-{}", id.0, id.1).into();
         let arrow = div()
             .flex_none()
             .opacity(0.)
             .group_hover(group.clone(), |style| style.opacity(1.))
-            .child(icon("arrow-right", px(12.), ink));
+            .child(icon("arrow-right", dp(12.), ink));
         let ending = trailing(label(&relation.status), status == "failed", theme);
         let side = relation.kind == Kind::SideChat;
         let thread = relation.thread.clone();
@@ -636,8 +637,8 @@ impl ThreadDetails {
             .flex_none()
             .items_center()
             .justify_center()
-            .w(px(32.))
-            .h(px(32.))
+            .w(dp(32.))
+            .h(dp(32.))
             .map(|button| {
                 if enabled {
                     let fill = rows::hover_fill(theme);
@@ -651,12 +652,12 @@ impl ThreadDetails {
                     button.opacity(0.64)
                 }
             })
-            .child(icon(glyph, px(12.), theme.foreground.opacity(0.8)))
+            .child(icon(glyph, dp(12.), theme.foreground.opacity(0.8)))
             .tip_left(4., hint, Vec::new());
         rows::split(body(rows::primary(id, theme)), false, theme)
             .group(group)
             .child(button)
-            .child(ending.pl_1().pr(px(11.)))
+            .child(ending.pl_1().pr(dp(11.)))
             .into_any_element()
     }
 
@@ -689,7 +690,7 @@ impl ThreadDetails {
             _ => t("Delegated from a linked environment. Connect to it to open the parent thread.")
                 .to_owned(),
         };
-        let glyph = icon("corner-left-up", px(16.), theme.muted_foreground);
+        let glyph = icon("corner-left-up", dp(16.), theme.muted_foreground);
         let server = machine.map(|machine| machine.key);
         let row = rows::row("lineage-delegated", theme)
             .child(mark(glyph.into_any_element(), "idle", theme))

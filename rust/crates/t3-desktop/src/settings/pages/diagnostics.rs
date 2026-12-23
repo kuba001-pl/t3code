@@ -13,6 +13,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::settings::widgets;
 use crate::settings::{Load, SettingsView};
@@ -276,7 +277,7 @@ pub fn tracked(text: &str, spacing: f32) -> Div {
 fn eyebrow(text: &str, size: f32, color: Hsla) -> Div {
     div()
         .text_size(px(size))
-        .line_height(px(if size <= 10. { 14. } else { 16. }))
+        .line_height(dp(if size <= 10. { 14. } else { 16. }))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(color)
         .child(tracked(&text.to_uppercase(), size * 0.1))
@@ -307,14 +308,14 @@ fn section(
         .id(id)
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(dp(10.))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_4()
-                .min_h(px(28.))
+                .min_h(dp(28.))
                 .px_4()
                 .child(
                     div()
@@ -322,10 +323,10 @@ fn section(
                         .items_center()
                         .gap_2()
                         .text_base()
-                        .line_height(px(24.))
+                        .line_height(dp(24.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .children(icon_name.map(|name| icon(name, px(16.), theme.muted_foreground)))
+                        .children(icon_name.map(|name| icon(name, dp(16.), theme.muted_foreground)))
                         .child(title.to_owned()),
                 )
                 .children(action),
@@ -350,12 +351,12 @@ fn refresh_button(
         .items_center()
         .justify_center()
         .size(px(size))
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .child(icon(
             "refresh-cw",
-            px(if size <= 20. { 12. } else { 14. }),
+            dp(if size <= 20. { 12. } else { 14. }),
             theme.muted_foreground,
         ))
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
@@ -376,8 +377,8 @@ fn last_checked(at: Option<String>, theme: &Theme) -> AnyElement {
 
 fn sample_label(text: String, theme: &Theme) -> AnyElement {
     div()
-        .text_size(px(11.))
-        .line_height(px(16.))
+        .text_size(dp(11.))
+        .line_height(dp(16.))
         .text_color(muted(theme, 0.6))
         .child(text)
         .into_any_element()
@@ -402,9 +403,9 @@ fn window_selector(
     };
     div()
         .flex()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(px(8.))
+        .gap(dp(2.))
+        .p(dp(2.))
+        .rounded(dp(8.))
         .bg(widgets::fade(theme.input, 0.4))
         .children(windows.iter().map(|&(window, _)| {
             let active = window == selected;
@@ -412,9 +413,9 @@ fn window_selector(
                 .id(SharedString::from(format!("{id}-{window}")))
                 .flex()
                 .items_center()
-                .h(px(24.))
-                .px(px(10.))
-                .rounded(px(6.))
+                .h(dp(24.))
+                .px(dp(10.))
+                .rounded(dp(6.))
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
@@ -456,9 +457,9 @@ fn stats_grid(cells: Vec<(&str, String, bool, Option<Hsla>)>, theme: &Theme) -> 
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
-                                .text_size(px(11.))
-                                .line_height(px(16.))
+                                .gap(dp(6.))
+                                .text_size(dp(11.))
+                                .line_height(dp(16.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(muted(theme, 0.7))
                                 .child(tracked(&label.to_uppercase(), 1.1))
@@ -466,10 +467,10 @@ fn stats_grid(cells: Vec<(&str, String, bool, Option<Hsla>)>, theme: &Theme) -> 
                                     row.child(
                                         div()
                                             .flex()
-                                            .size(px(14.))
+                                            .size(dp(14.))
                                             .items_center()
                                             .justify_center()
-                                            .child(icon("info", px(12.), muted(theme, 0.6))),
+                                            .child(icon("info", dp(12.), muted(theme, 0.6))),
                                     )
                                 }),
                         )
@@ -477,7 +478,7 @@ fn stats_grid(cells: Vec<(&str, String, bool, Option<Hsla>)>, theme: &Theme) -> 
                             div()
                                 .mt_1()
                                 .text_lg()
-                                .line_height(px(28.))
+                                .line_height(dp(28.))
                                 .font_family(mono_font())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(tone.unwrap_or(theme.foreground))
@@ -503,16 +504,16 @@ fn errors(messages: Vec<(String, Hsla)>, theme: &Theme) -> Option<AnyElement> {
             .px_5()
             .py_3()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .children(messages.into_iter().map(|(message, color)| {
                 div()
                     .flex()
                     .items_start()
                     .gap_2()
                     .text_color(color)
-                    .child(div().flex().h(px(16.)).items_center().child(icon(
+                    .child(div().flex().h(dp(16.)).items_center().child(icon(
                         "triangle-alert",
-                        px(14.),
+                        dp(14.),
                         color,
                     )))
                     .child(message)
@@ -557,8 +558,8 @@ fn table(
             .min_w_0()
             .flex()
             .when(column.right, Styled::justify_end)
-            .pl(px(if index == 0 { 20. } else { pad_x }))
-            .pr(px(if index == last { 20. } else { pad_x }))
+            .pl(dp(if index == 0 { 20. } else { pad_x }))
+            .pr(dp(if index == last { 20. } else { pad_x }))
     };
     let header = div()
         .flex()
@@ -570,12 +571,12 @@ fn table(
             header.bg(theme.card)
         })
         .text_size(px(header_size))
-        .line_height(px(if header_size <= 10. { 14. } else { 16. }))
+        .line_height(dp(if header_size <= 10. { 14. } else { 16. }))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(muted(theme, if header_size <= 10. { 0.65 } else { 0.7 }))
         .children(columns.iter().enumerate().map(|(index, column)| {
             cell(index, column)
-                .py(px(if compact { 8. } else { 10. }))
+                .py(dp(if compact { 8. } else { 10. }))
                 .when(column.right, Styled::text_right)
                 .child(
                     div()
@@ -596,7 +597,7 @@ fn table(
                 .px_5()
                 .py(px(empty_py))
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(empty.to_owned())
                 .into_any_element(),
@@ -609,7 +610,7 @@ fn table(
                     .flex()
                     .items_start()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .when(row_index > 0, |row| row.border_t_1().border_color(divider))
                     .children(cells.into_iter().zip(columns).enumerate().map(
                         |(index, (content, column))| {
@@ -699,15 +700,15 @@ fn status_badge(label: &str, status: &str, neutral: Option<&str>, theme: &Theme)
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(6.))
-        .px(px(10.))
+        .gap(dp(6.))
+        .px(dp(10.))
         .py_1()
         .rounded_full()
         .border_1()
         .border_color(border)
         .bg(bg)
-        .text_size(px(10.))
-        .line_height(px(14.))
+        .text_size(dp(10.))
+        .line_height(dp(14.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(fg)
         .child(dot(dot_color, 6.))
@@ -816,9 +817,9 @@ fn resource_telemetry(
                 .child(
                     div()
                         .mt_1()
-                        .max_w(px(576.))
+                        .max_w(dp(576.))
                         .text_xs()
-                        .line_height(px(19.5))
+                        .line_height(dp(19.5))
                         .text_color(theme.muted_foreground)
                         .child(t("Live native counters for the server, providers, terminals, desktop processes, and the monitor itself.")),
                 ),
@@ -829,8 +830,8 @@ fn resource_telemetry(
                 .flex_none()
                 .items_center()
                 .gap_2()
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .text_size(dp(11.))
+                .line_height(dp(16.))
                 .text_color(muted(theme, 0.65))
                 .child(dot(
                     if has && sampling > 0. { rgb(SUCCESS).into() } else { muted(theme, 0.55) },
@@ -957,14 +958,14 @@ fn resource_telemetry(
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(icon(icon_name, px(14.), muted(theme, 0.55)))
+                    .child(icon(icon_name, dp(14.), muted(theme, 0.55)))
                     .child(eyebrow(label, 10., muted(theme, 0.7))),
             )
             .child(
                 div()
-                    .mt(px(10.))
-                    .text_size(px(24.))
-                    .line_height(px(32.))
+                    .mt(dp(10.))
+                    .text_size(dp(24.))
+                    .line_height(dp(32.))
                     .font_family(mono_font())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(tone.unwrap_or(theme.foreground))
@@ -972,10 +973,10 @@ fn resource_telemetry(
             )
             .children(detail.map(|detail| {
                 div()
-                    .mt(px(6.))
+                    .mt(dp(6.))
                     .truncate()
-                    .text_size(px(10.))
-                    .line_height(px(14.))
+                    .text_size(dp(10.))
+                    .line_height(dp(14.))
                     .text_color(muted(theme, 0.6))
                     .child(detail)
             }))
@@ -999,7 +1000,7 @@ fn resource_telemetry(
                         .truncate()
                         .font_family(mono_font())
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground.opacity(0.9))
                         .child(value),
@@ -1020,7 +1021,7 @@ fn resource_telemetry(
                     .top_0()
                     .left_5()
                     .right_5()
-                    .h(px(2.))
+                    .h(dp(2.))
                     .rounded_full()
                     .bg(accent.opacity(0.8 * 0.75)),
             )
@@ -1033,23 +1034,23 @@ fn resource_telemetry(
                     .child(eyebrow(label, 10., muted(theme, 0.75)))
                     .child(
                         div()
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(6.))
+                            .px(dp(6.))
+                            .py(dp(2.))
+                            .rounded(dp(6.))
                             .bg(widgets::fade(theme.muted, 0.55))
                             .font_family(mono_font())
-                            .text_size(px(10.))
-                            .line_height(px(14.))
+                            .text_size(dp(10.))
+                            .line_height(dp(14.))
                             .text_color(muted(theme, 0.7))
                             .child(plural(count, "process", "processes")),
                     ),
             )
             .child(
                 div()
-                    .mt(px(14.))
+                    .mt(dp(14.))
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
+                    .gap(dp(10.))
                     .child(
                         div()
                             .flex()
@@ -1101,7 +1102,7 @@ fn resource_telemetry(
                 .py_3()
                 .text_xs()
                 .text_color(theme.destructive)
-                .child(icon("triangle-alert", px(14.), theme.destructive))
+                .child(icon("triangle-alert", dp(14.), theme.destructive))
                 .child(error)
         }))
         .children(has.then(|| {
@@ -1204,12 +1205,12 @@ fn resource_telemetry(
             .child(
                 div()
                     .flex()
-                    .size(px(24.))
+                    .size(dp(24.))
                     .items_center()
                     .justify_center()
-                    .rounded(px(6.))
+                    .rounded(dp(6.))
                     .bg(widgets::fade(theme.muted, 0.6))
-                    .child(icon(icon_name, px(14.), muted(theme, 0.7))),
+                    .child(icon(icon_name, dp(14.), muted(theme, 0.7))),
             )
             .child(eyebrow(label, 10., muted(theme, 0.7)))
     };
@@ -1219,14 +1220,14 @@ fn resource_telemetry(
             .items_center()
             .justify_between()
             .gap_4()
-            .py(px(10.))
+            .py(dp(10.))
             .when(index > 0, |row| {
                 row.border_t_1().border_color(hairline(theme, 0.5))
             })
             .child(
                 div()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
+                    .text_size(dp(11.))
+                    .line_height(dp(16.))
                     .text_color(muted(theme, 0.75))
                     .child(label.to_owned()),
             )
@@ -1235,8 +1236,8 @@ fn resource_telemetry(
                     .min_w_0()
                     .truncate()
                     .font_family(mono_font())
-                    .text_size(px(11.))
-                    .line_height(px(16.))
+                    .text_size(dp(11.))
+                    .line_height(dp(16.))
                     .text_color(color.unwrap_or(theme.foreground.opacity(0.85)))
                     .child(value),
             )
@@ -1299,7 +1300,7 @@ fn resource_telemetry(
     } else {
         vec![
             div()
-                .rounded(px(12.))
+                .rounded(dp(12.))
                 .border_1()
                 .border_dashed()
                 .border_color(hairline(theme, 0.7))
@@ -1309,17 +1310,17 @@ fn resource_telemetry(
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(t("Desktop host signals not connected")),
                 )
                 .child(
                     div()
-                        .mt(px(6.))
-                        .max_w(px(384.))
-                        .text_size(px(11.))
-                        .line_height(px(17.875))
+                        .mt(dp(6.))
+                        .max_w(dp(384.))
+                        .text_size(dp(11.))
+                        .line_height(dp(17.875))
                         .text_color(muted(theme, 0.7))
                         .child(t("Power, idle, lock, and thermal state are supplied by the desktop host. Process telemetry remains fully active in this browser session.")),
                 )
@@ -1347,7 +1348,7 @@ fn resource_telemetry(
                     .child(
                         div()
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .child(label.to_owned()),
@@ -1355,8 +1356,8 @@ fn resource_telemetry(
                     .child(
                         div()
                             .mt_1()
-                            .text_size(px(11.))
-                            .line_height(px(17.875))
+                            .text_size(dp(11.))
+                            .line_height(dp(17.875))
                             .text_color(muted(theme, 0.65))
                             .child(if in_browser {
                                 t("Available when this page runs inside the desktop app.")
@@ -1516,8 +1517,8 @@ fn resource_telemetry(
         div()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .child(div().h(px(6.)).w(px(12.)).rounded_full().bg(color))
+            .gap(dp(6.))
+            .child(div().h(dp(6.)).w(dp(12.)).rounded_full().bg(color))
             .child(label.to_owned())
     };
     let info: Hsla = rgb(INFO).into();
@@ -1534,8 +1535,8 @@ fn resource_telemetry(
                 .items_center()
                 .gap_x_4()
                 .gap_y_1()
-                .text_size(px(10.))
-                .line_height(px(14.))
+                .text_size(dp(10.))
+                .line_height(dp(14.))
                 .text_color(muted(theme, 0.65))
                 .child(legend(theme.foreground.opacity(0.7), t("CPU average")))
                 .child(legend(info.opacity(0.7), t("I/O reads")))
@@ -1546,9 +1547,9 @@ fn resource_telemetry(
                 .flex()
                 .items_end()
                 .gap_1()
-                .h(px(128.))
+                .h(dp(128.))
                 .overflow_hidden()
-                .rounded(px(10.))
+                .rounded(dp(10.))
                 .border_1()
                 .border_color(hairline(theme, 0.4))
                 .bg(widgets::fade(theme.muted, 0.08))
@@ -1560,13 +1561,13 @@ fn resource_telemetry(
                         div()
                             .flex_1()
                             .h(relative(height as f32 / 100.))
-                            .rounded_t(px(2.))
+                            .rounded_t(dp(2.))
                             .bg(color)
                     };
                     div()
                         .flex()
                         .flex_1()
-                        .min_w(px(4.))
+                        .min_w(dp(4.))
                         .h_full()
                         .items_end()
                         .gap(px(1.))
@@ -1601,7 +1602,7 @@ fn resource_telemetry(
     let category_cell = |value: &Value| {
         div()
             .truncate()
-            .text_size(px(11.))
+            .text_size(dp(11.))
             .text_color(theme.muted_foreground)
             .child(category(value))
             .into_any_element()
@@ -1659,7 +1660,7 @@ fn resource_telemetry(
                 .py_3()
                 .text_xs()
                 .text_color(theme.destructive)
-                .child(icon("triangle-alert", px(14.), theme.destructive))
+                .child(icon("triangle-alert", dp(14.), theme.destructive))
                 .child(error)
         }))
         .child(chart)
@@ -1817,7 +1818,7 @@ fn resource_telemetry(
                     )
                 } else {
                     div()
-                        .text_size(px(10.))
+                        .text_size(dp(10.))
                         .text_color(muted(theme, 0.35))
                         .child("-")
                         .into_any_element()
@@ -1829,8 +1830,8 @@ fn resource_telemetry(
         has.then(|| {
             div()
                 .flex()
-                .text_size(px(10.))
-                .line_height(px(14.))
+                .text_size(dp(10.))
+                .line_height(dp(14.))
                 .text_color(muted(theme, 0.55))
                 .child(
                     crate::i18n::around(tr_pieces!("Identity: PID + start time"))[0]
@@ -1917,8 +1918,8 @@ fn resource_telemetry(
         })
         .collect();
     let io_action = div()
-        .text_size(px(10.))
-        .line_height(px(14.))
+        .text_size(dp(10.))
+        .line_height(dp(14.))
         .text_color(muted(theme, 0.55))
         .child(t("Logical bytes by operation"))
         .into_any_element();
@@ -1930,8 +1931,8 @@ fn resource_telemetry(
                 .bg(widgets::fade(theme.muted, 0.15))
                 .px_5()
                 .py_3()
-                .text_size(px(11.))
-                .line_height(px(17.875))
+                .text_size(dp(11.))
+                .line_height(dp(17.875))
                 .text_color(theme.muted_foreground)
                 .child(t("Native counters identify which process is reading or writing. These application-level counters identify known T3 operations so process spikes can be correlated with specific persistence and logging paths.")),
         )
@@ -1990,10 +1991,10 @@ fn tree_name(
                 .id(id)
                 .flex()
                 .flex_none()
-                .size(px(20.))
+                .size(dp(20.))
                 .items_center()
                 .justify_center()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .child(icon(
@@ -2002,12 +2003,12 @@ fn tree_name(
                     } else {
                         "chevron-down"
                     },
-                    px(14.),
+                    dp(14.),
                     theme.muted_foreground,
                 ))
                 .on_click(cx.listener(move |this, _, _, cx| on_toggle(this, cx)))
                 .into_any_element(),
-            None => div().flex_none().size(px(20.)).into_any_element(),
+            None => div().flex_none().size(dp(20.)).into_any_element(),
         })
         .child(dot(dot_color, 6.))
         .child(strong(name.to_owned(), theme))
@@ -2029,9 +2030,9 @@ fn signal_actions(
         div()
             .id(SharedString::from(format!("diag-signal-{signal}-{key}")))
             .px_1()
-            .rounded(px(4.))
+            .rounded(dp(4.))
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(color)
             .cursor_pointer()
@@ -2102,7 +2103,7 @@ fn signal_actions(
         .flex()
         .items_center()
         .justify_end()
-        .gap(px(6.))
+        .gap(dp(6.))
         .child(button("SIGINT", "INT", theme.muted_foreground))
         .child(button("SIGKILL", "KILL", theme.destructive))
         .into_any_element()
@@ -2130,7 +2131,7 @@ fn live_processes(
     let action = div()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .child(last_checked(read_at(load), theme))
         .child(refresh_button(
             "processes-refresh",
@@ -2320,7 +2321,7 @@ fn resource_history(
     let action = div()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .child(window_selector(
             "history-window",
             "diag-history-window",
@@ -2397,9 +2398,9 @@ fn resource_history(
                 .flex()
                 .items_end()
                 .gap_1()
-                .h(px(112.))
+                .h(dp(112.))
                 .overflow_hidden()
-                .rounded(px(2.))
+                .rounded(dp(2.))
                 .bg(widgets::fade(theme.muted, 0.1))
                 .p_2()
                 .children(buckets.iter().map(|bucket| {
@@ -2408,7 +2409,7 @@ fn resource_history(
                     div()
                         .relative()
                         .flex_1()
-                        .min_w(px(4.))
+                        .min_w(dp(4.))
                         .h_full()
                         .child(
                             div()
@@ -2417,7 +2418,7 @@ fn resource_history(
                                 .left_0()
                                 .right_0()
                                 .h(relative(peak as f32 / 100.))
-                                .rounded_t(px(2.))
+                                .rounded_t(dp(2.))
                                 .bg(theme.foreground.opacity(0.15)),
                         )
                         .child(
@@ -2427,7 +2428,7 @@ fn resource_history(
                                 .left_0()
                                 .right_0()
                                 .h(relative(average as f32 / 100.))
-                                .rounded_t(px(2.))
+                                .rounded_t(dp(2.))
                                 .bg(theme.foreground.opacity(0.6)),
                         )
                 })),
@@ -2453,7 +2454,7 @@ fn resource_history(
                     .gap_2()
                     .min_w_0()
                     .pl(px(depth.min(6) as f32 * 10.))
-                    .child(div().flex_none().size(px(20.)))
+                    .child(div().flex_none().size(dp(20.)))
                     .child(dot(
                         if root {
                             theme.warning.opacity(0.9)
@@ -2566,15 +2567,15 @@ fn trace_sections(
         .id("trace-open-logs")
         .flex()
         .flex_none()
-        .size(px(24.))
+        .size(dp(24.))
         .items_center()
         .justify_center()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .when(logs.is_none(), |button| button.opacity(0.64))
         .when(logs.is_some(), |button| {
             button.cursor_pointer().hover(move |style| style.bg(hover))
         })
-        .child(icon("folder-open", px(14.), theme.muted_foreground))
+        .child(icon("folder-open", dp(14.), theme.muted_foreground))
         .on_click(cx.listener(move |_, _, _, cx| {
             if let Some(path) = &logs {
                 cx.open_with_system(std::path::Path::new(path));
@@ -2583,7 +2584,7 @@ fn trace_sections(
     let action = div()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .child(last_checked(read_at(load), theme))
         .child(folder)
         .child(refresh_button(
@@ -2657,7 +2658,7 @@ fn trace_sections(
             .px_5()
             .py_4()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(theme.muted_foreground)
             .child(label.to_owned())
             .into_any_element()
@@ -2827,12 +2828,12 @@ fn trace_sections(
                     vec![
                         mono(ago(&event["seenAt"]), theme.muted_foreground),
                         div()
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(4.))
+                            .px(dp(6.))
+                            .py(dp(2.))
+                            .rounded(dp(4.))
                             .bg(theme.muted)
                             .font_family(mono_font())
-                            .text_size(px(11.))
+                            .text_size(dp(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground.opacity(0.8))
                             .child(event["level"].as_str().unwrap_or_default().to_uppercase())
@@ -2991,11 +2992,11 @@ fn telemetry_export(
                     .flex()
                     .items_center()
                     .gap_2()
-                    .min_h(px(44.))
+                    .min_h(dp(44.))
                     .px_4()
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .child(icon(machine.icon(), px(16.), theme.muted_foreground))
+                    .child(icon(machine.icon(), dp(16.), theme.muted_foreground))
                     .child(
                         div()
                             .text_sm()
@@ -3011,7 +3012,7 @@ fn telemetry_export(
                             .text_color(theme.muted_foreground)
                             .children(machine.address()),
                     )
-                    .child(icon("chevron-right", px(16.), theme.muted_foreground))
+                    .child(icon("chevron-right", dp(16.), theme.muted_foreground))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_scope(Some(key), cx)))
                     .into_any_element()
             })
@@ -3022,7 +3023,7 @@ fn telemetry_export(
                 div()
                     .flex()
                     .flex_col()
-                    .px(px(30.))
+                    .px(dp(30.))
                     .pt_2()
                     .pb_8()
                     .child(view.scope_sentence(theme, cx))
@@ -3032,7 +3033,7 @@ fn telemetry_export(
                             .mb_3()
                             .px_4()
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .text_color(theme.muted_foreground)
                             .child(t(
                                 "Choose one environment to configure its telemetry exports.",
@@ -3209,7 +3210,7 @@ fn telemetry_export(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .child(
                     div()
                         .flex()
@@ -3220,11 +3221,11 @@ fn telemetry_export(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
+                                .gap(dp(6.))
                                 .children(status.as_ref().map(|(_, color)| {
                                     div()
                                         .flex()
-                                        .size(px(12.))
+                                        .size(dp(12.))
                                         .items_center()
                                         .justify_center()
                                         .child(dot(*color, 8.))
@@ -3233,7 +3234,7 @@ fn telemetry_export(
                                 .child(
                                     div()
                                         .text_sm()
-                                        .line_height(px(16.))
+                                        .line_height(dp(16.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .child(label),
@@ -3242,7 +3243,7 @@ fn telemetry_export(
                         .children(status.map(|(text, _)| {
                             div()
                                 .text_xs()
-                                .line_height(px(16.))
+                                .line_height(dp(16.))
                                 .text_color(theme.muted_foreground)
                                 .child(text)
                         })),
@@ -3267,7 +3268,7 @@ fn telemetry_export(
                     };
                     div()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(match &variable {
                             Some(variable) => {
@@ -3297,9 +3298,9 @@ fn telemetry_export(
         .id("otlp-save")
         .flex()
         .items_center()
-        .h(px(24.))
+        .h(dp(24.))
         .px_2()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .bg(primary)
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
@@ -3374,7 +3375,7 @@ fn telemetry_export(
         .child(
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(t("Send traces, metrics, and logs to an OTLP HTTP receiver. Restart the server to apply. Environment variables override these settings.")),
         )

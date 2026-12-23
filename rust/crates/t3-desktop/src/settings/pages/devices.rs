@@ -3,11 +3,12 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    StatefulInteractiveElement, Styled, Window, deferred, div,
 };
 use serde_json::{Value, json};
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView, title};
 use crate::theme::Theme;
@@ -133,10 +134,10 @@ pub fn render(
     }));
     let popup = open.then(|| {
         deferred(
-            div().absolute().top(px(32.)).right_0().child(
+            div().absolute().top(dp(32.)).right_0().child(
                 crate::menu::surface(theme)
                     .id("device-add-source-popup")
-                    .min_w(px(160.))
+                    .min_w(dp(160.))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .child(
                         widgets::menu_item(
@@ -147,7 +148,7 @@ pub fn render(
                             false,
                             theme,
                         )
-                        .h(px(28.))
+                        .h(dp(28.))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_menu = None;
                             open_ssh_editor(this, None, cx);
@@ -163,7 +164,7 @@ pub fn render(
                                 false,
                                 theme,
                             )
-                            .h(px(28.))
+                            .h(dp(28.))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_menu = None;
                                 open_eas_editor(this, None, cx);
@@ -274,24 +275,24 @@ fn add_source_button(id: SharedString, theme: &Theme) -> gpui_kit::Stateful<gpui
     };
     let glyph = |name| {
         div()
-            .mx(px(-2.))
-            .child(icon(name, px(14.), theme.muted_foreground))
+            .mx(dp(-2.))
+            .child(icon(name, dp(14.), theme.muted_foreground))
     };
     div()
         .id(id)
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(6.))
-        .h(px(28.))
-        .px(px(9.))
-        .rounded(crate::theme::RADIUS)
+        .gap(dp(6.))
+        .h(dp(28.))
+        .px(dp(9.))
+        .rounded(crate::theme::radius())
         .border_1()
         .border_color(theme.input)
         .bg(widgets::outline_bg(theme))
         .shadow(widgets::shadow_xs(theme))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .cursor_pointer()
@@ -319,17 +320,17 @@ fn platform_icons(state: &Value, theme: &Theme) -> Option<AnyElement> {
             } else {
                 theme.muted_foreground.opacity(0.45)
             };
-            let glyph = icon(glyph, px(14.), ink);
+            let glyph = icon(glyph, dp(14.), ink);
             Some(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(24.))
+                    .size(dp(24.))
                     .child(
                         div()
-                            .when(platform == "ios", |lift| lift.mt(px(-2.)))
+                            .when(platform == "ios", |lift| lift.mt(dp(-2.)))
                             .child(glyph),
                     ),
             )
@@ -645,10 +646,10 @@ fn row_actions(
     let hover = theme.accent;
     let popup = open.then(|| {
         deferred(
-            div().absolute().top(px(32.)).right_0().child(
+            div().absolute().top(dp(32.)).right_0().child(
                 crate::menu::surface(theme)
                     .id(SharedString::from(format!("device-row-popup-{key}")))
-                    .min_w(px(160.))
+                    .min_w(dp(160.))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .children(extra.map(|(label, action)| {
                         widgets::menu_item(
@@ -659,7 +660,7 @@ fn row_actions(
                             false,
                             theme,
                         )
-                        .h(px(28.))
+                        .h(dp(28.))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_menu = None;
                             action(this, cx);
@@ -675,7 +676,7 @@ fn row_actions(
                             false,
                             theme,
                         )
-                        .h(px(28.))
+                        .h(dp(28.))
                         .text_color(theme.destructive)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_menu = None;
@@ -701,21 +702,21 @@ fn row_actions(
                 false,
                 theme,
             )
-            .px(px(9.))
+            .px(dp(9.))
             .on_click(cx.listener(move |this, _, _, cx| on_edit(this, cx))),
         )
         .child(
             div()
                 .id(menu_id.clone())
                 .flex()
-                .size(px(28.))
+                .size(dp(28.))
                 .items_center()
                 .justify_center()
-                .rounded(px(8.))
+                .rounded(dp(8.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .when(open, |trigger| trigger.bg(hover))
-                .child(icon("ellipsis-vertical", px(16.), theme.muted_foreground))
+                .child(icon("ellipsis-vertical", dp(16.), theme.muted_foreground))
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx))),
         )
         .children(popup)
@@ -746,13 +747,13 @@ fn source_row(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .min_w_0()
                         .child(
                             div()
                                 .truncate()
                                 .text_sm()
-                                .line_height(px(20.))
+                                .line_height(dp(20.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
                                 .child(title.to_owned()),
@@ -761,11 +762,11 @@ fn source_row(
                             div()
                                 .flex_none()
                                 .px_1()
-                                .rounded(px(4.))
+                                .rounded(dp(4.))
                                 .border_1()
                                 .border_color(theme.border)
-                                .text_size(px(10.))
-                                .line_height(px(14.))
+                                .text_size(dp(10.))
+                                .line_height(dp(14.))
                                 .text_color(theme.muted_foreground)
                                 .child(kind.to_uppercase())
                         })),
@@ -774,7 +775,7 @@ fn source_row(
                     div()
                         .truncate()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(description.to_owned()),
                 ),

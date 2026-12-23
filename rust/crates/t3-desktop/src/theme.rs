@@ -2,6 +2,8 @@
 //! variant, plus the `[data-app-sidebar]` overrides). The single place colors and sizes live.
 
 use crate::i18n::t;
+use crate::prefs::{dp, scaled};
+use crate::theme_palette::mix_oklab;
 use gpui_kit::{Global, Hsla, Pixels, px, rgb};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +19,9 @@ pub struct Theme {
     pub foreground: Hsla,
     pub card: Hsla,
     pub popover: Hsla,
+    /// `dropdown-glass` over the canvas: menus, pickers and toasts. GPUI has no backdrop blur, so
+    /// what the web would blur through is taken to be the plain page.
+    pub glass: Hsla,
     pub muted: Hsla,
     pub muted_foreground: Hsla,
     pub accent: Hsla,
@@ -70,7 +75,13 @@ pub fn selection() -> Hsla {
 }
 
 /// `THREAD_SIDEBAR_MIN_WIDTH` (13rem).
-pub const SIDEBAR_MIN_WIDTH: f32 = 208.;
+const SIDEBAR_MIN_WIDTH: f32 = 208.;
+
+/// `resolveThreadSidebarMinimumWidth`: 13rem, and never less than at the default size.
+pub fn sidebar_min_width() -> f32 {
+    scaled(SIDEBAR_MIN_WIDTH).max(SIDEBAR_MIN_WIDTH)
+}
+
 /// `THREAD_MAIN_CONTENT_MIN_WIDTH` (40rem).
 const MAIN_CONTENT_MIN_WIDTH: f32 = 640.;
 
@@ -90,7 +101,7 @@ pub fn set_sidebar_preferred_width(width: f32) {
 /// `resolveThreadSidebarMaximumWidth`: the main column keeps 40rem.
 pub fn sidebar_max_width(window: &gpui_kit::Window) -> f32 {
     (f32::from(window.viewport_size().width).floor() - MAIN_CONTENT_MIN_WIDTH)
-        .max(SIDEBAR_MIN_WIDTH)
+        .max(sidebar_min_width())
 }
 
 /// `clampThreadSidebarWidth`: the preferred width, between 13rem and the room the main column
@@ -99,7 +110,7 @@ pub fn sidebar_width(window: &gpui_kit::Window) -> Pixels {
     if is_mobile(window) {
         return window.viewport_size().width - px(12.);
     }
-    px(sidebar_preferred_width().clamp(SIDEBAR_MIN_WIDTH, sidebar_max_width(window)))
+    px(sidebar_preferred_width().clamp(sidebar_min_width(), sidebar_max_width(window)))
 }
 
 /// The mobile sheet's `bg-sidebar surface-grain`. The sheet is portaled out of the app shell, so
@@ -120,11 +131,17 @@ pub fn is_mobile(window: &gpui_kit::Window) -> bool {
 /// `--workspace-topbar-height`.
 pub const TOPBAR_HEIGHT: Pixels = px(52.);
 /// `--control-radius` and `--radius` (0.5rem).
-pub const RADIUS: Pixels = px(8.);
+pub fn radius() -> Pixels {
+    dp(8.)
+}
 /// `rounded-xl`: cards.
-pub const RADIUS_XL: Pixels = px(12.);
+pub fn radius_xl() -> Pixels {
+    dp(12.)
+}
 /// `rounded-2xl`: the composer and the user bubble.
-pub const RADIUS_2XL: Pixels = px(16.);
+pub fn radius_2xl() -> Pixels {
+    dp(16.)
+}
 /// `--info`.
 pub const INFO: u32 = 0x2b_7f_ff;
 
@@ -199,6 +216,7 @@ impl Theme {
             foreground: hex(0xf5_f5_f5),
             card: hex(0x11_11_11),
             popover: hex(0x11_11_11),
+            glass: hex(0x11_11_11),
             muted: alpha(0xff_ff_ff, 0.03),
             muted_foreground: hex(0xa1_a1_a1),
             accent: alpha(0xff_ff_ff, 0.04),
@@ -230,7 +248,7 @@ impl Theme {
             code_background: hex(0x0f_0f_0f),
             code_block: alpha(0xf5_f5_f5, 0.0352),
             code_block_border: gpui_kit::transparent_black(),
-            composer: hex(0x0e_0e_0e),
+            composer: hex(0x11_11_11),
             composer_border: alpha(0xf5_f5_f5, 0.05),
             shadow: false,
         }
@@ -244,6 +262,7 @@ impl Theme {
             foreground: hex(0x18_18_1b),
             card: hex(0xff_ff_ff),
             popover: hex(0xff_ff_ff),
+            glass: hex(0xff_ff_ff),
             muted: hex(0xfa_fa_fa),
             muted_foreground: hex(0x71_71_7b),
             accent: hex(0xf4_f4_f5),
@@ -275,7 +294,7 @@ impl Theme {
             code_background: hex(0xf7_f7_f8),
             code_block: hex(0xfa_fa_fa),
             code_block_border: alpha(0xe4_e4_e7, 0.7),
-            composer: hex(0xfe_fe_fe),
+            composer: hex(0xff_ff_ff),
             composer_border: alpha(0x18_18_1b, 0.08),
             shadow: true,
         }
@@ -294,11 +313,11 @@ impl Theme {
         let tokens = self.clone();
         ComponentTheme::update(cx, move |theme| {
             // The web app's rem: Tailwind's text-sm is 0.875rem = 14px.
-            theme.font_size = px(16.);
+            theme.font_size = crate::prefs::root_size();
             theme.font_family = crate::prefs::ui_font();
             theme.mono_font_family = crate::prefs::mono_font();
-            theme.radius = RADIUS;
-            theme.radius_lg = RADIUS_XL;
+            theme.radius = radius();
+            theme.radius_lg = radius_xl();
             theme.shadow = tokens.shadow;
             theme.focus_ring = false;
             // A steady caret: nothing repaints while the composer sits focused.
@@ -404,7 +423,6 @@ impl Theme {
         set(&mut theme.code_background, "codeBackground");
         set(&mut theme.composer, "surfaceRaised");
         set(&mut theme.composer_border, "toolbarBorder");
-        theme.composer = mix(theme.composer, theme.background, 0.8);
         if theme.is_dark() {
             theme.composer_border = mix(theme.input, theme.background, 0.3);
         }
@@ -412,6 +430,80 @@ impl Theme {
         theme.code_block_border = theme.border;
         theme
     }
+}
+
+impl Theme {
+    /// The colours as the contrast and glass settings leave them (the `--contrast-*` tokens and
+    /// `--glass-opacity`).
+    #[must_use]
+    pub fn settled(mut self, contrast: f32, glass: f32) -> Self {
+        // `dropdown-glass`: the surface at 18% over itself at the glass opacity.
+        self.glass = mix(self.popover, self.background, 0.18 + 0.82 * glass);
+        self.composer = mix(self.composer, self.background, glass);
+        if contrast.to_bits() == 100f32.to_bits() {
+            return self;
+        }
+        let base = contrast.min(100.) / 100.;
+        let boost = (contrast - 100.).max(0.) / 100.;
+        let target = if self.is_dark() {
+            gpui_kit::white()
+        } else {
+            gpui_kit::black()
+        };
+        let ink = |color: Hsla, under: Hsla, boost: f32| {
+            let color = mix_oklab(color, under, f64::from(base));
+            mix_oklab(target, color, f64::from(boost))
+        };
+        let (page, side) = (self.background, self.sidebar);
+        let (text, side_text) = (self.foreground, self.sidebar_foreground);
+        let line = |color: Hsla, ink: Hsla| mix_alpha(ink, color.opacity(base), boost / 4.);
+        self.ring = ink(self.ring, page, boost / 4.);
+        for color in [
+            &mut self.foreground,
+            &mut self.muted_foreground,
+            &mut self.secondary_label,
+            &mut self.icon_muted,
+        ] {
+            *color = ink(*color, page, boost);
+        }
+        for color in [
+            &mut self.sidebar_foreground,
+            &mut self.sidebar_muted_foreground,
+        ] {
+            *color = ink(*color, side, boost);
+        }
+        self.sidebar_icon = mix(self.sidebar_muted_foreground, side, 0.85);
+        for color in [&mut self.border, &mut self.input, &mut self.accent] {
+            *color = line(*color, text);
+        }
+        for color in [
+            &mut self.sidebar_border,
+            &mut self.sidebar_row_hover,
+            &mut self.sidebar_row_active,
+            &mut self.sidebar_row_selected,
+        ] {
+            *color = line(*color, side_text);
+        }
+        self.composer_border = mix_alpha(text, self.composer_border, boost / 4.);
+        self
+    }
+}
+
+/// `color-mix(in srgb, a amount, b)` with alpha: channels mix premultiplied.
+fn mix_alpha(a: Hsla, b: Hsla, amount: f32) -> Hsla {
+    let (a, b) = (a.to_rgb(), b.to_rgb());
+    let alpha = a.a * amount + b.a * (1. - amount);
+    if alpha <= 0. {
+        return gpui_kit::transparent_black();
+    }
+    let channel = |x: f32, y: f32| (x * a.a * amount + y * b.a * (1. - amount)) / alpha;
+    gpui_kit::Rgba {
+        r: channel(a.r, b.r),
+        g: channel(a.g, b.g),
+        b: channel(a.b, b.b),
+        a: alpha,
+    }
+    .into()
 }
 
 /// `color-mix(in srgb, a amount, b)` of opaque colours.

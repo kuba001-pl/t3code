@@ -11,6 +11,7 @@ use super::WorkflowsView;
 use super::model::{self, Beat, Node, ResultLine, Row, Run, Subject, ThreadTarget, Tone};
 use super::runs::{ago, info, prose, sm, xs};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{ghost_button, outline_button};
 use crate::theme::Theme;
 use crate::time::{now_ms, parse_iso_ms};
@@ -35,11 +36,11 @@ pub(super) fn workflow_chip(name: &str, theme: &Theme) -> AnyElement {
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(16.))
-        .rounded(px(4.))
+        .size(dp(16.))
+        .rounded(dp(4.))
         .bg(Hsla::from(rgb(fill)).opacity(0.15))
-        .text_size(px(8.))
-        .line_height(px(8.))
+        .text_size(dp(8.))
+        .line_height(dp(8.))
         .font_weight(FontWeight::BOLD)
         .text_color(rgb(if theme.is_dark() { dark } else { light }))
         .child(letters)
@@ -64,10 +65,10 @@ pub(super) fn state_word(node: &Node, theme: &Theme) -> AnyElement {
         .whitespace_nowrap()
         .font_weight(FontWeight::MEDIUM)
         .when(tone == Tone::Working, |state| {
-            state.child(div().size(px(6.)).rounded_full().bg(info()))
+            state.child(div().size(dp(6.)).rounded_full().bg(info()))
         })
         .when(tone == Tone::Done, |state| {
-            state.child(icon("check", px(12.), ink))
+            state.child(icon("check", dp(12.), ink))
         })
         .child(word)
         .into_any_element()
@@ -113,7 +114,7 @@ pub(super) fn reference_card(reference: &Subject, theme: &Theme) -> AnyElement {
         .child(
             div()
                 .text_base()
-                .line_height(px(24.))
+                .line_height(dp(24.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         )
@@ -121,8 +122,8 @@ pub(super) fn reference_card(reference: &Subject, theme: &Theme) -> AnyElement {
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .child(icon(glyph, px(12.), ink))
+                .gap(dp(6.))
+                .child(icon(glyph, dp(12.), ink))
                 .child(xs(muted).child(reference.kind.clone()))
                 .children(
                     reference
@@ -140,7 +141,7 @@ pub(super) fn reference_card(reference: &Subject, theme: &Theme) -> AnyElement {
                     false,
                     theme,
                 )
-                .child(icon("external-link", px(16.), muted).mx(px(-2.)))
+                .child(icon("external-link", dp(16.), muted).mx(dp(-2.)))
                 .on_click(move |_, _, cx| cx.open_url(&url)),
             )
         }))
@@ -227,16 +228,16 @@ fn step_mark(tone: StepTone, theme: &Theme) -> AnyElement {
     div()
         .relative()
         .flex_none()
-        .size(px(20.))
+        .size(dp(20.))
         .child(
             div()
                 .absolute()
-                .inset(px(1.8))
+                .inset(dp(1.8))
                 .rounded_full()
                 .bg(theme.background),
         )
-        .child(icon(ring_glyph, px(20.), ring).absolute().inset_0())
-        .child(icon(inner, px(20.), ink).absolute().inset_0())
+        .child(icon(ring_glyph, dp(20.), ring).absolute().inset_0())
+        .child(icon(inner, dp(20.), ink).absolute().inset_0())
         .into_any_element()
 }
 
@@ -272,13 +273,13 @@ fn rail(first: bool, last: bool, theme: &Theme) -> Option<AnyElement> {
     (!(first && last)).then(|| {
         div()
             .absolute()
-            .left(px(9.))
-            .w(px(2.))
+            .left(dp(9.))
+            .w(dp(2.))
             .bg(theme.border)
-            .top(px(if first { 16. } else { 0. }))
+            .top(dp(if first { 16. } else { 0. }))
             .map(|rail| {
                 if last {
-                    rail.h(px(16.))
+                    rail.h(dp(16.))
                 } else {
                     rail.bottom_0()
                 }
@@ -291,7 +292,7 @@ fn branch(name: &'static str, height: f32, theme: &Theme) -> gpui_kit::Svg {
     svg()
         .path(SharedString::from(format!("icons/{name}.svg")))
         .absolute()
-        .w(px(32.))
+        .w(dp(32.))
         .h(px(height))
         .text_color(theme.border)
 }
@@ -316,7 +317,7 @@ fn card_head(
                     div()
                         .flex()
                         .flex_none()
-                        .h(px(24.))
+                        .h(dp(24.))
                         .items_center()
                         .child(mark)
                 }))
@@ -326,7 +327,7 @@ fn card_head(
                         .min_w_0()
                         .truncate()
                         .text_base()
-                        .line_height(px(24.))
+                        .line_height(dp(24.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(name.into()),
                 )
@@ -334,7 +335,7 @@ fn card_head(
         )
         .children(
             sub.filter(|sub| !sub.is_empty())
-                .map(|sub| xs(theme.muted_foreground).mt(px(2.)).child(sub)),
+                .map(|sub| xs(theme.muted_foreground).mt(dp(2.)).child(sub)),
         )
         .into_any_element()
 }
@@ -377,7 +378,7 @@ fn result_view(lines: &[ResultLine], theme: &Theme) -> Option<AnyElement> {
                     .flex()
                     .flex_col()
                     .flex_none()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .children(labels),
             )
             .child(
@@ -386,7 +387,7 @@ fn result_view(lines: &[ResultLine], theme: &Theme) -> Option<AnyElement> {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .children(values),
             )
             .into_any_element()
@@ -394,7 +395,7 @@ fn result_view(lines: &[ResultLine], theme: &Theme) -> Option<AnyElement> {
         facts
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(dp(6.))
             .children(labels.zip(values).map(|(label, value)| {
                 div()
                     .flex()
@@ -446,9 +447,9 @@ impl WorkflowsView {
             .id(id)
             .flex()
             .min_w_0()
-            .max_w(px(288.))
+            .max_w(dp(288.))
             .items_center()
-            .gap(px(6.))
+            .gap(dp(6.))
             .rounded_full()
             .border_1()
             .border_color(if open { theme.primary } else { theme.border })
@@ -458,19 +459,19 @@ impl WorkflowsView {
             .map(|chip| {
                 if small {
                     chip.py(px(1.))
-                        .pl(px(6.))
+                        .pl(dp(6.))
                         .pr_2()
-                        .text_size(px(11.))
-                        .line_height(px(16.))
+                        .text_size(dp(11.))
+                        .line_height(dp(16.))
                 } else {
-                    chip.py(px(2.))
+                    chip.py(dp(2.))
                         .pl_2()
-                        .pr(px(10.))
+                        .pr(dp(10.))
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                 }
             })
-            .child(icon(glyph, px(12.), ink))
+            .child(icon(glyph, dp(12.), ink))
             .child(
                 div()
                     .flex_none()
@@ -599,12 +600,12 @@ impl WorkflowsView {
                 let glyph = crate::ui::provider_icon(
                     &shell.provider_instance_id,
                     self.session.read(cx).machine(shell.server),
-                    px(14.),
+                    dp(14.),
                     theme,
                 );
                 div()
                     .flex()
-                    .h(px(24.))
+                    .h(dp(24.))
                     .items_center()
                     .child(glyph)
                     .into_any_element()
@@ -669,12 +670,12 @@ impl WorkflowsView {
                 .relative()
                 .flex()
                 .flex_none()
-                .size(px(20.))
+                .size(dp(20.))
                 .items_center()
                 .justify_center()
                 .child(
                     div()
-                        .size(px(10.))
+                        .size(dp(10.))
                         .rounded_full()
                         .border_2()
                         .border_color(ring)
@@ -695,14 +696,14 @@ impl WorkflowsView {
             .w_full()
             .min_w_0()
             .items_center()
-            .gap(px(10.))
+            .gap(dp(10.))
             .pr_2()
             .cursor_pointer()
             .map(|row| {
                 if sub {
                     row.py_1().pl_1()
                 } else {
-                    row.py(px(6.))
+                    row.py(dp(6.))
                 }
             })
             // The highlight starts past the mark, so the rail and the branch stay whole.
@@ -712,8 +713,8 @@ impl WorkflowsView {
                     .top_0()
                     .bottom_0()
                     .right_0()
-                    .left(px(24.))
-                    .rounded(px(8.))
+                    .left(dp(24.))
+                    .rounded(dp(8.))
                     .map(|fill| {
                         if selected {
                             fill.bg(theme.accent)
@@ -738,7 +739,7 @@ impl WorkflowsView {
                             .max_w(gpui_kit::relative(0.6))
                             .min_w_0()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(dp(6.))
                             .children(line.lead)
                             .child(
                                 sm(if strong {
@@ -760,7 +761,7 @@ impl WorkflowsView {
                             muted
                         })
                         .min_w_0()
-                        .pt(px(2.))
+                        .pt(dp(2.))
                         .truncate()
                         .child(note)
                     })),
@@ -776,7 +777,7 @@ impl WorkflowsView {
             .child(
                 xs(muted)
                     .relative()
-                    .min_w(px(48.))
+                    .min_w(dp(48.))
                     .flex_none()
                     .text_right()
                     .child(line.duration),
@@ -786,12 +787,12 @@ impl WorkflowsView {
                     div()
                         .relative()
                         .flex()
-                        .w(px(12.))
+                        .w(dp(12.))
                         .flex_none()
                         .justify_center()
                         .when(selected || current, |slot| {
                             let ink = if selected { theme.foreground } else { muted };
-                            slot.child(icon("chevron-right", px(12.), ink))
+                            slot.child(icon("chevron-right", dp(12.), ink))
                         }),
                 )
             })
@@ -864,13 +865,13 @@ impl WorkflowsView {
                                 .child(
                                     div()
                                         .absolute()
-                                        .left(px(13.))
-                                        .w(px(2.))
+                                        .left(dp(13.))
+                                        .w(dp(2.))
                                         .bg(theme.border)
-                                        .top(px(if index == 0 { 14. } else { 0. }))
+                                        .top(dp(if index == 0 { 14. } else { 0. }))
                                         .map(|rail| {
                                             if index == last {
-                                                rail.h(px(14.))
+                                                rail.h(dp(14.))
                                             } else {
                                                 rail.bottom_0()
                                             }
@@ -879,16 +880,16 @@ impl WorkflowsView {
                                 .when(index == last, |fork| {
                                     fork.child(
                                         branch("branch-back", 14., theme)
-                                            .left(px(-16.))
-                                            .top(px(14.)),
+                                            .left(dp(-16.))
+                                            .top(dp(14.)),
                                     )
                                     .child(
                                         div()
                                             .absolute()
-                                            .left(px(-16.))
-                                            .top(px(28.))
+                                            .left(dp(-16.))
+                                            .top(dp(28.))
                                             .bottom_0()
-                                            .w(px(2.))
+                                            .w(dp(2.))
                                             .bg(theme.border),
                                     )
                                 })
@@ -919,13 +920,13 @@ impl WorkflowsView {
             .when(live, |steps| {
                 steps.child(
                     div()
-                        .ml(px(9.))
-                        .w(px(2.))
+                        .ml(dp(9.))
+                        .w(dp(2.))
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
-                        .h(px(20.))
-                        .children((0..4).map(|_| div().w(px(2.)).h(px(3.5)).bg(theme.border))),
+                        .gap(dp(2.))
+                        .h(dp(20.))
+                        .children((0..4).map(|_| div().w(dp(2.)).h(dp(3.5)).bg(theme.border))),
                 )
             })
             .into_any_element()
@@ -974,8 +975,8 @@ impl WorkflowsView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .py(px(6.))
+                    .gap(dp(10.))
+                    .py(dp(6.))
                     .pr_2()
                     .child(step_mark(tone, theme))
                     .child(
@@ -994,15 +995,15 @@ impl WorkflowsView {
                     })
                     .child(
                         xs(muted)
-                            .min_w(px(48.))
+                            .min_w(dp(48.))
                             .flex_none()
                             .text_right()
                             .child(model::step_time(took)),
                     )
-                    .when(wide, |head| head.child(div().w(px(12.)).flex_none())),
+                    .when(wide, |head| head.child(div().w(dp(12.)).flex_none())),
             )
-            .child(branch("branch-out", 20., theme).left(px(9.)).top(px(26.)))
-            .child(div().relative().ml(px(9.)).pl_4().children(forks))
+            .child(branch("branch-out", 20., theme).left(dp(9.)).top(dp(26.)))
+            .child(div().relative().ml(dp(9.)).pl_4().children(forks))
             .into_any_element()
     }
 
@@ -1050,7 +1051,7 @@ impl WorkflowsView {
             theme,
         )
         .px_2()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .when(can_resume, |resume| {
             resume.on_click(cx.listener(move |this, _, _, cx| {
                 this.act_on_run(
@@ -1067,7 +1068,7 @@ impl WorkflowsView {
             // The steps load after the run: the card counts as new once it names one.
             .child(self.reveal(format!("{}:{}", run.run_id, beat.is_some()), cx))
             .child(card_head(
-                Some(icon("circle-alert", px(14.), theme.destructive).into_any_element()),
+                Some(icon("circle-alert", dp(14.), theme.destructive).into_any_element()),
                 beat.map_or_else(
                     || t("Paused").into(),
                     |beat| tr!("Paused at {step}", step = beat.name),
@@ -1110,7 +1111,7 @@ impl WorkflowsView {
                 .into_any_element()
         };
         let quiet = |glyph: &'static str, sub: String| {
-            let mark = icon(glyph, px(14.), muted).into_any_element();
+            let mark = icon(glyph, dp(14.), muted).into_any_element();
             card_head(Some(mark), beat.name.clone(), Some(sub), None, theme)
         };
         match beat.kind.as_str() {
@@ -1169,8 +1170,8 @@ impl WorkflowsView {
                 };
                 let open = run.map(|run| run.run_id.clone()).map(|run_id| {
                     outline_button("workflow-open-child", None, t("Open run"), false, theme)
-                        .px(px(7.))
-                        .rounded(px(6.))
+                        .px(dp(7.))
+                        .rounded(dp(6.))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_run(run_id.clone(), cx);
                         }))
@@ -1190,7 +1191,7 @@ impl WorkflowsView {
                 )
             }
             _ if under => {
-                let mark = div().size(px(6.)).rounded_full().bg(info());
+                let mark = div().size(dp(6.)).rounded_full().bg(info());
                 card_head(
                     Some(mark.into_any_element()),
                     beat.name.clone(),
@@ -1225,12 +1226,12 @@ impl WorkflowsView {
             Some(shell) => crate::ui::provider_icon(
                 &shell.provider_instance_id,
                 self.session.read(cx).machine(shell.server),
-                px(14.),
+                dp(14.),
                 theme,
             ),
             None => {
                 let ink = if under { theme.info_foreground } else { muted };
-                icon("bot", px(16.), ink).into_any_element()
+                icon("bot", dp(16.), ink).into_any_element()
             }
         };
         let sub = [
@@ -1260,13 +1261,13 @@ impl WorkflowsView {
                         .when(open, |button| button.bg(theme.accent))
                         .w_auto()
                         .px_2()
-                        .gap(px(6.))
-                        .rounded(px(6.))
+                        .gap(dp(6.))
+                        .rounded(dp(6.))
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(muted)
                         .child(label)
-                        .child(icon("arrow-up-right", px(14.), muted).mx(px(-2.)))
+                        .child(icon("arrow-up-right", dp(14.), muted).mx(dp(-2.)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_agent(id.clone(), window, cx);
                         }))
@@ -1292,8 +1293,8 @@ impl WorkflowsView {
                 sm(theme.destructive)
                     .mt_3()
                     .flex()
-                    .gap(px(6.))
-                    .child(icon("circle-alert", px(14.), theme.destructive).mt(px(2.)))
+                    .gap(dp(6.))
+                    .child(icon("circle-alert", dp(14.), theme.destructive).mt(dp(2.)))
                     .child(div().min_w_0().child(detail.clone()))
             }))
             .children(said.map(|said| {
@@ -1355,9 +1356,9 @@ impl WorkflowsView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .px(px(20.))
-            .pt(px(20.))
-            .pb(px(40.))
+            .px(dp(20.))
+            .pt(dp(20.))
+            .pb(dp(40.))
             .child(self.run_header(node, parent, context, references, actions, now, theme, cx));
         let Some(detail) = loaded else {
             return page
@@ -1529,7 +1530,7 @@ impl WorkflowsView {
                             .mt_1()
                             .flex()
                             .flex_wrap()
-                            .gap(px(6.))
+                            .gap(dp(6.))
                             .children(touched),
                     )
                 })
@@ -1538,7 +1539,7 @@ impl WorkflowsView {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .children(steps.iter().map(|step| {
                     div()
                         .child(
@@ -1556,7 +1557,7 @@ impl WorkflowsView {
         } else if focus.as_deref() == Some("end") {
             let done = run.status == "completed";
             let mark =
-                done.then(|| icon("check", px(14.), theme.success_foreground).into_any_element());
+                done.then(|| icon("check", dp(14.), theme.success_foreground).into_any_element());
             let since = ago(run.ended_at.as_ref().unwrap_or(&run.updated_at));
             div()
                 .min_w_0()
@@ -1605,7 +1606,7 @@ impl WorkflowsView {
                         .border_color(theme.border)
                         .map(|panel| {
                             if wide {
-                                panel.border_l_1().pl(px(24.)).pt_1()
+                                panel.border_l_1().pl(dp(24.)).pt_1()
                             } else {
                                 panel.border_t_1().pt_4()
                             }
@@ -1654,17 +1655,17 @@ impl WorkflowsView {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(6.))
-                .h(px(24.))
+                .gap(dp(6.))
+                .h(dp(24.))
                 .px_2()
-                .rounded(px(8.))
+                .rounded(dp(8.))
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(muted)
                 .cursor_pointer()
                 .hover(move |style| style.bg(accent).text_color(red))
-                .child(div().size(px(8.5)).mx(px(-1.25)).rounded(px(1.)).bg(muted))
+                .child(div().size(dp(8.5)).mx(px(-1.25)).rounded(px(1.)).bg(muted))
                 .child(t("Stop"))
                 .on_click(cx.listener(move |this, _, _, cx| this.stop_run(&run_id, &title, cx)))
         });
@@ -1674,9 +1675,9 @@ impl WorkflowsView {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(6.))
-                .pt(px(6.))
-                .when(!references.is_empty(), |row| row.pb(px(2.)))
+                .gap(dp(6.))
+                .pt(dp(6.))
+                .when(!references.is_empty(), |row| row.pb(dp(2.)))
                 .children(references.iter().map(|reference| {
                     let known = !reference.title.is_empty() && run.title.contains(&reference.title);
                     self.reference_chip(reference, known, theme, cx)
@@ -1710,7 +1711,7 @@ impl WorkflowsView {
                             .flex_1()
                             .min_w_0()
                             .text_base()
-                            .line_height(px(24.))
+                            .line_height(dp(24.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(run.title.clone()),
                     )
@@ -1722,7 +1723,7 @@ impl WorkflowsView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_x(px(6.))
+                    .gap_x(dp(6.))
                     .child(workflow_chip(&run.workflow, theme))
                     .child(xs(muted).child(run.workflow.clone()))
                     .children(

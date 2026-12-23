@@ -22,6 +22,7 @@ use t3_preview::protocol::{Failure, LinkTarget, PageText, Reply, Request};
 use super::worker::{OPEN_TIME, REQUEST_TIME, Worker};
 use super::{border, scroll_key, texture, tool};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::ghost_button;
 use crate::theme::Theme;
 use crate::ui::{css_shadow, theme};
@@ -643,7 +644,7 @@ impl PdfView {
             return;
         }
         cx.stop_propagation();
-        let delta = f32::from(event.delta.pixel_delta(px(16.)).y).clamp(-25., 25.);
+        let delta = f32::from(event.delta.pixel_delta(dp(16.)).y).clamp(-25., 25.);
         let (scale, _) = self.sizes();
         let next = (scale * (delta / 100.).exp()).clamp(ZOOM.0, ZOOM.1);
         if (next - scale).abs() > f32::EPSILON {
@@ -667,7 +668,7 @@ impl PdfView {
             .flex_wrap()
             .items_center()
             .gap_y_1()
-            .min_h(px(40.))
+            .min_h(dp(40.))
             .px_1()
             .py_1()
             .border_b_1()
@@ -728,7 +729,7 @@ impl PdfView {
             .absolute()
             .top_2()
             .right_3()
-            .w(px(288.))
+            .w(dp(288.))
             .max_w_full()
             .child(
                 super::find_field(&find.input, theme)
@@ -758,7 +759,7 @@ impl PdfView {
                 div()
                     .mt_1()
                     .p_2()
-                    .rounded(px(8.))
+                    .rounded(dp(8.))
                     .bg(theme.popover)
                     .text_xs()
                     .text_color(theme.destructive)

@@ -12,9 +12,10 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::SettingsView;
 use crate::settings::widgets;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::Tipped as _;
 use crate::ui::icon;
 
@@ -435,11 +436,11 @@ fn compact_button(
     } else {
         theme.foreground
     };
-    base.h(px(28.))
-        .px(px(7.))
-        .gap(px(6.))
+    base.h(dp(28.))
+        .px(dp(7.))
+        .gap(dp(6.))
         .flex_row_reverse()
-        .child(icon("plus", px(14.), color))
+        .child(icon("plus", dp(14.), color))
 }
 
 fn remove_button(
@@ -448,7 +449,7 @@ fn remove_button(
     theme: &Theme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     widgets::ghost_button(id, None, None, 28., theme)
-        .child(icon("minus", px(14.), theme.muted_foreground))
+        .child(icon("minus", dp(14.), theme.muted_foreground))
         .tip(label)
 }
 
@@ -460,10 +461,10 @@ fn not_toggle(id: SharedString, pressed: bool, theme: &Theme) -> gpui_kit::State
         .flex_none()
         .items_center()
         .justify_center()
-        .h(px(28.))
-        .min_w(px(40.))
-        .px(px(7.))
-        .rounded(RADIUS)
+        .h(dp(28.))
+        .min_w(dp(40.))
+        .px(dp(7.))
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .text_sm()
@@ -514,9 +515,9 @@ fn select(
         .flex()
         .items_center()
         .gap_1()
-        .h(px(28.))
-        .px(px(7.))
-        .rounded(RADIUS)
+        .h(dp(28.))
+        .px(dp(7.))
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(widgets::field_bg(theme))
@@ -553,20 +554,20 @@ fn select(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(18.))
-                .child(icon("triangle-alert", px(14.), theme.warning))
+                .size(dp(18.))
+                .child(icon("triangle-alert", dp(14.), theme.warning))
                 .tip(warning)
         }))
         .child(icon(
             "chevron-down",
-            px(14.),
+            dp(14.),
             widgets::fade(theme.muted_foreground, 0.8),
         ));
     let list = open.then(|| {
         deferred(
             // Kept inside the window, as the web's select positioner does.
-            anchored().snap_to_window_with_margin(px(8.)).child(
-                div().pt(px(32.)).child(
+            anchored().snap_to_window_with_margin(dp(8.)).child(
+                div().pt(dp(32.)).child(
                     crate::menu::panel(theme)
                         .on_escape(cx.listener(|this, (): &(), _, cx| {
                             this.scratch.remove("kb-submenu");
@@ -575,8 +576,8 @@ fn select(
                         .id(SharedString::from(format!("{id}-list")))
                         .flex()
                         .flex_col()
-                        .min_w(px(160.))
-                        .max_h(px(288.))
+                        .min_w(dp(160.))
+                        .max_h(dp(288.))
                         .overflow_y_scroll()
                         .p_1()
                         .children(options.into_iter().map(|(option, label)| {
@@ -672,17 +673,17 @@ fn node_editor(
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(6.))
+                    .left(dp(6.))
                     .w(px(1.))
                     .bg(line),
             )
             .child(
                 div()
                     .absolute()
-                    .top(px(16.))
-                    .left(px(6.))
+                    .top(dp(16.))
+                    .left(dp(6.))
                     .h(px(1.))
-                    .w(px(10.))
+                    .w(dp(10.))
                     .bg(line),
             )
             .child(child)
@@ -721,7 +722,7 @@ fn node_editor(
             .gap_2()
             .px_2()
             .py_2()
-            .rounded(RADIUS)
+            .rounded(radius())
             .border_1()
             .border_color(widgets::fade(theme.border, 0.7))
             .bg(widgets::fade(theme.background, 0.6))
@@ -749,7 +750,7 @@ fn node_editor(
             .flex_col()
             .gap_2()
             .p_2()
-            .rounded(px(8.))
+            .rounded(dp(8.))
             .border_1()
             .map(|box_| {
                 if nested {
@@ -824,7 +825,7 @@ fn node_editor(
         .flex_col()
         .gap_2()
         .p_2()
-        .rounded(px(8.))
+        .rounded(dp(8.))
         .border_1()
         .map(|box_| {
             if nested {
@@ -939,16 +940,16 @@ fn builder(
             .flex()
             .items_center()
             .justify_center()
-            .size(px(18.))
-            .child(icon("triangle-alert", px(14.), theme.warning))
+            .size(dp(18.))
+            .child(icon("triangle-alert", dp(14.), theme.warning))
             .tip(
                 t("T3 Code does not recognize this condition yet. It can still be saved, but it may not match unless the runtime provides it."),
             )
     });
     let input = widgets::field(theme, None)
         .w_full()
-        .h(px(30.))
-        .px(px(9.))
+        .h(dp(30.))
+        .px(dp(9.))
         .gap_1()
         .font_family(crate::prefs::mono_font())
         .text_xs()
@@ -1022,7 +1023,7 @@ fn builder(
             let group_eid = eid.to_owned();
             div()
                 .p_3()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(widgets::fade(theme.border, 0.8))
                 .bg(widgets::fade(theme.muted, 0.15))
@@ -1063,23 +1064,23 @@ fn builder(
         .flex()
         .flex_col()
         .gap_3()
-        .w(px(544.))
+        .w(dp(544.))
         .child(header)
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .child(input)
                 .when(parse_error, |block| {
                     block.child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
-                            .text_size(px(11.))
+                            .gap(dp(6.))
+                            .text_size(dp(11.))
                             .text_color(theme.error_foreground)
-                            .child(icon("circle-x", px(14.), theme.error_foreground))
+                            .child(icon("circle-x", dp(14.), theme.error_foreground))
                             .child(t(PARSE_ERROR)),
                     )
                 }),
@@ -1094,7 +1095,7 @@ fn builder(
                     .items_center()
                     .justify_center()
                     .p_4()
-                    .rounded(px(8.))
+                    .rounded(dp(8.))
                     .border_1()
                     .border_color(widgets::fade(theme.destructive, 0.3))
                     .bg(widgets::fade(theme.background, 0.85))
@@ -1131,10 +1132,10 @@ pub fn control(
         .min_w_0()
         .items_center()
         .gap_1()
-        .h(px(20.))
-        .px(px(6.))
-        .rounded(px(4.))
-        .text_size(px(11.))
+        .h(dp(20.))
+        .px(dp(6.))
+        .rounded(dp(4.))
+        .text_size(dp(11.))
         .font_family(crate::prefs::mono_font())
         .font_weight(FontWeight::MEDIUM)
         .text_color(if when_now.is_empty() {
@@ -1163,15 +1164,15 @@ pub fn control(
         )
         .child(icon(
             "chevron-down",
-            px(14.),
+            dp(14.),
             widgets::fade(theme.foreground, 0.6),
         ));
     let popover = open.then(|| {
         let content = builder(view, eid, theme, window, cx);
         let close_eid = eid.to_owned();
         deferred(
-            anchored().snap_to_window_with_margin(px(8.)).child(
-                div().pt(px(26.)).child(
+            anchored().snap_to_window_with_margin(dp(8.)).child(
+                div().pt(dp(26.)).child(
                     crate::menu::popover(theme)
                         .id(SharedString::from(format!("{id}-popover")))
                         .p_4()

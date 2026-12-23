@@ -24,11 +24,12 @@ use t3_client::{ConnectionStatus, StreamEvent};
 
 use crate::bridge::{self, Pump};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::prefs::{mono_font, ui_font};
 use crate::session::Session;
 use crate::session::machine::Machine;
 use crate::settings::widgets::{self, fade, field, focus_ring, ghost_button, outline_button};
-use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
+use crate::theme::{TOPBAR_HEIGHT, Theme, radius};
 use crate::ui::{ButtonKind, button, icon, text_width, theme};
 
 const GUIDE_URL: &str = "https://github.com/pingdotgg/t3code/blob/main/docs/user/workflows.md";
@@ -530,7 +531,7 @@ impl WorkflowsView {
             _ => return None,
         };
         let open = self.picking;
-        let width = f32::from(text_width(&label, px(14.), window)) + 36.;
+        let width = f32::from(text_width(&label, dp(14.), window)) + 36.;
         let trigger =
             widgets::select_trigger("workflows-machine", None, label, width.min(288.), theme)
                 // On press, as the press also closes the open list from outside it.
@@ -565,7 +566,7 @@ impl WorkflowsView {
                         .on_click(cx.listener(move |this, _, _, cx| this.pick_machine(key, cx)))
                 });
             deferred(
-                div().absolute().top(px(32.)).right_0().child(
+                div().absolute().top(dp(32.)).right_0().child(
                     crate::ui::popup(theme)
                         .id("workflows-machines")
                         .min_w(px(width.min(288.)))
@@ -683,7 +684,7 @@ impl WorkflowsView {
             div()
                 .id(id)
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if current {
                     theme.foreground
@@ -736,23 +737,23 @@ impl WorkflowsView {
             .items_center()
             .gap_3()
             .h(TOPBAR_HEIGHT)
-            .px(px(20.))
+            .px(dp(20.))
             .border_b_1()
             .border_color(theme.border)
             .when(!self.sidebar_open, |header| {
                 let hover = theme.accent;
-                header.pl(px(10.)).child(
+                header.pl(dp(10.)).child(
                     div()
                         .id("workflows-show-sidebar")
-                        .mr(px(-2.))
+                        .mr(dp(-2.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(28.))
-                        .rounded(px(6.))
+                        .size(dp(28.))
+                        .rounded(dp(6.))
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover))
-                        .child(icon("panel-left", px(16.), theme.muted_foreground))
+                        .child(icon("panel-left", dp(16.), theme.muted_foreground))
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(crate::ToggleSidebar), cx);
                         }),
@@ -795,7 +796,7 @@ impl WorkflowsView {
                     .children(status.map(|status| {
                         div()
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_color(theme.muted_foreground)
                             .child(status)
                     }))
@@ -809,8 +810,8 @@ impl WorkflowsView {
                                 theme,
                             )
                             .text_sm()
-                            .line_height(px(20.))
-                            .px(px(10.))
+                            .line_height(dp(20.))
+                            .px(dp(10.))
                             .on_click(cx.listener(
                                 move |_, _, _, cx| {
                                         let (title, description) = crate::i18n::question(&tr!(
@@ -848,12 +849,12 @@ impl WorkflowsView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .h(px(28.))
-                    .min_w(px(28.))
-                    .px(px(6.))
-                    .rounded(RADIUS)
+                    .h(dp(28.))
+                    .min_w(dp(28.))
+                    .px(dp(6.))
+                    .rounded(radius())
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .when(on, |toggle| {
@@ -879,9 +880,9 @@ impl WorkflowsView {
                 .child(
                     div()
                         .flex()
-                        .gap(px(2.))
-                        .p(px(2.))
-                        .rounded(RADIUS)
+                        .gap(dp(2.))
+                        .p(dp(2.))
+                        .rounded(radius())
                         .bg(fade(theme.input, 0.4))
                         .child(
                             toggle("workflows-queue", t("Needs you"), self.queue).on_click(
@@ -962,7 +963,7 @@ impl WorkflowsView {
                 .px_4()
                 .py_2()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .child(
                     div()
                         .flex()
@@ -1128,7 +1129,7 @@ impl WorkflowsView {
                                     Input::new(naming)
                                         .appearance(false)
                                         .px_0()
-                                        .h(px(26.))
+                                        .h(dp(26.))
                                         .text_sm(),
                                 ),
                             ),
@@ -1167,20 +1168,20 @@ impl WorkflowsView {
         let last = files.len().saturating_sub(1);
         let list = if files.is_empty() {
             div()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_dashed()
                 .border_color(theme.border)
                 .p_6()
                 .text_center()
                 .text_sm()
-.line_height(px(20.))
+.line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(t("No workflows yet. Make the first file here, or ask an agent to write one in that folder."))
                 .into_any_element()
         } else {
             div()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.border)
                 .overflow_hidden()
@@ -1209,7 +1210,7 @@ impl WorkflowsView {
                         .items_center()
                         .gap_3()
                         .px_3()
-                        .py(px(10.))
+                        .py(dp(10.))
                         .cursor_pointer()
                         .when(index != last, |row| {
                             row.border_b_1().border_color(theme.border)
@@ -1218,7 +1219,7 @@ impl WorkflowsView {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.go(Place::File(open.clone()), window, cx);
                         }))
-                        .child(icon("file-code-2", px(16.), theme.muted_foreground))
+                        .child(icon("file-code-2", dp(16.), theme.muted_foreground))
                         .child(
                             div()
                                 .flex_1()
@@ -1228,14 +1229,14 @@ impl WorkflowsView {
                                         .truncate()
                                         .font_family(mono_font())
                                         .text_sm()
-                                        .line_height(px(20.))
+                                        .line_height(dp(20.))
                                         .child(name),
                                 )
                                 .child(
                                     div()
                                         .truncate()
                                         .text_xs()
-                                        .line_height(px(16.))
+                                        .line_height(dp(16.))
                                         .text_color(theme.muted_foreground)
                                         .child(if workflows.is_empty() {
                                             t("Defines no workflows").to_owned()
@@ -1249,7 +1250,7 @@ impl WorkflowsView {
                                 div()
                                     .flex_none()
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.error_foreground)
                                     .child(t("Does not load")),
@@ -1276,7 +1277,7 @@ impl WorkflowsView {
                             .flex_col()
                             .gap_3()
                             .w_full()
-                            .max_w(px(768.))
+                            .max_w(dp(768.))
                             .mx_auto()
                             .p_6()
                             .child(
@@ -1289,7 +1290,7 @@ impl WorkflowsView {
                                             .flex_1()
                                             .min_w_0()
                                             .text_xs()
-                                            .line_height(px(16.))
+                                            .line_height(dp(16.))
                                             .text_color(theme.muted_foreground)
                                             .child(about),
                                     )
@@ -1370,7 +1371,7 @@ impl WorkflowsView {
 
 /// Pierre's editor: as tall as its lines until they fill the page, numbers on the left.
 fn code_editor(editor: &Entity<EditorState>, theme: &Theme, cx: &App) -> AnyElement {
-    use crate::files::{CODE_SIZE, CodeGutter, LINE_HEIGHT};
+    use crate::files::{CodeGutter, LINE_HEIGHT};
     use gpui_kit::component::RopeExt as _;
 
     // The library's own left padding of a code editor.
@@ -1414,7 +1415,7 @@ fn code_editor(editor: &Entity<EditorState>, theme: &Theme, cx: &App) -> AnyElem
             0xff_ff_ff
         }))
         .font_family(mono_font())
-        .text_size(px(CODE_SIZE))
+        .text_size(crate::prefs::code_size())
         .line_height(px(LINE_HEIGHT))
         .pl(px(gutter.text_start() - EDITOR_PAD))
         .child(
@@ -1430,7 +1431,7 @@ fn loading(text: &'static str, theme: &Theme) -> AnyElement {
     div()
         .p_6()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.muted_foreground)
         .child(text)
         .into_any_element()
@@ -1446,7 +1447,7 @@ fn problem_list(title: &'static str, problems: &[Value], theme: &Theme) -> AnyEl
         .px_4()
         .py_2()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .child(
             div()
                 .font_weight(FontWeight::MEDIUM)
@@ -1460,7 +1461,7 @@ fn problem_list(title: &'static str, problems: &[Value], theme: &Theme) -> AnyEl
                 .flex()
                 .flex_col()
                 .gap_1()
-                .max_h(px(128.))
+                .max_h(dp(128.))
                 .overflow_y_scroll()
                 .text_color(theme.muted_foreground)
                 .children(problems.iter().map(|problem| {
@@ -1495,13 +1496,13 @@ fn empty(title: impl Into<SharedString>, description: AnyElement, theme: &Theme)
                 .flex()
                 .flex_col()
                 .items_center()
-                .max_w(px(384.))
+                .max_w(dp(384.))
                 .text_center()
                 .child(crate::ui::empty_media("workflow", theme))
                 .child(
                     div()
                         .text_xl()
-                        .line_height(px(28.))
+                        .line_height(dp(28.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title.into()),
                 )
@@ -1509,7 +1510,7 @@ fn empty(title: impl Into<SharedString>, description: AnyElement, theme: &Theme)
                     div()
                         .mt_1()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(theme.muted_foreground)
                         .child(description),
                 ),

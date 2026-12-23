@@ -14,6 +14,7 @@ use t3_client::t3_protocol::thread::TurnItem;
 use super::logic::{card_detail, display_title, is_active, is_terminal, normalize, status_label};
 use super::{Intent, avatar, portrait};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::theme::{INFO, Theme};
 use crate::time::{now_ms, parse_iso_ms};
@@ -135,10 +136,10 @@ impl Card {
             .w_full()
             .min_w_0()
             .items_center()
-            .gap(px(10.))
-            .rounded(px(6.))
+            .gap(dp(10.))
+            .rounded(dp(6.))
             .px_2()
-            .py(px(6.))
+            .py(dp(6.))
             .child(avatar(self.driver.as_deref(), self.status, theme))
             .child(
                 div()
@@ -149,7 +150,7 @@ impl Card {
                             .flex()
                             .gap_2()
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .child(
                                 div()
                                     .min_w_0()
@@ -167,8 +168,8 @@ impl Card {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .line_height(px(17.875))
+                            .text_size(dp(11.))
+                            .line_height(dp(17.875))
                             .text_color(ink)
                             .child(second),
                     ),
@@ -196,7 +197,7 @@ impl Card {
             .focus_visible(move |style| style.shadow(vec![ring]))
             .child(icon(
                 "chevron-right",
-                px(14.),
+                dp(14.),
                 theme.muted_foreground.opacity(0.6),
             ))
             .on_click(move |event: &ClickEvent, _, cx| {
@@ -255,7 +256,7 @@ impl Cards {
         let start = self.cards.iter().filter_map(|card| card.span.0).min();
         let ends: Option<Vec<i64>> = self.cards.iter().map(|card| card.span.1).collect();
         let span = (start, ends.and_then(|ends| ends.into_iter().max()));
-        let over = |picture: Div, at: usize| picture.when(at > 0, |picture| picture.ml(px(-6.)));
+        let over = |picture: Div, at: usize| picture.when(at > 0, |picture| picture.ml(dp(-6.)));
         let pictures = self.cards.iter().take(SHOWN).enumerate();
         let pictures = pictures.map(|(at, card)| over(portrait(card.driver.as_deref(), theme), at));
         let more = (count > SHOWN).then(|| {
@@ -264,17 +265,17 @@ impl Cards {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(24.))
+                    .size(dp(24.))
                     .rounded_full()
                     .bg(theme.background.blend(theme.muted))
-                    .text_size(px(10.))
+                    .text_size(dp(10.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
                     .shadow(vec![BoxShadow {
                         color: theme.background,
                         offset: point(px(0.), px(0.)),
                         blur_radius: px(0.),
-                        spread_radius: px(2.),
+                        spread_radius: dp(2.),
                         inset: false,
                     }])
                     .child(format!("+{}", count - SHOWN)),
@@ -295,9 +296,9 @@ impl Cards {
             .w_full()
             .min_w_0()
             .items_center()
-            .gap(px(10.))
+            .gap(dp(10.))
             .py_2()
-            .pr(px(13.))
+            .pr(dp(13.))
             .cursor_pointer()
             .text_color(if bright {
                 theme.foreground
@@ -325,15 +326,15 @@ impl Cards {
                     .child(
                         div()
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(tr!("{count} subagents", count)),
                     )
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(10.))
-                            .line_height(px(14.))
+                            .text_size(dp(10.))
+                            .line_height(dp(14.))
                             .text_color(status_ink)
                             .child(self.summary()),
                     ),
@@ -351,14 +352,14 @@ impl Cards {
                 } else {
                     "chevron-down"
                 },
-                px(14.),
+                dp(14.),
                 theme.muted_foreground,
             ));
         let list = self.open.then(|| {
             div()
                 .my_1()
                 .p_1()
-                .rounded(px(8.))
+                .rounded(dp(8.))
                 .border_1()
                 .border_color(theme.border.opacity(0.6))
                 .bg(theme.card.opacity(0.3))

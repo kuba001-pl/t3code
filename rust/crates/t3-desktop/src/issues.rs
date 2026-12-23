@@ -31,12 +31,13 @@ use crate::bridge;
 use crate::i18n::t;
 use crate::list_states;
 use crate::menu;
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::project_groups;
 use crate::saved_views::{self, SavedViewsHost as _};
 use crate::session::{CallFailure, Machine, Page, Selection, Session};
 use crate::settings::widgets::{fade, field_bg, ghost_muted_button, shadow_xs};
-use crate::theme::{RADIUS, RADIUS_2XL, TOPBAR_HEIGHT, Theme};
+use crate::theme::{TOPBAR_HEIGHT, Theme, radius, radius_2xl};
 use crate::ui::{Tipped, host_mark, icon, theme};
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
@@ -1480,7 +1481,7 @@ impl IssuesView {
         let available = total - sidebar;
         (total / 2.)
             .min(available - px(LIST_MIN_WIDTH))
-            .max(px(280.))
+            .max(dp(280.))
     }
 }
 
@@ -1535,8 +1536,8 @@ pub fn avatar(login: &str, size: f32, theme: &Theme) -> Div {
         .size(px(size))
         .rounded_full()
         .bg(theme.muted)
-        .text_size(px(10.))
-        .line_height(px(14.))
+        .text_size(dp(10.))
+        .line_height(dp(14.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.muted_foreground)
         .child(letter)
@@ -1552,19 +1553,19 @@ pub fn label_chip(label: &Value, large: bool, theme: &Theme) -> Option<Div> {
         .flex()
         .flex_none()
         .items_center()
-        .rounded(px(4.))
+        .rounded(dp(4.))
         .border_1()
         .border_color(gpui_kit::transparent_black())
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .when(large, |chip| {
-            chip.h(px(18.)).px(px(3.)).text_xs().line_height(px(16.))
+            chip.h(dp(18.)).px(dp(3.)).text_xs().line_height(dp(16.))
         })
         .when(!large, |chip| {
-            chip.h(px(16.))
-                .px(px(3.))
-                .text_size(px(10.))
-                .line_height(px(10.))
+            chip.h(dp(16.))
+                .px(dp(3.))
+                .text_size(dp(10.))
+                .line_height(dp(10.))
         });
     let Some(rgb) = color else {
         return Some(
@@ -1612,21 +1613,21 @@ pub fn page_button(
         .items_center()
         .justify_center()
         .gap_2()
-        .h(px(32.))
-        .when(label.is_some(), |button| button.px(px(11.)))
-        .when(label.is_none(), |button| button.w(px(32.)))
-        .rounded(RADIUS)
+        .h(dp(32.))
+        .when(label.is_some(), |button| button.px(dp(11.)))
+        .when(label.is_none(), |button| button.w(dp(32.)))
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(field_bg(theme))
         .shadow(shadow_xs(theme))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .child(icon(icon_name, px(16.), theme.muted_foreground).mx(px(-2.)))
+        .child(icon(icon_name, dp(16.), theme.muted_foreground).mx(dp(-2.)))
         .children(label.map(|label| SharedString::from(label.to_owned())))
 }
 
@@ -1644,12 +1645,12 @@ pub(crate) fn icon_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(24.))
-        .rounded(px(6.))
+        .size(dp(24.))
+        .rounded(dp(6.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .tip(label)
-        .child(icon(icon_name, px(14.), theme.muted_foreground))
+        .child(icon(icon_name, dp(14.), theme.muted_foreground))
 }
 
 pub(crate) fn dot(theme: &Theme) -> Div {
@@ -1665,7 +1666,7 @@ pub(crate) fn actor(login: &str, theme: &Theme) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .child(avatar(login, 16., theme))
         .child(
             div()
@@ -1682,7 +1683,7 @@ pub(crate) fn markdown(id: impl Into<ElementId>, text: &str, theme: &Theme) -> A
         .w_full()
         .min_w_0()
         .text_sm()
-        .line_height(px(23.))
+        .line_height(dp(23.))
         .text_color(theme.foreground.opacity(0.9))
         .child(
             crate::thread_view::chat_markdown(id.into(), text.to_owned(), theme)
@@ -1719,7 +1720,7 @@ impl IssuesView {
             .flex_none()
             .items_center()
             .h(TOPBAR_HEIGHT)
-            .px(px(20.))
+            .px(dp(20.))
             .bg(theme.background)
             .child(
                 div()
@@ -1738,8 +1739,8 @@ impl IssuesView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(28.))
-                        .rounded(RADIUS)
+                        .size(dp(28.))
+                        .rounded(radius())
                         .when(open, |button| button.bg(theme.accent))
                         .when(available, |button| {
                             button
@@ -1757,7 +1758,7 @@ impl IssuesView {
                         })
                         .child(icon(
                             "panel-right",
-                            px(16.),
+                            dp(16.),
                             if available {
                                 theme.muted_foreground
                             } else {
@@ -1803,11 +1804,11 @@ impl IssuesView {
                         .when(menu == Menu::Filters && filter_count > 0, |button| {
                             button.child(
                                 div()
-                                    .px(px(6.))
+                                    .px(dp(6.))
                                     .rounded_full()
                                     .bg(theme.muted)
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .font_weight(FontWeight::NORMAL)
                                     .text_color(theme.muted_foreground)
                                     .child(filter_count.to_string()),
@@ -1815,7 +1816,7 @@ impl IssuesView {
                         })
                         .when(chevron, |button| {
                             button.child(
-                                icon("chevron-down", px(14.), theme.muted_foreground).mx(px(-2.)),
+                                icon("chevron-down", dp(14.), theme.muted_foreground).mx(dp(-2.)),
                             )
                         })
                         .on_hover(cx.listener(move |this, hovered, _, cx| track(this, hovered, cx)))
@@ -1827,7 +1828,7 @@ impl IssuesView {
                     deferred(
                         div()
                             .absolute()
-                            .top(px(36.))
+                            .top(dp(36.))
                             // `align="end"` for Filters; Host turns over at the window's edge.
                             .map(|popup| {
                                 let last = menu == Menu::Host && !narrow;
@@ -1851,9 +1852,9 @@ impl IssuesView {
         let search = div()
             .flex()
             .items_center()
-            .h(px(34.))
-            .pl(px(12.))
-            .rounded(RADIUS)
+            .h(dp(34.))
+            .pl(dp(12.))
+            .rounded(radius())
             .border_1()
             .border_color(if search_focused {
                 theme.ring
@@ -1863,21 +1864,21 @@ impl IssuesView {
             .bg(field_bg(theme))
             .shadow(field_shadow(search_focused, theme))
             .text_sm()
-            .child(icon("search", px(16.), theme.muted_foreground))
+            .child(icon("search", dp(16.), theme.muted_foreground))
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.search)
                         .appearance(false)
-                        .h(px(32.))
-                        .pl(px(4.))
-                        .pr(px(11.)),
+                        .h(dp(32.))
+                        .pl(dp(4.))
+                        .pr(dp(11.)),
                 ),
             )
             .map(|search| {
                 if narrow {
                     search.w_full()
                 } else {
-                    search.flex_1().min_w(px(192.))
+                    search.flex_1().min_w(dp(192.))
                 }
             });
         let mut row = div()
@@ -1961,7 +1962,7 @@ impl IssuesView {
                     menu::PickRow {
                         value: Some(host),
                         label: label.into(),
-                        mark: Box::new(move |ink| host_mark(&kind, px(14.), ink)),
+                        mark: Box::new(move |ink| host_mark(&kind, dp(14.), ink)),
                         unavailable: None,
                     }
                 });
@@ -2000,9 +2001,9 @@ impl IssuesView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .h(px(32.))
+                            .h(dp(32.))
                             .px_2()
-                            .rounded(px(4.))
+                            .rounded(dp(4.))
                             .cursor_pointer()
                             .text_sm()
                             .text_color(theme.foreground)
@@ -2010,7 +2011,7 @@ impl IssuesView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_state(pick.clone(), cx);
                             }))
-                            .child(icon(glyph, px(14.), ink))
+                            .child(icon(glyph, dp(14.), ink))
                             .child(name.clone());
                         menu::reachable(row, name, hover).into_any_element()
                     })
@@ -2040,9 +2041,9 @@ impl IssuesView {
                 .id("issues-show-all-projects")
                 .flex()
                 .items_center()
-                .h(px(32.))
-                .px(px(11.))
-                .rounded(RADIUS)
+                .h(dp(32.))
+                .px(dp(11.))
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.input)
                 .bg(field_bg(theme))
@@ -2116,14 +2117,14 @@ impl IssuesView {
                 .flex()
                 .min_w_0()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .px_3()
                 .whitespace_nowrap()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
-                .child(host_mark(kind, px(14.), theme.muted_foreground))
+                .child(host_mark(kind, dp(14.), theme.muted_foreground))
                 .child(div().flex_none().child(name.clone()))
                 .child(
                     div()
@@ -2153,7 +2154,7 @@ impl IssuesView {
                 })
                 .collect();
             let errors = errors.into_iter().map(|error| {
-                let line = div().px_3().text_xs().line_height(px(16.));
+                let line = div().px_3().text_xs().line_height(dp(16.));
                 line.text_color(theme.error_foreground).child(error)
             });
             let more: Vec<_> = (self.answers.keys())
@@ -2271,9 +2272,9 @@ impl IssuesView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(6.))
-            .text_size(px(11.))
-            .line_height(px(16.))
+            .gap(dp(6.))
+            .text_size(dp(11.))
+            .line_height(dp(16.))
             .when(!assignees.is_empty(), |status| {
                 status.child(
                     div()
@@ -2286,8 +2287,8 @@ impl IssuesView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(2.))
-                        .child(icon("message-square", px(12.), theme.foreground))
+                        .gap(dp(2.))
+                        .child(icon("message-square", dp(12.), theme.foreground))
                         .child(comments.to_string()),
                 )
             });
@@ -2295,10 +2296,10 @@ impl IssuesView {
             .flex()
             .min_w_0()
             .items_center()
-            .gap(px(6.))
+            .gap(dp(6.))
             .overflow_hidden()
-            .text_size(px(11.))
-            .line_height(px(16.))
+            .text_size(dp(11.))
+            .line_height(dp(16.))
             .text_color(theme.muted_foreground)
             .child(
                 div()
@@ -2312,7 +2313,7 @@ impl IssuesView {
             .when(show_tracker, |meta| {
                 meta.child(host_mark(
                     entry["tracker"].as_str().unwrap_or_default(),
-                    px(12.),
+                    dp(12.),
                     theme.muted_foreground,
                 ))
             })
@@ -2359,13 +2360,13 @@ impl IssuesView {
             .items_center()
             .gap_2()
             .px_3()
-            .py(px(10.))
-            .rounded(px(6.))
+            .py(dp(10.))
+            .rounded(dp(6.))
             .cursor_pointer()
             .when(selected, |row| row.bg(theme.accent))
             .when(!selected, |row| row.hover(move |style| style.bg(hover)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(pick.clone(), cx)))
-            .child(icon(glyph, px(16.), ink))
+            .child(icon(glyph, dp(16.), ink))
             .child(
                 div()
                     .flex()
@@ -2377,8 +2378,8 @@ impl IssuesView {
                             .flex()
                             .min_w_0()
                             .items_center()
-                            .gap(px(6.))
-                            .h(px(20.))
+                            .gap(dp(6.))
+                            .h(dp(20.))
                             .child(
                                 div()
                                     .flex_none()
@@ -2418,14 +2419,14 @@ impl IssuesView {
             .flex()
             .items_center()
             .gap_1()
-            .h(px(24.))
-            .px(px(6.))
-            .rounded(px(6.))
+            .h(dp(24.))
+            .px(dp(6.))
+            .rounded(dp(6.))
             .bg(theme.accent)
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(theme.foreground)
-            .child(div().p(px(2.)).child(icon(glyph, px(12.), ink)))
+            .child(div().p(dp(2.)).child(icon(glyph, dp(12.), ink)))
             .child(key.clone());
         let tabs = div()
             .flex()
@@ -2467,7 +2468,7 @@ impl IssuesView {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.detail_scroll)
-                    .pb(px(128.))
+                    .pb(dp(128.))
                     .child(self.detail_body(detail, theme, now, cx)),
             )
             .child(self.comment_box(detail, theme, window, cx))
@@ -2486,13 +2487,13 @@ impl IssuesView {
             .id(id)
             .flex()
             .items_center()
-            .gap(px(6.))
-            .h(px(40.))
+            .gap(dp(6.))
+            .h(dp(40.))
             .px_4()
             .cursor_pointer()
             .bg(theme.background)
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2506,7 +2507,7 @@ impl IssuesView {
                 } else {
                     "chevron-right"
                 },
-                px(14.),
+                dp(14.),
                 theme.muted_foreground.opacity(0.6),
             ))
     }
@@ -2554,15 +2555,15 @@ impl IssuesView {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .h(px(24.))
-                    .px(px(7.))
-                    .rounded(RADIUS)
+                    .h(dp(24.))
+                    .px(dp(7.))
+                    .rounded(radius())
                     .border_1()
                     .border_color(theme.input)
                     .bg(field_bg(theme))
                     .shadow(shadow_xs(theme))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .when(state_open, |button| button.bg(theme.accent))
@@ -2578,11 +2579,11 @@ impl IssuesView {
                                 this.toggle_menu(Menu::State, cx);
                             }))
                     })
-                    .child(icon(glyph, px(14.), ink).mx(px(-2.)))
+                    .child(icon(glyph, dp(14.), ink).mx(dp(-2.)))
                     .child(state_name)
                     .when(can_set_state, |button| {
                         button.child(
-                            icon("chevron-down", px(12.), theme.muted_foreground).mx(px(-2.)),
+                            icon("chevron-down", dp(12.), theme.muted_foreground).mx(dp(-2.)),
                         )
                     }),
             )
@@ -2590,7 +2591,7 @@ impl IssuesView {
                 deferred(
                     div()
                         .absolute()
-                        .top(px(28.))
+                        .top(dp(28.))
                         .right_0()
                         .child(self.menu_popup(Menu::State, theme, false, cx)),
                 )
@@ -2606,9 +2607,9 @@ impl IssuesView {
                     .min_w_0()
                     .items_center()
                     .gap_1()
-                    .h(px(28.))
+                    .h(dp(28.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .child(
                         div()
                             .min_w_0()
@@ -2623,14 +2624,14 @@ impl IssuesView {
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap(px(2.))
+                            .gap(dp(2.))
                             .cursor_pointer()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ink)
                             .hover(Styled::underline)
                             .on_click(move |_, _, cx| cx.open_url(&open_url))
                             .child(key)
-                            .child(icon("external-link", px(10.), ink)),
+                            .child(icon("external-link", dp(10.), ink)),
                     )
                     .child(div().flex_1())
                     .child(state_button)
@@ -2640,11 +2641,11 @@ impl IssuesView {
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .h(px(24.))
+                                .h(dp(24.))
                                 .px_2()
                                 .text_xs()
                                 .text_color(theme.foreground)
-                                .child(icon("message-square", px(14.), theme.muted_foreground))
+                                .child(icon("message-square", dp(14.), theme.muted_foreground))
                                 .child(self.linked_threads.to_string()),
                         )
                     })
@@ -2674,10 +2675,10 @@ impl IssuesView {
                     .mt_2()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .h(px(20.))
+                    .gap(dp(6.))
+                    .h(dp(20.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(actor(&author, theme))
                     .child(dot(theme))
@@ -2689,18 +2690,18 @@ impl IssuesView {
             div()
                 .flex()
                 .items_center()
-                .min_h(px(24.))
+                .min_h(dp(24.))
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .child(
                     div()
                         .flex()
                         .flex_none()
-                        .w(px(96.))
+                        .w(dp(96.))
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .text_color(theme.muted_foreground)
-                        .child(icon(icon_name, px(14.), theme.muted_foreground))
+                        .child(icon(icon_name, dp(14.), theme.muted_foreground))
                         .child(label),
                 )
                 .child(
@@ -2753,7 +2754,7 @@ impl IssuesView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .when(assignees.is_empty(), |row| {
                         row.child(div().text_color(theme.muted_foreground).child(t("None")))
                     })
@@ -2793,13 +2794,13 @@ impl IssuesView {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .h(px(32.))
+                                .h(dp(32.))
                                 .px_2()
-                                .rounded(px(6.))
+                                .rounded(dp(6.))
                                 .cursor_pointer()
                                 .hover(move |style| style.bg(hover))
                                 .on_click(move |_, _, cx| cx.open_url(&url))
-                                .child(icon(glyph, px(16.), ink))
+                                .child(icon(glyph, dp(16.), ink))
                                 .child(
                                     div()
                                         .flex_1()
@@ -2814,9 +2815,9 @@ impl IssuesView {
                                         .flex()
                                         .flex_none()
                                         .items_center()
-                                        .gap(px(6.))
+                                        .gap(dp(6.))
                                         .text_xs()
-                                        .line_height(px(16.))
+                                        .line_height(dp(16.))
                                         .text_color(theme.muted_foreground)
                                         .when(pr["closesIssue"].as_bool() == Some(true), |row| {
                                             row.child(t("Closes this issue")).child(dot(theme))
@@ -2853,10 +2854,10 @@ impl IssuesView {
                 .flex()
                 .min_w_0()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .px_1()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(actor(&login, theme))
                 .child(dot(theme))
@@ -2885,16 +2886,16 @@ impl IssuesView {
                 .flex_col()
                 .gap_2()
                 .p_3()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.border.opacity(0.6))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(actor(&login, theme))
                         .child(dot(theme))
@@ -3004,7 +3005,7 @@ impl IssuesView {
             .flex()
             .items_center()
             .justify_center()
-            .size(px(32.))
+            .size(dp(32.))
             .rounded_full()
             .map(|send| {
                 if send_enabled {
@@ -3017,7 +3018,7 @@ impl IssuesView {
             })
             .child(icon(
                 "arrow-up",
-                px(16.),
+                dp(16.),
                 if send_enabled {
                     theme.primary_foreground
                 } else {
@@ -3035,26 +3036,26 @@ impl IssuesView {
                 div()
                     .flex()
                     .flex_col()
-                    .rounded(RADIUS_2XL)
+                    .rounded(radius_2xl())
                     .border_1()
                     .border_color(theme.composer_border)
                     .bg(theme.composer)
                     .shadow(shadow_xs(theme))
                     .child(
                         div()
-                            .px(px(10.))
+                            .px(dp(10.))
                             .pt_3()
                             .pb_1()
                             .text_sm()
-                            .line_height(px(24.))
+                            .line_height(dp(24.))
                             .child(Textarea::new(&self.comment).appearance(false)),
                     )
                     .child(
                         div()
                             .flex()
                             .justify_end()
-                            .px(px(10.))
-                            .pb(px(10.))
+                            .px(dp(10.))
+                            .pb(dp(10.))
                             .child(send),
                     ),
             )
@@ -3128,14 +3129,14 @@ pub(crate) fn link_picker<T: 'static>(
                 .flex()
                 .items_center()
                 .gap_2()
-                .h(px(32.))
+                .h(dp(32.))
                 .px_2()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .cursor_pointer()
                 .when(index == 0, |row| row.bg(hover))
                 .hover(move |style| style.bg(hover))
                 .on_click(cx.listener(move |this, _, _, cx| on_pick(this, id.clone(), cx)))
-                .child(icon("message-square", px(16.), theme.muted_foreground))
+                .child(icon("message-square", dp(16.), theme.muted_foreground))
                 .child(
                     div()
                         .flex_1()
@@ -3181,8 +3182,8 @@ pub(crate) fn link_picker<T: 'static>(
                     cx.notify();
                 }))
                 .id("issue-link-picker")
-                .w(px(448.))
-                .rounded(RADIUS_2XL)
+                .w(dp(448.))
+                .rounded(radius_2xl())
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
@@ -3191,10 +3192,10 @@ pub(crate) fn link_picker<T: 'static>(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .px(px(18.))
-                        .h(px(48.))
+                        .px(dp(18.))
+                        .h(dp(48.))
                         .text_sm()
-                        .child(icon("search", px(16.), theme.muted_foreground))
+                        .child(icon("search", dp(16.), theme.muted_foreground))
                         .child(
                             div()
                                 .flex_1()
@@ -3205,7 +3206,7 @@ pub(crate) fn link_picker<T: 'static>(
                     menu::List::new("issue-link-list")
                         .px_2()
                         .pb_2()
-                        .max_h(px(320.))
+                        .max_h(dp(320.))
                         .flex()
                         .flex_col()
                         .when(empty, |list| {
@@ -3245,14 +3246,14 @@ fn edit_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(24.))
-        .rounded(px(6.))
+        .size(dp(24.))
+        .rounded(dp(6.))
         .cursor_pointer()
         .opacity(0.)
         .group_hover(group, |style| style.opacity(1.))
         .hover(move |style| style.bg(hover).opacity(1.))
         .tip(label)
-        .child(icon("pencil", px(12.), theme.muted_foreground))
+        .child(icon("pencil", dp(12.), theme.muted_foreground))
 }
 
 /// The title editor's field (`Input`), 32px with the focus ring of the web's.
@@ -3265,8 +3266,8 @@ fn text_field(
     div()
         .flex_1()
         .min_w_0()
-        .h(px(32.))
-        .rounded(RADIUS)
+        .h(dp(32.))
+        .rounded(radius())
         .border_1()
         .border_color(if focused { theme.ring } else { theme.input })
         .bg(field_bg(theme))
@@ -3274,7 +3275,7 @@ fn text_field(
         .text_sm()
         .text_color(theme.foreground)
         .when(disabled, |field| field.opacity(0.64))
-        .child(Input::new(input).appearance(false).h(px(30.)).px(px(11.)))
+        .child(Input::new(input).appearance(false).h(dp(30.)).px(dp(11.)))
         .into_any_element()
 }
 
@@ -3286,7 +3287,7 @@ pub(crate) fn field_shadow(focused: bool, theme: &Theme) -> Vec<gpui_kit::BoxSha
             color: theme.ring.opacity(0.24),
             offset: gpui_kit::point(px(0.), px(0.)),
             blur_radius: px(0.),
-            spread_radius: px(4.),
+            spread_radius: dp(4.),
             inset: true,
         }]
     } else {
@@ -3698,7 +3699,7 @@ impl IssuesView {
                         theme,
                     )
                     // `size="sm"`: 9px padding inside the 1px border.
-                    .px(px(9.))
+                    .px(dp(9.))
                     .border_1()
                     .border_color(theme.primary)
                     .when(self.saving, |button| button.opacity(0.64))
@@ -3711,7 +3712,7 @@ impl IssuesView {
                         crate::ui::ButtonKind::Outline,
                         theme,
                     )
-                    .px(px(9.))
+                    .px(dp(9.))
                     .when(self.saving, |button| button.opacity(0.64))
                     .on_click(cx.listener(|this, _, window, cx| this.cancel_edit(window, cx))),
                 )
@@ -3723,13 +3724,13 @@ impl IssuesView {
             .flex()
             .items_start()
             .gap_1()
-            .min_h(px(24.))
+            .min_h(dp(24.))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_base()
-                    .line_height(px(22.))
+                    .line_height(dp(22.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.foreground)
                     .child(detail["title"].as_str().unwrap_or_default().to_owned()),
@@ -3816,11 +3817,11 @@ impl IssuesView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .h(px(24.))
-                .px(px(11.))
-                .rounded(px(6.))
+                .h(dp(24.))
+                .px(dp(11.))
+                .rounded(dp(6.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .when(active, |toggle| {
@@ -3847,7 +3848,7 @@ impl IssuesView {
         };
         let field = if self.body_preview {
             div()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.border.opacity(0.6))
                 .px_3()
@@ -3864,7 +3865,7 @@ impl IssuesView {
                 .into_any_element()
         } else {
             div()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(if self.draft_focused {
                     theme.ring
@@ -3874,7 +3875,7 @@ impl IssuesView {
                 .bg(field_bg(theme))
                 .shadow(field_shadow(self.draft_focused, theme))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .child(crate::ui::resizable("issue-body-resize", (128., 254.), {
                     let field = self.body_draft.clone();
                     // Small sizing pads the editor 8px by 2px; with 3px more it is the web's
@@ -3883,8 +3884,8 @@ impl IssuesView {
                         Textarea::new(&field)
                             .appearance(false)
                             .small()
-                            .px(px(3.))
-                            .py(px(3.))
+                            .px(dp(3.))
+                            .py(dp(3.))
                             .when_some(height, Textarea::h)
                             .into_any_element()
                     }
@@ -3897,11 +3898,11 @@ impl IssuesView {
                 .id("issue-body-cancel")
                 .flex()
                 .items_center()
-                .h(px(24.))
-                .px(px(8.))
-                .rounded(RADIUS)
+                .h(dp(24.))
+                .px(dp(8.))
+                .rounded(radius())
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .cursor_pointer()
@@ -3916,7 +3917,7 @@ impl IssuesView {
             true,
             theme,
         )
-        .px(px(7.))
+        .px(dp(7.))
         .when(self.saving, |button| button.opacity(0.64));
         div()
             .flex()
@@ -3939,9 +3940,9 @@ impl IssuesView {
                 div()
                     .flex()
                     .self_start()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .rounded(RADIUS)
+                    .gap(dp(2.))
+                    .p(dp(2.))
+                    .rounded(radius())
                     .bg(crate::diff::header::segmented_track(theme))
                     .child(toggle(false, t("Write"), cx))
                     .child(toggle(true, t("Preview"), cx)),
@@ -4038,7 +4039,7 @@ impl IssuesView {
                     deferred(
                         div()
                             .absolute()
-                            .top(px(28.))
+                            .top(dp(28.))
                             .left_0()
                             .child(self.candidate_list(picker, theme, cx)),
                     )
@@ -4075,7 +4076,7 @@ impl IssuesView {
             div()
                 .p_2()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(text)
                 .into_any_element()
@@ -4103,7 +4104,7 @@ impl IssuesView {
                         .min_w_0()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_none().size(px(8.)).rounded_full().bg(dot))
+                        .child(div().flex_none().size(dp(8.)).rounded_full().bg(dot))
                         .child(
                             div()
                                 .flex()
@@ -4132,7 +4133,7 @@ impl IssuesView {
                 .when(index == 0 && !query.is_empty(), |row| row.bg(theme.accent))
                 .child(content)
                 .when(picked, |row| {
-                    row.child(icon("check", px(14.), theme.foreground))
+                    row.child(icon("check", dp(14.), theme.foreground))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_pick(pick.clone(), cx)));
             body.push(menu::reachable(row, key.clone(), theme.accent).into_any_element());
@@ -4141,9 +4142,9 @@ impl IssuesView {
             body.push(
                 div()
                     .px_2()
-                    .py(px(6.))
+                    .py(dp(6.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(truncated_label)
                     .into_any_element(),
@@ -4156,10 +4157,10 @@ impl IssuesView {
             )
             .on_escape(cx.listener(|this, (): &(), _, cx| this.close_candidates(cx)))
             .id("issue-candidates")
-            .w(px(288.))
+            .w(dp(288.))
             .p_1()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .text_color(theme.foreground)
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if !this.over_candidates_trigger {
@@ -4174,7 +4175,7 @@ impl IssuesView {
             ))
             .child(
                 menu::List::new("issue-candidates-list")
-                    .max_h(px(288.))
+                    .max_h(dp(288.))
                     .children(body),
             )
             .into_any_element()
@@ -4291,7 +4292,7 @@ impl IssuesView {
                     let id = project.id.clone();
                     let shown = !self.is_hidden(&id);
                     let glyph =
-                        crate::project_icon::project_icon(Some(project), &title, px(14.), theme);
+                        crate::project_icon::project_icon(Some(project), &title, dp(14.), theme);
                     rows.push(
                         menu::checkbox(
                             SharedString::from(format!("issue-project-{id}")),
@@ -4361,7 +4362,7 @@ impl IssuesView {
                                 .items_center()
                                 .gap_2()
                                 .min_w_0()
-                                .child(div().flex_none().size(px(10.)).rounded_full().bg(dot))
+                                .child(div().flex_none().size(dp(10.)).rounded_full().bg(dot))
                                 .child(div().flex_1().min_w_0().truncate().child(name.clone())),
                             theme,
                         )
@@ -4566,7 +4567,7 @@ impl Render for IssuesView {
             - crate::theme::sidebar_width(window)
             - if panel { width } else { px(0.) };
         // `@lg/issue-list`: the search takes its own row below 32rem.
-        let narrow = list_width < px(512. + 60.);
+        let narrow = list_width < dp(512. + 60.);
         let preferences = self.view_preferences();
         self.saved.sync(&preferences);
         let saved_dialog = saved_views::dialog(self, &theme, window, cx);
@@ -4628,8 +4629,8 @@ impl Render for IssuesView {
                             .flex_col()
                             .min_h_full()
                             .gap_4()
-                            .px(px(30.))
-                            .pt(px(24.))
+                            .px(dp(30.))
+                            .pt(dp(24.))
                             .pb_12()
                             .child(self.toolbar(narrow, facet_focused, search_focused, &theme, cx))
                             .child(self.list_body(&theme, now, cx)),

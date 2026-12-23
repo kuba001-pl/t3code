@@ -13,10 +13,11 @@ use gpui_kit::component::text::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    StatefulInteractiveElement, Styled, Window, div, rgb,
 };
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::theme::Theme;
 use crate::ui::Tipped as _;
@@ -141,18 +142,18 @@ pub fn attachment_chip(
         .flex()
         .max_w_full()
         .items_center()
-        .gap(px(2.8))
+        .gap(dp(2.8))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_color(ink)
-        .child(icon(glyph, px(14.), ink))
+        .child(icon(glyph, dp(14.), ink))
         .child(div().min_w_0().truncate().child(short_name(name)))
-        .children(suffix.map(|suffix| div().ml(px(1.8)).text_size(px(10.)).child(suffix)))
+        .children(suffix.map(|suffix| div().ml(dp(1.8)).text_size(dp(10.)).child(suffix)))
 }
 
 /// One chip: 14px icon, 2.8px gap, medium label in the accent (models keep the text colour).
 pub fn render(chip: &Chip, label: &str, session: &Session, theme: &Theme) -> AnyElement {
     let dark = theme.is_dark();
-    let size = px(14.);
+    let size = dp(14.);
     let (glyph, ink): (AnyElement, Hsla) = match chip {
         Chip::File { path } => (
             crate::file_icons::entry_icon(path, size, theme),
@@ -195,7 +196,7 @@ pub fn render(chip: &Chip, label: &str, session: &Session, theme: &Theme) -> Any
         .flex()
         .max_w_full()
         .items_center()
-        .gap(px(2.8))
+        .gap(dp(2.8))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_color(ink)
         .child(glyph)

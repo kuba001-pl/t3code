@@ -15,6 +15,7 @@ use crate::composer::{Composer, ConfirmRemoveImage};
 use crate::device_float::{DeviceFloat, InsetsChanged};
 use crate::i18n::t;
 use crate::palette::{Palette, PaletteEvent};
+use crate::prefs::dp;
 use crate::prefs::ui_font;
 use crate::right_panel::RightPanel;
 use crate::session::{RequestThreadExit, Selection, Session, ThreadExit};
@@ -723,7 +724,7 @@ impl Workspace {
         if let Some(width) = crate::settings::store::client_value("threadSidebarWidth", cx).as_f64()
         {
             crate::theme::set_sidebar_preferred_width(
-                (width as f32).max(crate::theme::SIDEBAR_MIN_WIDTH),
+                (width as f32).max(crate::theme::sidebar_min_width()),
             );
         }
         Self {
@@ -1522,7 +1523,7 @@ impl Workspace {
             .top_0()
             .bottom_0()
             .left(px(width - 9.))
-            .w(px(16.))
+            .w(dp(16.))
             .cursor_col_resize()
             .group("sidebar-rail")
             .child(
@@ -1530,8 +1531,8 @@ impl Workspace {
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(8.))
-                    .w(px(2.))
+                    .left(dp(8.))
+                    .w(dp(2.))
                     .when(self.sidebar_drag.is_some(), |this| this.bg(line))
                     .group_hover("sidebar-rail", move |style| style.bg(line)),
             )
@@ -1596,7 +1597,7 @@ impl Workspace {
         let Some(drag) = self.sidebar_drag.as_mut() else {
             return;
         };
-        let min = crate::theme::SIDEBAR_MIN_WIDTH;
+        let min = crate::theme::sidebar_min_width();
         let raw = drag.start_width + (x - drag.start_x);
         drag.moved |= (x - drag.start_x).abs() > 2.;
         drag.collapse = raw < min * (1. - SIDEBAR_COLLAPSE_DRAG_RATIO);
@@ -1993,7 +1994,7 @@ impl Workspace {
         let theme = theme(cx).clone();
         let input = |state: &Entity<InputState>| {
             standalone::field(
-                Input::new(state).appearance(false).px_0().h(px(30.)),
+                Input::new(state).appearance(false).px_0().h(dp(30.)),
                 &theme,
             )
         };
@@ -2078,7 +2079,7 @@ impl Workspace {
             .gap_3()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(icon("unplug", px(20.), theme.muted_foreground))
+            .child(icon("unplug", dp(20.), theme.muted_foreground))
             .child(
                 div()
                     .text_base()
@@ -2087,7 +2088,7 @@ impl Workspace {
             )
             .child(
                 div()
-                    .max_w(px(420.))
+                    .max_w(dp(420.))
                     .text_sm()
                     .text_color(theme.muted_foreground)
                     .child(message),

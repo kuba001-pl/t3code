@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AnyElement, Context, Hsla, IntoElement, ParentElement, Styled, Task, anchored, deferred, div,
-    px, relative,
+    relative,
 };
 use serde_json::Value;
 use t3_client::t3_protocol::common::ThreadId;
@@ -13,6 +13,7 @@ use t3_client::t3_protocol::shell::ThreadShell;
 
 use super::Sidebar;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::project_icon::project_icon;
 use crate::session::Session;
 use crate::theme::Theme;
@@ -68,9 +69,9 @@ impl Sidebar {
                 .absolute()
                 .top_0()
                 .left(relative(1.))
-                .ml(px(-4.))
+                .ml(dp(-4.))
                 .child(deferred(
-                    anchored().snap_to_window_with_margin(px(4.)).child(card),
+                    anchored().snap_to_window_with_margin(dp(4.)).child(card),
                 ))
                 .into_any_element(),
         )
@@ -86,7 +87,7 @@ fn line(mark: impl IntoElement, text: impl Into<gpui_kit::SharedString>, ink: Hs
 fn card(sidebar: &Sidebar, session: &Session, thread: &ThreadShell, theme: &Theme) -> AnyElement {
     let ink = theme.foreground.opacity(0.75);
     let muted = theme.muted_foreground;
-    let glyph = |name: &str| icon(name, px(12.), muted);
+    let glyph = |name: &str| icon(name, dp(12.), muted);
     let project = session
         .shell
         .projects
@@ -134,7 +135,7 @@ fn card(sidebar: &Sidebar, session: &Session, thread: &ThreadShell, theme: &Them
     };
     let mut lines = Vec::new();
     if let Some(project) = project {
-        let mark = project_icon(Some(project), &project.title, px(12.), theme);
+        let mark = project_icon(Some(project), &project.title, dp(12.), theme);
         lines.push(line(mark, sidebar.project_name(project).to_owned(), ink));
     }
     let machine = session.machine(thread.server);
@@ -161,22 +162,22 @@ fn card(sidebar: &Sidebar, session: &Session, thread: &ThreadShell, theme: &Them
                 .gap_2()
                 .text_color(theme.warning)
                 .child(
-                    icon("triangle-alert", px(12.), theme.warning)
+                    icon("triangle-alert", dp(12.), theme.warning)
                         .flex_none()
-                        .mt(px(2.)),
+                        .mt(dp(2.)),
                 )
                 .child(div().flex_1().min_w_0().child(note))
                 .into_any_element(),
         );
     }
-    let mark = provider_icon(&thread.provider_instance_id, machine, px(12.), theme);
+    let mark = provider_icon(&thread.provider_instance_id, machine, dp(12.), theme);
     lines.push(line(div().opacity(0.6).child(mark), model, ink));
     if !handed_off.is_empty() {
         let text = tr!("Handed off from {}", _ = handed_off.join(", "));
         lines.push(line(glyph("arrow-right-left"), text, ink));
     }
     if let Some((text, tone)) = error {
-        lines.push(line(icon("circle-alert", px(12.), tone), text, tone));
+        lines.push(line(icon("circle-alert", dp(12.), tone), text, tone));
     }
     let links: Vec<Value> = crate::pr_detail::links(thread).cloned().collect();
     thread_card(title, lines, theme)

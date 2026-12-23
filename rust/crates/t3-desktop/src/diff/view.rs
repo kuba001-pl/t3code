@@ -19,6 +19,7 @@ use super::patch::{Change, FileDiff, Kind, Line, Row};
 use super::{DiffPanel, Entry, Reveal};
 use crate::highlight::{Palette, Syntax};
 use crate::i18n::t;
+use crate::prefs::{code_size, dp};
 use crate::prefs::{mono_font, ui_font};
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon};
@@ -33,11 +34,12 @@ pub enum Item {
 /// `--diffs-font-size` / `--diffs-line-height` and the header and separator heights the web
 /// gives the virtualizer.
 const LINE_HEIGHT: f32 = 20.;
-const CODE_SIZE: f32 = 13.;
 const HEADER_HEIGHT: f32 = 32.;
 const SEPARATOR_HEIGHT: f32 = 24.;
-/// `1ch` of the 13px code font.
-const CH: f32 = 7.8;
+/// `1ch` of the code font.
+fn ch() -> gpui_kit::Pixels {
+    code_size() * 0.6
+}
 
 /// Highlight names per line of each side, line-relative (`side_text` ranges cut out of `parse`).
 #[derive(Default)]
@@ -127,7 +129,29 @@ fn hex(value: u32) -> Hsla {
 
 impl Colors {
     pub fn of(theme: &Theme) -> Self {
-        let colors = Self::red_green(theme);
+        let mut colors = Self::red_green(theme);
+        let boost = crate::prefs::contrast_boost() / 4.;
+        if boost > 0. {
+            // The tints' shares of the page grow by the boost (`--diffs-bg-addition-override`).
+            let (line, number, words) = if theme.is_dark() {
+                (0.3, 0.4, Some(0.2))
+            } else {
+                (0.5, 0.65, None)
+            };
+            let page = colors.bg;
+            for (tint, share) in [
+                (&mut colors.add_line, line),
+                (&mut colors.del_line, line),
+                (&mut colors.add_number_bg, number),
+                (&mut colors.del_number_bg, number),
+            ] {
+                *tint = crate::theme::mix(*tint, page, (share + boost) / share);
+            }
+            if let Some(share) = words {
+                colors.add_emphasis = colors.add_emphasis.alpha(share + boost);
+                colors.del_emphasis = colors.del_emphasis.alpha(share + boost);
+            }
+        }
         if !crate::prefs::blue_orange() {
             return colors;
         }
@@ -285,7 +309,7 @@ struct Snapshot {
 /// The number column's width: `2ch` of padding, the digits, and `1ch` after them.
 fn number_width(diff: &FileDiff) -> f32 {
     let digits = diff.max_line_number().max(1).to_string().len() as f32;
-    25.2 + CH * digits
+    25.2 + f32::from(ch()) * digits
 }
 
 /// `text` with its tabs as `TAB`, and where a byte of it went.
@@ -412,7 +436,7 @@ fn change_icon(change: Change, colors: &Colors) -> AnyElement {
         Change::Renamed => ("pierre-diffs-symbol-moved", colors.icon_modified),
         Change::Modified => ("pierre-diffs-symbol-modified", colors.icon_modified),
     };
-    icon(name, px(16.), color).into_any_element()
+    icon(name, dp(16.), color).into_any_element()
 }
 
 impl Snapshot {
@@ -441,17 +465,17 @@ impl Snapshot {
                 .flex_none()
                 .gap_2()
                 .font_family(mono_font())
-                .text_size(px(12.))
+                .text_size(dp(12.))
                 .child(
                     div()
-                        .w(px(28.8))
+                        .w(dp(28.8))
                         .text_right()
                         .text_color(addition_foreground(theme))
                         .child(format!("+{}", compact_count(add))),
                 )
                 .child(
                     div()
-                        .w(px(28.8))
+                        .w(dp(28.8))
                         .text_right()
                         .text_color(deletion_foreground(theme))
                         .child(format!("-{}", compact_count(del))),
@@ -461,9 +485,9 @@ impl Snapshot {
             (false, _) => div()
                 .flex()
                 .flex_none()
-                .gap(px(6.6))
+                .gap(dp(6.6))
                 .font_family(mono_font())
-                .text_size(px(11.))
+                .text_size(dp(11.))
                 .when(deletions > 0, |row| {
                     row.child(
                         div()
@@ -490,13 +514,13 @@ impl Snapshot {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(20.))
-                .rounded(px(4.))
+                .size(dp(20.))
+                .rounded(dp(4.))
                 .cursor_pointer()
                 .hover(|style| style.bg(theme.accent))
                 .child(icon(
                     if error { "rotate-cw" } else { "info" },
-                    px(12.),
+                    dp(12.),
                     theme.muted_foreground,
                 ))
                 .tip(if error {
@@ -520,12 +544,12 @@ impl Snapshot {
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(20.))
-            .rounded(px(4.))
+            .size(dp(20.))
+            .rounded(dp(4.))
             .cursor_pointer()
             .when(!hovered, Styled::invisible)
             .hover(|style| style.bg(theme.accent))
-            .child(icon("copy", px(12.), theme.muted_foreground))
+            .child(icon("copy", dp(12.), theme.muted_foreground))
             .tip(t("Copy path"))
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
@@ -544,10 +568,10 @@ impl Snapshot {
                         .whitespace_nowrap()
                         .text_ellipsis_start()
                         .opacity(0.7)
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .child(prev),
                 )
-                .child(icon("pierre-diffs-arrow-right-short", px(16.), colors.fg))
+                .child(icon("pierre-diffs-arrow-right-short", dp(16.), colors.fg))
             })
             .child(
                 // `[data-title] { direction: rtl }`: a long path keeps its file name.
@@ -556,7 +580,7 @@ impl Snapshot {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis_start()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .child(entry.path.clone()),
             );
         let toggle_panel = panel.clone();
@@ -577,7 +601,7 @@ impl Snapshot {
             .pr_3()
             .bg(colors.bg)
             .font_family(ui_font())
-            .text_size(px(12.))
+            .text_size(dp(12.))
             .text_color(colors.fg)
             .cursor_pointer()
             .when(sticky, InteractiveElement::occlude)
@@ -600,7 +624,7 @@ impl Snapshot {
                     .top_0()
                     .bottom_0()
                     .left_0()
-                    .w(px(3.))
+                    .w(dp(3.))
                     .invisible()
                     .group_hover(group.clone(), Styled::visible)
                     .bg(colors.hover_edge),
@@ -618,9 +642,9 @@ impl Snapshot {
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .size(px(20.))
-                            .ml(px(-2.))
-                            .rounded(px(4.))
+                            .size(dp(20.))
+                            .ml(dp(-2.))
+                            .rounded(dp(4.))
                             .hover(|style| style.bg(theme.accent))
                             .child(icon(
                                 if collapsed {
@@ -628,7 +652,7 @@ impl Snapshot {
                                 } else {
                                     "chevron-down"
                                 },
-                                px(16.),
+                                dp(16.),
                                 theme.muted_foreground.opacity(0.8),
                             ))
                             .tip(if collapsed {
@@ -695,10 +719,10 @@ impl Snapshot {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(32.))
+            .w(dp(32.))
             .h_full()
-            .mr(px(2.))
-            .gap(px(if multi { 2. } else { 0. }))
+            .mr(dp(2.))
+            .gap(dp(if multi { 2. } else { 0. }))
             .children(
                 buttons
                     .into_iter()
@@ -721,15 +745,15 @@ impl Snapshot {
                             .items_center()
                             .justify_center()
                             .bg(colors.separator)
-                            .when(top_round, |button| button.rounded_tl(px(6.)))
-                            .when(bottom_round, |button| button.rounded_bl(px(6.)))
+                            .when(top_round, |button| button.rounded_tl(dp(6.)))
+                            .when(bottom_round, |button| button.rounded_bl(dp(6.)))
                             .text_color(colors.separator_fg)
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover_bg).text_color(fg))
                             .child(
                                 gpui_kit::svg()
                                     .path(SharedString::from(format!("icons/{glyph}.svg")))
-                                    .size(px(if multi { 10. } else { 16. }))
+                                    .size(dp(if multi { 10. } else { 16. }))
                                     .flex_none()
                                     .text_color(colors.separator_fg)
                                     .when(flipped, |icon| {
@@ -759,13 +783,13 @@ impl Snapshot {
             .bg(colors.separator)
             .map(|content| {
                 if expandable {
-                    content.rounded_r(px(6.))
+                    content.rounded_r(dp(6.))
                 } else {
-                    content.rounded(px(6.))
+                    content.rounded(dp(6.))
                 }
             })
             .font_family(ui_font())
-            .text_size(px(11.))
+            .text_size(dp(11.))
             .text_color(colors.separator_fg)
             .when(expandable, |content| {
                 content
@@ -798,7 +822,7 @@ impl Snapshot {
                         .min_w_0()
                         .h_full()
                         .pr_2()
-                        .child(div().size_full().rounded_r(px(6.)).bg(colors.separator)),
+                        .child(div().size_full().rounded_r(dp(6.)).bg(colors.separator)),
                 )
                 .into_any_element()
         } else {
@@ -902,7 +926,7 @@ impl Snapshot {
                     .top_0()
                     .bottom_0()
                     .left_0()
-                    .w(px(4.))
+                    .w(dp(4.))
                     .bg(colors.add_base)
                     .into_any_element(),
             ),
@@ -919,7 +943,7 @@ impl Snapshot {
                     .flex_none()
                     .w(px(number_w))
                     .bg(number_bg)
-                    .pr(px(CH))
+                    .pr(ch())
                     .text_right()
                     .text_color(number_fg)
                     .children(bar)
@@ -930,8 +954,8 @@ impl Snapshot {
                     .flex_1()
                     .min_w_0()
                     .bg(line_bg)
-                    .pl(px(CH))
-                    .pr(px(CH))
+                    .pl(ch())
+                    .pr(ch())
                     .text_color(colors.fg)
                     .when(!self.wrap, |cell| {
                         cell.overflow_hidden().whitespace_nowrap()
@@ -955,14 +979,14 @@ impl Snapshot {
         let key = entry.key.clone();
         let panel = self.panel.clone();
         let wrap = self.wrap;
-        let widest = diff.widest_line() as f32 * CH;
+        let widest = diff.widest_line() as f32 * f32::from(ch());
         let row = div()
             .id(("line", id))
             .flex()
             .w_full()
             .min_h(px(LINE_HEIGHT))
             .font_family(mono_font())
-            .text_size(px(CODE_SIZE))
+            .text_size(code_size())
             .line_height(px(LINE_HEIGHT))
             .when(!wrap, |row| {
                 row.on_scroll(move |event: &ScrollEvent, window, cx| {
@@ -1118,7 +1142,7 @@ impl Snapshot {
                 };
                 self.line_row(*file, index, (cell(), split.then(cell)))
             }
-            Some(Item::Row(Row::Gap { .. })) => div().w_full().h(px(8.)).into_any_element(),
+            Some(Item::Row(Row::Gap { .. })) => div().w_full().h(dp(8.)).into_any_element(),
             Some(Item::Footer(count)) => self.footer(*count),
             None => div().into_any_element(),
         }
@@ -1138,7 +1162,7 @@ fn dashed_bar(base: Hsla, dash: Hsla) -> AnyElement {
                 window.paint_quad(gpui_kit::fill(
                     gpui_kit::Bounds {
                         origin: gpui_kit::point(bounds.origin.x, y),
-                        size: gpui_kit::size(px(4.), height),
+                        size: gpui_kit::size(dp(4.), height),
                     },
                     if on { base } else { dash },
                 ));
@@ -1151,7 +1175,7 @@ fn dashed_bar(base: Hsla, dash: Hsla) -> AnyElement {
     .top_0()
     .bottom_0()
     .left_0()
-    .w(px(4.))
+    .w(dp(4.))
     .into_any_element()
 }
 
@@ -1164,26 +1188,26 @@ fn header_skeleton(title_width: f32, theme: &Theme) -> AnyElement {
         .flex()
         .items_center()
         .gap_2()
-        .h(px(32.))
+        .h(dp(32.))
         .pl_2()
         .pr_3()
         .child(
             div()
                 .flex()
-                .size(px(20.))
+                .size(dp(20.))
                 .items_center()
                 .justify_center()
-                .child(div().size(px(10.)).rounded(px(4.)).bg(bone)),
+                .child(div().size(dp(10.)).rounded(dp(4.)).bg(bone)),
         )
-        .child(div().size(px(20.)).rounded(px(6.)).bg(bone))
-        .child(div().h(px(12.)).w(px(title_width)).rounded_full().bg(bone))
+        .child(div().size(dp(20.)).rounded(dp(6.)).bg(bone))
+        .child(div().h(dp(12.)).w(px(title_width)).rounded_full().bg(bone))
         .child(
             div()
                 .ml_auto()
                 .flex()
                 .gap_2()
-                .child(div().h(px(12.)).w(px(20.)).rounded_full().bg(bone))
-                .child(div().h(px(12.)).w(px(20.)).rounded_full().bg(bone)),
+                .child(div().h(dp(12.)).w(dp(20.)).rounded_full().bg(bone))
+                .child(div().h(dp(12.)).w(dp(20.)).rounded_full().bg(bone)),
         )
         .into_any_element()
 }
@@ -1198,10 +1222,10 @@ pub fn loading_state(label: &'static str, theme: &Theme) -> AnyElement {
             .flex()
             .items_center()
             .gap_3()
-            .child(div().h(px(10.)).w(px(20.)).rounded_full().bg(bone))
+            .child(div().h(dp(10.)).w(dp(20.)).rounded_full().bg(bone))
             .child(
                 div()
-                    .h(px(10.))
+                    .h(dp(10.))
                     .w(gpui_kit::relative(width))
                     .rounded_full()
                     .bg(bone),
@@ -1219,11 +1243,11 @@ pub fn loading_state(label: &'static str, theme: &Theme) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap_2()
-                .h(px(24.))
+                .h(dp(24.))
                 .pl_2()
                 .pr_3()
                 .child(div().h(px(1.)).flex_1().bg(theme.border.opacity(0.4)))
-                .child(div().h(px(10.)).w(px(96.)).rounded_full().bg(bone))
+                .child(div().h(dp(10.)).w(dp(96.)).rounded_full().bg(bone))
                 .child(div().h(px(1.)).flex_1().bg(theme.border.opacity(0.4))),
         )
         .child(
@@ -1335,10 +1359,10 @@ fn list_scrollbar(state: &gpui_kit::ListState, theme: &Theme) -> AnyElement {
     let state = state.clone();
     div()
         .absolute()
-        .top(px(4.))
-        .bottom(px(4.))
+        .top(dp(4.))
+        .bottom(dp(4.))
         .right(px(1.))
-        .w(px(6.))
+        .w(dp(6.))
         .opacity(0.)
         .group_hover("diff-code", |style| style.opacity(1.))
         .child(
@@ -1352,7 +1376,7 @@ fn list_scrollbar(state: &gpui_kit::ListState, theme: &Theme) -> AnyElement {
                     }
                     let track = bounds.size.height;
                     let length = (track * (viewport / (viewport + max)))
-                        .max(px(24.))
+                        .max(dp(24.))
                         .min(track);
                     let scrolled = (-state.scroll_px_offset_for_scrollbar().y).clamp(px(0.), max);
                     let top = (track - length) * (scrolled / max);
@@ -1364,7 +1388,7 @@ fn list_scrollbar(state: &gpui_kit::ListState, theme: &Theme) -> AnyElement {
                             },
                             thumb,
                         )
-                        .corner_radii(px(3.)),
+                        .corner_radii(dp(3.)),
                     );
                 },
             )

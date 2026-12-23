@@ -35,10 +35,11 @@ use url::Url;
 use crate::attachments::size_label;
 use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::settings::widgets::{
     field, focus_ring, outline_button, select_item, select_row_fill, select_trigger,
 };
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::{icon, theme};
 pub use worker::ARGUMENT;
 use worker::{Answered, OPEN_TIME, Stopped, Worker};
@@ -459,7 +460,7 @@ impl DocumentPreview {
             .justify_center()
             .gap_3()
             .p_4()
-            .child(div().text_sm().line_height(px(20.)).child(if incorrect {
+            .child(div().text_sm().line_height(dp(20.)).child(if incorrect {
                 t("Incorrect password. Try again.")
             } else {
                 t("This file requires a password.")
@@ -468,7 +469,7 @@ impl DocumentPreview {
                 div()
                     .flex()
                     .w_full()
-                    .max_w(px(320.))
+                    .max_w(dp(320.))
                     .gap_2()
                     .child(box_.child(Input::new(&input).appearance(false).px_0()))
                     .child(
@@ -515,7 +516,7 @@ impl DocumentPreview {
         failure_text(message.to_owned(), theme)
             .children(size.filter(|_| anyway).map(|size| {
                 div()
-                    .mt(px(-8.))
+                    .mt(dp(-8.))
                     .text_color(theme.muted_foreground)
                     .child(size_label(size))
             }))
@@ -605,7 +606,7 @@ pub fn loading(theme: &Theme) -> Div {
         .min_h_0()
         .items_center()
         .justify_center()
-        .child(icon("loader-circle", px(24.), theme.muted_foreground))
+        .child(icon("loader-circle", dp(24.), theme.muted_foreground))
 }
 
 /// The message of `FileSurfaceFailure`.
@@ -621,7 +622,7 @@ fn failure_text(message: String, theme: &Theme) -> Div {
         .px_6()
         .text_center()
         .text_xs()
-        .line_height(px(19.5))
+        .line_height(dp(19.5))
         .child(div().text_color(theme.destructive).child(message))
 }
 
@@ -639,16 +640,16 @@ fn no_preview(detail: String, theme: &Theme) -> Div {
         .child(
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(t("No preview for this file")),
         )
         .child(
             div()
-                .max_w(px(384.))
+                .max_w(dp(384.))
                 .text_xs()
-                .line_height(px(19.5))
+                .line_height(dp(19.5))
                 .text_color(theme.muted_foreground)
                 .child(detail),
         )
@@ -675,12 +676,12 @@ fn notice(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .flex_none()
         .px_3()
-        .py(px(6.))
+        .py(dp(6.))
         .border_b_1()
         .border_color(theme.warning.opacity(0.2))
         .bg(theme.warning.opacity(surface))
-        .text_size(px(11.))
-        .line_height(px(16.))
+        .text_size(dp(11.))
+        .line_height(dp(16.))
         .text_color(theme.warning_foreground)
         .child(text.into())
 }
@@ -708,11 +709,11 @@ fn scroll_key(event: &KeyDownEvent, handle: &ScrollHandle) -> bool {
         return false;
     }
     let (max, page) = (handle.max_offset().y, handle.bounds().size.height);
-    let page = (page * 0.875).max(page - px(40.));
+    let page = (page * 0.875).max(page - dp(40.));
     let at = -handle.offset().y;
     let next = match event.keystroke.key.as_str() {
-        "down" => at + px(40.),
-        "up" => at - px(40.),
+        "down" => at + dp(40.),
+        "up" => at - dp(40.),
         "pagedown" => at + page,
         "pageup" => at - page,
         "space" if modifiers.shift => at - page,
@@ -732,10 +733,10 @@ fn scroll_list(event: &KeyDownEvent, list: &ListState) -> bool {
         return false;
     }
     let page = list.viewport_bounds().size.height;
-    let page = (page * 0.875).max(page - px(40.));
+    let page = (page * 0.875).max(page - dp(40.));
     let by = match event.keystroke.key.as_str() {
-        "down" => px(40.),
-        "up" => px(-40.),
+        "down" => dp(40.),
+        "up" => dp(-40.),
         "pagedown" => page,
         "pageup" => -page,
         "space" if modifiers.shift => -page,
@@ -776,12 +777,12 @@ fn pager<V: 'static>(
         .flex_none()
         .items_center()
         .gap_2()
-        .h(px(40.))
+        .h(dp(40.))
         .px_3()
         .border_b_1()
         .border_color(border(theme))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .child(button("pager-back", "chevron-left", back, can_go_back, -1))
         .child(middle)
         .child(button("pager-next", "chevron-right", next, can_go_on, 1))
@@ -805,10 +806,10 @@ fn picker<V: 'static>(
     let shown = rows.is_some();
     let trigger = select_trigger(id, None, name, 0., theme)
         .w_full()
-        .min_w(px(144.))
-        .h(px(24.))
+        .min_w(dp(144.))
+        .h(dp(24.))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         // A press on the trigger closes the open list before its click arrives.
         .on_mouse_down(MouseButton::Left, move |_, _, _| SHOWN.set(shown))
         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
@@ -841,7 +842,7 @@ fn picker<V: 'static>(
                         .starts_at(at)
                         .w_full()
                         .on_mouse_down_out(cx.listener(move |this, _, _, cx| open(this, false, cx)))
-                        .max_h(px(320.))
+                        .max_h(dp(320.))
                         .overflow_y_scroll()
                         .children(rows),
                 ),
@@ -914,10 +915,10 @@ pub fn find_field(input: &Entity<InputState>, theme: &Theme) -> Div {
         .flex()
         .items_center()
         .gap_1()
-        .h(px(36.))
-        .pl(px(10.))
-        .pr(px(6.))
-        .rounded(RADIUS)
+        .h(dp(36.))
+        .pl(dp(10.))
+        .pr(dp(6.))
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(theme.popover)

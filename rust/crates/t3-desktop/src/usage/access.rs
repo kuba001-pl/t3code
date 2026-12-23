@@ -12,6 +12,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 use super::UsageView;
 use crate::dialog::{self, Dismissed};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::{Machine, Session};
 use crate::settings::pages::providers::driver_label;
 use crate::settings::widgets;
@@ -210,7 +211,7 @@ impl Question {
                     div()
                         .px_1()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
                         .child(label)
@@ -237,21 +238,21 @@ impl Question {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .px(px(14.))
+                        .px(dp(14.))
                         .py_3()
-                        .child(crate::ui::driver_icon(&prompt.driver, px(20.), &theme))
+                        .child(crate::ui::driver_icon(&prompt.driver, dp(20.), &theme))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(2.))
+                                .gap(dp(2.))
                                 .child(super::heading(label))
                                 .child(
                                     div()
                                         .text_xs()
-                                        .line_height(px(16.))
+                                        .line_height(dp(16.))
                                         .text_color(theme.muted_foreground)
                                         .child(reads(&prompt.driver)),
                                 ),
@@ -325,7 +326,7 @@ impl Render for Question {
             .justify_center()
             .mx_auto()
             .w_full()
-            .max_w(px(384.))
+            .max_w(dp(384.))
             .min_h(px(height.min(544.)))
             .gap_5()
             .child(
@@ -336,14 +337,14 @@ impl Render for Question {
                     .child(
                         div()
                             .text_xl()
-                            .line_height(px(27.5))
+                            .line_height(dp(27.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(t(TITLE)),
                     )
                     .child(
                         div()
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .text_color(theme.muted_foreground)
                             .child(t(INTRO)),
                     ),

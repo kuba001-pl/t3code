@@ -4,12 +4,13 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    StatefulInteractiveElement, Styled, Window, deferred, div,
 };
 use serde_json::{Value, json};
 
 use super::{Choice, choices};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -476,7 +477,7 @@ fn snooze_presets(
                 }
             },
         );
-        let mut line = div().flex().items_center().gap_2().h(px(28.)).child(when);
+        let mut line = div().flex().items_center().gap_2().h(dp(28.)).child(when);
         match preset {
             Preset::After(minutes) => {
                 let (amount, unit) = split(*minutes);
@@ -518,20 +519,20 @@ fn snooze_presets(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .w(px(34.))
+                        .w(dp(34.))
                         .h_full()
                         .when(disabled, |button| button.opacity(0.64))
                         .when(!disabled, Styled::cursor_pointer)
-                        .child(icon(name, px(16.), theme.foreground))
+                        .child(icon(name, dp(16.), theme.foreground))
                 };
                 line = line
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .w(px(128.))
-                            .h(px(28.))
-                            .rounded(px(8.))
+                            .w(dp(128.))
+                            .h(dp(28.))
+                            .rounded(dp(8.))
                             .border_1()
                             .border_color(theme.input)
                             .bg(widgets::field_bg(theme))
@@ -607,14 +608,14 @@ fn snooze_presets(
                     .child(
                         div()
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_color(theme.muted_foreground)
                             .child("at"),
                     )
                     .child(div().relative().child(time_field).child(
-                        div().absolute().right(px(10.)).top(px(7.)).child(icon(
+                        div().absolute().right(dp(10.)).top(dp(7.)).child(icon(
                             "clock",
-                            px(14.),
+                            dp(14.),
                             theme.foreground,
                         )),
                     ));
@@ -635,7 +636,7 @@ fn snooze_presets(
                     .flex()
                     .items_baseline()
                     .text_xs()
-                    .line_height(px(15.))
+                    .line_height(dp(15.))
                     .child(div().text_color(theme.foreground).child(preview.label))
                     .child(
                         div()
@@ -652,7 +653,7 @@ fn snooze_presets(
                     28.,
                     theme,
                 )
-                .child(icon("x", px(16.), theme.muted_foreground))
+                .child(icon("x", dp(16.), theme.muted_foreground))
                 .tip(t("Remove"))
                 .on_click(cx.listener(move |this, _, _, cx| remove(this, cx))),
             );
@@ -678,14 +679,14 @@ fn snooze_presets(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .pt_3()
                 .pb_3()
                 .children(rows)
                 .child(
                     div()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(tr!("Menu now: {options}", options = menu.join(" · "))),
                 )
@@ -694,17 +695,17 @@ fn snooze_presets(
                         .id("snooze-add")
                         .flex()
                         .items_center()
-                        .gap(px(6.))
-                        .w(px(108.))
-                        .h(px(28.))
-                        .px(px(6.))
-                        .rounded(px(6.))
+                        .gap(dp(6.))
+                        .w(dp(108.))
+                        .h(dp(28.))
+                        .px(dp(6.))
+                        .rounded(dp(6.))
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover).text_color(foreground))
-                        .child(icon("plus", px(16.), theme.muted_foreground))
+                        .child(icon("plus", dp(16.), theme.muted_foreground))
                         .child(t("Add option"))
                         .on_click(cx.listener(move |this, _, _, cx| add(this, cx))),
                 ),
@@ -744,7 +745,7 @@ impl SettingsView {
                     crate::ui::provider_icon(
                         provider.instance_id.as_ref(),
                         session,
-                        px(16.),
+                        dp(16.),
                         theme,
                     ),
                 ));
@@ -797,18 +798,18 @@ impl SettingsView {
                 crate::ui::provider_icon(
                     value["instanceId"].as_str().unwrap_or_default(),
                     session,
-                    px(16.),
+                    dp(16.),
                     theme,
                 )
             }
         });
         let trigger = widgets::field(theme, None)
             .id(menu_id.clone())
-            .gap(px(6.))
-            .px(px(8.))
+            .gap(dp(6.))
+            .px(dp(8.))
             .cursor_pointer()
             .children(lead)
-            .child(div().line_height(px(22.)).child(label))
+            .child(div().line_height(dp(22.)).child(label))
             .on_click(cx.listener({
                 let menu_id = menu_id.clone();
                 move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
@@ -849,11 +850,11 @@ impl SettingsView {
         }
         let popup = open.then(|| {
             deferred(
-                div().absolute().top(px(32.)).right_0().child(
+                div().absolute().top(dp(32.)).right_0().child(
                     crate::menu::surface(theme)
                         .id(SharedString::from(format!("{id}-model-popup")))
-                        .min_w(px(224.))
-                        .max_h(px(320.))
+                        .min_w(dp(224.))
+                        .max_h(dp(320.))
                         .overflow_y_scroll()
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                         .children(rows),
@@ -903,12 +904,12 @@ fn letter_badge(label: &str, theme: &Theme) -> impl IntoElement {
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(16.))
-        .rounded(px(6.))
+        .size(dp(16.))
+        .rounded(dp(6.))
         .border_1()
         .border_color(theme.border)
         .bg(theme.card)
-        .text_size(px(8.))
+        .text_size(dp(8.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.foreground)
         .child(

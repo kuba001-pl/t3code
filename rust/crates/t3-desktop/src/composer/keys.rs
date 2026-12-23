@@ -1,13 +1,14 @@
 //! The composer's shortcuts (`composerShortcuts.ts`), earlier prompts on the arrow keys
 //! (`composerPromptHistory.ts`), and typing that starts outside it (`composerFocusRedirect.ts`).
 
-use gpui_kit::{Context, KeyDownEvent, Window, px};
+use gpui_kit::{Context, KeyDownEvent, Window};
 use t3_client::store::ThreadDetail;
 use t3_client::t3_protocol::common::Actor;
 use t3_client::t3_protocol::thread::TurnItemBody;
 
 use super::Composer;
 use crate::attachments::BOOTSTRAP_PROMPT;
+use crate::prefs::dp;
 use crate::session::Selection;
 
 /// `modelPicker.toggle`, `composer.branch` and the like.
@@ -151,7 +152,7 @@ impl Composer {
         let part = if first { before } else { after };
         part.is_empty()
             || !part.contains('\n')
-                && f32::from(crate::ui::text_width(part, px(14.), window)) < self.width - 48.
+                && f32::from(crate::ui::text_width(part, dp(14.), window)) < self.width - 48.
     }
 
     /// Runs one of [`COMMANDS`] that the composer itself answers; false when it is the strip's.

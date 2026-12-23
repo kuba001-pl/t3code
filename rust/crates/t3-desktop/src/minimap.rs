@@ -14,8 +14,9 @@ use gpui_kit::{
 use t3_client::t3_protocol::thread::TurnItemBody;
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::ThreadModel;
-use crate::theme::{RADIUS_XL, Theme};
+use crate::theme::{Theme, radius_xl};
 use crate::timeline::Row;
 use crate::ui::{Tipped, icon, theme};
 
@@ -48,20 +49,20 @@ pub fn scroll_to_end(model: &Entity<ThreadModel>, theme: &Theme, cx: &App) -> Op
     Some(
         div()
             .absolute()
-            .bottom(px(12.))
+            .bottom(dp(12.))
             .left_0()
             .right_0()
             .flex()
             .justify_center()
-            .py(px(6.))
+            .py(dp(6.))
             .child(
                 div()
                     .id("scroll-to-end")
                     .flex()
                     .items_center()
                     .gap_1()
-                    .h(px(24.))
-                    .px(px(7.))
+                    .h(dp(24.))
+                    .px(dp(7.))
                     .rounded_full()
                     .border_1()
                     .border_color(theme.border.opacity(0.6))
@@ -79,7 +80,7 @@ pub fn scroll_to_end(model: &Entity<ThreadModel>, theme: &Theme, cx: &App) -> Op
                         list.set_follow_mode(gpui_kit::FollowMode::Tail);
                         window.refresh();
                     })
-                    .child(icon("chevron-down", px(14.), theme.muted_foreground))
+                    .child(icon("chevron-down", dp(14.), theme.muted_foreground))
                     .child(t("Scroll to end"))
                     .when(queued > 0, |pill| {
                         pill.child(
@@ -196,11 +197,11 @@ impl Minimap {
             .map(|text| plain(text));
         Some(
             crate::ui::popup(theme)
-                .rounded(RADIUS_XL)
-                .w(px(320.))
+                .rounded(radius_xl())
+                .w(dp(320.))
                 .p_3()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .child(
                     div()
                         .truncate()
@@ -239,18 +240,18 @@ impl Minimap {
         div()
             .id(id)
             .absolute()
-            .left(px(-6.))
+            .left(dp(-6.))
             .flex()
-            .size(px(20.))
+            .size(dp(20.))
             .items_center()
             .justify_center()
-            .rounded(px(6.))
+            .rounded(dp(6.))
             .opacity(0.)
             .hover(move |style| style.opacity(1.).bg(hover))
             .tip(label)
             .child(icon(
                 glyph,
-                px(16.),
+                dp(16.),
                 theme
                     .foreground
                     .opacity(if target.is_some() { 0.9 } else { 0.58 }),
@@ -294,7 +295,7 @@ impl Render for Minimap {
             .top_0()
             .bottom_0()
             .left_0()
-            .w(px(72.))
+            .w(dp(72.))
             .child(probe);
         let column = self.height.get();
         if rows.len() < MIN_ITEMS || column <= 0. {
@@ -343,7 +344,7 @@ impl Render for Minimap {
                     let top = height * mark as f32 / (marks - 1) as f32 - 1.;
                     let mark = Bounds::new(
                         bounds.origin + point(px(0.), px(top)),
-                        size(px(24. * scale), px(2.)),
+                        size(dp(24. * scale), dp(2.)),
                     );
                     let color = base.opacity(if distance == Some(0) { 0.6 } else { 0.25 });
                     window.paint_quad(fill(mark, color).corner_radii(px(1.)));
@@ -372,8 +373,8 @@ impl Render for Minimap {
         let hit = div()
             .id("timeline-minimap")
             .absolute()
-            .top(px(-4.))
-            .bottom(px(-4.))
+            .top(dp(-4.))
+            .bottom(dp(-4.))
             .left_0()
             .w_full()
             .cursor_pointer()
@@ -432,9 +433,9 @@ impl Render for Minimap {
             Some(
                 div()
                     .absolute()
-                    .left(px(32.))
+                    .left(dp(32.))
                     .top(px(at - 100.))
-                    .h(px(200.))
+                    .h(dp(200.))
                     .flex()
                     .items_center()
                     .child(card),
@@ -449,12 +450,12 @@ impl Render for Minimap {
         .child(
             div()
                 .absolute()
-                .left(px(32.))
+                .left(dp(32.))
                 .top(px(top))
                 .w(px(width))
                 .h(px(height))
-                .child(self.step_button(true, previous, &theme, cx).top(px(-26.)))
-                .child(hit.child(strip.top(px(4.))))
+                .child(self.step_button(true, previous, &theme, cx).top(dp(-26.)))
+                .child(hit.child(strip.top(dp(4.))))
                 .children(preview)
                 .child(
                     self.step_button(false, next, &theme, cx)

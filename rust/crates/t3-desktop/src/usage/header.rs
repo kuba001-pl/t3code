@@ -17,6 +17,7 @@ use super::{
 use crate::i18n::t;
 use crate::keybindings;
 use crate::menu;
+use crate::prefs::dp;
 use crate::settings::widgets::{fade, shadow_xs};
 use crate::theme::Theme;
 use crate::ui::{Tipped as _, icon};
@@ -40,10 +41,10 @@ pub(super) fn segmented(items: Vec<Segment>, theme: &Theme) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(2.))
-        .h(px(28.))
-        .p(px(2.))
-        .rounded(px(8.))
+        .gap(dp(2.))
+        .h(dp(28.))
+        .p(dp(2.))
+        .rounded(dp(8.))
         .bg(fade(theme.input, 0.4))
         .children(
             items
@@ -53,11 +54,11 @@ pub(super) fn segmented(items: Vec<Segment>, theme: &Theme) -> Div {
                         .id(id)
                         .flex()
                         .items_center()
-                        .h(px(24.))
-                        .px(px(10.))
-                        .rounded(px(6.))
+                        .h(dp(24.))
+                        .px(dp(10.))
+                        .rounded(dp(6.))
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if pressed {
                             theme.foreground
@@ -99,8 +100,8 @@ fn icon_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(28.))
-        .rounded(px(8.))
+        .size(dp(28.))
+        .rounded(dp(8.))
         .cursor_pointer()
         .tab_index(0)
         .focus_visible(move |style| style.shadow(vec![ring]))
@@ -172,13 +173,13 @@ impl UsageView {
             .flex_none()
             .items_center()
             .gap_1()
-            .h(px(48.))
-            .pl(px(20.))
-            .pr(px(8.))
+            .h(dp(48.))
+            .pl(dp(20.))
+            .pr(dp(8.))
             .border_b_1()
             .border_color(theme.border)
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .child(
                 div()
                     .flex()
@@ -297,14 +298,14 @@ impl UsageView {
             .id(id)
             .flex()
             .items_center()
-            .h(px(28.))
+            .h(dp(28.))
             .gap_1()
-            .px(px(10.))
-            .rounded(px(8.))
+            .px(dp(10.))
+            .rounded(dp(8.))
             .text_color(theme.secondary_label)
             .hover(move |style| style.bg(hover).text_color(ink))
             .child(current.unwrap_or_default())
-            .child(icon("chevron-down", px(14.), fade(theme.icon_muted, 0.7)));
+            .child(icon("chevron-down", dp(14.), fade(theme.icon_muted, 0.7)));
         let popup = rows.map(|rows| self.list(id, rows, true, theme, cx));
         self.opens(trigger, filter, cx).children(popup)
     }
@@ -349,7 +350,7 @@ impl UsageView {
         deferred(
             div()
                 .absolute()
-                .top(px(if end { 32. } else { 24. }))
+                .top(dp(if end { 32. } else { 24. }))
                 .map(|place| if end { place.right_0() } else { place.left_0() })
                 .child(
                     menu::surface(theme)
@@ -388,17 +389,17 @@ impl UsageView {
             .flex()
             .min_w_0()
             .items_center()
-            .gap(px(2.))
+            .gap(dp(2.))
             .text_color(theme.foreground)
             .font_weight(FontWeight::MEDIUM)
             .hover(Styled::underline)
-            .focus_visible(move |style| style.rounded(px(2.)).shadow(vec![ring]))
+            .focus_visible(move |style| style.rounded(dp(2.)).shadow(vec![ring]))
             .child(div().min_w_0().truncate().child(label))
             .child(if issue {
-                icon("circle-alert", px(14.), theme.warning_foreground)
+                icon("circle-alert", dp(14.), theme.warning_foreground)
             } else {
                 let rest = fade(ink, if open { 1. } else { 0.6 });
-                icon("chevron-down", px(14.), rest)
+                icon("chevron-down", dp(14.), rest)
                     .group_hover(id, move |style| style.text_color(ink))
             });
         let popup = rows.map(|rows| self.list(id, rows, false, theme, cx));
@@ -597,9 +598,9 @@ impl UsageView {
         let note = || {
             div()
                 .p_2()
-                .max_w(px(384.))
+                .max_w(dp(384.))
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
         };
         let answered =

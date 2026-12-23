@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::{choices, font_previews};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{ConfirmAction, SettingsEvent, SettingsView, page_section, store, title};
 use crate::theme::{Appearance, AppearanceMode, Theme};
@@ -32,7 +33,7 @@ fn details_items(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
             cx.notify();
         });
         gpui_kit::deferred(
-            div().absolute().top(px(36.)).right_0().child(
+            div().absolute().top(dp(36.)).right_0().child(
                 crate::menu::surface(theme)
                     .id("thread-details-items-popup")
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
@@ -46,9 +47,9 @@ fn details_items(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
         .flex_none()
         .child(
             widgets::outline_button("thread-details-menu", None, count, false, theme)
-                .w(px(160.))
+                .w(dp(160.))
                 .justify_between()
-                .child(crate::ui::icon("chevron-down", px(16.), theme.foreground))
+                .child(crate::ui::icon("chevron-down", dp(16.), theme.foreground))
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(id.clone(), cx))),
         )
         .children(popup)
@@ -178,15 +179,15 @@ fn mode_card(
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(122.))
+                    .left(dp(122.))
                     .right_0()
                     .overflow_hidden()
                     .child(
                         div()
                             .absolute()
-                            .left(px(-122.))
-                            .w(px(245.))
-                            .h(px(138.))
+                            .left(dp(-122.))
+                            .w(dp(245.))
+                            .h(dp(138.))
                             .child(dark()),
                     ),
             ),
@@ -204,15 +205,15 @@ fn mode_card(
         .flex()
         .flex_col()
         .flex_1()
-        .h(px(180.))
-        .p(px(9.))
-        .gap(px(6.))
-        .rounded(px(12.))
+        .h(dp(180.))
+        .p(dp(9.))
+        .gap(dp(6.))
+        .rounded(dp(12.))
         .border_1()
         .cursor_pointer()
         .when(selected, |card| {
             card.border_2()
-                .p(px(8.))
+                .p(dp(8.))
                 .border_color(theme.ring)
                 .bg(theme.foreground.opacity(0.012))
         })
@@ -227,8 +228,8 @@ fn mode_card(
         .child(
             div()
                 .w_full()
-                .h(px(140.))
-                .rounded(px(8.))
+                .h(dp(140.))
+                .rounded(dp(8.))
                 .border_1()
                 .border_color(widgets::fade(theme.border, 0.6))
                 .overflow_hidden()
@@ -239,7 +240,7 @@ fn mode_card(
                 .w_full()
                 .text_center()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if selected {
                     theme.foreground
@@ -453,11 +454,11 @@ pub(super) fn card_actions(
             .flex()
             .items_center()
             .justify_center()
-            .size(px(24.))
-            .rounded(px(6.))
+            .size(dp(24.))
+            .rounded(dp(6.))
             .hover(move |style| style.bg(hover))
             .tip(label)
-            .child(crate::ui::icon(glyph, px(14.), ink))
+            .child(crate::ui::icon(glyph, dp(14.), ink))
     };
     let duplicate = Session {
         editing: None,
@@ -559,7 +560,7 @@ fn theme_card(
             div()
                 .id(SharedString::from(format!("theme-orb-{slug}-{key}")))
                 .relative()
-                .size(px(68.))
+                .size(dp(68.))
                 .flex_none()
                 .cursor_pointer()
                 .tip(if dark {
@@ -574,9 +575,9 @@ fn theme_card(
                 .child(
                     div()
                         .absolute()
-                        .left(px(5.))
-                        .top(px(5.))
-                        .size(px(57.))
+                        .left(dp(5.))
+                        .top(dp(5.))
+                        .size(dp(57.))
                         .rounded_full()
                         .border_2()
                         .border_color(theme.background)
@@ -589,7 +590,7 @@ fn theme_card(
                             .absolute()
                             .left(px(1.))
                             .top(px(1.))
-                            .size(px(65.))
+                            .size(dp(65.))
                             .rounded_full()
                             .border_2()
                             .border_color(theme.ring),
@@ -597,9 +598,9 @@ fn theme_card(
                     .child(
                         div()
                             .absolute()
-                            .right(px(2.))
-                            .bottom(px(2.))
-                            .size(px(20.))
+                            .right(dp(2.))
+                            .bottom(dp(2.))
+                            .size(dp(20.))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -607,7 +608,7 @@ fn theme_card(
                             .border_1()
                             .border_color(widgets::fade(theme.border, 0.7))
                             .bg(theme.background)
-                            .child(crate::ui::icon(icon_name, px(12.), theme.foreground)),
+                            .child(crate::ui::icon(icon_name, dp(12.), theme.foreground)),
                     )
                 })
         })
@@ -620,8 +621,8 @@ fn theme_card(
         .flex_col()
         .flex_1()
         .min_w_0()
-        .h(px(126.))
-        .rounded(px(12.))
+        .h(dp(126.))
+        .rounded(dp(12.))
         .border_1()
         .border_color(widgets::fade(theme.border, 0.7))
         .bg(theme.card.opacity(0.6))
@@ -631,8 +632,8 @@ fn theme_card(
             div()
                 .flex()
                 .justify_center()
-                .gap(px(10.))
-                .pt(px(12.))
+                .gap(dp(10.))
+                .pt(dp(12.))
                 .children(orbs),
         )
         .child(
@@ -641,15 +642,15 @@ fn theme_card(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .pl(px(12.))
-                .pr(px(7.))
-                .pt(px(7.))
+                .pl(dp(12.))
+                .pr(dp(7.))
+                .pt(dp(7.))
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(card.label),
@@ -710,7 +711,7 @@ fn panel_preview(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
     let line = theme.muted_foreground;
     let bar = |width: f32, opacity: f32| {
         div()
-            .h(px(2.))
+            .h(dp(2.))
             .w(gpui_kit::relative(width))
             .rounded_full()
             .bg(line.opacity(opacity))
@@ -718,10 +719,10 @@ fn panel_preview(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
     div()
         .id("panel-animations-preview")
         .flex()
-        .w(px(112.))
-        .h(px(40.))
+        .w(dp(112.))
+        .h(dp(40.))
         .p_1()
-        .rounded(px(8.))
+        .rounded(dp(8.))
         .border_1()
         .border_color(theme.border)
         .bg(theme.background)
@@ -738,8 +739,8 @@ fn panel_preview(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
             div()
                 .h_full()
                 .flex_none()
-                .w(px(if open { 16. } else { 0. }))
-                .rounded(px(6.))
+                .w(dp(if open { 16. } else { 0. }))
+                .rounded(dp(6.))
                 .bg(theme.sidebar),
         )
         .child(
@@ -766,7 +767,7 @@ fn panel_preview(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
                             .flex()
                             .flex_none()
                             .items_center()
-                            .h(px(8.))
+                            .h(dp(8.))
                             .px_2()
                             .border_t_1()
                             .border_color(widgets::fade(theme.border, 0.7))
@@ -785,8 +786,8 @@ fn panel_preview(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
             div()
                 .h_full()
                 .flex_none()
-                .w(px(if open { 20. } else { 0. }))
-                .rounded(px(6.))
+                .w(dp(if open { 20. } else { 0. }))
+                .rounded(dp(6.))
                 .bg(theme.muted),
         )
         .into_any_element()
@@ -844,19 +845,19 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap_3()
-            .w(px(208.))
+            .w(dp(208.))
             .child(
                 div()
                     .flex_none()
                     .min_w(px(output_width))
                     .px_2()
                     .py_1()
-                    .rounded(px(6.))
+                    .rounded(dp(6.))
                     .bg(theme.muted)
                     .text_center()
                     .font_family(crate::prefs::mono_font())
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .child(text),
@@ -888,7 +889,7 @@ pub fn render(
     let heading = |text: &'static str| {
         div()
             .text_base()
-            .line_height(px(24.))
+            .line_height(dp(24.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.foreground)
             .child(text)
@@ -898,7 +899,7 @@ pub fn render(
         .flex()
         .flex_col()
         .gap_3()
-        .child(heading(t("Color scheme")).min_h(px(28.)).px_4())
+        .child(heading(t("Color scheme")).min_h(dp(28.)).px_4())
         .child(modes)
         .child(
             div()
@@ -1125,7 +1126,7 @@ pub fn render(
             .description(t("Choose what sidebar thread cards show, and where."))
             .control(
                 widgets::outline_button("sidebar-row-layout", None, t("Customize"), false, theme)
-                    .w(px(160.))
+                    .w(dp(160.))
                     .opacity(0.64),
             )
             .render(theme),

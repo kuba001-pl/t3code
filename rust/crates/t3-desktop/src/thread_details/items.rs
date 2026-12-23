@@ -12,8 +12,9 @@ use serde_json::{Map, Value, json};
 use super::ThreadDetails;
 use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::settings::store;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::{icon, theme};
 
 /// `THREAD_DETAILS_ITEMS` this client has: the id settings keep, and its label.
@@ -290,19 +291,19 @@ impl Render for Dragged {
             .font_family(crate::prefs::ui_font())
             .flex()
             .items_center()
-            .h(px(32.))
-            .gap(px(10.))
-            .px(px(10.))
-            .rounded(RADIUS)
+            .h(dp(32.))
+            .gap(dp(10.))
+            .px(dp(10.))
+            .rounded(radius())
             .border_1()
             .border_color(theme.border.opacity(0.65))
             .bg(theme.popover)
             .shadow_md()
             .map(crate::ui::css_blur)
-            .text_size(px(13.))
+            .text_size(dp(13.))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(theme.foreground.opacity(0.8))
-            .child(icon("grip-vertical", px(12.), theme.muted_foreground))
+            .child(icon("grip-vertical", dp(12.), theme.muted_foreground))
             .child(self.0.label())
     }
 }
@@ -337,17 +338,17 @@ impl ThreadDetails {
                 div()
                     .id("grip")
                     .absolute()
-                    .left(px(-8.))
+                    .left(dp(-8.))
                     .top_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(10.))
+                    .w(dp(10.))
                     .h(px(block.grip_height()))
                     .cursor_grab()
                     .opacity(0.)
                     .group_hover(group, |style| style.opacity(1.))
-                    .child(icon("grip-vertical", px(12.), ink))
+                    .child(icon("grip-vertical", dp(12.), ink))
                     .on_drag(DragBlock(block), move |dragged, _, _, cx| {
                         let block = dragged.0;
                         let _ = this.update(cx, |this, cx| {
@@ -364,7 +365,7 @@ impl ThreadDetails {
                     .absolute()
                     .left_2()
                     .right_2()
-                    .h(px(2.))
+                    .h(dp(2.))
                     .rounded_full()
                     .map(|rule| {
                         if below {
@@ -435,11 +436,11 @@ impl ThreadDetails {
         deferred(
             gpui_kit::anchored()
                 .position(at)
-                .offset(gpui_kit::point(px(0.), px(4.)))
+                .offset(gpui_kit::point(px(0.), dp(4.)))
                 .child(
                     menu::surface(theme)
                         .id("details-pointer-menu")
-                        .min_w(px(128.))
+                        .min_w(dp(128.))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menu(cx)))
                         .child(rows),
                 ),

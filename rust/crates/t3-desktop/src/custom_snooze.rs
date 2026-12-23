@@ -14,8 +14,9 @@ use gpui_kit::{
 use t3_client::t3_protocol::common::ThreadId;
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
-use crate::theme::{RADIUS, RADIUS_2XL, Theme};
+use crate::theme::{Theme, radius, radius_2xl};
 use crate::time;
 use crate::ui::{icon, theme};
 
@@ -202,7 +203,7 @@ impl CustomSnooze {
     fn label(text: &'static str, theme: &Theme) -> gpui_kit::Div {
         div()
             .text_sm()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.foreground)
             .child(text)
@@ -214,8 +215,8 @@ impl CustomSnooze {
             .flex()
             .items_center()
             .w_full()
-            .h(px(32.))
-            .rounded(RADIUS)
+            .h(dp(32.))
+            .rounded(radius())
             .border_1()
             .border_color(if focused { theme.ring } else { theme.input })
             .bg(field_bg(theme))
@@ -224,7 +225,7 @@ impl CustomSnooze {
                     color: theme.ring.opacity(0.24),
                     offset: point(px(0.), px(0.)),
                     blur_radius: px(0.),
-                    spread_radius: px(4.),
+                    spread_radius: dp(4.),
                     inset: true,
                 }]
             } else {
@@ -245,11 +246,11 @@ impl CustomSnooze {
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .h(px(24.))
-                .px(px(10.))
-                .rounded(px(6.))
+                .h(dp(24.))
+                .px(dp(10.))
+                .rounded(dp(6.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .when(active, |toggle| {
@@ -277,9 +278,9 @@ impl CustomSnooze {
         };
         div()
             .flex()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded(RADIUS)
+            .gap(dp(2.))
+            .p(dp(2.))
+            .rounded(radius())
             .bg(fade(theme.input, 0.4))
             .child(toggle(Mode::Date, t("Date and time"), cx))
             .child(toggle(Mode::Duration, t("Duration"), cx))
@@ -303,21 +304,21 @@ impl CustomSnooze {
             .items_center()
             .justify_between()
             .w_full()
-            .h(px(32.))
-            .px(px(11.))
-            .rounded(RADIUS)
+            .h(dp(32.))
+            .px(dp(11.))
+            .rounded(radius())
             .border_1()
             .border_color(theme.input)
             .bg(field_bg(theme))
             .shadow(shadow_xs(theme))
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.foreground)
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
             .child(date_label(self.date))
-            .child(icon("calendar", px(16.), theme.muted_foreground))
+            .child(icon("calendar", dp(16.), theme.muted_foreground))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.calendar_open = !this.calendar_open;
                 this.month = (this.date.0, this.date.1);
@@ -355,19 +356,19 @@ impl CustomSnooze {
                     ))
                     .child(
                         Self::frame(theme, time_focused)
-                            .pl(px(12.))
-                            .pr(px(15.))
+                            .pl(dp(12.))
+                            .pr(dp(15.))
                             .gap_2()
                             .child(
                                 div().flex_1().min_w_0().child(
                                     Input::new(&self.time)
                                         .appearance(false)
                                         .px_0()
-                                        .h(px(26.))
+                                        .h(dp(26.))
                                         .text_sm(),
                                 ),
                             )
-                            .child(icon("clock", px(14.), theme.foreground)),
+                            .child(icon("clock", dp(14.), theme.foreground)),
                     ),
             )
             .into_any_element()
@@ -398,11 +399,11 @@ impl CustomSnooze {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(36.))
-                .rounded(RADIUS)
+                .size(dp(36.))
+                .rounded(radius())
                 .cursor_pointer()
                 .hover(move |style| style.bg(accent))
-                .child(icon(name, px(16.), theme.foreground.opacity(0.8)))
+                .child(icon(name, dp(16.), theme.foreground.opacity(0.8)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let index = this.month.0 * 12 + this.month.1 - 1 + delta;
                     this.month = (index.div_euclid(12), index.rem_euclid(12) + 1);
@@ -417,9 +418,9 @@ impl CustomSnooze {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(36.))
+                .size(dp(36.))
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(muted)
                 .child(crate::i18n::calendar_weekday(weekday))
@@ -453,10 +454,10 @@ impl CustomSnooze {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(36.))
-                        .rounded(RADIUS)
+                        .size(dp(36.))
+                        .rounded(radius())
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(color)
                         .when(disabled, Styled::line_through)
                         .when(is_selected, |day| day.bg(theme.primary))
@@ -468,9 +469,9 @@ impl CustomSnooze {
                             day.child(
                                 div()
                                     .absolute()
-                                    .bottom(px(4.))
-                                    .left(px(16.5))
-                                    .size(px(3.))
+                                    .bottom(dp(4.))
+                                    .left(dp(16.5))
+                                    .size(dp(3.))
                                     .rounded_full()
                                     .bg(dot),
                             )
@@ -488,10 +489,10 @@ impl CustomSnooze {
             }))
         });
         deferred(
-            div().absolute().top(px(36.)).left_0().child(
+            div().absolute().top(dp(36.)).left_0().child(
                 crate::ui::popup(theme)
                     .id("custom-snooze-calendar")
-                    .rounded(px(12.))
+                    .rounded(dp(12.))
                     .p_2()
                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
@@ -506,13 +507,13 @@ impl CustomSnooze {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .h(px(36.))
+                            .h(dp(36.))
                             .mb_1()
                             .child(prev)
                             .child(
                                 div()
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
                                     .child(crate::i18n::month_caption(year, month)),
@@ -547,11 +548,11 @@ impl CustomSnooze {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .w(px(38.))
+                .w(dp(38.))
                 .h_full()
                 .cursor_pointer()
                 .hover(move |style| style.bg(accent))
-                .child(icon(name, px(16.), theme.foreground))
+                .child(icon(name, dp(16.), theme.foreground))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.step_amount(delta, window, cx);
                 }))
@@ -569,12 +570,12 @@ impl CustomSnooze {
             deferred(
                 div()
                     .absolute()
-                    .top(px(-3. - 28. * chosen))
+                    .top(dp(-3. - 28. * chosen))
                     .left(px(-1.))
                     .child(
                         crate::ui::popup(theme)
                             .id("custom-snooze-units")
-                            .w(px(223.))
+                            .w(dp(223.))
                             .p_1()
                             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
@@ -589,11 +590,11 @@ impl CustomSnooze {
                                     .id(SharedString::from(format!("snooze-unit-{label}")))
                                     .flex()
                                     .items_center()
-                                    .h(px(28.))
+                                    .h(dp(28.))
                                     .px_2()
-                                    .rounded(px(4.))
+                                    .rounded(dp(4.))
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .text_color(theme.foreground)
                                     .cursor_pointer()
                                     .when(unit == self.unit, |item| item.bg(accent))
@@ -630,7 +631,7 @@ impl CustomSnooze {
                                     Input::new(&self.amount)
                                         .appearance(false)
                                         .px_0()
-                                        .h(px(26.))
+                                        .h(dp(26.))
                                         .text_sm()
                                         .text_center(),
                                 ),
@@ -654,14 +655,14 @@ impl CustomSnooze {
                                     .id("custom-snooze-unit")
                                     .justify_between()
                                     .gap_2()
-                                    .pl(px(11.))
-                                    .pr(px(11.))
-                                    .line_height(px(20.))
+                                    .pl(dp(11.))
+                                    .pr(dp(11.))
+                                    .line_height(dp(20.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .cursor_pointer()
                                     .hover(move |style| style.bg(select_hover))
                                     .child(unit_label)
-                                    .child(icon("chevron-down", px(14.), theme.muted_foreground))
+                                    .child(icon("chevron-down", dp(14.), theme.muted_foreground))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.unit_open = !this.unit_open;
                                         cx.notify();
@@ -690,12 +691,12 @@ impl CustomSnooze {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .h(px(32.))
-                .px(px(11.))
-                .rounded(RADIUS)
+                .h(dp(32.))
+                .px(dp(11.))
+                .rounded(radius())
                 .border_1()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
         };
@@ -708,14 +709,14 @@ impl CustomSnooze {
             .border_t_1()
             .border_color(theme.border)
             .bg(theme.muted.opacity(0.72))
-            .rounded_b(RADIUS_2XL - px(1.))
+            .rounded_b(radius_2xl() - px(1.))
             .child(
                 base("custom-snooze-options")
                     .mr_auto()
                     .border_color(gpui_kit::transparent_black())
                     .text_color(theme.muted_foreground)
                     .hover(move |style| style.bg(accent).text_color(foreground))
-                    .child(icon("settings-2", px(16.), theme.muted_foreground))
+                    .child(icon("settings-2", dp(16.), theme.muted_foreground))
                     .child(t("Edit snooze options"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(CustomSnoozeEvent::EditOptions))),
             )
@@ -799,8 +800,8 @@ impl Render for CustomSnooze {
                     .flex()
                     .flex_col()
                     .w_full()
-                    .max_w(px(448.))
-                    .rounded(RADIUS_2XL)
+                    .max_w(dp(448.))
+                    .rounded(radius_2xl())
                     .border_1()
                     .border_color(border)
                     // `dialog-glass` is background/80 over the dimmed page; GPUI has no backdrop
@@ -827,7 +828,7 @@ impl Render for CustomSnooze {
                                 // paints the card one row taller than 27.5 does here.
                                 div()
                                     .text_xl()
-                                    .line_height(px(28.))
+                                    .line_height(dp(28.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
                                     .child(t("Custom snooze")),
@@ -835,7 +836,7 @@ impl Render for CustomSnooze {
                             .child(
                                 div()
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .text_color(theme.muted_foreground)
                                     .child(t("Choose when snoozed threads return to your inbox.")),
                             ),
@@ -853,7 +854,7 @@ impl Render for CustomSnooze {
                             .children(self.error.map(|error| {
                                 div()
                                     .text_base()
-                                    .line_height(px(24.))
+                                    .line_height(dp(24.))
                                     .text_color(theme.destructive)
                                     .child(error)
                             })),
@@ -868,11 +869,11 @@ impl Render for CustomSnooze {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(32.))
-                            .rounded(RADIUS)
+                            .size(dp(32.))
+                            .rounded(radius())
                             .cursor_pointer()
                             .hover(move |style| style.bg(accent))
-                            .child(icon("x", px(16.), theme.muted_foreground))
+                            .child(icon("x", dp(16.), theme.muted_foreground))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(CustomSnoozeEvent::Close))),
                     ),
             )

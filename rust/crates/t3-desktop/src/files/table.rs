@@ -9,6 +9,7 @@ use gpui_kit::{
 };
 
 use crate::locale;
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon, text_width, theme};
 
@@ -152,7 +153,7 @@ impl TablePreview {
             rows: None,
             columns: 0,
             bytes,
-            list: ListState::new(0, ListAlignment::Top, px(200.)),
+            list: ListState::new(0, ListAlignment::Top, dp(200.)),
             scroll: ScrollHandle::new(),
             sizes: (px(0.), Arc::default()),
             bounds: Bounds::default(),
@@ -166,7 +167,7 @@ impl TablePreview {
         Self {
             columns: rows.first().map_or(0, Vec::len),
             bytes: 0,
-            list: ListState::new(rows.len().saturating_sub(1), ListAlignment::Top, px(200.)),
+            list: ListState::new(rows.len().saturating_sub(1), ListAlignment::Top, dp(200.)),
             rows: Some(rows),
             scroll: ScrollHandle::new(),
             sizes: (px(0.), Arc::default()),
@@ -197,7 +198,7 @@ impl TablePreview {
         } else if count > MEASURED_COLUMNS {
             vec![((view - ROW_HEADER) / 6.).clamp(128., 320.); count]
         } else {
-            let measure = |text: &str| f32::from(text_width(text, px(12.), window)) + 24.;
+            let measure = |text: &str| f32::from(text_width(text, dp(12.), window)) + 24.;
             let (mut least, mut most) = (vec![128f32; count], vec![128f32; count]);
             for (index, row) in rows.iter().take(20).enumerate() {
                 for (column, cell) in row.iter().enumerate().take(count) {
@@ -256,7 +257,7 @@ impl TablePreview {
         let head = div()
             .flex()
             .flex_none()
-            .min_h(px(29.))
+            .min_h(dp(29.))
             .border_b_1()
             .border_color(border)
             .bg(theme.muted.opacity(0.6))
@@ -269,7 +270,7 @@ impl TablePreview {
                     .flex_none()
                     .w(px(sizes[column]))
                     .px_3()
-                    .py(px(6.))
+                    .py(dp(6.))
                     .border_r_1()
                     .border_color(border.opacity(0.4))
                     .truncate()
@@ -295,7 +296,7 @@ impl TablePreview {
             div()
                 .relative()
                 .flex()
-                .min_h(px(29.))
+                .min_h(dp(29.))
                 .border_b_1()
                 .border_color(border.opacity(0.6))
                 .when(index % 2 == 1, |line| line.bg(stripe))
@@ -305,7 +306,7 @@ impl TablePreview {
                         .flex_none()
                         .w(px(sizes[column]))
                         .px_3()
-                        .py(px(6.))
+                        .py(dp(6.))
                         .border_r_1()
                         .border_color(border.opacity(0.4))
                         .children(row.get(column).filter(|cell| !cell.is_empty()).cloned())
@@ -318,7 +319,7 @@ impl TablePreview {
                         .bottom_0()
                         .w(px(ROW_HEADER))
                         .px_2()
-                        .py(px(6.))
+                        .py(dp(6.))
                         .border_r_1()
                         .border_color(border)
                         .bg(background)
@@ -358,12 +359,12 @@ impl Render for TablePreview {
             .flex_1()
             .min_h_0()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
         let Some(rows) = self.rows.clone() else {
             return frame.items_center().justify_center().child(icon(
                 "loader-circle",
-                px(24.),
+                dp(24.),
                 theme.muted_foreground,
             ));
         };
@@ -405,7 +406,7 @@ impl Render for TablePreview {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .min_h(px(40.))
+                        .min_h(dp(40.))
                         .px_3()
                         .py_2()
                         .border_b_1()
@@ -419,7 +420,7 @@ impl Render for TablePreview {
                     div()
                         .flex_none()
                         .px_3()
-                        .py(px(6.))
+                        .py(dp(6.))
                         .border_b_1()
                         .border_color(theme.warning.opacity(0.2))
                         .text_color(theme.warning_foreground)

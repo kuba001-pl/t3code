@@ -26,13 +26,14 @@ use crate::i18n::t;
 use crate::issues::IssuesView;
 use crate::linked_items::{LinkedItems, LinkedItemsEvent};
 use crate::pr_detail::{PrDetail, PrRef};
+use crate::prefs::dp;
 use crate::session::side_chat::{OpenSideChat, SideChatDeleted};
 use crate::session::{Selection, Session};
 use crate::settings::widgets::kbd;
 use crate::side_chat::{SideChatEvent, SideChatPane};
 use crate::subagents::{OpenSubagent, Subagents, logic, opens_in_panel};
 use crate::terminal::drawer::{PanelChange, TerminalDrawer};
-use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
+use crate::theme::{TOPBAR_HEIGHT, Theme, radius};
 use crate::ui::{Tipped, icon, popup, theme};
 
 /// `PREVIEW_PANEL_DEFAULT_WIDTH` / `_MIN_WIDTH` / `_MAX_WIDTH_FRACTION` / `SIBLING_COLUMN_MIN_WIDTH`.
@@ -1514,9 +1515,9 @@ impl RightPanel {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(28.))
+                    .h(dp(28.))
                     .px_2()
-                    .rounded(px(4.))
+                    .rounded(dp(4.))
                     .text_sm()
                     .text_color(theme.foreground)
                     .when(!available, |row| row.opacity(0.64))
@@ -1535,7 +1536,7 @@ impl RightPanel {
                     })
                     .child(icon(
                         action.icon,
-                        px(16.),
+                        dp(16.),
                         theme.muted_foreground.opacity(0.8),
                     ))
                     .child(div().flex_1().min_w_0().truncate().child(t(action.label)))
@@ -1551,7 +1552,7 @@ impl RightPanel {
             });
         popup(theme)
             .id("add-surface-menu")
-            .min_w(px(160.))
+            .min_w(dp(160.))
             .p_1()
             .track_focus(&self.add_menu_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -1600,10 +1601,10 @@ impl RightPanel {
                     .id(("surface", index))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .h(px(32.))
-                    .px(px(10.))
-                    .rounded(RADIUS)
+                    .gap(dp(10.))
+                    .h(dp(32.))
+                    .px(dp(10.))
+                    .rounded(radius())
                     .text_sm()
                     .text_color(theme.foreground)
                     .when(!available, |row| {
@@ -1627,13 +1628,13 @@ impl RightPanel {
                                 }
                             }))
                     })
-                    .child(icon(action.icon, px(16.), theme.foreground))
+                    .child(icon(action.icon, dp(16.), theme.foreground))
                     .child(div().flex_1().min_w_0().truncate().child(t(action.label)))
                     .child(kbd(action.shortcut, theme))
             });
         div()
             .id("surface-launcher")
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.on_launcher_key(event, window, cx);
@@ -1643,23 +1644,23 @@ impl RightPanel {
             .min_h_0()
             .items_center()
             .justify_center()
-            .px(px(24.))
+            .px(dp(24.))
             .pb(TOPBAR_HEIGHT)
             .child(
                 div()
                     .w_full()
-                    .max_w(px(320.))
-                    .py(px(24.))
+                    .max_w(dp(320.))
+                    .py(dp(24.))
                     .child(
                         div()
-                            .mb(px(12.))
+                            .mb(dp(12.))
                             .text_center()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .child(t("Open a surface")),
                     )
-                    .child(div().flex().flex_col().gap(px(2.)).children(rows)),
+                    .child(div().flex().flex_col().gap(dp(2.)).children(rows)),
             )
             .into_any_element()
     }
@@ -1674,10 +1675,10 @@ impl RightPanel {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(28.))
-                .rounded(RADIUS)
+                .size(dp(28.))
+                .rounded(radius())
                 .when(pressed, |button| button.bg(hover))
-                .child(icon(name, px(16.), color))
+                .child(icon(name, dp(16.), color))
         };
         let maximize_label = if maximized {
             t("Restore panel size")
@@ -1702,7 +1703,7 @@ impl RightPanel {
         div()
             .absolute()
             .top_0()
-            .right(px(13.))
+            .right(dp(13.))
             .h(TOPBAR_HEIGHT)
             .flex()
             .items_center()
@@ -1802,12 +1803,12 @@ impl Render for RightPanel {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(24.))
-                    .rounded(RADIUS)
+                    .size(dp(24.))
+                    .rounded(radius())
                     .cursor_pointer()
                     .when(self.add_menu_open, |button| button.bg(theme.accent))
                     .hover(|style| style.bg(theme.accent))
-                    .child(icon("plus", px(14.), theme.muted_foreground))
+                    .child(icon("plus", dp(14.), theme.muted_foreground))
                     .when(!self.add_menu_open, |button| {
                         button.tip(
                             match crate::keybindings::shortcut("rightPanel.new", "mod+t", cx) {
@@ -1835,7 +1836,7 @@ impl Render for RightPanel {
                 deferred(
                     div()
                         .absolute()
-                        .top(px(30.))
+                        .top(dp(30.))
                         .left_0()
                         .child(self.add_menu(&theme, cx)),
                 )
@@ -1848,7 +1849,7 @@ impl Render for RightPanel {
             .items_center()
             .h(TOPBAR_HEIGHT)
             .pl_2()
-            .pr(px(112.))
+            .pr(dp(112.))
             .child(self.tab_strip(&state, add_trigger, &theme, cx))
             .child(self.controls(state.maximized, &theme, cx));
         let body = match &state.active {
@@ -1913,8 +1914,8 @@ impl Render for RightPanel {
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .left(px(-3.))
-                        .w(px(6.))
+                        .left(dp(-3.))
+                        .w(dp(6.))
                         .cursor_col_resize()
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::on_handle_down)),
                 )

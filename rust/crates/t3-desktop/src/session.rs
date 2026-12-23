@@ -51,6 +51,7 @@ use crate::attachments::Attachment;
 use crate::bridge::{self, Batch, Pump};
 use crate::environments;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::thread_list::Group;
 use crate::timeline::{self, Row, Timeline};
 use crate::work_log::detail::Details;
@@ -2833,7 +2834,7 @@ impl ThreadModel {
             item_ix: row,
             offset_in_item: px(0.),
         });
-        self.list.scroll_by(px(-24.));
+        self.list.scroll_by(dp(-24.));
         cx.notify();
     }
 
@@ -2961,7 +2962,7 @@ impl ThreadModel {
 
 /// The timeline follows the newest row until the user scrolls up.
 fn new_list_state(count: usize) -> ListState {
-    let state = ListState::new(count, ListAlignment::Top, px(800.));
+    let state = ListState::new(count, ListAlignment::Top, dp(800.));
     state.set_follow_mode(FollowMode::Tail);
     state
 }

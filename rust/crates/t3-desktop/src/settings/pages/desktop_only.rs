@@ -2,11 +2,12 @@
 //! recordings). The web app outside Electron shows them inert under "Only available in the
 //! desktop app."; this client has none of those features yet, so it shows the same.
 
-use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div};
 use serde_json::Value;
 
 use super::{choices, unavailable};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -96,14 +97,14 @@ pub fn browser(
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(42.))
+                    .h(dp(42.))
                     .px_3()
-                    .rounded(px(8.))
+                    .rounded(dp(8.))
                     .border_1()
                     .border_color(widgets::fade(theme.border, 0.6))
                     .child(
                         div()
-                            .w(px(56.))
+                            .w(dp(56.))
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(theme.foreground)
@@ -116,7 +117,7 @@ pub fn browser(
                     ))
                     .child(div().flex_1())
                     .child(
-                        crate::ui::icon("ellipsis", px(16.), theme.muted_foreground).opacity(0.64),
+                        crate::ui::icon("ellipsis", dp(16.), theme.muted_foreground).opacity(0.64),
                     ),
             ),
         )

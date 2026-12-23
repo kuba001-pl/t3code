@@ -26,6 +26,7 @@ use super::connection::{self, TerminalKey};
 use super::pane::{AddSelection, OpenPath, PaneActivated, PaneEnded, TerminalPane};
 use crate::bridge::{self, Pump};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::{Selection, Session};
 use crate::ui::{Tipped, icon, theme, tip_box};
 
@@ -1636,7 +1637,7 @@ impl TerminalDrawer {
                     .when(sidebar, |button| button.h_full().px_1())
                     .when(!sidebar, Styled::p_1)
                     .text_color(theme.foreground.opacity(0.9))
-                    .child(icon(icon_name, px(13.), theme.foreground.opacity(0.9)))
+                    .child(icon(icon_name, dp(13.), theme.foreground.opacity(0.9)))
                     .when(disabled, |button| button.opacity(0.64))
                     .when(!disabled, |button| {
                         button
@@ -1656,14 +1657,14 @@ impl TerminalDrawer {
                     div()
                         .absolute()
                         .top(relative(1.))
-                        .mt(px(6.))
+                        .mt(dp(6.))
                         .left(relative(0.5))
                         .size_0()
                         .child(
                             deferred(
                                 gpui_kit::anchored()
                                     .anchor(gpui_kit::Anchor::TopCenter)
-                                    .snap_to_window_with_margin(px(5.))
+                                    .snap_to_window_with_margin(dp(5.))
                                     .child(tip_box(label, &theme).whitespace_nowrap()),
                             )
                             .with_priority(3),
@@ -1757,7 +1758,7 @@ impl TerminalDrawer {
                 if index > 0 {
                     out.push(
                         div()
-                            .h(px(16.))
+                            .h(dp(16.))
                             .w(px(1.))
                             .bg(theme.border.opacity(0.8))
                             .into_any_element(),
@@ -1817,24 +1818,24 @@ impl TerminalDrawer {
                     div()
                         .id(SharedString::from(format!("group-{}", group.id)))
                         .flex()
-                        .h(px(22.))
+                        .h(dp(22.))
                         .w_full()
                         .cursor_pointer()
                         .items_center()
                         .gap_1()
-                        .rounded(px(4.))
+                        .rounded(dp(4.))
                         .px_1p5()
-                        .text_size(px(11.))
+                        .text_size(dp(11.))
                         .text_color(fg)
                         .when(is_active_group, |row| row.bg(theme.accent.opacity(0.5)))
                         .when(!is_active_group, |row| {
                             row.hover(move |style| style.bg(hover_bg).text_color(hover_fg))
                         })
-                        .child(icon(group_icon, px(12.), fg))
+                        .child(icon(group_icon, dp(12.), fg))
                         .child(div().min_w_0().flex_1().truncate().child(group_label))
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(dp(10.))
                                 .text_color(theme.muted_foreground.opacity(0.7))
                                 .child(count.to_string()),
                         )
@@ -1874,12 +1875,12 @@ impl TerminalDrawer {
                         .id(row_id)
                         .group(group_name.clone())
                         .flex()
-                        .h(px(24.))
+                        .h(dp(24.))
                         .w_full()
                         .cursor_pointer()
                         .items_center()
                         .gap_0p5()
-                        .rounded(px(6.))
+                        .rounded(dp(6.))
                         .pl_1p5()
                         .text_xs()
                         .text_color(fg)
@@ -1896,20 +1897,20 @@ impl TerminalDrawer {
                                 .flex_none()
                                 .items_center()
                                 .justify_center()
-                                .size(px(16.))
-                                .rounded(px(4.))
+                                .size(dp(16.))
+                                .rounded(dp(4.))
                                 .hover(|style| style.bg(theme.muted))
                                 .child(
                                     div()
                                         .group_hover(group_name.clone(), Styled::invisible)
-                                        .child(icon("square-terminal", px(12.), fg)),
+                                        .child(icon("square-terminal", dp(12.), fg)),
                                 )
                                 .child(
                                     div()
                                         .absolute()
                                         .invisible()
                                         .group_hover(group_name, Styled::visible)
-                                        .child(icon("x", px(12.), fg)),
+                                        .child(icon("x", dp(12.), fg)),
                                 )
                                 .when(read_only, |button| button.opacity(0.64))
                                 .when(!read_only, |button| {
@@ -1946,15 +1947,15 @@ impl TerminalDrawer {
         div()
             .flex()
             .flex_col()
-            .w(px(144.))
-            .min_w(px(144.))
+            .w(dp(144.))
+            .min_w(dp(144.))
             .border_1()
             .border_color(theme.border.opacity(0.7))
             .bg(theme.muted.opacity(0.1))
             .child(
                 div()
                     .flex()
-                    .h(px(22.))
+                    .h(dp(22.))
                     .items_stretch()
                     .justify_end()
                     .border_b_1()
@@ -2036,8 +2037,8 @@ impl TerminalDrawer {
         let floating = (!has_sidebar).then(|| {
             div()
                 .absolute()
-                .top(px(8.))
-                .right(px(8.))
+                .top(dp(8.))
+                .right(dp(8.))
                 .child(
                     div()
                         .id("terminal-floating-actions")
@@ -2045,7 +2046,7 @@ impl TerminalDrawer {
                         .occlude()
                         .flex()
                         .items_center()
-                        .rounded(px(6.))
+                        .rounded(dp(6.))
                         .border_1()
                         .border_color(theme.border.opacity(0.8))
                         .bg(theme.background)
@@ -2221,7 +2222,7 @@ impl Render for TerminalDrawer {
                     .top_0()
                     .left_0()
                     .right_0()
-                    .h(px(6.))
+                    .h(dp(6.))
                     .cursor_row_resize()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_handle_down)),
             )

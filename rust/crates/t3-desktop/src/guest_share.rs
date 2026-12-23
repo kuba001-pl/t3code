@@ -6,7 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Task, Window, div, px, rgb,
+    StatefulInteractiveElement, Styled, Task, Window, div, rgb,
 };
 use serde_json::{Value, json};
 use t3_client::CallError;
@@ -16,9 +16,10 @@ use t3_client::t3_protocol::errors::RpcError;
 use crate::bridge;
 use crate::dialog::{self, Dismissed};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::settings::widgets::{fade, field, outline_button};
-use crate::theme::{RADIUS, RADIUS_2XL, Theme};
+use crate::theme::{Theme, radius, radius_2xl};
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{thread_view, time};
 
@@ -62,8 +63,8 @@ pub fn surface(theme: &Theme) -> Hsla {
 pub fn message_name(name: &str, theme: &Theme) -> gpui_kit::Div {
     div()
         .mr_1()
-        .text_size(px(11.))
-        .line_height(px(16.5))
+        .text_size(dp(11.))
+        .line_height(dp(16.5))
         .text_color(guest(theme).1)
         .child(name.to_owned())
 }
@@ -203,13 +204,13 @@ impl Render for GuestShareDialog {
                     .items_center()
                     .gap_2()
                     .child(
-                        field(&theme, None).h(px(32.)).flex_1().min_w_0().child(
+                        field(&theme, None).h(dp(32.)).flex_1().min_w_0().child(
                             div().flex_1().min_w_0().child(
                                 Input::new(input)
                                     .appearance(false)
                                     .readonly(true)
                                     .px_0()
-                                    .h(px(30.))
+                                    .h(dp(30.))
                                     .text_sm(),
                             ),
                         ),
@@ -228,7 +229,7 @@ impl Render for GuestShareDialog {
             }
             _ => div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(if active {
                     t("A new link ends the current one.")
@@ -242,7 +243,7 @@ impl Render for GuestShareDialog {
                 div()
                     .mt_2()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.destructive)
                     .child(message.clone()),
             ),
@@ -325,7 +326,7 @@ pub fn indicator(
         .text_xs()
         .font_weight(FontWeight::NORMAL)
         .text_color(theme.muted_foreground)
-        .child(icon("user-round", px(14.), theme.muted_foreground))
+        .child(icon("user-round", dp(14.), theme.muted_foreground))
         .child(status)
         .child(
             quiet_button(id, t("Stop sharing"), theme).on_click(move |_, _, cx| {
@@ -352,9 +353,9 @@ fn quiet_button(
         .id(id)
         .flex()
         .items_center()
-        .h(px(24.))
+        .h(dp(24.))
         .px_2()
-        .rounded(RADIUS)
+        .rounded(radius())
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.muted_foreground)
@@ -410,26 +411,26 @@ pub fn pending(
                     .gap_2()
                     .min_w_0()
                     .max_w(gpui_kit::relative(0.8))
-                    .rounded(RADIUS_2XL)
+                    .rounded(radius_2xl())
                     .border_1()
                     .border_dashed()
                     .border_color(fade(line, 0.5))
                     .p_3()
                     .text_sm()
-                    .line_height(px(22.75))
+                    .line_height(dp(22.75))
                     .text_color(theme.foreground)
                     .children(files.into_iter().map(|file| {
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .rounded(RADIUS)
+                            .rounded(radius())
                             .border_1()
                             .border_color(theme.border)
                             .px_2()
                             .py_1()
                             .text_xs()
-                            .child(icon("paperclip", px(14.), theme.muted_foreground))
+                            .child(icon("paperclip", dp(14.), theme.muted_foreground))
                             .child(file)
                     }))
                     .when(!text.is_empty(), |bubble| bubble.child(text)),
@@ -451,7 +452,7 @@ pub fn pending(
                             ButtonKind::Primary,
                             theme,
                         )
-                        .h(px(24.))
+                        .h(dp(24.))
                         .px_2()
                         .text_xs()
                         .on_click(resolve(true)),

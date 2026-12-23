@@ -52,6 +52,11 @@ fn name(months: &[&'static str; 12], month: i64) -> &'static str {
     months.get(at).copied().unwrap_or_default()
 }
 
+/// "January".
+pub fn month_name(month: i64) -> &'static str {
+    name(&here().months, month)
+}
+
 /// "January 3, 2026".
 pub fn long_date(date: (i64, i64, i64)) -> String {
     let words = here();

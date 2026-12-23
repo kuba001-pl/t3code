@@ -26,12 +26,13 @@ use t3_client::t3_protocol::shell::{ServerKey, ThreadShell, ThreadStatus};
 use crate::add_project::{self, Entry};
 use crate::copy_reference::CopyTarget;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::project_icon::project_icon;
 use crate::right_panel::Surface;
 use crate::session::machine::Machine;
 use crate::session::{OpenProjectSettings, OpenUsage, Page, Selection, Session};
 use crate::settings::ThemeCard;
-use crate::theme::{Appearance, AppearanceMode, RADIUS, RADIUS_2XL, Theme};
+use crate::theme::{Appearance, AppearanceMode, Theme, radius, radius_2xl};
 use crate::thread_menu::{self, ThreadAct};
 use crate::ui::{Tipped as _, icon, provider_icon, theme};
 pub use messages::FindAt;
@@ -2720,10 +2721,10 @@ fn kbd(content: impl IntoElement, background: Hsla, color: Hsla) -> gpui_kit::Di
         .flex_none()
         .items_center()
         .justify_center()
-        .h(px(20.))
-        .min_w(px(20.))
+        .h(dp(20.))
+        .min_w(dp(20.))
         .px_1()
-        .rounded(px(4.))
+        .rounded(dp(4.))
         .bg(background)
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
@@ -2790,7 +2791,7 @@ impl Palette {
                         .items_center()
                         .gap_1()
                         .when_some(project_title.clone(), |row, title| {
-                            row.child(project_icon(project_shell, &title, px(12.), theme))
+                            row.child(project_icon(project_shell, &title, dp(12.), theme))
                                 .child(div().min_w_0().truncate().child(title))
                                 .child(meta_dot(theme))
                         })
@@ -2807,7 +2808,7 @@ impl Palette {
                             .gap_1()
                             .child(icon(
                                 if *worktree { "folder-git-2" } else { "folder" },
-                                px(12.),
+                                dp(12.),
                                 meta,
                             ))
                             .child(crate::ui::middle_truncate(branch))
@@ -2822,7 +2823,7 @@ impl Palette {
                         .child(provider_icon(
                             provider,
                             session.machine(*server),
-                            px(12.),
+                            dp(12.),
                             theme,
                         ))
                         .into_any_element(),
@@ -2867,20 +2868,20 @@ impl Palette {
         let Some(thread) = session.shell.threads.get(id) else {
             return (None, None);
         };
-        let marks = || div().flex().flex_none().items_center().gap(px(6.));
+        let marks = || div().flex().flex_none().items_center().gap(dp(6.));
         let pr = session.current_pr_mark(thread, theme);
         let status = status_pill(session, thread, theme);
         let leading = (pr.is_some() || status.is_some()).then(|| {
             marks()
-                .children(pr.map(|(glyph, tone)| icon(glyph, px(12.), tone)))
+                .children(pr.map(|(glyph, tone)| icon(glyph, dp(12.), tone)))
                 .children(status.map(|(label, ink, dot)| {
                     div()
                         .flex()
                         .items_center()
                         .gap_1()
-                        .text_size(px(10.))
+                        .text_size(dp(10.))
                         .text_color(ink)
-                        .child(div().size(px(6.)).rounded_full().bg(dot))
+                        .child(div().size(dp(6.)).rounded_full().bg(dot))
                         .child(label)
                 }))
                 .into_any_element()
@@ -2899,10 +2900,10 @@ impl Palette {
             div()
                 .flex()
                 .items_center()
-                .gap(px(2.))
+                .gap(dp(2.))
                 .text_xs()
                 .text_color(tone)
-                .child(icon(pr.glyph, px(12.), tone))
+                .child(icon(pr.glyph, dp(12.), tone))
                 .child(pr.text)
         });
         let machine = (thread.server != session.primary().key).then(|| {
@@ -2911,7 +2912,7 @@ impl Palette {
                 .id(SharedString::from(format!("palette-machine-{id}")))
                 .child(icon(
                     machine.icon(),
-                    px(12.),
+                    dp(12.),
                     theme.muted_foreground.opacity(0.6),
                 ))
                 .tip(machine.saved.label.clone())
@@ -2936,7 +2937,7 @@ impl Palette {
         let meta = theme.muted_foreground.opacity(0.7);
         let item_icon = match &item.icon {
             ItemIcon::Lucide(name) => {
-                icon(name, px(16.), theme.muted_foreground).into_any_element()
+                icon(name, dp(16.), theme.muted_foreground).into_any_element()
             }
             ItemIcon::Project(id) => {
                 let session = self.session.read(cx);
@@ -2945,10 +2946,10 @@ impl Palette {
                     .projects
                     .iter()
                     .find(|project| &project.id == id);
-                project_icon(project, &item.title, px(16.), theme)
+                project_icon(project, &item.title, dp(16.), theme)
             }
-            ItemIcon::File(path) => crate::file_icons::entry_icon(path, px(16.), theme),
-            ItemIcon::Host(kind) => crate::ui::host_mark(kind, px(16.), theme.muted_foreground),
+            ItemIcon::File(path) => crate::file_icons::entry_icon(path, dp(16.), theme),
+            ItemIcon::Host(kind) => crate::ui::host_mark(kind, dp(16.), theme.muted_foreground),
             ItemIcon::None => div().into_any_element(),
         };
         let has_icon = !matches!(item.icon, ItemIcon::None);
@@ -3034,7 +3035,7 @@ impl Palette {
                     div()
                         .truncate()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground.opacity(0.85))
                         .child(
                             StyledText::new(format!("{}: {}", hint.label, hint.text))
@@ -3048,7 +3049,7 @@ impl Palette {
                 div()
                     .truncate()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(meta)
                     .child(places.clone()),
             ),
@@ -3059,13 +3060,13 @@ impl Palette {
                     .items_center()
                     .gap_1()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(meta)
                     .when(*current, |row| {
                         row.child(div().flex_none().child(t("Current")))
                             .child(meta_dot(theme))
                     })
-                    .children(place.0.map(|name| icon(name, px(12.), meta)))
+                    .children(place.0.map(|name| icon(name, dp(12.), meta)))
                     .child(div().flex_none().child(place.1))
                     .child(meta_dot(theme))
                     .child(div().flex_1().min_w_0().truncate().child(root.clone())),
@@ -3073,7 +3074,7 @@ impl Palette {
             Detail::Setup { about, .. } => Some(
                 div()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(meta)
                     .child(about.clone()),
             ),
@@ -3081,7 +3082,7 @@ impl Palette {
             Detail::Inline(text) if item.disabled => Some(
                 div()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(meta)
                     .child(text.clone()),
             ),
@@ -3100,10 +3101,10 @@ impl Palette {
             .flex_none()
             .items_center()
             .gap_2()
-            .min_h(px(32.))
+            .min_h(dp(32.))
             .px_2()
-            .py(px(6.))
-            .rounded(RADIUS)
+            .py(dp(6.))
+            .rounded(radius())
             .when(item.disabled, |row| row.opacity(0.64))
             .when(!item.disabled, |row| {
                 row.cursor_pointer()
@@ -3133,7 +3134,7 @@ impl Palette {
                                 .flex()
                                 .flex_none()
                                 .items_center()
-                                .h(px(20.))
+                                .h(dp(20.))
                                 .child(item_icon),
                         )
                     })
@@ -3148,8 +3149,8 @@ impl Palette {
                                     .flex()
                                     .min_w_0()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .h(px(20.))
+                                    .gap(dp(6.))
+                                    .h(dp(20.))
                                     .text_sm()
                                     .text_color(if searched {
                                         theme.muted_foreground
@@ -3180,13 +3181,13 @@ impl Palette {
                             .flex_none()
                             .items_center()
                             .ml_auto()
-                            .h(px(20.))
-                            .px(px(5.))
-                            .rounded(px(4.))
+                            .h(dp(20.))
+                            .px(dp(5.))
+                            .rounded(dp(4.))
                             .border_1()
                             .border_color(theme.warning.opacity(0.32))
                             .bg(theme.warning.opacity(0.08))
-                            .text_size(px(11.))
+                            .text_size(dp(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.warning_foreground)
                             .cursor_pointer()
@@ -3202,7 +3203,7 @@ impl Palette {
             .when(matches!(item.detail, Detail::Checked), |row| {
                 row.child(div().flex_none().ml_auto().child(icon(
                     "check",
-                    px(16.),
+                    dp(16.),
                     theme.muted_foreground.opacity(0.7),
                 )))
             })
@@ -3223,7 +3224,7 @@ impl Palette {
                             .when(current, |end| end.child(t("Current")))
                             .child(div().flex().items_center().gap_1().children(
                                 card.modes().into_iter().map(|mode| {
-                                    card.drawing(mode).size(px(12.)).flex_none().rounded_full()
+                                    card.drawing(mode).size(dp(12.)).flex_none().rounded_full()
                                 }),
                             )),
                     )
@@ -3259,7 +3260,7 @@ impl Palette {
                 row.child(
                     div()
                         .flex_none()
-                        .min_w(px(48.))
+                        .min_w(dp(48.))
                         .flex()
                         .justify_end()
                         .text_xs()
@@ -3275,9 +3276,9 @@ impl Palette {
                 ))
             })
             .when(item.submenu, |row| {
-                row.child(div().flex_none().ml_auto().mr(px(-2.)).child(icon(
+                row.child(div().flex_none().ml_auto().mr(dp(-2.)).child(icon(
                     "chevron-right",
-                    px(16.),
+                    dp(16.),
                     meta,
                 )))
             })
@@ -3298,7 +3299,7 @@ impl Palette {
             |label: &'static str| kbd(label, key_bg, theme.foreground).into_any_element();
         let arrow = |name: &'static str| {
             kbd(
-                icon(name, px(12.), theme.foreground),
+                icon(name, dp(12.), theme.foreground),
                 key_bg,
                 theme.foreground,
             )
@@ -3311,13 +3312,13 @@ impl Palette {
             .justify_between()
             .gap_2()
             .px_4()
-            .py(px(10.))
+            .py(dp(10.))
             .border_t_1()
             .border_color(theme.foreground.opacity(0.07))
             .bg(theme.foreground.opacity(0.025))
-            .rounded_b(RADIUS_2XL - px(1.))
+            .rounded_b(radius_2xl() - px(1.))
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
             .child(
@@ -3367,9 +3368,9 @@ impl Render for Palette {
         let viewport = window.viewport_size().height;
         // `sm:pt-[max(min(25vh,calc(90vh-26.25rem)),10vh)]`.
         let top = (viewport * 0.25)
-            .min(viewport * 0.9 - px(DIALOG_MAX_HEIGHT))
+            .min(viewport * 0.9 - dp(DIALOG_MAX_HEIGHT))
             .max(viewport * 0.1)
-            .max(px(16.));
+            .max(dp(16.));
         let dark = theme.is_dark();
         let backdrop = crate::ui::backdrop(&theme);
         let border = if dark {
@@ -3410,14 +3411,14 @@ impl Render for Palette {
             rows.push(
                 div()
                     .flex_none()
-                    .when(group_index > 0, |label| label.pt(px(6.)))
+                    .when(group_index > 0, |label| label.pt(dp(6.)))
                     .child(
                         div()
-                            .h(px(28.))
+                            .h(dp(28.))
                             .px_2()
-                            .py(px(6.))
+                            .py(dp(6.))
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
                             .child(self.group_name(group)),
@@ -3487,12 +3488,12 @@ impl Render for Palette {
                 .id("palette-back")
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, window, cx| this.back(window, cx)))
-                .child(icon("arrow-left", px(16.), theme.icon_muted))
+                .child(icon("arrow-left", dp(16.), theme.icon_muted))
                 .into_any_element()
         } else if browsing {
-            icon("folder-plus", px(16.), theme.icon_muted).into_any_element()
+            icon("folder-plus", dp(16.), theme.icon_muted).into_any_element()
         } else {
-            icon("search", px(16.), theme.icon_muted).into_any_element()
+            icon("search", dp(16.), theme.icon_muted).into_any_element()
         };
         let modifier = if cfg!(target_os = "macos") {
             "\u{2318}"
@@ -3544,14 +3545,14 @@ impl Render for Palette {
             div()
                 .id("palette-submit")
                 .absolute()
-                .right(px(10.))
-                .top(px(5.))
+                .right(dp(10.))
+                .top(dp(5.))
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .h(px(24.))
-                .px(px(7.))
-                .rounded(RADIUS)
+                .gap(dp(6.))
+                .h(dp(24.))
+                .px(dp(7.))
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.input)
                 .bg(if theme.is_dark() {
@@ -3587,7 +3588,7 @@ impl Render for Palette {
                 .child(
                     div()
                         .flex()
-                        .mr(px(-2.))
+                        .mr(dp(-2.))
                         .gap_1()
                         .children(shortcut.split(' ').map(|key| {
                             kbd(
@@ -3635,28 +3636,28 @@ impl Render for Palette {
                 .flex()
                 .items_center()
                 .gap_2()
-                .min_h(px(32.))
+                .min_h(dp(32.))
                 .px_2()
-                .py(px(6.))
+                .py(dp(6.))
                 .child(glyph)
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .min_w_0()
-                        .child(div().truncate().text_sm().line_height(px(20.)).child(title))
+                        .child(div().truncate().text_sm().line_height(dp(20.)).child(title))
                         .child(
                             div()
                                 .truncate()
                                 .text_xs()
-                                .line_height(px(16.))
+                                .line_height(dp(16.))
                                 .text_color(theme.muted_foreground.opacity(0.85))
                                 .child(about),
                         ),
                 )
         };
         let summary = summary.map(|(title, about)| {
-            let glyph = icon("folder-git-2", px(16.), theme.muted_foreground);
+            let glyph = icon("folder-git-2", dp(16.), theme.muted_foreground);
             let row = row(glyph.into_any_element(), title, about);
             div().flex_none().p_2().pb_0().child(row)
         });
@@ -3665,14 +3666,14 @@ impl Render for Palette {
             let found = self.found.as_ref()?;
             let kind = self.source.as_ref().map_or("url", |source| &source.kind);
             let glyph = match kind {
-                "url" => icon("link", px(16.), theme.muted_foreground).into_any_element(),
-                kind => crate::ui::host_mark(kind, px(16.), theme.muted_foreground),
+                "url" => icon("link", dp(16.), theme.muted_foreground).into_any_element(),
+                kind => crate::ui::host_mark(kind, dp(16.), theme.muted_foreground),
             };
             let heading = div()
                 .px_2()
-                .py(px(6.))
+                .py(dp(6.))
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
                 .child(t("Repository"));
@@ -3722,10 +3723,10 @@ impl Render for Palette {
                     .flex()
                     .flex_col()
                     .w_full()
-                    .max_w(px(576.))
-                    .max_h(px(DIALOG_MAX_HEIGHT))
-                    .when(contents.is_some(), |popup| popup.h(px(DIALOG_MAX_HEIGHT)))
-                    .rounded(RADIUS_2XL)
+                    .max_w(dp(576.))
+                    .max_h(dp(DIALOG_MAX_HEIGHT))
+                    .when(contents.is_some(), |popup| popup.h(dp(DIALOG_MAX_HEIGHT)))
+                    .rounded(radius_2xl())
                     .border_1()
                     .border_color(border)
                     // `dialog-glass` is background/80 over a 12px blur of the dimmed page, which is
@@ -3743,24 +3744,24 @@ impl Render for Palette {
                         this.on_key(event, window, cx);
                     }))
                     .child(
-                        div().flex_none().px_2().py(px(6.)).child(
+                        div().flex_none().px_2().py(dp(6.)).child(
                             div()
                                 .relative()
-                                .h(px(36.))
-                                .pl(px(32.))
+                                .h(dp(36.))
+                                .pl(dp(32.))
                                 .when(accessory.is_some(), |row| {
-                                    row.pr(px(if will_create || browse_highlighted {
+                                    row.pr(dp(if will_create || browse_highlighted {
                                         152.
                                     } else {
                                         128.
                                     }))
                                 })
-                                .when(options.is_some(), |row| row.pr(px(120.)))
+                                .when(options.is_some(), |row| row.pr(dp(120.)))
                                 .child(
                                     div()
                                         .absolute()
-                                        .left(px(10.))
-                                        .top(px(10.))
+                                        .left(dp(10.))
+                                        .top(dp(10.))
                                         .child(search_icon),
                                 )
                                 .child(
@@ -3768,7 +3769,7 @@ impl Render for Palette {
                                         .appearance(false)
                                         .disabled(self.finding() && !self.has_target())
                                         .px_0()
-                                        .h(px(36.))
+                                        .h(dp(36.))
                                         .text_sm(),
                                 )
                                 .children(accessory)
@@ -3782,7 +3783,7 @@ impl Render for Palette {
                             .px_4()
                             .py_3()
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .text_color(theme.muted_foreground)
                             .child(status)
                     }))
@@ -3796,7 +3797,7 @@ impl Render for Palette {
                             .py_10()
                             .text_center()
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .text_color(theme.muted_foreground)
                             .child(empty.to_owned())
                             .into_any_element()
@@ -3817,15 +3818,15 @@ impl Render for Palette {
                                     .flex_initial()
                                     .min_h_0()
                                     .max_h(if self.view == View::Files {
-                                        px(544.).min(viewport * 0.76)
+                                        dp(544.).min(viewport * 0.76)
                                     } else {
-                                        px(448.).min(viewport * 0.7)
+                                        dp(448.).min(viewport * 0.7)
                                     })
                                     .overflow_y_scroll()
                                     .track_scroll(&self.scroll)
                                     .px_2()
                                     .py_2()
-                                    .rounded_t(px(12.))
+                                    .rounded_t(dp(12.))
                                     .children(rows),
                             )
                             .child(
@@ -3834,7 +3835,7 @@ impl Render for Palette {
                                     "command-palette-list-area",
                                     &theme,
                                 )
-                                .top(px(12.)),
+                                .top(dp(12.)),
                             )
                             .into_any_element()
                     })

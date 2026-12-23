@@ -4,12 +4,13 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 
 use super::wizard;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::SettingsView;
 use crate::settings::widgets;
 use crate::theme::Theme;
@@ -58,11 +59,11 @@ pub(super) fn labeled(label: &str, control: AnyElement, theme: &Theme) -> AnyEle
     div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(dp(6.))
         .child(
             div()
                 .text_sm()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(label.to_owned()),
@@ -128,8 +129,8 @@ pub(super) fn input(
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     framed_input(view, key, placeholder, masked, disabled, theme, window, cx)
-        .h(px(32.))
-        .px(px(11.))
+        .h(dp(32.))
+        .px(dp(11.))
         .into_any_element()
 }
 
@@ -158,8 +159,8 @@ pub(super) fn button(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     if primary {
         wizard::primary_button(id.to_owned(), label.to_owned(), disabled, theme)
-            .h(px(32.))
-            .px(px(11.))
+            .h(dp(32.))
+            .px(dp(11.))
     } else {
         widgets::outline_button(
             SharedString::from(id.to_owned()),
@@ -168,8 +169,8 @@ pub(super) fn button(
             false,
             theme,
         )
-        .h(px(32.))
-        .px(px(11.))
+        .h(dp(32.))
+        .px(dp(11.))
         .when(disabled, |button| button.opacity(0.64))
     }
 }
@@ -448,9 +449,9 @@ pub fn generator_brand(kind: &str, base_url: &str) -> &'static str {
 /// `ProviderInstanceIcon` for a text generator brand's mark (`size-5`).
 pub fn brand_mark(brand: &str, theme: &Theme) -> Option<AnyElement> {
     match brand {
-        "openai" => Some(crate::ui::driver_icon("openai", px(20.), theme)),
+        "openai" => Some(crate::ui::driver_icon("openai", dp(20.), theme)),
         "anthropic" | "openrouter" | "ollama" => {
-            Some(icon(&format!("brand-{brand}"), px(20.), theme.foreground).into_any_element())
+            Some(icon(&format!("brand-{brand}"), dp(20.), theme.foreground).into_any_element())
         }
         _ => None,
     }
@@ -639,7 +640,7 @@ fn generator_wizard(
                 let hover = widgets::fade(theme.accent, 0.5);
                 let foreground = theme.foreground;
                 let mark = if candidate.0 == "custom" {
-                    icon("server", px(20.), theme.foreground).into_any_element()
+                    icon("server", dp(20.), theme.foreground).into_any_element()
                 } else {
                     brand_mark(candidate.0, theme).unwrap_or_else(|| div().into_any_element())
                 };
@@ -656,10 +657,10 @@ fn generator_wizard(
                     .gap_2()
                     .px_2()
                     .py_3()
-                    .rounded(px(8.))
+                    .rounded(dp(8.))
                     .border_1()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .map(|option| {
                         if selected {
                             option
@@ -697,7 +698,7 @@ fn generator_wizard(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .child(
                         div()
                             .text_sm()
@@ -763,7 +764,7 @@ fn generator_wizard(
         let alert = |message: String| {
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.error_foreground)
                 .child(message)
         };
@@ -791,7 +792,7 @@ fn generator_wizard(
             .child(
                 div()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .text_color(theme.muted_foreground)
                     .child(tr!(
                 "{name} is connected and lists {count} models. Switch any of these to it, or keep what they use now.",
@@ -882,8 +883,8 @@ fn generator_wizard(
     if step > 0 {
         leading = leading.child(
             wizard::muted_button("text-generator-back", t("Back"), theme)
-                .h(px(32.))
-                .px(px(11.))
+                .h(dp(32.))
+                .px(dp(11.))
                 .text_color(theme.foreground)
                 .on_click(cx.listener(|this, _, _, cx| {
                     put(this, "dialog-step", 0u64);
@@ -910,7 +911,7 @@ fn generator_wizard(
                 theme,
             )
             .when(checking, |button| {
-                button.child(icon("loader-circle", px(16.), theme.primary_foreground))
+                button.child(icon("loader-circle", dp(16.), theme.primary_foreground))
             })
             .when(enabled, |button| {
                 button.on_click(cx.listener(move |this, _, _, cx| connect(this, cx)))
@@ -1010,11 +1011,11 @@ fn task_picker(
             true,
             theme,
         )
-        .min_w(px(46.))
+        .min_w(dp(46.))
         .when(testing, |button| {
             button
                 .opacity(0.64)
-                .child(icon("loader-circle", px(14.), theme.foreground))
+                .child(icon("loader-circle", dp(14.), theme.foreground))
         })
         .when(!testing, |button| {
             button.on_click(cx.listener(move |this, _, _, cx| {
@@ -1058,19 +1059,19 @@ fn task_picker(
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .gap(px(2.))
+                .gap(dp(2.))
                 .pr_2()
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(theme.foreground)
                         .child(label.to_owned()),
                 )
                 .children(status),
         )
         .child(picker)
-        .child(div().min_w(px(46.)).children(test))
+        .child(div().min_w(dp(46.)).children(test))
         .into_any_element()
 }
 
@@ -1109,7 +1110,7 @@ fn generator_models(
             .child(error.clone())
             .into_any_element(),
         (Some(models), _) => model_list(view, models, theme, window, cx),
-        _ => icon("loader-circle", px(16.), theme.muted_foreground).into_any_element(),
+        _ => icon("loader-circle", dp(16.), theme.muted_foreground).into_any_element(),
     };
     let refreshing = view.scratch.contains_key("dialog-refreshing");
     let refresh = {
@@ -1161,8 +1162,8 @@ fn generator_models(
             false,
             theme,
         )
-        .h(px(32.))
-        .px(px(11.))
+        .h(dp(32.))
+        .px(dp(11.))
         .when(refreshing, |button| button.opacity(0.64))
         .when(!refreshing, |button| {
             button.on_click(cx.listener(move |this, _, _, cx| refresh(this, cx)))
@@ -1224,9 +1225,9 @@ fn model_list(
         .id("dialog-model-list")
         .flex()
         .flex_col()
-        .max_h(px(320.))
+        .max_h(dp(320.))
         .overflow_y_scroll()
-        .rounded(px(8.))
+        .rounded(dp(8.))
         .border_1()
         .border_color(theme.border)
         .when(shown.is_empty(), |list| {

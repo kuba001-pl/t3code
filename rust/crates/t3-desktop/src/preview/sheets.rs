@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px,
+    AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div,
 };
 use t3_preview::protocol::Sheet;
 
@@ -12,6 +12,7 @@ use super::{border, notice, pager, picker, plural};
 use crate::attachments::size_label;
 use crate::files::table::TablePreview;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::ui::theme;
 
 pub struct SheetsView {
@@ -140,13 +141,13 @@ impl Render for SheetsView {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .min_h(px(40.))
+                    .min_h(dp(40.))
                     .px_3()
                     .py_2()
                     .border_b_1()
                     .border_color(border(&theme))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(status),
             )

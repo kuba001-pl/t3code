@@ -38,15 +38,18 @@ use crate::i18n::t;
 use crate::mentions::{self, Mentions};
 use crate::permissions::{Closed, PermissionsMenu};
 use crate::prefs::chat_width;
+use crate::prefs::{dp, prompt_size};
 use crate::session::queue::{Delivery, Queue};
 use crate::session::{DraftRestored, Outgoing, Selection, SelectionChanged, Session};
 use crate::settings::widgets::ghost_button;
 use crate::subagents::bar::{BarStatus, bar, is_provider_subagent};
-use crate::theme::{RADIUS, RADIUS_2XL, Theme, mix};
+use crate::theme::{Theme, mix, radius, radius_2xl};
 use crate::ui::{Tipped, icon, provider_icon, theme};
 
 /// `text-sm leading-relaxed`.
-const BODY_LINE: gpui_kit::Pixels = px(22.75);
+fn body_line() -> gpui_kit::Pixels {
+    prompt_size() * 1.625
+}
 const PLACEHOLDER: &str = "Ask anything. @ files, $ skills, / commands";
 /// The key that sends against the setting.
 const MODIFIER: &str = if cfg!(target_os = "macos") {
@@ -781,7 +784,7 @@ impl Composer {
             .iter()
             .map(|item| match &item.kind {
                 mentions::ItemKind::Model { instance_id, .. } => {
-                    Some(provider_icon(instance_id, session, px(16.), theme))
+                    Some(provider_icon(instance_id, session, dp(16.), theme))
                 }
                 _ => mentions::plain_icon(item, theme),
             })
@@ -1590,8 +1593,9 @@ impl Composer {
             .bordered(false)
             .xsmall()
             .font_family(crate::prefs::composer_font())
+            .text_size(prompt_size())
             .text_sm()
-            .line_height(BODY_LINE)
+            .line_height(body_line())
     }
 
     fn question_banner(
@@ -1614,10 +1618,10 @@ impl Composer {
             div()
                 .id("dismiss-question")
                 .flex()
-                .size(px(24.))
+                .size(dp(24.))
                 .items_center()
                 .justify_center()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .hover(move |style| style.bg(hover))
                 .tip(t("Dismiss question without answering"))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1626,23 +1630,23 @@ impl Composer {
                         session.dismiss_question(request_id.clone(), cx);
                     });
                 }))
-                .child(icon("x", px(14.), theme.muted_foreground))
+                .child(icon("x", dp(14.), theme.muted_foreground))
         });
         let banner = banner(theme.border, theme.card)
             .flex()
             .flex_col()
-            .px(px(3.))
-            .pt(px(3.))
-            .pb(px(20.))
+            .px(dp(3.))
+            .pt(dp(3.))
+            .pb(dp(20.))
             .child(
                 div()
                     .id("question-header")
                     .flex()
                     .items_center()
-                    .h(px(36.))
-                    .pl(px(22.))
+                    .h(dp(36.))
+                    .pl(dp(22.))
                     .pr_4()
-                    .rounded(px(12.))
+                    .rounded(dp(12.))
                     .text_color(theme.muted_foreground)
                     .cursor_pointer()
                     .hover(move |style| style.bg(row_hover))
@@ -1683,12 +1687,12 @@ impl Composer {
                     .child(
                         div()
                             .flex()
-                            .size(px(24.))
+                            .size(dp(24.))
                             .items_center()
                             .justify_center()
                             .child(icon(
                                 if folded { "chevron-up" } else { "chevron-down" },
-                                px(14.),
+                                dp(14.),
                                 theme.muted_foreground,
                             )),
                     )
@@ -1699,12 +1703,12 @@ impl Composer {
         }
         let banner = banner.child(
             div()
-                .pl(px(22.))
+                .pl(dp(22.))
                 .pr_4()
-                .pt(px(2.))
-                .pb(px(6.))
+                .pt(dp(2.))
+                .pb(dp(6.))
                 .text_sm()
-                .line_height(px(22.75))
+                .line_height(dp(22.75))
                 .text_color(theme.foreground.opacity(0.85))
                 .child(question.question.clone()),
         );
@@ -1722,10 +1726,10 @@ impl Composer {
                     )))
                     .flex()
                     .items_start()
-                    .gap(px(10.))
-                    .rounded(px(6.))
-                    .py(px(6.))
-                    .pl(px(6.))
+                    .gap(dp(10.))
+                    .rounded(dp(6.))
+                    .py(dp(6.))
+                    .pl(dp(6.))
                     .when(locked, |row| row.opacity(0.5))
                     .text_color(if selected {
                         theme.foreground
@@ -1739,18 +1743,18 @@ impl Composer {
                                 this.choose(value.clone(), window, cx);
                             }))
                     })
-                    .child(radio(selected, multi, theme).mt(px(2.)))
+                    .child(radio(selected, multi, theme).mt(dp(2.)))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(2.))
+                            .gap(dp(2.))
                             .child(
                                 div()
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(option.label.clone()),
                             )
@@ -1759,8 +1763,8 @@ impl Composer {
                                     && option.description != option.label)
                                     .then(|| {
                                         div()
-                                            .text_size(px(11.))
-                                            .line_height(px(16.))
+                                            .text_size(dp(11.))
+                                            .line_height(dp(16.))
                                             .text_color(theme.secondary_label)
                                             .child(option.description.clone())
                                     }),
@@ -1815,7 +1819,7 @@ impl Composer {
         let key = session.key;
         let disconnect = (session.long_away && key != session.primary().key).then(|| {
             notice_button("disconnect-server", t("Disconnect server"), theme)
-                .rounded_tr(RADIUS)
+                .rounded_tr(radius())
                 .tip(t(
                     "Hide this server's threads. Switch it on again in Environments.",
                 ))
@@ -1917,14 +1921,14 @@ impl Composer {
         let mut notices = Vec::new();
         let mut attach = |row: gpui_kit::Div, tint: Tint| {
             if detached {
-                let card = banner(tint.edge, tint.surface).mx_0().mb_0().pb(px(5.));
-                notices.push(card.rounded(px(16.)).child(row));
+                let card = banner(tint.edge, tint.surface).mx_0().mb_0().pb(dp(5.));
+                notices.push(card.rounded(dp(16.)).child(row));
                 return;
             }
             notices.push(
                 banner(tint.edge, tint.surface)
                     .when(!notices.is_empty(), |joined| {
-                        joined.rounded_none().border_t_0().pt(px(6.))
+                        joined.rounded_none().border_t_0().pt(dp(6.))
                     })
                     .child(row),
             );
@@ -2010,7 +2014,7 @@ impl Composer {
             .flex_col()
             .items_center()
             .gap_1()
-            .w(px(45.))
+            .w(dp(45.))
             .p_1()
             .bg(theme.muted.opacity(0.3))
             .border_r_1()
@@ -2023,11 +2027,11 @@ impl Composer {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(36.))
-                    .rounded(px(6.))
+                    .size(dp(36.))
+                    .rounded(dp(6.))
                     .cursor_pointer()
                     .hover(move |style| style.bg(rail_hover))
-                    .child(icon("star-filled", px(20.), theme.foreground))
+                    .child(icon("star-filled", dp(20.), theme.foreground))
                     .when(selected, |item| item.child(rail_indicator(theme)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.picker_provider = Some(FAVORITES_TAB.to_owned());
@@ -2045,14 +2049,14 @@ impl Composer {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(36.))
-                    .rounded(px(6.))
+                    .size(dp(36.))
+                    .rounded(dp(6.))
                     .cursor_pointer()
                     .hover(move |style| style.bg(rail_hover))
                     .child(provider_icon(
                         &provider.instance_id,
                         session,
-                        px(20.),
+                        dp(20.),
                         theme,
                     ))
                     .when(selected, |item| item.child(rail_indicator(theme)))
@@ -2067,8 +2071,8 @@ impl Composer {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(36.))
-                .child(icon("plus", px(18.), theme.muted_foreground)),
+                .size(dp(36.))
+                .child(icon("plus", dp(18.), theme.muted_foreground)),
         );
 
         // `sortProviderModelItems`: Favorites lists every starred model in provider order; a
@@ -2101,9 +2105,9 @@ impl Composer {
             .min_h_0()
             .overflow_y_scroll()
             .px_3()
-            .pt(px(10.))
+            .pt(dp(10.))
             .pb_1()
-            .gap(px(2.));
+            .gap(dp(2.));
         {
             for (provider, model) in models
                 .into_iter()
@@ -2129,9 +2133,9 @@ impl Composer {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .h(px(32.))
+                        .h(dp(32.))
                         .px_2()
-                        .rounded(px(4.))
+                        .rounded(dp(4.))
                         .text_sm()
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover))
@@ -2141,11 +2145,11 @@ impl Composer {
                         .child(provider_icon(
                             &provider.instance_id,
                             session,
-                            px(16.),
+                            dp(16.),
                             theme,
                         ))
                         .child(div().truncate().child(model.name.clone()))
-                        .children(selected.then(|| icon("check", px(14.), theme.muted_foreground)))
+                        .children(selected.then(|| icon("check", dp(14.), theme.muted_foreground)))
                         .child(div().flex_1())
                         .child(
                             // `size-3` star in an `icon-xs` ghost button: filled amber when
@@ -2156,8 +2160,8 @@ impl Composer {
                                 .flex_none()
                                 .items_center()
                                 .justify_center()
-                                .size(px(24.))
-                                .rounded(px(6.))
+                                .size(dp(24.))
+                                .rounded(dp(6.))
                                 .hover(move |style| style.bg(hover))
                                 .when(!favorite || favorites_tab, |button| {
                                     button
@@ -2172,9 +2176,9 @@ impl Composer {
                                     });
                                 }))
                                 .child(if favorite {
-                                    icon("star-filled", px(12.), theme.warning)
+                                    icon("star-filled", dp(12.), theme.warning)
                                 } else {
-                                    icon("star", px(12.), theme.muted_foreground)
+                                    icon("star", dp(12.), theme.muted_foreground)
                                 }),
                         ),
                 );
@@ -2183,30 +2187,30 @@ impl Composer {
         let list = div()
             .flex()
             .flex_col()
-            .w(px(315.))
+            .w(dp(315.))
             // `ComboboxSearchInput`: an underline that takes the ring colour while focused.
             .child(
-                div().flex_none().px_3().pt(px(9.)).child(
+                div().flex_none().px_3().pt(dp(9.)).child(
                     div()
                         .relative()
-                        .pb(px(6.))
+                        .pb(dp(6.))
                         .border_b_1()
                         .border_color(if search_focused {
                             theme.primary
                         } else {
                             theme.border.opacity(0.7)
                         })
-                        .child(div().absolute().top(px(5.)).left_0().child(icon(
+                        .child(div().absolute().top(dp(5.)).left_0().child(icon(
                             "search",
-                            px(16.),
+                            dp(16.),
                             theme.muted_foreground.opacity(0.55),
                         )))
                         .child(
-                            div().flex().items_center().h(px(26.)).child(
+                            div().flex().items_center().h(dp(26.)).child(
                                 Input::new(&self.picker_search)
                                     .appearance(false)
                                     .xsmall()
-                                    .pl(px(20.))
+                                    .pl(dp(20.))
                                     .pr_0()
                                     .text_sm(),
                             ),
@@ -2233,7 +2237,7 @@ impl Composer {
         let mut effort_column = div()
             .flex()
             .flex_col()
-            .w(px(192.))
+            .w(dp(192.))
             .border_l_1()
             .border_color(theme.border.opacity(0.7))
             .child(
@@ -2242,8 +2246,8 @@ impl Composer {
                     .flex_none()
                     .items_start()
                     .pt(px(1.))
-                    .h(px(33.))
-                    .mt(px(9.))
+                    .h(dp(33.))
+                    .mt(dp(9.))
                     .mb_px()
                     .mx_3()
                     .border_b_1()
@@ -2260,7 +2264,7 @@ impl Composer {
                     )
                     .child(
                         div()
-                            .mt(px(2.))
+                            .mt(dp(2.))
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(model_short),
@@ -2276,11 +2280,11 @@ impl Composer {
                         div()
                             .flex()
                             .items_center()
-                            .h(px(33.))
+                            .h(dp(33.))
                             .px_2()
                             .text_sm()
                             .child(div().flex_1().child(label))
-                            .children(selected.then(|| icon("check", px(14.), theme.foreground))),
+                            .children(selected.then(|| icon("check", dp(14.), theme.foreground))),
                     );
                 }
                 effort_column = effort_column.child(list);
@@ -2288,11 +2292,11 @@ impl Composer {
             None => {
                 // `NoEffortRow`.
                 effort_column = effort_column.child(
-                    div().px_2().pt(px(10.)).child(
+                    div().px_2().pt(dp(10.)).child(
                         div()
                             .flex()
                             .items_center()
-                            .h(px(32.))
+                            .h(dp(32.))
                             .px_2()
                             .text_sm()
                             .text_color(theme.muted_foreground)
@@ -2306,12 +2310,12 @@ impl Composer {
             .id("model-picker")
             .flex()
             .flex_col()
-            .w(px(554.))
-            .h(px(393.))
-            .rounded(RADIUS)
+            .w(dp(554.))
+            .h(dp(393.))
+            .rounded(radius())
             .border_1()
             .border_color(theme.border)
-            .bg(theme.popover)
+            .bg(theme.glass)
             .overflow_hidden()
             .shadow_lg()
             .map(crate::ui::css_blur)
@@ -2340,7 +2344,7 @@ impl Composer {
                     .flex_none()
                     .justify_end()
                     .items_center()
-                    .h(px(45.))
+                    .h(dp(45.))
                     .px_3()
                     .border_t_1()
                     .border_color(theme.border)
@@ -2353,9 +2357,9 @@ impl Composer {
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .h(px(28.))
+                                    .h(dp(28.))
                                     .px_2()
-                                    .rounded(px(6.))
+                                    .rounded(dp(6.))
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .cursor_pointer()
@@ -2370,16 +2374,16 @@ impl Composer {
                                         let menu = this.picker_permissions.clone();
                                         this.toggle_permissions(&menu, window, cx);
                                     }))
-                                    .child(icon(mode_icon, px(14.), theme.muted_foreground))
+                                    .child(icon(mode_icon, dp(14.), theme.muted_foreground))
                                     .child(mode_label)
-                                    .child(icon("chevron-up", px(12.), theme.muted_foreground)),
+                                    .child(icon("chevron-up", dp(12.), theme.muted_foreground)),
                             )
                             .when(permissions_open, |anchor| {
                                 anchor.child(
                                     deferred(
                                         div()
                                             .absolute()
-                                            .bottom(px(32.))
+                                            .bottom(dp(32.))
                                             .right_0()
                                             .child(self.picker_permissions.clone()),
                                     )
@@ -2493,14 +2497,14 @@ impl EffortBars {
             .flex_none()
             .items_end()
             .self_center()
-            .gap(px(2.))
-            .h(px(14.))
-            .pb(px(2.))
+            .gap(dp(2.))
+            .h(dp(14.))
+            .pb(dp(2.))
             .children((0..self.count).map(|index| {
                 let below = (self.count - 1 - index) as f32;
                 div()
-                    .w(px(2.))
-                    .h(px(Self::HIGHEST - below * step))
+                    .w(dp(2.))
+                    .h(dp(Self::HIGHEST - below * step))
                     .bg(color.opacity(if index < self.filled { 1. } else { 0.4 }))
             }))
     }
@@ -2571,8 +2575,8 @@ pub fn radio(selected: bool, multi: bool, theme: &Theme) -> gpui_kit::Div {
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(16.))
-        .when_else(multi, |mark| mark.rounded(px(4.)), Styled::rounded_full)
+        .size(dp(16.))
+        .when_else(multi, |mark| mark.rounded(dp(4.)), Styled::rounded_full)
         .border_1()
         .border_color(if selected {
             theme.primary
@@ -2582,10 +2586,10 @@ pub fn radio(selected: bool, multi: bool, theme: &Theme) -> gpui_kit::Div {
         .when(selected, |radio| radio.bg(theme.primary))
         .children(selected.then(|| {
             if multi {
-                icon("check", px(12.), theme.primary_foreground).into_any_element()
+                icon("check", dp(12.), theme.primary_foreground).into_any_element()
             } else {
                 div()
-                    .size(px(6.))
+                    .size(dp(6.))
                     .rounded_full()
                     .bg(theme.primary_foreground)
                     .into_any_element()
@@ -2621,17 +2625,17 @@ impl Tint {
 fn banner(border: gpui_kit::Hsla, surface: gpui_kit::Hsla) -> gpui_kit::Div {
     div()
         .relative()
-        .mx(px(22.))
-        .mb(px(-17.))
+        .mx(dp(22.))
+        .mb(dp(-17.))
         .px_1()
-        .pt(px(5.))
-        .pb(px(5. + 17.))
-        .rounded_t(px(16.))
+        .pt(dp(5.))
+        .pb(dp(5. + 17.))
+        .rounded_t(dp(16.))
         .border_1()
         .border_color(border)
         .bg(surface)
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
 }
 
 /// `ComposerBanner.Row`: a glyph, a title with its description beside it, and an action.
@@ -2646,15 +2650,15 @@ fn notice_row(
         .flex()
         .items_center()
         .gap_1()
-        .min_h(px(24.))
+        .min_h(dp(24.))
         .child(
             div()
                 .flex()
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .w(px(24.))
-                .child(icon(glyph, px(12.), theme.muted_foreground)),
+                .w(dp(24.))
+                .child(icon(glyph, dp(12.), theme.muted_foreground)),
         )
         .child(
             div()
@@ -2663,7 +2667,7 @@ fn notice_row(
                 .min_w_0()
                 .gap_1()
                 .whitespace_nowrap()
-                .line_height(px(24.))
+                .line_height(dp(24.))
                 .child(
                     div()
                         .flex_none()
@@ -2695,10 +2699,10 @@ fn notice_button(
         .flex()
         .flex_none()
         .items_center()
-        .h(px(24.))
-        .px(px(7.))
-        .rounded(RADIUS)
-        .rounded_tr(px(12.))
+        .h(dp(24.))
+        .px(dp(7.))
+        .rounded(radius())
+        .rounded_tr(dp(12.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .cursor_pointer()
@@ -2717,15 +2721,15 @@ fn notice_dismiss(
         .id(id)
         .flex()
         .flex_none()
-        .size(px(24.))
+        .size(dp(24.))
         .items_center()
         .justify_center()
-        .rounded(RADIUS)
-        .rounded_tr(px(12.))
+        .rounded(radius())
+        .rounded_tr(dp(12.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .tip(label)
-        .child(icon("x", px(14.), theme.muted_foreground))
+        .child(icon("x", dp(14.), theme.muted_foreground))
 }
 
 fn ghost_icon_button(
@@ -2740,10 +2744,10 @@ fn ghost_icon_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(28.))
-        .rounded(RADIUS)
+        .size(dp(28.))
+        .rounded(radius())
         .hover(move |style| style.bg(hover))
-        .child(icon(name, px(16.), theme.muted_foreground))
+        .child(icon(name, dp(16.), theme.muted_foreground))
 }
 
 /// `STOP_LANDED_CLICK_GUARD_MS`.
@@ -2778,7 +2782,7 @@ fn stop_button(theme: &Theme, size: f32, disabled: bool, cx: &Context<Composer>)
                     .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)))
             },
         )
-        .child(div().size(px(8.)).rounded(px(1.5)).bg(gpui_kit::white()))
+        .child(div().size(dp(8.)).rounded(px(1.5)).bg(gpui_kit::white()))
         .into_any_element()
 }
 
@@ -2786,7 +2790,7 @@ fn card_surface(theme: &Theme) -> gpui_kit::Div {
     div()
         .flex()
         .flex_col()
-        .rounded(RADIUS_2XL)
+        .rounded(radius_2xl())
         .border_1()
         .border_color(theme.composer_border)
         .bg(theme.composer)
@@ -2933,7 +2937,7 @@ impl Render for Composer {
                 .flex()
                 .flex_none()
                 .items_center()
-                .h(px(28.))
+                .h(dp(28.))
                 .px_3()
                 .rounded_full()
                 .text_sm()
@@ -2962,7 +2966,7 @@ impl Render for Composer {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(32.))
+                .size(dp(32.))
                 .rounded_full()
                 .map(|button| {
                     // `bg-message-action`, and `disabled:bg-foreground/12`.
@@ -3006,15 +3010,15 @@ impl Render for Composer {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(28.))
-                    .mr(px(6.))
-                    .rounded(RADIUS)
+                    .size(dp(28.))
+                    .mr(dp(6.))
+                    .rounded(radius())
                     .border_1()
                     .border_color(theme.input)
                     .bg(crate::settings::widgets::outline_bg(&theme))
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .child(icon("chevron-left", px(14.), theme.foreground))
+                    .child(icon("chevron-left", dp(14.), theme.foreground))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let index = this.question_index.saturating_sub(1);
                         this.show_question(index, window, cx);
@@ -3057,7 +3061,7 @@ impl Render for Composer {
         // `resolveRestingComposerControlsLayout`: the permissions chip drops its label first.
         let labels = {
             // Medium weight runs about 2% wider than what is measured.
-            let text = |text: &str| f32::from(crate::ui::text_width(text, px(14.), window)) * 1.02;
+            let text = |text: &str| f32::from(crate::ui::text_width(text, dp(14.), window)) * 1.02;
             let effort = effort_label.as_ref().map_or(0., |label| 4. + text(label))
                 + effort_bars.map_or(0., |bars| 4. + bars.width());
             let model = 40. + text(&model_name).min(224.) + effort;
@@ -3078,10 +3082,10 @@ impl Render for Composer {
                 .id("model-trigger")
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .h(px(28.))
+                .gap(dp(6.))
+                .h(dp(28.))
                 .px_2()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground.opacity(0.8))
@@ -3093,14 +3097,14 @@ impl Render for Composer {
                     this.set_picker_open(open, window, cx);
                 }))
                 .children(selection.as_ref().map(|selection| {
-                    provider_icon(&selection.instance_id, session, px(16.), &theme)
+                    provider_icon(&selection.instance_id, session, dp(16.), &theme)
                 }))
                 // Name and effort read as one label ("6 Luna Medium"): a word space apart.
                 .child(
                     div()
                         .flex()
                         .gap_1()
-                        .child(div().max_w(px(224.)).truncate().child(model_name))
+                        .child(div().max_w(dp(224.)).truncate().child(model_name))
                         .children(effort_bars.map(|bars| bars.draw(theme.muted_foreground)))
                         .children(effort_label.map(|effort| {
                             div()
@@ -3117,7 +3121,7 @@ impl Render for Composer {
                 // The editor lays its placeholder out on one line; the web's wraps, so it is
                 // drawn here, under the empty editor.
                 div()
-                    .px(px(12.))
+                    .px(dp(12.))
                     .pt_4()
                     .pb_2()
                     .text_sm()
@@ -3130,9 +3134,9 @@ impl Render for Composer {
                                     div()
                                         .absolute()
                                         .top_0()
-                                        .left(px(4.))
-                                        .right(px(4.))
-                                        .line_height(BODY_LINE)
+                                        .left(dp(4.))
+                                        .right(dp(4.))
+                                        .line_height(body_line())
                                         .text_color(theme.muted_foreground)
                                         .child(self.placeholder),
                                 )
@@ -3154,7 +3158,7 @@ impl Render for Composer {
                             deferred(
                                 div()
                                     .absolute()
-                                    .bottom(px(32.))
+                                    .bottom(dp(32.))
                                     .right_0()
                                     .child(self.model_picker(&theme, window, cx)),
                             )
@@ -3167,17 +3171,17 @@ impl Render for Composer {
                         div()
                             .relative()
                             .flex_none()
-                            .ml(px(3.))
+                            .ml(dp(3.))
                             .child(
                                 div()
                                     .id("permissions-trigger")
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .h(px(28.))
-                                    .pl(px(6.))
-                                    .pr(px(9.))
-                                    .rounded(RADIUS)
+                                    .gap(dp(6.))
+                                    .h(dp(28.))
+                                    .pl(dp(6.))
+                                    .pr(dp(9.))
+                                    .rounded(radius())
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(ink)
@@ -3200,7 +3204,7 @@ impl Render for Composer {
                                         let menu = this.permissions.clone();
                                         this.toggle_permissions(&menu, window, cx);
                                     }))
-                                    .child(icon(glyph, px(16.), ink))
+                                    .child(icon(glyph, dp(16.), ink))
                                     .when(labels, |chip| chip.child(label)),
                             )
                             .when(open, |anchor| {
@@ -3208,7 +3212,7 @@ impl Render for Composer {
                                     deferred(
                                         div()
                                             .absolute()
-                                            .bottom(px(32.))
+                                            .bottom(dp(32.))
                                             .right_0()
                                             .child(self.permissions.clone()),
                                     )
@@ -3216,15 +3220,15 @@ impl Render for Composer {
                                 )
                             })
                     }))
-                    .child(div().w(px(8.)))
+                    .child(div().w(dp(8.)))
                     .children(previous)
                     .child(
                         ghost_icon_button("voice", "mic", &theme)
                             .when(!dictation, |button| button.opacity(0.64)),
                     )
-                    .child(div().w(px(if question.is_some() { 6. } else { 8. })))
+                    .child(div().w(dp(if question.is_some() { 6. } else { 8. })))
                     .child(primary)
-                    .children(stop.map(|stop| div().ml(px(6.)).child(stop))),
+                    .children(stop.map(|stop| div().ml(dp(6.)).child(stop))),
             );
         let card = match self.provider_subagent(cx) {
             Some(thread) => {
@@ -3245,7 +3249,7 @@ impl Render for Composer {
                     }))
                     .into_any_element()
                 });
-                let glyph = provider_icon(&thread.provider_instance_id, session, px(16.), &theme);
+                let glyph = provider_icon(&thread.provider_instance_id, session, dp(16.), &theme);
                 card_surface(&theme).child(bar(
                     glyph,
                     bar_model.into(),
@@ -3269,8 +3273,8 @@ impl Render for Composer {
             .flex()
             .w_full()
             .justify_center()
-            .px(px(48.))
-            .pb(px(20.))
+            .px(dp(48.))
+            .pb(dp(20.))
             .child(
                 gpui_kit::canvas(
                     move |bounds, _, cx| {
@@ -3309,7 +3313,7 @@ impl Render for Composer {
                             .mb_2()
                             .px_3()
                             .py_2()
-                            .rounded(RADIUS)
+                            .rounded(radius())
                             .bg(theme.destructive.opacity(0.12))
                             .text_xs()
                             .text_color(theme.error_foreground)
@@ -3379,9 +3383,9 @@ fn rail_indicator(theme: &Theme) -> gpui_kit::Div {
     div()
         .absolute()
         .right_0()
-        .top(px(8.))
-        .w(px(3.))
-        .h(px(20.))
+        .top(dp(8.))
+        .w(dp(3.))
+        .h(dp(20.))
         .rounded_full()
         .bg(theme.primary)
 }

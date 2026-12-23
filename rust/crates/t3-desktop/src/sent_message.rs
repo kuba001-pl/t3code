@@ -5,7 +5,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Div, Entity, Hsla, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, canvas, div, linear_color_stop,
-    linear_gradient, px, relative,
+    linear_gradient, relative,
 };
 use t3_client::store::ThreadDetail;
 use t3_client::t3_protocol::common::{Actor, CreationSource, ThreadId};
@@ -13,9 +13,10 @@ use t3_client::t3_protocol::thread::{ItemStatus, TurnItem, TurnItemBody};
 
 use crate::find::Within;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::{Session, ThreadModel};
 use crate::settings::widgets::ghost_muted_button;
-use crate::theme::{RADIUS_2XL, Theme};
+use crate::theme::{Theme, radius_2xl};
 use crate::timeline::Row;
 use crate::ui::{Tipped as _, icon, link};
 
@@ -140,9 +141,9 @@ pub fn steer_marker(item: &TurnItem, place: Place, theme: &Theme) -> Option<AnyE
         .gap_1()
         .mr_1()
         .text_xs()
-        .line_height(px(12.))
+        .line_height(dp(12.))
         .text_color(theme.muted_foreground)
-        .child(icon("redo-2", px(12.), theme.muted_foreground))
+        .child(icon("redo-2", dp(12.), theme.muted_foreground))
         .child(label)
         .tip(tip);
     Some(marker.into_any_element())
@@ -152,8 +153,8 @@ pub fn steer_marker(item: &TurnItem, place: Place, theme: &Theme) -> Option<AnyE
 pub fn app_line(theme: &Theme) -> Div {
     div()
         .mr_1()
-        .text_size(px(11.))
-        .line_height(px(16.))
+        .text_size(dp(11.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground.opacity(0.7))
         .child(t("Sent by T3 Code"))
 }
@@ -217,14 +218,14 @@ pub fn folded(
         .w_full()
         .min_w_0()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .px_3()
         .py_2()
-        .rounded(RADIUS_2XL)
+        .rounded(radius_2xl())
         .cursor_pointer()
         .tab_index(0)
         .focus_visible(move |style| style.shadow(vec![ring.clone()]))
-        .child(icon(glyph, px(16.), muted).flex_none())
+        .child(icon(glyph, dp(16.), muted).flex_none())
         .child(
             div()
                 .flex_none()
@@ -236,7 +237,7 @@ pub fn folded(
         .child(
             icon(
                 if open { "chevron-up" } else { "chevron-down" },
-                px(14.),
+                dp(14.),
                 muted,
             )
             .flex_none(),
@@ -246,10 +247,10 @@ pub fn folded(
         .max_w(relative(0.8))
         .min_w_0()
         .when(open, Styled::w_full)
-        .rounded(RADIUS_2XL)
+        .rounded(radius_2xl())
         .bg(theme.message_surface)
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.foreground)
         .child(header)
         .when(open, |bubble| {
@@ -258,7 +259,7 @@ pub fn folded(
                     .id(SharedString::from(format!("sender-body-{}", item.base.id)))
                     .px_3()
                     .pb_3()
-                    .max_h(px(384.))
+                    .max_h(dp(384.))
                     .overflow_y_scroll()
                     .children(markdown),
             )
@@ -347,7 +348,7 @@ pub fn body(
             .bottom_0()
             .left_0()
             .right_0()
-            .h(px(28.))
+            .h(dp(28.))
             .bg(linear_gradient(
                 180.,
                 linear_color_stop(surface.opacity(0.), 0.),
@@ -376,11 +377,11 @@ pub fn body(
                 .relative()
                 .flex()
                 .flex_col()
-                .when(cut, |text| text.max_h(px(FOLDED)).overflow_hidden())
+                .when(cut, |text| text.max_h(dp(FOLDED)).overflow_hidden())
                 .child(whole)
                 .children(fade),
         )
-        .child(div().flex().justify_end().mt(px(6.)).child(toggle))
+        .child(div().flex().justify_end().mt(dp(6.)).child(toggle))
         .into_any_element()
 }
 

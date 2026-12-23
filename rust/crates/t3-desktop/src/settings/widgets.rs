@@ -8,7 +8,8 @@ use gpui_kit::{
     div, point, px,
 };
 
-use crate::theme::{RADIUS, RADIUS_XL, Theme};
+use crate::prefs::dp;
+use crate::theme::{Theme, radius, radius_xl};
 use crate::ui::icon;
 
 /// Scales a colour's alpha (`border/60` on an already translucent token).
@@ -64,7 +65,7 @@ pub fn section(
         .id(id)
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(dp(10.))
         .child(
             div()
                 .flex()
@@ -73,15 +74,15 @@ pub fn section(
                 .justify_between()
                 .gap_x_4()
                 .gap_y_1()
-                .min_h(px(28.))
+                .min_h(dp(28.))
                 .px_4()
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .min_h(px(28.))
+                        .min_h(dp(28.))
                         .text_base()
-                        .line_height(px(24.))
+                        .line_height(dp(24.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .gap_2()
@@ -92,7 +93,7 @@ pub fn section(
                                 .and_then(|rest| rest.split_once('|'))
                             {
                                 Some((name, text)) => heading
-                                    .child(icon(name, px(16.), theme.foreground))
+                                    .child(icon(name, dp(16.), theme.foreground))
                                     .child(SharedString::from(text.to_owned())),
                                 None => heading.child(title),
                             }
@@ -103,15 +104,15 @@ pub fn section(
                         .flex()
                         .items_center()
                         .justify_end()
-                        .min_h(px(28.))
-                        .min_w(px(28.))
+                        .min_h(dp(28.))
+                        .min_w(dp(28.))
                         .child(action)
                 }))
                 .children(description.map(|description| {
                     div()
                         .w_full()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(description)
                 })),
@@ -125,7 +126,7 @@ pub fn group(rows: Vec<AnyElement>, theme: &Theme) -> Div {
     div()
         .flex()
         .flex_col()
-        .rounded(RADIUS_XL)
+        .rounded(radius_xl())
         .border_1()
         .border_color(fade(theme.border, 0.6))
         .bg(if theme.is_dark() {
@@ -236,7 +237,7 @@ impl Row {
             .flex_col()
             .px_4()
             .pt_3()
-            .pb(if has_children { px(4.) } else { px(12.) })
+            .pb(if has_children { dp(4.) } else { dp(12.) })
             .when(self.disabled, |row| row.opacity(0.64))
             .child(
                 div()
@@ -254,13 +255,13 @@ impl Row {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .min_h(px(20.))
+                                    .gap(dp(6.))
+                                    .min_h(dp(20.))
                                     .child(
                                         div()
                                             .min_w_0()
                                             .text_sm()
-                                            .line_height(px(20.))
+                                            .line_height(dp(20.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if self.disabled {
                                                 muted
@@ -276,8 +277,8 @@ impl Row {
                                         div()
                                             .flex()
                                             .flex_none()
-                                            .h(px(20.))
-                                            .min_w(px(20.))
+                                            .h(dp(20.))
+                                            .min_w(dp(20.))
                                             .items_center()
                                             .justify_center()
                                             .child(reset)
@@ -285,17 +286,17 @@ impl Row {
                             )
                             .children(self.description.map(|description| {
                                 div()
-                                    .max_w(px(672.))
+                                    .max_w(dp(672.))
                                     .text_xs()
-                                    .line_height(px(18.))
+                                    .line_height(dp(18.))
                                     .text_color(muted)
                                     .child(description)
                             }))
                             .children(self.status.map(|status| {
                                 div()
-                                    .pt(px(2.))
+                                    .pt(dp(2.))
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .text_color(muted)
                                     .child(status)
                             })),
@@ -348,9 +349,9 @@ pub fn switch(
         .flex()
         .flex_none()
         .items_center()
-        .w(px(30.))
-        .h(px(18.))
-        .p(px(2.))
+        .w(dp(30.))
+        .h(dp(18.))
+        .p(dp(2.))
         .rounded_full()
         .bg(if checked { theme.primary } else { theme.input })
         .when(checked, Styled::justify_end)
@@ -358,7 +359,7 @@ pub fn switch(
         .when(!disabled, |track| tabbed(track.cursor_pointer(), theme))
         .child(
             div()
-                .size(px(14.))
+                .size(dp(14.))
                 .rounded_full()
                 .bg(thumb)
                 .shadow(shadow_xs(theme)),
@@ -378,12 +379,12 @@ pub fn mixed_switch(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .flex_none()
         .items_center()
         .justify_center()
-        .w(px(30.))
-        .h(px(18.))
+        .w(dp(30.))
+        .h(dp(18.))
         .rounded_full()
         .bg(theme.input)
         .cursor_pointer()
-        .child(div().size(px(14.)).rounded_full().bg(fade(thumb, 0.7)));
+        .child(div().size(dp(14.)).rounded_full().bg(fade(thumb, 0.7)));
     tabbed(control, theme)
 }
 
@@ -430,7 +431,7 @@ pub fn select_trigger(
     let edge = theme.ring;
     let ring = BoxShadow {
         color: fade(edge, 0.24),
-        spread_radius: px(3.),
+        spread_radius: dp(3.),
         ..crate::work_log::ring(theme)
     };
     div()
@@ -441,18 +442,18 @@ pub fn select_trigger(
         .flex_none()
         .items_center()
         .justify_between()
-        .gap(px(4.))
+        .gap(dp(4.))
         .w(px(width))
-        .h(px(28.))
-        .pl(px(9.))
-        .pr(px(5.))
-        .rounded(RADIUS)
+        .h(dp(28.))
+        .pl(dp(9.))
+        .pr(dp(5.))
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(field_bg(theme))
         .shadow(shadow_xs(theme))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.foreground)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
@@ -460,7 +461,7 @@ pub fn select_trigger(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .flex_1()
                 .min_w_0()
                 .children(lead)
@@ -474,7 +475,7 @@ pub fn select_trigger(
                         .child(label.into()),
                 ),
         )
-        .child(icon("chevron-down", px(14.), fade(theme.icon_muted, 0.7)).flex_none())
+        .child(icon("chevron-down", dp(14.), fade(theme.icon_muted, 0.7)).flex_none())
 }
 
 /// `Button variant="outline"` at a given size: `xs` 24px/12px text, `sm` 28px/14px.
@@ -516,16 +517,16 @@ pub fn outline_button_with(
         .flex_none()
         .items_center()
         .justify_center()
-        .gap(px(if small { 4. } else { 6. }))
+        .gap(dp(if small { 4. } else { 6. }))
         .h(px(height))
         .px(px(pad))
-        .rounded(RADIUS)
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(outline_bg(theme))
         .shadow(shadow_xs(theme))
-        .when(small, |button| button.text_xs().line_height(px(16.)))
-        .when(!small, |button| button.text_sm().line_height(px(20.)))
+        .when(small, |button| button.text_xs().line_height(dp(16.)))
+        .when(!small, |button| button.text_sm().line_height(dp(20.)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .cursor_pointer()
@@ -577,9 +578,9 @@ fn ghost_colored(
         .h(px(height))
         .when(square, |button| button.w(px(height)))
         .when(!square, Styled::px_2)
-        .rounded(RADIUS)
+        .rounded(radius())
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(text)
         .cursor_pointer()
@@ -587,7 +588,7 @@ fn ghost_colored(
         .children(icon_name.map(|name| {
             icon(
                 name,
-                px(if square && height >= 28. { 16. } else { 14. }),
+                dp(if square && height >= 28. { 16. } else { 14. }),
                 theme.muted_foreground,
             )
         }))
@@ -603,11 +604,11 @@ pub fn reset_button(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .flex()
         .items_center()
         .justify_center()
-        .size(px(20.))
-        .rounded(px(6.))
+        .size(dp(20.))
+        .rounded(dp(6.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .child(icon("undo-2", px(12.), theme.muted_foreground));
+        .child(icon("undo-2", dp(12.), theme.muted_foreground));
     tabbed(control, theme)
 }
 
@@ -617,12 +618,12 @@ pub fn badge(label: impl Into<SharedString>, color: Hsla, bg: Hsla) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .h(px(20.))
-        .px(px(6.))
-        .rounded(px(4.))
+        .h(dp(20.))
+        .px(dp(6.))
+        .rounded(dp(4.))
         .bg(bg)
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(color)
         .child(label.into())
@@ -649,13 +650,13 @@ pub fn empty(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(40.))
-                .rounded(RADIUS)
+                .size(dp(40.))
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.card)
                 .shadow(shadow_xs(theme))
-                .child(icon(icon_name, px(20.), theme.foreground)),
+                .child(icon(icon_name, dp(20.), theme.foreground)),
         )
         .child(
             div()
@@ -663,11 +664,11 @@ pub fn empty(
                 .flex_col()
                 .items_center()
                 .gap_1()
-                .max_w(px(384.))
+                .max_w(dp(384.))
                 .child(
                     div()
                         .text_base()
-                        .line_height(px(24.))
+                        .line_height(dp(24.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .child(title.into()),
@@ -675,7 +676,7 @@ pub fn empty(
                 .children(description.map(|description| {
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(theme.muted_foreground)
                         .child(description)
                 })),
@@ -690,13 +691,13 @@ pub fn kbd(label: impl Into<SharedString>, theme: &Theme) -> Div {
         .flex_none()
         .items_center()
         .justify_center()
-        .h(px(20.))
-        .min_w(px(20.))
+        .h(dp(20.))
+        .min_w(dp(20.))
         .px_1()
-        .rounded(px(4.))
+        .rounded(dp(4.))
         .bg(fade(theme.sidebar_foreground, 0.071))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.muted_foreground)
         .child(label.into())
@@ -731,11 +732,11 @@ pub fn select_item(
         .flex()
         .items_center()
         .gap_2()
-        .h(px(28.))
+        .h(dp(28.))
         .px_2()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.foreground)
         .cursor_pointer()
         // A picked select row keeps its fill under the pointer.
@@ -746,10 +747,10 @@ pub fn select_item(
             row.child(
                 div()
                     .flex()
-                    .size(px(16.))
+                    .size(dp(16.))
                     .items_center()
                     .justify_center()
-                    .children(selected.then(|| icon("check", px(16.), theme.foreground))),
+                    .children(selected.then(|| icon("check", dp(16.), theme.foreground))),
             )
         })
         .children(lead)
@@ -800,9 +801,9 @@ pub fn field(theme: &Theme, width: Option<f32>) -> Div {
         .flex_none()
         .items_center()
         .when_some(width, |field, width| field.w(px(width)))
-        .h(px(28.))
-        .px(px(10.))
-        .rounded(RADIUS)
+        .h(dp(28.))
+        .px(dp(10.))
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(field_bg(theme))
@@ -817,7 +818,7 @@ pub fn focus_ring(field: Div, theme: &Theme) -> Div {
         color: theme.ring.opacity(0.24),
         offset: point(px(0.), px(0.)),
         blur_radius: px(0.),
-        spread_radius: px(4.),
+        spread_radius: dp(4.),
         inset: true,
     }])
 }

@@ -6,7 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, deferred, div, px,
+    StatefulInteractiveElement, Styled, Subscription, Window, deferred, div,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::{ProjectId, ThreadId};
@@ -16,10 +16,11 @@ use crate::add_to_machine::{AddToMachineDialog, Cloned};
 use crate::composer::radio;
 use crate::dialog::{self, Dismissed};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::session::machine::Machine;
 use crate::settings::widgets::{fade, field, focus_ring, menu_item, select_trigger};
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::toast::{Kind, Toast};
 use crate::ui::{icon, theme};
 
@@ -94,7 +95,7 @@ fn notice(text: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
 fn plain_notice(theme: &Theme) -> gpui_kit::Div {
     div()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.muted_foreground)
 }
 
@@ -240,21 +241,21 @@ impl Render for MoveDialog {
             .filter(|picked| targets.iter().any(|(target, ..)| target == picked));
         let search_focus = gpui_kit::Focusable::focus_handle(self.search.read(cx), cx);
         let search = field(&theme, None)
-            .h(px(32.))
+            .h(dp(32.))
             .w_full()
-            .px(px(11.))
+            .px(dp(11.))
             .gap_2()
             .when(search_focus.is_focused(window), |frame| {
                 focus_ring(frame, &theme)
             })
-            .child(icon("search", px(16.), theme.muted_foreground.opacity(0.8)).mx(px(-2.)))
+            .child(icon("search", dp(16.), theme.muted_foreground.opacity(0.8)).mx(dp(-2.)))
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.search)
                         .appearance(false)
                         .disabled(self.pending)
                         .px_0()
-                        .h(px(30.)),
+                        .h(dp(30.)),
                 ),
             )
             // Escape clears a search before it closes the dialog.
@@ -279,8 +280,8 @@ impl Render for MoveDialog {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .p(px(12.))
-                    .rounded(RADIUS)
+                    .p(dp(12.))
+                    .rounded(radius())
                     .border_1()
                     .border_color(theme.border)
                     .cursor_pointer()
@@ -291,7 +292,7 @@ impl Render for MoveDialog {
                             .child(
                                 div()
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(title),
                             )
@@ -299,7 +300,7 @@ impl Render for MoveDialog {
                                 div()
                                     .font_family(crate::prefs::mono_font())
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .text_color(theme.muted_foreground)
                                     .child(root)
                             })),
@@ -322,7 +323,7 @@ impl Render for MoveDialog {
                     .flex_col()
                     .gap_1()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
@@ -332,7 +333,7 @@ impl Render for MoveDialog {
                         div()
                             .font_family(crate::prefs::mono_font())
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_color(theme.muted_foreground)
                             .child(source),
                     )
@@ -630,13 +631,13 @@ impl HandoffDialog {
                 .id(("handoff-machine", index))
                 .flex()
                 .items_start()
-                .gap(px(10.))
+                .gap(dp(10.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(ink)
                 .child(
                     radio(chosen == Some(&option["environmentId"]), false, theme)
-                        .mt(px(2.))
+                        .mt(dp(2.))
                         .when(!able, |radio| radio.opacity(0.64)),
                 )
                 .child(
@@ -644,14 +645,14 @@ impl HandoffDialog {
                         .flex()
                         .flex_col()
                         .min_w_0()
-                        .gap(px(2.))
+                        .gap(dp(2.))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
+                                .gap(dp(6.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(icon(glyph, px(14.), ink))
+                                .child(icon(glyph, dp(14.), ink))
                                 .child(div().truncate().child(
                                     option["label"].as_str().unwrap_or_default().to_owned(),
                                 )),
@@ -659,7 +660,7 @@ impl HandoffDialog {
                         .children(option["reason"].as_str().map(|reason| {
                             div()
                                 .text_xs()
-                                .line_height(px(16.))
+                                .line_height(dp(16.))
                                 .text_color(theme.muted_foreground)
                                 .child(reason.to_owned())
                         })),
@@ -715,10 +716,10 @@ impl HandoffDialog {
         });
         let popup = self.project_open.then(|| {
             deferred(
-                div().absolute().top(px(32.)).left_0().child(
+                div().absolute().top(dp(32.)).left_0().child(
                     crate::menu::surface(theme)
                         .id("handoff-projects")
-                        .min_w(px(462.))
+                        .min_w(dp(462.))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             this.project_open = false;
                             cx.notify();
@@ -757,7 +758,7 @@ impl Render for HandoffDialog {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(icon("loader-circle", px(14.), theme.muted_foreground))
+                .child(icon("loader-circle", dp(14.), theme.muted_foreground))
                 .child(t("Asking linked machines…"))
                 .into_any_element(),
             Some(Err(error)) => notice(error.clone(), &theme)

@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use crate::prefs::dp;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Div, ElementId, Entity, FocusHandle, Hsla,
     InteractiveElement, Interactivity, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement,
@@ -350,7 +351,7 @@ fn pressed(
 
 /// Scrolls a long menu so far that the row is in view.
 fn show(row: &Bounds<Pixels>, scroll: &ScrollHandle) {
-    let (view, edge) = (scroll.bounds(), px(5.));
+    let (view, edge) = (scroll.bounds(), dp(5.));
     let below = row.bottom() + edge - view.bottom();
     let above = view.top() + edge - row.top();
     let by = below.max(px(0.)) - above.max(px(0.));

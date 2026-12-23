@@ -4,12 +4,13 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::config::{ServerProvider, ServerProviderModel};
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::SettingsView;
 use crate::settings::widgets::{self, Row};
 use crate::theme::Theme;
@@ -244,16 +245,16 @@ pub fn environment_row(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .p_2()
-                    .rounded(px(8.))
+                    .rounded(dp(8.))
                     .border_1()
                     .border_color(theme.border)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(dp(6.))
                             .child(name_input)
                             .child(remove),
                     )
@@ -261,7 +262,7 @@ pub fn environment_row(
                         div()
                             .flex()
                             .items_start()
-                            .gap(px(6.))
+                            .gap(dp(6.))
                             .child(value_input)
                             .child(lock),
                     ),
@@ -270,7 +271,7 @@ pub fn environment_row(
         list = list.child(
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(if redacted {
                     t("Sensitive values are stored separately and never returned to the app. Enter a new value to rename a saved one or make it plain text.")
@@ -297,11 +298,11 @@ fn micro_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(20.))
-        .rounded(px(6.))
+        .size(dp(20.))
+        .rounded(dp(6.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .child(icon(name, px(12.), color))
+        .child(icon(name, dp(12.), color))
 }
 
 /// `readCustomModelEntries` on `config.customModels`.
@@ -540,16 +541,16 @@ pub fn models(
             .flex_none()
             .items_center()
             .gap_1()
-            .h(px(24.))
+            .h(dp(24.))
             .px_2()
-            .rounded(crate::theme::RADIUS)
+            .rounded(crate::theme::radius())
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
             .cursor_pointer()
             .hover(move |style| style.bg(hover).text_color(foreground))
-            .children(lead.map(|name| icon(name, px(12.), theme.muted_foreground)))
+            .children(lead.map(|name| icon(name, dp(12.), theme.muted_foreground)))
             .child(label.to_owned())
     };
     let adding_key = format!("provider-{id}-adding-model");
@@ -561,7 +562,7 @@ pub fn models(
         .justify_between()
         .gap_2();
     if show_filter {
-        toolbar = toolbar.child(div().w(px(224.)).child(view.wide_text_field(
+        toolbar = toolbar.child(div().w(dp(224.)).child(view.wide_text_field(
             &filter_key,
             "",
             t("Filter models"),
@@ -595,7 +596,7 @@ pub fn models(
     counts_cell = counts_cell.child(
         div()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(theme.muted_foreground)
             .child(counts),
     );
@@ -603,7 +604,7 @@ pub fn models(
     if driver != "antigravity" && !adding {
         let adding_key = adding_key.clone();
         toolbar = toolbar.child(
-            div().ml_auto().mr(px(-8.)).child(
+            div().ml_auto().mr(dp(-8.)).child(
                 ghost(
                     format!("provider-{id}-add-model"),
                     Some("plus"),
@@ -617,14 +618,14 @@ pub fn models(
         );
     }
 
-    let mut list = div().flex().flex_col().mt_2().mx(px(-8.));
+    let mut list = div().flex().flex_col().mt_2().mx(dp(-8.));
     if visible.is_empty() {
         list = list.child(
             div()
                 .px_2()
                 .py_2()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(if filtering {
                     t("No models match.")
@@ -648,10 +649,10 @@ pub fn models(
                 list = list.child(
                     div()
                         .px_2()
-                        .pb(px(6.))
-                        .pt(px(if index == 0 { 4. } else { 20. }))
-                        .text_size(px(11.))
-                        .line_height(px(16.))
+                        .pb(dp(6.))
+                        .pt(dp(if index == 0 { 4. } else { 20. }))
+                        .text_size(dp(11.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(label),
                 );
@@ -751,7 +752,7 @@ pub fn models(
             div()
                 .mb_3()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(t("Model preferences and custom models are saved on the selected environment and shared across connected devices.")),
         )
@@ -927,7 +928,7 @@ fn model_row(
         .flex_none()
         .items_center()
         .justify_end()
-        .gap(px(2.));
+        .gap(dp(2.));
     if !hidden && !filtering {
         actions =
             actions
@@ -998,12 +999,12 @@ fn model_row(
         .flex()
         .items_center()
         .gap_2()
-        .h(px(28.))
+        .h(dp(28.))
         .px_2()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .hover(move |style| style.bg(hover))
         .when(hidden, |row| row.opacity(0.5))
-        .child(div().w(px(24.)).flex_none().child(star))
+        .child(div().w(dp(24.)).flex_none().child(star))
         .child(
             div()
                 .flex()
@@ -1035,7 +1036,7 @@ fn model_row(
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .font_family(crate::prefs::mono_font())
-                            .text_size(px(11.))
+                            .text_size(dp(11.))
                             .text_color(widgets::fade(theme.muted_foreground, 0.7))
                             .child(model.slug.clone()),
                     )
@@ -1044,7 +1045,7 @@ fn model_row(
                     line.child(
                         div()
                             .flex_none()
-                            .text_size(px(11.))
+                            .text_size(dp(11.))
                             .text_color(widgets::fade(theme.muted_foreground, 0.7))
                             .child("custom"),
                     )
@@ -1053,11 +1054,11 @@ fn model_row(
         .child(
             div()
                 .flex_none()
-                .text_size(px(11.))
+                .text_size(dp(11.))
                 .text_color(widgets::fade(theme.muted_foreground, 0.7))
                 .child(model.labels.join(" · ")),
         )
-        .child(actions.min_w(px(88.)))
+        .child(actions.min_w(dp(88.)))
         .child(switch)
         .into_any_element()
 }
@@ -1079,13 +1080,13 @@ fn small_switch(
         .flex()
         .flex_none()
         .items_center()
-        .w(px(26.))
-        .h(px(16.))
-        .p(px(2.))
+        .w(dp(26.))
+        .h(dp(16.))
+        .p(dp(2.))
         .rounded_full()
         .bg(if checked { theme.primary } else { theme.input })
         .when(checked, Styled::justify_end)
         .when(disabled, |track| track.opacity(0.64))
         .when(!disabled, Styled::cursor_pointer)
-        .child(div().size(px(12.)).rounded_full().bg(thumb))
+        .child(div().size(dp(12.)).rounded_full().bg(thumb))
 }

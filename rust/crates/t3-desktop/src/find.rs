@@ -25,6 +25,7 @@ use query::Query;
 
 use crate::i18n::t;
 use crate::palette::FindAt;
+use crate::prefs::dp;
 use crate::session::{Session, ThreadModel};
 use crate::timeline::Row;
 use crate::ui::{Tipped as _, theme};
@@ -561,9 +562,9 @@ impl ThreadFind {
                     let area = sideways.bounds();
                     let mut offset = sideways.offset();
                     if line.left() < area.left() {
-                        offset.x -= line.left() - area.left() - px(16.);
+                        offset.x -= line.left() - area.left() - dp(16.);
                     } else if line.right() > area.right() {
-                        offset.x -= line.right() - area.right() + px(16.);
+                        offset.x -= line.right() - area.right() + dp(16.);
                     }
                     sideways.set_offset(offset);
                 }
@@ -581,7 +582,7 @@ impl ThreadFind {
                         item_ix: row,
                         offset_in_item: px(0.),
                     });
-                    list.scroll_by(px(-MARGIN));
+                    list.scroll_by(dp(-MARGIN));
                 }
             }
             _ => {}
@@ -618,7 +619,7 @@ impl ThreadFind {
                     .flex()
                     .flex_none()
                     .justify_center()
-                    .min_w(px(40.))
+                    .min_w(dp(40.))
                     .text_xs()
                     .text_color(if none {
                         theme.destructive

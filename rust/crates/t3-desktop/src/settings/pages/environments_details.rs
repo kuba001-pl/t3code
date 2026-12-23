@@ -4,7 +4,7 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    SharedString, StatefulInteractiveElement, Styled, div,
 };
 use t3_client::t3_protocol::shell::ServerKey;
 
@@ -16,6 +16,7 @@ use super::fleet::{EdgeKind, Graph, Linking, NodeKind, Outgoing};
 use super::{environments, links};
 use crate::i18n::t;
 use crate::peer_links::{Health, PeerLink};
+use crate::prefs::dp;
 use crate::settings::SettingsView;
 use crate::settings::widgets;
 use crate::theme::Theme;
@@ -34,11 +35,11 @@ pub(super) fn render(
         graph.edges[edge].access().map(|_| edge)
     });
     let panel = div()
-        .min_h(px(80.))
+        .min_h(dp(80.))
         .border_t_1()
         .border_color(widgets::fade(theme.border, 0.6))
         .text_xs()
-        .line_height(px(16.));
+        .line_height(dp(16.));
     match (node, edge) {
         (Some(node), _) => panel.children(node_details(view, graph, node, theme, cx)),
         (_, Some(edge)) => {
@@ -75,7 +76,7 @@ fn heading(title: String, detail: Option<String>, theme: &Theme) -> Div {
         .child(
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(title),
@@ -116,7 +117,7 @@ fn node_details(
     let item = &graph.nodes[node];
     let label = item.label.clone();
     let muted = theme.muted_foreground;
-    let note = |text: String| div().max_w(px(672.)).text_color(muted).child(text);
+    let note = |text: String| div().max_w(dp(672.)).text_color(muted).child(text);
     match &item.kind {
         NodeKind::Client => {
             let hosts = &view.host.read(cx).machines;
@@ -223,7 +224,7 @@ fn node_details(
                             div()
                                 .mb_1()
                                 .flex()
-                                .min_h(px(24.))
+                                .min_h(dp(24.))
                                 .items_center()
                                 .gap_3()
                                 .children(title.map(|title| {
@@ -234,7 +235,7 @@ fn node_details(
                                 }))
                                 .children(action),
                         )
-                        .children((!rows.is_empty()).then(|| div().mx(px(-6.)).children(rows)))
+                        .children((!rows.is_empty()).then(|| div().mx(dp(-6.)).children(rows)))
                 };
             vec![
                 row,
@@ -331,15 +332,15 @@ fn link_rows(
                 .flex()
                 .items_center()
                 .gap_3()
-                .px(px(6.))
+                .px(dp(6.))
                 .py_1()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover_bg))
                 .child(access_meter(link.access, 1., theme.foreground.opacity(0.8)))
                 .child(
                     div()
-                        .w(px(160.))
+                        .w(dp(160.))
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
@@ -347,7 +348,7 @@ fn link_rows(
                 )
                 .child(
                     div()
-                        .w(px(160.))
+                        .w(dp(160.))
                         .truncate()
                         .text_color(theme.foreground.opacity(0.8))
                         .child(link.access.about().0),
@@ -358,7 +359,7 @@ fn link_rows(
                         .min_w_0()
                         .truncate()
                         .font_family(crate::prefs::mono_font())
-                        .text_size(px(11.))
+                        .text_size(dp(11.))
                         .text_color(theme.muted_foreground)
                         .children(link.urls.first().cloned()),
                 )
@@ -367,7 +368,7 @@ fn link_rows(
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .text_color(ink)
                         .child(health_glyph(health, 1., theme))
                         .child(state),
@@ -409,11 +410,11 @@ fn link_details(
         .flex_wrap()
         .min_w_0()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .child(endpoint(item.from))
-        .child(icon("arrow-right", px(14.), theme.muted_foreground))
+        .child(icon("arrow-right", dp(14.), theme.muted_foreground))
         .child(endpoint(item.to));
     let source = machine_key(view, &graph.nodes[item.from].id, cx);
     let back = (link_back && links::back_offered(view, graph, item.from, item.to, cx)).then(|| {
@@ -464,7 +465,7 @@ fn facts(link: &PeerLink, health: &Health, theme: &Theme) -> Div {
             .gap_4()
             .child(
                 div()
-                    .w(px(76.))
+                    .w(dp(76.))
                     .flex_none()
                     .text_color(theme.muted_foreground)
                     .child(term),
@@ -487,7 +488,7 @@ fn facts(link: &PeerLink, health: &Health, theme: &Theme) -> Div {
     let status = div()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .text_color(if health.needs_attention() {
             health_tone(health, theme)
         } else {
@@ -497,15 +498,15 @@ fn facts(link: &PeerLink, health: &Health, theme: &Theme) -> Div {
         .child(div().min_w_0().child(health.text()));
     let addresses = div()
         .font_family(crate::prefs::mono_font())
-        .text_size(px(11.))
+        .text_size(dp(11.))
         .text_color(ink)
         .children(link.urls.iter().map(|url| div().child(url.clone())));
     let date = |iso: &str| plain(crate::time::date_time(iso));
     div()
-        .max_w(px(672.))
+        .max_w(dp(672.))
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(dp(6.))
         .child(fact(t("Access"), access))
         .child(fact(
             crate::i18n::meaning(0xcc77_db78_ab83_646f, "Status"),

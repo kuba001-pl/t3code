@@ -4,7 +4,7 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
 };
 use markdown::mdast::Node;
 use serde_json::{Value, json};
@@ -12,8 +12,9 @@ use t3_client::store::ThreadDetail;
 use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 
 /// A footer's Reply: the composer of the session takes the record.
 pub struct ReplyRequested(pub Value);
@@ -322,12 +323,12 @@ pub fn card(
     div()
         .id(id)
         .min_w_0()
-        .when(!last, |card| card.mb(px(10.4)))
-        .rounded(RADIUS)
-        .px(px(10.))
-        .py(px(6.))
+        .when(!last, |card| card.mb(dp(10.4)))
+        .rounded(radius())
+        .px(dp(10.))
+        .py(dp(6.))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .bg(gpui_kit::black().opacity(rest))
         .text_color(theme.muted_foreground)
         .cursor_pointer()
@@ -336,7 +337,7 @@ pub fn card(
             div()
                 .truncate()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground.opacity(0.8))
                 .child(titles)

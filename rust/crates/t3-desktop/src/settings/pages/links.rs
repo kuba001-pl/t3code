@@ -10,7 +10,7 @@ use futures_util::StreamExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AsyncApp, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::errors::RpcError;
@@ -23,6 +23,7 @@ use super::{Choice, dialogs, wizard};
 use crate::environments::is_loopback;
 use crate::i18n::t;
 use crate::peer_links::{Access, Health, PeerLink};
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::session::grants::Grants;
 use crate::session::machine::Machine;
@@ -162,13 +163,13 @@ fn list(view: &mut SettingsView, key: ServerKey, cx: &mut Context<SettingsView>)
 /// `size="xs" variant="default"` with a plus: starts a link from one machine.
 pub(super) fn link_button(id: impl Into<SharedString>, theme: &Theme) -> Stateful<Div> {
     wizard::primary_button(id, t("Link"), false, theme)
-        .h(px(24.))
-        .px(px(8.))
+        .h(dp(24.))
+        .px(dp(8.))
         .gap_1()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .flex_row_reverse()
-        .child(icon("plus", px(12.), theme.primary_foreground))
+        .child(icon("plus", dp(12.), theme.primary_foreground))
 }
 
 /// The links of every machine that offers them, one section each.
@@ -285,21 +286,21 @@ fn link_row(
                 .min_w_0()
                 .gap_1()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(muted)
                 .child(
                     div()
                         .flex()
-                        .min_h(px(20.))
+                        .min_h(dp(20.))
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .child(
                             div()
                                 .id(SharedString::from(format!(
                                     "link-dot-{key}-{}",
                                     link.environment_id
                                 )))
-                                .size(px(8.))
+                                .size(dp(8.))
                                 .flex_none()
                                 .rounded_full()
                                 .bg(dot)
@@ -309,7 +310,7 @@ fn link_row(
                             div()
                                 .truncate()
                                 .text_sm()
-                                .line_height(px(20.))
+                                .line_height(dp(20.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
                                 .child(link.label.clone()),
@@ -932,7 +933,7 @@ pub(super) fn dialog(
 fn label(text: &'static str, theme: &Theme) -> Div {
     div()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .child(text)
@@ -941,13 +942,13 @@ fn label(text: &'static str, theme: &Theme) -> Div {
 fn hint(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .child(text.into())
 }
 
 fn stack() -> Div {
-    div().flex().flex_col().gap(px(6.))
+    div().flex().flex_col().gap(dp(6.))
 }
 
 /// `LinkAccessPicker`.
@@ -1009,23 +1010,23 @@ fn back_row(
         .id("dialog-link-back")
         .flex()
         .items_start()
-        .gap(px(10.))
+        .gap(dp(10.))
         .when(!busy, |row| {
             row.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
                 change(this, cx, |dialog| dialog.back = !dialog.back);
             }))
         })
-        .child(div().mt(px(2.)).child(checkbox(dialog.back, busy, theme)))
+        .child(div().mt(dp(2.)).child(checkbox(dialog.back, busy, theme)))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.))
+                .gap(dp(2.))
                 .min_w_0()
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(title),
@@ -1052,19 +1053,19 @@ fn alert(
         .flex()
         .items_start()
         .gap_2()
-        .px(px(14.))
+        .px(dp(14.))
         .py_3()
-        .rounded(crate::theme::RADIUS_XL)
+        .rounded(crate::theme::radius_xl())
         .border_1()
         .border_color(line)
         .bg(fill)
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .children(warning.then(|| {
             div()
-                .mt(px(2.))
+                .mt(dp(2.))
                 .flex_none()
-                .child(icon("triangle-alert", px(16.), theme.warning))
+                .child(icon("triangle-alert", dp(16.), theme.warning))
         }))
         .child(
             div()
@@ -1769,7 +1770,7 @@ fn several_dialog(
         fields.push(
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(text)
                 .into_any_element(),
@@ -1840,9 +1841,9 @@ fn several_dialog(
                 .child(
                     div()
                         .id("link-machines")
-                        .max_h(px(288.))
+                        .max_h(dp(288.))
                         .overflow_y_scroll()
-                        .rounded(px(10.))
+                        .rounded(dp(10.))
                         .border_1()
                         .border_color(theme.border)
                         .children(rows),
@@ -1979,11 +1980,11 @@ fn machine_row(
         .id(SharedString::from(format!("link-machine-{key}")))
         .flex()
         .items_center()
-        .gap(px(10.))
+        .gap(dp(10.))
         .px_3()
         .py_2()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .when(enabled, |row| {
             row.cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1997,7 +1998,7 @@ fn machine_row(
                 }))
         })
         .child(checkbox(checked, !enabled, theme))
-        .child(icon(target.icon, px(16.), theme.muted_foreground))
+        .child(icon(target.icon, dp(16.), theme.muted_foreground))
         .child(
             div()
                 .flex_1()

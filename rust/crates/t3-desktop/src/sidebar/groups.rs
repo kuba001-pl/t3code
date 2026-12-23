@@ -14,10 +14,11 @@ use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
 use super::drag::Key;
-use super::{Pick, ROW_RADIUS, Section, Sidebar, draft_mark, is_open, snooze_label};
+use super::{Pick, Section, Sidebar, draft_mark, is_open, snooze_label};
 use crate::context_menu::{Item, MenuState};
 use crate::i18n::t;
-use crate::project_icon::{ICON_SIZE, project_icon_with};
+use crate::prefs::dp;
+use crate::project_icon::{icon_size, project_icon_with};
 use crate::session::Session;
 use crate::theme::Theme;
 use crate::thread_groups::{self, Request};
@@ -194,7 +195,7 @@ impl Sidebar {
         let (hover, lit) = (theme.sidebar_row_hover, theme.sidebar_foreground);
         let accent = theme.accent;
         let count = div()
-            .min_w(px(12.))
+            .min_w(dp(12.))
             .text_center()
             .text_xs()
             .font_weight(FontWeight::NORMAL)
@@ -210,12 +211,12 @@ impl Sidebar {
             .min_w_0()
             .items_center()
             .gap_2()
-            .pl(px(6.))
-            .pr(px(10.))
-            .rounded(ROW_RADIUS)
+            .pl(dp(6.))
+            .pr(dp(10.))
+            .rounded(dp(6.))
             .cursor_pointer()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if outline.active {
                 lit
@@ -229,7 +230,7 @@ impl Sidebar {
                 } else {
                     "chevron-down"
                 },
-                px(12.),
+                dp(12.),
                 theme.icon_muted,
             ))
             .child(
@@ -244,7 +245,7 @@ impl Sidebar {
                     .folded
                     .then(|| dot(members, theme))
                     .flatten()
-                    .map(|color| div().flex_none().size(px(6.)).rounded_full().bg(color)),
+                    .map(|color| div().flex_none().size(dp(6.)).rounded_full().bg(color)),
             )
             .children(outline.wake.as_deref().map(|wake| {
                 div()
@@ -255,7 +256,7 @@ impl Sidebar {
                     .text_xs()
                     .font_weight(FontWeight::NORMAL)
                     .text_color(theme.info_foreground)
-                    .child(icon("clock", px(12.), theme.info_foreground))
+                    .child(icon("clock", dp(12.), theme.info_foreground))
                     .child(snooze::wake_label(wake, time::now_ms()))
             }))
             .when(pull_requests > 0, |row| {
@@ -264,11 +265,11 @@ impl Sidebar {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(2.))
+                        .gap(dp(2.))
                         .text_xs()
                         .font_weight(FontWeight::NORMAL)
                         .text_color(theme.secondary_label)
-                        .child(icon("git-pull-request", px(12.), theme.secondary_label))
+                        .child(icon("git-pull-request", dp(12.), theme.secondary_label))
                         .child(pull_requests.to_string()),
                 )
             })
@@ -295,14 +296,14 @@ impl Sidebar {
                 div()
                     .id("group-actions")
                     .flex()
-                    .size(px(24.))
+                    .size(dp(24.))
                     .items_center()
                     .justify_center()
-                    .rounded(ROW_RADIUS)
+                    .rounded(dp(6.))
                     .cursor_pointer()
                     .when(menu_open, |button| button.bg(accent))
                     .hover(move |style| style.bg(accent))
-                    .child(icon("ellipsis", px(14.), theme.muted_foreground))
+                    .child(icon("ellipsis", dp(14.), theme.muted_foreground))
                     .child(
                         canvas(
                             {
@@ -321,7 +322,7 @@ impl Sidebar {
                         // `side="bottom" align="end"`, 4px under the button.
                         let button = this.group_buttons.borrow().get(&pressed.id).copied();
                         if let Some(button) = button {
-                            let at = point(button.right(), button.bottom() + px(4.));
+                            let at = point(button.right(), button.bottom() + dp(4.));
                             this.open_group_menu(&pressed, at, Anchor::TopRight, window, cx);
                         }
                     })),
@@ -334,7 +335,7 @@ impl Sidebar {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(36.))
+            .h(dp(36.))
             .pt_1()
             .mb(px(1.))
             .child(button)
@@ -383,16 +384,16 @@ impl Sidebar {
                 .map(|until| snooze_label(until, theme))
         } else {
             indicator_style(ThreadIndicator::of(thread), theme)
-                .map(|(_, glyph, color)| icon(glyph, px(12.), color).into_any_element())
+                .map(|(_, glyph, color)| icon(glyph, dp(12.), color).into_any_element())
         };
         let title = match self.rename_input(thread, theme, cx) {
-            Some(input) => input.mx(px(-4.)),
+            Some(input) => input.mx(dp(-4.)),
             None => div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(look.weight)
                 .text_color(look.color)
                 .child(look.title),
@@ -407,10 +408,10 @@ impl Sidebar {
             );
         let rail = div()
             .absolute()
-            .left(px(12.))
+            .left(dp(12.))
             .top(px(-1.))
             .bottom_0()
-            .w(px(8.))
+            .w(dp(8.))
             .when(!last, |rail| {
                 rail.child(
                     div()
@@ -427,9 +428,9 @@ impl Sidebar {
                     .absolute()
                     .left_0()
                     .top_0()
-                    .h(px(19.))
+                    .h(dp(19.))
                     .w_full()
-                    .rounded_bl(px(4.))
+                    .rounded_bl(dp(4.))
                     .border_l_1()
                     .border_b_1()
                     .border_color(line),
@@ -437,24 +438,24 @@ impl Sidebar {
         self.row_shell(thread, cx)
             .relative()
             .mb(px(1.))
-            .when(in_group, |row| row.pl(px(20.)).child(rail))
+            .when(in_group, |row| row.pl(dp(20.)).child(rail))
             .child(
                 self.surface(look.active, look.draft, menu_open, lifted, theme)
                     .flex()
                     .flex_col()
-                    .pl(px(12.))
-                    .pr(px(10.))
-                    .py(px(6.))
+                    .pl(dp(12.))
+                    .pr(dp(10.))
+                    .py(dp(6.))
                     .child(
                         div()
                             .flex()
-                            .h(px(24.))
+                            .h(dp(24.))
                             .items_center()
-                            .gap(px(10.))
+                            .gap(dp(10.))
                             .child(project_icon_with(
                                 look.project,
                                 look.project_title,
-                                ICON_SIZE,
+                                icon_size(),
                                 theme,
                                 settled && !hovered,
                             ))

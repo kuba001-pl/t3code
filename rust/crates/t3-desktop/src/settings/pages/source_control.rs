@@ -5,13 +5,14 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 
 use super::source_control_hosts as hosts;
 use super::{Choice, choices};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -102,7 +103,7 @@ pub(super) fn status_mark(
         .relative()
         .flex()
         .flex_none()
-        .size(px(20.))
+        .size(dp(20.))
         .items_center()
         .justify_center()
         .child(glyph)
@@ -110,9 +111,9 @@ pub(super) fn status_mark(
             // `ring-2 ring-background` around a 0.5rem dot.
             div()
                 .absolute()
-                .left(px(-4.))
-                .top(px(-4.))
-                .size(px(12.))
+                .left(dp(-4.))
+                .top(dp(-4.))
+                .size(dp(12.))
                 .rounded_full()
                 .border_2()
                 .border_color(theme.background)
@@ -139,9 +140,9 @@ fn discovery_row(
     let tone = widgets::fade(theme.foreground, 0.8);
     let glyph = match kind.as_str() {
         "git" | "jj" => gpui_kit::img(SharedString::from(format!("images/vcs-{kind}.svg")))
-            .size(px(18.))
+            .size(dp(18.))
             .into_any_element(),
-        _ => crate::ui::host_mark(&kind, px(18.), tone),
+        _ => crate::ui::host_mark(&kind, dp(18.), tone),
     };
     let ready = item["status"].as_str() == Some("available");
     let dot = match () {
@@ -216,7 +217,7 @@ fn discovery_row(
                         .child(
                             div()
                                 .text_sm()
-                                .line_height(px(20.))
+                                .line_height(dp(20.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
                                 .child(label.clone()),
@@ -224,16 +225,16 @@ fn discovery_row(
                         .when(not_ready, |title| {
                             title.child(
                                 div()
-                                    .h(px(16.))
+                                    .h(dp(16.))
                                     .px_1()
-                                    .rounded(px(4.))
+                                    .rounded(dp(4.))
                                     .bg(theme.warning.opacity(if theme.is_dark() {
                                         0.16
                                     } else {
                                         0.08
                                     }))
-                                    .text_size(px(10.))
-                                    .line_height(px(16.))
+                                    .text_size(dp(10.))
+                                    .line_height(dp(16.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.warning_foreground)
                                     .child(t("Coming Soon")),
@@ -242,12 +243,12 @@ fn discovery_row(
                         .when(unauthenticated && !is_vcs, |title| {
                             title.child(
                                 div()
-                                    .h(px(16.))
+                                    .h(dp(16.))
                                     .px_1()
-                                    .rounded(px(4.))
+                                    .rounded(dp(4.))
                                     .bg(theme.foreground.opacity(0.031))
-                                    .text_size(px(10.))
-                                    .line_height(px(16.))
+                                    .text_size(dp(10.))
+                                    .line_height(dp(16.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
                                     .child(t("Not authenticated")),
@@ -265,7 +266,7 @@ fn discovery_row(
                     div()
                         .id(SharedString::from(format!("status-{kind}")))
                         .text_xs()
-                        .line_height(px(18.))
+                        .line_height(dp(18.))
                         .text_color(widgets::fade(theme.muted_foreground, 0.8))
                         .child(status)
                         .on_click(

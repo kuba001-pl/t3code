@@ -16,10 +16,11 @@ use serde_json::{Value, json};
 use super::{Device, DevicePanel, TEXT_SIZES};
 use crate::bridge;
 use crate::device_stream;
+use crate::prefs::dp;
 use crate::settings::widgets::{
     fade, field_bg, ghost_button, menu_item, outline_button, shadow_xs,
 };
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::icon;
 
 const COLOR_FILTERS: [(&str, &str); 5] = [
@@ -355,13 +356,13 @@ impl DevicePanel {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(px(36.))
-            .px(px(12.))
+            .h(dp(36.))
+            .px(dp(12.))
             .border_b_1()
             .border_color(theme.border)
             .child(div().font_weight(FontWeight::MEDIUM).child("Tools"))
             .when(self.acting, |h| {
-                h.child(icon("loader-circle", px(14.), theme.muted_foreground))
+                h.child(icon("loader-circle", dp(14.), theme.muted_foreground))
             })
             .child(
                 div()
@@ -370,14 +371,14 @@ impl DevicePanel {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(24.))
-                    .rounded(px(6.))
+                    .size(dp(24.))
+                    .rounded(dp(6.))
                     .cursor_pointer()
                     .hover({
                         let hover = theme.accent;
                         move |s| s.bg(hover)
                     })
-                    .child(icon("x", px(14.), theme.muted_foreground.opacity(0.8)))
+                    .child(icon("x", dp(14.), theme.muted_foreground.opacity(0.8)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.tools_open = false;
                         this.tools.choice = None;
@@ -399,8 +400,8 @@ impl DevicePanel {
                     .border_b_1()
                     .border_color(theme.border)
                     .bg(theme.destructive.opacity(0.1))
-                    .px(px(12.))
-                    .py(px(8.))
+                    .px(dp(12.))
+                    .py(dp(8.))
                     .text_xs()
                     .text_color(theme.destructive)
                     .child(error.clone()),
@@ -412,11 +413,11 @@ impl DevicePanel {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px(px(12.))
-                    .py(px(12.))
+                    .px(dp(12.))
+                    .py(dp(12.))
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(icon("loader-circle", px(14.), theme.muted_foreground))
+                    .child(icon("loader-circle", dp(14.), theme.muted_foreground))
                     .child("Reading device settings…"),
             );
         }
@@ -451,7 +452,7 @@ impl DevicePanel {
             app.push(
                 div()
                     .flex()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .child(self.outline(
                         "tools-terminate",
                         "Terminate",
@@ -695,7 +696,7 @@ impl DevicePanel {
             .border_color(theme.border)
             .bg(theme.background)
             .text_sm()
-            .when(wide, |panel| panel.w(px(288.)).flex_none())
+            .when(wide, |panel| panel.w(dp(288.)).flex_none())
             .when(!wide, |panel| {
                 panel
                     .absolute()
@@ -703,7 +704,7 @@ impl DevicePanel {
                     .bottom_0()
                     .right_0()
                     .w_full()
-                    .max_w(px(288.))
+                    .max_w(dp(288.))
                     .shadow_lg()
                     .map(crate::ui::css_blur)
                     .occlude()
@@ -751,7 +752,7 @@ impl DevicePanel {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.))
+            .gap(dp(6.))
             .child(self.choice_select(
                 Choice::Preset,
                 &[],
@@ -796,7 +797,7 @@ impl DevicePanel {
             vec![
                 div()
                     .flex()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .children([Field::Latitude, Field::Longitude].map(|field| {
                         div()
                             .flex_1()
@@ -862,7 +863,7 @@ impl DevicePanel {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .child(self.choice_select(
                         Choice::Permission,
                         options,
@@ -899,9 +900,9 @@ impl DevicePanel {
                     .flex()
                     .w_full()
                     .items_center()
-                    .gap(px(6.))
-                    .px(px(12.))
-                    .py(px(10.))
+                    .gap(dp(6.))
+                    .px(dp(12.))
+                    .py(dp(10.))
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
@@ -909,7 +910,7 @@ impl DevicePanel {
                     .child("Event log")
                     .child(div().ml_auto().child(icon(
                         if open { "chevron-up" } else { "chevron-down" },
-                        px(14.),
+                        dp(14.),
                         theme.muted_foreground,
                     )))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -922,11 +923,11 @@ impl DevicePanel {
                     div()
                         .border_t_1()
                         .border_color(theme.border)
-                        .px(px(12.))
-                        .py(px(8.))
+                        .px(dp(12.))
+                        .py(dp(8.))
                         .font_family(crate::prefs::mono_font())
-                        .text_size(px(10.))
-                        .line_height(px(16.25))
+                        .text_size(dp(10.))
+                        .line_height(dp(16.25))
                         .text_color(theme.muted_foreground)
                         .child("No events yet."),
                 )
@@ -969,7 +970,7 @@ impl DevicePanel {
         };
         div()
             .flex()
-            .gap(px(6.))
+            .gap(dp(6.))
             .child(
                 div()
                     .flex_1()
@@ -991,7 +992,7 @@ impl DevicePanel {
     /// `Input size="compact" font="mono"`: 28px inside its border, text-xs.
     fn field(&self, field: Field, disabled: bool, theme: &Theme) -> AnyElement {
         let Some(inputs) = &self.tools.inputs else {
-            return div().h(px(30.)).into_any_element();
+            return div().h(dp(30.)).into_any_element();
         };
         let state = inputs.get(field);
         div()
@@ -999,9 +1000,9 @@ impl DevicePanel {
             .w_full()
             .min_w_0()
             .items_center()
-            .h(px(30.))
-            .px(px(9.))
-            .rounded(RADIUS)
+            .h(dp(30.))
+            .px(dp(9.))
+            .rounded(radius())
             .border_1()
             .border_color(theme.input)
             .bg(field_bg(theme))
@@ -1014,7 +1015,7 @@ impl DevicePanel {
                     .appearance(false)
                     .disabled(disabled)
                     .px_0()
-                    .h(px(26.))
+                    .h(dp(26.))
                     .text_xs(),
             )
             .into_any_element()
@@ -1030,7 +1031,7 @@ impl DevicePanel {
         run: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> AnyElement {
         outline_button(id, None, label, true, theme)
-            .px(px(7.))
+            .px(dp(7.))
             .when(disabled, |b| b.opacity(0.64).cursor_default())
             .when(!disabled, |b| {
                 b.on_click(cx.listener(move |this, _, _, cx| run(this, cx)))
@@ -1048,7 +1049,7 @@ impl DevicePanel {
         run: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> AnyElement {
         ghost_button(id, None, Some(label.into()), 24., theme)
-            .px(px(7.))
+            .px(dp(7.))
             .when(disabled, |b| b.opacity(0.64).cursor_default())
             .when(!disabled, |b| {
                 b.on_click(cx.listener(move |this, _, _, cx| run(this, cx)))
@@ -1074,11 +1075,11 @@ impl DevicePanel {
             .flex()
             .items_center()
             .justify_center()
-            .h(px(24.))
-            .px(px(11.))
-            .rounded(px(6.))
+            .h(dp(24.))
+            .px(dp(11.))
+            .rounded(dp(6.))
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if pressed {
                 theme.foreground
@@ -1125,9 +1126,9 @@ impl DevicePanel {
             .flex()
             .flex_none()
             .items_center()
-            .w(px(26.))
-            .h(px(16.))
-            .p(px(2.))
+            .w(dp(26.))
+            .h(dp(16.))
+            .p(dp(2.))
             .rounded_full()
             .bg(if on { theme.primary } else { theme.input })
             .when(on, Styled::justify_end)
@@ -1138,7 +1139,7 @@ impl DevicePanel {
             })
             .child(
                 div()
-                    .size(px(12.))
+                    .size(dp(12.))
                     .rounded_full()
                     .bg(thumb)
                     .shadow(shadow_xs(theme)),
@@ -1180,9 +1181,9 @@ impl DevicePanel {
             .justify_between()
             .gap_1()
             .w(px(width))
-            .h(px(24.))
-            .px(px(7.))
-            .rounded(px(6.))
+            .h(dp(24.))
+            .px(dp(7.))
+            .rounded(dp(6.))
             .border_1()
             .border_color(theme.input)
             .bg(field_bg(theme))
@@ -1208,7 +1209,7 @@ impl DevicePanel {
                     }))
             })
             .child(div().flex_1().min_w_0().truncate().child(label))
-            .child(icon("chevron-down", px(14.), theme.icon_muted.opacity(0.8)).flex_none());
+            .child(icon("chevron-down", dp(14.), theme.icon_muted.opacity(0.8)).flex_none());
         let popup = open.then(|| {
             let mut list = crate::menu::surface(theme)
                 .id("device-tools-choice")
@@ -1271,7 +1272,7 @@ impl DevicePanel {
                     );
                 }
             }
-            let anchor = div().absolute().top(px(28.));
+            let anchor = div().absolute().top(dp(28.));
             let anchor = if choice == Choice::Preset {
                 anchor.left_0()
             } else {
@@ -1291,9 +1292,9 @@ impl DevicePanel {
 /// The track of a segmented `ToggleGroup`.
 fn segmented(group: gpui_kit::Div, theme: &Theme) -> gpui_kit::Div {
     group
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(RADIUS)
+        .gap(dp(2.))
+        .p(dp(2.))
+        .rounded(radius())
         .bg(theme.input.opacity(0.4))
 }
 
@@ -1303,13 +1304,13 @@ fn section(title: &str, children: Vec<AnyElement>, last: bool, theme: &Theme) ->
         .flex()
         .flex_col()
         .gap_2()
-        .px(px(12.))
-        .py(px(10.))
+        .px(dp(12.))
+        .py(dp(10.))
         .when(!last, |s| s.border_b_1().border_color(theme.border))
         .child(
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
                 .child(SharedString::from(title.to_owned())),
@@ -1322,7 +1323,7 @@ fn section(title: &str, children: Vec<AnyElement>, last: bool, theme: &Theme) ->
 fn row(label: &str, control: AnyElement, theme: &Theme) -> AnyElement {
     div()
         .flex()
-        .min_h(px(28.))
+        .min_h(dp(28.))
         .items_center()
         .justify_between()
         .gap_3()
@@ -1330,7 +1331,7 @@ fn row(label: &str, control: AnyElement, theme: &Theme) -> AnyElement {
             div()
                 .flex_none()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(SharedString::from(label.to_owned())),
         )

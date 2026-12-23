@@ -12,9 +12,10 @@ use gpui_kit::component::text::{
     markdown_ast,
 };
 use gpui_kit::{
-    App, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window, div, px, rgb,
+    App, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window, div, rgb,
 };
 
+use crate::prefs::dp;
 use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 
@@ -125,12 +126,12 @@ impl MarkdownPlugin for FileLinks {
             .id(SharedString::from(format!("file-link-{path}")))
             .flex()
             .items_center()
-            .gap(px(2.8))
+            .gap(dp(2.8))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(ink)
             .child(icon(
                 glyph,
-                px(14.),
+                dp(14.),
                 rgb(if dark { dark_color } else { light }).into(),
             ))
             .child(file.label.clone())

@@ -4,13 +4,14 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString,
-    Styled, Task, Window, div, px,
+    Styled, Task, Window, div,
 };
 use t3_client::t3_protocol::common::CreationSource;
 use t3_client::t3_protocol::shell::ThreadShell;
 
 use super::logic::is_active;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::theme::Theme;
 use crate::time::{format_duration, now_ms, parse_iso_ms, until_next};
@@ -130,12 +131,12 @@ pub fn bar(
         .flex()
         .items_center()
         .gap_3()
-        .min_h(px(48.))
+        .min_h(dp(48.))
         .py_2()
-        .pl(px(20.))
+        .pl(dp(20.))
         .pr_2()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .child(
             div()
                 .flex()
@@ -143,7 +144,7 @@ pub fn bar(
                 .min_w_0()
                 .map(|line| {
                     if narrow {
-                        line.flex_col().gap(px(2.))
+                        line.flex_col().gap(dp(2.))
                     } else {
                         line.items_center().gap_3()
                     }
@@ -152,7 +153,7 @@ pub fn bar(
                 .child(
                     div()
                         .min_w_0()
-                        .when(narrow, |status| status.text_xs().line_height(px(16.)))
+                        .when(narrow, |status| status.text_xs().line_height(dp(16.)))
                         .child(status),
                 ),
         )

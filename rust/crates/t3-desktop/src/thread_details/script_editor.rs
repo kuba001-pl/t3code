@@ -6,7 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable as _, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    StatefulInteractiveElement, Styled, Subscription, Window, div,
 };
 use serde_json::{Value, json};
 
@@ -14,6 +14,7 @@ use super::commit::textarea_box;
 use super::scripts::{ICONS, command_of, glyph};
 use crate::dialog::{self, Dismissed};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::settings::pages::keybindings::recorded_key;
 use crate::settings::widgets;
@@ -272,10 +273,10 @@ impl ScriptEditor {
 
     fn icon_picker(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let button = widgets::outline_button_with("script-icon", None, "", false, theme)
-            .w(px(36.))
-            .h(px(32.))
+            .w(dp(36.))
+            .h(dp(32.))
             .px_0()
-            .child(icon(glyph(Some(self.icon)), px(18.), theme.foreground))
+            .child(icon(glyph(Some(self.icon)), dp(18.), theme.foreground))
             .on_hover(cx.listener(|this, hovered: &bool, _, _| this.over_picker = *hovered))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.picker_open = !this.picker_open;
@@ -301,15 +302,15 @@ impl ScriptEditor {
                 .items_center()
                 .gap_2()
                 .p_2()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .border_1()
                 .border_color(border)
                 .bg(fill)
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .cursor_pointer()
                 .when(!picked, |tile| tile.hover(move |style| style.bg(hover)))
-                .child(icon(glyph(Some(kind)), px(16.), theme.foreground))
+                .child(icon(glyph(Some(kind)), dp(16.), theme.foreground))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.icon = kind;
@@ -336,10 +337,10 @@ impl ScriptEditor {
                             }))
                             .id("script-icons")
                             .absolute()
-                            .top(px(40.))
+                            .top(dp(40.))
                             .left_0()
-                            .w(px(256.))
-                            .p(px(15.))
+                            .w(dp(256.))
+                            .p(dp(15.))
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -374,7 +375,7 @@ impl ScriptEditor {
             .gap_3()
             .px_3()
             .py_2()
-            .rounded(px(6.))
+            .rounded(dp(6.))
             .border_1()
             .map(|row| {
                 if theme.is_dark() {
@@ -385,7 +386,7 @@ impl ScriptEditor {
                 }
             })
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .text_color(theme.foreground)
             .when(!enabled, |row| row.opacity(0.6))
             .child(t(SWITCHES[index]))
@@ -411,10 +412,10 @@ fn group(label: &'static str, control: impl IntoElement, theme: &Theme) -> Div {
         // An inline `Label` in a 24px line, with its own 6px margin.
         .child(
             div()
-                .h(px(27.5))
-                .pt(px(5.5))
+                .h(dp(27.5))
+                .pt(dp(5.5))
                 .text_sm()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(label),
@@ -424,9 +425,9 @@ fn group(label: &'static str, control: impl IntoElement, theme: &Theme) -> Div {
 
 fn hint(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
-        .mt(px(6.))
+        .mt(dp(6.))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .child(text.into())
 }
@@ -440,10 +441,10 @@ pub fn input_box(
 ) -> Div {
     let focused = state.read(cx).focus_handle(cx).is_focused(window);
     let field = widgets::field(theme, None)
-        .h(px(32.))
+        .h(dp(32.))
         .flex_1()
         .min_w_0()
-        .px(px(2.))
+        .px(dp(2.))
         .child(Input::new(state).appearance(false).small().text_sm());
     if focused {
         widgets::focus_ring(field, theme)
@@ -456,7 +457,7 @@ impl Render for ScriptEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let recording = self.key_focus.is_focused(window);
-        let key_field = widgets::field(&theme, None).h(px(32.)).px(px(11.));
+        let key_field = widgets::field(&theme, None).h(dp(32.)).px(dp(11.));
         let key_field = if recording {
             widgets::focus_ring(key_field, &theme)
         } else {
@@ -489,9 +490,9 @@ impl Render for ScriptEditor {
                     Textarea::new(&state)
                         .appearance(false)
                         .small()
-                        .px(px(3.))
-                        .py(px(3.))
-                        .min_h(px(70.))
+                        .px(dp(3.))
+                        .py(dp(3.))
+                        .min_h(dp(70.))
                         .when_some(height, Textarea::h)
                         .into_any_element()
                 },
@@ -541,7 +542,7 @@ impl Render for ScriptEditor {
             .children(self.error.clone().map(|error| {
                 div()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .text_color(theme.destructive)
                     .child(error)
             }));

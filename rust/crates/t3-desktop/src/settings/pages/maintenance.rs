@@ -2,11 +2,12 @@
 
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::Value;
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Page, SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -28,11 +29,11 @@ pub fn cleanup_unavailable(id: &str, heading: &str, theme: &Theme) -> AnyElement
             .child(
                 div()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .text_color(theme.muted_foreground)
                     .child(t(CLEANUP_UNSUPPORTED)),
             )
-            .child(widgets::group(Vec::new(), theme).h(px(2.))),
+            .child(widgets::group(Vec::new(), theme).h(dp(2.))),
         theme,
     )
     .into_any_element()
@@ -111,9 +112,9 @@ pub fn render(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(20.))
-        .rounded(px(4.))
-        .child(crate::ui::icon("info", px(14.), theme.muted_foreground))
+        .size(dp(20.))
+        .rounded(dp(4.))
+        .child(crate::ui::icon("info", dp(14.), theme.muted_foreground))
         .tip(
             t("This shared policy gates background work such as Git refreshes and provider health probes after their individual intervals elapse."),
         );

@@ -21,6 +21,7 @@ use super::limits::{
 use super::{PROVIDERS, UsageView, driver_of, heading, provider_color, tabular};
 use crate::dialog::{self, Confirm, ConfirmFocus};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::pages::providers::{accent_foreground, driver_label, initials, parse_hex};
 use crate::settings::pages::source_control::redact;
 use crate::settings::store::client_value;
@@ -155,8 +156,8 @@ fn chip(email: &str) -> Div {
         .justify_center()
         .size_4()
         .rounded_full()
-        .text_size(px(10.))
-        .line_height(px(10.))
+        .text_size(dp(10.))
+        .line_height(dp(10.))
         .font_weight(FontWeight::SEMIBOLD)
         .bg(oklch(0.85, 0.08, hue))
         .text_color(oklch(0.35, 0.1, hue))
@@ -195,15 +196,15 @@ fn avatar(account: &Account, theme: &Theme) -> Option<AnyElement> {
             .flex()
             .items_center()
             .justify_center()
-            .h(px(14.))
-            .min_w(px(14.))
-            .px(px(2.))
+            .h(dp(14.))
+            .min_w(dp(14.))
+            .px(dp(2.))
             .rounded_full()
             .border_1()
             .border_color(theme.popover)
             .bg(fill)
-            .text_size(px(8.))
-            .line_height(px(8.))
+            .text_size(dp(8.))
+            .line_height(dp(8.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(ink)
             .child(initials(name))
@@ -216,7 +217,7 @@ fn avatar(account: &Account, theme: &Theme) -> Option<AnyElement> {
             .items_center()
             .justify_center()
             .size_5()
-            .child(driver_icon(&account.driver, px(16.), theme))
+            .child(driver_icon(&account.driver, dp(16.), theme))
             .children(badge)
             .into_any_element(),
     )
@@ -274,7 +275,7 @@ fn bar(limit: &Limit, refill: f64, color: Hsla, look: &Look, theme: &Theme) -> D
             .top_0()
             .w(px(look.width))
             .h_full()
-            .rounded(px(6.))
+            .rounded(dp(6.))
             .bg(theme.muted)
             .child(
                 div()
@@ -283,7 +284,7 @@ fn bar(limit: &Limit, refill: f64, color: Hsla, look: &Look, theme: &Theme) -> D
                     .left_0()
                     .w(px(fill))
                     .h_full()
-                    .rounded(px(6.))
+                    .rounded(dp(6.))
                     .bg(color.opacity(0.35)),
             )
             .when(stripes > 0., |bar| {
@@ -320,10 +321,10 @@ fn bar(limit: &Limit, refill: f64, color: Hsla, look: &Look, theme: &Theme) -> D
         .child(
             div()
                 .absolute()
-                .top(px(2.))
-                .bottom(px(2.))
+                .top(dp(2.))
+                .bottom(dp(2.))
                 .left(px(at - 1.))
-                .w(px(2.))
+                .w(dp(2.))
                 .rounded_full()
                 .bg(theme.foreground),
         )
@@ -334,10 +335,10 @@ fn tickets(count: u64, theme: &Theme) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(2.))
+        .gap(dp(2.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.foreground)
-        .child(icon("ticket", px(12.), theme.foreground))
+        .child(icon("ticket", dp(12.), theme.foreground))
         .child(count.to_string())
 }
 
@@ -354,9 +355,9 @@ fn resets(account: &Account, limit: &Limit, now: i64, theme: &Theme) -> Option<D
         tabular(div())
             .flex()
             .items_center()
-            .gap(px(6.))
-            .text_size(px(11.))
-            .line_height(px(16.))
+            .gap(dp(6.))
+            .text_size(dp(11.))
+            .line_height(dp(16.))
             .whitespace_nowrap()
             .children(time)
             .children(dot)
@@ -379,14 +380,14 @@ fn pace_icon(pace: Pace, id: String, theme: &Theme) -> impl IntoElement + use<> 
     div()
         .id(gpui_kit::ElementId::Name(id.into()))
         .flex()
-        .child(icon(glyph, px(14.), theme.muted_foreground))
+        .child(icon(glyph, dp(14.), theme.muted_foreground))
         .tip(label)
 }
 
 fn note(text: impl Into<gpui_kit::SharedString>, theme: &Theme) -> Div {
     div()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .child(text.into())
 }
@@ -399,7 +400,7 @@ fn detail(label: &'static str, text: String, theme: &Theme) -> Div {
         .child(
             div()
                 .flex_none()
-                .w(px(72.))
+                .w(dp(72.))
                 .text_color(theme.muted_foreground)
                 .child(label),
         )
@@ -413,7 +414,7 @@ fn manage(link: &Link, theme: &Theme) -> Stateful<Div> {
     widgets::ghost_muted_button(id, None, Some(t("Manage usage").into()), 24., theme)
         .tab_index(0)
         .focus_visible(move |style| style.shadow(vec![ring]))
-        .child(icon("external-link", px(14.), theme.muted_foreground))
+        .child(icon("external-link", dp(14.), theme.muted_foreground))
         .on_click(move |_, _, cx| cx.open_url(&url))
 }
 
@@ -538,7 +539,7 @@ impl UsageView {
         let empty = data.is_empty().then(|| {
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(t(
                     "No provider on the selected environments reports subscription limits.",
@@ -554,7 +555,7 @@ impl UsageView {
                 .items_center()
                 .justify_center()
                 .size_5()
-                .child(driver_icon(&agent.driver, px(16.), theme));
+                .child(driver_icon(&agent.driver, dp(16.), theme));
             let head = div()
                 .flex()
                 .items_center()
@@ -589,7 +590,7 @@ impl UsageView {
                         .justify_between()
                         .gap_3()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(theme.muted_foreground)
                         .child(window.label.clone())
                         .child(format!("{share}% {word}{resets}"))
@@ -615,7 +616,7 @@ impl UsageView {
             .map(|link| {
                 let mark = link
                     .is_chatgpt()
-                    .then(|| driver_icon("codex", px(20.), theme));
+                    .then(|| driver_icon("codex", dp(20.), theme));
                 card(theme)
                     .flex()
                     .items_center()
@@ -638,7 +639,7 @@ impl UsageView {
                                     .child(heading(link.label.clone()))
                                     .child(note(link.accounts.join(", "), theme))
                                     .children(
-                                        link.text().map(|text| note(text, theme).max_w(px(576.))),
+                                        link.text().map(|text| note(text, theme).max_w(dp(576.))),
                                     ),
                             ),
                     )
@@ -695,7 +696,7 @@ impl UsageView {
             .flex_col()
             .flex_none()
             .gap_1()
-            .when(wide, |figures| figures.w(px(176.)))
+            .when(wide, |figures| figures.w(dp(176.)))
             .children(label)
             .child(
                 div()
@@ -704,8 +705,8 @@ impl UsageView {
                     .gap_2()
                     .child(
                         tabular(div())
-                            .text_size(px(30.))
-                            .line_height(px(36.))
+                            .text_size(dp(30.))
+                            .line_height(dp(36.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(format!("{}%", displayed(pool.left, look.show_used))),
                     )
@@ -716,9 +717,9 @@ impl UsageView {
                             .gap_2()
                             // Its line shares the number's baseline in a browser.
                             .relative()
-                            .top(px(-2.))
+                            .top(dp(-2.))
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .text_color(theme.muted_foreground)
                             .child(if look.show_used { "used" } else { "left" })
                             .children(
@@ -734,7 +735,7 @@ impl UsageView {
             .flex_col()
             .gap_3()
             .p_4()
-            .rounded(crate::theme::RADIUS)
+            .rounded(crate::theme::radius())
             .border_1()
             .border_color(widgets::fade(theme.border, 0.6))
             .child(
@@ -767,7 +768,7 @@ impl UsageView {
             .into_iter()
             .find(|kind| driver_of(kind) == agent.driver);
         let own = kind.map_or(theme.foreground, |kind| provider_color(kind, theme));
-        let mut row = div().flex().gap(px(GAP));
+        let mut row = div().flex().gap(dp(GAP));
         let mut legend = Vec::new();
         let mut statuses = Vec::new();
         for (index, member) in pool.columns.iter().enumerate() {
@@ -788,8 +789,8 @@ impl UsageView {
                 .relative()
                 .flex_none()
                 .w(px(look.width))
-                .h(px(if look.roomy { 32. } else { 20. }))
-                .rounded(px(6.))
+                .h(dp(if look.roomy { 32. } else { 20. }))
+                .rounded(dp(6.))
                 .child(bar(limit, refill, color, look, theme))
                 .child(if look.roomy {
                     segment_text(account, limit, look, theme)
@@ -946,9 +947,9 @@ impl UsageView {
             .items_center()
             .justify_center()
             .size_5()
-            .rounded(px(6.))
+            .rounded(dp(6.))
             .hover(move |style| style.bg(hover))
-            .child(icon("info", px(14.), theme.muted_foreground));
+            .child(icon("info", dp(14.), theme.muted_foreground));
         self.opens_popover(button, Spot::Link(link.url.clone()), theme, cx)
     }
 
@@ -965,7 +966,7 @@ impl UsageView {
                 let (pool, member) = data.member(pool, account)?;
                 let at = (Anchor::TopCenter, Anchor::BottomCenter);
                 let content = self.segment_details(open, pool, member, show_used, (theme, cx));
-                (content?.p_4(), at.0, at.1, px(-6.))
+                (content?.p_4(), at.0, at.1, dp(-6.))
             }
             Spot::Link(url) => {
                 let link = data.links.iter().find(|link| link.url == *url)?;
@@ -973,20 +974,20 @@ impl UsageView {
                     .flex()
                     .flex_col()
                     .items_start()
-                    .w(px(318.))
-                    .gap(px(6.))
+                    .w(dp(318.))
+                    .gap(dp(6.))
                     .px_3()
                     .py_2()
                     .children(link.text())
                     .child(note(link.accounts.join(", "), theme))
-                    .child(div().ml(px(-8.)).child(manage(link, theme)));
-                (content, Anchor::BottomLeft, Anchor::TopLeft, px(4.))
+                    .child(div().ml(dp(-8.)).child(manage(link, theme)));
+                (content, Anchor::BottomLeft, Anchor::TopLeft, dp(4.))
             }
         };
         let content = content
             .id("usage-popover")
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(theme.foreground)
             .on_hover(cx.listener(|this, over: &bool, _, cx| {
                 if *over {
@@ -1042,7 +1043,7 @@ impl UsageView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .pt(px(10.))
+                .pt(dp(10.))
                 .border_t_1()
                 .border_color(widgets::fade(theme.border, 0.6))
         };
@@ -1057,8 +1058,8 @@ impl UsageView {
                 div()
                     .id("usage-popover-email")
                     .font_family(crate::prefs::mono_font())
-                    .text_size(px(11.))
-                    .line_height(px(16.5))
+                    .text_size(dp(11.))
+                    .line_height(dp(16.5))
                     .text_color(theme.muted_foreground)
                     .cursor_pointer()
                     .hover(move |style| style.text_color(hover))
@@ -1080,14 +1081,14 @@ impl UsageView {
         let head = div()
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(dp(2.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .font_weight(FontWeight::MEDIUM)
                     .children(avatar(account, theme))
                     .child(div().min_w_0().truncate().child(label)),
@@ -1138,7 +1139,7 @@ impl UsageView {
                     .into_iter()
                     .map(|credit| self.credit_row(credit, *machine, &key, (theme, cx)));
                 part()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .text_color(theme.muted_foreground)
                     .children(rows)
             });
@@ -1146,8 +1147,8 @@ impl UsageView {
             div()
                 .flex()
                 .flex_col()
-                .w(px(320.))
-                .gap(px(10.))
+                .w(dp(320.))
+                .gap(dp(10.))
                 .child(head)
                 .child(
                     part()
@@ -1363,7 +1364,7 @@ impl Data {
 fn card(theme: &Theme) -> Div {
     div()
         .p_4()
-        .rounded(crate::theme::RADIUS_XL)
+        .rounded(crate::theme::radius_xl())
         .border_1()
         .border_color(theme.border)
 }
@@ -1373,15 +1374,15 @@ fn no_window(account: &Account, capped: bool, look: &Look, theme: &Theme) -> Div
     let cell = div()
         .flex_none()
         .w(px(look.width))
-        .h(px(if look.roomy { 32. } else { 20. }));
+        .h(dp(if look.roomy { 32. } else { 20. }));
     if !capped {
         return cell;
     }
     cell.flex()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .overflow_hidden()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .border_1()
         .border_dashed()
         .border_color(theme.border)
@@ -1391,12 +1392,12 @@ fn no_window(account: &Account, capped: bool, look: &Look, theme: &Theme) -> Div
             if look.roomy {
                 cell.px_2()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .child(name(account, theme).text_color(theme.muted_foreground))
             } else {
                 cell.justify_center()
-                    .text_size(px(10.))
-                    .line_height(px(14.))
+                    .text_size(dp(10.))
+                    .line_height(dp(14.))
             }
         })
         .child(t("$0 cap"))
@@ -1420,9 +1421,9 @@ fn segment_text(account: &Account, limit: &Limit, look: &Look, theme: &Theme) ->
             resets
                 .min_w_0()
                 .overflow_hidden()
-                .px(px(6.))
-                .py(px(2.))
-                .rounded(px(4.))
+                .px(dp(6.))
+                .py(dp(2.))
+                .rounded(dp(4.))
                 .bg(theme.background.opacity(0.85)),
         )
     });
@@ -1432,11 +1433,11 @@ fn segment_text(account: &Account, limit: &Limit, look: &Look, theme: &Theme) ->
         .size_full()
         .min_w_0()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .overflow_hidden()
         .px_2()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .children(named.into_iter().flatten())
         .children(resets)
 }
@@ -1447,8 +1448,8 @@ fn number(index: usize, theme: &Theme) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(10.))
-        .line_height(px(10.))
+        .text_size(dp(10.))
+        .line_height(dp(10.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.foreground.opacity(0.8))
         .child((index + 1).to_string())
@@ -1469,18 +1470,18 @@ fn legend_row(
         .relative()
         .flex()
         .items_center()
-        .gap(px(6.))
-        .h(px(28.))
+        .gap(dp(6.))
+        .h(dp(28.))
         .px_2()
-        .rounded(crate::theme::RADIUS)
+        .rounded(crate::theme::radius())
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .hover(move |style| style.bg(hover))
         .child(
             number(index, theme)
                 .flex_none()
                 .size_4()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .bg(color.opacity(0.35)),
         )
         .child(name(&member.account, theme))
@@ -1502,19 +1503,19 @@ fn notices(notices: &[String], theme: &Theme) -> Option<Div> {
             .flex()
             .items_start()
             .gap_2()
-            .px(px(14.))
+            .px(dp(14.))
             .py_3()
-            .rounded(crate::theme::RADIUS_XL)
+            .rounded(crate::theme::radius_xl())
             .border_1()
             .border_color(theme.warning.opacity(0.32))
             .bg(theme.warning.opacity(tint))
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.warning_foreground)
-            .child(div().mt(px(2.)).flex_none().child(icon(
+            .child(div().mt(dp(2.)).flex_none().child(icon(
                 "triangle-alert",
-                px(16.),
+                dp(16.),
                 theme.warning,
             )))
             .child(
@@ -1523,7 +1524,7 @@ fn notices(notices: &[String], theme: &Theme) -> Option<Div> {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(2.))
+                    .gap(dp(2.))
                     .children(notices.iter().map(|notice| div().child(notice.clone()))),
             )
     })

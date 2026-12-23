@@ -10,7 +10,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, StyledText, Subscription, WeakEntity, Window, deferred,
-    div, linear_color_stop, linear_gradient, px,
+    div, linear_color_stop, linear_gradient,
 };
 use icu_normalizer::DecomposingNormalizerBorrowed;
 use serde_json::json;
@@ -22,9 +22,10 @@ use crate::dialog::{self, Dismissed};
 use crate::find::{Painting, Within};
 use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::settings::widgets::{badge, field, focus_ring, outline_button, outline_button_with};
-use crate::theme::RADIUS_2XL;
+use crate::theme::radius_2xl;
 use crate::timeline::plan_key;
 use crate::toast::{Kind, Toast, show as toast};
 use crate::ui::{icon, theme};
@@ -173,12 +174,12 @@ fn actions(plan: &str, card: &Entity<Kept>, place: &Place, cx: &mut App) -> AnyE
     let toggle = card.clone();
     let button = outline_button_with(
         "plan-actions",
-        Some(icon("ellipsis", px(16.), ink).into_any_element()),
+        Some(icon("ellipsis", dp(16.), ink).into_any_element()),
         "",
         true,
         theme,
     )
-    .w(px(24.))
+    .w(dp(24.))
     .px_0()
     .gap_0()
     .tab_index(0)
@@ -250,7 +251,7 @@ fn actions(plan: &str, card: &Entity<Kept>, place: &Place, cx: &mut App) -> AnyE
             menu::disabled_row(t("Save to workspace"), theme)
         };
         deferred(
-            div().absolute().top(px(28.)).right_0().child(
+            div().absolute().top(dp(28.)).right_0().child(
                 menu::surface(theme)
                     .id("plan-menu")
                     .whitespace_nowrap()
@@ -305,7 +306,7 @@ pub fn render(
     );
     let fade = is_cut.then(|| {
         let part = |from: f32, to: f32| {
-            div().h(px(48.)).bg(linear_gradient(
+            div().h(dp(48.)).bg(linear_gradient(
                 180.,
                 linear_color_stop(theme.card.opacity(from), 0.),
                 linear_color_stop(theme.card.opacity(to), 1.),
@@ -338,11 +339,11 @@ pub fn render(
     });
     div()
         .id(SharedString::from(id))
-        .rounded(RADIUS_2XL)
+        .rounded(radius_2xl())
         .border_1()
         .border_color(theme.border.opacity(0.8))
         .bg(theme.card.opacity(0.7))
-        .p(px(20.))
+        .p(dp(20.))
         .child(
             div()
                 .flex()
@@ -361,8 +362,8 @@ pub fn render(
                                 theme.foreground,
                                 theme.muted,
                             )
-                            .h(px(18.))
-                            .px(px(4.)),
+                            .h(dp(18.))
+                            .px(dp(4.)),
                         )
                         .child(
                             div()
@@ -383,8 +384,8 @@ pub fn render(
                     div()
                         .relative()
                         .text_sm()
-                        .line_height(px(22.75))
-                        .when(is_cut, |text| text.max_h(px(CUT_AT)).overflow_hidden())
+                        .line_height(dp(22.75))
+                        .when(is_cut, |text| text.max_h(dp(CUT_AT)).overflow_hidden())
                         .child(text)
                         .children(fade),
                 )
@@ -499,8 +500,8 @@ impl Render for SaveDialog {
         let theme = theme(cx).clone();
         let focus = gpui_kit::Focusable::focus_handle(self.path.read(cx), cx);
         let input = field(&theme, None)
-            .h(px(32.))
-            .px(px(11.))
+            .h(dp(32.))
+            .px(dp(11.))
             .w_full()
             .when(focus.is_focused(window), |frame| focus_ring(frame, &theme))
             .child(
@@ -509,17 +510,17 @@ impl Render for SaveDialog {
                         .appearance(false)
                         .disabled(self.saving)
                         .px_0()
-                        .h(px(30.)),
+                        .h(dp(30.)),
                 ),
             );
         let body = div()
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(dp(6.))
             .child(
                 div()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .child(t("Workspace path")),

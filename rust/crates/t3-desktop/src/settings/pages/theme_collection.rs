@@ -11,8 +11,9 @@ use serde_json::Value;
 use super::appearance::{Card, assign, card_actions, orb_image, remove};
 use super::wizard;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::{SettingsView, widgets};
-use crate::theme::{Appearance, RADIUS, RADIUS_XL, Theme};
+use crate::theme::{Appearance, Theme, radius, radius_xl};
 use crate::theme_palette as palette;
 use crate::ui::{Tipped, icon};
 
@@ -61,7 +62,7 @@ fn circle(saved: &Value, mode: Appearance, size: f32, theme: &Theme) -> gpui_kit
         .flex_none()
         .size(px(size))
         .rounded_full()
-        .border(px(2. * size / 56.))
+        .border(dp(2. * size / 56.))
         .border_color(theme.background)
         .overflow_hidden()
         .child(
@@ -101,7 +102,7 @@ pub fn card(
     let mut stage = div()
         .id(SharedString::from(format!("theme-arc-{collection}")))
         .relative()
-        .h(px(80.))
+        .h(dp(80.))
         .on_hover(cx.listener(|this, over: &bool, _, cx| {
             if !over && this.scratch.remove(OPEN).is_some() {
                 cx.notify();
@@ -146,7 +147,7 @@ pub fn card(
                     .left(relative(0.5))
                     .ml(px(root - 28.))
                     .top_2()
-                    .size(px(56.))
+                    .size(dp(56.))
                     .cursor_pointer()
                     .tip(format!("{name}: {}", labels[picked]))
                     .on_click(choose(picked))
@@ -169,9 +170,9 @@ pub fn card(
                         .child(
                             div()
                                 .absolute()
-                                .right(px(-2.))
-                                .bottom(px(-2.))
-                                .size(px(16.))
+                                .right(dp(-2.))
+                                .bottom(dp(-2.))
+                                .size(dp(16.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -179,7 +180,7 @@ pub fn card(
                                 .border_1()
                                 .border_color(widgets::fade(theme.border, 0.7))
                                 .bg(theme.background)
-                                .child(icon(glyph, px(10.), theme.foreground)),
+                                .child(icon(glyph, dp(10.), theme.foreground)),
                         )
                     }),
             )
@@ -189,13 +190,13 @@ pub fn card(
                     .bottom_0()
                     .left(relative(0.5))
                     .ml(px(root - 48.))
-                    .w(px(96.))
+                    .w(dp(96.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .gap_1()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
+                    .text_size(dp(11.))
+                    .line_height(dp(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .child(div().min_w_0().truncate().child(labels[picked].clone()))
@@ -206,8 +207,8 @@ pub fn card(
                                 .rounded_full()
                                 .bg(theme.muted)
                                 .px_1()
-                                .text_size(px(10.))
-                                .line_height(px(14.))
+                                .text_size(dp(10.))
+                                .line_height(dp(14.))
                                 .text_color(theme.muted_foreground)
                                 .child(format!("+{}", options.len() - 1)),
                         )
@@ -224,8 +225,8 @@ pub fn card(
                         .absolute()
                         .left(relative(0.5))
                         .ml(px(root + progress * 68. - 14.))
-                        .top(px(4. + progress.abs() * 10.))
-                        .size(px(28.))
+                        .top(dp(4. + progress.abs() * 10.))
+                        .size(dp(28.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -233,7 +234,7 @@ pub fn card(
                         .bg(theme.background)
                         .occlude()
                         .cursor_pointer()
-                        .border(px(if used { 2. } else { 1. }))
+                        .border(dp(if used { 2. } else { 1. }))
                         .border_color(if used {
                             theme.ring
                         } else {
@@ -260,8 +261,8 @@ pub fn card(
         .flex_col()
         .flex_1()
         .min_w_0()
-        .h(px(126.))
-        .rounded(RADIUS_XL)
+        .h(dp(126.))
+        .rounded(radius_xl())
         .border_1()
         .border_color(widgets::fade(theme.border, 0.7))
         .bg(theme.card.opacity(0.6))
@@ -280,15 +281,15 @@ pub fn card(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .pl(px(12.))
-                .pr(px(12.))
-                .pt(px(8.))
+                .pl(dp(12.))
+                .pr(dp(12.))
+                .pt(dp(8.))
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(title),
@@ -345,12 +346,12 @@ pub fn remove_dialog(
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .min_h(px(112.))
+                .min_h(dp(112.))
                 .items_center()
                 .justify_center()
                 .gap_2()
                 .p_3()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(if checked {
                     theme.ring
@@ -382,11 +383,11 @@ pub fn remove_dialog(
                         .right_2()
                         .child(super::pairing_link::checkbox(checked, false, theme)),
                 )
-                .child(div().flex().min_h(px(48.)).items_center().gap_1().children(
+                .child(div().flex().min_h(dp(48.)).items_center().gap_1().children(
                     palette::modes(saved).into_iter().map(|mode| {
                         div()
                             .flex()
-                            .size(px(44.))
+                            .size(dp(44.))
                             .items_center()
                             .justify_center()
                             .child(circle(saved, mode, 42., theme))
@@ -397,7 +398,7 @@ pub fn remove_dialog(
                         .max_w_full()
                         .truncate()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(saved["label"].as_str().unwrap_or_default().to_owned()),
@@ -434,20 +435,20 @@ pub fn remove_dialog(
     let fill = theme.destructive.opacity(0.9);
     let buttons = vec![
         widgets::outline_button("theme-remove-cancel", None, t("Cancel"), false, theme)
-            .h(px(32.))
-            .px(px(11.))
+            .h(dp(32.))
+            .px(dp(11.))
             .on_click(cx.listener(|this, _, _, cx| wizard::close(this, cx)))
             .into_any_element(),
         div()
             .id("theme-remove-confirm")
             .flex()
             .items_center()
-            .h(px(32.))
-            .px(px(12.))
-            .rounded(RADIUS)
+            .h(dp(32.))
+            .px(dp(12.))
+            .rounded(radius())
             .bg(faded(theme.destructive))
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(faded(gpui_kit::white()))
             .when(ready, |button| {
@@ -483,7 +484,7 @@ pub fn remove_dialog(
                 .into_any_element(),
             div()
                 .id("theme-remove-list")
-                .max_h(px(288.))
+                .max_h(dp(288.))
                 .overflow_y_scroll()
                 .px_6()
                 .pb_6()

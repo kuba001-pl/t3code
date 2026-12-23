@@ -9,13 +9,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement,
     IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, px,
+    div,
 };
 use serde_json::json;
 use t3_client::t3_protocol::common::ThreadId;
 
 use crate::dialog::{self, Dismissed};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::settings::widgets::{field, focus_ring};
 use crate::thread_list::{Group, group, groups};
@@ -180,8 +181,8 @@ impl Render for GroupDialog {
         let name_focus = gpui_kit::Focusable::focus_handle(self.name.read(cx), cx);
         let input = (!dissolve).then(|| {
             field(&theme, None)
-                .h(px(32.))
-                .px(px(11.))
+                .h(dp(32.))
+                .px(dp(11.))
                 .w_full()
                 .when(name_focus.is_focused(window), |frame| {
                     focus_ring(frame, &theme)
@@ -190,7 +191,7 @@ impl Render for GroupDialog {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&self.name).appearance(false).px_0().h(px(30.))),
+                        .child(Input::new(&self.name).appearance(false).px_0().h(dp(30.))),
                 )
         });
         let hover = theme.accent;
@@ -198,16 +199,16 @@ impl Render for GroupDialog {
             div()
                 .id(("group-row", index))
                 .flex()
-                .h(px(36.))
+                .h(dp(36.))
                 .items_center()
                 .gap_2()
                 .px_2()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .cursor_pointer()
                 .text_sm()
                 .text_color(theme.foreground)
                 .hover(move |style| style.bg(hover))
-                .child(icon("list-tree", px(16.), theme.muted_foreground))
+                .child(icon("list-tree", dp(16.), theme.muted_foreground))
                 .child(div().min_w_0().truncate().child(group.name.clone()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.apply(Some(group.clone()), cx);

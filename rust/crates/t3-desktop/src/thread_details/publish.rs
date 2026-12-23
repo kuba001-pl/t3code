@@ -14,11 +14,12 @@ use serde_json::{Value, json};
 use super::script_editor::input_box;
 use crate::dialog::{self, Dismissed};
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::{Session, request};
 use crate::settings::pages::source_control::option;
 use crate::settings::pages::wizard;
 use crate::settings::widgets;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::{Tipped, host_mark, icon, theme};
 
 /// A host a repository can be created on (`sourceControlClients.definitions`).
@@ -298,8 +299,8 @@ impl PublishDialog {
                     theme.foreground
                 };
                 let card = choice(host.kind, picked, blocked.is_none(), theme)
-                    .py(px(11.))
-                    .child(host_mark(host.kind, px(20.), ink))
+                    .py(dp(11.))
+                    .child(host_mark(host.kind, dp(20.), ink))
                     .child(
                         div()
                             .flex_1()
@@ -321,15 +322,15 @@ impl PublishDialog {
                             div()
                                 .id(("publish-setup", host.label.len()))
                                 .flex_none()
-                                .h(px(20.))
-                                .px(px(5.))
+                                .h(dp(20.))
+                                .px(dp(5.))
                                 .flex()
                                 .items_center()
-                                .rounded(px(4.))
+                                .rounded(dp(4.))
                                 .border_1()
                                 .border_color(theme.warning.opacity(0.3))
-                                .text_size(px(11.))
-                                .line_height(px(16.))
+                                .text_size(dp(11.))
+                                .line_height(dp(16.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.warning_foreground)
                                 .cursor_pointer()
@@ -367,8 +368,8 @@ impl PublishDialog {
         let focused = self.repository.read(cx).focus_handle(cx).is_focused(window);
         let path = div()
             .flex()
-            .h(px(38.))
-            .rounded(px(6.))
+            .h(dp(38.))
+            .rounded(dp(6.))
             .border_1()
             .border_color(if focused { theme.ring } else { theme.input })
             .bg(theme.background)
@@ -378,15 +379,15 @@ impl PublishDialog {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(6.))
-                    .px(px(10.))
+                    .gap(dp(6.))
+                    .px(dp(10.))
                     .border_r_1()
                     .border_color(theme.input)
                     .bg(theme.muted.opacity(0.5))
-                    .rounded_l(px(5.))
+                    .rounded_l(dp(5.))
                     .text_xs()
                     .text_color(muted)
-                    .child(host_mark(host.kind, px(14.), muted))
+                    .child(host_mark(host.kind, dp(14.), muted))
                     .child(format!("{domain}/")),
             )
             .child(
@@ -400,8 +401,8 @@ impl PublishDialog {
             );
         let card = |public: bool, glyph, label, detail, cx: &mut Context<Self>| {
             choice(label, self.public == public, true, theme)
-                .py(px(9.))
-                .child(icon(glyph, px(16.), muted))
+                .py(dp(9.))
+                .child(icon(glyph, dp(16.), muted))
                 .child(
                     div()
                         .flex_1()
@@ -410,7 +411,7 @@ impl PublishDialog {
                         .child(
                             div()
                                 .text_xs()
-                                .line_height(px(16.))
+                                .line_height(dp(16.))
                                 .text_color(muted)
                                 .child(detail),
                         ),
@@ -437,7 +438,7 @@ impl PublishDialog {
                         .items_center()
                         .gap_1()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(muted)
                         .cursor_pointer()
@@ -448,7 +449,7 @@ impl PublishDialog {
                             } else {
                                 "chevron-right"
                             },
-                            px(14.),
+                            dp(14.),
                             muted,
                         ))
                         .child(t("Advanced"))
@@ -467,10 +468,10 @@ impl PublishDialog {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .h(px(32.))
-                        .min_w(px(32.))
-                        .px(px(9.))
-                        .rounded(RADIUS)
+                        .h(dp(32.))
+                        .min_w(dp(32.))
+                        .px(dp(9.))
+                        .rounded(radius())
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if on { theme.foreground } else { muted })
@@ -504,7 +505,7 @@ impl PublishDialog {
                                 t("Protocol"),
                                 div()
                                     .flex()
-                                    .gap(px(2.))
+                                    .gap(dp(2.))
                                     .child(protocol(false, "SSH", cx))
                                     .child(protocol(true, "HTTPS", cx)),
                                 theme,
@@ -526,7 +527,7 @@ impl PublishDialog {
                     well(theme)
                         .text_xs()
                         .text_color(muted)
-                        .child(icon("loader-circle", px(16.), muted))
+                        .child(icon("loader-circle", dp(16.), muted))
                         .child(tr!("Publishing repository to {}...", _ = host.label)),
                 )
             })
@@ -539,19 +540,19 @@ impl PublishDialog {
                         div()
                             .px_3()
                             .py_2()
-                            .rounded(px(6.))
+                            .rounded(dp(6.))
                             .border_1()
                             .border_color(red.opacity(0.4))
                             .bg(red.opacity(0.1))
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_color(red)
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(t("Publish failed")),
                             )
-                            .child(div().mt(px(2.)).child(error))
+                            .child(div().mt(dp(2.)).child(error))
                     }),
             )
             .into_any_element()
@@ -596,10 +597,10 @@ impl PublishDialog {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(32.))
+                            .size(dp(32.))
                             .rounded_full()
                             .bg(green.opacity(0.15))
-                            .child(icon("check", px(16.), green)),
+                            .child(icon("check", dp(16.), green)),
                     )
                     .child(
                         div()
@@ -614,9 +615,9 @@ impl PublishDialog {
                     )
                     .child(
                         div()
-                            .max_w(px(320.))
+                            .max_w(dp(320.))
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_center()
                             .text_color(theme.muted_foreground)
                             .child(detail),
@@ -624,7 +625,7 @@ impl PublishDialog {
             )
             .child(
                 well(theme)
-                    .child(host_mark(host.kind, px(14.), theme.muted_foreground))
+                    .child(host_mark(host.kind, dp(14.), theme.muted_foreground))
                     .child(
                         div()
                             .flex_1()
@@ -664,7 +665,7 @@ fn well(theme: &Theme) -> Div {
         .gap_2()
         .px_3()
         .py_2()
-        .rounded(RADIUS)
+        .rounded(radius())
         .border_1()
         .map(|well| {
             if theme.is_dark() {
@@ -684,7 +685,7 @@ fn section(label: &'static str, content: impl IntoElement, theme: &Theme) -> Div
         .child(
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(label),
@@ -730,8 +731,8 @@ fn choice(id: &'static str, picked: bool, enabled: bool, theme: &Theme) -> gpui_
         .min_w_0()
         .items_center()
         .gap_3()
-        .px(px(11.))
-        .rounded(RADIUS)
+        .px(dp(11.))
+        .rounded(radius())
         .border_1()
         .border_color(border)
         .bg(fill)
@@ -740,12 +741,12 @@ fn choice(id: &'static str, picked: bool, enabled: bool, theme: &Theme) -> gpui_
                 color: theme.primary.opacity(0.35),
                 offset: gpui_kit::point(px(0.), px(0.)),
                 blur_radius: px(0.),
-                spread_radius: px(3.),
+                spread_radius: dp(3.),
                 inset: true,
             }])
         })
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.foreground)
         .when(enabled, |card| {
             card.cursor_pointer().hover(move |style| style.bg(hover))

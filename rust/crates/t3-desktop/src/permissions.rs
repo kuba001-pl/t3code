@@ -4,14 +4,15 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, Entity, EventEmitter, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::RuntimeMode;
 
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::{Selection, Session};
-use crate::theme::RADIUS;
+use crate::theme::radius;
 use crate::ui::{icon, popup, runtime_mode_label, theme};
 
 /// `runtimeModeOptions`, from the least to the most access.
@@ -279,9 +280,9 @@ impl Render for PermissionsMenu {
                     .flex_1()
                     .items_center()
                     .justify_center()
-                    .h(px(24.))
-                    .when(index == 0, |item| item.rounded_l(px(6.)))
-                    .when(index == last, |item| item.rounded_r(px(6.)))
+                    .h(dp(24.))
+                    .when(index == 0, |item| item.rounded_l(dp(6.)))
+                    .when(index == last, |item| item.rounded_r(dp(6.)))
                     .when(checked, |item| item.bg(theme.input.opacity(0.72)))
                     .when(!checked && self.preview == Some(mode), |item| {
                         item.bg(theme.accent)
@@ -299,7 +300,7 @@ impl Render for PermissionsMenu {
                         cx.notify();
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| this.pick(mode, cx)))
-                    .child(icon(glyph, px(14.), ink))
+                    .child(icon(glyph, dp(14.), ink))
             })
             .collect();
         popup(&theme)
@@ -317,14 +318,14 @@ impl Render for PermissionsMenu {
                 div()
                     .flex()
                     .flex_col()
-                    .w(px(288.))
-                    .gap(px(6.))
+                    .w(dp(288.))
+                    .gap(dp(6.))
                     .px_2()
-                    .py(px(6.))
+                    .py(dp(6.))
                     .child(
                         div()
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
                             .child(t("Permissions")),
@@ -332,8 +333,8 @@ impl Render for PermissionsMenu {
                     .child(
                         div()
                             .flex()
-                            .p(px(2.))
-                            .rounded(RADIUS)
+                            .p(dp(2.))
+                            .rounded(radius())
                             .bg(theme.input.opacity(0.4))
                             .children(options),
                     )
@@ -341,11 +342,11 @@ impl Render for PermissionsMenu {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap(dp(2.))
                             .child(
                                 div()
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .text_color(if shown == current {
                                         theme.foreground
                                     } else {
@@ -355,9 +356,9 @@ impl Render for PermissionsMenu {
                             )
                             .child(
                                 div()
-                                    .min_h(px(32.))
+                                    .min_h(dp(32.))
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .text_color(theme.muted_foreground)
                                     .child(detail),
                             ),

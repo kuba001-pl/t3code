@@ -20,7 +20,8 @@ use gpui_kit::{
 
 use crate::i18n::t;
 use crate::prefs::mono_font;
-use crate::theme::{RADIUS, Theme};
+use crate::prefs::{code_size, dp};
+use crate::theme::{Theme, radius};
 use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 
@@ -126,14 +127,14 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
         // No specific icon: the language itself, in mono `text-2xs`.
         div()
             .font_family(mono_font())
-            .text_size(px(11.))
+            .text_size(dp(11.))
             .truncate()
             .child(data.lang.clone())
             .into_any_element()
     } else {
         icon(
             file_icon,
-            px(14.),
+            dp(14.),
             rgb(if theme.is_dark() { dark } else { light }).into(),
         )
         .into_any_element()
@@ -146,14 +147,14 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
             .flex()
             .items_center()
             .justify_center()
-            .size(px(24.))
-            .rounded(RADIUS)
+            .size(dp(24.))
+            .rounded(radius())
             .cursor_pointer()
             .when(pressed, |button| button.bg(secondary(theme)))
             .hover(move |style| style.bg(hover))
             .child(icon(
                 glyph,
-                px(12.),
+                dp(12.),
                 if pressed {
                     theme.foreground
                 } else {
@@ -242,9 +243,9 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap(px(2.))
-                    .pt(px(6.))
-                    .pr(px(6.))
+                    .gap(dp(2.))
+                    .pt(dp(6.))
+                    .pr(dp(6.))
                     .children(view_button)
                     .child(copy_button),
             )
@@ -267,10 +268,10 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
     );
     let mut code_style = StyleRefinement::default()
         .bg(gpui_kit::transparent_black())
-        .px(px(14.4))
-        .py(px(12.8))
-        .text_size(px(13.))
-        .line_height(px(17.875))
+        .px(dp(14.4))
+        .py(dp(12.8))
+        .text_size(code_size())
+        .line_height(code_size() * 1.375)
         .font_family(mono_font());
     code_style.border_widths.top = Some(px(0.).into());
     code_style.border_widths.bottom = Some(px(0.).into());
@@ -303,7 +304,7 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
 
     // The block's gap below comes from the text view, like every other block's.
     div()
-        .rounded(RADIUS)
+        .rounded(radius())
         .border_1()
         .border_color(theme.code_block_border)
         .bg(theme.code_block)
@@ -314,8 +315,8 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .pt(px(6.))
-                .pr(px(6.))
+                .pt(dp(6.))
+                .pr(dp(6.))
                 .pl_3()
                 .text_color(theme.foreground.opacity(0.72))
                 .child(title)
@@ -323,7 +324,7 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(2.))
+                        .gap(dp(2.))
                         .child(wrap_button)
                         .children(view_button)
                         .child(copy_button),

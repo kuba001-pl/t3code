@@ -13,6 +13,7 @@ use super::Choice;
 use super::dialogs::{self, put, text};
 use super::source_control::redact;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets;
 use crate::settings::{SettingsView, pages::wizard};
 use crate::theme::Theme;
@@ -175,11 +176,11 @@ pub fn flow(id: &str, pieces: Vec<Piece>, theme: &Theme) -> gpui_kit::Div {
                 div()
                     .px_1()
                     .py(px(1.))
-                    .rounded(px(4.))
+                    .rounded(dp(4.))
                     .bg(theme.muted)
                     .font_family(crate::prefs::mono_font())
-                    .text_size(px(11.))
-                    .line_height(px(15.))
+                    .text_size(dp(11.))
+                    .line_height(dp(15.))
                     .child(code)
                     .into_any_element(),
             ),
@@ -194,7 +195,7 @@ pub fn flow(id: &str, pieces: Vec<Piece>, theme: &Theme) -> gpui_kit::Div {
                     .text_color(theme.foreground)
                     .hover(Styled::underline)
                     .child(label)
-                    .child(icon("external-link", px(12.), theme.foreground))
+                    .child(icon("external-link", dp(12.), theme.foreground))
                     .on_click(move |_, _, cx| cx.open_url(&url))
                     .into_any_element(),
             ),
@@ -404,9 +405,9 @@ fn tokens(
         .gap_3()
         .child(
             div()
-                .max_w(px(672.))
+                .max_w(dp(672.))
                 .text_xs()
-                .line_height(px(19.5))
+                .line_height(dp(19.5))
                 .text_color(theme.muted_foreground)
                 .child(intro),
         )
@@ -414,7 +415,7 @@ fn tokens(
             div()
                 .flex()
                 .gap_3()
-                .child(div().w(px(192.)).flex_none().child(dialogs::labeled(
+                .child(div().w(dp(192.)).flex_none().child(dialogs::labeled(
                     t("Host"),
                     host_field,
                     theme,
@@ -434,7 +435,7 @@ fn tokens(
                 .child(
                     div()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(summary),
                 )
@@ -467,10 +468,10 @@ fn tokens(
                                 !ready,
                                 theme,
                             )
-                            .h(px(24.))
-                            .px(px(8.))
+                            .h(dp(24.))
+                            .px(dp(8.))
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .when(ready, |button| {
                                 button.on_click(cx.listener(move |view, _, _, cx| {
                                     set(view, draft.clone(), cx);
@@ -571,7 +572,7 @@ fn accounts(
     let kind = host.kind;
     let muted = theme.muted_foreground;
     let groups = logins(accounts);
-    let prose = || div().text_xs().line_height(px(16.)).text_color(muted);
+    let prose = || div().text_xs().line_height(dp(16.)).text_color(muted);
     if groups.is_empty() {
         return prose()
             .child(flow(
@@ -619,9 +620,9 @@ fn accounts(
         .gap_3()
         .child(
             div()
-                .max_w(px(672.))
+                .max_w(dp(672.))
                 .text_xs()
-                .line_height(px(19.5))
+                .line_height(dp(19.5))
                 .text_color(muted)
                 .child(flow(
                     "logins",
@@ -658,11 +659,11 @@ fn accounts(
                         .flex()
                         .flex_col()
                         .min_w_0()
-                        .gap(px(2.))
+                        .gap(dp(2.))
                         .child(
                             div()
                                 .text_xs()
-                                .line_height(px(16.))
+                                .line_height(dp(16.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
                                 .child(group.host.clone()),
@@ -683,7 +684,7 @@ fn accounts(
                                             )))
                                             .cursor_pointer()
                                             .font_family(crate::prefs::mono_font())
-                                            .text_size(px(11.))
+                                            .text_size(dp(11.))
                                             .child(shown(&group.selectable[0]))
                                             .on_click(cx.listener(move |view, _, _, cx| {
                                                 view.toggle_fold(&reveal, cx);
