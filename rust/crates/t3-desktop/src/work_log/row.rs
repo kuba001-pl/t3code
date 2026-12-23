@@ -65,7 +65,8 @@ fn muted(ink: Hsla, theme: &Theme) -> Hsla {
     let ink = if theme.is_dark() {
         ink
     } else {
-        crate::theme::mix(gpui_kit::black(), ink, 0.6)
+        // `brightness` leaves the opacity alone.
+        crate::theme::mix(gpui_kit::black(), ink.alpha(1.), 0.4).alpha(ink.a)
     };
     ink.opacity(0.7)
 }
@@ -78,10 +79,6 @@ fn failed_ink(theme: &Theme) -> Hsla {
         theme.destructive
     };
     ink.opacity(0.4)
-}
-
-fn cross(theme: &Theme) -> AnyElement {
-    icon("x", px(12.), failed_ink(theme)).into_any_element()
 }
 
 /// One line: a 24px slot with the icon, the label, and what follows it.
@@ -221,7 +218,8 @@ fn is_warning(item: &TurnItem) -> bool {
 impl Entry {
     fn read(model: &ThreadModel, at: usize, lone: bool, open: bool) -> Option<Self> {
         let detail = model.detail.as_ref()?;
-        let item = &detail.rows.get(at)?.item;
+        let row = detail.rows.get(at)?;
+        let item = &row.item;
         let root = &model.workspace_root;
         let is_thought = super::is_reasoning(item);
         let mut label = if lone {
@@ -286,7 +284,7 @@ impl Entry {
             _ => None,
         };
         let panel =
-            (open && !repeats).then(|| panel(item, model.details.get(&item.base.id), &label, root));
+            (open && !repeats).then(|| panel(row, model.details.get(&item.base.id), &label, root));
         Some(Self {
             id: format!("work-{}", item.base.id).into(),
             key: entry_key(item),
@@ -386,9 +384,6 @@ impl Entry {
                     })
                     .into_any_element(),
             );
-        }
-        if self.failed && self.ink == Ink::Tool {
-            trailing.push(cross(theme));
         }
         if self.opens {
             let glyph = if self.open {
@@ -621,7 +616,7 @@ fn live(
                 .text_color(theme.secondary_label)
                 .child(label)
                 .into_any_element(),
-            trailing: failed.then(|| cross(theme)).into_iter().collect(),
+            trailing: Vec::new(),
             wraps: false,
         };
         (line, thought_line)
@@ -674,8 +669,8 @@ fn entries(group: &Group, place: &Place, window: &mut Window, cx: &mut App) -> O
         items()
             .all(|row| super::is_reasoning(&row.item))
             .then(|| {
-                let mut panels = items()
-                    .map(|row| panel(&row.item, model.details.get(&row.item.base.id), "", ""));
+                let mut panels =
+                    items().map(|row| panel(row, model.details.get(&row.item.base.id), "", ""));
                 let first = panels.next()?;
                 Some(panels.fold(first, Panel::and))
             })
@@ -894,8 +889,8 @@ pub(super) fn bare_code(ink: Hsla) -> StyleRefinement {
     let mut style = StyleRefinement::default()
         .bg(gpui_kit::transparent_black())
         .p_0()
-        .text_size(px(11.))
-        .line_height(px(17.875))
+        .text_size(super::panel::CODE)
+        .line_height(super::panel::LINE)
         .text_color(ink)
         .font_family(crate::assets::MONO_FONT);
     style.border_widths.top = Some(px(0.).into());

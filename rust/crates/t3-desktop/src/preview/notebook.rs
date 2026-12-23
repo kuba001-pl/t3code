@@ -199,7 +199,13 @@ impl NotebookView {
             let text = crate::thread_view::chat_markdown(id, cell.source.clone(), theme)
                 .markdown_extensions(crate::code_block::extensions())
                 // `makeInert`: inline code reads as the text around it.
-                .inline_code_style(StyleRefinement::default().bg(gpui_kit::transparent_black()));
+                .inline_code_style(
+                    StyleRefinement::default()
+                        .bg(gpui_kit::transparent_black())
+                        .font_family(crate::assets::UI_FONT)
+                        .text_size(px(15.))
+                        .px_0(),
+                );
             let text = inert(text);
             Some(div().px_4().py_3().text_sm().child(text).into_any_element())
         } else if cell.source.trim().is_empty() {
@@ -270,8 +276,8 @@ fn html_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
         .with_table(StyleRefinement::default().w_full().rounded(px(0.)))
         .with_table_head(
             StyleRefinement::default()
-                .bg(theme.background)
-                .font_weight(gpui_kit::FontWeight::BOLD),
+                .bg(gpui_kit::transparent_black())
+                .font_weight(gpui_kit::FontWeight::NORMAL),
         )
         .with_table_cell(cell)
         .with_dark(theme.is_dark())

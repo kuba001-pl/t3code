@@ -210,9 +210,14 @@ impl PdfView {
             .set_offset(point(px(-left.max(0.)), px(-top.max(0.))));
     }
 
+    /// What the pages have beside the room the web keeps for a scroll bar.
+    fn room(&self) -> f32 {
+        f32::from(self.viewport.get().size.width) - 6.
+    }
+
     /// `pdfPageWidth`: the scale and the pages' width for a viewport this wide.
     fn sizes(&self) -> (f32, f32) {
-        let fit = (f32::from(self.viewport.get().size.width) - 2. * GAP).max(1.);
+        let fit = (self.room() - 2. * GAP).max(1.);
         match self.zoom {
             Some(zoom) => (zoom, self.page_width * zoom),
             None => (fit / self.page_width, fit),
@@ -221,7 +226,7 @@ impl PdfView {
 
     /// The pages' left edge.
     fn left(&self, width: f32) -> f32 {
-        ((f32::from(self.viewport.get().size.width) - width) / 2.).max(GAP)
+        ((self.room() - width) / 2.).max(GAP)
     }
 
     fn show_page(&self, page: usize, cx: &mut Context<Self>) {

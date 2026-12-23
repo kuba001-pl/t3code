@@ -73,6 +73,29 @@ impl Document for Drawing {
 }
 
 /// The drawing `width` pixels wide, or as wide as a texture allows.
+/// Gives the clear pixels around a shape its colour: they are black otherwise, and a picture
+/// that is drawn between device pixels would mix that into every edge.
+fn bleed(pixels: &mut [u8], width: usize) {
+    let stride = width * 4;
+    let source = pixels.to_vec();
+    for at in (0..source.len())
+        .step_by(4)
+        .filter(|at| source[at + 3] == 0)
+    {
+        let column = at % stride;
+        let beside = [
+            (column > 0).then(|| at - 4),
+            (column + 4 < stride).then_some(at + 4),
+            at.checked_sub(stride),
+            Some(at + stride).filter(|below| *below < source.len()),
+        ];
+        let filled = beside.into_iter().flatten().find(|at| source[at + 3] != 0);
+        if let Some(from) = filled {
+            pixels[at..at + 3].copy_from_slice(&source[from..from + 3]);
+        }
+    }
+}
+
 pub fn paint(tree: &Tree, width: u32) -> Answer {
     let size = tree.size();
     let height = (f64::from(size.height()) * f64::from(width) / f64::from(size.width()))
@@ -92,6 +115,7 @@ pub fn paint(tree: &Tree, width: u32) -> Answer {
         pixels.extend([color.red(), color.green(), color.blue(), color.alpha()]);
     }
     swap_red_blue(&mut pixels);
+    bleed(&mut pixels, width as usize);
     let reply = Reply::Picture {
         width,
         height,

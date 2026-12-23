@@ -376,6 +376,8 @@ pub fn render(
                 .child(
                     div()
                         .relative()
+                        .text_sm()
+                        .line_height(px(22.75))
                         .when(is_cut, |text| text.max_h(px(CUT_AT)).overflow_hidden())
                         .child(text)
                         .children(fade),

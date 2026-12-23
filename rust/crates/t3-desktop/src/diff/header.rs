@@ -231,6 +231,7 @@ fn scope_label(panel: &DiffPanel, cx: &gpui_kit::App) -> SharedString {
             ..
         } => "Uncommitted".into(),
         Resolved::Git { .. } => "Changes".into(),
+        Resolved::ToolCall(_) => "Tool call".into(),
     }
 }
 
@@ -514,7 +515,7 @@ fn scope_menu(
     let resolved = panel.resolved(cx);
     let value = match (&resolved, panel.choice(cx)) {
         (Resolved::Turn { latest: true, .. }, _) => "latest",
-        (Resolved::Turn { .. }, _) => "",
+        (Resolved::Turn { .. } | Resolved::ToolCall(_), _) => "",
         (_, Choice::Unstaged) => "unstaged",
         (_, Choice::Commit(_)) => "",
         _ => "branch",
@@ -586,7 +587,7 @@ fn scope_menu(
         Some(Menu::Turns) => {
             let selected = match &resolved {
                 Resolved::Turn { run, .. } => Some(run.clone()),
-                Resolved::Git { .. } => None,
+                Resolved::Git { .. } | Resolved::ToolCall(_) => None,
             };
             let rows: Vec<AnyElement> = panel
                 .turns()
@@ -934,7 +935,7 @@ pub fn render(
     };
     let selected_base = match &resolved {
         Resolved::Git { base, .. } => base.clone(),
-        Resolved::Turn { .. } => None,
+        Resolved::Turn { .. } | Resolved::ToolCall(_) => None,
     };
     let can_pick_base = matches!(
         resolved,

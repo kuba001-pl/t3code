@@ -51,6 +51,15 @@ pub struct FileDiff {
 }
 
 impl FileDiff {
+    /// Counts its lines again.
+    pub(super) fn count(&mut self) {
+        let of = |kind| {
+            let lines = self.hunks.iter().flat_map(|hunk| &hunk.lines);
+            lines.filter(|line| line.kind == kind).count()
+        };
+        (self.additions, self.deletions) = (of(Kind::Addition), of(Kind::Deletion));
+    }
+
     /// The longest line, in characters (horizontal scrolling without wrap).
     pub fn widest_line(&self) -> usize {
         self.hunks
@@ -99,7 +108,7 @@ impl FileDiff {
 }
 
 /// Strips git's `a/` / `b/` prefixes and the quoting of unusual names.
-fn clean_path(raw: &str) -> Option<String> {
+pub(super) fn clean_path(raw: &str) -> Option<String> {
     let raw = raw.trim_end_matches('\t').trim();
     if raw == "/dev/null" {
         return None;
@@ -151,7 +160,7 @@ fn unescape(quoted: &str) -> String {
 }
 
 /// `@@ -a,b +c,d @@`.
-fn hunk_header(line: &str) -> Option<(u32, u32, u32, u32)> {
+pub(super) fn hunk_header(line: &str) -> Option<(u32, u32, u32, u32)> {
     let rest = line.strip_prefix("@@ -")?;
     let (ranges, _) = rest.split_once(" @@")?;
     let (old, new) = ranges.split_once(" +")?;
@@ -181,18 +190,7 @@ pub fn parse(patch: &str) -> Vec<FileDiff> {
             for hunk in &mut file.hunks {
                 emphasize(hunk);
             }
-            file.additions = file
-                .hunks
-                .iter()
-                .flat_map(|hunk| &hunk.lines)
-                .filter(|line| line.kind == Kind::Addition)
-                .count();
-            file.deletions = file
-                .hunks
-                .iter()
-                .flat_map(|hunk| &hunk.lines)
-                .filter(|line| line.kind == Kind::Deletion)
-                .count();
+            file.count();
             files.push(file);
         }
     };
@@ -568,7 +566,7 @@ fn word_diff(old: &str, new: &str) -> Option<WordDiff> {
 }
 
 /// Marks the changed words of each deletion paired with an addition in a change block.
-fn emphasize(hunk: &mut Hunk) {
+pub(super) fn emphasize(hunk: &mut Hunk) {
     let lines = &mut hunk.lines;
     let mut ix = 0;
     while ix < lines.len() {

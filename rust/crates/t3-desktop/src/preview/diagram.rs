@@ -310,21 +310,24 @@ impl Render for DiagramView {
             Some(Err(message)) => failure(message, &self.source, &theme).into_any_element(),
             Some(Ok(drawn)) => {
                 let ring = crate::dialog::focus_ring(&theme);
-                let shown = drawn.natural[0].min(width).max(1.);
-                let height = drawn.natural[1] * shown / drawn.natural[0].max(1.);
+                // Its own pixels on whole device pixels: resampling blurs the labels.
+                let scale = window.scale_factor();
+                let size = drawn.image.size(0);
+                let (shown, height) = (size.width.0 as f32 / scale, size.height.0 as f32 / scale);
+                let left = ((width - shown).max(0.) / 2. * scale).round() / scale;
                 div()
                     .id("diagram")
                     .track_focus(&self.focus)
                     .tab_index(0)
                     .flex()
                     .w_full()
-                    .justify_center()
                     .rounded(px(6.))
                     .cursor(gpui_kit::CursorStyle::PointingHand)
                     .focus_visible(move |style| style.shadow(vec![ring]))
                     .child(
                         img(drawn.image.clone())
                             .flex_none()
+                            .ml(px(left))
                             .w(px(shown))
                             .h(px(height)),
                     )
@@ -396,7 +399,9 @@ pub fn file_view(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p_6()
+        // The web keeps room for a scroll bar on both sides.
+        .px(px(30.))
+        .py_6()
         .child(view)
         .into_any_element()
 }

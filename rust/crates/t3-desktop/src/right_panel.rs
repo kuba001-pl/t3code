@@ -20,7 +20,7 @@ use crate::attachment_view::{FilePreview, Item, Origin};
 use crate::context_menu::MenuState;
 use crate::copy_reference::CopyTarget;
 use crate::device_panel::{Device, DevicePanel, DevicePanelEvent};
-use crate::diff::{DiffPanel, GitKind, Resolved};
+use crate::diff::{DiffPanel, GitKind, OpenToolDiff, Resolved};
 use crate::files::{FilesEvent, FilesPanel, Target};
 use crate::issues::IssuesView;
 use crate::linked_items::{LinkedItems, LinkedItemsEvent};
@@ -599,6 +599,12 @@ impl RightPanel {
         .detach();
         cx.subscribe(&session, |this, _, event: &OpenSubagent, cx| {
             this.open_subagent(event, cx);
+        })
+        .detach();
+        cx.subscribe(&session, |this, _, event: &OpenToolDiff, cx| {
+            let choice = crate::diff::Choice::ToolCall(event.clone());
+            this.open(Surface::Diff, cx);
+            this.diff.update(cx, |diff, cx| diff.select(choice, cx));
         })
         .detach();
         cx.subscribe(&session, |this, _, event: &SideChatDeleted, cx| {

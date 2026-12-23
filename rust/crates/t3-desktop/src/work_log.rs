@@ -10,6 +10,8 @@ pub mod replies;
 pub mod row;
 mod tables;
 
+pub use body::revision;
+
 use std::collections::HashSet;
 use std::sync::LazyLock;
 

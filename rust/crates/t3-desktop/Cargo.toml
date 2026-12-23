@@ -35,6 +35,7 @@ markdown = "1"
 reqwest = { workspace = true, features = ["stream"] }
 serde.workspace = true
 # Results of workflow steps list their fields in the order the workflow wrote them.
+similar = "2"
 serde_json = { workspace = true, features = ["preserve_order"] }
 t3-client = { path = "../t3-client" }
 # Frame rings and the SIMD scaler the device panel reads local frames with.

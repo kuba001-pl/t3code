@@ -8,26 +8,29 @@ use gpui_kit::base::{RangeHighlight, RenderedText, TextView, TextViewState, Text
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Div, ElementId, FontWeight, HighlightStyle, Hsla, InteractiveElement,
-    IntoElement, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    StyledText, Window, div, px,
+    IntoElement, ParentElement, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, StyledText, Window, div, px,
 };
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
-use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
+use t3_client::t3_protocol::thread::{ProjectedTurnItem, TurnItem, TurnItemBody};
 
 use super::ansi::{self, Span};
 use super::body::{self, Arguments, Changes, Excerpt};
 use super::detail::Fetched;
-use super::row::{Place, bare_code, chained, fetched_item};
+use super::row::{Place, bare_code, chained, fetched_item, ring};
 use super::{Action, action, answers, fields, kind, text, trimmed};
 use crate::assets::MONO_FONT;
+use crate::diff::OpenToolDiff;
 use crate::highlight;
+use crate::settings::widgets::outline_button;
 use crate::theme::Theme;
 use crate::timeline::display_path;
 use crate::ui::icon;
 
-/// Lines past this are drawn as they scroll into view.
-const LINE: f32 = 17.875;
+/// `--font-size-code` with `leading-relaxed`.
+pub(super) const LINE: Pixels = px(21.125);
+pub(super) const CODE: Pixels = px(13.);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Frame {
@@ -59,7 +62,7 @@ enum Part {
     Failed(String),
     Exit(i64),
     Read(Excerpt),
-    Counts(u64, u64),
+    Edit(Option<(u64, u64)>, OpenToolDiff),
     Found(Found),
     Links(Vec<(String, Option<String>, Option<String>)>),
     Answer(String, String),
@@ -113,7 +116,8 @@ fn status(fetched: Option<&Fetched>) -> Option<Part> {
     })
 }
 
-pub fn panel(item: &TurnItem, fetched: Option<&Fetched>, label: &str, root: &str) -> Panel {
+pub fn panel(row: &ProjectedTurnItem, fetched: Option<&Fetched>, label: &str, root: &str) -> Panel {
+    let item = &row.item;
     let full = fetched_item(item, fetched);
     let mut parts = Vec::new();
     let mut frame = Frame::Panel;
@@ -195,7 +199,13 @@ pub fn panel(item: &TurnItem, fetched: Option<&Fetched>, label: &str, root: &str
         _ => match kind(full) {
             "file_change" => {
                 frame = Frame::Compact;
-                edit(full, label, root, &mut parts);
+                {
+                    let call = OpenToolDiff {
+                        thread: row.source_thread_id.clone(),
+                        item: row.source_item_id.clone(),
+                    };
+                    edit(full, label, root, call, &mut parts);
+                }
             }
             "file_search" => {
                 if body::shows_pattern(full) {
@@ -284,20 +294,18 @@ pub fn panel(item: &TurnItem, fetched: Option<&Fetched>, label: &str, root: &str
     }
 }
 
-fn edit(item: &TurnItem, label: &str, root: &str, parts: &mut Vec<Part>) {
+fn edit(item: &TurnItem, label: &str, root: &str, call: OpenToolDiff, parts: &mut Vec<Part>) {
     let count = |name: &str| fields(item).get(name).and_then(Value::as_u64);
     let counts = (count("additions"), count("deletions"));
     let has_counts = counts.0.is_some() || counts.1.is_some();
     match body::changes(item, root) {
         Changes::Lines(lines) => parts.push(Part::Plain(lines.join("\n"), Ink::Full)),
         // The row's label names the file already.
-        Changes::File(path)
-            if has_counts && (path == label || path.ends_with(&format!("/{label}"))) => {}
+        Changes::File(path) if path == label || path.ends_with(&format!("/{label}")) => {}
         Changes::File(path) => parts.push(Part::Plain(path, Ink::Full)),
     }
-    if has_counts {
-        parts.push(Part::Counts(counts.0.unwrap_or(0), counts.1.unwrap_or(0)));
-    }
+    let counts = has_counts.then(|| (counts.0.unwrap_or(0), counts.1.unwrap_or(0)));
+    parts.push(Part::Edit(counts, call));
     if super::phase(item) == super::Phase::Failed
         && let Some(diff) = text(item, "diffStr")
     {
@@ -505,8 +513,8 @@ fn framed(theme: &Theme) -> Div {
 }
 
 /// Digits the last line number of a column takes.
-fn number_width(last: u64, window: &Window) -> gpui_kit::Pixels {
-    crate::ui::mono_width(&"0".repeat(last.to_string().len()), px(11.), window)
+fn number_width(last: u64, window: &Window) -> Pixels {
+    crate::ui::mono_width(&"0".repeat(last.to_string().len()), CODE, window)
 }
 
 fn read(
@@ -571,7 +579,12 @@ fn read(
         .map(move |(at, (line, names))| {
             let styles = names
                 .iter()
-                .filter_map(|(range, name)| Some((range.clone(), palette.style(name)?)))
+                .filter_map(|(range, name)| {
+                    let mut style = palette.style(name)?;
+                    // Shiki's themes don't make a heading bold.
+                    style.font_weight = None;
+                    Some((range.clone(), style))
+                })
                 .collect::<Vec<_>>();
             div()
                 .flex()
@@ -589,7 +602,7 @@ fn read(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .min_h(px(LINE))
+                        .min_h(LINE)
                         .child(StyledText::new(line.clone()).with_highlights(styles)),
                 )
         });
@@ -601,8 +614,8 @@ fn read(
         .children(rows);
     framed(theme)
         .font_family(MONO_FONT)
-        .text_size(px(11.))
-        .line_height(px(LINE))
+        .text_size(CODE)
+        .line_height(LINE)
         .child(
             div()
                 .flex()
@@ -669,8 +682,8 @@ fn matches(
     let text = |element: gpui_kit::Stateful<Div>| {
         element
             .font_family(MONO_FONT)
-            .text_size(px(11.))
-            .line_height(px(LINE))
+            .text_size(CODE)
+            .line_height(LINE)
     };
     let list = text(scroller(id, 384., None, place, window, cx));
     if found.files.iter().all(|(_, hits)| hits.is_empty()) {
@@ -804,8 +817,8 @@ impl Panel {
                 })
                 .when(count == 0, Styled::hidden)
                 .font_family(MONO_FONT)
-                .text_size(px(11.))
-                .line_height(px(LINE))
+                .text_size(CODE)
+                .line_height(LINE)
                 .children(parts)
                 .into_any_element(),
         }
@@ -927,18 +940,43 @@ impl Part {
                 .child(format!("exit {code}"))
                 .into_any_element(),
             Self::Read(excerpt) => read(id, &excerpt, root, place, window, cx),
-            Self::Counts(added, removed) => div()
-                .flex()
-                .gap_1()
-                .font_family(crate::assets::UI_FONT)
-                .text_xs()
-                .child(div().text_color(success()).child(format!("+{added}")))
-                .child(
-                    div()
-                        .text_color(theme.destructive)
-                        .child(format!("-{removed}")),
-                )
-                .into_any_element(),
+            Self::Edit(counts, call) => {
+                let session = place.session.clone();
+                let ring = ring(theme);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(counts.map(|(added, removed)| {
+                        div()
+                            .flex()
+                            .font_family(crate::assets::UI_FONT)
+                            .text_xs()
+                            .child(div().text_color(success()).child(format!("+{added} ")))
+                            .child(
+                                div()
+                                    .text_color(theme.destructive)
+                                    .child(format!("-{removed}")),
+                            )
+                    }))
+                    .child(
+                        outline_button(
+                            SharedString::from(format!("{id}/diff")),
+                            None,
+                            "Open diff",
+                            true,
+                            theme,
+                        )
+                        .font_family(crate::assets::UI_FONT)
+                        .tab_index(0)
+                        .focus_visible(move |style| style.shadow(vec![ring]))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            session.update(cx, |_, cx| cx.emit(call.clone()));
+                        }),
+                    )
+                    .into_any_element()
+            }
             Self::Found(found) => matches(id, &found, place, window, cx),
             Self::Links(links) => links_of(id, links, theme),
             Self::Answer(question, answer) => div()
