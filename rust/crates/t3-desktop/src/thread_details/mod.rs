@@ -430,7 +430,10 @@ impl ThreadDetails {
             div().absolute().top(px(36.)).left_0().right_0().child(
                 menu::surface(theme)
                     .id("details-menu")
-                    .w_full()
+                    .when(self.menu != Some(Menu::Repositories), Styled::w_full)
+                    .when(self.menu == Some(Menu::Repositories), |menu| {
+                        menu.absolute().max_w_full()
+                    })
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         if !this.over_trigger && !this.submenus.pointer_inside() {
                             this.close_menu(cx);

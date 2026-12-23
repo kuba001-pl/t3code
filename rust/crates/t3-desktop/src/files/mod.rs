@@ -136,6 +136,8 @@ pub struct FilesPanel {
     /// The pointer is over the tree, which shows every indent guide.
     pub tree_hovered: bool,
     pub selected: Option<String>,
+    /// The selected row's folders are still being listed; it is scrolled to when they are.
+    uncentered: bool,
     pub search: Entity<InputState>,
     pub query: String,
     /// The last search answer: its query, matches and whether more exist.
@@ -225,6 +227,7 @@ impl FilesPanel {
             cursor: None,
             tree_hovered: false,
             selected: None,
+            uncentered: false,
             search,
             query: String::new(),
             search_result: None,
@@ -502,10 +505,12 @@ impl FilesPanel {
                 self.list(&ancestor, cx);
             }
         }
-        if self.selected.as_deref() != Some(path) {
+        if self.selected.as_deref() != Some(path) || self.uncentered {
             self.selected = Some(path.to_owned());
             self.cursor = Some(path.to_owned());
-            if let Some(index) = self.rows().iter().position(|row| row.path == path) {
+            let index = self.rows().iter().position(|row| row.path == path);
+            self.uncentered = index.is_none();
+            if let Some(index) = index {
                 self.tree_scroll
                     .scroll_to_item(index, gpui_kit::ScrollStrategy::Center);
             }

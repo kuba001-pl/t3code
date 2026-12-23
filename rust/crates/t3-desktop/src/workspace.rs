@@ -1249,6 +1249,29 @@ impl Workspace {
             return;
         }
         self.palette_return = window.focused(cx);
+        // `closeOpenPopups`: a press outside everything, which closes what is open under it.
+        window.defer(cx, |window, cx| {
+            let position = gpui_kit::point(px(-1.), px(-1.));
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position,
+                    modifiers: gpui_kit::Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position,
+                    modifiers: gpui_kit::Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
         let copy = self.right_panel.read(cx).copy_target(cx);
         let palette = {
             let link = self.composer.read(cx).prompt_link(cx);
@@ -2300,8 +2323,15 @@ impl Render for Workspace {
         .children(self.settings.clone())
         .children(self.theme_editor.clone())
         .children(self.usage.clone())
-        .children(self.palette_leaving.clone())
-        .children(self.palette.clone())
+        .children(
+            // Over the menus still open under it.
+            (self
+                .palette_leaving
+                .clone()
+                .into_iter()
+                .chain(self.palette.clone()))
+            .map(|palette| gpui_kit::deferred(palette).with_priority(5)),
+        )
         .children(self.custom_snooze.clone())
         .children(self.guest_share.clone())
         .children(self.thread_dialog.clone())

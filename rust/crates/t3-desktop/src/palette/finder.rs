@@ -148,7 +148,7 @@ fn shown_line(found: &Value) -> (String, Vec<Range<usize>>) {
     for c in line.chars() {
         at.extend(std::iter::repeat_n(text.len(), c.len_utf16()));
         if c == '\t' {
-            let width = 8 - column % 8;
+            let width = 4 - column % 4;
             text.extend(std::iter::repeat_n(' ', width));
             column += width;
         } else {
@@ -486,7 +486,7 @@ impl Palette {
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
                 .font_family(MONO_FONT)
-                .text_xs()
+                .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .map(|button| {
                     if on {
@@ -511,13 +511,11 @@ impl Palette {
                         }))
                 })
                 .when(!self.has_target(), |button| button.opacity(0.64))
-                .map(|button| {
-                    if glyph == "ab" {
-                        button.child(div().border_b_2().border_color(foreground).child(glyph))
-                    } else {
-                        button.child(glyph)
-                    }
-                })
+                .child(
+                    div()
+                        .when(glyph == "ab", |text| text.underline().text_decoration_2())
+                        .child(glyph),
+                )
                 .tip(label)
         };
         let row = [
