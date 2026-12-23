@@ -58,8 +58,9 @@ pub struct SteerInput<'a> {
     pub model_selection: Value,
     /// `scheduledTaskId`, `senderThreadId`, `linkedSender` and `idleCompaction` when set.
     pub sender: Map<String, Value>,
-    /// Neither a delegated completion nor a notification: the person's own steer.
-    pub carries_selection: bool,
+    /// `delegatedCompletion` or `notification` when this is a background result, not a person's
+    /// own steer: only the latter carries the picker's selection.
+    pub notice: Option<(&'static str, Value)>,
 }
 
 /// The sender fields a steered message keeps from its command or queued message.
@@ -208,7 +209,7 @@ fn running_turn(
 }
 
 /// `latestProviderTurnForAttempt` over the turns of the run's root node.
-fn latest_turn(
+pub(super) fn latest_turn(
     connection: &Connection,
     thread_id: &str,
     run: &Value,
@@ -354,6 +355,71 @@ fn goal_stop(
         reason: "Stopped to apply /goal",
         skips_held: false,
     }))
+}
+
+/// The running turn a delegated task's result or question, or a background notice for a running
+/// goal, joins instead of waiting for the next one. Such a wake never interrupts a turn.
+pub fn wake_target(
+    connection: &Connection,
+    command: &MessageDispatch,
+    live_sessions: &[String],
+) -> Result<Option<String>, Refusal> {
+    let thread_id = command.thread_id.as_str();
+    let extra = |key: &str| command.extra.get(key).filter(|value| !value.is_null());
+    // A declined steer would be lost when steered again; a notice that reads like a command
+    // cannot steer.
+    if extra("freshContext") == Some(&json!(true))
+        || extra("steerFollowUpOfRunId").is_some()
+        || is_slash_command(&command.text, command.attachments.len())
+    {
+        return Ok(None);
+    }
+    let source = extra("notification").map_or(&Value::Null, |notice| &notice["source"]);
+    let kind = str_field(source, "kind");
+    let goal_notice = commands::enum_text(&command.creation_source).as_deref() == Some("server")
+        && (kind == Some("command")
+            || (kind == Some("monitor") && source.get("pullRequest").is_some()));
+    let wakes = match extra("delegatedCompletion") {
+        Some(completion) => {
+            let tasks = super::delegation::subagents(connection, thread_id)?;
+            super::delivery::task_ids_of(completion).iter().all(|id| {
+                tasks
+                    .iter()
+                    .any(|task| task["id"] == id.as_str() && task["completionWake"] == "always")
+            })
+        }
+        None => kind == Some("delegated_task") || goal_notice,
+    };
+    if !wakes {
+        return Ok(None);
+    }
+    let Some(active) = mutations::runs(connection, thread_id)?
+        .into_iter()
+        .find(|run| is_status(run, &["running"]))
+    else {
+        return Ok(None);
+    };
+    let turn_runs = match str_field(&active, "activeAttemptId") {
+        Some(attempt) => running_turn(connection, thread_id, attempt)?.is_some(),
+        None => false,
+    };
+    let Some(provider_thread) = provider_thread(connection, &active)?.filter(|_| turn_runs) else {
+        return Ok(None);
+    };
+    let session_live = str_field(&provider_thread, "providerSessionId")
+        .is_some_and(|id| live_sessions.iter().any(|live| live == id));
+    if !session_live
+        || (goal_notice && provider_thread["goal"]["status"] != "active")
+        || runs_maintenance(connection, &active)?
+        || !turn_capabilities(connection, &active)?.is_some_and(|turns| {
+            capable(&turns, "supportsActiveSteering")
+                && !capable(&turns, "activeSteeringInterruptsTools")
+        })
+    {
+        return Ok(None);
+    }
+    let run_id = str_field(&active, "id").unwrap_or_default().to_owned();
+    Ok((!stop_reached(connection, thread_id, &run_id)?).then_some(run_id))
 }
 
 /// `resolveMessageDispatch` and the dispatch-mode adjustments before `dispatchSteerIntoRun`, for a
@@ -837,8 +903,16 @@ pub fn steer_into_run(
         connection, thread_id, &target, &now,
     )?);
     let ordinal = commands::next_turn_item_ordinal(connection, thread_id)?;
+    // The restart replaces the run's input, so the wake it was running can no longer be settled
+    // when it ends. Its provider turn was running, so the wake already landed.
+    if let Some(wake) = str_field(&target, "userMessageId") {
+        events.extend(super::delivery::accept_events(
+            connection, thread_id, wake, &now,
+        )?);
+    }
     let mut steering = steering_message(
         input,
+        &super::delegation::subagents(connection, thread_id)?,
         target_id,
         &next_root_id,
         None,
@@ -892,13 +966,16 @@ fn steer_in_place(
     let ordinal = commands::next_turn_item_ordinal(connection, thread_id)?;
     // The picker's selection reaches the thread now; the provider applies it on its next turn.
     let thread = mutations::load_thread(connection, thread_id)?;
-    let mut events: Vec<Event> =
-        super::switch::selection_event(&thread, &input.model_selection, &now)
-            .into_iter()
-            .collect();
+    let mut events: Vec<Event> = input
+        .notice
+        .is_none()
+        .then(|| super::switch::selection_event(&thread, &input.model_selection, &now))
+        .flatten()
+        .into_iter()
+        .collect();
     // User steers unblock a waiting `request_secret` call; background wakes and scheduled runs
     // leave the card open.
-    if input.carries_selection
+    if input.notice.is_none()
         && input.created_by == json!("user")
         && !input.sender.contains_key("scheduledTaskId")
     {
@@ -906,9 +983,11 @@ fn steer_in_place(
             connection, thread_id, target, &now,
         )?);
     }
+    let tasks = super::delegation::subagents(connection, thread_id)?;
     events.extend(
         steering_message(
             input,
+            &tasks,
             target_id,
             root_node_id,
             Some(provider_turn_id),
@@ -932,6 +1011,17 @@ fn steer_in_place(
             |row| row.get(0),
         )
         .map_err(sql)?;
+    let mut request = json!({
+        "type": "provider-turn.steer",
+        "providerSessionId": provider_session_id,
+        "providerThreadId": provider_thread_id,
+        "providerTurnId": provider_turn_id,
+        "messageId": input.message_id,
+    });
+    if input.notice.is_none() {
+        request["modelSelection"] = input.model_selection.clone();
+    }
+    request["steerFollowUpAfterRunOrdinal"] = json!(latest_run_ordinal);
     let effects = vec![Effect {
         id: format!(
             "effect:{}:provider-turn.steer:{provider_turn_id}",
@@ -939,22 +1029,16 @@ fn steer_in_place(
         ),
         command_id: input.command_id.to_owned(),
         thread_id: thread_id.to_owned(),
-        request: json!({
-            "type": "provider-turn.steer",
-            "providerSessionId": provider_session_id,
-            "providerThreadId": provider_thread_id,
-            "providerTurnId": provider_turn_id,
-            "messageId": input.message_id,
-            "modelSelection": input.model_selection,
-            "steerFollowUpAfterRunOrdinal": latest_run_ordinal,
-        }),
+        request,
     }];
     Ok((events, effects))
 }
 
 /// `appendSteeringMessage`: the steer's message and its timeline item.
+#[allow(clippy::too_many_arguments)]
 fn steering_message(
     input: &SteerInput<'_>,
+    tasks: &[Value],
     run_id: &str,
     node_id: &str,
     provider_turn_id: Option<&str>,
@@ -1023,14 +1107,15 @@ fn steering_message(
     for (key, value) in &input.sender {
         item[key] = value.clone();
     }
+    let mut item = commands::canonical_user_item(item);
+    if let Some((key, notice)) = &input.notice {
+        message[*key] = notice.clone();
+        message = super::delegation::canonical_message(message);
+        item = super::notification::turn_item(item, &message, tasks);
+    }
     [
         Event::new(input.thread_id, "message.updated", now, message),
-        Event::new(
-            input.thread_id,
-            "turn-item.updated",
-            now,
-            commands::canonical_user_item(item),
-        ),
+        Event::new(input.thread_id, "turn-item.updated", now, item),
     ]
 }
 
@@ -1255,7 +1340,7 @@ pub fn decide_promote(
         creation_source: queued_message["creationSource"].clone(),
         model_selection,
         sender: sender_fields(&queued_message),
-        carries_selection: true,
+        notice: None,
     };
     let (steer_events, effects) =
         steer_into_run(connection, &input, target_run_id, false, live_sessions)?;

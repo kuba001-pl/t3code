@@ -987,6 +987,12 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
             .await;
     }
     if effect.effect_type == "checkpoint.capture" {
+        // A failed capture writes no run update to react to.
+        if let Some(run_id) = str_field(&effect.payload, "runId") {
+            orchestrator
+                .settle_run_wakes(&effect.thread_id, run_id)
+                .await;
+        }
         // The run-end reaction waits for the capture to settle, then starts the next queued run.
         orchestrator.start_next_queued_run(&effect.thread_id).await;
     }
@@ -1041,8 +1047,21 @@ async fn execute_steer(orchestrator: &Arc<Orchestrator>, effect: &Claimed) -> Re
             },
         )
         .await;
+    let wake = message["delegatedCompletion"].is_object();
     let Err(detail) = result else {
-        return Ok(());
+        if !wake {
+            return Ok(());
+        }
+        return orchestrator
+            .dispatch_json(json!({
+                "type": "notification.delivery.accept",
+                "commandId": format!("command:mailbox-accepted:{}", effect.effect_id),
+                "threadId": effect.thread_id,
+                "messageId": message_id,
+            }))
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
     };
     let declined = detail == crate::provider::cursor::STEER_DECLINED;
     let turn_id = provider_turn_id.clone();
@@ -1082,11 +1101,35 @@ async fn execute_steer(orchestrator: &Arc<Orchestrator>, effect: &Claimed) -> Re
     follow_up["attachments"] = message.get("attachments").cloned().unwrap_or(json!([]));
     if declined && let Some(selection) = payload.get("modelSelection") {
         follow_up["modelSelection"] = selection.clone();
+    } else if wake {
+        let run_id = str_field(&message, "runId").unwrap_or_default().to_owned();
+        let run = orchestrator
+            .engine
+            .read(move |connection| Ok(super::delivery::run_by_id(connection, &run_id)))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|refusal| refusal.0)?
+            .unwrap_or_default();
+        follow_up["modelSelection"] = run["modelSelection"].clone();
     }
+    let present = |key: &str| message.get(key).filter(|value| !value.is_null());
+    // Background results can only be queued messages.
+    let queued = declined || wake || present("notification").is_some();
     follow_up["dispatchMode"] =
-        json!({"type": if declined { "queue_after_active" } else { "start_immediately" }});
+        json!({"type": if queued { "queue_after_active" } else { "start_immediately" }});
     follow_up["createdBy"] = message["createdBy"].clone();
     follow_up["creationSource"] = message["creationSource"].clone();
+    for key in [
+        "delegatedCompletion",
+        "notification",
+        "scheduledTaskId",
+        "senderThreadId",
+        "linkedSender",
+    ] {
+        if let Some(value) = present(key) {
+            follow_up[key] = value.clone();
+        }
+    }
     orchestrator
         .dispatch_json(follow_up)
         .await

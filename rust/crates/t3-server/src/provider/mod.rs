@@ -3061,6 +3061,16 @@ impl Providers {
             .collect()
     }
 
+    /// `hasPendingBackgroundWork` of a session that serves one thread.
+    pub async fn runs_background_work(&self, provider_session_id: &str) -> bool {
+        self.claude.has_background_work(provider_session_id).await
+            || self
+                .busy_session_ids()
+                .await
+                .iter()
+                .any(|id| id == provider_session_id)
+    }
+
     /// `providerTurnControl.interruptAndAwaitTerminal`: cancels the turn and returns once its
     /// terminal events are written.
     pub async fn interrupt_and_await(
@@ -3481,7 +3491,7 @@ impl Providers {
         let released = released_work(&self.engine, threads, provider_session_id, false).await;
         if !self
             .codex
-            .detach(provider_session_id, thread_id, revoke_mcp)
+            .detach(&self.engine, provider_session_id, thread_id, revoke_mcp)
             .await
             && !self.claude.detach(provider_session_id).await
             && !self.pi.detach(provider_session_id).await

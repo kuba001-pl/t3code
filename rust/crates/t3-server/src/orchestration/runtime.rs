@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
@@ -154,9 +155,7 @@ impl Orchestrator {
     /// with the `shutdown` trigger: processes end, their sessions and approvals are released,
     /// and the runs they left are cancelled.
     pub async fn shutdown(&self) {
-        self.engine
-            .stopping
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.engine.stopping.store(true, Ordering::SeqCst);
         let settings = self.effective_settings();
         match self
             .engine
@@ -663,6 +662,12 @@ impl Orchestrator {
                     "delegated_task.remote.stop" => {
                         super::remote_task::decide_stop(connection, cmd.value)
                     }
+                    "notification.delivery.accept" => super::delivery::decide_accept(
+                        connection,
+                        cmd.thread_id,
+                        cmd.str("messageId").unwrap_or_default(),
+                        &now,
+                    ),
                     "delegated_task.wake-policy" => {
                         super::delivery::decide_wake_policy(connection, cmd.value, &now)
                     }
@@ -767,7 +772,10 @@ impl Orchestrator {
                 .await;
         } else if matches!(
             kind.as_str(),
-            "delegated_task.wake-policy" | "delegated_task.remote.complete"
+            "delegated_task.wake-policy"
+                | "delegated_task.remote.complete"
+                | "notification.delivery.accept"
+                | "queued-message.promote-to-steer"
         ) || offers_after_acknowledgement
         {
             drop(_guard);
@@ -872,7 +880,7 @@ impl Orchestrator {
                 let run_id = str_field(&event.payload, "id")
                     .unwrap_or_default()
                     .to_owned();
-                self.settle_wake(thread_id, &run_id).await;
+                self.settle_run_wakes(thread_id, &run_id).await;
                 self.finalize_child(thread_id, None).await;
             }
         }
@@ -931,6 +939,63 @@ impl Orchestrator {
         drop(guard);
         if let Some(parent_run) = offer {
             self.offer_wake(thread_id, &parent_run).await;
+        }
+    }
+
+    /// The wakes an ended run carried, once its checkpoint capture settled.
+    pub(super) async fn settle_run_wakes(&self, thread_id: &str, run_id: &str) {
+        let run = run_id.to_owned();
+        let settled = self
+            .engine
+            .read(move |connection| {
+                Ok(match super::delivery::run_by_id(connection, &run) {
+                    Ok(Some(run)) => {
+                        super::delivery::task_terminal_status(
+                            str_field(&run, "status").unwrap_or_default(),
+                        )
+                        .is_some()
+                            && !commands::awaits_capture(connection, &run).unwrap_or(false)
+                    }
+                    _ => false,
+                })
+            })
+            .await;
+        if matches!(settled, Ok(true)) {
+            self.settle_wake(thread_id, run_id).await;
+            self.reopen_unread_wakes(thread_id, run_id).await;
+        }
+    }
+
+    /// `reopenUnreadDelegatedSteers`: wakes the ended run took but its provider never read go out
+    /// again.
+    async fn reopen_unread_wakes(&self, thread_id: &str, run_id: &str) {
+        let lock = self.engine.thread_lock(thread_id);
+        let guard = lock.lock().await;
+        let (id, run) = (thread_id.to_owned(), run_id.to_owned());
+        let reopened = self
+            .engine
+            .read(move |connection| Ok(super::delivery::reopen_unread(connection, &id, &run)))
+            .await;
+        let reopened = match reopened {
+            Ok(Ok(reopened)) => reopened,
+            Ok(Err(refusal)) => {
+                eprintln!("unread delegated wakes of {run_id} not reopened: {refusal}");
+                return;
+            }
+            Err(error) => {
+                eprintln!("unread delegated wakes of {run_id} not read: {error}");
+                return;
+            }
+        };
+        if !reopened.events.is_empty()
+            && let Err(error) = self.engine.write(reopened.events, Vec::new()).await
+        {
+            eprintln!("reopening the delegated wakes of {run_id} failed: {error}");
+            return;
+        }
+        drop(guard);
+        for parent_run in &reopened.offers {
+            self.offer_wake(thread_id, parent_run).await;
         }
     }
 
@@ -997,6 +1062,16 @@ impl Orchestrator {
             for (command_id, events, effects) in
                 releases.ok().and_then(Result::ok).unwrap_or_default()
             {
+                // A native subagent that Claude resumed for its own finished background task is in
+                // no roster; closing now would kill it mid-turn. The idle wait releases it later.
+                let session = effects
+                    .iter()
+                    .find_map(|effect| str_field(&effect.request, "providerSessionId"));
+                if let Some(session) = session
+                    && self.providers.runs_background_work(session).await
+                {
+                    continue;
+                }
                 let owned = OwnedCommand {
                     command_id,
                     command_type: "provider-session.detach".into(),
@@ -1344,7 +1419,10 @@ impl Orchestrator {
             Command::MessageDispatch(c) => {
                 let live = self.providers.live_session_ids().await;
                 let settings = self.settings();
-                self.engine
+                let reserved = Arc::new(AtomicBool::new(false));
+                let (reserves, parent) = (reserved.clone(), owned.thread_id.clone());
+                let sequence = self
+                    .engine
                     .command(owned, move |connection| {
                         let mut c = c;
                         // A guest send: the share marks it sent in the same commit, and the agent
@@ -1391,9 +1469,18 @@ impl Orchestrator {
                             &settings,
                             &mut plan.events,
                         )?;
+                        reserves.store(
+                            super::delivery::reserves_wake(&plan.events),
+                            Ordering::SeqCst,
+                        );
                         Ok(plan)
                     })
-                    .await
+                    .await?;
+                if reserved.load(Ordering::SeqCst) {
+                    drop(_guard);
+                    self.offer_wakes(&parent).await;
+                }
+                Ok(sequence)
             }
             Command::RuntimeRequestRespond(c) => {
                 self.engine
@@ -1713,6 +1800,7 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
         "thread.runtime-mode.set" => &["commandId", "threadId", "runtimeMode"],
         "thread.interaction-mode.set" => &["commandId", "threadId", "interactionMode"],
         "thread.user-input.dismiss" => &["commandId", "threadId", "requestId"],
+        "notification.delivery.accept" => &["commandId", "threadId", "messageId"],
         "checkpoint.rollback" => &["commandId", "threadId", "scopeId", "checkpointId"],
         "queued-message.promote-to-steer" => {
             &["commandId", "threadId", "queuedRunId", "targetRunId"]

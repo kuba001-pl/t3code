@@ -28,6 +28,8 @@ use super::{
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::mcp::client_input::ApprovalRequests;
 use crate::mcp::sessions::McpProviderSessionConfig;
+use crate::orchestration::delivery::ChildArchive;
+use crate::orchestration::engine::Engine;
 use crate::orchestration::str_field;
 use crate::time::now_iso;
 
@@ -122,6 +124,8 @@ pub fn turn_permissions(runtime_mode: &str) -> (Value, &'static str, Value) {
     }
 }
 
+/// How long Codex may take to archive a thread before it is unloaded instead.
+const UNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// `request_secret` can wait an hour; Codex's MCP timeout stays above that.
 const T3_MCP_TOOL_TIMEOUT_SEC: u64 = 65 * 60;
 const T3_MCP_SERVER: &str = "t3-code";
@@ -938,7 +942,7 @@ impl Sessions {
     /// `interruptTurn`. A Stop after the turn ended reaches the commands it left running.
     pub async fn interrupt(
         &self,
-        engine: &crate::orchestration::engine::Engine,
+        engine: &Engine,
         provider_session_id: &str,
         provider_thread_id: &str,
         provider_turn_id: &str,
@@ -1035,7 +1039,13 @@ impl Sessions {
 
     /// `provider-session.detach` for one thread of the shared app-server: the thread is unloaded
     /// (`unloadThread`); its MCP credential stays with the live app-server unless revoked.
-    pub async fn detach(&self, provider_session_id: &str, thread_id: &str, revoke: bool) -> bool {
+    pub async fn detach(
+        &self,
+        engine: &Engine,
+        provider_session_id: &str,
+        thread_id: &str,
+        revoke: bool,
+    ) -> bool {
         let Some(session) = self.find(provider_session_id).await else {
             return false;
         };
@@ -1048,7 +1058,8 @@ impl Sessions {
             .find(|(_, app)| *app == thread_id)
             .map(|(native, _)| native.clone());
         if let Some(native) = native {
-            session.unload(&native, thread_id).await;
+            let archive = child_archive(engine, thread_id).await == Some(ChildArchive::Ready);
+            session.unload(&native, thread_id, archive).await;
         }
         true
     }
@@ -1562,7 +1573,7 @@ fn background_command_detail(
 /// `settleExitedCommandItems`: Codex can end a turn without `item/completed` for a command whose
 /// shell already exited. Only a live terminal keeps a command running past its turn.
 pub(super) async fn settle_exited_commands(
-    engine: Arc<super::Engine>,
+    engine: Arc<Engine>,
     session: Arc<CodexSession>,
     native_thread_id: String,
     native_turn_id: String,
@@ -1916,7 +1927,7 @@ async fn end_terminals(session: &CodexSession, thread: &str, processes: Vec<Stri
 /// A native subagent's model, when no report named it yet (`registerSubagentThread`'s
 /// `thread/read`, then `thread/resume`).
 pub(super) fn spawn_model_lookup(
-    engine: &Arc<crate::orchestration::engine::Engine>,
+    engine: &Arc<Engine>,
     session: &Arc<CodexSession>,
     native: String,
     tag: Tag,
@@ -1986,11 +1997,7 @@ pub(super) fn spawn_model_lookup(
 
 /// A child a fresh app-server resumes continues after the turns stored before this session;
 /// ordinals are unique per provider thread (`readLatestProviderTurnOrdinal`).
-pub(super) async fn seed_resumed_child(
-    engine: &super::Engine,
-    session: &CodexSession,
-    item: &Value,
-) {
+pub(super) async fn seed_resumed_child(engine: &Engine, session: &CodexSession, item: &Value) {
     if item["type"] != "subAgentActivity" || item["kind"] != "interacted" {
         return;
     }
@@ -2096,7 +2103,7 @@ impl CodexSession {
     /// live turns stop before the thread reverts. Ones that register meanwhile stop too.
     pub(crate) async fn stop_subagents(
         &self,
-        engine: &super::Engine,
+        engine: &Engine,
         native_thread_id: &str,
     ) -> Result<(), ProviderError> {
         let mut stopped: HashSet<String> = HashSet::new();
@@ -2301,7 +2308,7 @@ pub(super) async fn sample_prompt_suggestion(
 /// Commits events one thread at a time: a commit is published to one thread's subscribers, so
 /// the shared session's update for every attached thread must not go out as one batch.
 pub(super) async fn write_by_thread(
-    engine: &super::Engine,
+    engine: &Engine,
     events: Vec<Event>,
 ) -> Result<(), crate::orchestration::engine::CommitError> {
     let mut batch: Vec<Event> = Vec::new();
@@ -2384,7 +2391,14 @@ async fn release_when_idle(
                 tokio::time::sleep(super::IDLE_TIMEOUT).await;
                 continue;
             }
-            detach_idle(providers, session, started, native_thread_id).await;
+            let archive = child_archive(providers.engine(), thread_id).await;
+            // Unloading now would miss the archive once the parent takes the result.
+            if archive == Some(ChildArchive::AwaitingDelivery) {
+                tokio::time::sleep(super::IDLE_TIMEOUT).await;
+                continue;
+            }
+            let archive = archive == Some(ChildArchive::Ready);
+            detach_idle(providers, session, started, native_thread_id, archive).await;
             unloaded = true;
         }
         // The busy thread's own turn end starts the next wait.
@@ -2397,7 +2411,12 @@ async fn release_when_idle(
             continue;
         }
         let bound = lock(&session.bound).clone();
-        if session.has_pending_work(None) || has_agent_server_for_threads(bound).await {
+        let mut awaited = false;
+        for thread in &bound {
+            awaited |= child_archive(providers.engine(), thread).await
+                == Some(ChildArchive::AwaitingDelivery);
+        }
+        if awaited || session.has_pending_work(None) || has_agent_server_for_threads(bound).await {
             tokio::time::sleep(super::IDLE_TIMEOUT).await;
             continue;
         }
@@ -2445,16 +2464,27 @@ async fn release_idle_session(
     true
 }
 
-/// Unloads an idle thread from the shared app-server (`thread/unsubscribe`) and records
+async fn child_archive(engine: &Engine, thread_id: &str) -> Option<ChildArchive> {
+    let id = thread_id.to_owned();
+    engine
+        .read(move |connection| {
+            Ok(crate::orchestration::delivery::child_archive(connection, &id).unwrap_or_default())
+        })
+        .await
+        .unwrap_or_default()
+}
+
+/// Unloads an idle thread from the shared app-server and records
 /// `provider-session.detached`; its next turn resumes it.
 async fn detach_idle(
     providers: &Providers,
     session: &CodexSession,
     started: &super::Started,
     native_thread_id: &str,
+    archive: bool,
 ) {
     let thread_id = &started.thread_id;
-    if !session.unload(native_thread_id, thread_id).await {
+    if !session.unload(native_thread_id, thread_id, archive).await {
         return;
     }
     let now = now_iso();
@@ -2484,13 +2514,33 @@ impl CodexSession {
         }) || lock(&self.subagents).has_running(native_thread_id)
     }
 
-    /// Unloads a thread from the app-server (`thread/unsubscribe`) and forgets it; its next turn
-    /// attaches and resumes it. False when Codex refused, which keeps the thread attached.
-    async fn unload(&self, native_thread_id: &str, thread_id: &str) -> bool {
+    /// Unloads a thread from the app-server (`thread/unsubscribe`, or `thread/archive`, which
+    /// closes it at once) and forgets it; its next turn attaches and resumes it. False when Codex
+    /// refused, which keeps the thread attached.
+    async fn unload(&self, native_thread_id: &str, thread_id: &str, archive: bool) -> bool {
         lock(&self.approvals).remove(native_thread_id);
         // Another writer can take an unloaded thread, so its goal is no longer T3's to pause.
         self.goals.drop_load(native_thread_id);
-        if let Err(error) = self.unsubscribe(native_thread_id).await {
+        let archived = archive
+            && match tokio::time::timeout(
+                UNLOAD_TIMEOUT,
+                self.client
+                    .request("thread/archive", json!({"threadId": native_thread_id})),
+            )
+            .await
+            {
+                Ok(Ok(_)) => true,
+                Ok(Err(error)) => {
+                    eprintln!("codex: failed to archive a finished delegated thread: {error}");
+                    false
+                }
+                Err(_) => {
+                    eprintln!("codex: archiving a finished delegated thread timed out");
+                    false
+                }
+            };
+        // A failed archive may have left the thread loaded.
+        if !archived && let Err(error) = self.unsubscribe(native_thread_id).await {
             eprintln!("codex: failed to unload an idle thread: {error}");
             return false;
         }

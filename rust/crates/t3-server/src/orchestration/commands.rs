@@ -104,23 +104,7 @@ pub(super) fn active_or_capturing_run(
     let Some(mut run) = latest else {
         return Ok(None);
     };
-    if str_field(&run, "status") != Some("completed")
-        || run.get("checkpointId").is_some_and(|c| !c.is_null())
-    {
-        return Ok(None);
-    }
-    let capturing: bool = connection
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox
-             WHERE effect_id = ?1 AND status IN ('pending', 'running'))",
-            [format!(
-                "effect:checkpoint.capture:{}",
-                str_field(&run, "id").unwrap_or_default()
-            )],
-            |row| row.get(0),
-        )
-        .map_err(sql)?;
-    if !capturing {
+    if !awaits_capture(connection, &run)? {
         return Ok(None);
     }
     run["status"] = json!("waiting");
@@ -1202,6 +1186,43 @@ pub(super) fn run_interrupted(
         .map_err(sql)
 }
 
+/// A Stop that the provider carried out ended the run.
+pub(super) fn run_stopped(
+    connection: &Connection,
+    thread_id: &str,
+    run_id: &str,
+) -> Result<bool, Refusal> {
+    connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items
+               WHERE thread_id = ?1 AND run_id = ?2 AND type = 'run_interrupt_request'
+                 AND status = 'completed')",
+            [thread_id, run_id],
+            |row| row.get(0),
+        )
+        .map_err(sql)
+}
+
+/// `awaitsCheckpointCapture`: a completed run whose checkpoint is still being captured.
+pub(super) fn awaits_capture(connection: &Connection, run: &Value) -> Result<bool, Refusal> {
+    if str_field(run, "status") != Some("completed")
+        || run.get("checkpointId").is_some_and(|c| !c.is_null())
+    {
+        return Ok(false);
+    }
+    connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox
+             WHERE effect_id = ?1 AND status IN ('pending', 'running'))",
+            [format!(
+                "effect:checkpoint.capture:{}",
+                str_field(run, "id").unwrap_or_default()
+            )],
+            |row| row.get(0),
+        )
+        .map_err(sql)
+}
+
 /// The run a continuation continues (restart, then usage limit, then manual).
 fn continued_run_id(command: &MessageDispatch) -> Option<&str> {
     [
@@ -1499,6 +1520,20 @@ pub fn decide_message_dispatch(
     }
     let thread = thread(connection, thread_id)?;
     super::pr_watch::refuse_native_subagent(&thread)?;
+    let dispatchable;
+    let command = match delegated_completion(command) {
+        Some(completion) => {
+            let mut wake = command.clone();
+            let completion = super::delivery::dispatchable(connection, command, completion)?;
+            wake.extra.insert("delegatedCompletion".into(), completion);
+            dispatchable = wake;
+            &dispatchable
+        }
+        None => command,
+    };
+    if let Some(target) = super::steer::wake_target(connection, command, live_sessions)? {
+        return decide_steer(connection, command, &target, false, live_sessions);
+    }
     if let Some(run) = active_or_capturing_run(connection, thread_id)? {
         return match super::steer::route(connection, command, &run, settings)? {
             super::steer::Route::Queue {
@@ -1892,24 +1927,42 @@ fn decide_steer(
     refuse_inactive_thread(&thread, thread_id)?;
     let now = crate::time::now_iso();
     let (mut events, mut effects, _) = dispatch_preamble(connection, &thread, command, &now)?;
-    let model_selection = match &command.model_selection {
-        Some(selection) => serde_json::to_value(selection).map_err(json_error)?,
-        None => super::or_null(&thread, "modelSelection"),
+    let completion = delegated_completion(command).cloned();
+    let text = match &completion {
+        Some(completion) => super::delivery::wake_message_text(connection, thread_id, completion)?,
+        None => command.text.clone(),
+    };
+    let notice = completion
+        .map(|completion| ("delegatedCompletion", completion))
+        .or_else(|| {
+            let notification = command.extra.get("notification")?;
+            (!notification.is_null()).then(|| ("notification", notification.clone()))
+        });
+    // A wake runs on what the turn it joins already runs on.
+    let target_selection = match &notice {
+        Some(_) => super::delivery::run_by_id(connection, target)?
+            .map(|run| super::or_null(&run, "modelSelection"))
+            .filter(|selection| !selection.is_null()),
+        None => None,
+    };
+    let model_selection = match (target_selection, &command.model_selection) {
+        (Some(selection), _) => selection,
+        (None, Some(selection)) => serde_json::to_value(selection).map_err(json_error)?,
+        (None, None) => super::or_null(&thread, "modelSelection"),
     };
     let input = super::steer::SteerInput {
         command_id: command.command_id.as_str(),
         promoted: false,
         thread_id,
         message_id: command.message_id.as_str(),
-        text: &command.text,
+        text: &text,
         attachments: serde_json::to_value(&command.attachments).map_err(json_error)?,
         context: command.extra.get("context").cloned(),
         created_by: json!(message_actor(command)),
         creation_source: json!(enum_text(&command.creation_source).unwrap_or_else(|| "web".into())),
         model_selection,
         sender: super::steer::sender_fields(&json!(command.extra)),
-        carries_selection: delegated_completion(command).is_none()
-            && command.extra.get("notification").is_none_or(Value::is_null),
+        notice,
     };
     let (steer_events, steer_effects) =
         super::steer::steer_into_run(connection, &input, target, force_restart, live_sessions)?;

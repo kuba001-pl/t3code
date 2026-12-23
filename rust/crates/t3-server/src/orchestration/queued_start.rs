@@ -792,7 +792,16 @@ pub fn decide_start_next_queued(
     run["contextHandoffId"] = handoff
         .as_ref()
         .map_or(Value::Null, |(prepared, _, _)| prepared["id"].clone());
-    let delivery = if stored_run["queueHeld"] == true {
+    // Resuming can clear the hold before the stopped run ends; its Stop still makes this explicit.
+    let stopped = match super::commands::latest_executed_run(runs) {
+        Some(ended) => super::commands::run_stopped(
+            connection,
+            thread_id,
+            str_field(ended, "id").unwrap_or_default(),
+        )?,
+        None => false,
+    };
+    let delivery = if stored_run["queueHeld"] == true || trigger != Trigger::RunEnded || stopped {
         "explicit-queue"
     } else {
         "automatic-queue"
