@@ -15,6 +15,8 @@ pub enum Kind {
     Notebook,
     Archive,
     Sqlite,
+    /// OpenDocument files and rich text.
+    Document,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,6 +65,10 @@ pub enum Request {
         table: String,
         page: u64,
     },
+    /// A document's picture.
+    Image {
+        index: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -109,7 +115,34 @@ pub enum Reply {
         columns: Vec<String>,
         rows: Vec<Vec<String>>,
     },
+    Document {
+        slides: bool,
+        pages: Vec<DocumentPage>,
+    },
+    Sheets {
+        sheets: Vec<Sheet>,
+    },
     Ready,
+}
+
+/// A page as simple HTML, cut between its blocks. `<img src="picture:0">` names a picture to
+/// ask for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentPage {
+    pub title: Option<String>,
+    pub pieces: Vec<String>,
+}
+
+/// A sheet's cells as they read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sheet {
+    pub name: Option<String>,
+    pub rows: Vec<Vec<String>>,
+    pub columns: usize,
+    pub truncated: bool,
+    /// The rows' and columns' own places, from 0, where hidden ones are left out.
+    pub row_numbers: Option<Vec<u64>>,
+    pub column_numbers: Option<Vec<u64>>,
 }
 
 /// A page's text and links. Boxes are `x, y, width, height` as fractions of the page.
@@ -238,6 +271,25 @@ failures! {
     ArchiveEntryUnavailable = "This archive entry is unavailable.",
     ArchiveEntryTooLarge = "Entry previews are limited to 10 MB.",
     TableUnavailable = "This table is unavailable.",
+    XmlInvalid = "This document contains invalid or unsupported XML.",
+    XmlTooDeep = "This document is nested too deeply to preview.",
+    XmlTooMuchContent = "This document has too much content to preview.",
+    RenderedTooLarge = "The rendered document is too large to preview.",
+    RepeatedContentInvalid = "This document contains invalid repeated content.",
+    OdfNoContent = "This OpenDocument file has no readable content.",
+    OdfPageCount = "This document has no pages or too many pages to preview.",
+    OdsSheetCount = "This workbook has no sheets or too many sheets to preview.",
+    OdsCellTooLarge = "A spreadsheet cell is too large to preview.",
+    OdsTooMuchText = "This spreadsheet has too much text to preview.",
+    RtfInvalid = "This is not a valid rich text document.",
+    RtfTooManyPages = "Rich text preview limited to 500 pages.",
+    RtfTooMuchContent = "This rich text document has too much content to preview.",
+    RtfTooDeep = "This rich text document is nested too deeply.",
+    RtfDamaged = "This rich text document is damaged.",
+    RtfByteEscape = "Invalid rich text byte escape.",
+    RtfBinaryData = "Invalid rich text binary data.",
+    RtfCodePage = "This rich text code page is not supported.",
+    OfficeInvalid = "This file is damaged or is not a valid Office document.",
     DatabaseTooManyTables = "Database previews are limited to 100 tables.",
 }
 

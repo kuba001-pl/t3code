@@ -30,6 +30,9 @@ skrifa = "0.44"
 # Text widths for diagrams and font samples, as SVG text is shaped.
 harfrust = "0.12"
 flate2 = "1"
+# OpenDocument parts and the code pages of rich text.
+roxmltree = "0.21"
+encoding_rs = "0.8"
 # Encrypted ZIP entries.
 aes = "0.8"
 hmac = "0.12"

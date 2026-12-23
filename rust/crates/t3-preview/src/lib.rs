@@ -7,16 +7,20 @@
 
 mod archive;
 mod binary;
+mod document;
 pub mod find;
 mod font;
 mod image;
 mod mermaid;
 mod notebook;
+mod odf;
 mod pdf;
 pub mod protocol;
+mod rtf;
 mod sqlite;
 mod sqlite_schema;
 mod svg;
+mod xml;
 mod zip_crypto;
 
 use std::io::{self, BufReader, BufWriter, Write};
@@ -106,6 +110,7 @@ fn open(kind: Kind, name: &str, bytes: Vec<u8>, fonts: &'static [&'static [u8]])
         Kind::Font => font::open(&bytes),
         Kind::Notebook => notebook::open(&bytes),
         Kind::Archive => archive::open(name, bytes),
+        Kind::Document => document::open(name, bytes),
         Kind::Sqlite => sqlite::open(bytes),
     }
 }

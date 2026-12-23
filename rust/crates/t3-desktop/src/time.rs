@@ -1,5 +1,6 @@
 //! Relative timestamps for sidebar rows ("5m", "2h", "3d"), from the server's ISO-8601 UTC times.
 
+use crate::locale;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Seconds since the epoch for `YYYY-MM-DDTHH:MM:SS[.fff]Z`.
@@ -34,11 +35,7 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
 pub fn week_starts_on() -> i64 {
     static FIRST: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *FIRST.get_or_init(|| {
-        let locale = ["LC_ALL", "LC_TIME", "LANG"]
-            .into_iter()
-            .filter_map(|name| std::env::var(name).ok())
-            .find(|value| !value.is_empty())
-            .unwrap_or_default();
+        let locale = locale::system();
         let tag = locale.split(['.', '@']).next().unwrap_or_default();
         let region = tag.split(['_', '-']).nth(1).unwrap_or_default();
         match region {
@@ -199,15 +196,7 @@ pub fn hour12() -> bool {
 
 fn locale_hour12() -> bool {
     static HOUR12: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HOUR12.get_or_init(|| locale_uses_12_hour(&time_locale()))
-}
-
-fn time_locale() -> String {
-    ["LC_ALL", "LC_TIME", "LANG"]
-        .into_iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|value| !value.is_empty())
-        .unwrap_or_default()
+    *HOUR12.get_or_init(|| locale_uses_12_hour(&locale::system()))
 }
 
 fn locale_uses_12_hour(locale: &str) -> bool {
@@ -306,41 +295,14 @@ pub fn upcoming(iso: &str) -> String {
 fn dated([day, today]: [i64; 2], clock: &str) -> String {
     let (year, month, date) = civil_from_days(day);
     let year = (civil_from_days(today).0 != year).then_some(year);
-    format!(
-        "{} {clock}",
-        numeric_date(&time_locale(), year, month, date)
-    )
-}
-
-/// A numeric date in the locale's order: month first in the United States, else day first.
-fn numeric_date(locale: &str, year: Option<i64>, month: i64, day: i64) -> String {
-    let tag = locale.split(['.', '@']).next().unwrap_or_default();
-    let (first, second, separator) = match tag {
-        "" | "C" | "POSIX" | "en" | "en_US" | "en-US" => (month, day, '/'),
-        tag if ["en", "fr", "es", "it", "pt"]
-            .iter()
-            .any(|l| tag.starts_with(l)) =>
-        {
-            (day, month, '/')
-        }
-        _ => (day, month, '.'),
-    };
-    let second = if separator == '.' {
-        format!("{second:02}")
-    } else {
-        second.to_string()
-    };
-    match year {
-        Some(year) => format!("{first}{separator}{second}{separator}{year}"),
-        None => format!("{first}{separator}{second}"),
-    }
+    format!("{} {clock}", locale::date(year, month, date))
 }
 
 /// `toLocaleDateString()` of a time in seconds, in this machine's zone or in UTC.
 pub fn day_of(at: i64, local: bool) -> String {
     let offset = if local { local_offset() } else { 0 };
     let (year, month, day) = civil_from_days((at + offset).div_euclid(86_400));
-    numeric_date(&time_locale(), Some(year), month, day)
+    locale::date(Some(year), month, day)
 }
 
 pub fn now() -> i64 {

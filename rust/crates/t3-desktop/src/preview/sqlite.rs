@@ -13,7 +13,7 @@ use t3_preview::protocol::{Kind, Reply, Request, Table};
 use super::worker::{Answered, REQUEST_TIME, Worker};
 use super::{border, failure_text, loading, notice, plural, scroll_key, stopped_text, tool};
 use crate::attachments::size_label;
-use crate::files::view::group_digits;
+use crate::locale;
 use crate::settings::widgets::{menu_item, select_row_fill, select_step, select_trigger};
 use crate::theme::Theme;
 use crate::ui::theme;
@@ -194,9 +194,9 @@ impl SqliteView {
         } else {
             format!(
                 "{}–{} of {}",
-                group_digits(self.page * PAGE + 1),
-                group_digits(table.count.min((self.page + 1) * PAGE)),
-                group_digits(table.count)
+                locale::number(self.page * PAGE + 1),
+                locale::number(table.count.min((self.page + 1) * PAGE)),
+                locale::number(table.count)
             )
         };
         let (back, next) = (

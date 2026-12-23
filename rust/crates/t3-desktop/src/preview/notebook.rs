@@ -150,7 +150,7 @@ impl NotebookView {
             NotebookOutput::Text(plain) => frame.child(text(plain)),
             NotebookOutput::Html(html) => {
                 let id = gpui_kit::ElementId::from(format!("notebook-html-{}-{}", at.0, at.1));
-                let view = inert(TextView::html(id, html.clone())).style(html_style(theme));
+                let view = inert(TextView::html(id, html.clone())).style(html_style(theme, 1.));
                 frame.child(
                     div()
                         .p_4()
@@ -261,18 +261,24 @@ fn inert(view: TextView) -> TextView {
 }
 
 /// The style sheet `DocumentPages` gives a saved HTML output.
-fn html_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
+pub fn html_style(theme: &Theme, zoom: f32) -> gpui_kit::base::TextViewStyle {
     let cell = StyleRefinement::default()
         .px(px(12.))
         .py(px(6.))
-        .text_size(px(15.))
+        .text_size(px(15. * zoom))
         .border_color(theme.border);
     gpui_kit::base::TextViewStyle::default()
         .with_foreground(theme.foreground)
         .with_muted_foreground(theme.muted_foreground)
         .with_selection(crate::theme::selection())
         .with_border(theme.border)
-        .with_paragraph_gap(gpui_kit::rems(15. / 16.))
+        .with_paragraph_gap(gpui_kit::rems(zoom * 15. / 16.))
+        .with_heading(move |level| {
+            let scale = [2., 1.5, 1.17, 1., 0.83, 0.67][usize::from(level.clamp(1, 6)) - 1];
+            StyleRefinement::default()
+                .text_size(px(15. * zoom * scale))
+                .font_weight(gpui_kit::FontWeight::BOLD)
+        })
         .with_table(StyleRefinement::default().w_full().rounded(px(0.)))
         .with_table_head(
             StyleRefinement::default()

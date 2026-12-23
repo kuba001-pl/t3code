@@ -206,7 +206,7 @@ fn approval_text(
             column.child(note("Scroll to read all of it.".into()))
         });
     };
-    let count = crate::files::view::group_digits(hidden);
+    let count = crate::locale::number(hidden);
     let left_out = if *hidden == 1 {
         "character in the middle is"
     } else {

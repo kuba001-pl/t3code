@@ -4,10 +4,12 @@
 
 mod archive;
 pub mod diagram;
+mod document;
 mod font;
 mod notebook;
 mod pdf;
 mod picture;
+mod sheets;
 mod sqlite;
 mod worker;
 
@@ -64,9 +66,10 @@ pub fn kind_of(name: &str, mime: Option<&str>) -> Option<Kind> {
         "ipynb" => Some(Kind::Notebook),
         "zip" | "jar" | "tar" | "gz" | "tgz" => Some(Kind::Archive),
         "sqlite" | "sqlite3" | "db" => Some(Kind::Sqlite),
+        "odt" | "ods" | "odp" | "rtf" => Some(Kind::Document),
         _ => None,
     };
-    if generic || named == Some(Kind::Notebook) {
+    if generic || matches!(named, Some(Kind::Notebook | Kind::Document)) {
         return named;
     }
     match mime.as_str() {
@@ -115,9 +118,6 @@ pub fn unsupported(name: &str) -> bool {
             | "docx"
             | "xlsx"
             | "pptx"
-            | "odt"
-            | "ods"
-            | "odp"
             | "epub"
             | "dmg"
     )
@@ -198,6 +198,8 @@ enum Body {
     Archive(Entity<archive::ArchiveView>),
     Sqlite(Entity<sqlite::SqliteView>),
     Font(Entity<font::FontView>),
+    Document(Entity<document::DocumentView>),
+    Sheets(Entity<sheets::SheetsView>),
 }
 
 enum State {
@@ -356,6 +358,16 @@ impl DocumentPreview {
             Ok((Reply::Sqlite { tables }, _)) => {
                 Body::Sqlite(cx.new(|cx| sqlite::SqliteView::new(tables, size, worker, cx)))
             }
+            Ok((Reply::Document { slides, pages }, _)) => {
+                let kind = [slides, extension(&name) == "rtf"];
+                Body::Document(
+                    cx.new(|cx| document::DocumentView::new(pages, kind, size, worker, cx)),
+                )
+            }
+            Ok((Reply::Sheets { sheets }, _)) => {
+                self.worker = None;
+                Body::Sheets(cx.new(|cx| sheets::SheetsView::new(sheets, size, cx)))
+            }
             Ok((Reply::Ready, _)) if self.source.kind == Kind::Font => {
                 Body::Font(cx.new(|cx| font::FontView::new(worker, cx)))
             }
@@ -473,6 +485,11 @@ impl DocumentPreview {
             let detail = format!("{message} Save it to open in another app.");
             return no_preview(detail, theme).into_any_element();
         }
+        let is_document = matches!(self.source.kind, Kind::Document | Kind::Notebook);
+        if is_document && too_large.is_none() {
+            let detail = format!("{message} Save it or open it in another app.");
+            return no_preview(detail, theme).into_any_element();
+        }
         let size = too_large.flatten().filter(|size| *size > 0);
         let anyway = too_large.is_some() && !self.allow_large;
         let retry = too_large.is_none() && self.source.kind != Kind::Image;
@@ -514,6 +531,8 @@ impl Render for DocumentPreview {
                 Body::Archive(view) => view.clone().into_any_element(),
                 Body::Sqlite(view) => view.clone().into_any_element(),
                 Body::Font(view) => view.clone().into_any_element(),
+                Body::Document(view) => view.clone().into_any_element(),
+                Body::Sheets(view) => view.clone().into_any_element(),
             },
         };
         div()
@@ -537,6 +556,9 @@ fn stopped_text(stopped: Stopped, kind: Kind) -> String {
         (Stopped::TooSlow, Kind::Image) => "This image took too long to decode.",
         (Stopped::TooSlow, Kind::Pdf) => "This PDF took too long to load. Try again.",
         (Stopped::TooSlow, Kind::Font) => "The font took too long to load.",
+        (Stopped::TooSlow, Kind::Document | Kind::Notebook) => {
+            "This document took too long to preview. Open it in another app."
+        }
         (Stopped::TooSlow, _) => "This file took too long to preview. Close it and try again.",
     }
     .into()
@@ -679,6 +701,68 @@ fn scroll_key(event: &KeyDownEvent, handle: &ScrollHandle) -> bool {
     true
 }
 
+/// The same keys for a document drawn as a list of pieces.
+fn scroll_list(event: &KeyDownEvent, list: &ListState) -> bool {
+    let modifiers = event.keystroke.modifiers;
+    if modifiers.control || modifiers.platform || modifiers.alt {
+        return false;
+    }
+    let page = list.viewport_bounds().size.height;
+    let page = (page * 0.875).max(page - px(40.));
+    let by = match event.keystroke.key.as_str() {
+        "down" => px(40.),
+        "up" => px(-40.),
+        "pagedown" => page,
+        "pageup" => -page,
+        "space" if modifiers.shift => -page,
+        "space" => page,
+        "home" => {
+            list.scroll_to(ListOffset::default());
+            return true;
+        }
+        "end" => {
+            list.scroll_to(ListOffset {
+                item_ix: list.item_count(),
+                offset_in_item: px(0.),
+            });
+            return true;
+        }
+        _ => return false,
+    };
+    list.scroll_by(by);
+    true
+}
+
+/// The row that turns a document's pages, slides or sheets, with `middle` between its buttons.
+fn pager<V: 'static>(
+    [back, next]: [&'static str; 2],
+    [can_go_back, can_go_on]: [bool; 2],
+    middle: impl IntoElement,
+    theme: &Theme,
+    cx: &Context<V>,
+    turn: fn(&mut V, isize, &mut Context<V>),
+) -> Div {
+    let button = |id, glyph, label, enabled: bool, by: isize| {
+        tool(id, glyph, label, enabled, theme).when(enabled, |button| {
+            button.on_click(cx.listener(move |this, _, _, cx| turn(this, by, cx)))
+        })
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .h(px(40.))
+        .px_3()
+        .border_b_1()
+        .border_color(border(theme))
+        .text_xs()
+        .line_height(px(16.))
+        .child(button("pager-back", "chevron-left", back, can_go_back, -1))
+        .child(middle)
+        .child(button("pager-next", "chevron-right", next, can_go_on, 1))
+}
+
 /// A list inside a scrolling page: the wheel moves the page only once the list is at its end.
 fn contained(element: Stateful<Div>, list: &ListState) -> Stateful<Div> {
     let list = list.clone();
@@ -699,7 +783,7 @@ fn border(theme: &Theme) -> gpui_kit::Hsla {
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
-    let count_text = crate::files::view::group_digits(count);
+    let count_text = crate::locale::number(count);
     format!("{count_text} {}", if count == 1 { one } else { many })
 }
 

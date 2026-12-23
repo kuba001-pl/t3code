@@ -1059,7 +1059,7 @@ impl Render for FilePreview {
                         .text_color(theme.muted_foreground)
                         .child(format!(
                             "Preview limited to the first 1 MB of a {} byte file. Save the file to read it in full.",
-                            files_view::group_digits(self.item.size)
+                            crate::locale::number(self.item.size)
                         )),
                 )
             })

@@ -1,0 +1,304 @@
+//! `DocumentPages`: the text and pictures of a document, a page or slide at a time.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::base::TextView;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, Context, FocusHandle, ImageCacheError, ImageSource, InteractiveElement,
+    IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement, Render, RenderImage,
+    SharedString, StatefulInteractiveElement, Styled, Task, Window, div, list, px,
+};
+use t3_preview::protocol::{DocumentPage, Reply, Request};
+
+use super::notebook::html_style;
+use super::worker::{REQUEST_TIME, Worker};
+use super::{border, notice, pager, plural, scroll_list, texture, tool};
+use crate::attachments::size_label;
+use crate::ui::theme;
+
+/// What one page's pictures may take decoded.
+const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+
+type Pictures = Arc<HashMap<String, Arc<RenderImage>>>;
+
+pub struct DocumentView {
+    slides: bool,
+    /// The pieces of a page are one paragraph.
+    joined: bool,
+    pages: Vec<DocumentPage>,
+    page: usize,
+    zoom: f32,
+    size: u64,
+    pictures: Pictures,
+    worker: Rc<Worker>,
+    list: ListState,
+    focus: FocusHandle,
+    task: Task<()>,
+}
+
+/// The pictures a page names, in order.
+fn named_pictures(page: &DocumentPage) -> Vec<usize> {
+    let mut found = Vec::new();
+    for piece in &page.pieces {
+        for (_, after) in piece.match_indices("src=\"picture:").map(|(at, mark)| {
+            let after = &piece[at + mark.len()..];
+            (at, after)
+        }) {
+            let index = after.split('"').next().and_then(|n| n.parse().ok());
+            found.extend(index.filter(|index| !found.contains(index)));
+        }
+    }
+    found
+}
+
+impl DocumentView {
+    pub fn new(
+        pages: Vec<DocumentPage>,
+        [slides, joined]: [bool; 2],
+        size: u64,
+        worker: Rc<Worker>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.on_release(|this, cx| {
+            for picture in this.pictures.values() {
+                cx.drop_image(picture.clone(), None);
+            }
+        })
+        .detach();
+        let mut this = Self {
+            slides,
+            joined,
+            pages,
+            page: 0,
+            zoom: 1.,
+            size,
+            pictures: Arc::default(),
+            worker,
+            list: ListState::new(0, ListAlignment::Top, px(400.)),
+            focus: cx.focus_handle(),
+            task: Task::ready(()),
+        };
+        this.show(0, cx);
+        this
+    }
+
+    fn show(&mut self, page: usize, cx: &mut Context<Self>) {
+        let Some(shown) = self.pages.get(page) else {
+            return;
+        };
+        self.page = page;
+        self.list.reset(shown.pieces.len().max(1));
+        for picture in std::mem::take(&mut self.pictures).values() {
+            cx.drop_image(picture.clone(), None);
+        }
+        let wanted = named_pictures(shown);
+        let worker = self.worker.clone();
+        self.task = cx.spawn(async move |this, cx| {
+            let mut room = MAX_PIXELS;
+            for index in wanted {
+                let request = Request::Image { index };
+                let answer = worker.ask(request, Arc::default(), REQUEST_TIME).await;
+                let picture = match answer {
+                    Ok((Reply::Picture { width, height, .. }, mut bytes)) => {
+                        let pixels = u64::from(width) * u64::from(height);
+                        let Some(left) = room.checked_sub(pixels) else {
+                            continue;
+                        };
+                        room = left;
+                        // An animated picture stands still.
+                        bytes.truncate(pixels as usize * 4);
+                        texture(width, height, bytes)
+                    }
+                    Ok(_) => None,
+                    Err(_) => return,
+                };
+                let Some(picture) = picture else {
+                    continue;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    let pictures = Arc::make_mut(&mut this.pictures);
+                    pictures.insert(format!("picture:{index}"), picture);
+                    this.list.remeasure();
+                    cx.notify();
+                });
+            }
+        });
+        cx.notify();
+    }
+
+    fn resize(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        self.zoom = zoom.clamp(0.5, 2.);
+        self.list.remeasure();
+        cx.notify();
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if scroll_list(event, &self.list) {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn toolbar(&self, theme: &crate::theme::Theme, cx: &Context<Self>) -> AnyElement {
+        let count = self.pages.len();
+        let details = if self.slides {
+            plural(count, "slide", "slides")
+        } else {
+            plural(count, "page", "pages")
+        };
+        let zoom = self.zoom;
+        let step = |id, glyph, label, enabled: bool, to: f32| {
+            tool(id, glyph, label, enabled, theme).when(enabled, |button| {
+                button.on_click(cx.listener(move |this, _, _, cx| this.resize(to, cx)))
+            })
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .min_h(px(40.))
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(border(theme))
+            .text_xs()
+            .line_height(px(16.))
+            .text_color(theme.muted_foreground)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(format!("{details} · {}", size_label(self.size))),
+            )
+            .child(step(
+                "document-smaller",
+                "minus",
+                "Decrease reading size",
+                zoom > 0.5,
+                zoom - 0.25,
+            ))
+            .child(
+                div()
+                    .min_w(px(40.))
+                    .text_center()
+                    .child(format!("{}%", (zoom * 100.).round())),
+            )
+            .child(step(
+                "document-larger",
+                "plus",
+                "Increase reading size",
+                zoom < 2.,
+                zoom + 0.25,
+            ))
+            .child(step(
+                "document-size-reset",
+                "rotate-ccw",
+                "Reset reading size",
+                zoom != 1.,
+                1.,
+            ))
+            .into_any_element()
+    }
+}
+
+impl Render for DocumentView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme(cx).clone();
+        let count = self.pages.len();
+        let what = if self.slides { "Slide" } else { "Page" };
+        let pager = (count > 1).then(|| {
+            let label = format!("{what} {} of {count}", self.page + 1);
+            let label = div().flex_1().text_center().child(label);
+            let titles = if self.slides {
+                ["Previous slide", "Next slide"]
+            } else {
+                ["Previous page", "Next page"]
+            };
+            let ends = [self.page > 0, self.page + 1 < count];
+            let turn = |this: &mut Self, by: isize, cx: &mut Context<Self>| {
+                this.show(this.page.saturating_add_signed(by), cx);
+            };
+            pager(titles, ends, label, &theme, cx, turn)
+        });
+        let pieces = self.pages.get(self.page).map(|page| page.pieces.clone());
+        let pieces = pieces.unwrap_or_default();
+        let (page, zoom, joined) = (self.page, self.zoom, self.joined);
+        let (pictures, view) = (self.pictures.clone(), self.list.clone());
+        let style = html_style(&theme, zoom);
+        let shades = theme.clone();
+        let body = list(self.list.clone(), move |index, _, _| {
+            let last = index + 1 >= pieces.len();
+            let bounds = view.viewport_bounds().size;
+            let narrow = bounds.width <= px(420.);
+            let (margin, side, inset) = if narrow {
+                (px(12.), px(12.), px(20.))
+            } else {
+                (px(20.), px(20.), px(32.))
+            };
+            let html = pieces.get(index).cloned().unwrap_or_default();
+            let apart = index > 0 && (!joined || html.starts_with("<hr>"));
+            let pictures = pictures.clone();
+            let id = SharedString::from(format!("document-{page}-{index}"));
+            let text = TextView::html(id, html)
+                .style(style.clone())
+                .link(|_, _| None)
+                .image_source(move |uri| {
+                    let picture = pictures.get(uri.as_ref()).cloned();
+                    ImageSource::Custom(Arc::new(move |_, _| {
+                        Some(picture.clone().ok_or(ImageCacheError::Asset("".into())))
+                    }))
+                });
+            div()
+                .flex()
+                .justify_center()
+                .px(side)
+                .when(index == 0, |row| row.pt(margin))
+                .when(last, |row| row.pb(margin))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(860. * zoom))
+                        .px(inset)
+                        .when(index == 0, |card| card.pt(inset))
+                        .when(apart, |card| card.pt(px(15. * zoom)))
+                        .when(last, |card| card.pb(inset))
+                        .when(pieces.len() <= 1, |card| {
+                            card.min_h(bounds.height - margin * 2.)
+                        })
+                        .bg(shades.card)
+                        .text_size(px(15. * zoom))
+                        .line_height(px(24.75 * zoom))
+                        .text_color(shades.foreground)
+                        .child(text),
+                )
+                .into_any_element()
+        });
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .children(pager)
+            .child(notice(
+                "Text and images. Layout and embedded objects may differ from the original.",
+                &theme,
+            ))
+            .child(self.toolbar(&theme, cx))
+            .child(
+                div()
+                    .id("document")
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(Self::key))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(theme.background)
+                    .child(body.flex_1().min_h_0()),
+            )
+    }
+}

@@ -16,7 +16,8 @@ use t3_preview::protocol::{Reply, Request};
 use super::worker::{REQUEST_TIME, Worker};
 use super::{border, device_pixels, texture, tool};
 use crate::attachment_view::{Item, OpenAttachments};
-use crate::files::view::{action, group_digits};
+use crate::files::view::action;
+use crate::locale;
 use crate::ui::theme;
 
 /// The widest a drawing is drawn; more is stretched.
@@ -255,8 +256,8 @@ impl Render for PictureView {
                     .text_color(theme.muted_foreground)
                     .child(format!(
                         "{} × {}",
-                        group_digits(self.natural[0].round()),
-                        group_digits(self.natural[1].round())
+                        locale::number(self.natural[0].round()),
+                        locale::number(self.natural[1].round())
                     ))
                     .child(tools),
             )

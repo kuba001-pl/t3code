@@ -32,7 +32,7 @@ struct ZipFile {
     encryption: Option<Encryption>,
 }
 
-struct Archive {
+pub struct Archive {
     bytes: Vec<u8>,
     files: HashMap<String, Stored>,
     /// The entries of a ZIP that waits for its password.
@@ -90,6 +90,32 @@ pub fn open(name: &str, bytes: Vec<u8>) -> Opened {
         archive.read_tar()?
     };
     Ok((Box::new(archive), Reply::Archive { entries }, Vec::new()))
+}
+
+impl Archive {
+    /// A document that is a ZIP file of parts.
+    pub fn package(bytes: Vec<u8>) -> Result<Self, Failure> {
+        let mut archive = Self {
+            bytes,
+            files: HashMap::new(),
+            locked: None,
+            password: Vec::new(),
+        };
+        match archive.read_zip() {
+            Err(Failure::ZipUnreadable) => Err(Failure::OfficeInvalid),
+            read => read.map(|_| archive),
+        }
+    }
+
+    pub fn is_locked(&self) -> bool {
+        let locked = |file: &Stored| matches!(file, Stored::Zip(file) if file.encryption.is_some());
+        self.files.values().any(locked)
+    }
+
+    /// A part's bytes; `None` when there is no such part.
+    pub fn file(&self, path: &str) -> Option<Result<Vec<u8>, Failure>> {
+        self.files.get(path).map(|stored| self.read(stored))
+    }
 }
 
 impl Document for Archive {

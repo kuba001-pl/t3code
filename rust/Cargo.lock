@@ -8240,6 +8240,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "boa_engine",
+ "encoding_rs",
  "flate2",
  "harfrust 0.12.0",
  "hayro",
@@ -8248,6 +8249,7 @@ dependencies = [
  "image",
  "pbkdf2",
  "resvg",
+ "roxmltree",
  "rustix",
  "serde",
  "serde_json",

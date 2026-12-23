@@ -609,7 +609,8 @@ fn parse_node(
                 Some(BlockNode::List {
                     children,
                     ordered,
-                    start: None,
+                    start: attr_value(attrs, local_name!("start"))
+                        .and_then(|start| start.trim().parse().ok()),
                     span: None,
                 })
             }
