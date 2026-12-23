@@ -112,9 +112,24 @@ struct Page {
     has_earlier_user_message: bool,
 }
 
+/// The length of `value` as JSON.
 fn bytes_of(value: &Value) -> f64 {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    if serde_json::to_writer(&mut count, value).is_err() {
+        return 0.0;
+    }
     #[allow(clippy::cast_precision_loss)]
-    let bytes = serde_json::to_string(value).map_or(0, |text| text.len()) as f64;
+    let bytes = count.0 as f64;
     bytes
 }
 
@@ -687,13 +702,13 @@ fn live_run(projection: &Value) -> Option<&str> {
         .and_then(|run| str_field(run, "id"))
 }
 
-/// The thread's own rows of `getThreadSnapshotWindow`: the newest turns' items, the requests
+/// The thread's own items of `getThreadSnapshotWindow`: the newest turns' items, the requests
 /// their interrupt results answer, and the thread's newest item whatever its state.
 fn window_items(
     projection: &Value,
     window: Window,
     fold: Option<(Fold, &FoldFacts)>,
-) -> (Vec<Value>, HashMap<String, Value>) {
+) -> (HashSet<String>, HashMap<String, Value>) {
     let runs: HashSet<&str> = array(projection, "runs")
         .iter()
         .filter_map(|run| str_field(run, "id"))
@@ -754,7 +769,7 @@ fn window_items(
                     && item["status"] != "cancelled"
                     && run_id(item).is_some_and(|run| answered.contains(run)))
         })
-        .cloned()
+        .filter_map(|item| str_field(item, "id").map(str::to_owned))
         .collect();
     (cohort, folded)
 }
@@ -829,24 +844,38 @@ fn window_ancestry(
     rows
 }
 
-/// Puts the loaded items of the window where the projection still has sketches of them.
-fn put_loaded(projection: &mut Value, loaded: &[Value]) {
-    let loaded: HashMap<&str, &Value> = loaded
-        .iter()
-        .filter_map(|item| Some((str_field(item, "id")?, item)))
-        .collect();
-    let put = |item: &mut Value| {
-        if let Some(whole) = str_field(item, "id").and_then(|id| loaded.get(id)) {
-            *item = (*whole).clone();
+fn take_rows(projection: &mut Value, key: &str) -> Vec<Value> {
+    match projection.get_mut(key) {
+        Some(Value::Array(rows)) => std::mem::take(rows),
+        _ => Vec::new(),
+    }
+}
+
+/// Loads the items of the window where the projection has sketches of them. The visible rows of
+/// the thread's other items go.
+fn load_window(projection: &mut Value, shown: &HashSet<String>, bodies: &Bodies) {
+    let mut items = take_rows(projection, "turnItems");
+    let mut rows = take_rows(projection, "visibleTurnItems");
+    let mut loaded: HashMap<&str, &Value> = HashMap::new();
+    for item in &mut items {
+        if field_in(item, "id", shown) {
+            bodies.load(item);
         }
-    };
-    for item in projection["turnItems"].as_array_mut().into_iter().flatten() {
-        put(item);
     }
-    let rows = projection["visibleTurnItems"].as_array_mut();
-    for row in rows.into_iter().flatten() {
-        put(&mut row["item"]);
+    for item in &items {
+        if let Some(id) = str_field(item, "id").filter(|id| shown.contains(*id)) {
+            loaded.insert(id, item);
+        }
     }
+    let thread = &projection["thread"]["id"];
+    rows.retain(|row| !is_local(thread, row) || field_in(row, "sourceItemId", shown));
+    for row in &mut rows {
+        if let Some(whole) = str_field(row, "sourceItemId").and_then(|id| loaded.get(id)) {
+            row["item"] = (*whole).clone();
+        }
+    }
+    projection["turnItems"] = Value::Array(items);
+    projection["visibleTurnItems"] = Value::Array(rows);
 }
 
 /// `getThreadSnapshotWindow`: the records the newest turns' items refer to, and whatever is still
@@ -858,15 +887,20 @@ pub fn snapshot_window(
     fold: Option<(Fold, &FoldFacts)>,
     bodies: &Bodies,
 ) {
-    let ids = |rows: &[Value], key: &str| -> HashSet<String> {
-        rows.iter()
+    let ordinal = |item: &Value| item["ordinal"].as_i64().unwrap_or(0);
+    let (shown, folded) = window_items(projection, window, fold);
+    load_window(projection, &shown, bodies);
+    let cohort: Vec<&Value> = array(projection, "turnItems")
+        .iter()
+        .filter(|item| field_in(item, "id", &shown))
+        .collect();
+    let items = cohort.len();
+    let ids = |key: &str| -> HashSet<String> {
+        cohort
+            .iter()
             .filter_map(|row| str_field(row, key).map(str::to_owned))
             .collect()
     };
-    let ordinal = |item: &Value| item["ordinal"].as_i64().unwrap_or(0);
-    let (mut cohort, folded) = window_items(projection, window, fold);
-    cohort.iter_mut().for_each(|item| bodies.load(item));
-    put_loaded(projection, &cohort);
 
     let active_runs: HashSet<String> = array(projection, "runs")
         .iter()
@@ -877,7 +911,7 @@ pub fn snapshot_window(
         record["kind"] == "todo_list"
             && str_field(record, "runId").is_some_and(|run| !active_runs.contains(run))
     };
-    let run_ids = ids(&cohort, "runId");
+    let run_ids = ids("runId");
     // The newest list's owner, then its last list by item order.
     let run_ordinals: HashMap<&str, i64> = array(projection, "runs")
         .iter()
@@ -925,7 +959,7 @@ pub fn snapshot_window(
     });
     let list_run = latest_list.as_ref().map(|(_, run)| run.clone());
 
-    let mut nodes = ids(&cohort, "nodeId");
+    let mut nodes = ids("nodeId");
     let live = ["pending", "starting", "running", "waiting"];
     let mut keep = |record: &Value, key: &str| {
         if let Some(id) = str_field(record, key) {
@@ -973,12 +1007,12 @@ pub fn snapshot_window(
         }
     }
 
-    let provider_threads = ids(&cohort, "providerThreadId");
-    let provider_turns = ids(&cohort, "providerTurnId");
-    let messages = ids(&cohort, "messageId");
-    let plans = ids(&cohort, "planId");
-    let checkpoints = ids(&cohort, "checkpointId");
-    let handoffs = ids(&cohort, "contextHandoffId");
+    let provider_threads = ids("providerThreadId");
+    let provider_turns = ids("providerTurnId");
+    let messages = ids("messageId");
+    let plans = ids("planId");
+    let checkpoints = ids("checkpointId");
+    let handoffs = ids("contextHandoffId");
     let sessions: HashSet<String> = array(projection, "providerThreads")
         .iter()
         .filter(|thread| field_in(thread, "id", &provider_threads))
@@ -1003,7 +1037,6 @@ pub fn snapshot_window(
 
     // Rows below the window go, and the kept ones count positions from its start. An open
     // request keeps its card.
-    let shown = ids(&cohort, "id");
     let open_requests: HashSet<(String, String)> = array(projection, "runtimeRequests")
         .iter()
         .filter(|request| request["status"] == "pending")
@@ -1021,14 +1054,13 @@ pub fn snapshot_window(
         .collect();
     if let Some(rows) = projection["visibleTurnItems"].as_array_mut() {
         let mut kept = std::mem::take(rows);
-        kept.retain(|row| !is_local(&thread, row) || field_in(row, "sourceItemId", &shown));
         for row in &mut kept {
             if let Some(work) = folded.get(&id_text(&row["sourceItemId"])) {
                 folding::with_deferred_work(&mut row["item"], work.clone());
             }
         }
         let thread = id_text(&thread);
-        let mut shown = window_ancestry(kept, &thread, cohort.len(), window, fold);
+        let mut shown = window_ancestry(kept, &thread, items, window, fold);
         shown
             .iter_mut()
             .for_each(|row| bodies.load(&mut row["item"]));
@@ -1117,7 +1149,8 @@ pub fn snapshot_window(
         field_in(item, "id", &shown) || is_open_card(item)
     });
     if window.prune_messages {
-        let kept = needed_messages(projection, &cohort, messages, &user_messages, false);
+        let items = array(projection, "turnItems");
+        let kept = needed_messages(projection, items, messages, &user_messages, false);
         retain_messages(projection, &kept, &active_runs);
     }
     // A message whose item fell outside the window goes last.
@@ -1309,16 +1342,18 @@ pub struct Bounded {
 }
 
 /// `buildBoundedThreadProjection` over a wire-projected projection.
-pub fn bounded_projection(projection: &Value, sequence: i64, prune_messages: bool) -> Bounded {
+pub fn bounded_projection(mut projection: Value, sequence: i64, prune_messages: bool) -> Bounded {
     let policy = PAGE_POLICY;
     let thread_id = projection["thread"]["id"].clone();
-    let run_ordinals: HashMap<String, f64> = array(projection, "runs")
+    let run_ordinals: HashMap<String, f64> = array(&projection, "runs")
         .iter()
         .map(|run| (id_text(&run["id"]), run["ordinal"].as_f64().unwrap_or(0.0)))
         .collect();
+    let all_plans = take_rows(&mut projection, "plans");
+    let all_handoffs = take_rows(&mut projection, "contextHandoffs");
     let mut latest_todo: Option<String> = None;
     let mut latest_todo_ordinal = -1.0;
-    for plan in array(projection, "plans") {
+    for plan in &all_plans {
         let ordinal = run_id(plan).and_then(|run| run_ordinals.get(run).copied());
         if plan["kind"] == "todo_list"
             && plan["status"] != "superseded"
@@ -1331,36 +1366,33 @@ pub fn bounded_projection(projection: &Value, sequence: i64, prune_messages: boo
     }
     let is_latest_todo =
         |plan: &Value| latest_todo.as_deref() == Some(id_text(&plan["id"]).as_str());
-    let mut control = projection.clone();
-    control["plans"] = Value::Array(
-        array(projection, "plans")
-            .iter()
-            .filter(|plan| plan["status"] == "active" || is_latest_todo(plan))
-            .cloned()
-            .collect(),
-    );
-    control["contextHandoffs"] = Value::Array(
-        array(projection, "contextHandoffs")
-            .iter()
-            .filter(|handoff| matches!(str_field(handoff, "status"), Some("pending" | "ready")))
-            .cloned()
-            .collect(),
-    );
-    let latest_local_turn_ordinal = array(projection, "turnItems")
+    let is_open =
+        |handoff: &Value| matches!(str_field(handoff, "status"), Some("pending" | "ready"));
+    projection["plans"] = all_plans
+        .iter()
+        .filter(|plan| plan["status"] == "active" || is_latest_todo(plan))
+        .cloned()
+        .collect();
+    projection["contextHandoffs"] = all_handoffs
+        .iter()
+        .filter(|handoff| is_open(handoff))
+        .cloned()
+        .collect();
+    let messages = take_rows(&mut projection, "messages");
+    let items = take_rows(&mut projection, "turnItems");
+    let visible = take_rows(&mut projection, "visibleTurnItems");
+    let control_bytes = bytes_of(&projection);
+    projection["messages"] = Value::Array(messages);
+    let latest_local_turn_ordinal = items
         .iter()
         .filter_map(|item| item["ordinal"].as_i64())
         .max();
-    let pending = pending_request_ids(&control);
-    let reserve: f64 = array(&control, "turnItems")
+    let pending = pending_request_ids(&projection);
+    let reserve: f64 = items
         .iter()
         .filter(|item| is_retained_dependency(item, &pending))
         .map(bytes_of)
         .sum();
-    let mut stripped = control.clone();
-    for key in ["messages", "turnItems", "visibleTurnItems"] {
-        stripped[key] = json!([]);
-    }
-    let control_bytes = bytes_of(&stripped);
     let budget = (policy.max_encoded_bytes / 2.0 - reserve)
         .max(0.0)
         .max(policy.max_encoded_bytes - reserve - control_bytes - 1_024.0);
@@ -1368,7 +1400,6 @@ pub fn bounded_projection(projection: &Value, sequence: i64, prune_messages: boo
         max_encoded_bytes: budget,
         ..policy
     };
-    let visible = array(&control, "visibleTurnItems");
     let cost = |row: &Value| {
         let bytes = bytes_of(row);
         if is_local(&thread_id, row) {
@@ -1378,7 +1409,7 @@ pub fn bounded_projection(projection: &Value, sequence: i64, prune_messages: boo
         }
     };
     let window = select_older(
-        visible,
+        &visible,
         visible.len(),
         sequence,
         window_policy,
@@ -1407,7 +1438,7 @@ pub fn bounded_projection(projection: &Value, sequence: i64, prune_messages: boo
     for row in visible_rows.iter().filter(|row| is_local(&thread_id, row)) {
         put(&row["item"], &mut turn_items);
     }
-    for item in array(&control, "turnItems") {
+    for item in &items {
         if is_retained_dependency(item, &pending) && !visible_local.contains(&id_text(&item["id"]))
         {
             put(item, &mut turn_items);
@@ -1423,7 +1454,7 @@ pub fn bounded_projection(projection: &Value, sequence: i64, prune_messages: boo
         .filter(|item| item["type"] == "handoff")
         .map(|item| id_text(&item["contextHandoffId"]))
         .collect();
-    let plans: Vec<Value> = array(projection, "plans")
+    let plans: Vec<Value> = all_plans
         .iter()
         .filter(|plan| {
             plan["status"] == "active"
@@ -1444,14 +1475,11 @@ pub fn bounded_projection(projection: &Value, sequence: i64, prune_messages: boo
             detail
         })
         .collect();
-    let handoffs: Vec<Value> = array(projection, "contextHandoffs")
+    let handoffs: Vec<Value> = all_handoffs
         .iter()
-        .filter(|handoff| {
-            matches!(str_field(handoff, "status"), Some("pending" | "ready"))
-                || handoff_ids.contains(&id_text(&handoff["id"]))
-        })
+        .filter(|handoff| is_open(handoff) || handoff_ids.contains(&id_text(&handoff["id"])))
         .map(|handoff| {
-            if matches!(str_field(handoff, "status"), Some("pending" | "ready")) {
+            if is_open(handoff) {
                 return handoff.clone();
             }
             let mut detail = handoff.clone();
@@ -1460,8 +1488,8 @@ pub fn bounded_projection(projection: &Value, sequence: i64, prune_messages: boo
             detail
         })
         .collect();
-    let messages = bounded_messages(&control, &turn_items, prune_messages);
-    let mut bounded = control;
+    let messages = bounded_messages(&projection, &turn_items, prune_messages);
+    let mut bounded = projection;
     bounded["plans"] = Value::Array(plans);
     bounded["contextHandoffs"] = Value::Array(handoffs);
     bounded["messages"] = Value::Array(messages);

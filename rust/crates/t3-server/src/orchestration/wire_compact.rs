@@ -234,12 +234,12 @@ impl BodyDeduper {
         );
     }
 
-    fn dedupe(&self, item: &Value) -> Value {
+    fn dedupe(&self, item: &mut Value) {
         dedupe_item(item, &|list, id| match list {
             "messages" => self.messages.get(id),
             "checkpoints" => self.checkpoints.get(id),
             _ => self.subagents.get(id),
-        })
+        });
     }
 
     pub fn apply(&mut self, item: &mut Value) {
@@ -281,7 +281,7 @@ impl BodyDeduper {
                         self.remember("subagents", &event["payload"]);
                         event["payload"] = payload;
                     }
-                    Some("turn-item.updated") => event["payload"] = self.dedupe(&event["payload"]),
+                    Some("turn-item.updated") => self.dedupe(&mut event["payload"]),
                     _ => {}
                 }
             }

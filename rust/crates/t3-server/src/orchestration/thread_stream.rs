@@ -84,7 +84,7 @@ pub fn read_opening(
         let window = Window::owner(options.prune_messages);
         let snapshot = read_window(connection, thread_id, window, options.fold)?;
         let sequence = snapshot.snapshot_sequence;
-        let bounded = bounded_projection(&snapshot.projection, sequence, options.prune_messages);
+        let bounded = bounded_projection(snapshot.projection, sequence, options.prune_messages);
         let item = bounded_snapshot(bounded, sequence, options.compactions);
         (sequence, item)
     } else {
@@ -96,11 +96,12 @@ pub fn read_opening(
         if options.compactions.dedupe {
             dedupe_bodies(&mut snapshot.projection);
         }
-        let item = json!({
+        let mut item = json!({
             "kind": "snapshot",
             "snapshotSequence": sequence,
-            "projection": snapshot.projection,
+            "projection": null,
         });
+        item["projection"] = snapshot.projection;
         (sequence, item)
     };
     Ok(Opening {

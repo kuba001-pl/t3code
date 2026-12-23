@@ -64,13 +64,11 @@ async fn snapshot(
         .map_err(ThreadReadError::from)
         .and_then(|inner| inner);
     match read {
-        Ok(snapshot) => json_response(
-            StatusCode::OK,
-            json!({
-                "snapshotSequence": snapshot.snapshot_sequence,
-                "projection": snapshot.projection,
-            }),
-        ),
+        Ok(snapshot) => {
+            let mut answer = json!({"snapshotSequence": snapshot.snapshot_sequence});
+            answer["projection"] = snapshot.projection;
+            json_response(StatusCode::OK, answer)
+        }
         Err(error) => failed(&error, "orchestration_thread_snapshot_failed"),
     }
 }
@@ -132,7 +130,7 @@ async fn bounded(
                 Err(error) => return Ok(Err(error)),
             };
             let sequence = snapshot.snapshot_sequence;
-            let bounded = bounded_projection(&snapshot.projection, sequence, window.prune_messages);
+            let bounded = bounded_projection(snapshot.projection, sequence, window.prune_messages);
             Ok(Ok(bounded_snapshot(bounded, sequence, compactions)))
         })
         .await

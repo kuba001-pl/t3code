@@ -414,7 +414,7 @@ pub(crate) fn bounded_snapshot(
     sent: impl FnOnce(&[Value]),
 ) -> Value {
     let flag = |name: &str| param(query, name).as_deref() == Some("1");
-    let bounded = super::paging::bounded_projection(projection, sequence, false);
+    let bounded = super::paging::bounded_projection(projection.clone(), sequence, false);
     sent(
         bounded.projection["visibleTurnItems"]
             .as_array()

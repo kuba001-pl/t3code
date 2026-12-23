@@ -6,10 +6,10 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::shell::{decode_app_thread, inherited_run_fork};
-use super::wire::{project_context_handoff, project_rewind_checkpoint, project_turn_item};
+use super::wire::{project_context_handoff, project_rewind_checkpoint, turn_item_for_wire};
 use super::{default_key, locale_compare, normalize_dates, parse_payload, str_field};
 use crate::guest::folding::with_deferred_work;
 
@@ -145,7 +145,8 @@ impl<'a> Bodies<'a> {
         };
         match read() {
             Ok(payload) => {
-                let mut whole = project_turn_item(&payload);
+                let mut whole = payload;
+                turn_item_for_wire(&mut whole);
                 if let Some(work) = item.get("deferredWork") {
                     with_deferred_work(&mut whole, work.clone());
                 }
@@ -280,27 +281,27 @@ fn local_visible_items(projection: &Value) -> Vec<&Value> {
         .collect()
 }
 
-fn projected_row(visibility: &str, source_thread_id: &Value, item: &Value) -> Value {
-    json!({
-        "visibility": visibility,
-        "sourceThreadId": source_thread_id,
-        "sourceItemId": item.get("id").cloned().unwrap_or(Value::Null),
-        "item": item,
-    })
+/// A visible row, its place not known yet.
+fn projected_row(visibility: &str, source_thread_id: Value, item: Value) -> Value {
+    let id = item.get("id").cloned().unwrap_or(Value::Null);
+    source_row(visibility, source_thread_id, id, item)
 }
 
-fn renumber(rows: Vec<Value>) -> Vec<Value> {
-    rows.into_iter()
-        .enumerate()
-        .map(|(position, row)| {
-            let mut object = serde_json::Map::new();
-            object.insert("position".into(), json!(position));
-            if let Value::Object(row) = row {
-                object.extend(row);
-            }
-            Value::Object(object)
-        })
-        .collect()
+fn source_row(visibility: &str, source_thread_id: Value, id: Value, item: Value) -> Value {
+    let mut row = Map::with_capacity(5);
+    row.insert("position".into(), json!(0));
+    row.insert("visibility".into(), json!(visibility));
+    row.insert("sourceThreadId".into(), source_thread_id);
+    row.insert("sourceItemId".into(), id);
+    row.insert("item".into(), item);
+    Value::Object(row)
+}
+
+fn renumber(mut rows: Vec<Value>) -> Vec<Value> {
+    for (position, row) in rows.iter_mut().enumerate() {
+        row["position"] = json!(position);
+    }
+    rows
 }
 
 pub(crate) fn sort_messages(messages: &mut [Value], turn_items: &[Value]) {
@@ -452,28 +453,32 @@ fn read_projection(
         thread_id,
     )?;
     let updated_at = thread.get("updatedAt").cloned().unwrap_or(Value::Null);
-    let mut projection = json!({
-        "thread": thread,
-        "runs": runs,
-        "attempts": attempts,
-        "nodes": nodes,
-        "subagents": subagents,
-        "providerSessions": provider_sessions,
-        "providerThreads": provider_threads,
-        "providerTurns": provider_turns,
-        "runtimeRequests": runtime_requests,
-        "messages": messages,
-        "plans": plans,
-        "turnItems": turn_items,
-        "checkpointScopes": checkpoint_scopes,
-        "checkpoints": checkpoints,
-        "contextHandoffs": context_handoffs,
-        "contextTransfers": context_transfers,
-        "visibleTurnItems": [],
-        "updatedAt": updated_at,
-    });
+    let mut projection = Map::new();
+    projection.insert("thread".into(), thread);
+    for (key, records) in [
+        ("runs", runs),
+        ("attempts", attempts),
+        ("nodes", nodes),
+        ("subagents", subagents),
+        ("providerSessions", provider_sessions),
+        ("providerThreads", provider_threads),
+        ("providerTurns", provider_turns),
+        ("runtimeRequests", runtime_requests),
+        ("messages", messages),
+        ("plans", plans),
+        ("turnItems", turn_items),
+        ("checkpointScopes", checkpoint_scopes),
+        ("checkpoints", checkpoints),
+        ("contextHandoffs", context_handoffs),
+        ("contextTransfers", context_transfers),
+        ("visibleTurnItems", Vec::new()),
+    ] {
+        projection.insert(key.into(), Value::Array(records));
+    }
+    projection.insert("updatedAt".into(), updated_at);
+    let mut projection = Value::Object(projection);
     let visible = visible_turn_items(connection, thread_id, &projection, seen, items)?;
-    projection["visibleTurnItems"] = Value::from(visible);
+    projection["visibleTurnItems"] = Value::Array(visible);
     Ok(projection)
 }
 
@@ -486,7 +491,7 @@ fn visible_turn_items(
 ) -> Result<Vec<Value>, ThreadReadError> {
     let local: Vec<Value> = local_visible_items(projection)
         .into_iter()
-        .map(|item| projected_row("local", item.get("threadId").unwrap_or(&Value::Null), item))
+        .map(|item| projected_row("local", item["threadId"].clone(), item.clone()))
         .collect();
     let thread = &projection["thread"];
     let Some(forked_from) = inherited_run_fork(thread) else {
@@ -539,7 +544,7 @@ fn visible_turn_items(
         "targetThreadId": thread.get("id").cloned().unwrap_or(Value::Null),
     });
     let mut rows = inherited;
-    rows.push(projected_row("synthetic", &json!(source_id), &marker));
+    rows.push(projected_row("synthetic", json!(source_id), marker));
     rows.extend(local);
     Ok(renumber(rows))
 }
@@ -599,12 +604,12 @@ fn visible_items_through_run(
                 || str_field(&row["item"], "type") == Some("fork")
         })
         .map(|row| {
-            json!({
-                "visibility": "inherited",
-                "sourceThreadId": row["sourceThreadId"],
-                "sourceItemId": row["sourceItemId"],
-                "item": row["item"],
-            })
+            source_row(
+                "inherited",
+                row["sourceThreadId"].clone(),
+                row["sourceItemId"].clone(),
+                row["item"].clone(),
+            )
         })
         .collect();
     rows.extend(
@@ -619,13 +624,7 @@ fn visible_items_through_run(
                             .is_some_and(|o| *o <= source_ordinal),
                     }
             })
-            .map(|item| {
-                projected_row(
-                    "inherited",
-                    item.get("threadId").unwrap_or(&Value::Null),
-                    item,
-                )
-            }),
+            .map(|item| projected_row("inherited", item["threadId"].clone(), item.clone())),
     );
     rows
 }
@@ -635,22 +634,28 @@ fn project_for_wire(mut projection: Value) -> Value {
     let map = |projection: &mut Value, key: &str, f: &dyn Fn(&Value) -> Value| {
         if let Some(Value::Array(rows)) = projection.get_mut(key) {
             for row in rows.iter_mut() {
-                if !is_sketch(row) {
-                    *row = f(row);
-                }
+                *row = f(row);
             }
         }
     };
     map(&mut projection, "checkpoints", &project_rewind_checkpoint);
     map(&mut projection, "contextHandoffs", &project_context_handoff);
-    map(&mut projection, "turnItems", &project_turn_item);
-    if let Some(Value::Array(rows)) = projection.get_mut("visibleTurnItems") {
-        for row in rows.iter_mut() {
-            if let Some(item) = row.get_mut("item").filter(|item| !is_sketch(item)) {
-                *item = project_turn_item(item);
-            }
+    let rows = |projection: &mut Value, key: &str| match projection.get_mut(key) {
+        Some(Value::Array(rows)) => std::mem::take(rows),
+        _ => Vec::new(),
+    };
+    let mut items = rows(&mut projection, "turnItems");
+    for item in items.iter_mut().filter(|item| !is_sketch(item)) {
+        turn_item_for_wire(item);
+    }
+    let mut visible = rows(&mut projection, "visibleTurnItems");
+    for row in &mut visible {
+        if let Some(item) = row.get_mut("item").filter(|item| !is_sketch(item)) {
+            turn_item_for_wire(item);
         }
     }
+    projection["turnItems"] = Value::Array(items);
+    projection["visibleTurnItems"] = Value::Array(visible);
     projection
 }
 
@@ -783,7 +788,7 @@ pub fn read_thread_projection_slice(
     };
     let requested: HashSet<&str> = fields.iter().filter_map(Value::as_str).collect();
     let subagent_id = input.get("subagentId").and_then(Value::as_str);
-    let mut sliced = serde_json::Map::new();
+    let mut sliced = Map::new();
     sliced.insert("thread".into(), projection["thread"].clone());
     for field in PROJECTION_FIELDS {
         let mut rows = match projection.get_mut(field).map(Value::take) {

@@ -29,10 +29,9 @@ fn records<'a>(projection: &'a Value, key: &str) -> HashMap<String, &'a Value> {
 /// `dedupeTurnItemBodies`: `record` finds what the client holds in `messages`, `checkpoints` or
 /// `subagents` under an id.
 pub fn dedupe_item<'a>(
-    item: &Value,
+    item: &mut Value,
     record: &impl Fn(&'static str, &str) -> Option<&'a Value>,
-) -> Value {
-    let mut out = item.clone();
+) {
     match item["type"].as_str() {
         Some("user_message" | "assistant_message") => {
             let text = item["text"].as_str().unwrap_or_default();
@@ -40,8 +39,8 @@ pub fn dedupe_item<'a>(
                 && record("messages", &id_text(&item["messageId"]))
                     .is_some_and(|message| message["text"].as_str() == Some(text))
             {
-                out["text"] = json!("");
-                out["textOmitted"] = json!(true);
+                item["text"] = json!("");
+                item["textOmitted"] = json!(true);
             }
         }
         Some("checkpoint") => {
@@ -50,18 +49,17 @@ pub fn dedupe_item<'a>(
                 && record("checkpoints", &id_text(&item["checkpointId"]))
                     .is_some_and(|checkpoint| &checkpoint["files"] == files)
             {
-                out["files"] = json!([]);
-                out["filesOmitted"] = json!(true);
+                item["files"] = json!([]);
+                item["filesOmitted"] = json!(true);
             }
         }
         Some("subagent") => {
             if let Some(previous) = record("subagents", &id_text(&item["subagentId"])) {
-                dedupe_subagent(&mut out, previous);
+                dedupe_subagent(item, previous);
             }
         }
         _ => {}
     }
-    out
 }
 
 /// `dedupeSubagentBodies`, for a subagent's turn item or a repeat of its record.
@@ -78,42 +76,38 @@ pub fn dedupe_subagent(value: &mut Value, previous: &Value) {
     }
 }
 
-/// `dedupeSnapshotBodies`: local items only, an item shared by both lists mapped once.
+fn take_rows(container: &mut Value, key: &str) -> Vec<Value> {
+    match container.get_mut(key) {
+        Some(Value::Array(rows)) => std::mem::take(rows),
+        _ => Vec::new(),
+    }
+}
+
+/// `dedupeSnapshotBodies`: local items only.
 pub fn dedupe_bodies(projection: &mut Value) {
+    let mut visible = take_rows(projection, "visibleTurnItems");
+    let mut items = take_rows(projection, "turnItems");
     let (messages, checkpoints, subagents) = (
         records(projection, "messages"),
         records(projection, "checkpoints"),
         records(projection, "subagents"),
     );
-    let dedupe = |item: &Value| {
-        dedupe_item(item, &|list, id| {
-            let records = match list {
-                "messages" => &messages,
-                "checkpoints" => &checkpoints,
-                _ => &subagents,
-            };
-            records.get(id).copied()
-        })
+    let record = |list: &'static str, id: &str| {
+        let records = match list {
+            "messages" => &messages,
+            "checkpoints" => &checkpoints,
+            _ => &subagents,
+        };
+        records.get(id).copied()
     };
-    let visible: Vec<Value> = projection["visibleTurnItems"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|row| {
-            if !is_local(projection, row) {
-                return row.clone();
-            }
-            let mut row = row.clone();
-            row["item"] = dedupe(&row["item"]);
-            row
-        })
-        .collect();
-    let items: Vec<Value> = projection["turnItems"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(dedupe)
-        .collect();
+    for row in &mut visible {
+        if is_local(projection, row) {
+            dedupe_item(&mut row["item"], &record);
+        }
+    }
+    for item in &mut items {
+        dedupe_item(item, &record);
+    }
     drop((messages, checkpoints, subagents));
     projection["visibleTurnItems"] = Value::Array(visible);
     projection["turnItems"] = Value::Array(items);
@@ -123,10 +117,8 @@ pub fn dedupe_bodies(projection: &mut Value) {
 /// carry. Node compares objects by identity, which its wire projection keeps for one item in both
 /// lists; equal values stand in for that here. `false` when nothing could be omitted.
 pub fn omit_local_visible(projection: &mut Value) -> bool {
-    let items = projection["turnItems"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let empty = Vec::new();
+    let items = projection["turnItems"].as_array().unwrap_or(&empty);
     let mut omitted = 0;
     for row in projection["visibleTurnItems"]
         .as_array()
@@ -144,7 +136,9 @@ pub fn omit_local_visible(projection: &mut Value) -> bool {
     if omitted == 0 {
         return false;
     }
-    projection["turnItems"] = Value::Array(items[omitted..].to_vec());
+    if let Some(items) = projection["turnItems"].as_array_mut() {
+        items.drain(..omitted);
+    }
     true
 }
 
@@ -152,70 +146,58 @@ fn is_id_key(key: &str) -> bool {
     key == "id" || key.ends_with("Id")
 }
 
-fn reference(value: &Value, ids: &mut Vec<Value>, index: &mut HashMap<String, usize>) -> Value {
+fn refer(value: &mut Value, ids: &mut Vec<Value>, index: &mut HashMap<String, usize>) {
     let key = match value {
         Value::String(text) => format!("s{text}"),
         Value::Number(number) => format!("n{number}"),
-        other => return other.clone(),
+        _ => return,
     };
     let position = *index.entry(key).or_insert_with(|| {
-        ids.push(value.clone());
+        ids.push(value.take());
         ids.len() - 1
     });
-    json!(position)
+    *value = json!(position);
 }
 
 fn intern_record(
-    record: &Map<String, Value>,
+    record: &mut Map<String, Value>,
     ids: &mut Vec<Value>,
     index: &mut HashMap<String, usize>,
-) -> Value {
-    let mut out = Map::new();
+) {
     for (key, value) in record {
-        let mapped = if is_id_key(key) {
-            reference(value, ids, index)
+        if is_id_key(key) {
+            refer(value, ids, index);
         } else if key.ends_with("Ids")
-            && let Some(list) = value.as_array()
+            && let Some(list) = value.as_array_mut()
         {
-            Value::Array(
-                list.iter()
-                    .map(|entry| reference(entry, ids, index))
-                    .collect(),
-            )
+            for entry in list {
+                refer(entry, ids, index);
+            }
         } else if key == "item"
-            && let Some(item) = value.as_object()
+            && let Some(item) = value.as_object_mut()
         {
-            intern_record(item, ids, index)
-        } else {
-            value.clone()
-        };
-        out.insert(key.clone(), mapped);
+            intern_record(item, ids, index);
+        }
     }
-    Value::Object(out)
 }
 
 /// `internRecordIds` for a container: each record (array element, object, or `item`) has its
 /// `id`, `*Id` and `*Ids` values replaced by places in the returned table.
-pub fn intern_ids(container: &Value) -> (Value, Vec<Value>) {
+pub fn intern_ids(container: &mut Value) -> Vec<Value> {
     let mut ids = Vec::new();
     let mut index = HashMap::new();
-    let mut out = Map::new();
-    for (key, value) in container.as_object().into_iter().flatten() {
-        let mapped = match value {
-            Value::Array(list) => Value::Array(
-                list.iter()
-                    .map(|record| match record.as_object() {
-                        Some(record) => intern_record(record, &mut ids, &mut index),
-                        None => record.clone(),
-                    })
-                    .collect(),
-            ),
+    for (_, value) in container.as_object_mut().into_iter().flatten() {
+        match value {
+            Value::Array(list) => {
+                for record in list.iter_mut().filter_map(Value::as_object_mut) {
+                    intern_record(record, &mut ids, &mut index);
+                }
+            }
             Value::Object(record) => intern_record(record, &mut ids, &mut index),
-            other => other.clone(),
-        };
-        out.insert(key.clone(), mapped);
+            _ => {}
+        }
     }
-    (Value::Object(out), ids)
+    ids
 }
 
 /// What the reader of a bounded snapshot opted into.
@@ -244,11 +226,12 @@ pub fn bounded_snapshot(
     let mut snapshot = json!({
         "kind": "snapshot",
         "snapshotSequence": sequence,
-        "projection": projection,
+        "projection": null,
         "historyCursor": bounded.history_cursor,
         "hasMoreHistory": bounded.has_more_history,
         "latestLocalTurnOrdinal": bounded.latest_local_turn_ordinal,
     });
+    snapshot["projection"] = projection;
     if omitted {
         snapshot["turnItemsOmitLocalVisible"] = json!(true);
     }
@@ -260,22 +243,15 @@ pub fn bounded_snapshot(
 
 /// `dedupeHistoryPageBodies`.
 pub fn dedupe_history_page(page: &mut Value) {
+    let mut items = take_rows(page, "items");
     let (messages, subagents) = (records(page, "messages"), records(page, "subagents"));
-    let dedupe = |row: &Value| {
-        let mut row = row.clone();
-        row["item"] = dedupe_item(&row["item"], &|list, id| match list {
+    for row in &mut items {
+        dedupe_item(&mut row["item"], &|list, id| match list {
             "messages" => messages.get(id).copied(),
             "subagents" => subagents.get(id).copied(),
             _ => None,
         });
-        row
-    };
-    let items: Vec<Value> = page["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(dedupe)
-        .collect();
+    }
     drop((messages, subagents));
     page["items"] = Value::Array(items);
 }
@@ -289,22 +265,13 @@ pub fn encode_id_table(mut value: Value, key: Option<&str>) -> Value {
     if object.remove("idTable") != Some(json!(true)) {
         return value;
     }
-    match key {
-        None => {
-            let (mut interned, ids) = intern_ids(&value);
-            interned["ids"] = Value::Array(ids);
-            interned
-        }
-        Some(key) => {
-            if !value[key].is_object() {
-                return value;
-            }
-            let (interned, ids) = intern_ids(&value[key]);
-            value[key] = interned;
-            value["ids"] = Value::Array(ids);
-            value
-        }
-    }
+    let ids = match key {
+        None => intern_ids(&mut value),
+        Some(key) if value[key].is_object() => intern_ids(&mut value[key]),
+        Some(_) => return value,
+    };
+    value["ids"] = Value::Array(ids);
+    value
 }
 
 /// `expandRecordIds`: undoes [`intern_ids`] on a value read from another server.
