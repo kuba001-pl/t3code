@@ -439,12 +439,14 @@ fn run_setup(
     let id = id.to_owned();
     view.session.update(cx, |session, cx| {
         session.rpc(method, payload, cx, move |_, result, cx| {
-            let _ = weak.update(cx, |view, cx| {
-                view.scratch.remove(&pending);
-                if let Err(error) = result {
-                    view.scratch.insert(error_key, Value::from(error));
-                }
-                retry(view, &id, cx);
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    view.scratch.remove(&pending);
+                    if let Err(error) = result {
+                        view.scratch.insert(error_key, Value::from(error));
+                    }
+                    retry(view, &id, cx);
+                });
             });
         });
     });

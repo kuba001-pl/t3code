@@ -6,7 +6,10 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use icu_normalizer::DecomposingNormalizerBorrowed;
+use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
+
+use super::messages::{self, FindAt};
 
 const WHOLE_WORD: f64 = 1.;
 const WHOLE_NAME: f64 = 1.5;
@@ -575,6 +578,8 @@ fn match_exact(query: &Query, fields: &[Weighted]) -> Option<FieldsMatch> {
 #[derive(Clone)]
 pub(super) struct Hint {
     pub label: &'static str,
+    /// The text is a message, the user's own or an agent's.
+    pub message: Option<bool>,
     pub text: String,
     pub ranges: Vec<Range<usize>>,
 }
@@ -784,6 +789,7 @@ fn names_linked(query: &str, links: &[Linked]) -> Option<Hint> {
         None
     }?;
     Some(Hint {
+        message: None,
         label: if item.issue { "Issue" } else { "PR" },
         text: match &item.title {
             Some(title) => format!("{} {title}", item.name),
@@ -829,6 +835,7 @@ fn explain(query: &Query, fields: &[(&'static str, String)], typos: bool) -> Opt
     let hint_for = |query: &Query| {
         fields.iter().find_map(|(label, text)| {
             Some(Hint {
+                message: None,
                 label,
                 ranges: holds(text, query)?,
                 text: text.clone(),
@@ -864,6 +871,7 @@ fn explain(query: &Query, fields: &[(&'static str, String)], typos: bool) -> Opt
     }
     let (label, text) = project.filter(|_| !ranges.is_empty())?;
     Some(Hint {
+        message: None,
         label,
         text: text.clone(),
         ranges: merged(ranges),
@@ -974,6 +982,7 @@ pub(super) fn score_thread(
         named
     } else if reference {
         Some(Hint {
+            message: None,
             label: "ID or link",
             text: query.text.clone(),
             ranges: Vec::new(),
@@ -1029,6 +1038,152 @@ fn class(quality: f64) -> u8 {
         q if q >= 0.7 => 2,
         q if q >= 0.4 => 1,
         _ => 0,
+    }
+}
+
+impl Match {
+    /// `isWholeNameMatch`.
+    pub(super) fn is_whole_name(&self) -> bool {
+        self.quality >= WHOLE_NAME
+    }
+}
+
+/// The words of a query that messages are looked through for: longer ones, or two letters of
+/// Chinese or Japanese (`messageSearchTokens`).
+fn message_words(query: &Query) -> impl Iterator<Item = &Vec<char>> {
+    let long = |word: &&Vec<char>| {
+        word.len() >= 3 || (word.len() == 2 && word.iter().copied().any(is_cjk))
+    };
+    query.tokens.iter().filter(long)
+}
+
+pub(super) fn searches_messages(typed: &str) -> bool {
+    Query::new(typed).is_some_and(|query| message_words(&query).next().is_some())
+}
+
+/// `isMessagePhraseMatch`: the words are written together as typed.
+pub(super) fn is_phrase(quality: f64) -> bool {
+    quality >= 1.25
+}
+
+/// `rankMessageMatches`, without the threads whose title says it better.
+pub(super) fn rank_messages<'a>(
+    query: &Query,
+    hits: impl Iterator<
+        Item = (
+            &'a messages::Hit,
+            &'a ThreadShell,
+            Option<&'a str>,
+            Option<String>,
+        ),
+    >,
+    now: i64,
+) -> Vec<ThreadId> {
+    let mut ranked: Vec<_> = hits
+        .filter_map(|(hit, thread, project, place)| {
+            let tier = if is_phrase(hit.quality) {
+                2
+            } else {
+                u8::from(hit.quality >= 0.8)
+            };
+            let title = score_thread(query, thread, project, place.as_deref(), now, false);
+            if title.is_some_and(|title| tier < 2 || title.is_whole_name()) {
+                return None;
+            }
+            let now = now as f64;
+            let picked = picked(thread, query, now).map_or(0., |(at, _)| at);
+            let own = if hit.user { 1.35 } else { 1. };
+            let score = (1. + (1. + hit.hits).log2()) * usage(thread, now).min(2.5) * own;
+            Some((tier, picked, score, hit))
+        })
+        .collect();
+    ranked.sort_by(
+        |(a_tier, a_picked, a_score, a), (b_tier, b_picked, b_score, b)| {
+            (b_tier.cmp(a_tier))
+                .then(b_picked.total_cmp(a_picked))
+                .then(b.quality.total_cmp(&a.quality))
+                .then(b_score.total_cmp(a_score))
+                .then(b.at.cmp(&a.at))
+        },
+    );
+    ranked
+        .into_iter()
+        .map(|(.., hit)| hit.thread.clone())
+        .collect()
+}
+
+/// `findSearchTokenRanges`: where the words of `typed` are in a message's excerpt.
+pub(super) fn snippet_ranges(text: &str, typed: &str) -> Vec<Range<usize>> {
+    let Some(query) = Query::new(typed) else {
+        return Vec::new();
+    };
+    if query.exact && query.tokens.len() > 1 {
+        return crate::find::hits(&query.text, text);
+    }
+    let field = Field::new(text);
+    let mut ranges = Vec::new();
+    for word in message_words(&query) {
+        // Short words count only where a word starts.
+        let anywhere = word.len() >= 4 || !word[0].is_alphanumeric();
+        let mut at = 0;
+        while at + word.len() <= field.text.len() {
+            if field.holds(word, at) && (anywhere || field.starts[at]) {
+                ranges.push(field.source(&(at..at + word.len())));
+                at += word.len();
+            } else {
+                at += 1;
+            }
+        }
+    }
+    merged(ranges)
+}
+
+/// `findForMessageMatch`: what find looks for in the thread, and at which message it starts.
+pub(super) fn find_at(hit: &messages::Hit, typed: &str) -> FindAt {
+    /// `NEAR_LENGTH`: the text around the match tells it from the same words earlier on.
+    const NEAR: usize = 120;
+    let snippet = hit.snippet.as_str();
+    let phrase = is_phrase(hit.quality)
+        .then(|| {
+            let words = Query::new(typed)?.text;
+            crate::find::hits(&words, snippet).into_iter().next()
+        })
+        .flatten();
+    let query = Query::new(typed);
+    let mut words: Vec<String> = (query.iter())
+        .flat_map(message_words)
+        .map(|word| word.iter().collect())
+        .collect();
+    words.sort_by_key(|word| std::cmp::Reverse(word.chars().count()));
+    let shown = phrase.or_else(|| {
+        words.iter().find_map(|word| {
+            let field = Field::new(snippet);
+            let letters: Vec<char> = word.chars().collect();
+            let hits = || (0..field.text.len()).filter(|at| field.holds(&letters, *at));
+            let whole = |at: &usize| field.starts[*at] && field.ends_word(at + letters.len());
+            let at = (hits().find(whole))
+                .or_else(|| hits().find(|at| field.starts[*at]))
+                .or_else(|| hits().next())?;
+            Some(field.source(&(at..at + letters.len())))
+        })
+    });
+    let message = hit.message.clone();
+    let Some(shown) = shown else {
+        return FindAt {
+            query: words.into_iter().next().unwrap_or_else(|| typed.to_owned()),
+            message,
+            near: None,
+        };
+    };
+    let before: Vec<char> = snippet[..shown.start].chars().rev().take(NEAR).collect();
+    let near = serde_json::json!({
+        "before": before.into_iter().rev().collect::<String>(),
+        "after": snippet[shown.end..].chars().take(NEAR).collect::<String>(),
+    });
+    FindAt {
+        query: snippet[shown].to_owned(),
+        message,
+        near: Some(near),
     }
 }
 

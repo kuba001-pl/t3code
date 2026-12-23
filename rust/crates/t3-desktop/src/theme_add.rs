@@ -20,9 +20,9 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
-use crate::assets::MONO_FONT;
 use crate::bridge::{self, Pump};
 use crate::open_vsx::{self, Extension, Sort};
+use crate::prefs::mono_font;
 use crate::settings::widgets::{
     fade, field, focus_ring, ghost_button, outline_button, select_trigger, shadow_xs,
 };
@@ -1252,7 +1252,7 @@ impl ThemeAdd {
                 .bg(theme.background)
                 .shadow(shadow_xs(&theme))
                 .h(height.unwrap_or(px(178.)))
-                .font_family(MONO_FONT)
+                .font_family(mono_font())
                 .text_xs()
                 .line_height(px(LINE))
                 .text_color(theme.foreground);

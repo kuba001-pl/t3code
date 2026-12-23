@@ -13,6 +13,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use t3_client::t3_protocol::config::{ProviderStatus, ServerProvider};
 
+use crate::settings::lock::area;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
@@ -447,6 +448,7 @@ pub fn render(
     let settings = session.server_settings.clone();
     let providers = session.providers.clone();
     let environment = session.environment_label().to_owned();
+    let read_only = session.grants.deny("providers:manage");
     let rows = instance_rows(&settings, &providers);
     let selected = view
         .selected_provider
@@ -476,29 +478,28 @@ pub fn render(
     let muted = theme.muted_foreground;
     let foreground = theme.foreground;
     let hover = widgets::fade(theme.muted, 0.25);
-    list.push(
-        div()
-            .id("providers-add-row")
-            .when(!rows.is_empty(), |row| {
-                row.border_t_1()
-                    .border_color(widgets::fade(theme.border, 0.5))
-            })
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .text_sm()
-            .line_height(px(20.))
-            .text_color(muted)
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover).text_color(foreground))
-            .on_click(cx.listener(|this, _, _, cx| super::add_provider::open(this, cx)))
-            .child(icon("plus", px(16.), muted))
-            .child("Add provider")
-            .into_any_element(),
-    );
+    let add_row = div()
+        .id("providers-add-row")
+        .when(!rows.is_empty(), |row| {
+            row.border_t_1()
+                .border_color(widgets::fade(theme.border, 0.5))
+        })
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .text_sm()
+        .line_height(px(20.))
+        .text_color(muted)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover).text_color(foreground))
+        .on_click(cx.listener(|this, _, _, cx| super::add_provider::open(this, cx)))
+        .child(icon("plus", px(16.), muted))
+        .child("Add provider")
+        .into_any_element();
+    list.extend((!read_only).then_some(add_row));
     let detail = selected.map(|row| {
         let live = providers
             .iter()
@@ -524,7 +525,7 @@ pub fn render(
                         .child("Checked\u{a0}")
                         .child(
                             div()
-                                .font_family(crate::assets::MONO_FONT)
+                                .font_family(crate::prefs::mono_font())
                                 .child(value.to_owned()),
                         )
                         .child("\u{a0}ago")
@@ -604,9 +605,16 @@ pub fn render(
                         .text_color(theme.foreground)
                         .child("Providers"),
                 )
-                .child(add),
+                .when(!read_only, |title| title.child(add)),
         )
         .child(div().mr(px(-8.)).child(refresh));
+    let limited = read_only.then(|| {
+        let text = format!(
+            "This session can view {environment}'s providers but can't change their settings."
+        );
+        let row = Row::new("Limited permissions").description(text);
+        widgets::group(vec![row.render(theme)], theme)
+    });
     let list_scroll = view
         .nested_scrolls
         .entry("providers-list")
@@ -676,6 +684,7 @@ pub fn render(
             .flex_col()
             .gap(px(10.))
             .child(header)
+            .children(limited.map(|note| note.mb(px(-5.))))
             .child(group)
             .into_any_element(),
     ];
@@ -731,6 +740,8 @@ fn list_row(
         theme,
         cx,
     );
+    let read_only = view.session.read(cx).grants.deny("providers:manage");
+    let switch = area(switch, read_only, true);
     let grok = row.driver == "grok";
     let select_id = row.id.clone();
     div()
@@ -804,7 +815,7 @@ fn list_row(
                                         .whitespace_nowrap()
                                         .text_ellipsis()
                                         .text_xs()
-                                        .font_family(crate::assets::MONO_FONT)
+                                        .font_family(crate::prefs::mono_font())
                                         .text_color(theme.muted_foreground)
                                         .child(version)
                                 })),
@@ -911,7 +922,7 @@ pub fn parse_hex(text: &str) -> Option<Hsla> {
 }
 
 /// Black or white text on an accent (`providerAccentForegroundColor`).
-fn accent_foreground(accent: Hsla) -> Hsla {
+pub fn accent_foreground(accent: Hsla) -> Hsla {
     let rgb = accent.to_rgb();
     let luminance = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
     if luminance > 0.55 {
@@ -998,7 +1009,7 @@ fn editor(
         actions = actions.child(
             div()
                 .text_xs()
-                .font_family(crate::assets::MONO_FONT)
+                .font_family(crate::prefs::mono_font())
                 .text_color(theme.muted_foreground)
                 .child(version),
         );
@@ -1258,7 +1269,8 @@ fn editor(
             ));
         }
     }
-    if !setup_rows.is_empty() {
+    let read_only = view.session.read(cx).grants.deny("providers:manage");
+    if !setup_rows.is_empty() && !read_only {
         sections.push(flat_section(
             heading("Setup", theme).into_any_element(),
             setup_rows,
@@ -1341,6 +1353,8 @@ fn editor(
         ));
     }
 
+    let sections = sections.into_iter().enumerate();
+    let sections = sections.map(|(index, section)| area(section, read_only, index > 0));
     div()
         .flex()
         .flex_col()
@@ -1666,12 +1680,9 @@ pub fn popover(
             .when(align_end, Styled::right_0)
             .when(!align_end, Styled::left_0)
             .child(
-                crate::ui::popup(theme)
+                crate::menu::popover(theme)
                     .id(id)
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        cx.notify();
-                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .child(content),
             ),
     )

@@ -151,6 +151,23 @@ fn card(sidebar: &Sidebar, session: &Session, thread: &ThreadShell, theme: &Them
         let name = name.unwrap_or(path).to_owned();
         lines.push(line(glyph("folder-git-2"), name, muted));
     }
+    if let Some(note) = super::pressure::note(machine, &thread.id) {
+        lines.push(
+            div()
+                .flex()
+                .min_w_0()
+                .items_start()
+                .gap_2()
+                .text_color(theme.warning)
+                .child(
+                    icon("triangle-alert", px(12.), theme.warning)
+                        .flex_none()
+                        .mt(px(2.)),
+                )
+                .child(div().flex_1().min_w_0().child(note))
+                .into_any_element(),
+        );
+    }
     let mark = provider_icon(&thread.provider_instance_id, machine, px(12.), theme);
     lines.push(line(div().opacity(0.6).child(mark), model, ink));
     if !handed_off.is_empty() {

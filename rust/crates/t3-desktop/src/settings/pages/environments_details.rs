@@ -353,7 +353,7 @@ fn link_rows(
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .font_family(crate::assets::MONO_FONT)
+                        .font_family(crate::prefs::mono_font())
                         .text_size(px(11.))
                         .text_color(theme.muted_foreground)
                         .children(link.urls.first().cloned()),
@@ -492,7 +492,7 @@ fn facts(link: &PeerLink, health: &Health, theme: &Theme) -> Div {
         .child(health_glyph(health, 1., theme))
         .child(div().min_w_0().child(health.text()));
     let addresses = div()
-        .font_family(crate::assets::MONO_FONT)
+        .font_family(crate::prefs::mono_font())
         .text_size(px(11.))
         .text_color(ink)
         .children(link.urls.iter().map(|url| div().child(url.clone())));

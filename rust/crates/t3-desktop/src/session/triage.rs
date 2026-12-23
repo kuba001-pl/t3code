@@ -7,6 +7,7 @@ use gpui_kit::{App, Context, SharedString};
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ProjectId;
 
+use super::queue::Delivery;
 use super::{DraftRestored, Outgoing, Session};
 use crate::toast::{self, Kind, Toast};
 
@@ -113,6 +114,7 @@ impl Session {
                                 attachments: Vec::new(),
                                 reply: None,
                                 fresh: false,
+                                delivery: Delivery::Auto,
                             },
                         });
                     },

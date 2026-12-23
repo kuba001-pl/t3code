@@ -75,7 +75,10 @@ impl Session {
             }),
             _ => false,
         };
-        !self.is_hosted() && !nested && self.supports("sideChats")
+        !self.is_hosted()
+            && !nested
+            && self.supports("sideChats")
+            && !self.grants.deny("orchestration:operate")
     }
 
     /// `sideChatDisabledReason`.

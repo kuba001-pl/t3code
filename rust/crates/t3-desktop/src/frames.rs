@@ -4,13 +4,23 @@
 //! `TERMINAL` times the terminal grid's paint. `WINDOW` times a whole frame: from the
 //! workspace's render (the first thing a frame builds) to the last element it paints.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 pub struct Log(Mutex<Vec<(Instant, Duration)>>);
 
 pub static TERMINAL: Log = Log(Mutex::new(Vec::new()));
 pub static WINDOW: Log = Log(Mutex::new(Vec::new()));
+
+/// When the process started; the first painted frame is logged against it.
+static LAUNCHED: OnceLock<Instant> = OnceLock::new();
+static FIRST: Once = Once::new();
+
+pub fn launched() {
+    if enabled() {
+        LAUNCHED.get_or_init(Instant::now);
+    }
+}
 
 /// When the frame being built started (set by the workspace's render).
 static FRAME_START: Mutex<Option<Instant>> = Mutex::new(None);
@@ -52,6 +62,9 @@ pub fn frame_started() {
 
 pub fn frame_painted() {
     if enabled() {
+        if let Some(launched) = LAUNCHED.get() {
+            FIRST.call_once(|| eprintln!("[frames] first after {:?}", launched.elapsed()));
+        }
         let start = FRAME_START.lock().ok().and_then(|mut slot| slot.take());
         WINDOW.record(start);
     }

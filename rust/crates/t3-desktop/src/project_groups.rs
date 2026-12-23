@@ -176,6 +176,31 @@ pub fn canonical_key(project: &ProjectShell) -> Option<String> {
     Some(identity(project)?["canonicalKey"].as_str()?.to_lowercase())
 }
 
+/// `changeRequestHost`: the host the project's pull requests are on. Forgejo's includes its port,
+/// which only a web address names.
+pub fn change_request_host(project: &ProjectShell) -> Option<String> {
+    let identity = identity(project)?;
+    if identity["provider"] == "forgejo" {
+        let addresses = [&identity["webUrl"], &identity["locator"]["remoteUrl"]];
+        let web = addresses.into_iter().find_map(|address| {
+            let url = url::Url::parse(address.as_str()?).ok()?;
+            let host = url
+                .host_str()
+                .filter(|_| url.scheme().starts_with("http"))?;
+            let port = url
+                .port()
+                .map(|port| format!(":{port}"))
+                .unwrap_or_default();
+            Some(format!("{host}{port}"))
+        });
+        if web.is_some() {
+            return web;
+        }
+    }
+    let key = canonical_key(project)?;
+    key.split('/').next().map(str::to_owned)
+}
+
 /// `promptLinkRepositoryOf`: the repository a prompt link names, short where it is on GitHub.
 pub fn link_repository(project: &ProjectShell) -> Option<String> {
     let key = repository_key(identity(project)?)?;

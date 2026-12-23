@@ -16,8 +16,8 @@ use t3_client::t3_protocol::errors::RpcError;
 use t3_client::t3_protocol::shell::ServerKey;
 
 use super::{Act, Detail, Group, Item, ItemIcon, Palette, PaletteEvent, View, plain_item, search};
-use crate::assets::MONO_FONT;
 use crate::diff::view::{LineNames, highlighted, line_names};
+use crate::prefs::mono_font;
 use crate::theme::Theme;
 use crate::ui::{Tipped as _, icon};
 
@@ -485,7 +485,7 @@ impl Palette {
                 .rounded(px(6.))
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
-                .font_family(MONO_FONT)
+                .font_family(mono_font())
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .map(|button| {
@@ -697,7 +697,7 @@ impl Palette {
         placed(y, LINE)
             .id(("found-line", index))
             .gap_3()
-            .font_family(MONO_FONT)
+            .font_family(mono_font())
             .text_xs()
             .line_height(px(16.))
             .when(index == self.finder.selected, |row| row.bg(theme.accent))

@@ -8,7 +8,7 @@ use gpui_kit::{
     Pixels, Render, ScrollHandle, SharedString, Task, Window, canvas, div, list, prelude::*, px,
 };
 
-use super::view::group_digits;
+use crate::locale;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon, text_width, theme};
 
@@ -130,6 +130,8 @@ pub struct TablePreview {
     /// The width the columns were measured for, and theirs.
     sizes: (Pixels, Arc<Vec<f32>>),
     bounds: Bounds<Pixels>,
+    /// A sheet of a workbook, whose view says the rest about it; with the rows' own places.
+    sheet: Option<Option<Vec<u64>>>,
     _parse: Task<()>,
 }
 
@@ -154,8 +156,30 @@ impl TablePreview {
             scroll: ScrollHandle::new(),
             sizes: (px(0.), Arc::default()),
             bounds: Bounds::default(),
+            sheet: None,
             _parse: parse,
         }
+    }
+
+    /// A workbook's sheet: its columns' letters, then its rows.
+    pub fn sheet(rows: Arc<Vec<Vec<String>>>, numbers: Option<Vec<u64>>) -> Self {
+        Self {
+            columns: rows.first().map_or(0, Vec::len),
+            bytes: 0,
+            list: ListState::new(rows.len().saturating_sub(1), ListAlignment::Top, px(200.)),
+            rows: Some(rows),
+            scroll: ScrollHandle::new(),
+            sizes: (px(0.), Arc::default()),
+            bounds: Bounds::default(),
+            sheet: Some(numbers),
+            _parse: Task::ready(()),
+        }
+    }
+
+    /// How many rows there are under the header.
+    pub fn rows(&self) -> usize {
+        let rows = self.rows.as_ref().map_or(0, |rows| rows.len());
+        rows.saturating_sub(1)
     }
 
     /// The widths a browser gives an auto-layout table of the header and the first rows, each
@@ -167,7 +191,10 @@ impl TablePreview {
         }
         let count = self.columns.min(MAX_COLUMNS);
         let view = f32::from(width);
-        let sizes = if count > MEASURED_COLUMNS {
+        let sizes = if self.sheet.is_some() {
+            let width = (view - ROW_HEADER) / count.clamp(1, 6) as f32;
+            vec![width.clamp(128., 320.); count]
+        } else if count > MEASURED_COLUMNS {
             vec![((view - ROW_HEADER) / 6.).clamp(128., 320.); count]
         } else {
             let measure = |text: &str| f32::from(text_width(text, px(12.), window)) + 24.;
@@ -223,6 +250,7 @@ impl TablePreview {
         };
         let lead = edges[shown.start];
         let header = rows[0].clone();
+        let numbers = self.sheet.clone().flatten();
         let (border, background) = (theme.border, theme.background);
         let (muted, stripe) = (theme.muted_foreground, theme.muted.opacity(0.3));
         let head = div()
@@ -262,6 +290,8 @@ impl TablePreview {
             .relative();
         let body = list(self.list.clone(), move |index, _, _| {
             let row = &rows[index + 1];
+            let own = numbers.as_ref().and_then(|numbers| numbers.get(index));
+            let number = own.map_or(index as u64, |own| *own) + 1;
             div()
                 .relative()
                 .flex()
@@ -294,7 +324,7 @@ impl TablePreview {
                         .bg(background)
                         .text_right()
                         .text_color(muted)
-                        .child((index + 1).to_string()),
+                        .child(number.to_string()),
                 )
                 .into_any_element()
         });
@@ -339,7 +369,7 @@ impl Render for TablePreview {
         };
         let plural = |count: usize, noun: &str| {
             let end = if count == 1 { "" } else { "s" };
-            format!("{} {noun}{end}", group_digits(count))
+            format!("{} {noun}{end}", locale::number(count))
         };
         let size = match self.bytes {
             0 => "0 bytes".to_owned(),
@@ -352,14 +382,15 @@ impl Render for TablePreview {
         );
         let view = cx.entity().downgrade();
         let measured = self.bounds.size.width > px(0.);
+        let of_workbook = self.sheet.is_some();
         frame
             .child(
                 canvas(
-                    move |bounds, _, cx| {
+                    move |bounds, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             if this.bounds != bounds {
                                 this.bounds = bounds;
-                                cx.notify();
+                                crate::preview::redraw(&cx.entity().downgrade(), window, cx);
                             }
                         });
                     },
@@ -368,19 +399,21 @@ impl Render for TablePreview {
                 .absolute()
                 .size_full(),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .min_h(px(40.))
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(theme.border.opacity(0.6))
-                    .text_color(theme.muted_foreground)
-                    .child(summary),
-            )
+            .when(!of_workbook, |frame| {
+                frame.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .min_h(px(40.))
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(theme.border.opacity(0.6))
+                        .text_color(theme.muted_foreground)
+                        .child(summary),
+                )
+            })
             .when(self.columns > MAX_COLUMNS, |frame| {
                 frame.child(
                     div()

@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use super::{Access, Upload};
 use crate::SharedState;
 use crate::orchestration::str_field;
+use crate::orchestration::thread_stream::read_window;
 
 const PREFIX: &str = "/api/guest";
 const JSON_MAX_BODY_BYTES: usize = 64 * 1024;
@@ -252,7 +253,7 @@ async fn read_submission(
     Ok(decode_submit(&share, &text).map(|(s, t)| (s, t, uploads)))
 }
 
-fn multipart_boundary(content_type: &str) -> Option<String> {
+pub(crate) fn multipart_boundary(content_type: &str) -> Option<String> {
     content_type.split(';').skip(1).find_map(|param| {
         let (key, value) = param.trim().split_once('=')?;
         key.eq_ignore_ascii_case("boundary")
@@ -260,11 +261,11 @@ fn multipart_boundary(content_type: &str) -> Option<String> {
     })
 }
 
-struct Part {
-    name: String,
-    filename: Option<String>,
-    content_type: Option<String>,
-    body: Vec<u8>,
+pub(crate) struct Part {
+    pub name: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
 }
 
 fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -276,7 +277,12 @@ fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 }
 
 fn disposition_param(header: &str, key: &str) -> Option<String> {
-    header.split(';').skip(1).find_map(|param| {
+    let mut quoted = false;
+    let params = header.split(|c: char| {
+        quoted ^= c == '"';
+        c == ';' && !quoted
+    });
+    params.skip(1).find_map(|param| {
         let (k, v) = param.trim().split_once('=')?;
         k.trim()
             .eq_ignore_ascii_case(key)
@@ -285,7 +291,7 @@ fn disposition_param(header: &str, key: &str) -> Option<String> {
 }
 
 /// A plain `multipart/form-data` reader: parts split on the boundary, each with its headers.
-fn parse_multipart(body: &[u8], boundary: &str) -> Option<Vec<Part>> {
+pub(crate) fn parse_multipart(body: &[u8], boundary: &str) -> Option<Vec<Part>> {
     let delimiter = format!("--{boundary}");
     let mut position = find(body, delimiter.as_bytes(), 0)? + delimiter.len();
     let mut parts = Vec::new();
@@ -408,7 +414,7 @@ pub(crate) fn bounded_snapshot(
     sent: impl FnOnce(&[Value]),
 ) -> Value {
     let flag = |name: &str| param(query, name).as_deref() == Some("1");
-    let bounded = super::paging::bounded_projection(projection, sequence, false);
+    let bounded = super::paging::bounded_projection(projection.clone(), sequence, false);
     sent(
         bounded.projection["visibleTurnItems"]
             .as_array()
@@ -475,17 +481,8 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
     let read_id = thread_id.clone();
     let snapshot = state
         .read(move |connection| {
-            let mut snapshot =
-                crate::orchestration::thread::read_thread_snapshot(connection, &read_id).ok();
-            if let Some(snapshot) = &mut snapshot {
-                let presented = crate::orchestration::shell::presented_run(connection, &read_id)?;
-                super::paging::snapshot_window(
-                    &mut snapshot.projection,
-                    presented.as_deref(),
-                    super::paging::Window::SHARED,
-                );
-            }
-            Ok(snapshot)
+            let window = super::paging::Window::SHARED;
+            Ok(read_window(connection, &read_id, window, None).ok())
         })
         .await
         .ok()

@@ -398,6 +398,46 @@ fn a_queued_follow_up_is_neither_live_nor_what_stop_interrupts() {
     assert_eq!(detail.interruptible_run(), None);
 }
 
+#[test]
+fn a_waiting_message_is_held_until_its_turn_ends() {
+    let mut detail = first_snapshot("turn-dispatch-decline");
+    let event = |detail: &ThreadDetail, text: &str| {
+        serde_json::from_value(json!({
+            "kind": "event",
+            "sequence": detail.cursor + 1,
+            "event": {
+                "id": format!("event:{text}"),
+                "threadId": detail.thread.id,
+                "occurredAt": "2026-12-12T13:00:00.000Z",
+                "type": "message.updated",
+                "payload": {
+                    "createdBy": "user", "creationSource": "web", "id": "waiting",
+                    "threadId": detail.thread.id, "runId": "run:test:8", "nodeId": null,
+                    "role": "user", "text": text, "attachments": [], "streaming": false,
+                    "createdAt": "2026-12-12T13:00:00.000Z",
+                    "updatedAt": "2026-12-12T13:00:00.000Z",
+                },
+            },
+        }))
+        .unwrap()
+    };
+    let held = |detail: &ThreadDetail| {
+        let mut messages = detail.messages.iter();
+        let found = messages.find(|message| message.id == "waiting");
+        found.map(|message| message.text.clone())
+    };
+    detail.apply(event(&detail, "first")).unwrap();
+    detail
+        .apply(run_event(&detail, "run.created", 8, "queued"))
+        .unwrap();
+    detail.apply(event(&detail, "edited")).unwrap();
+    assert_eq!(held(&detail).as_deref(), Some("edited"));
+    detail
+        .apply(run_event(&detail, "run.updated", 8, "completed"))
+        .unwrap();
+    assert_eq!(held(&detail), None);
+}
+
 fn question(id: &str, extra: Value) -> UserInputQuestion {
     let mut value = json!({
         "id": id,

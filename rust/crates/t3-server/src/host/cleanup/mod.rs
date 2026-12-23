@@ -255,6 +255,30 @@ async fn stop_matters(state: &SharedState, session: &Value) -> bool {
                 .await)
 }
 
+/// Waits a moment for the work a deletion queues. A sweep ahead of it keeps the worktree and,
+/// with no session left to stop, looks again only an hour later.
+async fn deletions_finished(state: &SharedState) {
+    for _ in 0..40 {
+        let pending = state
+            .read(|connection| {
+                connection.query_row(
+                    "SELECT EXISTS (
+                       SELECT 1 FROM orchestration_v2_effect_outbox AS effect
+                       JOIN orchestration_v2_projection_threads AS thread USING (thread_id)
+                       WHERE effect.status NOT IN ('succeeded', 'cancelled', 'failed')
+                         AND thread.deleted_at IS NOT NULL)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+            })
+            .await;
+        if !matches!(pending, Ok(true)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// `StorageCleanup.start`. Requests made while a sweep runs coalesce into one more.
 pub fn start(state: &SharedState) {
     use tokio::sync::broadcast::error::RecvError;
@@ -326,6 +350,7 @@ pub fn start(state: &SharedState) {
     tokio::spawn(async move {
         loop {
             requested.notified().await;
+            deletions_finished(&state).await;
             sweep(&state, false).await;
         }
     });

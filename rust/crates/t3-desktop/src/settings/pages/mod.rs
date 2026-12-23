@@ -44,8 +44,8 @@ mod worktrees;
 use gpui_kit::Focusable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    AnyElement, App, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 use serde_json::Value;
 
@@ -111,15 +111,6 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                 serde_json::json!({}),
                 cx,
             );
-            let key = view.session.read(cx).key;
-            connections::load_session(view, key, cx);
-        }
-        Page::Connections => {
-            let machines = &view.host.read(cx).machines;
-            let keys: Vec<_> = machines.iter().map(|machine| machine.key).collect();
-            for key in keys {
-                connections::load_session(view, key, cx);
-            }
         }
         Page::ScheduledTasks => view.load_stream(
             "scheduled-tasks",
@@ -479,7 +470,8 @@ impl SettingsView {
                     }
                 },
             ));
-        } else if !input.read(cx).focus_handle(cx).is_focused(window)
+        } else if !id.ends_with("-search")
+            && !input.read(cx).focus_handle(cx).is_focused(window)
             && input.read(cx).value().as_ref() != value
         {
             let value = value.to_owned();
@@ -578,9 +570,11 @@ impl SettingsView {
         key: &'static str,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> super::lock::Saved {
         let default = store::default_of(key);
-        let resets = !WITHOUT_RESET.contains(&key)
+        let locked = self.lock(key, cx);
+        let resets = locked.is_none()
+            && !WITHOUT_RESET.contains(&key)
             && (self.mixed(key, cx) || self.value(key, cx) != default);
         let reset = resets.then(|| {
             widgets::reset_button(SharedString::from(format!("{id}-reset")), theme)
@@ -591,10 +585,11 @@ impl SettingsView {
                 }))
         });
         let source = self.value_source(id, key, theme, cx);
-        (reset.is_some() || source.is_some()).then(|| {
+        let marks = (reset.is_some() || source.is_some()).then(|| {
             let marks = div().flex().gap(px(6.));
             marks.children(reset).children(source).into_any_element()
-        })
+        });
+        super::lock::Saved { marks, locked }
     }
 
     /// A row whose control is a switch on a boolean setting.
@@ -740,6 +735,20 @@ impl SettingsView {
             .on_click(cx.listener({
                 let menu_id = menu_id.clone();
                 move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
+            }))
+            .capture_key_down(cx.listener({
+                let menu_id = menu_id.clone();
+                move |this, event: &KeyDownEvent, _, cx| {
+                    let key = event.keystroke.key.as_str();
+                    // Before the trigger's own Enter and Space, which would open the list again.
+                    if this.open_menu.as_ref() == Some(&menu_id) {
+                        this.select_key(&event.keystroke, cx);
+                    } else if matches!(key, "down" | "up") && !event.keystroke.modifiers.modified()
+                    {
+                        this.toggle_menu(menu_id.clone(), cx);
+                        cx.stop_propagation();
+                    }
+                }
             }));
         let popup = open.then(|| {
             let highlighted = self
@@ -755,7 +764,7 @@ impl SettingsView {
                     let (on_pick, value) = (on_pick.clone(), choice.value.clone());
                     let pick: super::Action =
                         std::rc::Rc::new(move |this, cx| on_pick(this, value.clone(), cx));
-                    (index, pick)
+                    (index, pick, choice.label.to_string())
                 })
                 .collect();
             let rows: Vec<AnyElement> = options
@@ -803,7 +812,7 @@ impl SettingsView {
                                     .child(description),
                             )
                     } else {
-                        widgets::menu_item(
+                        widgets::select_item(
                             SharedString::from(format!("{id}-option-{index}")),
                             lead.or_else(|| {
                                 choice.icon.map(|name| {
@@ -838,10 +847,7 @@ impl SettingsView {
                 .id(SharedString::from(format!("{id}-popup")))
                 .min_w(px(width))
                 .p_1()
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.open_menu = None;
-                    cx.notify();
-                }))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                 .children(rows);
             // Above the trigger where there is no room below it.
             let trigger = gpui_kit::size(px(width), px(if tall { 32. } else { 28. }));
@@ -914,7 +920,7 @@ impl SettingsView {
             .w_full()
             .flex_1()
             .min_w_0()
-            .when(mono, |field| field.font_family(crate::assets::MONO_FONT))
+            .when(mono, |field| field.font_family(crate::prefs::mono_font()))
             .child(div().flex_1().min_w_0().child(input))
             .into_any_element()
     }

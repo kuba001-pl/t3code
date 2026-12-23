@@ -16,20 +16,22 @@ use gpui_kit::{
     StatefulInteractiveElement, StyleRefinement, Styled, Window, div, list, px,
 };
 use serde_json::Value;
-use t3_client::store::ThreadDetail;
-use t3_client::t3_protocol::common::ApprovalDecision;
 use t3_client::t3_protocol::shell::ProjectShell;
-use t3_client::t3_protocol::thread::{RuntimeRequestStatus, TurnItem, TurnItemBody};
+use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 
-use crate::assets::MONO_FONT;
 use crate::chat_header::ChatHeader;
 use crate::composer::Composer;
+use crate::find::{Painting, ThreadFind, Within};
+use crate::prefs::chat_width;
+use crate::prefs::mono_font;
+use crate::sent_message::Sender;
 use crate::session::rewind::Target;
 use crate::session::{Selection, Session, ThreadModel};
-use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, RADIUS_XL, TOPBAR_HEIGHT, Theme};
-use crate::timeline::{Row, answered_lines, entry_label, is_live};
+use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, TOPBAR_HEIGHT, Theme};
+use crate::timeline::{Row, is_live};
 use crate::ui::Tipped as _;
-use crate::ui::{ButtonKind, button, icon, theme};
+use crate::ui::{icon, theme};
+use crate::work_log::{self, row::Place};
 use crate::{ToggleRightPanel, ToggleSidebar, time};
 
 /// `text-sm leading-relaxed`.
@@ -64,6 +66,7 @@ pub struct ThreadView {
     /// The triage command was just copied.
     triage_copied: Rc<Cell<bool>>,
     minimap: Entity<crate::minimap::Minimap>,
+    pub find: Entity<ThreadFind>,
     view: gpui_kit::WeakEntity<Self>,
 }
 
@@ -136,6 +139,8 @@ impl ThreadView {
         .detach();
         let seen = SessionView::of(session.read(cx));
         let minimap = cx.new(|cx| crate::minimap::Minimap::new(model.clone(), cx));
+        let find = cx.new(|cx| ThreadFind::new(session.clone(), model.clone(), cx));
+        cx.observe(&find, |_, _, cx| cx.notify()).detach();
         Self {
             session,
             model,
@@ -147,6 +152,7 @@ impl ThreadView {
             hero_width: Rc::default(),
             triage_copied: Rc::default(),
             minimap,
+            find,
             view: cx.entity().downgrade(),
             terminal_open: false,
             terminal_available: false,
@@ -155,6 +161,20 @@ impl ThreadView {
             over_details_toggle: Rc::default(),
             seen,
         }
+    }
+
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.update(cx, |find, cx| find.open(window, cx));
+    }
+
+    pub fn find_at(
+        &mut self,
+        at: &crate::palette::FindAt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.find
+            .update(cx, |find, cx| find.open_at(at, window, cx));
     }
 
     fn guest_indicator(&self, cx: &App) -> Option<AnyElement> {
@@ -402,7 +422,7 @@ impl ThreadView {
                         }
                         button.child("or run").child(
                             div()
-                                .font_family(MONO_FONT)
+                                .font_family(mono_font())
                                 .text_xs()
                                 .child(crate::session::triage::CLI_COMMAND),
                         )
@@ -452,7 +472,7 @@ impl ThreadView {
             width if width > 0. => px(width),
             _ => viewport - sidebar,
         };
-        let lane = (column - GUTTER * 2.).min(CONTENT_MAX_WIDTH);
+        let lane = (column - GUTTER * 2.).min(chat_width());
         let heading_width = name.as_ref().map(|name| {
             f32::from(crate::ui::text_width(
                 &format!("What should we build in {name}?"),
@@ -583,9 +603,8 @@ impl ThreadView {
         let probe = gpui_kit::canvas(
             move |bounds, window, cx| {
                 let width = f32::from(bounds.size.width);
-                let lane = |column: f32| {
-                    (column - f32::from(GUTTER) * 2.).min(f32::from(CONTENT_MAX_WIDTH))
-                };
+                let lane =
+                    |column: f32| (column - f32::from(GUTTER) * 2.).min(f32::from(chat_width()));
                 let fits = |column: f32| heading_width.is_none_or(|w| w <= lane(column));
                 let before = measured.replace(width);
                 // A notify mid-draw is dropped; the next turn of the loop takes it.
@@ -750,6 +769,7 @@ impl ThreadView {
         let model_entity = self.model.clone();
         let session = self.session.clone();
         let tail = (self.insets.bottom - self.composer_height.get()).max(0.);
+        let painting = self.find.read(cx).painting();
         div()
             .relative()
             .flex()
@@ -757,8 +777,16 @@ impl ThreadView {
             .min_h_0()
             .w_full()
             .child(
-                list(model.list.clone(), move |ix, _window, cx| {
-                    render_row(ix, &model_entity, &session, tail, cx)
+                list(model.list.clone(), move |ix, window, cx| {
+                    render_row(
+                        ix,
+                        &model_entity,
+                        &session,
+                        painting.as_ref(),
+                        tail,
+                        window,
+                        cx,
+                    )
                 })
                 .size_full(),
             )
@@ -879,7 +907,11 @@ impl Render for ThreadView {
             .flex_col()
             .size_full()
             .bg(theme.background)
-            .text_color(theme.foreground);
+            .text_color(theme.foreground)
+            // A chat beside the thread finds in itself while the keyboard is in it.
+            .on_action(cx.listener(|this, _: &crate::FindInThread, window, cx| {
+                this.open_find(window, cx);
+            }));
         let top_bar = (self.header.as_ref()).map(|crumbs| self.top_bar(crumbs, cx));
         match (&session.selection, &model.detail) {
             (Selection::None, _) if session.shell.projects.is_empty() && !session.is_loading() => {
@@ -912,7 +944,26 @@ impl Render for ThreadView {
                     self.timeline(model, cx)
                 };
                 root.children(top_bar)
-                    .child(self.drop_target(self.canvas(body, cx), &theme))
+                    .child(self.drop_target(self.canvas(body, cx), &theme).when(
+                        self.find.read(cx).is_open(),
+                        |canvas| {
+                            canvas.child(
+                                div()
+                                    .absolute()
+                                    .top_3()
+                                    .right_3()
+                                    .left_3()
+                                    .flex()
+                                    .justify_end()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .max_w(px(crate::thread_details::WIDTH))
+                                            .child(self.find.clone()),
+                                    ),
+                            )
+                        },
+                    ))
                     .child(self.minimap.clone())
             }
             (Selection::Thread(_), None) => root.children(top_bar).child(
@@ -949,36 +1000,86 @@ pub fn content_lane(child: impl IntoElement) -> gpui_kit::Div {
         .w_full()
         .justify_center()
         .px(GUTTER)
-        .child(div().w_full().max_w(CONTENT_MAX_WIDTH).child(child))
+        .child(div().w_full().max_w(chat_width()).child(child))
 }
 
 fn render_row(
     ix: usize,
     model: &Entity<ThreadModel>,
     session: &Entity<Session>,
+    painting: Option<&Rc<Painting>>,
     // Room under the last row for a device floating over it.
     tail: f32,
+    window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let theme = theme(cx).clone();
     let model_entity = model.clone();
+    let text = message_text(ix, model.read(cx), session.read(cx)).map(|text| {
+        let id = text.id.clone();
+        text.view(id, painting, &theme, window, cx)
+    });
+    let place = Place {
+        row: ix,
+        model: model.clone(),
+        session: session.clone(),
+        theme: theme.clone(),
+    };
+    let drawn = model.read(cx).rows().get(ix).cloned();
+    let plan = drawn.as_ref().and_then(|row| {
+        let Row::Plan { item, open } = row else {
+            return None;
+        };
+        let item = model.read(cx).detail.as_ref()?.rows[*item].item.clone();
+        let card = crate::plan_card::render(&item, *open, painting, &place, window, cx);
+        Some(div().px_1().py_0p5().child(card).into_any_element())
+    });
+    let fold = drawn.as_ref().and_then(|row| {
+        let Row::Fold {
+            key,
+            label,
+            sent,
+            expanded,
+            ..
+        } = row
+        else {
+            return None;
+        };
+        Some(fold_row(key, label, sent, *expanded, &place, window, cx))
+    });
+    let work = drawn.and_then(|row| work_log::row::render(&row, &place, window, cx));
+    let now = {
+        let state = model.read(cx);
+        let detail = state.detail.as_ref();
+        detail
+            .filter(|_| ix + 1 == state.rows().len())
+            .map(|detail| {
+                let end = crate::thread_end::End {
+                    detail,
+                    model,
+                    session,
+                    theme: &theme,
+                };
+                (end.now(cx), end.queue(cx))
+            })
+    };
+    let (now, queued) = now.unzip();
+    let now = now
+        .map(|now| now.draw(&theme, window, cx))
+        .unwrap_or_default();
     let model = model.read(cx);
     let (Some(detail), Some(row)) = (&model.detail, model.rows().get(ix)) else {
         return div().into_any_element();
     };
-    let next_is_work = matches!(
-        model.rows().get(ix + 1),
-        Some(Row::Entry(_) | Row::Group { .. } | Row::Interrupted(_) | Row::Approval(_))
-    );
-    let root = &model.workspace_root;
     let (content, bottom): (AnyElement, gpui_kit::Pixels) = match row {
         Row::User(item) => {
             let message = &detail.rows[*item].item;
+            let place = crate::sent_message::place(detail, model.rows(), ix);
             let content = user_message(
                 message,
-                crate::session::rewind::turn_count(detail, *item),
+                text,
+                (crate::session::rewind::turn_count(detail, *item), place),
                 &model_entity,
-                &model.expanded,
                 session,
                 &theme,
                 cx,
@@ -988,16 +1089,20 @@ fn render_row(
                     .children(context_change(message, session, &theme, cx))
                     .child(content)
                     .into_any_element(),
-                px(16.),
+                px(if place.before { 4. } else { 16. }),
             )
         }
         Row::Assistant(item) => {
-            // Only a finished run's last reply carries the (hover) footer row.
+            // Only a finished run's last reply carries the (hover) footer row, unless work that
+            // follows it has the footer under it.
             let item_ref = &detail.rows[*item].item;
             let terminal = !is_live(item_ref, detail)
-                && matches!(model.rows().get(ix + 1), None | Some(Row::User(_)));
+                && !model.rows()[ix + 1..]
+                    .iter()
+                    .take_while(|row| !matches!(row, Row::User(_)))
+                    .any(|row| matches!(row, Row::Assistant(_) | Row::Meta(_)));
             (
-                assistant_message(item_ref, terminal, session, &theme, cx),
+                assistant_message(item_ref, text, terminal, session, &theme, cx),
                 px(if terminal { 16. } else { 8. }),
             )
         }
@@ -1031,162 +1136,45 @@ fn render_row(
                 px(6.),
             )
         }
-        Row::Thinking => (
-            work_line(
-                "brain",
-                "Thinking".into(),
-                None,
-                theme.muted_foreground,
-                &theme,
-            ),
-            px(8.),
+        Row::Fold { .. } => (fold.unwrap_or_else(|| div().into_any_element()), px(6.)),
+        Row::Event(item) => {
+            let divider = event_divider(&detail.rows[*item].item, session, &theme, cx);
+            (
+                divider.unwrap_or_else(div).into_any_element(),
+                px(
+                    if work_log::kind(&detail.rows[*item].item) == "compaction" {
+                        16.
+                    } else {
+                        8.
+                    },
+                ),
+            )
+        }
+        Row::Plan { .. } => (plan.unwrap_or_else(|| div().into_any_element()), px(16.)),
+        Row::Entry { .. }
+        | Row::Group { .. }
+        | Row::Live { .. }
+        | Row::Thinking { .. }
+        | Row::Subagents { .. } => (
+            work.unwrap_or_else(|| div().into_any_element()),
+            px(match (model.rows().get(ix + 1), row) {
+                (Some(next), _) if is_work_log(next) && is_work_log(row) => 0.,
+                (
+                    _,
+                    Row::Group { group, .. }
+                    | Row::Live { group, .. }
+                    | Row::Thinking {
+                        group: Some(group), ..
+                    },
+                ) if group.open => 4.,
+                _ => 8.,
+            }),
         ),
-        Row::Fold {
-            run_id,
-            label,
-            expanded,
-        } => {
-            let key = format!("fold:{run_id}");
-            // The settled turn fold sits on the same rule as the live "Working for" row.
-            (
-                div()
-                    .pt_1()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(theme.border.opacity(0.6))
-                    // The fold's button has `px-1`: its label sits on the text column.
-                    .child(div().px_1().child(toggle_line(
-                        SharedString::from(key.clone()),
-                        label.clone(),
-                        *expanded,
-                        &theme,
-                        move |cx| {
-                            model_entity.update(cx, |model, cx| model.toggle(key.clone(), cx));
-                        },
-                    )))
-                    .into_any_element(),
-                px(6.),
-            )
-        }
-        Row::Entry(item)
-            if let Some(divider) = event_divider(&detail.rows[*item].item, session, &theme, cx) =>
-        {
-            (divider.into_any_element(), px(8.))
-        }
-        Row::Entry(item) => {
-            let item = &detail.rows[*item].item;
-            let live = is_live(item, detail);
-            let (icon_name, label, extra) = entry_label(item, live, root);
-            let color = if item.body.type_name() == "reasoning" {
-                theme.secondary_label
-            } else {
-                theme.foreground.opacity(0.8)
-            };
-            (
-                work_line(icon_name, label, extra, color, &theme),
-                px(if next_is_work { 0. } else { 8. }),
-            )
-        }
-        Row::Group {
-            key,
-            entries,
-            summary,
-            expanded,
-        } => {
-            let key = key.clone();
-            let mut column = div().flex().flex_col().child(toggle_line(
-                SharedString::from(key.clone()),
-                summary.clone(),
-                *expanded,
-                &theme,
-                move |cx| model_entity.update(cx, |model, cx| model.toggle(key.clone(), cx)),
-            ));
-            if *expanded {
-                let mut inner = div().flex().flex_col().pl_4();
-                for entry in entries {
-                    let item = &detail.rows[*entry].item;
-                    let (icon_name, label, extra) = entry_label(item, is_live(item, detail), root);
-                    inner = inner.child(work_line(
-                        icon_name,
-                        label,
-                        extra,
-                        theme.secondary_label,
-                        &theme,
-                    ));
-                }
-                column = column.child(inner);
-            }
-            (
-                column.into_any_element(),
-                px(if next_is_work { 0. } else { 8. }),
-            )
-        }
         Row::Approval(item) => (
-            approval_card(&detail.rows[*item].item, detail, session, &theme, cx),
+            crate::approval::Card::of(&detail.rows[*item].item, detail, session)
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             px(16.),
         ),
-        Row::Answered(item) => {
-            let mut column = div().flex().flex_col();
-            for (question, answer) in answered_lines(&detail.rows[*item].item) {
-                column = column.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .min_h(px(24.))
-                        .py(px(2.))
-                        .px(px(2.))
-                        .text_sm()
-                        .line_height(BODY_LINE)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .w(px(24.))
-                                .justify_center()
-                                .child(icon("message-circle", px(16.), theme.icon_muted)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(theme.secondary_label)
-                                        .child(question),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(theme.foreground.opacity(0.9))
-                                        .child(answer),
-                                ),
-                        ),
-                );
-            }
-            (
-                column.into_any_element(),
-                px(if next_is_work { 0. } else { 8. }),
-            )
-        }
-        Row::Summarized { entry, summary } => {
-            let item = &detail.rows[*entry].item;
-            let (icon_name, _, _) = entry_label(item, false, root);
-            (
-                work_line(
-                    icon_name,
-                    summary.clone(),
-                    None,
-                    theme.foreground.opacity(0.8),
-                    &theme,
-                ),
-                px(if next_is_work { 0. } else { 8. }),
-            )
-        }
         Row::Meta(item) => (
             crate::message_footer::assistant(&detail.rows[*item].item, session, &theme, cx)
                 .mx_1()
@@ -1227,6 +1215,12 @@ fn render_row(
     } else {
         (None, None)
     };
+    let after = After {
+        now,
+        status,
+        waiting,
+        queued: queued.flatten(),
+    };
     let end = if last { px(24. + tail) } else { px(0.) };
     let origin = (ix == 0)
         .then(|| origin_divider(&detail.thread, session, &theme, cx))
@@ -1235,15 +1229,43 @@ fn render_row(
         Some(origin) => content_lane(div().pt_2().child(origin).child(content)),
         None => content_lane(content).when(ix == 0, |lane| lane.pt(px(24.))),
     };
-    if status.is_none() && waiting.is_none() {
-        return lane.pb(bottom + end).into_any_element();
-    }
     div()
         .child(lane.pb(bottom))
-        .children(status)
-        .children(waiting)
+        .child(after.draw())
         .pb(end)
         .into_any_element()
+}
+
+/// `timelineFooter`: what the thread is doing now, its status, a guest's messages waiting for an
+/// answer, then the queued ones.
+#[derive(Default)]
+struct After {
+    now: Vec<AnyElement>,
+    status: Option<gpui_kit::Div>,
+    waiting: Option<AnyElement>,
+    queued: Option<AnyElement>,
+}
+
+impl After {
+    fn draw(self) -> gpui_kit::Div {
+        div()
+            .children(self.now)
+            .children(self.status)
+            .children(self.waiting)
+            .children(self.queued)
+    }
+}
+
+/// `timelineRowIsWorkLog`: rows without space between them.
+fn is_work_log(row: &Row) -> bool {
+    matches!(
+        row,
+        Row::Entry { .. }
+            | Row::Group { .. }
+            | Row::Live { .. }
+            | Row::Thinking { .. }
+            | Row::Approval(_)
+    )
 }
 
 /// What opening a thread's origin does.
@@ -1421,6 +1443,9 @@ fn event_divider(
         );
         return Some(system_divider(pill, theme));
     }
+    if item.body.type_name() == "compaction" {
+        return Some(compaction_divider(item, theme));
+    }
     if item.body.type_name() != "handoff" {
         return None;
     }
@@ -1492,6 +1517,137 @@ fn event_divider(
     let pill = divider_pill(id, Some("arrow-right-left"), label, None, theme).child(detail);
     let failed = item.base.status == t3_client::t3_protocol::thread::ItemStatus::Failed;
     Some(system_divider(pill, theme).when(failed, |row| row.text_color(theme.destructive)))
+}
+
+/// `isThreadMoveMessage`: the message a move started the thread with.
+fn starts_moved(message_id: &str) -> bool {
+    let import = message_id
+        .strip_prefix("thread:import:")
+        .and_then(|rest| rest.strip_suffix(":continue"));
+    import.is_some_and(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// `ThreadMovedRow`: where a thread from another machine picks up.
+fn moved_divider(
+    item: &TurnItem,
+    from: Option<&str>,
+    session: &Session,
+    theme: &Theme,
+) -> gpui_kit::Div {
+    let to = session.machine_of_thread(&item.base.thread_id);
+    let from = from.and_then(|id| session.machine_by_id(id));
+    let arrives = from.is_none_or(|from| from.key != to.key);
+    let endpoint = |machine: &crate::session::Machine| {
+        div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap(px(6.))
+            .child(icon(machine.icon(), px(12.), theme.muted_foreground))
+            .child(
+                div()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(machine.environment_label().to_owned()),
+            )
+    };
+    let label = if from.is_some() && !arrives {
+        "Thread moved from"
+    } else {
+        "Thread moved"
+    };
+    let detail = div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(px(6.))
+        .opacity(0.7)
+        .child(from.map_or_else(|| div().child("from another machine"), endpoint))
+        .when(arrives, |line| {
+            line.child(icon("arrow-right", px(12.), theme.muted_foreground))
+                .child(endpoint(to))
+        });
+    let id = SharedString::from(format!("moved-{}", item.base.id));
+    let pill = divider_pill(id.into(), Some("monitor-up"), label.into(), None, theme);
+    system_divider(pill.child(detail), theme)
+}
+
+/// `ContextCompactionTimelineRow`: "Context compacted 120k → 20k tokens" in the middle of a rule.
+fn compaction_divider(item: &TurnItem, theme: &Theme) -> gpui_kit::Div {
+    use t3_client::t3_protocol::thread::ItemStatus;
+
+    let fields = work_log::fields(item);
+    let failed = item.base.status == ItemStatus::Failed;
+    let count = |name: &str| {
+        let count = fields.get(name).and_then(Value::as_f64)?;
+        Some(crate::usage::format_tokens(count))
+    };
+    let label = match item.base.status {
+        ItemStatus::Failed => "Context compaction failed",
+        ItemStatus::Cancelled | ItemStatus::Interrupted => "Context compaction stopped",
+        ItemStatus::Pending | ItemStatus::Running | ItemStatus::Waiting => "Compacting context",
+        ItemStatus::Completed | ItemStatus::Idle => "Context compacted",
+    };
+    let counts = (item.base.status != ItemStatus::Running)
+        .then(|| count("beforeTokenCount").zip(count("afterTokenCount")))
+        .flatten();
+    let ink = if failed {
+        theme.destructive
+    } else {
+        theme.muted_foreground
+    };
+    let line = if failed {
+        theme.destructive.opacity(0.3)
+    } else {
+        theme.border.opacity(0.7)
+    };
+    let rule = || div().flex_1().h(px(1.)).bg(line);
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_3()
+        .py_1()
+        .text_xs()
+        .line_height(px(16.))
+        .text_color(ink)
+        .child(rule())
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .child(icon(
+                    if failed { "circle-alert" } else { "minimize-2" },
+                    px(12.),
+                    ink,
+                ))
+                .child(div().flex_none().child(match &counts {
+                    Some((before, _)) if !failed => format!("Context compacted {before}"),
+                    _ => label.to_owned(),
+                }))
+                .when_some(counts.filter(|_| !failed), |line, (_, after)| {
+                    line.child(icon("arrow-right", px(12.), ink))
+                        .child(format!("{after} tokens"))
+                })
+                .children(
+                    work_log::text(item, "summary")
+                        .filter(|_| failed)
+                        .map(|reason| {
+                            div()
+                                .min_w_0()
+                                .opacity(0.8)
+                                .child(format!("\u{b7} {reason}"))
+                        }),
+                ),
+        )
+        .child(rule())
 }
 
 /// Above a user message: that it started a fresh session (`FreshSessionRow`), or changed the
@@ -1583,12 +1739,88 @@ fn status_line(
     ))
 }
 
+/// What a message row draws as markdown.
+struct MessageText {
+    id: SharedString,
+    entry: String,
+    markdown: SharedString,
+    sent: bool,
+}
+
+/// The stored text names the guest for the agent; people see the guest's own words.
+fn sent_text<'a>(text: &'a str, extra: &'a t3_client::t3_protocol::serde_util::Extra) -> &'a str {
+    let guest = extra
+        .get("context")
+        .and_then(|context| context.get("guest"));
+    let text = guest
+        .and_then(|guest| guest["text"].as_str())
+        .unwrap_or(text);
+    if text == crate::attachments::BOOTSTRAP_PROMPT {
+        ""
+    } else {
+        text
+    }
+}
+
+fn message_text(ix: usize, model: &ThreadModel, session: &Session) -> Option<MessageText> {
+    let detail = model.detail.as_ref()?;
+    let (Row::User(item) | Row::Assistant(item)) = model.rows().get(ix)? else {
+        return None;
+    };
+    let item = &detail.rows[*item].item;
+    let entry = crate::find::entry_id(item).to_owned();
+    match &item.body {
+        TurnItemBody::UserMessage { text, extra, .. } => {
+            let text = sent_text(text, extra);
+            let reply = crate::reply::split(text, extra.get("context"));
+            let text = reply.as_ref().map_or(text, |(_, rest)| rest.as_str());
+            (!text.is_empty() && text != crate::attachments::BOOTSTRAP_PROMPT).then(|| {
+                MessageText {
+                    id: format!("user-{}", item.base.id).into(),
+                    entry,
+                    markdown: crate::chips::message_markdown(text, session).into(),
+                    sent: true,
+                }
+            })
+        }
+        TurnItemBody::AssistantMessage { text, .. } => Some(MessageText {
+            id: item.base.id.clone().into(),
+            entry,
+            markdown: text.clone().into(),
+            sent: false,
+        }),
+        _ => None,
+    }
+}
+
+impl MessageText {
+    fn view(
+        self,
+        id: SharedString,
+        painting: Option<&Rc<Painting>>,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Within {
+        let (state, message) =
+            crate::find::message_text(&id, &self.markdown, &self.entry, 0, painting, window, cx);
+        let view = dress(gpui_kit::base::TextView::new(&state), &self.markdown, theme);
+        let view = if self.sent {
+            view.markdown_extensions(crate::code_block::message_extensions())
+        } else {
+            view.markdown_extensions(crate::code_block::extensions())
+                .table_actions(crate::table_copy::actions)
+        };
+        Within::new(message, view)
+    }
+}
+
 fn user_message(
     item: &TurnItem,
-    // The turn "Edit from here" goes back to.
-    rewind: Option<u64>,
+    markdown: Option<Within>,
+    // The turn "Edit from here" goes back to, and how the prompt joins its neighbours.
+    (rewind, place): (Option<u64>, crate::sent_message::Place),
     model: &Entity<ThreadModel>,
-    expanded: &HashSet<String>,
     session: &Entity<Session>,
     theme: &Theme,
     cx: &App,
@@ -1597,24 +1829,24 @@ fn user_message(
         text,
         attachments,
         extra,
+        message_id,
         ..
     } = &item.body
     else {
         return div().into_any_element();
     };
-    // The stored text names the guest for the agent; people see the guest's own words.
+    if let Some(sender) = extra
+        .get("linkedSender")
+        .filter(|_| starts_moved(message_id))
+    {
+        let from = sender["environmentId"].as_str();
+        return moved_divider(item, from, session.read(cx), theme).into_any_element();
+    }
     let guest = extra
         .get("context")
         .and_then(|context| context.get("guest"))
         .filter(|guest| guest.is_object());
-    let text = guest
-        .and_then(|guest| guest["text"].as_str())
-        .unwrap_or(text);
-    let text = if text == crate::attachments::BOOTSTRAP_PROMPT {
-        ""
-    } else {
-        text
-    };
+    let text = sent_text(text, extra);
     let reply = crate::reply::split(text, extra.get("context"));
     let sent = text;
     let (record, text) = match &reply {
@@ -1627,20 +1859,56 @@ fn user_message(
         item: item.base.id.clone(),
         turn_count,
     });
+    let marker = crate::sent_message::steer_marker(item, place, theme);
+    let from = crate::sent_message::sender(item);
+    if matches!(from, Sender::Agent | Sender::Automation) {
+        let (bubble, open, opens) =
+            crate::sent_message::folded(item, sent, markdown, model, session, theme, cx);
+        let footer = crate::message_footer::user(item, sent, rewind, session, theme, cx);
+        return div()
+            .group(crate::message_footer::GROUP)
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap_1()
+            .children(marker)
+            .child(bubble)
+            .when(open, |column| {
+                column.child(crate::message_footer::led_by(opens, footer))
+            })
+            .into_any_element();
+    }
     let attached = crate::sent_attachments::SentAttachments::new(attachments);
     let inside = guest.is_some();
     let above = !inside && (attached.has_media() || attached.has_files());
     let bubble = !above || record.is_some() || !attached.stand_alone(text, extra.get("context"));
-    let files_open = expanded.contains(&crate::sent_attachments::fold_key(&item.base.id));
+    let footer = crate::message_footer::user(item, sent, rewind, session, theme, cx);
+    let surface = if inside {
+        crate::guest_share::surface(theme)
+    } else {
+        theme.message_surface
+    };
+    // Between prompts there is no line for it: it stands to the left of the bubble.
+    let (beside, under) = if place.before && bubble {
+        (Some(footer), None)
+    } else {
+        (None, Some(footer))
+    };
+    let fold = crate::sent_attachments::fold_key(&item.base.id);
+    let files_open = model.read(cx).expanded.contains(&fold);
     div()
         .group(crate::message_footer::GROUP)
         .flex()
         .flex_col()
         .items_end()
         .gap_1()
+        .when(from == Sender::App, |column| {
+            column.child(crate::sent_message::app_line(theme))
+        })
         .children(guest.map(|guest| {
             crate::guest_share::message_name(guest["name"].as_str().unwrap_or("Guest"), theme)
         }))
+        .children(marker)
         .when(above && attached.has_media(), |column| {
             column.child(
                 div()
@@ -1660,14 +1928,21 @@ fn user_message(
         .when(bubble, |column| {
             column.child(
                 div()
+                    .relative()
+                    .children(beside.map(|footer| {
+                        div()
+                            .absolute()
+                            .right(gpui_kit::relative(1.))
+                            .top(gpui_kit::relative(0.5))
+                            .mt(px(-12.))
+                            .mr_2()
+                            .child(footer.flex_none())
+                    }))
                     .max_w(gpui_kit::relative(0.8))
                     .rounded(RADIUS_2XL)
-                    .when(above, |bubble| bubble.rounded_tr(px(6.)))
-                    .bg(if inside {
-                        crate::guest_share::surface(theme)
-                    } else {
-                        theme.message_surface
-                    })
+                    .when(above || place.after, |bubble| bubble.rounded_tr(px(6.)))
+                    .when(place.before, |bubble| bubble.rounded_br(px(6.)))
+                    .bg(surface)
                     .p_3()
                     .text_sm()
                     .line_height(BODY_LINE)
@@ -1682,21 +1957,13 @@ fn user_message(
                             theme,
                         )
                     }))
-                    .when(!text.is_empty(), |bubble| {
-                        bubble.child(
-                            chat_markdown(
-                                ElementId::Name(format!("user-{}", item.base.id).into()),
-                                crate::chips::message_markdown(text, session.read(cx)),
-                                theme,
-                            )
-                            .markdown_extensions(crate::code_block::message_extensions()),
-                        )
-                    }),
+                    .children(markdown.map(|markdown| {
+                        let surface = theme.background.blend(surface);
+                        crate::sent_message::body(item, text, markdown, surface, model, theme, cx)
+                    })),
             )
         })
-        .child(crate::message_footer::user(
-            item, sent, rewind, session, theme, cx,
-        ))
+        .children(under)
         .into_any_element()
 }
 
@@ -1737,9 +2004,20 @@ pub fn chat_markdown(
     theme: &Theme,
 ) -> gpui_kit::base::TextView {
     let text = text.into();
-    let first_heading = starts_with_heading(&text);
-    gpui_kit::base::TextView::markdown(id, text)
-        .style(chat_markdown_style(theme))
+    dress(
+        gpui_kit::base::TextView::markdown(id, text.clone()),
+        &text,
+        theme,
+    )
+}
+
+pub fn dress(
+    view: gpui_kit::base::TextView,
+    text: &str,
+    theme: &Theme,
+) -> gpui_kit::base::TextView {
+    let first_heading = starts_with_heading(text);
+    view.style(chat_markdown_style(theme))
         .inline_code_style(inline_code_style(theme))
         .blockquote_style(blockquote_style(theme))
         .when(first_heading, |view| view.mt(px(-HEADING_TOP)))
@@ -1785,7 +2063,7 @@ pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
         .py(px(12.8))
         .text_size(px(13.))
         .line_height(px(17.875))
-        .font_family(MONO_FONT);
+        .font_family(mono_font());
     let heading_color = theme.foreground;
     let muted = theme.muted_foreground;
     gpui_kit::base::TextViewStyle::default()
@@ -1836,19 +2114,17 @@ pub fn inline_code_style(theme: &Theme) -> StyleRefinement {
         .px(px(4.165))
         .py(px(1.19))
         .text_size(px(11.9))
-        .font_family(MONO_FONT)
+        .font_family(mono_font())
 }
 
 fn assistant_message(
     item: &TurnItem,
+    markdown: Option<Within>,
     terminal: bool,
     session: &Entity<Session>,
     theme: &Theme,
     cx: &App,
 ) -> AnyElement {
-    let TurnItemBody::AssistantMessage { text, .. } = &item.body else {
-        return div().into_any_element();
-    };
     div()
         .group(crate::message_footer::GROUP)
         .px_1()
@@ -1856,15 +2132,7 @@ fn assistant_message(
         .text_sm()
         .line_height(BODY_LINE)
         .text_color(theme.foreground.opacity(0.9))
-        .child(
-            chat_markdown(
-                ElementId::Name(item.base.id.clone().into()),
-                text.clone(),
-                theme,
-            )
-            .markdown_extensions(crate::code_block::extensions())
-            .table_actions(crate::table_copy::actions),
-        )
+        .children(markdown)
         .when(terminal, |message| {
             message.child(
                 crate::message_footer::assistant(item, session, theme, cx)
@@ -1919,176 +2187,65 @@ fn work_line(
         .into_any_element()
 }
 
-/// A fold or group header: muted label and a chevron, toggles on click.
-fn toggle_line(
-    id: SharedString,
-    label: String,
-    expanded: bool,
-    theme: &Theme,
-    on_toggle: impl Fn(&mut App) + 'static,
+/// `TurnFoldTimelineRow`: a settled turn's work, on the same rule as the live "Working for" row.
+fn fold_row(
+    key: &str,
+    label: &str,
+    sent: &str,
+    is_open: bool,
+    place: &Place,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
-    div()
+    let theme = &place.theme;
+    let id = SharedString::from(key.to_owned());
+    let (is_hovered, hover) = work_log::row::hovered(&id, window, cx);
+    let button = SharedString::from(format!("{key}/button"));
+    let group = button.clone();
+    let foreground = theme.foreground;
+    let ring = work_log::row::ring(theme);
+    let (model, key) = (place.model.clone(), key.to_owned());
+    let chevron = if is_open {
+        "chevron-down"
+    } else {
+        "chevron-right"
+    };
+    let line = div()
         .id(id)
         .flex()
         .items_center()
-        .gap_1()
-        // `text-sm leading-relaxed`.
-        .h(BODY_LINE)
-        .text_sm()
-        .line_height(BODY_LINE)
-        .text_color(theme.muted_foreground)
-        .cursor_pointer()
-        .child(label)
-        .child(icon(
-            if expanded {
-                "chevron-down"
-            } else {
-                "chevron-right"
-            },
-            px(14.),
-            theme.muted_foreground,
-        ))
-        .on_click(move |_, _, cx| on_toggle(cx))
-        .into_any_element()
-}
-
-fn approval_title(kind: &str) -> &'static str {
-    match kind {
-        "command" => "Command approval",
-        "file-change" => "File change approval",
-        "file-read" => "File read approval",
-        "mcp-elicitation" => "App access approval",
-        _ => "App permission approval",
-    }
-}
-
-/// `chat/TimelinePendingApprovalRow.tsx`.
-fn approval_card(
-    item: &TurnItem,
-    detail: &ThreadDetail,
-    session: &Entity<Session>,
-    theme: &Theme,
-    cx: &App,
-) -> AnyElement {
-    let TurnItemBody::ApprovalRequest {
-        request_id,
-        request_kind,
-        extra,
-    } = &item.body
-    else {
-        return div().into_any_element();
-    };
-    let pending = detail
-        .runtime_request(request_id)
-        .is_some_and(|request| request.status == RuntimeRequestStatus::Pending);
-    // One click sends one response: the buttons go inert once it is on its way.
-    let responding = session.read(cx).responding.contains(request_id);
-    let subject = extra
-        .get("command")
-        .or_else(|| extra.get("prompt"))
-        .or_else(|| extra.get("reason"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| item.base.title.clone());
-    let mono = matches!(
-        request_kind.as_str(),
-        "command" | "file-change" | "file-read"
-    );
-    let respond = |decision: ApprovalDecision| {
-        let session = session.clone();
-        let id = request_id.clone();
-        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
-            session.update(cx, |session, cx| {
-                session.respond_approval(id.clone(), decision, cx);
-            });
-        }
-    };
-    let outline_hover = theme.accent;
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .my(px(6.))
-        .rounded(RADIUS_XL)
-        .border_1()
+        .pt_1()
+        .pb_2()
+        .pr(px(2.))
+        .border_b_1()
         .border_color(theme.border.opacity(0.6))
-        .bg(theme.card)
-        .p_3()
-        .text_xs()
         .child(
             div()
+                .id(ElementId::from(button))
+                .group(group.clone())
                 .flex()
                 .items_center()
-                .gap_2()
-                .child(icon("shield", px(16.), theme.warning))
+                .gap_1()
+                .px_1()
+                .h(BODY_LINE)
+                .rounded(px(6.))
+                .text_sm()
+                .line_height(BODY_LINE)
+                .text_color(theme.muted_foreground)
+                .cursor_pointer()
+                .hover(move |style| style.text_color(foreground))
+                .tab_index(0)
+                .focus_visible(move |style| style.shadow(vec![ring]))
+                .child(label.to_owned())
                 .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .child(approval_title(request_kind)),
-                ),
+                    icon(chevron, px(14.), theme.muted_foreground)
+                        .group_hover(group, move |style| style.text_color(foreground)),
+                )
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| model.toggle(key.clone(), cx));
+                }),
         )
-        .children(subject.map(|subject| {
-            div()
-                .rounded(RADIUS)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.background)
-                .px(px(10.))
-                .py_2()
-                .text_color(theme.foreground)
-                .when(mono, |text| text.font_family(MONO_FONT))
-                .child(subject)
-        }))
-        .when(pending, |card| {
-            card.child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        button(
-                            SharedString::from(format!("decline-{request_id}")),
-                            "Decline",
-                            ButtonKind::Outline,
-                            theme,
-                        )
-                        .when_else(
-                            responding,
-                            |button| button.opacity(0.64),
-                            |button| button.on_click(respond(ApprovalDecision::Decline)),
-                        ),
-                    )
-                    .child(
-                        button(
-                            SharedString::from(format!("approve-{request_id}")),
-                            "Approve",
-                            ButtonKind::Primary,
-                            theme,
-                        )
-                        .when_else(
-                            responding,
-                            |button| button.opacity(0.64),
-                            |button| button.on_click(respond(ApprovalDecision::Accept)),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("approval-more-{request_id}")))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(28.))
-                            .rounded(RADIUS)
-                            .border_1()
-                            .border_color(theme.input)
-                            .bg(crate::settings::widgets::outline_bg(theme))
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(outline_hover))
-                            .child(icon("ellipsis", px(16.), theme.muted_foreground)),
-                    ),
-            )
-        })
-        .into_any_element()
+        .child(div().flex_1())
+        .children(is_hovered.then(|| work_log::row::timestamp(sent, theme)));
+    work_log::row::track(line, hover).into_any_element()
 }

@@ -118,8 +118,6 @@ pub fn is_mobile(window: &gpui_kit::Window) -> bool {
 }
 /// `--workspace-topbar-height`.
 pub const TOPBAR_HEIGHT: Pixels = px(52.);
-/// `--chat-content-max-width` (46rem).
-pub const CONTENT_MAX_WIDTH: Pixels = px(736.);
 /// `--control-radius` and `--radius` (0.5rem).
 pub const RADIUS: Pixels = px(8.);
 /// `rounded-xl`: cards.
@@ -296,8 +294,8 @@ impl Theme {
         ComponentTheme::update(cx, move |theme| {
             // The web app's rem: Tailwind's text-sm is 0.875rem = 14px.
             theme.font_size = px(16.);
-            theme.font_family = crate::assets::UI_FONT.into();
-            theme.mono_font_family = crate::assets::MONO_FONT.into();
+            theme.font_family = crate::prefs::ui_font();
+            theme.mono_font_family = crate::prefs::mono_font();
             theme.radius = RADIUS;
             theme.radius_lg = RADIUS_XL;
             theme.shadow = tokens.shadow;

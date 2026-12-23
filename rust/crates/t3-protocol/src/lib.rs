@@ -6,12 +6,16 @@
 pub mod commands;
 pub mod common;
 pub mod config;
+mod error_text;
 pub mod errors;
 pub mod frame_parts;
 pub mod http;
+pub mod plan;
 pub mod rpc;
 pub mod serde_util;
 pub mod shell;
+pub mod terminal_output;
+mod terminal_output_width;
 pub mod thread;
 pub mod utf16;
 

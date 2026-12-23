@@ -9,7 +9,7 @@ use gpui_kit::{App, AssetSource, Result, SharedString};
 
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 
-const INTER: [&[u8]; 5] = [
+pub static INTER: [&[u8]; 5] = [
     include_bytes!("../assets/fonts/Inter-Regular.ttf"),
     include_bytes!("../assets/fonts/Inter-Medium.ttf"),
     // A preview file tab's title (`italic`, medium).
@@ -41,7 +41,8 @@ pub fn load_fonts(cx: &mut App) {
 fn lighter(path: &str, svg: &[u8]) -> Option<Vec<u8>> {
     const STROKE: &str = "stroke-width=\"2\"";
     let svg = std::str::from_utf8(svg).ok()?;
-    (path.starts_with("icons/") && svg.contains(STROKE))
+    let lucide = path.starts_with("icons/") && !path.starts_with("icons/pierre-");
+    (lucide && svg.contains(STROKE))
         .then(|| svg.replace(STROKE, "stroke-width=\"1.75\"").into_bytes())
 }
 

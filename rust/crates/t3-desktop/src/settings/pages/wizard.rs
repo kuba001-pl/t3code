@@ -51,9 +51,10 @@ pub fn overlay(
         "theme-remove" => super::theme_collection::remove_dialog(view, theme, cx),
         other => super::dialogs::render(other, view, theme, window, cx)?,
     };
+    let root = div().id("settings-dialog");
+    let id = SharedString::from(format!("settings-dialog:{kind}"));
     Some(
-        div()
-            .id("settings-dialog")
+        crate::dialog::hold_focus(root, id, window, cx)
             .absolute()
             .inset_0()
             .flex()
@@ -67,8 +68,7 @@ pub fn overlay(
             // popup's handler: Esc closes an open menu, else the dialog alone.
             .capture_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                    if this.select_key(&event.keystroke.key, cx) || event.keystroke.key != "escape"
-                    {
+                    if this.select_key(&event.keystroke, cx) || event.keystroke.key != "escape" {
                         return;
                     }
                     cx.stop_propagation();

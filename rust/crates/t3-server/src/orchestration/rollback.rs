@@ -1,10 +1,6 @@
 //! `CheckpointRollbackService.execute` for an accepted `checkpoint.rollback`: the provider
-//! conversation moves back to the checkpoint, the thread's folder is restored to its snapshot when
-//! asked, and the later runs are marked rolled back.
-//!
-//! Not ported: recreating a removed managed worktree before the restore, task folders and their
-//! repository scopes, and the stopped-subagent exemption of `isCheckpointRestoreIsolated` (a
-//! subagent that shared the worktree still blocks a file restore here).
+//! conversation moves back to the checkpoint, the thread's folder and its repositories are restored
+//! to their snapshots when asked, and the later runs are marked rolled back.
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
@@ -35,13 +31,118 @@ pub struct Prepared {
     intermediate_baseline: bool,
     /// The provider never started a native conversation, so there is nothing to rewind.
     provider_never_started: bool,
-    /// The folder snapshot a file rewind restores.
+    /// Whether the thread's files go back too, not only its conversation.
+    pub restore_files: bool,
+    /// The snapshot of the thread's own folder a file rewind restores; none for a task folder whose
+    /// project folder is a folder of links.
     pub restore: Option<super::checkpoints::RestoreTarget>,
     /// The rewound scope, whose later checkpoints' refs are deleted after the rewind commits.
     pub scope: super::checkpoints::Scope,
+    pub root_scope: Value,
+    pub reach: super::checkpoints::Reach,
+    pub branch: Option<String>,
+    /// Started through a link below full access, which never runs a project's own commands.
+    pub fenced: bool,
+    pub in_task_folder: bool,
+    /// The checkpoints recorded for the thread's repositories.
+    repository_checkpoints: Vec<Value>,
+    /// Labels of repositories a discarded run changed that have no snapshot to go back to.
+    unrestored: Vec<String>,
+}
+
+/// `repositoryRewindCheckpoint`: the checkpoint a file rewind to run `target` restores a repository
+/// to. Its records are sparse: the first snapshot at or after the target is the target's own, or
+/// the baseline taken before the first later run that changed the repository.
+pub fn repository_rewind_checkpoint<'a>(
+    checkpoints: &'a [Value],
+    scope_id: &str,
+    target: i64,
+) -> Option<&'a Value> {
+    let ordinal = |checkpoint: &Value| {
+        checkpoint["ordinalWithinScope"]
+            .as_i64()
+            .unwrap_or_default()
+    };
+    let own = || {
+        checkpoints
+            .iter()
+            .filter(|checkpoint| str_field(checkpoint, "scopeId") == Some(scope_id))
+    };
+    let first = own()
+        .filter(|checkpoint| checkpoint["status"] == "ready" && ordinal(checkpoint) >= target)
+        .min_by_key(|checkpoint| ordinal(checkpoint))?;
+    // A later run's own checkpoint holds that run's changes, not the state before them.
+    if ordinal(first) != target && !first["runId"].is_null() {
+        return None;
+    }
+    // A run whose snapshot failed in between may have changed the repository unrecorded.
+    let unrecorded = own().any(|checkpoint| {
+        !checkpoint["runId"].is_null()
+            && (checkpoint["status"] == "error" || checkpoint["status"] == "missing")
+            && ordinal(checkpoint) > target
+            && ordinal(checkpoint) < ordinal(first)
+    });
+    (!unrecorded).then_some(first)
+}
+
+/// A thread's checkpoints of tracked repositories.
+pub fn repository_checkpoints(
+    connection: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<Vec<Value>> {
+    payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_checkpoints
+         WHERE thread_id = ?1 AND scope_id IN (
+           SELECT scope_id FROM orchestration_v2_projection_checkpoint_scopes
+           WHERE thread_id = ?1 AND json_extract(payload_json, '$.repositoryPath') IS NOT NULL)
+         ORDER BY scope_id ASC, ordinal_within_scope ASC",
+        [thread_id],
+    )
 }
 
 impl Prepared {
+    /// Which of the thread's repositories go back, given their scopes; the ones a discarded run
+    /// changed without a snapshot of how they were stay as they are and are reported.
+    pub fn restore_repositories(
+        &mut self,
+        scopes: &[Value],
+    ) -> Vec<super::checkpoints::RestoreTarget> {
+        let mut targets = Vec::new();
+        for scope in scopes {
+            let record = super::checkpoints::Scope::from_payload(scope);
+            if let Some(checkpoint) = repository_rewind_checkpoint(
+                &self.repository_checkpoints,
+                &record.id,
+                self.target_ordinal,
+            ) {
+                targets.push(restore_target(record, checkpoint));
+            } else if self.repository_checkpoints.iter().any(|checkpoint| {
+                str_field(checkpoint, "scopeId") == Some(&record.id)
+                    && checkpoint["ordinalWithinScope"].as_i64() > Some(self.target_ordinal)
+                    && (checkpoint["status"] == "ready" || !checkpoint["runId"].is_null())
+            }) {
+                eprintln!(
+                    "Edit from here cannot restore a repository without a snapshot (thread {}): {}",
+                    self.thread_id, record.cwd
+                );
+                self.unrestored.push(str_field(scope, "label").map_or_else(
+                    || crate::workspace::paths::basename(&record.cwd),
+                    str::to_owned,
+                ));
+            }
+        }
+        targets
+    }
+
+    /// The runs the rewind discards, by ordinal.
+    pub fn discarded_ordinals(&self) -> Vec<i64> {
+        self.runs_to_rollback
+            .iter()
+            .filter_map(|run| run["ordinal"].as_i64())
+            .collect()
+    }
+
     /// The refs of the rewound scope's discarded checkpoints.
     pub fn stale_refs(&self) -> Vec<String> {
         self.stale_checkpoints
@@ -49,6 +150,22 @@ impl Prepared {
             .filter(|checkpoint| str_field(checkpoint, "scopeId") == Some(self.scope.id.as_str()))
             .filter_map(|checkpoint| str_field(checkpoint, "ref").map(str::to_owned))
             .collect()
+    }
+}
+
+fn restore_target(
+    scope: super::checkpoints::Scope,
+    checkpoint: &Value,
+) -> super::checkpoints::RestoreTarget {
+    super::checkpoints::RestoreTarget {
+        scope,
+        checkpoint_ref: str_field(checkpoint, "ref").unwrap_or_default().to_owned(),
+        status: str_field(checkpoint, "status")
+            .unwrap_or_default()
+            .to_owned(),
+        ordinal: checkpoint["ordinalWithinScope"]
+            .as_i64()
+            .unwrap_or_default(),
     }
 }
 
@@ -122,11 +239,13 @@ pub fn rewind_handoff(
 }
 
 /// `isCheckpointRestoreIsolated`: a file restore resets the whole checkout, so it needs a worktree
-/// no other thread, side chat or live provider session works in.
+/// no other thread, side chat or live provider session works in. A file restore in a task folder
+/// reaches its repository worktrees too.
 pub fn is_restore_isolated(
     connection: &Connection,
     thread: &Value,
     scope_cwd: &str,
+    task_folder: Option<&Value>,
 ) -> rusqlite::Result<bool> {
     use std::path::{Path, PathBuf};
     let Some(worktree_path) = str_field(thread, "worktreePath") else {
@@ -159,6 +278,16 @@ pub fn is_restore_isolated(
     if cwd != resolve(worktree_path) {
         return Ok(false);
     }
+    let restored: Vec<PathBuf> = std::iter::once(cwd)
+        .chain(
+            task_folder
+                .and_then(|folder| folder["repositories"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|repository| str_field(repository, "worktreePath"))
+                .map(resolve),
+        )
+        .collect();
     let thread_id = str_field(thread, "id").unwrap_or_default();
     let others = payloads(
         connection,
@@ -191,6 +320,12 @@ pub fn is_restore_isolated(
             if !tools {
                 continue;
             }
+        }
+        if str_field(other, "worktreePath") == Some(worktree_path)
+            && !active
+            && is_stopped_subagent(connection, thread_id, other)?
+        {
+            continue;
         }
         let mut paths: Vec<String> = str_field(other, "worktreePath")
             .map(str::to_owned)
@@ -242,9 +377,150 @@ pub fn is_restore_isolated(
                 continue;
             }
             let other_cwd = resolve(&candidate);
-            if other_cwd.starts_with(&cwd) || cwd.starts_with(&other_cwd) {
+            if restored
+                .iter()
+                .any(|folder| other_cwd.starts_with(folder) || folder.starts_with(&other_cwd))
+            {
                 return Ok(false);
             }
+        }
+    }
+    Ok(true)
+}
+
+/// `STOPPED_SUBAGENT_STATUSES`. Failed stays out: errored sessions can keep streaming into the
+/// worktree.
+fn is_stopped(status: Option<&str>) -> bool {
+    matches!(status, Some("completed" | "interrupted" | "cancelled"))
+}
+
+/// Whether `other`, which has no active run, is a subagent of `thread_id` that ended for good: its
+/// changes in the shared worktree are the thread's own turn's.
+fn is_stopped_subagent(
+    connection: &Connection,
+    thread_id: &str,
+    other: &Value,
+) -> rusqlite::Result<bool> {
+    let read_thread = |id: &str| {
+        read_payload(
+            connection,
+            "orchestration_v2_projection_threads",
+            "thread_id",
+            id,
+        )
+    };
+    let other_id = str_field(other, "id").unwrap_or_default();
+    let (Some(parent_id), Some(task_id)) = (
+        str_field(&other["lineage"], "parentThreadId"),
+        str_field(&other["forkedFrom"], "nodeId"),
+    ) else {
+        return Ok(false);
+    };
+    if other["forkedFrom"]["type"] != "node" {
+        return Ok(false);
+    }
+    let mut ancestors: Vec<String> = Vec::new();
+    let mut current = other.clone();
+    loop {
+        if current["lineage"]["relationshipToParent"] != "subagent" {
+            return Ok(false);
+        }
+        let Some(parent) = str_field(&current["lineage"], "parentThreadId").map(str::to_owned)
+        else {
+            return Ok(false);
+        };
+        if ancestors.contains(&parent) {
+            return Ok(false);
+        }
+        ancestors.push(parent.clone());
+        if parent == thread_id {
+            break;
+        }
+        match read_thread(&parent)?.filter(|parent| parent["deletedAt"].is_null()) {
+            Some(parent) => current = parent,
+            None => return Ok(false),
+        }
+    }
+    let Some(shell) = super::shell::read_thread_shell(connection, other_id)? else {
+        return Ok(false);
+    };
+    let native = other["creationSource"] == "provider";
+    let runs: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE thread_id = ?1",
+        [other_id],
+        |row| row.get(0),
+    )?;
+    // Native children can be runless; their completion lives on the parent's task record.
+    let ended = is_stopped(str_field(&shell, "status"))
+        || (native && shell["status"] == "idle" && runs == 0);
+    let live = !shell["activityRunStatus"].is_null()
+        || matches!(
+            str_field(&shell, "status"),
+            Some("preparing" | "queued" | "starting" | "running" | "waiting")
+        )
+        || !shell["pendingRuntimeRequest"].is_null()
+        || shell["pendingBackgroundTasks"]
+            .as_array()
+            .is_some_and(|tasks| !tasks.is_empty());
+    if !ended || live || !shell["activeRunId"].is_null() {
+        return Ok(false);
+    }
+    let task = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_subagents
+         WHERE thread_id = ?1 AND subagent_id = ?2",
+        [parent_id, task_id],
+    )?
+    .into_iter()
+    .find(|task| str_field(task, "childThreadId") == Some(other_id));
+    let origin = if native {
+        "provider_native"
+    } else {
+        "app_owned"
+    };
+    let Some(task) =
+        task.filter(|task| is_stopped(str_field(task, "status")) && task["origin"] == origin)
+    else {
+        return Ok(false);
+    };
+    if !native && task["status"] == "completed" {
+        return Ok(true);
+    }
+    // Runless shells omit background work, and a stop can leave tool work unsettled.
+    let unsettled: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items
+           WHERE thread_id = ?1
+             AND type IN ('command_execution', 'file_change', 'dynamic_tool', 'subagent')
+             AND json_extract(payload_json, '$.status') IN ('pending', 'running', 'waiting'))",
+        [other_id],
+        |row| row.get(0),
+    )?;
+    let provider_threads = |id: &str| {
+        payloads(
+            connection,
+            "SELECT payload_json FROM orchestration_v2_projection_provider_threads
+             WHERE thread_id = ?1",
+            [id],
+        )
+    };
+    let has_background = |provider: &Value| {
+        provider["pendingBackgroundTasks"]
+            .as_array()
+            .is_some_and(|tasks| !tasks.is_empty())
+    };
+    if unsettled
+        || provider_threads(other_id)?
+            .iter()
+            .any(|provider| provider["status"] == "active" || has_background(provider))
+    {
+        return Ok(false);
+    }
+    // Claude can keep a child's unattributed background commands on an ancestor session.
+    for ancestor in &ancestors {
+        if provider_threads(ancestor)?.iter().any(|provider| {
+            provider["providerInstanceId"] == task["providerInstanceId"] && has_background(provider)
+        }) {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -344,6 +620,15 @@ pub fn prepare(
         return Err(invalid);
     };
     let restore_files = request["restoreFiles"].as_bool() != Some(false);
+    let task_folder = match str_field(&thread, "worktreePath") {
+        Some(path) => crate::workspace::projects::find_task_folder(connection, path)
+            .map_err(|_| Invalid("unexpected-failure"))?,
+        None => None,
+    };
+    // A linked project folder is not a repository: it has no snapshot, by design.
+    let linked_project_folder = task_folder
+        .as_ref()
+        .is_some_and(|folder| folder["projectIsWorktree"] != true);
     let status = str_field(&checkpoint, "status")
         .unwrap_or_default()
         .to_owned();
@@ -351,7 +636,8 @@ pub fn prepare(
         || scope["repositoryPath"].is_string()
         || str_field(&checkpoint, "scopeId") != str_field(&scope, "id")
         || !(status == "ready"
-            || (!restore_files && matches!(status.as_str(), "error" | "missing")))
+            || (status == "error" && !restore_files)
+            || (status == "missing" && (!restore_files || linked_project_folder)))
     {
         return Err(invalid);
     }
@@ -380,21 +666,18 @@ pub fn prepare(
         .unwrap_or_default();
     let scope_record = super::checkpoints::Scope::from_payload(&scope);
     if restore_files
-        && !is_restore_isolated(connection, &thread, &scope_record.cwd).map_err(sql_error)?
+        && !is_restore_isolated(connection, &thread, &scope_record.cwd, task_folder.as_ref())
+            .map_err(sql_error)?
     {
         return Err(Invalid("shared-workspace"));
     }
-    if restore_files && status != "ready" {
-        return Err(Invalid("rollback-target-invalid"));
-    }
-    let restore = restore_files.then(|| super::checkpoints::RestoreTarget {
-        scope: scope_record.clone(),
-        checkpoint_ref: str_field(&checkpoint, "ref").unwrap_or_default().to_owned(),
-        status: status.clone(),
-        ordinal: checkpoint["ordinalWithinScope"]
-            .as_i64()
-            .unwrap_or_default(),
-    });
+    let restore = (restore_files && status == "ready")
+        .then(|| restore_target(scope_record.clone(), &checkpoint));
+    let repository_checkpoints = if restore_files && task_folder.is_some() {
+        repository_checkpoints(connection, thread_id).map_err(sql_error)?
+    } else {
+        Vec::new()
+    };
     let target_attempt: Option<(String, Option<String>)> = connection
         .query_row(
             "SELECT attempt.attempt_id, attempt.provider_turn_id
@@ -559,19 +842,44 @@ pub fn prepare(
         rewind_handoff,
         intermediate_baseline,
         provider_never_started,
+        restore_files,
         restore,
         scope: scope_record,
+        root_scope: scope,
+        reach: super::checkpoints::Reach::of(&thread),
+        branch: str_field(&thread, "branch").map(str::to_owned),
+        fenced: crate::mcp::tools::access::is_fenced(&thread["linkOrigin"]),
+        in_task_folder: task_folder.is_some(),
+        repository_checkpoints,
+        unrestored: Vec::new(),
     }))
 }
 
 /// The one write that records the rewind, after the provider moved (`snapshot` is the provider
-/// thread it returned, or the unchanged one).
-pub fn events(prepared: &Prepared, snapshot: &Value) -> Vec<Event> {
+/// thread it returned, or the unchanged one). `thread` is the thread as it is now and `request_id`
+/// the rewind command, which names the repositories left unrestored.
+pub fn events(
+    prepared: &Prepared,
+    snapshot: &Value,
+    thread: Option<&Value>,
+    request_id: &str,
+) -> Vec<Event> {
     let now = now_iso();
     let thread_id = prepared.thread_id.as_str();
     let provider_thread = &prepared.provider_thread;
     let instance = str_field(provider_thread, "providerInstanceId");
     let mut events = Vec::new();
+    // First, so a client that sees the runs rolled back already knows what was left.
+    if let Some(thread) = thread.filter(|_| !prepared.unrestored.is_empty()) {
+        let mut updated = thread.clone();
+        updated["rollbackUnrestored"] =
+            json!({"requestId": request_id, "repositories": prepared.unrestored});
+        updated["updatedAt"] = json!(now);
+        events.push(
+            Event::new(thread_id, "thread.metadata-updated", &now, updated)
+                .instance(str_field(thread, "providerInstanceId")),
+        );
+    }
     let mut updated = snapshot.clone();
     // Usage measured before the rewind counts discarded turns; the kept turns' reports remain.
     updated["contextUsage"] = Value::Null;

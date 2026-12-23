@@ -165,7 +165,7 @@ pub fn flow(id: &str, pieces: Vec<Piece>, theme: &Theme) -> gpui_kit::Div {
                     .py(px(1.))
                     .rounded(px(4.))
                     .bg(theme.muted)
-                    .font_family(crate::assets::MONO_FONT)
+                    .font_family(crate::prefs::mono_font())
                     .text_size(px(11.))
                     .line_height(px(15.))
                     .child(code)
@@ -677,7 +677,7 @@ fn accounts(
                                                 group.host
                                             )))
                                             .cursor_pointer()
-                                            .font_family(crate::assets::MONO_FONT)
+                                            .font_family(crate::prefs::mono_font())
                                             .text_size(px(11.))
                                             .child(shown(&group.selectable[0]))
                                             .on_click(cx.listener(move |view, _, _, cx| {

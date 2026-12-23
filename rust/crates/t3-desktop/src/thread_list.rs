@@ -183,8 +183,15 @@ fn is_working(thread: &ThreadShell) -> bool {
 }
 
 impl Shelves {
-    /// `grouped` is the server's Thread groups setting.
-    pub fn of(shell: &ShellState, query: &str, now_ms: i64, grouped: bool) -> Self {
+    /// `grouped` is the server's Thread groups setting, `working_shelf` the client's Working
+    /// section.
+    pub fn of(
+        shell: &ShellState,
+        query: &str,
+        now_ms: i64,
+        grouped: bool,
+        working_shelf: bool,
+    ) -> Self {
         let mut visible = listed(shell);
         visible.retain(|thread| query.is_empty() || thread.title.to_lowercase().contains(query));
         visible.sort_by_key(|thread| std::cmp::Reverse(last_send(thread)));
@@ -202,7 +209,10 @@ impl Shelves {
                 shelves.settled.push(thread.id.clone());
             } else if is_pinned(thread) {
                 pinned.push(thread);
-            } else if is_working(thread) && !(grouped && group_id(thread).is_some()) {
+            } else if working_shelf
+                && is_working(thread)
+                && !(grouped && group_id(thread).is_some())
+            {
                 shelves.working.push(thread.id.clone());
             } else {
                 active.push(thread);
@@ -307,9 +317,9 @@ mod tests {
             ("d", Some("g"), false),
             ("e", Some("h"), true),
         ]);
-        let plain = Shelves::of(&shell, "", 0, false);
+        let plain = Shelves::of(&shell, "", 0, false, true);
         assert_eq!(plain.active, ["a", "b", "c", "d"]);
-        let grouped = Shelves::of(&shell, "", 0, true);
+        let grouped = Shelves::of(&shell, "", 0, true, true);
         assert_eq!(grouped.pinned, ["e", "c"]);
         assert_eq!(grouped.active, ["d", "b", "a"]);
         let leaving = ["b".to_owned(), "d".to_owned()];

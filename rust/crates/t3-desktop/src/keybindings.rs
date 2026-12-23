@@ -34,6 +34,8 @@ struct ServerBindings {
     bound: Vec<Bound>,
     /// `(command, spec)` for every resolved rule, bound here or not: shortcut labels.
     labels: Vec<(String, String)>,
+    /// The same with the rules whose condition is not known here.
+    listed: Vec<(String, String)>,
 }
 
 impl Global for ServerBindings {}
@@ -53,9 +55,11 @@ fn action_name(command: &str) -> Option<&'static str> {
         "projectSearch.toggle" => "t3::ToggleProjectSearch",
         "chat.new" => "t3::NewThread",
         "chat.newLocal" => "t3::NewLocalThread",
+        "chat.find" => "t3::FindInThread",
         "chat.newWithoutProject" => "t3::NewScratchThread",
         "appearance.cycle" => "t3::CycleAppearance",
         "usage.open" => "t3::OpenUsage",
+        _ if is_usage(command) => "usage::Show",
         "thread.settle" => "t3::SettleThread",
         "thread.pin" => "t3::PinThread",
         "thread.copyReference" => "t3::CopyReference",
@@ -68,6 +72,7 @@ fn action_name(command: &str) -> Option<&'static str> {
         "terminal.close" => "terminal::CloseTerminal",
         "terminal.previous" => "terminal::PreviousTerminal",
         "terminal.next" => "terminal::NextTerminal",
+        _ if is_composer(command) => "composer::Run",
         _ => script_id(command).map(|_| "t3::RunScript")?,
     })
 }
@@ -75,6 +80,15 @@ fn action_name(command: &str) -> Option<&'static str> {
 /// `projectScriptIdFromCommand`.
 fn script_id(command: &str) -> Option<&str> {
     command.strip_prefix("script.")?.strip_suffix(".run")
+}
+
+/// A metric or period of the Usage page.
+fn is_usage(command: &str) -> bool {
+    crate::usage::commands().any(|(known, _)| known == command)
+}
+
+fn is_composer(command: &str) -> bool {
+    crate::composer::keys::COMMANDS.contains(&command)
 }
 
 fn action(command: &str) -> Option<Box<dyn Action>> {
@@ -91,9 +105,12 @@ fn action(command: &str) -> Option<Box<dyn Action>> {
         "projectSearch.toggle" => Box::new(crate::ToggleProjectSearch),
         "chat.new" => Box::new(crate::NewThread),
         "chat.newLocal" => Box::new(NewLocalThread),
+        "chat.find" => Box::new(crate::FindInThread),
         "chat.newWithoutProject" => Box::new(NewScratchThread),
         "appearance.cycle" => Box::new(CycleAppearance),
         "usage.open" => Box::new(crate::OpenUsage),
+        _ if is_usage(command) => Box::new(crate::usage::Show(command.to_owned())),
+        _ if is_composer(command) => Box::new(crate::composer::keys::Run(command.to_owned())),
         "thread.settle" => Box::new(SettleThread),
         "thread.pin" => Box::new(PinThread),
         "thread.copyReference" => Box::new(crate::CopyReference),
@@ -138,6 +155,17 @@ fn unbind(keys: &str, command: &str, context: Option<&str>, cx: &App) -> Option<
     )
 }
 
+/// What Shift makes of a digit or symbol: on Linux and Windows GPUI reports Ctrl+Shift+1 as
+/// `ctrl-!`. The browser names the unshifted key, whose layout is taken to be the US one.
+fn shifted(key: &str) -> Option<&'static str> {
+    const PAIRS: &str = "1!2@3#4$5%6^7&8*9(0)-_=+[{]}\\|;:'\",<.>/?`~";
+    if key.len() != 1 {
+        return None;
+    }
+    let at = PAIRS.find(key).filter(|at| at % 2 == 0)?;
+    PAIRS.get(at + 1..at + 2)
+}
+
 /// A compiled shortcut (`{key, metaKey, ctrlKey, shiftKey, altKey, modKey}`) as GPUI keystrokes
 /// and as the web's label spec.
 fn keystroke(shortcut: &Value) -> Option<(String, String)> {
@@ -171,11 +199,16 @@ fn keystroke(shortcut: &Value) -> Option<(String, String)> {
         gpui.push("alt");
         spec.push("alt");
     }
+    let shifted = (!mac && flag("shiftKey"))
+        .then(|| shifted(gpui_key))
+        .flatten();
     if flag("shiftKey") {
-        gpui.push("shift");
+        if shifted.is_none() {
+            gpui.push("shift");
+        }
         spec.push("shift");
     }
-    gpui.push(gpui_key);
+    gpui.push(shifted.unwrap_or(gpui_key));
     spec.push(&key);
     Some((gpui.join("-"), spec.join("+")))
 }
@@ -198,6 +231,9 @@ fn when(node: &Value) -> Result<When, ()> {
             Some("terminalFocus") => When::Context("Terminal".to_owned()),
             // Text fields (gpui-kit's inputs and the composer) carry the `Input` context.
             Some("editableFocus") => When::Context("Input".to_owned()),
+            Some("usagePageOpen") => When::Context(crate::usage::CONTEXT.to_owned()),
+            // There is no browser panel to focus here.
+            Some("previewFocus") => When::Never,
             Some("isMac") if cfg!(target_os = "macos") => When::Always,
             Some("isMac") => When::Never,
             _ => return Err(()),
@@ -227,6 +263,13 @@ fn when(node: &Value) -> Result<When, ()> {
 
 /// Replaces this client's bindings with the server's resolved rules for its commands.
 pub fn apply(resolved: &[Value], cx: &mut App) {
+    cx.default_global::<ServerBindings>().listed = resolved
+        .iter()
+        .filter_map(|rule| {
+            let (_, spec) = keystroke(&rule["shortcut"])?;
+            Some((rule["command"].as_str()?.to_owned(), spec))
+        })
+        .collect();
     cx.default_global::<ServerBindings>().labels = resolved
         .iter()
         .filter_map(|rule| {
@@ -292,24 +335,51 @@ pub fn apply(resolved: &[Value], cx: &mut App) {
 
 /// A spec as one label (`shortcutLabelForCommand`): "Ctrl+Shift+S", or "⌘⇧S" on macOS.
 pub fn label(spec: &str) -> String {
+    key_parts(spec).join(if cfg!(target_os = "macos") { "" } else { "+" })
+}
+
+/// The key caps of a spec (`formatShortcutKeyParts`, `formatShortcutKeyLabel`).
+pub fn key_parts(spec: &str) -> Vec<String> {
     let mac = cfg!(target_os = "macos");
-    let keys: Vec<String> = spec
-        .split('+')
+    spec.split('+')
         .map(|part| {
             match (part, mac) {
                 ("mod", true) => "⌘",
-                ("mod", false) => "Ctrl",
+                ("mod" | "ctrl", false) => "Ctrl",
+                ("ctrl", true) => "⌃",
                 ("shift", true) => "⇧",
                 ("shift", false) => "Shift",
                 ("alt", true) => "⌥",
                 ("alt", false) => "Alt",
-                ("ctrl", _) => "Ctrl",
-                _ => return part.to_uppercase(),
+                ("escape", _) => "Esc",
+                ("pageup", _) => "PageUp",
+                ("pagedown", _) => "PageDown",
+                _ => {
+                    let name = part.strip_prefix("arrow").unwrap_or(part);
+                    let mut letters = name.chars();
+                    let first = letters.next().map(|first| first.to_uppercase().to_string());
+                    return first.unwrap_or_default() + letters.as_str();
+                }
             }
             .to_owned()
         })
-        .collect();
-    keys.join(if mac { "" } else { "+" })
+        .collect()
+}
+
+/// The shortcut shown on the first queued message: plain Ctrl+Enter, which only an empty
+/// composer takes, goes before its longer default.
+pub fn steer_queued_shortcut(cx: &App) -> Option<String> {
+    let listed = cx.try_global::<ServerBindings>().map(|state| &state.listed);
+    let Some(listed) = listed.filter(|listed| !listed.is_empty()) else {
+        return Some("ctrl+enter".to_owned());
+    };
+    let specs = listed.iter().rev();
+    let mut specs = specs.filter(|(name, _)| name == "thread.steerQueuedMessage");
+    let (_, first) = specs.next()?;
+    let plain = (first == "mod+shift+enter")
+        .then(|| specs.find(|(_, spec)| spec == "ctrl+enter"))
+        .flatten();
+    Some(plain.map_or(first, |(_, spec)| spec).clone())
 }
 
 /// The shortcut spec the palette labels a command with; the last rule wins, as in the web's
@@ -318,6 +388,17 @@ pub fn shortcut(command: &str, default: &'static str, cx: &App) -> Option<String
     match cx.try_global::<ServerBindings>() {
         Some(state) if !state.labels.is_empty() => shortcut_of(command, cx),
         _ => Some(default.to_owned()),
+    }
+}
+
+/// Whether `spec` runs `command`, as it does until the server's list says otherwise.
+pub fn is_bound(command: &str, spec: &str, cx: &App) -> bool {
+    match cx.try_global::<ServerBindings>() {
+        Some(state) if !state.listed.is_empty() => {
+            let mut listed = state.listed.iter();
+            listed.any(|(name, keys)| name == command && keys == spec)
+        }
+        _ => true,
     }
 }
 
@@ -332,7 +413,16 @@ pub fn shortcut_of(command: &str, cx: &App) -> Option<String> {
 mod tests {
     use serde_json::json;
 
-    use super::{When, keystroke, when};
+    use super::{When, key_parts, keystroke, when};
+
+    #[test]
+    fn labels_shortcuts_per_key() {
+        if !cfg!(target_os = "macos") {
+            assert_eq!(key_parts("mod+shift+n"), ["Ctrl", "Shift", "N"]);
+            assert_eq!(key_parts("alt+arrowup"), ["Alt", "Up"]);
+            assert_eq!(key_parts("ctrl+enter"), ["Ctrl", "Enter"]);
+        }
+    }
 
     #[test]
     fn maps_compiled_shortcuts_and_when() {

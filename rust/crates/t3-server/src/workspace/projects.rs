@@ -16,7 +16,7 @@ const ICON_BACKGROUNDS: [&str; 15] = [
     "#2563eb", "#4f46e5", "#7c3aed", "#9333ea", "#c026d3", "#db2777", "#e11d48",
 ];
 const MAX_NAMED_FOLDER_ATTEMPTS: usize = 100;
-const PROJECT_TRACKED_FOLDERS_MAX: usize = 128;
+pub(crate) const PROJECT_TRACKED_FOLDERS_MAX: usize = 128;
 /// UTF-16 units, as JavaScript counts them.
 const FOLDER_NAME_MAX: usize = 128;
 
@@ -482,7 +482,7 @@ fn owns_history(folder: &str) -> bool {
     std::fs::metadata(&git).is_ok_and(|m| m.is_dir())
 }
 
-fn classify(folder: &str) -> &'static str {
+pub(super) fn classify(folder: &str) -> &'static str {
     let exists = |path: &str| std::path::Path::new(path).exists();
     if exists(&paths::join(&[folder, ".git"])) {
         "git"
@@ -698,7 +698,7 @@ pub fn ignored_repositories(root: &str) -> Vec<String> {
 
 /// `discoverFolders`: the repositories inside a project folder now, less those its `t3.json`
 /// leaves out. A link to one elsewhere is not inside it, whatever its name says.
-fn discover_folders(workspace_root: &str) -> Vec<Value> {
+pub(crate) fn discover_folders(workspace_root: &str) -> Vec<Value> {
     let root = paths::resolve(&[&paths::expand_home(workspace_root.trim())]);
     let ignored = ignored_repositories(&root);
     let left_out = |path: &str| {
@@ -736,23 +736,31 @@ fn discover_folders(workspace_root: &str) -> Vec<Value> {
         .collect()
 }
 
-/// `projectFolders`: every folder a project works in besides its own. Someone chose the added
-/// ones, so the found ones give way when both do not fit.
-pub fn project_folders(project: &Value) -> Vec<Value> {
-    let mut folders = discover_folders(project["workspaceRoot"].as_str().unwrap_or_default());
-    let added: Vec<Value> = project["trackedFolders"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|tracked| {
-            tracked["discovered"] != true && !folders.iter().any(|f| f["path"] == tracked["path"])
+/// `mergeProjectFolders`: the found repositories, then the folders someone added. Someone chose
+/// the added ones, so the found ones give way when both do not fit.
+pub(crate) fn merge_folders(mut discovered: Vec<Value>, tracked: &[Value]) -> Vec<Value> {
+    let added: Vec<Value> = tracked
+        .iter()
+        .filter(|folder| {
+            folder["discovered"] != true && !discovered.iter().any(|d| d["path"] == folder["path"])
         })
         .take(PROJECT_TRACKED_FOLDERS_MAX)
         .cloned()
         .collect();
-    folders.truncate(PROJECT_TRACKED_FOLDERS_MAX - added.len());
-    folders.extend(added);
-    folders
+    discovered.truncate(PROJECT_TRACKED_FOLDERS_MAX - added.len());
+    discovered.extend(added);
+    discovered
+}
+
+/// `projectFolders`: every folder a project works in besides its own.
+pub fn project_folders(project: &Value) -> Vec<Value> {
+    let tracked = project["trackedFolders"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    merge_folders(
+        discover_folders(project["workspaceRoot"].as_str().unwrap_or_default()),
+        tracked,
+    )
 }
 
 /// `workspace.listFolders`.

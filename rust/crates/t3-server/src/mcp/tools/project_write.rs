@@ -12,13 +12,11 @@ use crate::orchestration::runtime::ProjectFailure;
 use crate::orchestration::str_field;
 use crate::vcs::driver::{self, Opts};
 use crate::workspace::paths;
+use crate::workspace::projects::{PROJECT_TRACKED_FOLDERS_MAX, discover_folders, merge_folders};
 use crate::workspace::worktree_restore::gitfile_target;
 
 /// Projects are decided and committed one at a time, so a folder check holds for its commit.
 static LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// `PROJECT_TRACKED_FOLDERS_MAX`.
-const TRACKED_FOLDERS_MAX: usize = 128;
 
 fn invalid(message: &str) -> Value {
     failure("invalid_request", message)
@@ -124,40 +122,6 @@ fn real_path(path: &str) -> String {
         .unwrap_or_else(|_| path.to_owned())
 }
 
-/// `discoverFolders`: the repositories found inside the project's folder.
-pub(crate) fn discover_folders(root: &str) -> Vec<Value> {
-    let Ok(scan) = crate::workspace::projects::scan_folders(root, usize::MAX) else {
-        return Vec::new();
-    };
-    let real_root = real_path(root);
-    scan["folders"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|folder| folder["isGitRepository"] == true)
-        .filter_map(|folder| {
-            let path = str_field(folder, "path")?;
-            let real = real_path(path);
-            (real != real_root && paths::is_within_root(&real, &real_root))
-                .then(|| json!({"path": path, "name": folder["name"], "discovered": true}))
-        })
-        .collect()
-}
-
-/// `mergeProjectFolders`.
-pub(crate) fn merge_folders(discovered: Vec<Value>, tracked: &[Value]) -> Vec<Value> {
-    let added: Vec<Value> = tracked
-        .iter()
-        .filter(|folder| {
-            folder["discovered"] != true && !discovered.iter().any(|d| d["path"] == folder["path"])
-        })
-        .take(TRACKED_FOLDERS_MAX)
-        .cloned()
-        .collect();
-    let room = TRACKED_FOLDERS_MAX - added.len();
-    discovered.into_iter().take(room).chain(added).collect()
-}
-
 /// `normalizeTrackedFolders`.
 fn normalize_tracked_folders(
     root: &str,
@@ -188,9 +152,9 @@ fn normalize_tracked_folders(
         seen.push(real);
         normalized.push(json!({"path": folder_path, "name": folder["name"]}));
     }
-    if normalized.len() > TRACKED_FOLDERS_MAX {
+    if normalized.len() > PROJECT_TRACKED_FOLDERS_MAX {
         return invalid(format!(
-            "A project tracks at most {TRACKED_FOLDERS_MAX} added folders; {} were given.",
+            "A project tracks at most {PROJECT_TRACKED_FOLDERS_MAX} added folders; {} were given.",
             normalized.len()
         ));
     }
@@ -261,6 +225,7 @@ async fn read_committed(
     project_id: &str,
     invalidated: bool,
 ) -> Result<Value, ProjectFailure> {
+    crate::workspace::folder_sync::sync(&state.orchestrator.engine, project_id);
     let id = project_id.to_owned();
     let row = state
         .read(move |connection| crate::orchestration::runtime::read_project_row(connection, &id))

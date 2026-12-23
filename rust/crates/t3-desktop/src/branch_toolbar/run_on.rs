@@ -286,32 +286,8 @@ impl BranchToolbar {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (label, glyph, picks) = self.run_on_label(cx)?;
-        if !picks {
-            let color = quiet(theme);
-            return Some(
-                div()
-                    .id("run-on")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(24.))
-                    .px(px(8.))
-                    .text_xs()
-                    .text_color(color)
-                    .child(icon(glyph, px(12.), color))
-                    .when(!compact, |row| {
-                        row.child(
-                            div()
-                                .flex()
-                                .min_w_0()
-                                .max_w(px(240.))
-                                .child(middle_truncate(label.clone())),
-                        )
-                    })
-                    .tip(label)
-                    .into_any_element(),
-            );
+        if !picks || self.started(cx) {
+            return Some(resting("run-on", glyph, label, None, compact, theme));
         }
         let open = self.run_on.is_open();
         let trigger = Self::control("run-on", glyph, label.clone(), open, compact, theme)
@@ -342,6 +318,40 @@ impl BranchToolbar {
                 .into_any_element(),
         )
     }
+}
+
+/// A control of the strip that only tells: a started thread keeps its machine and its folder.
+pub(super) fn resting(
+    id: &'static str,
+    glyph: &'static str,
+    label: SharedString,
+    tip: Option<SharedString>,
+    compact: bool,
+    theme: &Theme,
+) -> AnyElement {
+    let color = quiet(theme);
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .h(px(24.))
+        .px(px(8.))
+        .text_xs()
+        .text_color(color)
+        .child(icon(glyph, px(12.), color))
+        .when(!compact, |row| {
+            row.child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .max_w(px(240.))
+                    .child(middle_truncate(label.clone())),
+            )
+        })
+        .tip(tip.unwrap_or(label))
+        .into_any_element()
 }
 
 /// `text-muted-foreground/70`.

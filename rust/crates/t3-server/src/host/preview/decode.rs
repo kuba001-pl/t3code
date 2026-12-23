@@ -94,7 +94,7 @@ fn tagged(tag: &str, fields: Value) -> Value {
     Value::Object(out)
 }
 
-fn viewport(value: &Value) -> Decoded {
+pub fn viewport(value: &Value) -> Decoded {
     let tag = tag_of(value, &["fill", "freeform", "preset"])?;
     let preset = literal(PRESETS);
     let fields: &[Field<'_>] = match tag {
@@ -235,6 +235,15 @@ pub fn clear_profile(payload: &Value) -> Decoded {
 }
 
 pub fn report_profiles(payload: &Value) -> Decoded {
+    profile_catalog(payload, PROFILES_MAX)
+}
+
+/// The catalog as it is saved. Each client's report is capped, but this is their union.
+pub fn saved_profiles(payload: &Value) -> Decoded {
+    profile_catalog(payload, usize::MAX)
+}
+
+fn profile_catalog(payload: &Value, limit: usize) -> Decoded {
     let profile = |value: &Value| {
         object(
             value,
@@ -246,7 +255,7 @@ pub fn report_profiles(payload: &Value) -> Decoded {
             ],
         )
     };
-    let profiles = |value: &Value| array(value, PROFILES_MAX, &profile);
+    let profiles = |value: &Value| array(value, limit, &profile);
     let frame_rate = |value: &Value| match value.as_u64() {
         Some(30 | 60) => Ok(value.clone()),
         _ => Err("Expected 30 | 60".to_owned()),

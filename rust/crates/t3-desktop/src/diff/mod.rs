@@ -9,6 +9,7 @@
 
 pub mod header;
 pub mod patch;
+mod tool_call;
 mod tree;
 pub mod view;
 
@@ -33,7 +34,16 @@ const INITIAL_FILES: usize = 4;
 /// `LIVE_REFRESH_MIN_INTERVAL_MS`.
 const REFRESH_FLOOR_MS: i64 = 10_000;
 
-/// `DiffPanelSelection` without its tool-call kind.
+/// Opens the Diff surface on one file edit (`onOpenToolDiff`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenToolDiff {
+    pub thread: String,
+    pub item: String,
+}
+
+impl gpui_kit::EventEmitter<OpenToolDiff> for Session {}
+
+/// `DiffPanelSelection`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choice {
     Branch,
@@ -41,6 +51,7 @@ pub enum Choice {
     LatestTurn,
     Turn(String),
     Commit(String),
+    ToolCall(OpenToolDiff),
 }
 
 /// `DiffPanelDefaultScope`: what a thread without a choice of its own shows.
@@ -72,6 +83,7 @@ pub enum Resolved {
         count: i64,
         latest: bool,
     },
+    ToolCall(OpenToolDiff),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +223,9 @@ struct Loaded {
     truncated: bool,
     /// The selection resolved to an empty patch.
     empty: bool,
+    /// A tool call's recorded text when it has no patch, and how many files it says it changed.
+    content: Vec<(&'static str, String)>,
+    recorded: usize,
     loaded_at: i64,
     generation: u64,
 }
@@ -336,8 +351,6 @@ impl DiffPanel {
                 },
             ),
         ];
-        let default_collapsed = crate::settings::store::client_value("diffFilesCollapsed", cx);
-        let _ = default_collapsed;
         Self {
             session,
             model,
@@ -441,6 +454,9 @@ impl DiffPanel {
     }
 
     fn files_collapsed_default(&self, cx: &mut App) -> bool {
+        if matches!(self.choice(cx), Choice::ToolCall(_)) && self.pull_request.is_none() {
+            return false;
+        }
         crate::settings::store::client_value("diffFilesCollapsed", cx)
             .as_bool()
             .unwrap_or(true)
@@ -527,6 +543,7 @@ impl DiffPanel {
                 base: remembered,
                 sha: Some(sha),
             },
+            Choice::ToolCall(call) => Resolved::ToolCall(call),
         }
     }
 
@@ -539,9 +556,28 @@ impl DiffPanel {
         let cwd = self.cwd(cx)?;
         let whitespace = self.ignore_whitespace(cx);
         let resolved = self.resolved(cx);
+        // An edit that was running when it was read is read again once it ends.
+        let revision = match &resolved {
+            Resolved::ToolCall(call) => self.revision(call, cx),
+            _ => String::new(),
+        };
         Some(format!(
-            "{thread}\u{1}{cwd}\u{1}{resolved:?}\u{1}{whitespace}"
+            "{thread}\u{1}{cwd}\u{1}{resolved:?}\u{1}{whitespace}\u{1}{revision}"
         ))
+    }
+
+    fn revision(&self, call: &OpenToolDiff, cx: &App) -> String {
+        let model = self.model.read(cx);
+        let row = model
+            .detail
+            .iter()
+            .flat_map(|detail| &detail.rows)
+            .find(|row| {
+                row.source_item_id.as_str() == call.item
+                    && row.source_thread_id.as_str() == call.thread
+            });
+        row.map(|row| crate::work_log::revision(&row.item).to_owned())
+            .unwrap_or_default()
     }
 
     /// `reviewSectionId` within the thread: the folds of one scope.
@@ -559,6 +595,7 @@ impl DiffPanel {
                 ..
             } => "unstaged".into(),
             Resolved::Git { .. } => "branch".into(),
+            Resolved::ToolCall(call) => format!("tool-call:{}:{}", call.thread, call.item),
         };
         format!("{thread}:{section}")
     }
@@ -602,7 +639,11 @@ impl DiffPanel {
 
     fn on_thread_changed(&mut self, cx: &mut Context<Self>) {
         let previous = self.checkpoints_seen;
-        if !self.refresh_turns(cx) || !self.visible {
+        let changed = self.refresh_turns(cx);
+        if self.visible && matches!(self.choice(cx), Choice::ToolCall(_)) {
+            self.reload_if_needed(cx);
+        }
+        if !changed || !self.visible {
             return;
         }
         // A captured checkpoint means the turn wrote to the workspace: Git scopes read it again.
@@ -663,6 +704,8 @@ impl DiffPanel {
                 lazy: false,
                 truncated: false,
                 empty: false,
+                content: Vec::new(),
+                recorded: 0,
                 loaded_at: 0,
                 generation,
             },
@@ -677,6 +720,10 @@ impl DiffPanel {
             return;
         };
         let (method, payload) = match &resolved {
+            Resolved::ToolCall(call) => {
+                self.load_tool_call(generation, call, client, cx);
+                return;
+            }
             Resolved::Turn { count, .. } => (
                 "orchestration.getTurnDiff",
                 json!({
@@ -710,6 +757,53 @@ impl DiffPanel {
                 match result {
                     Some(Ok(value)) => this.loaded_value(generation, &resolved, value, cx),
                     Some(Err(error)) => this.fail(generation, error_text(&error), cx),
+                    None => this.fail(generation, "The request was cancelled.".into(), cx),
+                }
+                this.tasks.retain(|task| !task.is_ready());
+            });
+        }));
+    }
+
+    fn load_tool_call(
+        &mut self,
+        generation: u64,
+        call: &OpenToolDiff,
+        client: t3_client::Client,
+        cx: &mut Context<Self>,
+    ) {
+        let input = json!({ "threadId": call.thread, "itemId": call.item });
+        let root = self.cwd(cx).unwrap_or_default();
+        let whitespace = self.ignore_whitespace(cx);
+        let request = bridge::spawn(async move {
+            let answer = client
+                .call::<Value>("orchestration.getTurnItem", input)
+                .await
+                .map_err(|error| error_text(&error))?;
+            if answer["item"].is_null() {
+                return Err("Output is no longer available.".into());
+            }
+            tokio::task::spawn_blocking(move || tool_call::read(&answer["item"], &root, whitespace))
+                .await
+                .map_err(|_| SharedString::from("The diff could not be read."))
+        });
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Some(Ok(edit)) => {
+                        if let Some(loaded) =
+                            this.loaded.as_mut().filter(|l| l.generation == generation)
+                        {
+                            loaded.status = Status::Ready;
+                            loaded.loaded_at = crate::time::now_ms();
+                            loaded.truncated = edit.truncated;
+                            loaded.recorded = edit.recorded;
+                            loaded.content = edit.content;
+                            loaded.entries = entries_of(edit.files);
+                        }
+                        this.rebuild(cx);
+                    }
+                    Some(Err(error)) => this.fail(generation, error, cx),
                     None => this.fail(generation, "The request was cancelled.".into(), cx),
                 }
                 this.tasks.retain(|task| !task.is_ready());
@@ -788,6 +882,7 @@ impl DiffPanel {
         loaded.status = Status::Ready;
         loaded.loaded_at = crate::time::now_ms();
         match resolved {
+            Resolved::ToolCall(_) => {}
             Resolved::Turn { .. } => {
                 let diff = value["diff"].as_str().unwrap_or_default();
                 loaded.truncated = diff.ends_with(patch::TRUNCATED_MARKER);
@@ -895,7 +990,7 @@ impl DiffPanel {
         let generation = loaded.generation;
         let selected_base = match &resolved {
             Resolved::Git { base, .. } => base.clone(),
-            Resolved::Turn { .. } => None,
+            Resolved::Turn { .. } | Resolved::ToolCall(_) => None,
         };
         for &index in indices {
             let Some(entry) = loaded.entries.get_mut(index) else {
@@ -1658,7 +1753,10 @@ fn error_text(error: &t3_client::CallError) -> SharedString {
 
 /// Files of a whole patch, sorted by path (`renderableFiles` without a lazy source).
 fn entries_from_patch(diff: &str) -> Vec<Entry> {
-    let mut files = patch::parse(diff);
+    entries_of(patch::parse(diff))
+}
+
+fn entries_of(mut files: Vec<FileDiff>) -> Vec<Entry> {
     sort_paths(&mut files, |file| &file.path);
     with_keys(
         files
@@ -1680,6 +1778,58 @@ fn entries_from_patch(diff: &str) -> Vec<Entry> {
             })
             .collect(),
     )
+}
+
+/// What the provider recorded of an edit without a diff.
+fn recorded_content<'a>(
+    content: impl Iterator<Item = &'a (&'static str, String)>,
+    wraps: bool,
+    theme: &crate::theme::Theme,
+) -> impl IntoElement {
+    let blocks = content.map(|(label, text)| {
+        let text = if text.is_empty() {
+            "Empty content.".to_owned()
+        } else {
+            text.clone()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_color(theme.muted_foreground).child(*label))
+            .child(
+                div()
+                    .id(*label)
+                    .overflow_x_scroll()
+                    .font_family(crate::prefs::mono_font())
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .map(|block| {
+                        if wraps {
+                            block
+                        } else {
+                            block.whitespace_nowrap()
+                        }
+                    })
+                    .child(text),
+            )
+    });
+    div()
+        .id("diff-recorded")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .gap_3()
+        .overflow_y_scroll()
+        .p_3()
+        .text_xs()
+        .child(
+            div()
+                .text_color(theme.muted_foreground)
+                .child("The provider recorded file content without a diff."),
+        )
+        .children(blocks)
 }
 
 /// The preview's file list, each pending until its patch loads.
@@ -1786,6 +1936,7 @@ impl DiffPanel {
         let loading_label = match &resolved {
             Resolved::Turn { .. } if self.pull_request.is_some() => "Loading pull request diff...",
             Resolved::Turn { .. } => "Loading checkpoint diff...",
+            Resolved::ToolCall(_) => "Loading tool call diff...",
             Resolved::Git {
                 kind: GitKind::Unstaged,
                 ..
@@ -1804,7 +1955,7 @@ impl DiffPanel {
             .min_w_0()
             .overflow_hidden()
             .bg(theme.background);
-        let notice = |text: &'static str| {
+        let notice = |text: SharedString| {
             div()
                 .flex_none()
                 .border_b_1()
@@ -1812,19 +1963,38 @@ impl DiffPanel {
                 .bg(theme.muted.opacity(0.4))
                 .px_3()
                 .py(px(6.))
-                .text_size(px(10.))
-                .line_height(px(14.))
+                .text_size(px(11.))
+                .line_height(px(16.))
                 .text_color(theme.muted_foreground)
                 .child(text)
         };
         if loaded.truncated && !loaded.lazy {
-            column = column.child(notice(
+            column = column.child(notice(SharedString::from(
                 if matches!(resolved, Resolved::Git { .. }) && loaded.source.is_some() {
                     "This preview exceeds the size limit. Changes shown are incomplete. Totals include all changes."
                 } else {
                     "This preview exceeds the size limit. Changes shown are incomplete."
                 },
-            ));
+            )));
+        }
+        if matches!(resolved, Resolved::ToolCall(_)) {
+            let (recorded, shown) = (loaded.recorded, loaded.entries.len());
+            if shown > 0 && recorded > shown {
+                column = column.child(notice(
+                    format!(
+                        "This tool call changed {recorded} files. The recorded patch omits {} of them.",
+                        recorded - shown
+                    )
+                    .into(),
+                ));
+            }
+            if !loaded.content.is_empty() {
+                let wraps = self.word_wrap(cx);
+                let content = self.loaded.iter().flat_map(|loaded| &loaded.content);
+                return column
+                    .child(recorded_content(content, wraps, theme))
+                    .into_any_element();
+            }
         }
         if let Status::Failed(error) = &loaded.status
             && loaded.entries.is_empty()
@@ -1834,7 +2004,7 @@ impl DiffPanel {
                     div().px_3().child(
                         div()
                             .mb_2()
-                            .text_size(px(10.))
+                            .text_size(px(11.))
                             .text_color(theme.error_foreground.opacity(0.8))
                             .child(error.clone()),
                     ),

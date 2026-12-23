@@ -344,6 +344,7 @@ impl Orchestrator {
         if !had_receipt && matches!(launch.workspace_strategy, WorkspaceStrategy::Root { .. }) {
             self.use_scratch_folder(&mut launch, &thread_id).await?;
         }
+        crate::workspace::folder_sync::sync(&self.engine, launch.project_id.as_str());
         let decided_thread = thread_id.clone();
         let launch_input = launch.clone();
         let created = self
@@ -1657,13 +1658,7 @@ impl Orchestrator {
             .engine
             .write_raw(move |connection| {
                 let outcome = commit_project(connection, &command_id, &project_id, &decided)?;
-                let published = match &outcome {
-                    Ok(Some(sequence)) => Some(Published::Project {
-                        sequence: *sequence,
-                        project_id: project_id.clone(),
-                    }),
-                    _ => None,
-                };
+                let published = published_project(&outcome, &project_id);
                 Ok((outcome.map(|_| ()), published))
             })
             .await
@@ -2327,6 +2322,27 @@ fn plan_project(
         payload,
         row,
     })
+}
+
+fn published_project(outcome: &ProjectCommit, project_id: &str) -> Option<Published> {
+    match outcome {
+        Ok(Some(sequence)) => Some(Published::Project {
+            sequence: *sequence,
+            project_id: project_id.to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+/// Commits a project command the server decided inside its own write.
+pub(crate) fn publish_project_command(
+    connection: &Connection,
+    command: &Value,
+) -> rusqlite::Result<Option<Published>> {
+    let text = |key| str_field(command, key).unwrap_or_default();
+    let project_id = text("projectId");
+    let outcome = commit_project(connection, text("commandId"), project_id, command)?;
+    Ok(published_project(&outcome, project_id))
 }
 
 /// Commits one project command. A refusal is recorded as a rejected receipt, so a retry reports

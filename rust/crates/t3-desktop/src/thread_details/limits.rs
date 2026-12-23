@@ -1,18 +1,23 @@
 //! "Usage limits" (`ThreadDetailsUsage.tsx`): what is left of the selected provider's windows.
 
-use gpui_kit::{AnyElement, Context, Window};
+use gpui_kit::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
 use serde_json::Value;
 
 use super::gauges::{Gauge, Tone, rows};
 use super::{Request, ThreadDetails};
 use crate::settings::store::client_value;
+use crate::settings::widgets;
 use crate::theme::Theme;
 use crate::time;
+use crate::usage::access::Prompt;
 
 const MINUTE: i64 = 60_000;
 
 /// `limitsNotice`: why a login shows no windows.
-fn notice(limits: &Value) -> Option<String> {
+pub fn notice(limits: &Value) -> Option<String> {
     if limits["needsUsageAccess"] == true {
         return Some("Allow usage access to show this agent's limits.".into());
     }
@@ -29,7 +34,7 @@ fn notice(limits: &Value) -> Option<String> {
 }
 
 /// `sortUsageWindows` for Antigravity, which meters Gemini and other models apart.
-fn antigravity_order(window: &Value) -> (u8, String, u8, String) {
+pub fn antigravity_order(window: &Value) -> (u8, String, u8, String) {
     let id = window["id"].as_str().unwrap_or_default();
     let label = window["label"].as_str().unwrap_or_default();
     let group = (label.split_once(" · "))
@@ -67,7 +72,7 @@ fn antigravity_order(window: &Value) -> (u8, String, u8, String) {
 }
 
 /// `formatDuration`: "2d 4h", "3h 20m", "5m".
-fn duration(ms: i64) -> String {
+pub fn duration(ms: i64) -> String {
     let minutes = ms.max(0) / MINUTE;
     let (days, hours) = (minutes / 1_440, minutes / 60 % 24);
     match (days, hours) {
@@ -150,7 +155,14 @@ impl ThreadDetails {
                 windows.map(|window| gauge(window, account["label"].as_str(), show_used, now))
             })
             .collect();
-        if let Some(limits) = limits.filter(|limits| limits.is_object()) {
+        let asks = limits.is_some_and(|limits| limits["needsUsageAccess"] == true)
+            && session.may("providers:manage");
+        let asks = provider.filter(|_| asks).map(|provider| Prompt {
+            machine: session.key,
+            instance: provider.instance_id.clone(),
+            driver: provider.driver.clone(),
+        });
+        if let Some(limits) = limits.filter(|limits| limits.is_object() && asks.is_none()) {
             match notice(limits) {
                 Some(notice) if gauges.is_empty() => gauges.push(Gauge {
                     label: "Limits".into(),
@@ -175,9 +187,10 @@ impl ThreadDetails {
                 }
             }
         }
+        let asks = asks.map(|prompt| set_up(prompt, theme, cx));
         if gauges.is_empty() {
             self.usage_tick = None;
-            return None;
+            return asks;
         }
         // The countdowns read to the minute.
         if self.usage_tick.is_none() {
@@ -192,8 +205,32 @@ impl ThreadDetails {
             }));
         }
         let open = cx.listener(|_, (): &(), _, cx| cx.emit(Request::Usage));
-        Some(rows(gauges, theme, window, Some(std::rc::Rc::new(open))))
+        let rows = rows(gauges, theme, window, Some(std::rc::Rc::new(open)));
+        Some(div().children(asks).child(rows).into_any_element())
     }
+}
+
+/// `UsageAccessRow`: limits that need the agent's sign-in, which nobody has allowed yet.
+fn set_up(prompt: Prompt, theme: &Theme, cx: &Context<ThreadDetails>) -> AnyElement {
+    let ring = crate::dialog::focus_ring(theme);
+    let button = widgets::outline_button("usage-set-up", None, "Set up", true, theme)
+        .h(px(20.))
+        .px(px(5.))
+        .rounded(px(4.))
+        .text_size(px(11.))
+        .tab_index(0)
+        .focus_visible(move |style| style.shadow(vec![ring]))
+        .on_click(cx.listener(move |_, _, _, cx| cx.emit(Request::UsageAccess(prompt.clone()))));
+    div()
+        .flex()
+        .h_6()
+        .items_center()
+        .justify_between()
+        .px(px(10.))
+        .text_xs()
+        .child(div().text_color(theme.muted_foreground).child("Limits"))
+        .child(button)
+        .into_any_element()
 }
 
 #[cfg(test)]

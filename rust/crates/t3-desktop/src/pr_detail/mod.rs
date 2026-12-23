@@ -15,8 +15,7 @@ mod timeline;
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{
-    App, AppContext, Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Subscription, Task,
-    Window,
+    App, AppContext, Context, Entity, EventEmitter, ScrollHandle, Subscription, Task, Window,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ThreadShell;
@@ -188,7 +187,6 @@ pub struct PrDetail {
     /// Conversations opened by hand (a resolved thread or a collapsed group).
     expanded: std::collections::HashSet<String>,
     menu: Option<Menu>,
-    menu_focus: FocusHandle,
     over_trigger: bool,
     /// `useInlineActionConfirm`: the action whose second click confirms.
     armed: Option<&'static str>,
@@ -307,7 +305,6 @@ impl PrDetail {
             timeline_newest: true,
             expanded: Default::default(),
             menu: None,
-            menu_focus: cx.focus_handle(),
             over_trigger: false,
             armed: None,
             pending: None,
@@ -399,7 +396,7 @@ impl PrDetail {
                         }
                     }
                     match detail {
-                        Ok(detail) => {
+                        Ok(mut detail) => {
                             this.session
                                 .update(cx, |session, cx| session.observe_pr(&detail, cx));
                             let server = this.machine(cx).key;
@@ -409,6 +406,9 @@ impl PrDetail {
                             });
                             this.runs_about
                                 .update(cx, |runs, cx| runs.show(server, about, cx));
+                            if this.machine(cx).grants.deny("source-control:write") {
+                                logic::lock_writes(&mut detail);
+                            }
                             this.detail = Some(detail);
                             this.detail_error = None;
                         }
@@ -849,12 +849,9 @@ impl PrDetail {
         cx.notify();
     }
 
-    fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.menu = (self.menu != Some(menu)).then_some(menu);
         self.armed = None;
-        if self.menu.is_some() {
-            window.focus(&self.menu_focus, cx);
-        }
         cx.notify();
     }
 
@@ -898,7 +895,7 @@ impl PrDetail {
                     "verdict" => Menu::Verdict,
                     _ => Menu::Actions,
                 };
-                self.toggle_menu(menu, window, cx);
+                self.toggle_menu(menu, cx);
             }
             "checks" => {
                 self.checks_open = !self.checks_open;

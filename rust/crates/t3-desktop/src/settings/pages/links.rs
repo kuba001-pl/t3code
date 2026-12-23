@@ -19,13 +19,14 @@ use t3_client::{ConnectionStatus, FailureReason};
 
 use super::fleet::{Graph, NodeKind, Offer, OfferPath, Outgoing};
 use super::pairing_link::checkbox;
-use super::{Choice, connections, dialogs, wizard};
+use super::{Choice, dialogs, wizard};
 use crate::environments::is_loopback;
 use crate::peer_links::{Access, Health, PeerLink};
 use crate::session::Session;
+use crate::session::grants::Grants;
 use crate::session::machine::Machine;
+use crate::settings::SettingsView;
 use crate::settings::widgets::{self, Row};
-use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
 use crate::toast::{Kind, Toast, show as toast};
 use crate::ui::{Tipped, icon};
@@ -65,34 +66,19 @@ pub(super) fn id_of(machine: &Machine) -> String {
     id.unwrap_or_else(|| format!("machine-{}", machine.key))
 }
 
-/// What this app's session on a machine says about a scope; `None` until it is known.
-fn granted(
-    view: &SettingsView,
-    machine: &Machine,
-    scope: &str,
-    cx: &gpui_kit::App,
-) -> Option<bool> {
-    match connections::session_of(view, machine.key, cx)? {
-        Load::Ready(session) => Some(connections::grants(session, scope)),
-        _ => None,
-    }
+pub(super) fn manages_access(machine: &Machine) -> bool {
+    machine.is_connected() && machine.may("access:write")
 }
 
-pub(super) fn manages_access(view: &SettingsView, machine: &Machine, cx: &gpui_kit::App) -> bool {
-    machine.is_connected() && granted(view, machine, "access:write", cx) == Some(true)
+fn is_host(machine: &Machine) -> bool {
+    machine.is_connected() && machine.offers_linked_environments() && machine.may("access:read")
 }
 
-fn is_host(view: &SettingsView, machine: &Machine, cx: &gpui_kit::App) -> bool {
-    machine.is_connected()
-        && machine.offers_linked_environments()
-        && granted(view, machine, "access:read", cx) == Some(true)
-}
-
-pub(super) fn outgoing(view: &SettingsView, machine: &Machine, cx: &gpui_kit::App) -> Outgoing {
+pub(super) fn outgoing(view: &SettingsView, machine: &Machine) -> Outgoing {
     if machine.is_connected() && !machine.offers_linked_environments() {
         return Outgoing::Off;
     }
-    if !is_host(view, machine, cx) {
+    if !is_host(machine) {
         return Outgoing::Unknown;
     }
     let list = view.links.lists.get(&machine.key);
@@ -122,8 +108,7 @@ pub(super) fn follow(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
     let keys: Vec<ServerKey> = machines.iter().map(|machine| machine.key).collect();
     view.links.lists.retain(|key, _| keys.contains(key));
     for key in keys {
-        connections::load_session(view, key, cx);
-        if !is_host(view, view.host.read(cx).machine(key), cx) {
+        if !is_host(view.host.read(cx).machine(key)) {
             view.links.lists.remove(&key);
         } else if !view.links.lists.contains_key(&key) {
             list(view, key, cx);
@@ -194,16 +179,17 @@ pub(super) fn sections(
     let host = view.host.read(cx);
     let several = host.machines.len() > 2;
     let mut hosts: Vec<(ServerKey, String, Outgoing, bool)> = (host.machines.iter())
-        .filter(|machine| is_host(view, machine, cx))
+        .filter(|machine| is_host(machine))
         .map(|machine| {
             let label = machine.saved.label.clone();
-            let outgoing = outgoing(view, machine, cx);
-            let writes = manages_access(view, machine, cx);
+            let outgoing = outgoing(view, machine);
+            let writes = manages_access(machine);
             (machine.key, label, outgoing, writes)
         })
         .collect();
     let primary = host.primary().key;
-    hosts.sort_by_key(|(key, ..)| *key == primary);
+    hosts.sort_by_key(|(key, ..)| *key != primary);
+    let named = hosts.len() > 1;
     let mut sections = Vec::new();
     for (key, label, outgoing, writes) in hosts {
         let actions = writes.then(|| {
@@ -253,7 +239,10 @@ pub(super) fn sections(
             }
             _ => message("Loading linked environments…", None),
         };
-        let title = format!("Linked environments · {label}");
+        let title = match named {
+            true => format!("Linked environments · {label}"),
+            false => "Linked environments".into(),
+        };
         let group = widgets::group(rows, theme);
         let id = SharedString::from(format!("links-{key}"));
         sections.push(widgets::section(id, title, actions, None, group, theme).into_any_element());
@@ -345,7 +334,7 @@ pub(super) fn forget_button(
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> Option<Stateful<Div>> {
-    if !manages_access(view, view.host.read(cx).machine(key), cx) {
+    if !manages_access(view.host.read(cx).machine(key)) {
         return None;
     }
     let target = (key, link.environment_id.clone());
@@ -418,12 +407,7 @@ enum Back {
 }
 
 /// `linkBackOffer`.
-fn back_offer(
-    view: &SettingsView,
-    source: &Machine,
-    target: Option<&Machine>,
-    cx: &gpui_kit::App,
-) -> Back {
+fn back_offer(view: &SettingsView, source: &Machine, target: Option<&Machine>) -> Back {
     let Some(target) = target.filter(|target| target.is_connected() && source.is_connected())
     else {
         return Back::Hidden;
@@ -433,10 +417,10 @@ fn back_offer(
     if !target.offers_linked_environments() {
         return blocked("Linked environments is off there.".into());
     }
-    if !manages_access(view, target, cx) {
+    if !manages_access(target) {
         return blocked("your session there cannot create links.".into());
     }
-    if !manages_access(view, source, cx) {
+    if !manages_access(source) {
         return blocked(format!(
             "your session on {from} cannot create pairing codes."
         ));
@@ -446,7 +430,7 @@ fn back_offer(
     }
     // Unknown or already there: offering it could replace a working token.
     let source = id_of(source);
-    match outgoing(view, target, cx) {
+    match outgoing(view, target) {
         Outgoing::Loaded(links) if !links.iter().any(|link| is_live(link, &source)) => {
             Back::Offered
         }
@@ -468,7 +452,7 @@ pub(super) fn back_offered(
 ) -> bool {
     let host = view.host.read(cx);
     let machine = |node: usize| host.machine_by_id(graph.environment_id(node));
-    machine(from).is_some_and(|source| back_offer(view, source, machine(to), cx) == Back::Offered)
+    machine(from).is_some_and(|source| back_offer(view, source, machine(to)) == Back::Offered)
 }
 
 /// A machine a link can go to (`LinkableMachine`).
@@ -489,7 +473,7 @@ struct Target {
 /// `useLinkableMachines`, then the machines only other links lead to.
 fn targets(view: &SettingsView, source: ServerKey, cx: &gpui_kit::App) -> Vec<Target> {
     let host = view.host.read(cx);
-    let own = match outgoing(view, host.machine(source), cx) {
+    let own = match outgoing(view, host.machine(source)) {
         Outgoing::Loaded(links) => links,
         _ => Vec::new(),
     };
@@ -511,10 +495,10 @@ fn targets(view: &SettingsView, source: ServerKey, cx: &gpui_kit::App) -> Vec<Ta
         .collect();
     let now = crate::time::now_ms();
     let source_id = id_of(host.machine(source));
-    let hosts = (host.machines.iter())
-        .filter(|machine| machine.key != source && manages_access(view, machine, cx));
+    let hosts =
+        (host.machines.iter()).filter(|machine| machine.key != source && manages_access(machine));
     for via in hosts {
-        let Outgoing::Loaded(links) = outgoing(view, via, cx) else {
+        let Outgoing::Loaded(links) = outgoing(view, via) else {
             continue;
         };
         for link in links {
@@ -676,14 +660,11 @@ pub(super) fn open_link(
         let NodeKind::Target { address } = &graph.nodes[to].kind else {
             return Some((Pick::Machine(id), None));
         };
-        let own = match outgoing(view, host.machine(source), cx) {
+        let own = match outgoing(view, host.machine(source)) {
             Outgoing::Loaded(links) => links.into_iter().find(|link| link.environment_id == id),
             _ => None,
         };
-        let known = matches!(
-            outgoing(view, host.machine(source), cx),
-            Outgoing::Loaded(_)
-        );
+        let known = matches!(outgoing(view, host.machine(source)), Outgoing::Loaded(_));
         let label = graph.nodes[to].label.clone();
         let saved = own.is_some();
         let urls = own.map_or_else(|| address.iter().cloned().collect(), |link| link.urls);
@@ -744,13 +725,7 @@ enum Pairing {
     },
 }
 
-fn pairing(
-    view: &SettingsView,
-    machine: Option<&Machine>,
-    needs_address: bool,
-    form: &One,
-    cx: &gpui_kit::App,
-) -> Pairing {
+fn pairing(machine: Option<&Machine>, needs_address: bool, form: &One) -> Pairing {
     let Some(machine) = machine else {
         return Pairing::Paste { denied: false };
     };
@@ -797,10 +772,10 @@ fn pairing(
     if needs_address || form.mint_failed.contains(&id_of(machine)) {
         return Pairing::Paste { denied: false };
     }
-    match granted(view, machine, "access:write", cx) {
-        None => Pairing::Checking,
-        Some(true) => Pairing::Mint,
-        Some(false) => Pairing::Paste { denied: true },
+    match &machine.grants {
+        Grants::Known(_) if machine.may("access:write") => Pairing::Mint,
+        Grants::Known(_) => Pairing::Paste { denied: true },
+        _ => Pairing::Checking,
     }
 }
 
@@ -853,7 +828,7 @@ fn resolve(view: &SettingsView, dialog: &Dialog, form: &One, cx: &gpui_kit::App)
     let machine = (target.as_ref())
         .and_then(|target| target.key)
         .map(|key| host.machine(key));
-    let automatic = pairing(view, machine, needs_address, form, cx);
+    let automatic = pairing(machine, needs_address, form);
     let pasting = code || form.pasting.as_ref() == Some(&about);
     let pairing = match automatic {
         Pairing::Mint if !code => Pairing::Mint,
@@ -880,15 +855,12 @@ fn resolve(view: &SettingsView, dialog: &Dialog, form: &One, cx: &gpui_kit::App)
         let via = host.machine(*via);
         // The machine holding the link refuses a level this app's session there does not hold.
         let allowed = match dialog.access {
-            Access::Full => {
-                granted(view, via, "settings:write", cx) == Some(true)
-                    && granted(view, via, "source-control:write", cx) == Some(true)
-            }
+            Access::Full => via.may("settings:write") && via.may("source-control:write"),
             _ => true,
         };
-        manages_access(view, via, cx) && allowed && !form.via_failed.contains(id)
+        manages_access(via) && allowed && !form.via_failed.contains(id)
     });
-    let back = back_offer(view, host.machine(dialog.source), machine, cx);
+    let back = back_offer(view, host.machine(dialog.source), machine);
     let ready = through.is_some()
         || (pick != Pick::Nothing
             && (!needs_address || !address.is_empty())
@@ -1676,7 +1648,7 @@ fn blocked(
         Some("Already linked")
     } else if !target.connected {
         Some("This app is not connected to it")
-    } else if !manages_access(view, machine, cx) {
+    } else if !manages_access(machine) {
         Some("Your session there cannot create pairing codes")
     } else if target.urls.is_empty() {
         Some("No address another machine can reach")
@@ -1700,7 +1672,7 @@ fn several_dialog(
     let host = view.host.read(cx);
     let source_machine = host.machine(dialog.source);
     let source = source_machine.saved.label.clone();
-    let links = outgoing(view, source_machine, cx);
+    let links = outgoing(view, source_machine);
     let machines: Vec<(ServerKey, Target)> = (targets(view, dialog.source, cx).into_iter())
         .filter_map(|target| Some((target.key?, target)))
         .filter(|(key, _)| form.only.as_ref().is_none_or(|only| only.contains(key)))
@@ -1717,9 +1689,8 @@ fn several_dialog(
     let returnable: HashSet<ServerKey> = {
         let host = view.host.read(cx);
         let source = host.machine(dialog.source);
-        let offers = |key: &ServerKey| {
-            back_offer(view, source, Some(host.machine(*key)), cx) == Back::Offered
-        };
+        let offers =
+            |key: &ServerKey| back_offer(view, source, Some(host.machine(*key))) == Back::Offered;
         selectable.iter().copied().filter(offers).collect()
     };
     let returns = !returnable.is_empty();

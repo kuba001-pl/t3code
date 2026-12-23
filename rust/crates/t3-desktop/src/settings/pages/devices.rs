@@ -114,14 +114,10 @@ pub fn render(
     let popup = open.then(|| {
         deferred(
             div().absolute().top(px(32.)).right_0().child(
-                crate::ui::popup(theme)
+                crate::menu::surface(theme)
                     .id("device-add-source-popup")
                     .min_w(px(160.))
-                    .p_1()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        cx.notify();
-                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .child(
                         widgets::menu_item(
                             "device-add-ssh",
@@ -623,14 +619,10 @@ fn row_actions(
     let popup = open.then(|| {
         deferred(
             div().absolute().top(px(32.)).right_0().child(
-                crate::ui::popup(theme)
+                crate::menu::surface(theme)
                     .id(SharedString::from(format!("device-row-popup-{key}")))
                     .min_w(px(160.))
-                    .p_1()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        cx.notify();
-                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .children(extra.map(|(label, action)| {
                         widgets::menu_item(
                             SharedString::from(format!("device-row-extra-{key}")),

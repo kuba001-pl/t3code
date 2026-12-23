@@ -207,6 +207,9 @@ impl ThreadDetails {
 
     /// Runs a script in the drawer and remembers it as the project's last.
     pub fn run_script(&mut self, script: Value, cx: &mut Context<Self>) {
+        if self.session.read(cx).grants.deny("terminal:operate") {
+            return;
+        }
         self.close_menu(cx);
         if let Some(project) = self.project(cx) {
             let mut last = store::client_value(LAST_KEY, cx);
@@ -269,14 +272,21 @@ impl ThreadDetails {
         }
         let open = self.menu == Some(Menu::Scripts);
         let ink = theme.muted_foreground;
+        let watches = self.session.read(cx).grants.deny("terminal:operate");
         let (half, hint) = match primary {
             Some(script) => (
                 rows::primary("details-run-script", theme)
                     .child(icon(glyph(script["icon"].as_str()), px(16.), ink))
                     .child(rows::label(name(&script).to_owned()))
                     .tip(format!("Run {}", name(&script)))
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.run_script(script.clone(), cx)),
+                    .when_else(
+                        watches,
+                        |half| half.opacity(0.64).cursor_not_allowed(),
+                        |half| {
+                            half.on_click(cx.listener(move |this, _, _, cx| {
+                                this.run_script(script.clone(), cx);
+                            }))
+                        },
                     ),
                 "Script actions",
             ),
@@ -317,7 +327,7 @@ impl ThreadDetails {
                 .child(icon(kind, px(16.), ink))
                 .into_any_element()
         };
-        let label = |text: String| div().flex_1().min_w_0().truncate().child(text);
+        let label = |text: String| div().flex_1().min_w_0().child(menu::Name(text.into()));
         let mut body = div();
         for (index, script) in scripts.iter().enumerate() {
             let id = script["id"].as_str().unwrap_or_default();

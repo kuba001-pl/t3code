@@ -463,7 +463,7 @@ impl ThreadDetails {
             .filter(|_| is_repo)
             .map(|number| {
                 div()
-                    .font_family(crate::assets::UI_FONT)
+                    .font_family(crate::prefs::ui_font())
                     .font_weight(FontWeight::NORMAL)
                     .text_color(muted)
                     .child(format!("#{number}"))
@@ -508,7 +508,7 @@ impl ThreadDetails {
                                 .ml_auto()
                                 .pl_2()
                                 .gap_2()
-                                .font_family(crate::assets::MONO_FONT)
+                                .font_family(crate::prefs::mono_font())
                                 .children(number)
                                 .children(changes),
                         ),
@@ -626,7 +626,7 @@ impl ThreadDetails {
             let repository = repository.clone();
             menu::row(("details-other-repository", index), theme)
                 .child(menu::glyph("folder-git", theme.muted_foreground))
-                .child(repository.name.clone())
+                .child(menu::Name(repository.name.clone().into()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.close_menu(cx);
                     this.pick_repository(repository.clone(), cx);

@@ -11,7 +11,6 @@ use gpui_kit::{
     IntoElement, ListState, MouseButton, MouseMoveEvent, ParentElement, Pixels, Render,
     ScrollEvent, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px, size,
 };
-use t3_client::t3_protocol::common::RunStatus;
 use t3_client::t3_protocol::thread::TurnItemBody;
 
 use crate::session::ThreadModel;
@@ -42,10 +41,7 @@ fn from_end(list: &ListState) -> Option<Pixels> {
 pub fn scroll_to_end(model: &Entity<ThreadModel>, theme: &Theme, cx: &App) -> Option<AnyElement> {
     let state = model.read(cx);
     from_end(&state.list)?;
-    let queued = state.detail.as_ref().map_or(0, |detail| {
-        let runs = detail.runs.iter();
-        runs.filter(|run| run.status == RunStatus::Queued).count()
-    });
+    let queued = (state.detail.as_ref()).map_or(0, crate::session::queue::queued_count);
     let list = state.list.clone();
     let hover = theme.border;
     Some(
@@ -310,8 +306,7 @@ impl Render for Minimap {
         let active_mark = active.map(|item| mark_index(item, items, marks));
         let viewport = list.viewport_bounds();
         let gutter = ((f32::from(viewport.size.width)
-            - f32::from(crate::theme::CONTENT_MAX_WIDTH)
-                .min(f32::from(viewport.size.width) - 96.))
+            - f32::from(crate::prefs::chat_width()).min(f32::from(viewport.size.width) - 96.))
             / 2.)
             .floor();
         let width = (gutter - 32.).clamp(0., 40.);

@@ -4,6 +4,7 @@
 //! Two entities, so a streamed token repaints only the timeline: [`Session`] (connection,
 //! config, shell, selection) and [`ThreadModel`] (the open thread's detail and list state).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::rc::Rc;
@@ -37,9 +38,11 @@ mod arrange;
 mod cache;
 pub mod clones;
 pub mod diagnosis;
+pub mod grants;
 mod hosted;
 pub mod machine;
 pub mod picks;
+pub mod queue;
 pub mod rewind;
 pub mod side_chat;
 pub mod triage;
@@ -49,6 +52,7 @@ use crate::bridge::{self, Batch, Pump};
 use crate::environments;
 use crate::thread_list::Group;
 use crate::timeline::{self, Row, Timeline};
+use crate::work_log::detail::Details;
 pub use arrange::DropStep;
 pub use machine::Machine;
 
@@ -103,6 +107,7 @@ pub struct Outgoing {
     pub reply: Option<Value>,
     /// Starts a fresh provider session (`/clear`).
     pub fresh: bool,
+    pub delivery: queue::Delivery,
 }
 
 impl Outgoing {
@@ -177,6 +182,9 @@ pub struct Session {
     /// project's own composer.
     told_clones: HashMap<ProjectId, clones::Told>,
     quiet_clones: HashSet<ProjectId>,
+    /// Clones being started, which get no toast yet.
+    held_clones: HashSet<ProjectId>,
+    waiting: Vec<clones::Waiting>,
     copies: HashMap<ProjectId, clones::Copy>,
     /// The sidebar footer's undo notice (`useThreadUndoNotice`).
     pub undo: Option<UndoNotice>,
@@ -202,6 +210,8 @@ pub struct Session {
     /// Approvals and questions answered (or being answered) this connection; their buttons are
     /// disabled so one click sends one response (`respondingRequestIds`).
     pub responding: HashSet<String>,
+    /// Threads whose Resume is on its way.
+    resuming: HashSet<ThreadId>,
     /// "Edit from here" on its way.
     pub rewinding: Option<rewind::Rewinding>,
     /// The composer's text links a triage playbook.
@@ -287,6 +297,8 @@ pub struct RequestThreadGroup(pub crate::thread_groups::Request);
 
 impl EventEmitter<RequestThreadGroup> for Session {}
 
+impl EventEmitter<crate::subagents::OpenSubagent> for Session {}
+
 /// Opens "Move thread to project" (`openThreadWorkspaceDialog`).
 pub struct RequestThreadMove(pub ThreadId);
 
@@ -349,7 +361,19 @@ impl Session {
     }
 
     fn disconnected(cx: &mut Context<Self>) -> Self {
-        let thread = cx.new(|_| ThreadModel::new());
+        let thread = cx.new(|cx: &mut Context<ThreadModel>| {
+            // "Tool calls in chat" changes which rows there are.
+            let mut shown = crate::prefs::tool_calls();
+            cx.observe_global::<crate::settings::store::ClientSettings>(move |model, cx| {
+                let now = crate::prefs::tool_calls();
+                if std::mem::replace(&mut shown, now) != now {
+                    model.rederive(None, true, cx);
+                    cx.notify();
+                }
+            })
+            .detach();
+            ThreadModel::new()
+        });
         cx.observe(&thread, |this, _, cx| this.follow_rewind(cx))
             .detach();
         Self {
@@ -363,6 +387,8 @@ impl Session {
             favicon_loading: HashSet::new(),
             told_clones: HashMap::new(),
             quiet_clones: HashSet::new(),
+            held_clones: HashSet::new(),
+            waiting: Vec::new(),
             copies: HashMap::new(),
             observed_prs: HashMap::new(),
             issue_states: HashMap::new(),
@@ -379,6 +405,7 @@ impl Session {
             draft_workspace: WorkspaceStrategy::Root { branch: None },
             notice: None,
             responding: HashSet::new(),
+            resuming: HashSet::new(),
             rewinding: None,
             triage_draft: false,
             interrupting: None,
@@ -471,7 +498,7 @@ impl Session {
     /// Whether a send can go out now. The web app refuses to send while the socket is down and
     /// keeps the draft (`useComposerSend`: "Not connected: message not sent").
     pub fn can_send(&self) -> bool {
-        self.is_connected()
+        self.is_connected() && !self.grants.deny("orchestration:operate")
     }
 
     /// Opens a page; the chat comes back on the next thread or draft picked.
@@ -561,6 +588,17 @@ impl Session {
             .as_ref()
             .is_some_and(|(sent_id, sent_at)| sent_id == id && *sent_at >= visited_at);
         if !opened && (!unseen_completion || already_sent) {
+            return;
+        }
+        // Only this window remembers what a session without the right to change threads read.
+        if self.grants.deny("orchestration:operate") {
+            let id = id.clone();
+            self.open_visit = None;
+            if let Some(thread) = self.shell.threads.get_mut(&id) {
+                thread
+                    .extra
+                    .insert("lastVisitedAt".into(), visited_at.into());
+            }
             return;
         }
         let command = Command::ThreadVisit {
@@ -780,7 +818,9 @@ impl Session {
         let root = self.workspace_root_of_thread(&id);
         let kept_at = self.thread_file(&id);
         let away = !self.is_connected();
+        let streams_output = self.supports("commandOutputStreaming");
         self.thread.update(cx, |thread, cx| {
+            thread.details.streams_output = streams_output;
             thread.open(id, root, client, None, cx);
             thread.kept_at = kept_at;
             if away {
@@ -888,6 +928,7 @@ impl Session {
                 if let Some(context) = message.context.clone() {
                     dispatch.extra.insert("context".into(), context);
                 }
+                message.delivery.mark(&mut dispatch, message.fresh);
                 if message.fresh {
                     dispatch.extra.insert("freshContext".into(), true.into());
                 }
@@ -1022,7 +1063,9 @@ impl Session {
                             .unwrap_or_default();
                         this.open_visit = Some(launched.thread_id.clone());
                         let kept_at = this.thread_file(&launched.thread_id);
+                        let streams_output = this.supports("commandOutputStreaming");
                         this.thread.update(cx, |thread, cx| {
+                            thread.details.streams_output = streams_output;
                             thread.open(launched.thread_id, root, client, Some(seed), cx);
                             thread.kept_at = kept_at;
                         });
@@ -1331,8 +1374,13 @@ impl Session {
             return;
         }
         let grouped = self.lists_groups();
-        let shelves =
-            crate::thread_list::Shelves::of(&self.shell, "", crate::time::now_ms(), grouped);
+        let shelves = crate::thread_list::Shelves::of(
+            &self.shell,
+            "",
+            crate::time::now_ms(),
+            grouped,
+            crate::prefs::working_shelf(),
+        );
         let toggled = grouped.then(|| crate::thread_groups::toggled(cx));
         let hidden = |id: &ThreadId| {
             toggled.as_ref().is_some_and(|toggled| {
@@ -1744,6 +1792,20 @@ impl Session {
         .detach();
     }
 
+    /// `onOpenThread`: a thread this one started, beside it or in its place.
+    pub fn open_beside(
+        &mut self,
+        thread: ThreadId,
+        intent: crate::subagents::Intent,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(host) = &self.host {
+            host.update(cx, |host, cx| host.open_beside(thread, intent, cx));
+            return;
+        }
+        cx.emit(crate::subagents::OpenSubagent { thread, intent });
+    }
+
     pub fn show_workflow_run(&mut self, run_id: String, cx: &mut Context<Self>) {
         self.show_workflow_run_on(self.current, run_id, cx);
     }
@@ -1871,6 +1933,8 @@ impl Session {
         self.rpc_on(self.current, method, payload, cx, on_done);
     }
 
+    /// `on_done` runs while the session is borrowed: a view that reads the session in it has to
+    /// put that off with `cx.defer`.
     pub fn rpc_on(
         &mut self,
         server: ServerKey,
@@ -2453,8 +2517,12 @@ pub struct ThreadModel {
     pub facts: u64,
     /// What the list shows, derived from `detail`.
     pub timeline: Timeline,
-    /// Expanded folds and work groups, by key.
+    /// Expanded folds, work groups and entries, by key.
     pub expanded: HashSet<String>,
+    /// How tall the prompts are in full, by their key in `expanded`.
+    pub sent_heights: Rc<RefCell<HashMap<String, f32>>>,
+    /// What the open entries fetched.
+    pub details: Details,
     pub workspace_root: String,
     pub list: ListState,
     pub error: Option<SharedString>,
@@ -2465,17 +2533,20 @@ pub struct ThreadModel {
     client: Option<Client>,
     pump: Option<Pump>,
     task: Option<Task<()>>,
+    /// Reads the thread's copy on disk, shown while its machine is away.
+    kept: Option<Task<()>>,
     /// The last applied sequence, for resuming after a socket loss.
     resume: ResumeCursor,
     /// Text deltas that didn't line up with the held text, for this thread.
     delta_mismatches: u8,
-    /// Repaints the "Working for" row once a second, only while a run is live.
+    /// Repaints what counts seconds once a second, only while something is at work.
     ticker: Option<Task<()>>,
+    pub end: crate::thread_end::State,
     /// The thread's file in the machine's cache.
     kept_at: Option<std::path::PathBuf>,
     /// Writes that file a while after a change; set while one waits.
     keep: Option<Task<()>>,
-    /// The "Working for" row was drawn since its last tick. A thread hidden behind another screen
+    /// What counts seconds was drawn since the last tick. A thread hidden behind another screen
     /// doesn't draw it, so its ticks repaint nothing.
     pub working_drawn: std::cell::Cell<bool>,
 }
@@ -2488,6 +2559,8 @@ impl ThreadModel {
             facts: 0,
             timeline: Timeline::default(),
             expanded: HashSet::new(),
+            sent_heights: Rc::default(),
+            details: Details::default(),
             workspace_root: String::new(),
             list: new_list_state(0),
             error: None,
@@ -2496,12 +2569,14 @@ impl ThreadModel {
             client: None,
             pump: None,
             task: None,
+            kept: None,
             resume: ResumeCursor::default(),
             delta_mismatches: 0,
             ticker: None,
             kept_at: None,
             keep: None,
             working_drawn: std::cell::Cell::new(false),
+            end: crate::thread_end::State::default(),
         }
     }
 
@@ -2550,9 +2625,13 @@ impl ThreadModel {
             return;
         };
         let read = cx.background_spawn(async move { cache::read_thread(&path) });
-        self.task = Some(cx.spawn(async move |this, cx| {
+        // Not in `task`: that one waits for the machine to come back.
+        self.kept = Some(cx.spawn(async move |this, cx| {
             let Some(kept) = read.await else { return };
             let _ = this.update(cx, |this, cx| {
+                if this.detail.is_some() {
+                    return;
+                }
                 this.detail = Some(ThreadDetail::from_snapshot(kept));
                 this.facts += 1;
                 this.rederive(None, true, cx);
@@ -2573,13 +2652,16 @@ impl ThreadModel {
         self.kept_at = None;
         self.pump = None;
         self.task = None;
+        self.kept = None;
         self.ticker = None;
+        self.end = crate::thread_end::State::default();
         self.client = None;
         self.thread_id = None;
         self.detail = None;
         self.facts += 1;
         self.timeline = Timeline::default();
         self.expanded.clear();
+        self.details.clear();
         self.error = None;
         self.wanted = None;
         self.list = new_list_state(0);
@@ -2715,6 +2797,7 @@ impl ThreadModel {
             detail,
             &timeline::Context {
                 expanded: &self.expanded,
+                tool_calls: crate::prefs::tool_calls(),
             },
             from,
         );
@@ -2722,6 +2805,10 @@ impl ThreadModel {
             self.list.reset(self.timeline.rows.len());
         } else if let Some((old, new_len)) = splice {
             self.list.splice(old, new_len);
+        }
+        if !self.expanded.is_empty() {
+            self.details
+                .follow(detail, &self.timeline.rows, self.client.as_ref(), cx);
         }
         self.ensure_ticker(cx);
         if let Some(message) = self.wanted.take() {
@@ -2757,33 +2844,78 @@ impl ThreadModel {
                 .position(|row| matches!(row, Row::User(at) | Row::Assistant(at) if *at == item))
         };
         if place(self.rows()).is_none()
-            && let Some(run) = &detail.rows[item].item.base.run_id
+            && let Some(fold) = self.timeline.fold_over(item).map(str::to_owned)
         {
-            let fold = format!("fold:{run}");
-            if !self.expanded.contains(&fold) {
-                self.toggle(fold, cx);
-            }
+            self.toggle(fold, cx);
         }
         if let Some(row) = place(self.rows()) {
             self.scroll_to_row(row, cx);
         }
     }
 
-    /// Opens or closes a fold or work group.
+    /// An entry's detail changed under it.
+    pub fn redraw_item(&mut self, item: &str, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else { return };
+        let is_item = |at: &usize| detail.rows[*at].item.base.id == item;
+        let row = self.timeline.rows.iter().position(|row| match row {
+            Row::Entry { item, .. } | Row::User(item) => is_item(item),
+            Row::Group { group, .. }
+            | Row::Live { group, .. }
+            | Row::Thinking {
+                group: Some(group), ..
+            } => group.open && group.entries.iter().any(is_item),
+            _ => false,
+        });
+        if let Some(row) = row {
+            self.list.remeasure_items(row..row + 1);
+            cx.notify();
+        }
+    }
+
+    /// Opens or closes a fold, a work group or an entry.
     pub fn toggle(&mut self, key: String, cx: &mut Context<Self>) {
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
         }
         self.rederive(None, false, cx);
+        if self.expanded.is_empty() {
+            self.details.clear();
+        }
         cx.notify();
     }
 
+    /// Whether the machine sends a command's output while it runs, which it may say late.
+    fn stream_output(&mut self, streams: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.details.streams_output, streams) != streams {
+            self.rederive(None, false, cx);
+            cx.notify();
+        }
+    }
+
+    /// Something in the timeline counts seconds: the live run, or a subagent at work.
+    fn keeps_time(&self) -> bool {
+        self.detail.as_ref().is_some_and(|detail| {
+            detail.activity_run().is_some()
+                || (detail.subagents.iter().any(|agent| {
+                    let status = agent["status"].as_str().unwrap_or("");
+                    crate::subagents::logic::is_active(status)
+                }) && self
+                    .timeline
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row, Row::Subagents { .. })))
+        })
+    }
+
+    /// What follows the last row changed its height.
+    pub fn resized_end(&self) {
+        if let Some(last) = self.list.item_count().checked_sub(1) {
+            self.list.remeasure_items(last..last + 1);
+        }
+    }
+
     fn ensure_ticker(&mut self, cx: &mut Context<Self>) {
-        let live = self
-            .detail
-            .as_ref()
-            .is_some_and(|detail| detail.activity_run().is_some());
-        if !live {
+        if !self.keeps_time() {
             self.ticker = None;
             return;
         }
@@ -2797,18 +2929,12 @@ impl ThreadModel {
                     .await;
                 let keep = this
                     .update(cx, |this, cx| {
-                        let Some(ix) = this
-                            .timeline
-                            .rows
-                            .iter()
-                            .position(|row| matches!(row, Row::Working { .. }))
-                        else {
+                        if !this.keeps_time() {
                             // Let `ensure_ticker` start a new one when a run goes live again.
                             this.ticker = None;
                             return false;
-                        };
+                        }
                         if this.working_drawn.take() {
-                            this.list.splice(ix..ix + 1, 1);
                             cx.notify();
                         }
                         true

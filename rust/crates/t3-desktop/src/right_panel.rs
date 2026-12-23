@@ -20,7 +20,7 @@ use crate::attachment_view::{FilePreview, Item, Origin};
 use crate::context_menu::MenuState;
 use crate::copy_reference::CopyTarget;
 use crate::device_panel::{Device, DevicePanel, DevicePanelEvent};
-use crate::diff::{DiffPanel, GitKind, Resolved};
+use crate::diff::{DiffPanel, GitKind, OpenToolDiff, Resolved};
 use crate::files::{FilesEvent, FilesPanel, Target};
 use crate::issues::IssuesView;
 use crate::linked_items::{LinkedItems, LinkedItemsEvent};
@@ -595,6 +595,16 @@ impl RightPanel {
             this.add_menu_open = false;
             this.persist(cx);
             this.sync(cx);
+        })
+        .detach();
+        cx.subscribe(&session, |this, _, event: &OpenSubagent, cx| {
+            this.open_subagent(event, cx);
+        })
+        .detach();
+        cx.subscribe(&session, |this, _, event: &OpenToolDiff, cx| {
+            let choice = crate::diff::Choice::ToolCall(event.clone());
+            this.open(Surface::Diff, cx);
+            this.diff.update(cx, |diff, cx| diff.select(choice, cx));
         })
         .detach();
         cx.subscribe(&session, |this, _, event: &SideChatDeleted, cx| {
@@ -1327,7 +1337,10 @@ impl RightPanel {
             Some(Launch::Device) => self.session.read(cx).surface_thread_id().is_some(),
             Some(Launch::Diff) => true,
             Some(Launch::Files) => self.files.read(cx).workspace(cx).is_some(),
-            Some(Launch::Terminal) => self.terminal.read(cx).available(cx),
+            Some(Launch::Terminal) => {
+                let terminal = self.terminal.read(cx);
+                terminal.available(cx) && !terminal.is_read_only(cx)
+            }
             Some(Launch::PullRequest) => self.thread_pull_request(cx).is_some(),
             Some(Launch::LinkedItems) => has_linked_items(self.session.read(cx)),
             Some(Launch::Subagents) => has_subagents(self.session.read(cx), cx),

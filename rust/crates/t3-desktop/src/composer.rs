@@ -5,6 +5,8 @@
 mod attachments;
 mod draft_store;
 mod handoff;
+pub mod keys;
+mod queued;
 pub use attachments::{ConfirmRemoveImage, DraftRow, SavedDraft, SavedDrafts, draft_written};
 
 use std::collections::{HashMap, HashSet};
@@ -17,9 +19,9 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, deferred, div, px, relative,
+    AnyElement, App, AppContext, ClickEvent, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Window, deferred, div, px, relative,
 };
 use t3_client::store::{
     DraftAnswer, build_answers, is_option_selected, set_custom_answer, toggle_option,
@@ -34,10 +36,12 @@ use t3_client::{ConnectionStatus, FailureCause};
 
 use crate::mentions::{self, Mentions};
 use crate::permissions::{Closed, PermissionsMenu};
+use crate::prefs::chat_width;
+use crate::session::queue::{Delivery, Queue};
 use crate::session::{DraftRestored, Outgoing, Selection, SelectionChanged, Session};
 use crate::settings::widgets::ghost_button;
 use crate::subagents::bar::{BarStatus, bar, is_provider_subagent};
-use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, Theme, mix};
+use crate::theme::{RADIUS, RADIUS_2XL, Theme, mix};
 use crate::ui::{Tipped, icon, provider_icon, theme};
 
 /// `text-sm leading-relaxed`.
@@ -86,6 +90,12 @@ pub struct Composer {
     stashed_prompt: Option<String>,
     /// Terminal excerpts added to chat, as context records by context id (`terminalContexts`).
     terminal_contexts: HashMap<String, serde_json::Value>,
+    /// The queued message in the text box, in place of the thread's draft.
+    editing: Option<queued::Editing>,
+    recalled: keys::Recalled,
+    /// Whether the last frame showed Stop, and when its place became another button.
+    showed_stop: bool,
+    stop_left: Option<std::time::Instant>,
     /// The record of the response the draft replies to (`replyTo`).
     reply: Option<serde_json::Value>,
     /// Threads whose next message starts a fresh provider session (`freshSessionArms`).
@@ -93,6 +103,7 @@ pub struct Composer {
     /// Failed moves hidden here until the machine clears them, and an answer to one on its way.
     dismissed_handoffs: HashSet<String>,
     handoff_busy: bool,
+    child_approvals: Entity<crate::approval::ChildApprovals>,
     attachments: attachments::Attachments,
     _subscriptions: Vec<Subscription>,
 }
@@ -114,7 +125,10 @@ impl Composer {
             vec![
                 cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
                     match event {
-                        InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
+                        InputEvent::PressEnter {
+                            shift: false,
+                            secondary,
+                        } => this.pressed_enter(*secondary, window, cx),
                         InputEvent::Change => {
                             this.cancel_hold(cx);
                             this.typed_answer(cx);
@@ -151,11 +165,19 @@ impl Composer {
                     |this, _, _: &SelectionChanged, window, cx| {
                         this.picker_open = false;
                         this.close_permissions(cx);
+                        this.end_edit(true, window, cx);
                         this.switch_draft(window, cx);
                         cx.notify();
                     },
                 ),
                 cx.subscribe_in(&session, window, Self::restore_draft),
+                cx.subscribe_in(
+                    &session,
+                    window,
+                    |this, _, event: &crate::thread_end::EditQueued, window, cx| {
+                        this.edit_queued(&event.0, window, cx);
+                    },
+                ),
                 cx.subscribe_in(
                     &session,
                     window,
@@ -167,7 +189,8 @@ impl Composer {
                     this.follow_connection(window, cx);
                     cx.notify();
                 }),
-                cx.observe(&thread, |this, _, cx| {
+                cx.observe_in(&thread, window, |this, _, window, cx| {
+                    this.follow_edit(window, cx);
                     this.session.update(cx, Session::settle_picks);
                     cx.notify();
                 }),
@@ -194,8 +217,11 @@ impl Composer {
                     })
                 },
             ];
+        let child_approvals =
+            cx.new(|cx| crate::approval::ChildApprovals::new(session.clone(), cx));
         let mut composer = Self {
             session,
+            child_approvals,
             input,
             chip_ids: Vec::new(),
             chips_settle: false,
@@ -216,6 +242,10 @@ impl Composer {
             question_index: 0,
             stashed_prompt: None,
             terminal_contexts: HashMap::new(),
+            editing: None,
+            showed_stop: false,
+            stop_left: None,
+            recalled: keys::Recalled::default(),
             reply: None,
             fresh: HashSet::new(),
             dismissed_handoffs: HashSet::new(),
@@ -286,8 +316,9 @@ impl Composer {
                         let description = skill["shortDescription"]
                             .as_str()
                             .or(skill["description"].as_str())
-                            .unwrap_or("Run provider skill")
-                            .to_owned();
+                            .map(str::to_owned)
+                            .or_else(|| Some(format!("{} skill", skill["scope"].as_str()?)))
+                            .unwrap_or_default();
                         Some((name, description))
                     })
                     .collect()
@@ -334,7 +365,11 @@ impl Composer {
                                 id: format!("skill:{name}"),
                                 label: name.clone(),
                                 kind: mentions::ItemKind::Skill { name, slash: false },
-                                description,
+                                description: if description.is_empty() {
+                                    "Run provider skill".into()
+                                } else {
+                                    description
+                                },
                             },
                         ))
                     })
@@ -530,11 +565,20 @@ impl Composer {
                 .iter()
                 .find(|provider| provider.instance_id == model.instance_id)
         });
+        let in_menu = crate::settings::store::client_read("showSkillsInSlashMenu", cx)
+            != serde_json::Value::Bool(false);
+        let mut skills = self.provider_skills(cx);
+        // Claude Code lists each skill as a native command too; the command then stands for it.
+        let shadows = in_menu && provider.is_some_and(|entry| entry.driver == "claudeAgent");
+        let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
         if let Some(provider) = provider
             && trigger.start == 0
         {
             items.extend(provider.slash_commands.iter().filter_map(|command| {
                 let name = command["name"].as_str()?.to_owned();
+                if !shadows && skills.iter().any(|(skill, _)| same(skill, &name)) {
+                    return None;
+                }
                 // T3's own `/clear` replaces the provider's; `/compact` needs the server's say.
                 if (name == "clear" && fresh) || name == "compact" {
                     return None;
@@ -551,6 +595,26 @@ impl Composer {
                     description,
                 })
             }));
+        }
+        if in_menu {
+            let mut seen: HashSet<String> = items
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    mentions::ItemKind::ProviderCommand(name) => Some(name.trim().to_lowercase()),
+                    _ => None,
+                })
+                .collect();
+            skills.retain(|(name, _)| seen.insert(name.trim().to_lowercase()));
+            items.extend(
+                skills
+                    .into_iter()
+                    .map(|(name, description)| mentions::Item {
+                        id: format!("skill:{name}"),
+                        label: format!("/skill:{name}"),
+                        kind: mentions::ItemKind::Skill { name, slash: true },
+                        description,
+                    }),
+            );
         }
         mentions::rank_commands(items, &trigger.query)
     }
@@ -772,7 +836,23 @@ impl Composer {
             "v" if modifiers.control && !modifiers.alt && !modifiers.platform => {
                 self.paste(modifiers.shift, window, cx)
             }
-            "escape" if !self.mentions.open() => self.cancel_hold(cx),
+            "escape" if !self.mentions.open() => {
+                let editing = self.editing.is_some();
+                self.cancel_hold(cx) || {
+                    self.end_edit(false, window, cx);
+                    editing
+                }
+            }
+            "enter" if modifiers.control && modifiers.shift && !modifiers.alt => {
+                self.steer_next(cx);
+                true
+            }
+            "up" if modifiers.alt && !modifiers.control && !modifiers.shift => {
+                self.input.read(cx).cursor() == 0 && self.edit_latest(window, cx)
+            }
+            key @ ("up" | "down") if !modifiers.modified() && !self.mentions.open() => {
+                self.step_history(key == "up", window, cx)
+            }
             _ => false,
         };
         if taken {
@@ -1104,6 +1184,19 @@ impl Composer {
     }
 
     /// The question the banner shows, with its request id and the question count.
+    /// `shouldShowComposerContextStrip`.
+    pub fn shows_strip(&self, cx: &App) -> bool {
+        match self.session.read(cx).selection {
+            Selection::Draft { .. } => true,
+            Selection::Thread(_) => {
+                self.provider_subagent(cx).is_none()
+                    && crate::settings::store::client_read("persistComposerContextStrip", cx)
+                        == serde_json::Value::Bool(true)
+            }
+            _ => false,
+        }
+    }
+
     fn active_question(&self, cx: &App) -> Option<(String, Vec<UserInputQuestion>, usize)> {
         let (request_id, questions) = self.pending_question(cx)?;
         let index = self.question_index.min(questions.len().checked_sub(1)?);
@@ -1244,13 +1337,36 @@ impl Composer {
     /// Enter or the primary button: answer the pending question (or go to its next one), or
     /// send the prompt. The text stays until the send is on its way, and comes back if it fails.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_as(false, window, cx);
+    }
+
+    /// The "Send shortcut" setting: Enter may only start a new line, always or in a prompt that
+    /// has several (`composerRequiresModifier`).
+    fn pressed_enter(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let needed = match crate::settings::store::client_value("sendShortcut", cx).as_str() {
+            Some("mod-enter") => true,
+            Some("mod-enter-multiline") => self.input.read(cx).value().contains('\n'),
+            _ => false,
+        };
+        if needed && !secondary {
+            self.input
+                .update(cx, |input, cx| input.insert("\n", window, cx));
+            return;
+        }
+        self.submit_as(secondary, window, cx);
+    }
+
+    /// With `other`, a message for a running turn does the opposite of the "Follow-up behavior"
+    /// setting; on an empty composer it sends the next queued message.
+    pub fn submit_as(&mut self, other: bool, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         // A new thread is being launched from this draft; one send makes one thread.
         if session.thread.read(cx).busy {
             return;
         }
         let text = self.input.read(cx).value().to_string();
-        if let Some(prompt) = crate::session::side_chat::parse_command(&text)
+        if self.editing.is_none()
+            && let Some(prompt) = crate::session::side_chat::parse_command(&text)
             && self.submit_side_chat(prompt, window, cx)
         {
             return;
@@ -1281,10 +1397,19 @@ impl Composer {
             return;
         }
         let text = self.input.read(cx).value().trim().to_owned();
-        if text.is_empty() && self.attached(cx).is_empty() || self.send_block(cx).is_some() {
+        if text.is_empty() && self.attached(cx).is_empty() {
+            if other {
+                self.steer_next(cx);
+            } else {
+                self.resume(cx);
+            }
+            return;
+        }
+        if self.send_block(cx).is_some() {
             return;
         }
         if text.eq_ignore_ascii_case("/clear")
+            && self.editing.is_none()
             && self.reply.is_none()
             && self.attached(cx).is_empty()
             && self.fresh_offered(cx)
@@ -1295,7 +1420,7 @@ impl Composer {
         }
         if !self.attachments_ready(cx) {
             if self.session.read(cx).can_send() {
-                self.hold(window, cx);
+                self.hold(other, window, cx);
             }
             return;
         }
@@ -1305,8 +1430,13 @@ impl Composer {
             attachments: self.attached(cx).to_vec(),
             reply: self.reply.clone(),
             fresh: self.is_fresh(cx),
+            delivery: self.session.read(cx).delivery(other, cx),
             text,
         };
+        if self.editing.is_some() {
+            self.save_edit(message, window, cx);
+            return;
+        }
         let sent = self
             .session
             .update(cx, |session, cx| session.send(message, model, cx));
@@ -1349,7 +1479,7 @@ impl Composer {
             return true;
         }
         if !self.attachments_ready(cx) {
-            self.hold(window, cx);
+            self.hold(false, window, cx);
             return true;
         }
         let model = self.effective_model(cx);
@@ -1360,6 +1490,7 @@ impl Composer {
                 attachments,
                 reply: self.reply.clone(),
                 fresh: false,
+                delivery: Delivery::Auto,
             },
             model,
         ));
@@ -1373,8 +1504,41 @@ impl Composer {
         true
     }
 
+    /// "Send into the current turn", for the first queued message.
+    fn steer_next(&mut self, cx: &mut Context<Self>) {
+        self.session.update(cx, |session, cx| {
+            let model = session.thread.read(cx);
+            let next = model.detail.as_ref().and_then(|detail| {
+                let queue = Queue::of(detail);
+                let next = queue.runs.first().filter(|next| queue.can_send(next))?;
+                Some(next.run.id.clone())
+            });
+            if let Some(run) = next.filter(|_| session.can_send()) {
+                session.send_queued(&run, cx, |_| {});
+            }
+        });
+    }
+
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
         self.session.update(cx, Session::interrupt);
+    }
+
+    /// Whether an empty composer offers Resume; `Some(true)` while that is on its way.
+    fn resume_state(&self, cx: &App) -> Option<bool> {
+        let session = self.session.read(cx);
+        let state = session.resume_state(cx).filter(|_| {
+            self.editing.is_none() && self.attached(cx).is_empty() && !self.is_running(cx)
+        });
+        state.filter(|_| self.input.read(cx).value().trim().is_empty())
+    }
+
+    fn resume(&mut self, cx: &mut Context<Self>) {
+        if self.resume_state(cx) != Some(false) || self.send_block(cx).is_some() {
+            return;
+        }
+        let model = self.effective_model(cx);
+        self.session
+            .update(cx, |session, cx| session.resume(model, cx));
     }
 
     /// `(provider, model)` for a selection, from the server's catalog.
@@ -1414,6 +1578,7 @@ impl Composer {
             .appearance(false)
             .bordered(false)
             .xsmall()
+            .font_family(crate::prefs::composer_font())
             .text_sm()
             .line_height(BODY_LINE)
     }
@@ -1532,6 +1697,7 @@ impl Composer {
                 .text_color(theme.foreground.opacity(0.85))
                 .child(question.question.clone()),
         );
+        let locked = self.session.read(cx).grants.deny("orchestration:operate");
         let mut options = div().flex().flex_col().pl_4().pr_4().pb_1();
         for (number, option) in question.options.iter().enumerate() {
             let value = option.value.clone().unwrap_or_else(|| option.label.clone());
@@ -1549,16 +1715,19 @@ impl Composer {
                     .rounded(px(6.))
                     .py(px(6.))
                     .pl(px(6.))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover))
+                    .when(locked, |row| row.opacity(0.5))
                     .text_color(if selected {
                         theme.foreground
                     } else {
                         theme.foreground.opacity(0.7)
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.choose(value.clone(), window, cx);
-                    }))
+                    .when(!locked, |row| {
+                        row.cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose(value.clone(), window, cx);
+                            }))
+                    })
                     .child(radio(selected, multi, theme).mt(px(2.)))
                     .child(
                         div()
@@ -2230,6 +2399,89 @@ fn effort_descriptor(model: &ServerProviderModel) -> Option<(String, Vec<EffortO
         })
 }
 
+/// The effort as rising bars (`EffortGlyph`).
+#[derive(Clone, Copy)]
+struct EffortBars {
+    count: usize,
+    filled: usize,
+    named: bool,
+}
+
+/// `resolveEffortGlyph`: one bar per ordinary level, an off level as none filled.
+fn effort_glyph(model: &ServerProviderModel, chosen: Option<String>) -> Option<EffortBars> {
+    let descriptors = model.capabilities.as_ref()?.option_descriptors.as_ref()?;
+    let (options, extra) = descriptors.iter().find_map(|descriptor| match descriptor {
+        ProviderOptionDescriptor::Select {
+            id, options, extra, ..
+        } if id == "reasoningEffort" || id == "effort" => Some((options, extra)),
+        _ => None,
+    })?;
+    let injected = extra.get("promptInjectedValues").and_then(|v| v.as_array());
+    let special = |id: &str| {
+        matches!(id, "ultracode" | "max" | "default" | "ultra")
+            || injected.is_some_and(|ids| ids.iter().any(|value| value.as_str() == Some(id)))
+    };
+    let off = |id: &str| matches!(id, "off" | "none");
+    let current = chosen.or_else(|| {
+        let default = options
+            .iter()
+            .find(|option| option.is_default == Some(true));
+        default.map(|option| option.id.clone())
+    })?;
+    let mut levels: Vec<&str> = options.iter().map(|option| option.id.as_str()).collect();
+    levels.retain(|id| !special(id));
+    if !(2..=7).contains(&levels.len()) {
+        return None;
+    }
+    if levels.last().is_some_and(|id| off(id)) {
+        levels.reverse();
+    }
+    let from_off = off(levels[0]);
+    let count = levels.len() - usize::from(from_off);
+    if special(&current) {
+        return Some(EffortBars {
+            count,
+            filled: count,
+            named: true,
+        });
+    }
+    let index = levels.iter().position(|id| *id == current)?;
+    Some(EffortBars {
+        count,
+        filled: index + usize::from(!from_off),
+        named: false,
+    })
+}
+
+impl EffortBars {
+    const HIGHEST: f32 = 12.;
+
+    fn width(self) -> f32 {
+        4. * self.count as f32 - 2.
+    }
+
+    fn draw(self, color: gpui_kit::Hsla) -> gpui_kit::Div {
+        let step = (Self::HIGHEST / 2. / self.count.saturating_sub(1).max(1) as f32)
+            .round()
+            .max(1.);
+        div()
+            .flex()
+            .flex_none()
+            .items_end()
+            .self_center()
+            .gap(px(2.))
+            .h(px(14.))
+            .pb(px(2.))
+            .children((0..self.count).map(|index| {
+                let below = (self.count - 1 - index) as f32;
+                div()
+                    .w(px(2.))
+                    .h(px(Self::HIGHEST - below * step))
+                    .bg(color.opacity(if index < self.filled { 1. } else { 0.4 }))
+            }))
+    }
+}
+
 fn chosen_effort(selection: &ModelSelection) -> Option<String> {
     selection.options.as_ref()?.iter().find_map(|option| {
         match (&option.value, option.id.as_str()) {
@@ -2470,8 +2722,11 @@ fn ghost_icon_button(
         .child(icon(name, px(16.), theme.muted_foreground))
 }
 
+/// `STOP_LANDED_CLICK_GUARD_MS`.
+const STOP_CLICK_GUARD: Duration = Duration::from_millis(500);
+
 /// Stop; inert while the stop it already sent lands (`stopPhase` "pending").
-fn stop_button(theme: &Theme, size: f32, stopping: bool, cx: &Context<Composer>) -> AnyElement {
+fn stop_button(theme: &Theme, size: f32, disabled: bool, cx: &Context<Composer>) -> AnyElement {
     let destructive = theme.destructive;
     div()
         .id("stop")
@@ -2483,12 +2738,19 @@ fn stop_button(theme: &Theme, size: f32, stopping: bool, cx: &Context<Composer>)
         .rounded_full()
         .bg(destructive.opacity(0.9))
         .when_else(
-            stopping,
+            disabled,
             |button| button.opacity(0.64),
             |button| {
                 button
                     .cursor_pointer()
                     .hover(move |style| style.bg(destructive))
+                    .tip(
+                        if crate::keybindings::is_bound("thread.stop", "escape", cx) {
+                            "Interrupt (Esc)"
+                        } else {
+                            "Interrupt"
+                        },
+                    )
                     .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)))
             },
         )
@@ -2528,6 +2790,7 @@ impl Render for Composer {
         }
         let theme = theme(cx).clone();
         let is_draft = matches!(self.session.read(cx).selection, Selection::Draft { .. });
+        let keeps_strip = !is_draft && self.shows_strip(cx);
         self.sync_question(window, cx);
         self.typed_answer(cx);
         let question = self.active_question(cx);
@@ -2564,8 +2827,11 @@ impl Render for Composer {
         let notice = session.notice.clone();
         let running = self.is_running(cx);
         let stopping = session.is_interrupting(cx);
+        let locked = session.grants.deny("orchestration:operate");
         let blocked = self.send_block(cx);
-        let can_send = session.can_send() && !session.thread.read(cx).busy && blocked.is_none();
+        let saving = self.editing.as_ref().is_some_and(|editing| editing.saving);
+        let can_send =
+            session.can_send() && !session.thread.read(cx).busy && blocked.is_none() && !saving;
         let has_text =
             !self.input.read(cx).value().trim().is_empty() || !self.attached(cx).is_empty();
         let selection = self.effective_model(cx);
@@ -2577,6 +2843,34 @@ impl Render for Composer {
         let mode_chip = (matches!(session.selection, Selection::Thread(_)) && mode != default_mode)
             .then(|| crate::ui::runtime_mode_label(mode));
 
+        let follow_up = match (running, session.delivery(false, cx)) {
+            _ if self.editing.is_some() => "Update queued message",
+            (false, _) | (_, Delivery::Auto) => "Submit message",
+            (true, Delivery::Steer) => "Click to steer, Ctrl-click or Ctrl+Enter to queue",
+            (true, Delivery::Queue) if session.delivery(true, cx) == Delivery::Steer => {
+                "Click to queue, Ctrl-click or Ctrl+Enter to steer"
+            }
+            (true, Delivery::Queue) => "Queue message",
+        };
+        let resume = self.resume_state(cx);
+        let follow_up = if resume.is_some() {
+            "Resume thread"
+        } else {
+            follow_up
+        };
+        let sendable = can_send && (has_text || resume == Some(false));
+        let glyph = match session.delivery(window.modifiers().secondary(cx), cx) {
+            _ if self.editing.is_some() => "check",
+            _ if resume.is_some() => "play-filled",
+            Delivery::Auto => "composer-send",
+            Delivery::Queue => "list-plus",
+            Delivery::Steer => "corner-up-right",
+        };
+        let shows_stop = running && !has_text && self.editing.is_none();
+        if !shows_stop && self.showed_stop {
+            self.stop_left = Some(std::time::Instant::now());
+        }
+        self.showed_stop = shows_stop;
         let primary: AnyElement = if let Some((request_id, questions, index)) = &question {
             let index = *index;
             let last = index + 1 >= questions.len();
@@ -2626,8 +2920,8 @@ impl Render for Composer {
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                 .child(label)
                 .into_any_element()
-        } else if running && !has_text {
-            stop_button(&theme, 32., stopping, cx)
+        } else if shows_stop {
+            stop_button(&theme, 32., stopping || locked, cx)
         } else {
             let hover = theme.primary_hover;
             div()
@@ -2640,22 +2934,35 @@ impl Render for Composer {
                 .rounded_full()
                 .map(|button| {
                     // `bg-message-action`, and `disabled:bg-foreground/12`.
-                    let (bg, ink) = if has_text && can_send {
+                    let (bg, ink) = if sendable {
                         (theme.primary, theme.primary_foreground)
                     } else {
                         (theme.foreground.opacity(0.12), theme.muted_foreground)
                     };
-                    button.bg(bg).child(icon("composer-send", px(14.), ink))
+                    let size = if glyph == "composer-send" { 14. } else { 16. };
+                    button.bg(bg).child(icon(glyph, px(size), ink))
                 })
-                .when(has_text && can_send, |button| {
+                .when(sendable, |button| {
                     button.cursor_pointer().hover(move |style| style.bg(hover))
                 })
-                .when_some(blocked, Tipped::tip)
-                .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+                .map(|button| match blocked {
+                    Some(blocked) => button.tip(blocked),
+                    None if !can_send => button,
+                    None => button.tip(follow_up),
+                })
+                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                    // Clicks meant for Stop must not start the thread again.
+                    let left = this.stop_left.map(|left| left.elapsed());
+                    if left.is_some_and(|left| left < STOP_CLICK_GUARD) {
+                        return;
+                    }
+                    this.submit_as(event.modifiers().secondary(cx), window, cx);
+                }))
                 .into_any_element()
         };
         // A question keeps the stop button beside its submit pill, and Previous before it.
-        let stop = (question.is_some() && running).then(|| stop_button(&theme, 28., stopping, cx));
+        let stop = (question.is_some() && running)
+            .then(|| stop_button(&theme, 28., stopping || locked, cx));
         let previous = question
             .as_ref()
             .is_some_and(|(_, _, index)| *index > 0)
@@ -2683,7 +2990,7 @@ impl Render for Composer {
             });
 
         let hover = theme.accent;
-        let (model_name, effort_label) = match catalog {
+        let (model_name, effort_label, effort_bars) = match catalog {
             Some((provider, model)) => {
                 let name = crate::model_name::trigger_name(
                     &model.name,
@@ -2699,24 +3006,31 @@ impl Render for Composer {
                         })
                         .map(|(_, label, _)| label)
                 });
-                (name, effort)
+                let bars = crate::prefs::effort_bars()
+                    .then(|| effort_glyph(model, selection.as_ref().and_then(chosen_effort)))
+                    .flatten();
+                (name, effort, bars)
             }
             None => (
                 selection
                     .as_ref()
                     .map_or_else(|| "No model".into(), |s| s.model.clone()),
                 None,
+                None,
             ),
         };
         let (bar_model, bar_effort) = (model_name.clone(), effort_label.clone());
+        // Levels off the bar scale keep their word beside the bars.
+        let effort_label = effort_label.filter(|_| effort_bars.is_none_or(|bars| bars.named));
         // `resolveRestingComposerControlsLayout`: the permissions chip drops its label first.
         let labels = {
             // Medium weight runs about 2% wider than what is measured.
             let text = |text: &str| f32::from(crate::ui::text_width(text, px(14.), window)) * 1.02;
-            let effort = effort_label.as_ref().map_or(0., |label| 4. + text(label));
+            let effort = effort_label.as_ref().map_or(0., |label| 4. + text(label))
+                + effort_bars.map_or(0., |bars| 4. + bars.width());
             let model = 40. + text(&model_name).min(224.) + effort;
             let submit = if question.is_some() { 105. } else { 32. };
-            let row = self.width.min(f32::from(CONTENT_MAX_WIDTH)) - 18.;
+            let row = self.width.min(f32::from(chat_width())) - 18.;
             model
                 + 40.
                 + mode_chip.map_or(0., |(label, _)| text(label))
@@ -2755,6 +3069,7 @@ impl Render for Composer {
                         .flex()
                         .gap_1()
                         .child(div().max_w(px(224.)).truncate().child(model_name))
+                        .children(effort_bars.map(|bars| bars.draw(theme.muted_foreground)))
                         .children(effort_label.map(|effort| {
                             div()
                                 .font_weight(FontWeight::NORMAL)
@@ -2904,7 +3219,7 @@ impl Render for Composer {
                     bar_effort.map(Into::into),
                     self.bar_status.clone(),
                     parent,
-                    self.width.min(f32::from(CONTENT_MAX_WIDTH)),
+                    self.width.min(f32::from(chat_width())),
                     &theme,
                 ))
             }
@@ -2913,6 +3228,10 @@ impl Render for Composer {
 
         let this = cx.entity();
         div()
+            // Ctrl turns the send button into the other action while it is held.
+            .when(running && has_text, |composer| {
+                composer.on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
+            })
             .relative()
             .flex()
             .w_full()
@@ -2945,10 +3264,12 @@ impl Render for Composer {
                     .flex()
                     .flex_col()
                     .w_full()
-                    .max_w(CONTENT_MAX_WIDTH)
+                    .max_w(chat_width())
                     .relative()
                     .when(!is_draft, |column| {
-                        column.children(self.notices(false, &theme, cx))
+                        column
+                            .child(self.child_approvals.clone())
+                            .children(self.notices(false, &theme, cx))
                     })
                     .children(notice.map(|notice| {
                         div()
@@ -2996,6 +3317,9 @@ impl Render for Composer {
                             }))
                             .child(card),
                     )
+                    .when(keeps_strip, |column| {
+                        column.children(self.context_strip.clone())
+                    })
                     .when(is_draft, |column| {
                         // Out of flow, so a notice never moves the centred composer.
                         let notices = div()

@@ -15,8 +15,9 @@ use serde_json::Value;
 
 use super::logic::{self, Outcome, Primary};
 use super::{ComposerMode, Menu, PrDetail, PrDetailEvent, Tab};
-use crate::assets::{MONO_FONT, UI_FONT};
 use crate::issues::{actor, avatar, label_chip, markdown};
+use crate::menu;
+use crate::prefs::{mono_font, ui_font};
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
 use crate::ui::{Tipped, icon, popup, theme};
@@ -582,9 +583,7 @@ impl PrDetail {
                     this.over_trigger = *hovered;
                     cx.notify();
                 }))
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.toggle_menu(Menu::Checkout, window, cx)),
-                ),
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Checkout, cx))),
             )
             .children(checkout_open.then(|| {
                 deferred(
@@ -618,8 +617,8 @@ impl PrDetail {
                         this.over_trigger = *hovered;
                         cx.notify();
                     }))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_menu(Menu::Actions, window, cx);
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_menu(Menu::Actions, cx);
                     }))
                     .child(icon("ellipsis", px(16.), theme.muted_foreground)),
             )
@@ -651,16 +650,13 @@ impl PrDetail {
         id: &'static str,
         cx: &mut Context<Self>,
         theme: &Theme,
-    ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        popup(theme)
+    ) -> menu::Surface {
+        menu::surface(theme)
             .id(id)
-            .track_focus(&self.menu_focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.menu = None;
-                    this.armed = None;
-                    cx.notify();
-                }
+            .on_escape(cx.listener(|this, (), _, cx| {
+                this.menu = None;
+                this.armed = None;
+                cx.notify();
             }))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if !this.over_trigger {
@@ -726,7 +722,7 @@ impl PrDetail {
                     tone: Option<Hsla>| {
             let hover = theme.accent;
             let fg = tone.unwrap_or(theme.foreground);
-            div()
+            let row = div()
                 .id(id)
                 .flex()
                 .items_center()
@@ -739,7 +735,14 @@ impl PrDetail {
                 .text_color(fg)
                 .hover(move |style| style.bg(hover))
                 .child(icon(icon_name, px(14.), tone.unwrap_or(theme.muted_foreground)).mx(px(-2.)))
-                .child(div().flex_1().min_w_0().whitespace_nowrap().child(label))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .child(label.clone()),
+                );
+            menu::reachable(row, label, hover)
         };
         let shortcut = |keys: &'static str| {
             div()
@@ -835,28 +838,26 @@ impl PrDetail {
                 let checked = selected.as_deref() == Some(method.as_str());
                 let label = logic::merge_method_label(&method);
                 let hover = theme.accent;
-                group.push(
-                    div()
-                        .id(ElementId::Name(format!("pr-menu-method-{method}").into()))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .min_h(px(28.))
-                        .px_2()
-                        .py_1()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
-                        .hover(move |style| style.bg(hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.merge_method = Some(method.clone());
-                            this.menu = None;
-                            cx.notify();
-                        }))
-                        .child(icon("git-merge", px(14.), theme.muted_foreground).mx(px(-2.)))
-                        .child(label)
-                        .into_any_element(),
-                );
+                let row = div()
+                    .id(ElementId::Name(format!("pr-menu-method-{method}").into()))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_h(px(28.))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.merge_method = Some(method.clone());
+                        this.menu = None;
+                        cx.notify();
+                    }))
+                    .child(icon("git-merge", px(14.), theme.muted_foreground).mx(px(-2.)))
+                    .child(label);
+                group.push(menu::reachable(row, label, hover).into_any_element());
             }
         }
         if !group.is_empty() {
@@ -960,7 +961,7 @@ impl PrDetail {
                 .flex()
                 .flex_none()
                 .gap_1()
-                .font_family(MONO_FONT)
+                .font_family(mono_font())
                 .text_size(px(size))
                 .line_height(px(16.))
                 .when(additions > 0 || deletions > 0, |stat| {
@@ -1004,7 +1005,7 @@ impl PrDetail {
                         .min_w_0()
                         .items_center()
                         .gap(px(6.))
-                        .font_family(MONO_FONT)
+                        .font_family(mono_font())
                         .text_size(px(11.))
                         .text_color(faint)
                         .child(icon("layers", px(12.), faint))
@@ -1078,7 +1079,7 @@ impl PrDetail {
                             .px_1()
                             .py(px(2.))
                             .rounded(px(4.))
-                            .font_family(MONO_FONT)
+                            .font_family(mono_font())
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
                             .tip("Copy checkout command")
@@ -1109,7 +1110,7 @@ impl PrDetail {
                             .min_w_0()
                             .items_center()
                             .gap(px(6.))
-                            .font_family(MONO_FONT)
+                            .font_family(mono_font())
                             .text_color(faint)
                             .child(
                                 div()
@@ -1643,15 +1644,15 @@ impl PrDetail {
                     this.over_trigger = *hovered;
                     cx.notify();
                 }))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_menu(Menu::CommentFilter, window, cx);
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_menu(Menu::CommentFilter, cx);
                 })),
             )
             .children(filter_open.then(|| {
                 let check_row =
                     |id: &'static str, label: &'static str, checked: bool, flip: fn(&mut Self)| {
                         let hover = theme.accent;
-                        div()
+                        let row = div()
                             .id(id)
                             .flex()
                             .items_center()
@@ -1669,7 +1670,8 @@ impl PrDetail {
                             .child(div().flex().w(px(16.)).children(
                                 checked.then(|| icon("check", px(14.), theme.foreground)),
                             ))
-                            .child(label)
+                            .child(label);
+                        menu::reachable(row, label, hover)
                     };
                 let bots = check_row("pr-filter-bots", "Bot comments", self.show_bots, |this| {
                     this.show_bots = !this.show_bots;
@@ -1908,7 +1910,7 @@ impl PrDetail {
                         div()
                             .min_w_0()
                             .truncate()
-                            .font_family(MONO_FONT)
+                            .font_family(mono_font())
                             .child(path),
                     )
                     .when(outdated, |row| {
@@ -2369,8 +2371,8 @@ impl PrDetail {
                                     cx.notify();
                                 }))
                                 .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.toggle_menu(Menu::Verdict, window, cx);
+                                    |this, _, _, cx| {
+                                        this.toggle_menu(Menu::Verdict, cx);
                                     },
                                 )),
                             )
@@ -2379,7 +2381,7 @@ impl PrDetail {
                                     let verdict = *verdict;
                                     let (glyph, label) = verdict_presentation(verdict);
                                     let hover = theme.accent;
-                                    div()
+                                    let row = div()
                                         .id(ElementId::Name(format!("pr-verdict-{verdict}").into()))
                                         .flex()
                                         .items_center()
@@ -2395,7 +2397,8 @@ impl PrDetail {
                                             cx.notify();
                                         }))
                                         .child(icon(glyph, px(12.), theme.foreground))
-                                        .child(label)
+                                        .child(label);
+                                    menu::reachable(row, label, hover)
                                 });
                                 let rows: Vec<_> = rows.collect();
                                 deferred(
@@ -2690,7 +2693,7 @@ impl Render for PrDetail {
             .flex_col()
             .size_full()
             .bg(theme.background)
-            .font_family(UI_FONT)
+            .font_family(ui_font())
             .when(!self.embedded, |panel| {
                 panel.child(self.tab_strip(&theme, cx))
             })

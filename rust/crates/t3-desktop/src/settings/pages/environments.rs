@@ -17,8 +17,8 @@ use crate::menu::{self, HasSubmenus, Submenus};
 use crate::session::Session;
 use crate::session::diagnosis::{Diagnosis, Hop};
 use crate::session::machine::{MACHINE_KINDS, Machine, kind_icon};
+use crate::settings::SettingsView;
 use crate::settings::widgets;
-use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
 use crate::toast::{Kind, Toast, show as toast};
 use crate::ui::{Tipped, icon};
@@ -561,7 +561,12 @@ fn menu_popup(
     };
     let item = |glyph: Option<&'static str>, label: &'static str, pick: Pick| {
         let glyph = glyph.map(|name| icon(name, px(16.), ink).mx(px(-2.)));
-        act(menu::row(label, theme).children(glyph).child(label), pick)
+        act(
+            menu::row(label, theme)
+                .children(glyph)
+                .child(menu::Name(label.into())),
+            pick,
+        )
     };
     let pinned = machine.saved.pinned;
     let routes_open = view.unfolded.contains(&format!("env-routes-{key}"));
@@ -592,7 +597,7 @@ fn menu_popup(
     });
     let remove = "Remove from this device…";
     let remove = act(
-        menu::danger_row(remove, theme).child(remove),
+        menu::danger_row(remove, theme).child(menu::Name(remove.into())),
         confirm_remove,
     );
     gpui_kit::deferred(
@@ -605,6 +610,10 @@ fn menu_popup(
                         this.open_menu = None;
                         cx.notify();
                     }
+                }))
+                .on_escape(cx.listener(|this, (), _, cx| {
+                    this.open_menu = None;
+                    cx.notify();
                 }))
                 .children(rows)
                 .when(full, |menu| {
@@ -622,10 +631,11 @@ fn menu_popup(
 
 /// Why this app cannot change a machine's own settings now.
 fn locked(view: &SettingsView, key: ServerKey, cx: &gpui_kit::App) -> bool {
-    match super::connections::session_of(view, key, cx) {
-        Some(Load::Ready(session)) => !super::connections::grants(session, "settings:write"),
-        _ => false,
-    }
+    view.host
+        .read(cx)
+        .machine(key)
+        .grants
+        .deny("settings:write")
 }
 
 /// `EnvironmentIconMenu`.
@@ -654,7 +664,7 @@ fn icon_menu(
         icon(machine.icon(), px(16.), ink)
             .mx(px(-2.))
             .into_any_element(),
-        "Icon",
+        menu::Name("Icon".into()),
         None,
         theme,
         cx,
@@ -792,7 +802,7 @@ fn diagnosis_panel(
     let (labels, values): (Vec<_>, Vec<_>) = diagnosis.facts.iter().cloned().unzip();
     let facts =
         div()
-            .font_family(crate::assets::MONO_FONT)
+            .font_family(crate::prefs::mono_font())
             .children(labels.into_iter().zip(values).map(|(label, value)| {
                 div()
                     .flex()
@@ -873,7 +883,7 @@ impl Render for DraggedRoute {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = crate::ui::theme(cx);
         div()
-            .font_family(crate::assets::UI_FONT)
+            .font_family(crate::prefs::ui_font())
             .px_2()
             .py_2()
             .rounded(px(6.))

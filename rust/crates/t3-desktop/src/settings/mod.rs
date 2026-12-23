@@ -1,6 +1,7 @@
 //! Settings (`routes/_chat.settings*.tsx`): the `AppRouteModal` over the app, its section
 //! navigation with search (`SettingsSidebarNav`), the breadcrumb header and the pages.
 
+pub mod lock;
 pub mod pages;
 pub use pages::appearance::{Card as ThemeCard, cards as theme_cards, set_halves, use_theme};
 pub use pages::color_picker::{hex_to_hsv, hsv_to_hex};
@@ -14,6 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -34,7 +36,7 @@ use crate::ui::{icon, theme};
 use widgets::{fade, nav_bg};
 
 /// `AppRouteModal`'s popup transition (`duration-150`).
-pub const MOTION: std::time::Duration = std::time::Duration::from_millis(150);
+pub const MOTION: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Page {
@@ -227,6 +229,9 @@ impl Page {
         }
     }
 }
+
+/// A press and the click it ends in are closer than this.
+const SAME_CLICK: Duration = Duration::from_millis(500);
 
 /// `ALL_SETTINGS_NAV_GROUPS`: heading, whether it's hidden, and the pages.
 const NAV_GROUPS: [(&str, bool, &[Page]); 5] = [
@@ -507,9 +512,13 @@ pub struct SettingsView {
     nav_scroll: ScrollHandle,
     /// The open select or menu, by its id.
     pub open_menu: Option<SharedString>,
+    /// The menu a press outside just closed, so its own trigger does not open it again.
+    shut: Option<(SharedString, Instant)>,
     /// The highlighted row of the open select, and what its rows do, for the keyboard.
     pub menu_at: Cell<Option<usize>>,
-    pub menu_rows: RefCell<Vec<(usize, Action)>>,
+    pub menu_rows: RefCell<Vec<(usize, Action, String)>>,
+    /// The letters typed into the open select, and when.
+    menu_typed: (String, Option<Instant>),
     pub submenus: crate::menu::Submenus,
     /// Text fields by id, made on first render.
     pub inputs: HashMap<String, Entity<InputState>>,
@@ -570,6 +579,12 @@ impl SettingsView {
                 this.follow_scope(cx);
                 cx.notify();
             }),
+            // A focused control that leaves the page must not take the keys with it.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if !this.leaving {
+                    window.focus(&this.focus, cx);
+                }
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() && this.page == Page::Connections {
                     pages::links::window_shown(this, cx);
@@ -587,8 +602,10 @@ impl SettingsView {
             scroll: ScrollHandle::new(),
             nav_scroll: ScrollHandle::new(),
             open_menu: None,
+            shut: None,
             menu_at: Default::default(),
             menu_rows: Default::default(),
+            menu_typed: Default::default(),
             submenus: crate::menu::Submenus::default(),
             inputs: HashMap::new(),
             unfolded: HashSet::new(),
@@ -940,8 +957,17 @@ impl SettingsView {
         input
     }
 
+    pub fn pressed_outside(&mut self, cx: &mut Context<Self>) {
+        self.shut = self.open_menu.take().map(|id| (id, Instant::now()));
+        cx.notify();
+    }
+
     pub fn toggle_menu(&mut self, id: impl Into<SharedString>, cx: &mut Context<Self>) {
         let id = id.into();
+        let shut = self.shut.take();
+        if shut.is_some_and(|(shut, at)| shut == id && at.elapsed() < SAME_CLICK) {
+            return;
+        }
         self.menu_at.set(None);
         self.menu_rows.get_mut().clear();
         self.open_menu = if self.open_menu.as_ref() == Some(&id) {
@@ -1008,7 +1034,8 @@ impl SettingsView {
     }
 
     /// A key for the open select, wherever the focus is: it moves the highlight or picks.
-    pub fn select_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+    pub fn select_key(&mut self, keys: &gpui_kit::Keystroke, cx: &mut Context<Self>) -> bool {
+        let key = keys.key.as_str();
         let rows = self.menu_rows.get_mut();
         if self.open_menu.is_none() || rows.is_empty() {
             return false;
@@ -1029,7 +1056,27 @@ impl SettingsView {
                     pick(self, cx);
                 }
             }
-            _ => return false,
+            _ => {
+                let letter = keys.key_char.as_deref().filter(|_| {
+                    !keys.modifiers.control && !keys.modifiers.alt && !keys.modifiers.platform
+                });
+                let Some(letter) = letter.filter(|letter| !letter.chars().any(char::is_control))
+                else {
+                    return false;
+                };
+                let now = Instant::now();
+                let (typed, last) = &mut self.menu_typed;
+                if last.is_none_or(|last| now - last > crate::menu::TYPING) {
+                    typed.clear();
+                }
+                typed.push_str(&letter.to_lowercase());
+                *last = Some(now);
+                let rows: Vec<(usize, String)> =
+                    rows.iter().map(|row| (row.0, row.2.clone())).collect();
+                if let Some(row) = widgets::select_typed(&rows, at, typed) {
+                    self.menu_at.set(Some(row));
+                }
+            }
         }
         cx.stop_propagation();
         cx.notify();
@@ -1041,7 +1088,7 @@ impl SettingsView {
             cx.stop_propagation();
             return;
         }
-        if self.select_key(&event.keystroke.key, cx) {
+        if self.select_key(&event.keystroke, cx) {
             return;
         }
         let keys = &event.keystroke;
@@ -1502,14 +1549,12 @@ impl SettingsView {
                     .collect();
                 gpui_kit::deferred(
                     div().absolute().top(px(32.)).left_0().child(
-                        crate::ui::popup(theme)
+                        crate::menu::surface(theme)
                             .id(SharedString::from(format!("{id}-popup")))
                             .w(px(320.))
-                            .p_1()
-                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                this.open_menu = None;
-                                cx.notify();
-                            }))
+                            .on_mouse_down_out(
+                                cx.listener(|this, _, _, cx| this.pressed_outside(cx)),
+                            )
                             .children(rows),
                     ),
                 )
@@ -1603,10 +1648,7 @@ impl SettingsView {
                     crate::menu::surface(theme)
                         .id("scope-environment-popup")
                         .w(px(298.))
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.open_menu = None;
-                            cx.notify();
-                        }))
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                         .children(rows),
                 ),
             )

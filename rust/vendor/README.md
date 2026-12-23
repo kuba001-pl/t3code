@@ -4,3 +4,7 @@ Patched third-party crates, wired in through `[patch.crates-io]` in `rust/Cargo.
 - `gpui-pre-wgpu` 0.3.16 (the Linux text system): `load_family` skips the Latin `m` check for
   user fallback faces, so a colour emoji font can sit in a font's fallback list. Without it the
   face is dropped and cosmic-text's Unix list picks DejaVu Sans (monochrome) for emoji.
+- `gpui-base` 0.13.0 (the markdown text view), without its tests and benches: a `RangeHighlight`
+  can set the colour of the text it covers (`ink`), and `RenderedText::runs` gives the stretches a
+  phrase can be read across. Both are for find in a thread, whose matches have their own text
+  colour in the web app and never cross a paragraph or table cell.

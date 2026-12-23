@@ -373,7 +373,7 @@ impl PublishDialog {
             .border_1()
             .border_color(if focused { theme.ring } else { theme.input })
             .bg(theme.background)
-            .font_family(crate::assets::MONO_FONT)
+            .font_family(crate::prefs::mono_font())
             .child(
                 div()
                     .flex()
@@ -627,7 +627,7 @@ impl PublishDialog {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_family(crate::assets::MONO_FONT)
+                            .font_family(crate::prefs::mono_font())
                             .text_xs()
                             .text_color(theme.foreground)
                             .child(

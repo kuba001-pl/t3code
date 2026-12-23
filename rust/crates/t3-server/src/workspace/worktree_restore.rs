@@ -579,6 +579,127 @@ pub async fn restore(engine: &Arc<Engine>, thread_id: &str) -> Result<(), String
     restore_leased(engine, &thread, held).await.map(|_| ())
 }
 
+/// A leftover folder moved out of the way of a new checkout. Until `merge`, dropping this puts it
+/// back: the provider can still refuse the rewind.
+pub struct SetAside {
+    worktree_path: String,
+    aside: PathBuf,
+    settled: bool,
+}
+
+impl SetAside {
+    fn take(worktree_path: &str) -> std::io::Result<Self> {
+        let parent = paths::dirname(worktree_path);
+        let aside = Path::new(&parent).join(format!(".t3-replaced-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&aside)?;
+        if let Err(error) = std::fs::rename(worktree_path, aside.join("folder")) {
+            let _ = std::fs::remove_dir(&aside);
+            return Err(error);
+        }
+        Ok(Self {
+            worktree_path: worktree_path.to_owned(),
+            aside,
+            settled: false,
+        })
+    }
+
+    /// Ignored files such as `.env.local` survive as in any file rewind; an entry the checkout
+    /// already has stays as it is there.
+    pub fn merge(mut self) {
+        self.settled = true;
+        let moved =
+            move_missing_entries(&self.aside.join("folder"), Path::new(&self.worktree_path))
+                .and_then(|()| std::fs::remove_dir_all(&self.aside));
+        if let Err(error) = moved {
+            self.left(&error);
+        }
+    }
+
+    fn left(&self, error: &std::io::Error) {
+        eprintln!(
+            "Edit from here left a worktree folder set aside ({} for {}): {error}",
+            self.aside.join("folder").display(),
+            self.worktree_path
+        );
+    }
+}
+
+impl Drop for SetAside {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&self.worktree_path);
+        let restored = std::fs::rename(self.aside.join("folder"), &self.worktree_path)
+            .and_then(|()| std::fs::remove_dir_all(&self.aside));
+        if let Err(error) = restored {
+            self.left(&error);
+        }
+    }
+}
+
+fn move_missing_entries(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if !target.exists() {
+            std::fs::rename(entry.path(), &target)?;
+        } else if entry.file_type()?.is_dir() && std::fs::symlink_metadata(&target)?.is_dir() {
+            move_missing_entries(&entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Before a rewind, for a caller holding the workspace's lease: the checkouts storage cleanup
+/// removed, on the thread's branch and only where the server would have made them. A failed removal
+/// can leave a folder without its checkout; only a file restore replaces that, once it is known to
+/// be the thread's alone.
+pub async fn for_rollback(
+    engine: &Engine,
+    project_id: &str,
+    worktree_path: Option<&str>,
+    branch: Option<&str>,
+    fenced: bool,
+    restore_files: bool,
+) -> Result<Option<SetAside>, String> {
+    let (Some(worktree_path), Some(branch)) = (worktree_path, branch) else {
+        return Ok(None);
+    };
+    let failed = recreate_failed(worktree_path, branch);
+    if let Some(folder) = task_folders::find(engine, worktree_path)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        let asker = task_folders::Asker::linked(fenced);
+        return task_folders::restore(engine, &folder, branch, &asker, &failed)
+            .await
+            .map(|()| None);
+    }
+    let present = Path::new(worktree_path).exists();
+    let leftover = restore_files && present && !Path::new(worktree_path).join(".git").exists();
+    if (present && !leftover) || !is_managed_worktree_path(engine, worktree_path) {
+        return Ok(None);
+    }
+    let Some(root) = project_root(engine, project_id).await else {
+        return Ok(None);
+    };
+    let set_aside = if leftover {
+        Some(SetAside::take(worktree_path).map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
+    git::prune_worktrees(&root)
+        .await
+        .map_err(|error| error.message())?;
+    let input = json!({"cwd": root, "refName": branch, "path": worktree_path});
+    let submodules = crate::vcs::project_submodules(engine, &root).await;
+    refs::create_worktree_with(&input, "", None, submodules.as_deref())
+        .await
+        .map_err(|error| error.message())?;
+    Ok(set_aside)
+}
+
 fn running_setups() -> std::sync::MutexGuard<'static, HashSet<String>> {
     static RUNNING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     RUNNING
@@ -728,6 +849,7 @@ async fn run_setup(engine: &Engine, thread_id: &str, owed: &Recreated) -> Result
         &owed.worktree_path,
         &script,
         Some(observe),
+        None,
     )
     .await?;
     if started.run_async {

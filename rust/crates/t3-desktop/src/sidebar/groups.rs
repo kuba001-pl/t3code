@@ -462,11 +462,7 @@ impl Sidebar {
                             .when(
                                 is_pinned(thread) && lifted.is_none_or(|row| row.shows_pin),
                                 |line| {
-                                    line.child(icon(
-                                        "pin",
-                                        px(12.),
-                                        theme.muted_foreground.opacity(0.65),
-                                    ))
+                                    line.child(self.pin_mark(thread, lifted.is_some(), theme, cx))
                                 },
                             )
                             // An empty slot still takes the line's gap.
@@ -696,6 +692,15 @@ impl Sidebar {
             )
             .icon("ungroup"),
         );
+        let read_only = members.iter().any(|thread| {
+            let machine = session.machine(thread.server);
+            machine.grants.deny("orchestration:operate")
+        });
+        if read_only {
+            for item in &mut items[1..] {
+                item.disabled = true;
+            }
+        }
         let mut menu = MenuState::new(items, position);
         menu.corner = corner;
         menu.app_menu = true;

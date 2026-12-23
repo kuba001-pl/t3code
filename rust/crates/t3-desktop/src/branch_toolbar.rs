@@ -199,6 +199,8 @@ pub struct BranchToolbar {
     strip_width: std::rc::Rc<std::cell::Cell<f32>>,
     /// The labels are hidden (`data-compact`), kept for the expand hysteresis.
     compact: bool,
+    /// What the link badges on the strip say, whose width the labels must leave.
+    badges: std::cell::RefCell<Vec<String>>,
     /// The project root the branch stream and ref list follow.
     cwd: Option<String>,
     /// The open thread, or `None` on a draft.
@@ -297,6 +299,7 @@ impl BranchToolbar {
             session,
             strip_width: std::rc::Rc::new(std::cell::Cell::new(f32::MAX)),
             compact: false,
+            badges: std::cell::RefCell::default(),
             cwd: None,
             thread: None,
             surface: None,
@@ -723,7 +726,10 @@ impl BranchToolbar {
             .collect();
         let name = sanitize_new_ref_name(&query);
         let exact = self.refs.refs.iter().any(|entry| entry.name == name);
-        if !self.new_worktree && !query.is_empty() && !exact {
+        let grants = &self.session.read(cx).grants;
+        let denied = grants.deny("source-control:write")
+            || self.thread.is_some() && grants.deny("orchestration:operate");
+        if !self.new_worktree && !query.is_empty() && !exact && !denied {
             items.push(Item::Create(query));
         }
         items
@@ -847,6 +853,11 @@ impl BranchToolbar {
         self.folder().is_some() && self.offers_workspaces(cx)
     }
 
+    /// The strip stands under a thread instead of a draft ("Keep composer context visible").
+    fn started(&self, cx: &App) -> bool {
+        matches!(self.session.read(cx).selection, Selection::Thread(_))
+    }
+
     /// "New worktree" is picked and none exists yet.
     pub fn is_new_worktree(&self) -> bool {
         self.new_worktree
@@ -902,6 +913,7 @@ impl BranchToolbar {
         cx.notify();
         match item {
             Item::Create(raw) => self.create_ref(&raw, cx),
+            Item::Ref(entry) if self.denied(&entry, cx) => {}
             Item::Ref(entry) if self.new_worktree => {
                 self.chosen = Some(entry.name);
                 self.publish(cx);
@@ -943,6 +955,15 @@ impl BranchToolbar {
             threads.get(id).is_some_and(|t| t.active_run_id.is_some())
         });
         running && !self.new_worktree && self.target(entry).worktree != self.worktree_path
+    }
+
+    /// The connection may neither move the thread nor switch the checkout.
+    fn denied(&self, entry: &VcsRef, cx: &App) -> bool {
+        let grants = &self.session.read(cx).grants;
+        self.thread.is_some() && grants.deny("orchestration:operate")
+            || grants.deny("source-control:write")
+                && !self.new_worktree
+                && !self.target(entry).reuses
     }
 
     /// Records the picked branch and worktree on the draft, or on the thread through the server.
@@ -1161,11 +1182,12 @@ impl BranchToolbar {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        self.badges.borrow_mut().push(text.clone());
         let hover = theme.accent;
         let tip = (self.tip == Some(kind)).then(|| {
             let card = popup(theme)
                 .id("branch-badge-list")
-                .font_family(crate::assets::UI_FONT)
+                .font_family(crate::prefs::ui_font())
                 .w(px(320.))
                 .px_1()
                 .py_1()
@@ -1508,6 +1530,7 @@ impl BranchToolbar {
                 let item = item.clone();
                 let blocked = matches!(&item, Item::Ref(entry) if self.blocked(entry, cx));
                 notice |= blocked;
+                let denied = matches!(&item, Item::Ref(entry) if self.denied(entry, cx));
                 div()
                     .id(("ref", index))
                     .flex()
@@ -1519,7 +1542,7 @@ impl BranchToolbar {
                     .px_2()
                     .rounded(px(4.))
                     .map(|row| {
-                        if blocked {
+                        if blocked || denied {
                             row.opacity(0.64)
                         } else {
                             row.cursor_pointer()
@@ -1809,7 +1832,18 @@ impl Render for BranchToolbar {
             .compatible_runtime_mode(self.provider(cx).as_deref(), cx);
         let (mode_label, mode_icon) = crate::ui::runtime_mode_label(mode);
         let permissions_open = self.permissions.read(cx).open;
+        let started = self.started(cx);
         let (workspace_icon, workspace_label) = self.workspace();
+        let folder = self
+            .worktree_path
+            .as_deref()
+            .and_then(|path| path.split(['/', '\\']).rfind(|part| !part.is_empty()));
+        // `resolveLockedWorkspaceLabel`.
+        let locked_label = match folder {
+            Some(folder) => folder.to_owned(),
+            None if self.new_worktree => workspace_label.to_owned(),
+            None => "Local checkout".to_owned(),
+        };
         // `ComposerContextLabel` caps it at 240px; `MiddleTruncate` keeps the last segment.
         let branch_label = crate::ui::fit_middle(&self.trigger_label(), px(240.), px(12.), window);
         let track_trigger = |this: &mut Self, hovered: &bool, cx: &mut Context<Self>| {
@@ -1818,6 +1852,9 @@ impl Render for BranchToolbar {
         };
         let offers_workspaces = self.offers_workspaces(cx);
         let offers_branches = self.cwd.is_some() && self.is_repo();
+        self.badges.borrow_mut().clear();
+        let pr_badge = self.pr_badge(&theme, cx);
+        let issue_badge = self.issue_badge(&theme, cx);
         // `labelsOverflow`: every label hides (icons only) when the strip can't hold them all,
         // and comes back only with 16px to spare.
         let label_width = |label: &str| f32::from(crate::ui::text_width(label, px(12.), window));
@@ -1826,12 +1863,19 @@ impl Render for BranchToolbar {
             needed.push(label_width(&label));
         }
         if offers_workspaces {
-            needed.push(label_width(workspace_label));
+            needed.push(label_width(if started {
+                &locked_label
+            } else {
+                workspace_label
+            }));
         }
         if offers_branches {
             needed.push(label_width(&branch_label));
         }
-        needed.push(label_width(mode_label));
+        if !started {
+            needed.push(label_width(mode_label));
+        }
+        needed.extend(self.badges.borrow().iter().map(|text| label_width(text)));
         let needed = needed
             .iter()
             .map(|label| CONTROL_CHROME + label.min(240.))
@@ -1895,8 +1939,6 @@ impl Render for BranchToolbar {
                 )
                 .with_priority(1)
             }));
-        let pr_badge = self.pr_badge(&theme, cx);
-        let issue_badge = self.issue_badge(&theme, cx);
         let permissions = div()
             .relative()
             .flex_none()
@@ -1960,13 +2002,27 @@ impl Render for BranchToolbar {
             )
             .children(run_on)
             .children(divider)
-            .when(offers_workspaces, |strip| strip.child(workspace))
+            .when(offers_workspaces, |strip| {
+                strip.child(if started {
+                    let path = self.worktree_path.clone().map(Into::into);
+                    run_on::resting(
+                        "workspace",
+                        workspace_icon,
+                        locked_label.into(),
+                        path,
+                        compact,
+                        &theme,
+                    )
+                } else {
+                    workspace.into_any_element()
+                })
+            })
             .when(wide, |strip| strip.child(div().flex_1()))
             .children(pr_badge)
             .children(issue_badge)
             .when(offers_branches, |strip| strip.child(branch))
             .when(!wide, |strip| strip.child(div().flex_1()))
-            .child(permissions)
+            .when(!started, |strip| strip.child(permissions))
     }
 }
 

@@ -298,7 +298,7 @@ impl CommitDialog {
             .flex()
             .flex_col()
             .gap_2()
-            .font_family(crate::assets::MONO_FONT)
+            .font_family(crate::prefs::mono_font())
             .child(
                 div()
                     .relative()

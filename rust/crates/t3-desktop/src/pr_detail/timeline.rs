@@ -12,8 +12,8 @@ use serde_json::Value;
 use super::PrDetail;
 use super::logic::{self, Event, Outcome, Row};
 use super::render::{Kind, emerald, meta_line, outcome_glyph, xs_button};
-use crate::assets::MONO_FONT;
 use crate::issues::{avatar, markdown};
+use crate::prefs::mono_font;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon};
 
@@ -623,7 +623,7 @@ impl PrDetail {
                 .items_center()
                 .gap_2()
                 .child(icon("file-code-2", px(12.), theme.muted_foreground))
-                .child(div().min_w_0().truncate().font_family(MONO_FONT).child(
+                .child(div().min_w_0().truncate().font_family(mono_font()).child(
                     match thread["line"].as_u64() {
                         Some(line) => format!("{path}:{line}"),
                         None => path.to_owned(),
@@ -820,7 +820,7 @@ fn commit_row(commit: &Value, theme: &Theme, now: i64) -> AnyElement {
                                 .text_color(theme.muted_foreground)
                                 .child(
                                     div()
-                                        .font_family(MONO_FONT)
+                                        .font_family(mono_font())
                                         .child(oid.chars().take(7).collect::<String>()),
                                 )
                                 .child(crate::time::relative_ago(
@@ -840,7 +840,7 @@ fn commit_row(commit: &Value, theme: &Theme, now: i64) -> AnyElement {
                                 .flex()
                                 .flex_none()
                                 .gap_1()
-                                .font_family(MONO_FONT)
+                                .font_family(mono_font())
                                 .text_size(px(10.))
                                 .child(
                                     div()

@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 
 use crate::SharedState;
 use crate::auth::Session;
+use crate::forge::pr_thread::assert_checkout_idle;
 use crate::rpc::Reply;
 use crate::workspace::task_folder_create::{self, RemoveError};
 use crate::workspace::task_folders::Asker;
@@ -154,6 +155,12 @@ async fn handle(
         "vcs.createRef" => {
             let ref_name = non_blank(payload, "refName")?;
             let switch = payload["switchRef"].as_bool() == Some(true);
+            if switch
+                && let Err(error) =
+                    assert_checkout_idle(state, "GitWorkflowService.createRef", cwd).await
+            {
+                return Ok(git_error(&error));
+            }
             match refs::create_ref(cwd, ref_name, switch).await {
                 Ok(result) => {
                     if switch {
@@ -168,6 +175,11 @@ async fn handle(
         }
         "vcs.switchRef" => {
             let ref_name = non_blank(payload, "refName")?;
+            if let Err(error) =
+                assert_checkout_idle(state, "GitWorkflowService.switchRef", cwd).await
+            {
+                return Ok(git_error(&error));
+            }
             match refs::switch_ref(cwd, ref_name).await {
                 Ok(result) => {
                     broadcaster.refresh_after_checkout(cwd).await;

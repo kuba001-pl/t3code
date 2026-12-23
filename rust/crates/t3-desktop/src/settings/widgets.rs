@@ -148,7 +148,7 @@ pub struct Row {
     pub title_element: Option<AnyElement>,
     pub description: Option<AnyElement>,
     pub status: Option<AnyElement>,
-    pub reset: Option<AnyElement>,
+    pub reset: super::lock::Saved,
     pub control: Option<AnyElement>,
     pub children: Option<AnyElement>,
     pub disabled: bool,
@@ -164,7 +164,7 @@ impl Row {
             title_element: None,
             description: None,
             status: None,
-            reset: None,
+            reset: super::lock::Saved::default(),
             control: None,
             children: None,
             disabled: false,
@@ -198,8 +198,8 @@ impl Row {
         self
     }
 
-    pub fn reset(mut self, element: Option<AnyElement>) -> Self {
-        self.reset = element;
+    pub fn reset(mut self, saved: impl Into<super::lock::Saved>) -> Self {
+        self.reset = saved.into();
         self
     }
 
@@ -224,6 +224,12 @@ impl Row {
         let has_children = self.children.is_some();
         let stacked = self.stacked;
         let muted = theme.muted_foreground;
+        let locked = self.reset.locked;
+        let name = SharedString::from(format!("locked:{}", self.title));
+        let lock = |control: AnyElement| match &locked {
+            Some(reason) => super::lock::inert(name.clone(), reason.clone(), control, theme),
+            None => control,
+        };
         div()
             .group(super::value_source::ROW_GROUP)
             .flex()
@@ -266,7 +272,7 @@ impl Row {
                                                 None => self.title.into_any_element(),
                                             }),
                                     )
-                                    .children(self.reset.map(|reset| {
+                                    .children(self.reset.marks.map(|reset| {
                                         div()
                                             .flex()
                                             .flex_none()
@@ -302,10 +308,10 @@ impl Row {
                             .gap_2()
                             .when(stacked, Styled::w_full)
                             .when(!stacked, Styled::justify_end)
-                            .child(control)
+                            .child(lock(control))
                     })),
             )
-            .children(self.children)
+            .children(self.children.map(lock))
             .into_any_element()
     }
 }
@@ -349,7 +355,7 @@ pub fn switch(
         .bg(if checked { theme.primary } else { theme.input })
         .when(checked, Styled::justify_end)
         .when(disabled, |track| track.opacity(0.64))
-        .when(!disabled, Styled::cursor_pointer)
+        .when(!disabled, |track| tabbed(track.cursor_pointer(), theme))
         .child(
             div()
                 .size(px(14.))
@@ -366,7 +372,7 @@ pub fn mixed_switch(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
     } else {
         theme.background
     };
-    div()
+    let control = div()
         .id(id)
         .flex()
         .flex_none()
@@ -377,7 +383,8 @@ pub fn mixed_switch(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .rounded_full()
         .bg(theme.input)
         .cursor_pointer()
-        .child(div().size(px(14.)).rounded_full().bg(fade(thumb, 0.7)))
+        .child(div().size(px(14.)).rounded_full().bg(fade(thumb, 0.7)));
+    tabbed(control, theme)
 }
 
 /// The bordered field look shared by select triggers, inputs and outline buttons.
@@ -398,6 +405,15 @@ pub fn outline_bg(theme: &Theme) -> Hsla {
     }
 }
 
+/// Reached with Tab, with the buttons' ring (`focus-visible:ring-2 ring-inset`) while it is.
+/// A control that Tab reaches, with the web's focus ring.
+pub fn tabbed(control: Stateful<Div>, theme: &Theme) -> Stateful<Div> {
+    let ring = crate::work_log::ring(theme);
+    control
+        .tab_index(0)
+        .focus_visible(move |style| style.shadow(vec![ring.clone()]))
+}
+
 /// `SelectTrigger size="sm"`: 28px, `px-2.5`, text-sm, a 14px chevron at 70% on the right.
 pub fn select_trigger(
     id: impl Into<ElementId>,
@@ -411,8 +427,16 @@ pub fn select_trigger(
     } else {
         fade(theme.accent, 0.5)
     };
+    let edge = theme.ring;
+    let ring = BoxShadow {
+        color: fade(edge, 0.24),
+        spread_radius: px(3.),
+        ..crate::work_log::ring(theme)
+    };
     div()
         .id(id)
+        .tab_index(0)
+        .focus_visible(move |style| style.border_color(edge).shadow(vec![ring.clone()]))
         .flex()
         .flex_none()
         .items_center()
@@ -486,7 +510,7 @@ pub fn outline_button_with(
     };
     // The web's padding counts the border in: 8px and 10px to the edge.
     let (height, pad) = if small { (24., 7.) } else { (28., 9.) };
-    div()
+    let control = div()
         .id(id)
         .flex()
         .flex_none()
@@ -507,7 +531,8 @@ pub fn outline_button_with(
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .children(leading)
-        .child(label.into())
+        .child(label.into());
+    tabbed(control, theme)
 }
 
 /// `Button variant="ghost"`: transparent until hovered.
@@ -542,7 +567,7 @@ fn ghost_colored(
 ) -> Stateful<Div> {
     let (hover, ink) = (theme.accent, theme.foreground);
     let square = label.is_none();
-    div()
+    let control = div()
         .id(id)
         .flex()
         .flex_none()
@@ -566,13 +591,14 @@ fn ghost_colored(
                 theme.muted_foreground,
             )
         }))
-        .children(label)
+        .children(label);
+    tabbed(control, theme)
 }
 
 /// `Button size="icon-micro" variant="ghost-muted"` with Undo2: a setting's reset.
 pub fn reset_button(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
     let hover = theme.accent;
-    div()
+    let control = div()
         .id(id)
         .flex()
         .items_center()
@@ -581,7 +607,8 @@ pub fn reset_button(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .rounded(px(6.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .child(icon("undo-2", px(12.), theme.muted_foreground))
+        .child(icon("undo-2", px(12.), theme.muted_foreground));
+    tabbed(control, theme)
 }
 
 /// `Badge`: a 20px rounded-sm pill, 12px medium text.
@@ -684,6 +711,20 @@ pub fn menu_item(
     check: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
+    let label = label.into();
+    let row = select_item(id, lead, label.clone(), selected, check, theme);
+    crate::menu::reachable(row, label, theme.accent)
+}
+
+/// A row of a select's list, whose trigger keeps the focus and walks the list itself.
+pub fn select_item(
+    id: impl Into<ElementId>,
+    lead: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    check: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
     let hover = theme.accent;
     div()
         .id(id)
@@ -732,6 +773,13 @@ pub fn select_step(enabled: &[usize], at: Option<usize>, key: &str) -> Option<us
         _ => return None,
     };
     enabled.get(next).copied()
+}
+
+/// The row of an open select that typed letters lead to: the next one that starts with them.
+pub fn select_typed(rows: &[(usize, String)], at: Option<usize>, typed: &str) -> Option<usize> {
+    let names: Vec<String> = rows.iter().map(|(_, name)| name.to_lowercase()).collect();
+    let at = at.and_then(|at| rows.iter().position(|(index, _)| *index == at));
+    crate::menu::typed_row(&names, typed, at).map(|row| rows[row].0)
 }
 
 /// The fill of a select row; the picked one keeps its own under the highlight.

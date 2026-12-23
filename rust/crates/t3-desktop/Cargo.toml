@@ -11,6 +11,7 @@ publish.workspace = true
 automation = []
 
 [dependencies]
+base64 = "0.22"
 futures-util.workspace = true
 gpui-kit.workspace = true
 # The terminal drawer's VT emulator (grid, scrollback, modes, selection).
@@ -34,6 +35,7 @@ markdown = "1"
 reqwest = { workspace = true, features = ["stream"] }
 serde.workspace = true
 # Results of workflow steps list their fields in the order the workflow wrote them.
+similar = "2"
 serde_json = { workspace = true, features = ["preserve_order"] }
 t3-client = { path = "../t3-client" }
 # Frame rings and the SIMD scaler the device panel reads local frames with.
@@ -41,7 +43,9 @@ t3-devices = { path = "../t3-devices" }
 # The web's code lexers.
 t3-highlights = { path = "../t3-highlights" }
 t3-device3d = { path = "../t3-device3d" }
-tokio = { workspace = true, features = ["fs", "io-util"] }
+# Decoders of previewed files, run in a child process (`preview`).
+t3-preview = { path = "../t3-preview" }
+tokio = { workspace = true, features = ["fs", "io-util", "process"] }
 tokio-tungstenite.workspace = true
 url.workspace = true
 uuid.workspace = true

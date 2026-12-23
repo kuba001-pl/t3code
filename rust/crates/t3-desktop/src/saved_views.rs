@@ -218,7 +218,12 @@ pub fn menu_rows<T: SavedViewsHost>(
                     if checked { "check" } else { "bookmark" },
                     muted,
                 ))
-                .child(div().flex_1().min_w_0().truncate().child(view.name.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(menu::Name(view.name.clone().into())),
+                )
                 .tip(view.name.clone())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.close_views_menu();
@@ -236,7 +241,7 @@ pub fn menu_rows<T: SavedViewsHost>(
     rows.push(
         menu::row("saved-view-save", theme)
             .child(menu::glyph("plus", muted))
-            .child("Save current view…")
+            .child(menu::Name("Save current view…".into()))
             .on_click(cx.listener(move |this, _, window, cx| {
                 open_editor(this, None, suggested.into(), window, cx);
             }))
@@ -248,7 +253,7 @@ pub fn menu_rows<T: SavedViewsHost>(
             let id = id.clone();
             rows.push(
                 menu::row("saved-view-update", theme)
-                    .child("Update saved view")
+                    .child(menu::Name("Update saved view".into()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_views_menu();
                         let preferences = this.view_preferences();
@@ -265,7 +270,7 @@ pub fn menu_rows<T: SavedViewsHost>(
         let (rename_id, name) = (id.clone(), view.name.clone());
         rows.push(
             menu::row("saved-view-rename", theme)
-                .child("Rename view…")
+                .child(menu::Name("Rename view…".into()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     open_editor(this, Some(rename_id.clone()), name.clone(), window, cx);
                 }))
@@ -275,7 +280,7 @@ pub fn menu_rows<T: SavedViewsHost>(
         rows.push(
             menu::row("saved-view-delete", theme)
                 .text_color(destructive)
-                .child("Delete view")
+                .child(menu::Name("Delete view".into()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.close_views_menu();
                     let views = this.saved_views();

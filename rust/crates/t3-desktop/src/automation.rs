@@ -52,11 +52,16 @@ pub fn start(
                 // `key ctrl-k`: a real keystroke through the keymap and focus, outside the
                 // workspace update so its action handlers can run.
                 if let Some(keys) = line.strip_prefix("key ") {
-                    return Ok(gpui_kit::Keystroke::parse(keys.to_owned().leak())
-                        .map(|keystroke| {
-                            window.dispatch_keystroke(keystroke, cx);
-                        })
-                        .map_err(|_| "key <keystroke>".to_owned()));
+                    let Ok(keystroke) = gpui_kit::Keystroke::parse(keys.to_owned().leak()) else {
+                        return Ok(Err("key <keystroke>".to_owned()));
+                    };
+                    window.dispatch_keystroke(keystroke.clone(), cx);
+                    // Focused controls answer Enter and Space when the key is let go.
+                    let up = gpui_kit::KeyUpEvent { keystroke };
+                    window.defer(cx, |window, cx| {
+                        window.dispatch_event(gpui_kit::PlatformInput::KeyUp(up), cx);
+                    });
+                    return Ok(Ok(()));
                 }
                 workspace.update(cx, |workspace, cx| run(&line, workspace, window, cx))
             });
@@ -219,17 +224,6 @@ fn run(
             composer.picker_provider = Some(rest.to_owned());
             cx.notify();
         }),
-        // `key ctrl-k`: one keystroke through the window's key dispatch, bindings included.
-        // Deferred: the workspace is mid-update here and an action may need it.
-        "key" => {
-            // `parse` wants a static string; automation keystrokes are few.
-            let source: &'static str = Box::leak(rest.to_owned().into_boxed_str());
-            let keystroke =
-                gpui_kit::Keystroke::parse(source).map_err(|error| error.to_string())?;
-            window.defer(cx, move |window, cx| {
-                window.dispatch_keystroke(keystroke, cx);
-            });
-        }
         // `text <characters>`: types into the focused field, one keystroke per character.
         "text" => {
             let text = rest.to_owned();
@@ -357,6 +351,55 @@ fn run(
             // The timeline view is cached: only its model's notify lays the list out again.
             thread.update(cx, |_, cx| cx.notify());
         }
+        // `expand fold|group|entry|plan`: opens every closed row of a kind in the timeline.
+        "expand" => {
+            use crate::timeline::{Row, entry_key, plan_key, subagents_key};
+            let thread = session.read(cx).thread.clone();
+            thread.update(cx, |thread, cx| {
+                let Some(detail) = &thread.detail else {
+                    return;
+                };
+                let keys: Vec<String> = thread
+                    .rows()
+                    .iter()
+                    .flat_map(|row| match (rest, row) {
+                        (
+                            "fold",
+                            Row::Fold {
+                                key,
+                                expanded: false,
+                                ..
+                            },
+                        ) => vec![key.clone()],
+                        ("group", Row::Group { group, .. }) if !group.open => {
+                            vec![group.key.clone()]
+                        }
+                        ("entry", Row::Group { group, .. }) if group.open => group
+                            .entries
+                            .iter()
+                            .map(|at| entry_key(&detail.rows[*at].item))
+                            .collect(),
+                        (
+                            "entry",
+                            Row::Entry {
+                                item, open: false, ..
+                            },
+                        ) => vec![entry_key(&detail.rows[*item].item)],
+                        ("plan", Row::Plan { item, open: false }) => {
+                            vec![plan_key(&detail.rows[*item].item)]
+                        }
+                        ("subagents", Row::Subagents { items, open: false }) => {
+                            vec![subagents_key(&detail.rows[items[0]].item)]
+                        }
+                        _ => Vec::new(),
+                    })
+                    .filter(|key| !thread.expanded.contains(key))
+                    .collect();
+                for key in keys {
+                    thread.toggle(key, cx);
+                }
+            });
+        }
         "scroll-bottom" => {
             let thread = session.read(cx).thread.clone();
             thread.read(cx).list.scroll_to_end();
@@ -405,6 +448,15 @@ fn run(
                 }
             })
             .detach();
+        }
+        // `pressure <json>`: what the first machine says about its load (`HostPressure`).
+        "pressure" => {
+            let pressure = serde_json::from_str(rest).unwrap_or_default();
+            session.update(cx, |session, cx| {
+                let key = session.machines[0].key;
+                session.machine_mut(key).server_config["hostPressure"] = pressure;
+                cx.notify();
+            });
         }
         // `toast <plain|success|info|warning|error> <title>[|<description>]`.
         "toast" => {

@@ -18,6 +18,7 @@ use t3_client::{CallError, Client, ConnectOptions, ConnectionStatus, StreamEvent
 use tokio::sync::watch;
 use url::Url;
 
+use super::grants::Grants;
 use super::{Pairing, Selection, SelectionChanged, Session, ThreadModel, parse_favorites};
 use crate::bridge::{self, Batch, Pump};
 use crate::environments::{self, SavedEnvironment};
@@ -39,6 +40,8 @@ pub struct Machine {
     open: Option<watch::Receiver<()>>,
     /// The origin and token in use, for HTTP and WebSocket media (device frames).
     media: Option<(Url, String)>,
+    /// What the credential in use may do.
+    pub grants: Grants,
     pub providers: Vec<ServerProvider>,
     pub capabilities: Option<EnvironmentCapabilities>,
     /// The server's resolved keybindings (defaults merged with the user's overrides).
@@ -95,6 +98,7 @@ impl Machine {
             client: None,
             open: None,
             media: None,
+            grants: Grants::default(),
             providers: Vec::new(),
             capabilities: None,
             keybindings: None,
@@ -235,6 +239,10 @@ impl Machine {
         self.server_config["scratchWorkspaceRoot"].as_str()
     }
 
+    pub fn finds_in_threads(&self) -> bool {
+        self.server_config["threadFind"] == Value::Bool(true)
+    }
+
     /// `isScratchProject`: the "No project" project lives at the scratch workspace root.
     pub fn is_scratch_project(&self, project: &ProjectShell) -> bool {
         self.scratch_root().is_some_and(|root| {
@@ -307,8 +315,10 @@ impl Machine {
                 self.server_config["usageLimitSources"] = payload["sources"].take();
             }
             ServerConfigEvent::HostPressureUpdated { payload } => {
+                if self.server_config["hostPressure"] == payload {
+                    return false;
+                }
                 self.server_config["hostPressure"] = payload;
-                return false;
             }
             _ => return false,
         }
@@ -336,6 +346,8 @@ pub(super) struct Link {
     _open: watch::Sender<()>,
     shell: Option<(Pump, Task<()>)>,
     grace: Option<Task<()>>,
+    /// Asks what the credential in use may do.
+    grants: Option<Task<()>>,
     pub(super) clones: Option<(Pump, Task<()>)>,
     /// Waits to write down what the machine sent.
     pub(super) keep: Option<Task<()>>,
@@ -498,6 +510,7 @@ impl Session {
             _open: open,
             shell: None,
             grace: None,
+            grants: None,
             clones: None,
             keep: None,
             _config: config,
@@ -567,7 +580,9 @@ impl Session {
             machine.reconnect_warning = false;
             machine.long_away = false;
         }
+        let grants = connected.then(|| self.read_grants(key, cx)).flatten();
         if let Some(link) = self.links.get_mut(&key) {
+            link.grants = grants;
             if connected {
                 link.grace = None;
             } else if link.grace.is_none() {
@@ -641,6 +656,11 @@ impl Session {
             crate::keybindings::apply(keybindings, cx);
         }
         if changed {
+            if key == self.current {
+                let streams = self.supports("commandOutputStreaming");
+                self.thread
+                    .update(cx, |thread, cx| thread.stream_output(streams, cx));
+            }
             self.config_version += 1;
             self.keep_soon(key, cx);
             cx.notify();

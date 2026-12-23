@@ -421,8 +421,8 @@ async fn pull_request_cwd(
                 .ok()
                 .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok())
                 .unwrap_or_default();
-            super::project_write::merge_folders(
-                super::project_write::discover_folders(workspace_root),
+            crate::workspace::projects::merge_folders(
+                crate::workspace::projects::discover_folders(workspace_root),
                 &tracked,
             )
             .into_iter()

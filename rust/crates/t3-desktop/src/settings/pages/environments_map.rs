@@ -147,8 +147,8 @@ pub(super) fn graph(view: &SettingsView, cx: &gpui_kit::App) -> Graph {
     let mut machines: Vec<&Machine> = host.machines.iter().map(AsRef::as_ref).collect();
     machines.sort_by_key(|machine| machine.key == primary);
     let inputs = machines.into_iter().map(|machine| {
-        let outgoing = links::outgoing(view, machine, cx);
-        let manages_access = links::manages_access(view, machine, cx);
+        let outgoing = links::outgoing(view, machine);
+        let manages_access = links::manages_access(machine);
         let linking = if !machine.is_connected() {
             Linking::Disconnected
         } else if !machine.offers_linked_environments() {
@@ -695,7 +695,7 @@ fn link_several(
             let node = &graph.nodes[*source];
             let id = node.id.clone();
             menu::row(SharedString::from(format!("from-{id}")), theme)
-                .child(format!("From {}", node.label))
+                .child(menu::Name(format!("From {}", node.label).into()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_menu = None;
                     open_several(this, &id, cx);
@@ -712,10 +712,7 @@ fn popup(rows: Vec<Stateful<Div>>, theme: &Theme, cx: &mut Context<SettingsView>
             menu::surface(theme)
                 .id("environments-map-popup")
                 .whitespace_nowrap()
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.open_menu = None;
-                    cx.notify();
-                }))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                 .children(rows),
         ),
     )
@@ -765,10 +762,7 @@ fn help(view: &SettingsView, graph: &Graph, theme: &Theme, cx: &mut Context<Sett
             .text_xs()
             .line_height(px(16.))
             .text_color(theme.muted_foreground)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.open_menu = None;
-                cx.notify();
-            }))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
             .children(lines.into_iter().map(line));
         gpui_kit::deferred(div().absolute().top(px(28.)).right_0().child(card)).with_priority(1)
     });
@@ -794,7 +788,7 @@ fn dropped_notice(
             let node = &graph.nodes[*machine];
             let (source, target) = (source.clone(), node.id.clone());
             menu::row(SharedString::from(format!("code-{target}")), theme)
-                .child(node.label.clone())
+                .child(menu::Name(node.label.clone().into()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_menu = None;
                     this.map.dropped = None;

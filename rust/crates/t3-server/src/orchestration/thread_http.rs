@@ -17,6 +17,7 @@ use super::thread_stream::read_window;
 use super::wire_compact::compact_history_page;
 use crate::SharedState;
 use crate::guest::compact::{Compactions, bounded_snapshot, dedupe_history_page, encode_id_table};
+use crate::guest::folding::Fold;
 use crate::guest::paging::{PageRequest, Window, bounded_projection, decode_cursor};
 use crate::host::assets::serve::matches_if_none_match;
 use crate::http::{
@@ -63,13 +64,11 @@ async fn snapshot(
         .map_err(ThreadReadError::from)
         .and_then(|inner| inner);
     match read {
-        Ok(snapshot) => json_response(
-            StatusCode::OK,
-            json!({
-                "snapshotSequence": snapshot.snapshot_sequence,
-                "projection": snapshot.projection,
-            }),
-        ),
+        Ok(snapshot) => {
+            let mut answer = json!({"snapshotSequence": snapshot.snapshot_sequence});
+            answer["projection"] = snapshot.projection;
+            json_response(StatusCode::OK, answer)
+        }
         Err(error) => failed(&error, "orchestration_thread_snapshot_failed"),
     }
 }
@@ -94,6 +93,18 @@ async fn transcript(
     }
 }
 
+/// The folding a request opts into with `deferWork` and `deferTurns`.
+fn fold_of(query: &HashMap<String, String>) -> Option<Fold> {
+    let asked = |key: &str| query.get(key).is_some_and(|value| value == "1");
+    asked("deferWork").then(|| {
+        if asked("deferTurns") {
+            Fold::Turn
+        } else {
+            Fold::Work
+        }
+    })
+}
+
 async fn bounded(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -105,6 +116,7 @@ async fn bounded(
     }
     let asked = |key: &str| query.get(key).is_some_and(|value| value == "1");
     let window = Window::owner(asked("pruneOffWindowMessages"));
+    let fold = fold_of(&query);
     let compactions = Compactions {
         bodies: asked("compactItemBodies"),
         dedupe: asked("dedupeBodies"),
@@ -113,13 +125,12 @@ async fn bounded(
     };
     let read = state
         .read(move |connection| {
-            let mut snapshot = match read_thread_snapshot(connection, &thread_id) {
+            let snapshot = match read_window(connection, &thread_id, window, fold) {
                 Ok(snapshot) => snapshot,
                 Err(error) => return Ok(Err(error)),
             };
-            read_window(connection, &thread_id, &mut snapshot.projection, window)?;
             let sequence = snapshot.snapshot_sequence;
-            let bounded = bounded_projection(&snapshot.projection, sequence, window.prune_messages);
+            let bounded = bounded_projection(snapshot.projection, sequence, window.prune_messages);
             Ok(Ok(bounded_snapshot(bounded, sequence, compactions)))
         })
         .await
@@ -184,22 +195,30 @@ async fn history(
     let Some(cursor) = decode_cursor(&cursor) else {
         return request_invalid("invalid_history_cursor");
     };
-    // Rows are never folded away here, so no cursor of folded work was ever handed out.
-    if view == Some("work") {
-        return internal_error(
-            "orchestration_thread_history_failed",
-            "This server does not fold completed work.",
-        );
-    }
     let asked = |key: &str| query.get(key).is_some_and(|value| value == "1");
+    let (detach, conversation) = (asked("detach"), view == Some("conversation"));
+    // Only a client that shows folds can hold a gap, so its pages fold work without asking.
+    let fold = match fold_of(&query) {
+        Some(Fold::Turn) if conversation => Some(Fold::Work),
+        None if detach => Some(Fold::Work),
+        fold => fold,
+    };
     let request = PageRequest {
         through,
-        detach: asked("detach"),
-        conversation: view == Some("conversation"),
+        detach,
+        conversation,
+        fold,
+        work: view == Some("work"),
     };
     let mut page: Value =
-        match crate::guest::read_history_page(&state, &thread_id, &cursor, &request).await {
-            Ok(page) => page,
+        match crate::guest::read_history_page(&state, &thread_id, cursor, request).await {
+            Ok(Some(page)) => page,
+            Ok(None) => {
+                return internal_error(
+                    "orchestration_thread_history_failed",
+                    "Invalid thread history cursor.",
+                );
+            }
             Err(error) => return failed(&error, "orchestration_thread_history_failed"),
         };
     if asked("compactItemBodies") {

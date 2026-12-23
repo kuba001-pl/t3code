@@ -10,11 +10,11 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::orchestration::engine::{Engine, Published};
-use crate::terminal_output::{
+use t3_protocol::rpc::{CauseReason, Exit};
+use t3_protocol::terminal_output::{
     TERMINAL_OUTPUT_TAIL_CHARS, TerminalOutputScreenState, command_item_output,
     format_terminal_output, normalize_terminal_output, terminal_output_resume_text,
 };
-use t3_protocol::rpc::{CauseReason, Exit};
 
 /// Fastest a subscriber receives frames while output flows.
 const FRAME_INTERVAL: Duration = Duration::from_millis(100);

@@ -8,6 +8,7 @@
 pub mod editor;
 pub mod entries;
 pub mod files;
+pub mod folder_sync;
 pub mod gitmodules;
 pub mod known;
 pub mod lease;

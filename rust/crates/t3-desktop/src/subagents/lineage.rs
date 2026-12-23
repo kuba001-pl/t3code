@@ -204,7 +204,7 @@ impl Subagents {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let stop = row.stop.clone()?;
+        let stop = row.stop.clone().filter(|_| self.may_stop(cx))?;
         let key = row.key.clone();
         let idle = self.stopping.is_none();
         let label = if matches!(stop, Stop::Workflow { .. }) {

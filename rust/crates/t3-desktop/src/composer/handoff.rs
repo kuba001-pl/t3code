@@ -18,6 +18,9 @@ impl Composer {
     /// under way.
     pub(super) fn send_block(&self, cx: &App) -> Option<String> {
         let session = self.session.read(cx);
+        if session.grants.deny("orchestration:operate") {
+            return Some("This connection cannot change threads.".into());
+        }
         if let Some(reason) = session.clone_block() {
             return Some(reason.into());
         }

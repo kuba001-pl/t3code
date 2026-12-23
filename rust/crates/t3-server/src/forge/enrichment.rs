@@ -122,23 +122,25 @@ pub async fn refresh(root: &str) {
 /// `gh repo create --push`), which the caches would keep reporting as missing for a minute.
 pub async fn refresh_missing(state: &SharedState, thread_id: &str) {
     let id = thread_id.to_owned();
-    let root = state
+    let project = state
         .read(move |connection| {
             connection
                 .query_row(
-                    "SELECT project.workspace_root FROM projection_projects project
+                    "SELECT project.project_id, project.workspace_root FROM projection_projects project
                      JOIN orchestration_v2_projection_threads thread
                        ON thread.project_id = project.project_id
                      WHERE thread.thread_id = ?1 AND project.deleted_at IS NULL",
                     [id],
-                    |row| row.get::<_, String>(0),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
                 )
                 .optional()
         })
         .await;
-    if let Ok(Some(root)) = root
-        && super::identity::resolve(&root).await.is_none()
-    {
+    let Ok(Some((project_id, root))) = project else {
+        return;
+    };
+    crate::workspace::folder_sync::sync(&state.orchestrator.engine, &project_id);
+    if super::identity::resolve(&root).await.is_none() {
         refresh(&root).await;
     }
 }

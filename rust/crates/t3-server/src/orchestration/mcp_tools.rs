@@ -6,11 +6,12 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 /// T3 tools the read side asks about. All of them are in `T3_MCP_TOOLS`.
-const KNOWN_TOOLS: [&str; 4] = [
+const KNOWN_TOOLS: [&str; 5] = [
     "t3_thread_read",
     "t3_thread_wait",
     "delegate_task",
     "pull_request_merge",
+    "html_render",
 ];
 
 const SERVER_ALIASES: [&str; 5] = [
@@ -75,6 +76,10 @@ mod tests {
 
     #[test]
     fn resolves_provider_spellings() {
+        assert_eq!(
+            resolve_t3_tool(Some("t3-code-thread_1_html_render")),
+            Some("html_render")
+        );
         assert_eq!(
             resolve_t3_tool(Some("mcp__t3-code__t3_thread_wait")),
             Some("t3_thread_wait")

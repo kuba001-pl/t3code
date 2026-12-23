@@ -74,24 +74,10 @@ impl RpcError {
 
     /// What to tell the user: the error's own sentence where its class builds one.
     pub fn text(&self) -> String {
-        if let Self::Other(value) = self {
-            let field = |name: &str| value[name].as_str().unwrap_or_default();
-            let (operation, detail) = (field("operation"), field("detail"));
-            let about = match field("_tag") {
-                "PullRequestOperationError" => {
-                    format!("Pull request operation {operation} failed")
-                }
-                "IssueOperationError" => format!("Issue operation {operation} failed"),
-                "GitManagerError" => format!("Git manager failed in {operation}"),
-                "TextGenerationError" => format!("Text generation failed in {operation}"),
-                "GitCommandError" => {
-                    format!("Git command failed in {operation} ({})", field("cwd"))
-                }
-                _ => String::new(),
-            };
-            if !about.is_empty() {
-                return format!("{about}: {detail}");
-            }
+        if let Self::Other(value) = self
+            && let Some(text) = crate::error_text::computed(value)
+        {
+            return text;
         }
         let generic = "The environment request failed.";
         self.message().unwrap_or(generic).to_owned()
@@ -117,5 +103,26 @@ mod tests {
         let other: RpcError =
             serde_json::from_value(json!({"_tag":"ServerSettingsError","message":"bad"})).unwrap();
         assert_eq!(other.message(), Some("bad"));
+    }
+
+    #[test]
+    fn words_an_operation_error_as_its_class_does() {
+        let text = |value| serde_json::from_value::<RpcError>(value).unwrap().text();
+        assert_eq!(
+            text(
+                json!({"_tag":"PullRequestOperationError","operation":"list",
+                "detail":"Could not reach GitHub at github.com."})
+            ),
+            "Pull request operation list failed: Could not reach GitHub at github.com."
+        );
+        assert_eq!(
+            text(json!({"_tag":"DeviceOperationError","operation":"list",
+                "reason":"command_failed","exitCode":3})),
+            "Device list failed: The device command failed (exit code 3)."
+        );
+        assert_eq!(
+            text(json!({"_tag":"Unheard","message":"As sent."})),
+            "As sent."
+        );
     }
 }

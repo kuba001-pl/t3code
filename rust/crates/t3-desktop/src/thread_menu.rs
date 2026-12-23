@@ -300,6 +300,38 @@ pub fn action_shortcut(id: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// `threadActionRequiresOperate`: every action but the ones that only read or stay on this device.
+fn changes_thread(id: &str) -> bool {
+    !matches!(
+        id,
+        "organize"
+            | "hand-off"
+            | "new-thread-on-branch"
+            | "project-settings"
+            | "mark-unread"
+            | "share-guest"
+            | "copy"
+            | "copy-path"
+            | "copy-branch"
+            | "copy-thread"
+            | "copy-thread-id"
+    )
+}
+
+/// `lockForReadOnly`, where this app may not change the machine's threads.
+fn lock_items(items: &mut [Item]) {
+    for item in items {
+        lock_items(&mut item.children);
+        let empty = !item.children.is_empty() && item.children.iter().all(|child| child.disabled);
+        item.disabled |= empty || changes_thread(&item.id);
+    }
+}
+
+fn is_read_only(session: &Session, thread: &ThreadShell) -> bool {
+    let machine = session.machine(thread.server);
+    machine.grants.deny("orchestration:operate")
+}
+
 /// `buildThreadActionMenuItems`: the open thread's menu, which its title and the palette show.
 pub fn header_items(
     session: &Session,
@@ -460,6 +492,9 @@ pub fn header_items(
     items.push(delete.destructive());
     entries.push(("rename".into(), Entry::Rename));
     entries.extend(snoozes);
+    if is_read_only(session, thread) {
+        lock_items(&mut items);
+    }
     (items, entries)
 }
 
@@ -621,5 +656,8 @@ pub fn sidebar_items(
     );
     entries.extend(snoozes);
     entries.extend(copies);
+    if is_read_only(session, thread) {
+        lock_items(&mut items);
+    }
     (items, entries)
 }

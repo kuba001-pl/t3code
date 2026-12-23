@@ -9,9 +9,10 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, Window, deferred, div, px,
 };
 use serde_json::{Value, json};
-use t3_client::t3_protocol::common::ThreadId;
-use t3_client::t3_protocol::shell::ThreadShell;
+use t3_client::t3_protocol::common::{ProjectId, ThreadId};
+use t3_client::t3_protocol::shell::{ProjectShell, ServerKey, ThreadShell};
 
+use crate::add_to_machine::{AddToMachineDialog, Cloned};
 use crate::composer::radio;
 use crate::dialog::{self, Dismissed};
 use crate::session::Session;
@@ -86,11 +87,14 @@ pub fn turn_into_project(session: &mut Session, thread: &ThreadId, cx: &mut Cont
 }
 
 fn notice(text: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
+    plain_notice(theme).child(text.into())
+}
+
+fn plain_notice(theme: &Theme) -> gpui_kit::Div {
     div()
         .text_sm()
         .line_height(px(20.))
         .text_color(theme.muted_foreground)
-        .child(text.into())
 }
 
 /// What a thread can move to: its title, and the folder under it.
@@ -292,7 +296,7 @@ impl Render for MoveDialog {
                             )
                             .children(root.map(|root| {
                                 div()
-                                    .font_family(crate::assets::MONO_FONT)
+                                    .font_family(crate::prefs::mono_font())
                                     .text_xs()
                                     .line_height(px(16.))
                                     .text_color(theme.muted_foreground)
@@ -325,7 +329,7 @@ impl Render for MoveDialog {
                     )
                     .child(
                         div()
-                            .font_family(crate::assets::MONO_FONT)
+                            .font_family(crate::prefs::mono_font())
                             .text_xs()
                             .line_height(px(16.))
                             .text_color(theme.muted_foreground)
@@ -401,6 +405,8 @@ pub struct HandoffDialog {
     machine: Option<String>,
     project: Option<String>,
     project_open: bool,
+    /// Clones the project onto the chosen machine first.
+    adding: Option<Entity<AddToMachineDialog>>,
     /// Cancel and the primary button.
     stops: [FocusHandle; 2],
 }
@@ -455,6 +461,7 @@ impl HandoffDialog {
             machine: None,
             project: None,
             project_open: false,
+            adding: None,
             stops,
         }
     }
@@ -527,8 +534,46 @@ impl HandoffDialog {
         candidates.into_iter().find(|known| known.id == id)
     }
 
+    /// The thread's project, when the chosen machine needs one and can clone it.
+    fn clonable(&self, cx: &App) -> Option<(ProjectShell, ServerKey)> {
+        let chosen = self.chosen()?;
+        if chosen["projectSelectionRequired"] != true || self.destination(cx).is_some() {
+            return None;
+        }
+        let session = self.session.read(cx);
+        let from = &session.shell.threads.get(&self.thread)?.project_id;
+        let project = session.shell.projects.iter().find(|p| p.id == *from)?;
+        let there = session
+            .machine_by_id(chosen["environmentId"].as_str()?)?
+            .key;
+        let able = crate::add_to_machine::targets(session, project, cx).contains(&there);
+        able.then(|| (project.clone(), there))
+    }
+
+    /// Moves the thread, after its project was cloned there when that is needed.
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((project, there)) = self.clonable(cx) else {
+            return self.start(None, cx);
+        };
+        let session = self.session.clone();
+        let dialog = cx
+            .new(|cx| AddToMachineDialog::new(session, project, Some(there), window, cx).waiting());
+        cx.subscribe_in(&dialog, window, |this, _, _: &Dismissed, window, cx| {
+            this.adding = None;
+            window.focus(&this.stops[1], cx);
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&dialog, |this, _, Cloned(project), cx| {
+            this.start(Some(project.clone()), cx);
+        })
+        .detach();
+        self.adding = Some(dialog);
+        cx.notify();
+    }
+
     /// The move outlasts the dialog: the thread's own notice shows how it goes.
-    fn start(&mut self, cx: &mut Context<Self>) {
+    fn start(&mut self, cloned: Option<ProjectId>, cx: &mut Context<Self>) {
         let Some(chosen) = self.chosen() else {
             return;
         };
@@ -537,10 +582,11 @@ impl HandoffDialog {
             "environmentId": chosen["environmentId"],
         });
         if chosen["projectSelectionRequired"] == true {
-            let Some(project) = self.destination(cx) else {
+            let project = cloned.or_else(|| Some(self.destination(cx)?.id));
+            let Some(project) = project else {
                 return;
             };
-            input["projectId"] = json!(project.id);
+            input["projectId"] = json!(project);
         }
         let failure = format!(
             "Could not move the thread to {}",
@@ -650,27 +696,27 @@ impl HandoffDialog {
                 .as_ref()
                 .is_some_and(|picked| picked.id == project.id);
             let label = format!("{} · {}", project.title, project.folder);
-            menu_item(
+            let row = menu_item(
                 ("handoff-project", index),
                 None,
-                label,
+                label.clone(),
                 selected,
                 false,
                 theme,
-            )
-            .when(selected, |row| row.bg(fade(theme.foreground, 0.08)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.project = Some(project.id.clone());
-                this.project_open = false;
-                cx.notify();
-            }))
+            );
+            crate::menu::reachable(row, label, theme.accent)
+                .when(selected, |row| row.bg(fade(theme.foreground, 0.08)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.project = Some(project.id.clone());
+                    this.project_open = false;
+                    cx.notify();
+                }))
         });
         let popup = self.project_open.then(|| {
             deferred(
                 div().absolute().top(px(32.)).left_0().child(
-                    crate::ui::popup(theme)
+                    crate::menu::surface(theme)
                         .id("handoff-projects")
-                        .p_1()
                         .min_w(px(462.))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             this.project_open = false;
@@ -682,15 +728,19 @@ impl HandoffDialog {
             .with_priority(1)
         });
         Some(
+            // The web's select ends in a hidden input, which the panel spaces from it.
             div()
                 .relative()
+                .mb_4()
                 .child(
-                    select_trigger("handoff-project-trigger", None, label, 462., theme).on_click(
-                        cx.listener(|this, _, _, cx| {
+                    select_trigger("handoff-project-trigger", None, label, 462., theme)
+                        .when(picked.is_none(), |trigger| {
+                            trigger.text_color(theme.muted_foreground)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.project_open = !this.project_open;
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 )
                 .children(popup)
                 .into_any_element(),
@@ -702,7 +752,7 @@ impl Render for HandoffDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let state = match &self.options {
-            None => notice("", &theme)
+            None => plain_notice(&theme)
                 .flex()
                 .items_center()
                 .gap_2()
@@ -712,7 +762,7 @@ impl Render for HandoffDialog {
             Some(Err(error)) => notice(error.clone(), &theme)
                 .text_color(theme.destructive)
                 .into_any_element(),
-            Some(Ok(options)) if options.is_empty() => notice("", &theme)
+            Some(Ok(options)) if options.is_empty() => plain_notice(&theme)
                 .flex()
                 .gap_1()
                 .child("This machine has no linked machines.")
@@ -739,11 +789,14 @@ impl Render for HandoffDialog {
             .child(state)
             .children(self.project_picker(&theme, cx));
         let chosen = self.chosen();
-        let label = chosen.map_or("Move thread".to_owned(), |chosen| {
-            format!("Move to {}", chosen["label"].as_str().unwrap_or_default())
-        });
+        let clones = self.clonable(cx).is_some();
+        let label = match chosen {
+            Some(_) if clones => "Add project and move".to_owned(),
+            Some(chosen) => format!("Move to {}", chosen["label"].as_str().unwrap_or_default()),
+            None => "Move thread".to_owned(),
+        };
         let disabled = chosen.is_none_or(|chosen| {
-            chosen["projectSelectionRequired"] == true && self.destination(cx).is_none()
+            chosen["projectSelectionRequired"] == true && !clones && self.destination(cx).is_none()
         });
         let [cancel, submit] = &self.stops;
         let footer = dialog::footer(&theme)
@@ -753,14 +806,14 @@ impl Render for HandoffDialog {
             )
             .child(
                 dialog::submit_button(true, label, disabled, submit, &theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
             );
         let mut stops = vec![cancel.clone()];
         if !disabled {
             stops.push(submit.clone());
         }
         let close = cx.weak_entity();
-        dialog::Frame {
+        let frame = dialog::Frame {
             id: "thread-handoff-dialog",
             width: 512.,
             title: "Continue on another machine".into(),
@@ -770,6 +823,11 @@ impl Render for HandoffDialog {
         }
         .render(body, footer, &theme, move |_, cx| {
             let _ = close.update(cx, |_, cx| cx.emit(Dismissed));
-        })
+        });
+        div()
+            .absolute()
+            .inset_0()
+            .child(frame)
+            .children(self.adding.clone())
     }
 }

@@ -81,6 +81,8 @@ pub struct TerminalPane {
     /// Sub-row wheel travel carried to the next event.
     scroll_remainder: f32,
     pub status: Option<String>,
+    /// This app may only watch the terminal.
+    pub read_only: bool,
     find: Option<Find>,
     menu: Option<MenuState>,
     hover: Option<HoverLink>,
@@ -160,6 +162,7 @@ impl TerminalPane {
             selecting: Rc::new(Cell::new(false)),
             scroll_remainder: 0.,
             status: None,
+            read_only: false,
             find: None,
             menu: None,
             hover: None,
@@ -185,7 +188,7 @@ impl TerminalPane {
     }
 
     pub fn send(&self, data: String) {
-        if !self.running() {
+        if self.read_only || !self.running() {
             return;
         }
         let mut emulator = lock(&self.handle().emulator);
