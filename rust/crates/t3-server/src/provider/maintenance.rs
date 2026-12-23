@@ -1952,8 +1952,12 @@ pub(crate) async fn resolve_instance(
             })
             .unwrap_or_else(|| default.to_owned())
     };
-    let env = super::acp_flavor::instance_env(instance);
+    let mut env = super::acp_flavor::instance_env(instance);
+    if matches!(driver, "codex" | "claudeAgent" | "antigravity") {
+        super::vendor_path::append(&mut env);
+    }
     let capabilities = match driver {
+        "codex" if super::codex_managed::is_managed(instance) => manual(driver, None, None),
         "codex" => {
             let context = context_for(&binary("codex"), env);
             let mut capabilities = resolve_package_managed(&CODEX, context).await;

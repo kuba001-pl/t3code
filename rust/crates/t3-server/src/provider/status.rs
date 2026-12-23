@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
+use super::codex_managed::{ManagedCodex, is_managed};
 use super::model_manifest::Refresh;
 use super::opencode_catalog::{self, Notice};
 use super::workspace_snapshots::Workspaces;
@@ -181,8 +182,16 @@ pub fn apply_placeholder(provider: &mut Value, driver: &str, instance: Option<&V
         "codex" => {
             provider["continuation"] =
                 json!({"groupKey": continuation_group_key(driver, "codex", instance)});
-            if provider["models"].as_array().is_some_and(Vec::is_empty) {
+            let mut commands = status_codex::slash_commands();
+            if is_managed(instance) {
+                if let Some(commands) = commands.as_array_mut() {
+                    commands.retain(|command| command["name"] != "feedback");
+                }
+            } else if provider["models"].as_array().is_some_and(Vec::is_empty) {
                 provider["models"] = json!(status_codex::with_custom(Vec::new(), config));
+            }
+            if provider["enabled"] == true {
+                provider["slashCommands"] = commands;
             }
         }
         "claudeAgent" => {
@@ -212,7 +221,7 @@ pub fn apply_placeholder(provider: &mut Value, driver: &str, instance: Option<&V
 fn stamp_setup(provider: &mut Value, driver: &str, config: &Value) {
     let binary = str_field(config, "binaryPath").unwrap_or_default().trim();
     let can_install = match driver {
-        "codex" => binary.is_empty() || binary == "codex",
+        "codex" => binary.is_empty() || binary == "codex" || config["setupMode"] == "managed",
         "claudeAgent" => binary.is_empty() || binary == "claude",
         "antigravity" => binary.is_empty(),
         _ => return,
@@ -482,6 +491,7 @@ pub struct Status {
     /// Folders an instance reported a change of.
     rescans: mpsc::UnboundedSender<(String, String)>,
     reported: std::sync::Mutex<Option<mpsc::UnboundedReceiver<(String, String)>>>,
+    pub(super) managed: Arc<ManagedCodex>,
     shared: Arc<Shared>,
 }
 
@@ -493,6 +503,7 @@ impl Status {
             round: watch::channel(0).0,
             instances: std::sync::Mutex::default(),
         });
+        let managed = Arc::new(ManagedCodex::new(&config));
         let (rescans, reported) = mpsc::unbounded_channel();
         Arc::new(Self {
             rescans,
@@ -501,6 +512,7 @@ impl Status {
             checked_catalog: std::sync::Mutex::new(catalog_date()),
             workspaces: Workspaces::default(),
             codex_helpers: Arc::default(),
+            managed,
             shared,
         })
     }
@@ -569,6 +581,13 @@ impl Status {
         let driver = str_field(&snapshot, "driver")
             .unwrap_or_default()
             .to_owned();
+        let instance = super::instance_entry(&self.config, instance_id);
+        // A managed Codex reads no usage of its own.
+        let driver = if is_managed(&instance) {
+            String::new()
+        } else {
+            driver
+        };
         // `canRefreshUsage`.
         let can_refresh = match driver.as_str() {
             "codex" | "cursor" | "claudeAgent" => {
@@ -583,7 +602,6 @@ impl Status {
             return;
         }
         let state = self.shared.instance(instance_id);
-        let instance = super::instance_entry(&self.config, instance_id);
         match driver.as_str() {
             "codex" | "claudeAgent" => {
                 let _reading = state.reading_usage.lock().await;
@@ -916,11 +934,13 @@ impl Status {
                 async move {
                     let check = |how| {
                         let (config, shared) = (self.config.clone(), self.shared.clone());
+                        let managed = self.managed.clone();
                         let (placeholder, id) = (placeholder.clone(), instance_id.clone());
                         let instance = instance.clone();
                         Self::probe_one(
                             config,
                             shared,
+                            managed,
                             placeholder,
                             id,
                             instance,
@@ -941,9 +961,11 @@ impl Status {
         server_config::read_providers(&caches, &settings)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn probe_one(
         config: ServerConfig,
         shared: Arc<Shared>,
+        managed: Arc<ManagedCodex>,
         placeholder: Value,
         instance_id: String,
         instance: Value,
@@ -1002,9 +1024,23 @@ impl Status {
                 }
                 agent = Some(current);
             }
+            let is_managed = is_managed(&instance) && placeholder["driver"] == "codex";
+            let probed = async {
+                if is_managed && placeholder["enabled"] == true {
+                    let check = managed.check(&instance_id, &instance, placeholder, &config.cwd);
+                    let mut snapshot = check.await?;
+                    snapshot["checkedAt"] = json!(now_iso());
+                    Some(snapshot)
+                } else {
+                    Some(probe_instance(placeholder, &instance, &config).await)
+                }
+            };
             let snapshot = tokio::select! {
-                snapshot = probe_instance(placeholder, &instance, &config) => snapshot,
-                Ok(()) = superseded.changed() => return Progress::Done,
+                snapshot = probed => snapshot,
+                Ok(()) = superseded.changed() => None,
+            };
+            let Some(snapshot) = snapshot else {
+                return Progress::Done;
             };
             if let Some(agent) = agent {
                 *super::lock(&state.tested) = Tested::new(agent, &snapshot);
@@ -1034,8 +1070,9 @@ impl Status {
                     snapshot["auth"]["label"] = label.clone();
                 }
             }
-            let enriches =
-                snapshot["enabled"] == true && super::maintenance::package_managed(&driver);
+            let enriches = snapshot["enabled"] == true
+                && !is_managed
+                && super::maintenance::package_managed(&driver);
             if enriches {
                 keep_known_latest_version(&previous, &mut snapshot);
             }

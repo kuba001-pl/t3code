@@ -107,6 +107,7 @@ pub fn launch_base(instance: &Value) -> Launch {
         .to_owned();
     let mut env = vec![("CLAUDE_CODE_ENTRYPOINT".to_owned(), "t3-code".to_owned())];
     env.extend(super::acp_flavor::instance_env(instance));
+    super::vendor_path::append(&mut env);
     if let Some(home) = str_field(config, "homePath").filter(|path| !path.trim().is_empty()) {
         env.push((
             "CLAUDE_CONFIG_DIR".to_owned(),

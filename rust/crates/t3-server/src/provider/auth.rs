@@ -6,9 +6,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::auth_flow::{AuthFlow, FlowCtx, SetupError, StopSessions};
+use super::chatgpt_auth::ChatGptAuth;
 use super::{Providers, lock};
 use crate::orchestration::str_field;
 
@@ -17,6 +18,7 @@ pub(crate) enum Backend {
     Claude(super::claude_auth::ClaudeAuth),
     CodexCli(super::codex_auth::CodexCliAuth),
     Registry(super::registry_auth::RegistryAuth),
+    ChatGpt(Arc<ChatGptAuth>),
 }
 
 impl Backend {
@@ -24,13 +26,22 @@ impl Backend {
         match self {
             Self::Claude(_) => Some(super::claude_auth::methods()),
             Self::CodexCli(_) => Some(super::codex_auth::methods()),
-            Self::Registry(_) => None,
+            Self::Registry(_) | Self::ChatGpt(_) => None,
+        }
+    }
+
+    /// What the sessions on this sign-in go by.
+    pub fn shared(&self) -> Option<&Arc<super::chatgpt_auth::Shared>> {
+        match self {
+            Self::ChatGpt(auth) => Some(&auth.shared),
+            _ => None,
         }
     }
 
     pub async fn methods(&self) -> Result<Vec<Value>, SetupError> {
         match self {
             Self::Registry(auth) => auth.methods().await,
+            Self::ChatGpt(auth) => auth.methods(),
             _ => Ok(self.static_methods().unwrap_or_default()),
         }
     }
@@ -40,19 +51,23 @@ impl Backend {
             Self::Claude(_) => Some("claudeai".into()),
             Self::CodexCli(_) => Some("chatgpt".into()),
             Self::Registry(auth) => auth.default_method(),
+            Self::ChatGpt(_) => None,
         }
     }
 
     pub fn refresh_methods_after_auth(&self) -> bool {
-        false
+        matches!(self, Self::ChatGpt(_))
     }
 
     pub fn supports_remove_method(&self) -> bool {
-        false
+        matches!(self, Self::ChatGpt(_))
     }
 
-    pub async fn remove_method(&self, _method_id: &str) -> Result<(), SetupError> {
-        Ok(())
+    pub async fn remove_method(&self, method_id: &str) -> Result<(), SetupError> {
+        match self {
+            Self::ChatGpt(auth) => auth.remove_method(method_id).await,
+            _ => Ok(()),
+        }
     }
 
     pub fn describe_failure(&self, error: &SetupError) -> String {
@@ -67,6 +82,7 @@ impl Backend {
             Self::Claude(auth) => auth.authenticate(method_id, ctx).await,
             Self::CodexCli(auth) => auth.authenticate(method_id, ctx).await,
             Self::Registry(auth) => auth.authenticate(method_id, ctx).await,
+            Self::ChatGpt(auth) => auth.authenticate(method_id, ctx).await,
         }
     }
 
@@ -75,6 +91,7 @@ impl Backend {
             Self::Claude(auth) => auth.logout().await.map(Some),
             Self::CodexCli(auth) => auth.logout().await.map(Some),
             Self::Registry(auth) => auth.logout().await.map(|()| None),
+            Self::ChatGpt(auth) => auth.logout().await,
         }
     }
 }
@@ -136,6 +153,8 @@ enum Lookup {
     Unsupported,
     /// Supported by Node, not by this server yet.
     NotPorted,
+    /// The server's own folder cannot be read.
+    NoStorage,
     Controller(Controller),
 }
 
@@ -201,7 +220,18 @@ fn lookup(providers: &Providers, instance_id: &str) -> Lookup {
                 Backend::Registry(auth),
             ))
         }
-        "codex" | "antigravity" => return Lookup::NotPorted,
+        "codex" => {
+            let config = &providers.engine().config;
+            let Ok(auth) = ChatGptAuth::of_instance(config, instance_id, return_page(providers))
+            else {
+                return Lookup::NoStorage;
+            };
+            let binding = ("t3", auth.key.clone());
+            let flow = AuthFlow::new(instance_id, binding, Backend::ChatGpt(auth));
+            follow_sign_in(providers, &flow);
+            Controller::Flow(flow)
+        }
+        "antigravity" => return Lookup::NotPorted,
         _ => return Lookup::Unsupported,
     };
     let previous =
@@ -210,6 +240,54 @@ fn lookup(providers: &Providers, instance_id: &str) -> Lookup {
         previous.close();
     }
     Lookup::Controller(built)
+}
+
+/// Where a finished sign-in leads when the client named no page of its own.
+fn return_page(providers: &Providers) -> Option<String> {
+    let config = &providers.engine().config;
+    let origin = match &config.dev_url {
+        Some(url) => url.clone(),
+        None => config.origin(url::Url::parse(providers.mcp.endpoint()?).ok()?.port()?),
+    };
+    let page = url::Url::parse(&origin).ok()?.join("/welcome").ok()?;
+    Some(page.into())
+}
+
+/// Checks a managed Codex again whenever its sign-in comes to rest.
+fn follow_sign_in(providers: &Providers, flow: &Arc<AuthFlow>) {
+    use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+    let mut changes = flow.changes();
+    let status = Arc::downgrade(&providers.status);
+    let instance_id = flow.instance_id.clone();
+    tokio::spawn(async move {
+        loop {
+            let mut settled = false;
+            let mut change = changes.recv().await.map_err(|error| match error {
+                RecvError::Closed => TryRecvError::Closed,
+                RecvError::Lagged(missed) => TryRecvError::Lagged(missed),
+            });
+            loop {
+                match change {
+                    Ok((_, state)) => {
+                        settled = matches!(
+                            state["phase"].as_str(),
+                            Some("idle" | "succeeded" | "failed" | "cancelled")
+                        );
+                    }
+                    Err(TryRecvError::Closed) => return,
+                    Err(TryRecvError::Lagged(_)) => {}
+                    Err(TryRecvError::Empty) => break,
+                }
+                change = changes.try_recv();
+            }
+            if settled {
+                let Some(status) = status.upgrade() else {
+                    return;
+                };
+                status.refresh_only(Some(&instance_id)).await;
+            }
+        }
+    });
 }
 
 /// A reconfigured instance's sign-in controller is closed (ending its flow) and, while the
@@ -269,6 +347,10 @@ fn controller(
         Lookup::Unsupported => Err(SetupError::new(
             operation,
             "This provider does not support sign-in in T3 Code.",
+        )),
+        Lookup::NoStorage => Err(SetupError::new(
+            operation,
+            "Could not read the saved ChatGPT connection.",
         )),
         Lookup::NotPorted => Err(SetupError::new(
             operation,
@@ -332,6 +414,115 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input.get(key).and_then(Value::as_str)
 }
 
+const NO_TRANSFER: &str = "This provider does not support ChatGPT profile transfer.";
+
+fn chatgpt(
+    flow: &Controller,
+    operation: &str,
+) -> Result<(Arc<AuthFlow>, Arc<ChatGptAuth>), SetupError> {
+    match flow {
+        Controller::Flow(flow) => match flow.backend() {
+            Backend::ChatGpt(auth) => Some((flow.clone(), auth.clone())),
+            _ => None,
+        },
+        Controller::Cursor(_) => None,
+    }
+    .ok_or_else(|| SetupError::new(operation, NO_TRANSFER))
+}
+
+/// `provider.chatgpt.reconnect-profile`: what another server needs to sign the same account in.
+pub(crate) fn reconnect_profile(providers: &Providers, input: &Value) -> Result<Value, Value> {
+    let instance_id = text(input, "instanceId").unwrap_or_default();
+    let read = || {
+        let (_, auth) = chatgpt(&controller(providers, instance_id, "export")?, "export")?;
+        auth.reconnect_profile(text(input, "methodId").unwrap_or_default())
+    };
+    read().map_err(|error| error.wire(instance_id))
+}
+
+/// `provider.chatgpt.import-profile`: takes over a sign-in another server finished.
+pub(crate) async fn import_profile(
+    providers: &Arc<Providers>,
+    input: &Value,
+) -> Result<Value, Value> {
+    let instance_id = text(input, "instanceId").unwrap_or_default();
+    let import = async {
+        let _changing = providers.auth.credential_changes.lock().await;
+        let controller = controller(providers, instance_id, "import")?;
+        check_shared_binding(providers, &controller, "start")?;
+        let (flow, auth) = chatgpt(&controller, "import")?;
+        let _held = auth.hold().await;
+        let import = auth.check_import(&input["profile"]).await?;
+        flow.adopt(
+            auth.save_import(import),
+            stop_sessions(providers, &controller),
+        )
+        .await
+    };
+    import
+        .await
+        .map_err(|error: SetupError| error.wire(instance_id))
+}
+
+/// `subscribeChatGptHandoff`: signs an account in for another server, which keeps nothing here,
+/// and ends with the finished profile.
+pub(crate) fn hand_off(
+    input: &Value,
+    owner: &str,
+) -> Result<
+    (
+        tokio::sync::mpsc::Receiver<Vec<Value>>,
+        tokio::sync::oneshot::Receiver<Value>,
+    ),
+    Value,
+> {
+    let instance_id = text(input, "instanceId").unwrap_or_default().to_owned();
+    let auth = ChatGptAuth::for_handoff(input).map_err(|error| error.wire(&instance_id))?;
+    let binding = ("t3", auth.key.clone());
+    let flow = AuthFlow::new(&instance_id, binding, Backend::ChatGpt(auth.clone()));
+    let started = flow.start(
+        owner,
+        Box::pin(async { Ok(()) }),
+        Some("chatgpt".to_owned()),
+        Some("server".to_owned()),
+        text(input, "returnUrl").map(str::to_owned),
+    );
+    started.map_err(|error| error.wire(&instance_id))?;
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let (failed_tx, failed_rx) = tokio::sync::oneshot::channel();
+    let owner = owner.to_owned();
+    tokio::spawn(async move {
+        let mut states = flow.subscribe(&owner);
+        loop {
+            let states = tokio::select! {
+                states = states.recv() => states,
+                () = tx.closed() => break,
+            };
+            let Some(state) = states.and_then(|mut states| states.pop()) else {
+                break;
+            };
+            let phase = state["phase"].as_str().unwrap_or_default().to_owned();
+            let next = if phase == "succeeded" {
+                match auth.export_profile() {
+                    Ok(profile) => json!({"phase": "finished", "profile": profile}),
+                    Err(error) => {
+                        let _ = failed_tx.send(error.wire(&instance_id));
+                        break;
+                    }
+                }
+            } else {
+                json!({"phase": "auth", "state": state})
+            };
+            let is_over = matches!(phase.as_str(), "succeeded" | "failed" | "cancelled");
+            if tx.send(vec![next]).await.is_err() || is_over {
+                break;
+            }
+        }
+        flow.close();
+    });
+    Ok((rx, failed_rx))
+}
+
 /// The unary `provider.auth.*` requests; `owner` is the client's session id.
 pub(crate) async fn handle(
     providers: &Arc<Providers>,
@@ -354,6 +545,7 @@ pub(crate) async fn handle(
                     stop,
                     text(input, "methodId").map(str::to_owned),
                     text(input, "callbackMode").map(str::to_owned),
+                    text(input, "returnUrl").map(str::to_owned),
                 ),
                 Controller::Cursor(auth) => auth.start(owner, stop).await,
             }

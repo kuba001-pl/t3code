@@ -311,17 +311,28 @@ struct Admission {
 }
 
 /// What everything using one saved connection in this process shares.
-pub(super) struct Shared {
+pub(crate) struct Shared {
     /// One sign-in, renewal or removal at a time.
     changing: tokio::sync::Mutex<()>,
     admission: watch::Sender<Admission>,
 }
 
 /// Why a task could not use the sign-in to its end.
-pub(super) enum NoAccess {
+pub(crate) enum NoAccess {
     Refused(SetupError),
     /// The sign-in changed meanwhile.
     Stopped,
+}
+
+impl NoAccess {
+    pub fn detail(self) -> String {
+        match self {
+            Self::Refused(error) => error.detail,
+            Self::Stopped => {
+                "Provider sign-in is changing. Try again after it finishes.".to_owned()
+            }
+        }
+    }
 }
 
 impl Shared {
@@ -367,7 +378,7 @@ fn binding_key(driver: &str, instance_id: &str) -> String {
     format!("provider-auth-{hash}")
 }
 
-fn http() -> &'static reqwest::Client {
+pub(super) fn http() -> &'static reqwest::Client {
     static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         builder.build().unwrap_or_default()
@@ -388,7 +399,7 @@ struct Cached {
     keys: Option<(Vec<Value>, i64)>,
 }
 
-pub(super) struct ChatGptAuth {
+pub(crate) struct ChatGptAuth {
     store: Store,
     pub(super) key: String,
     registration_key: String,
@@ -458,6 +469,10 @@ impl ChatGptAuth {
         Ok(Arc::new(auth))
     }
 
+    pub fn environment_id(&self) -> &str {
+        &self.environment_id
+    }
+
     async fn locked<T>(
         &self,
         task: impl Future<Output = Result<T, SetupError>>,
@@ -501,9 +516,10 @@ impl ChatGptAuth {
 
     fn registrations(&self) -> Result<Registrations, SetupError> {
         let failure = |detail| SetupError::new("registration", detail);
-        let saved = self.store.get(&self.registration_key).map_err(|_| {
-            failure("Could not read the ChatGPT sign-in registration. Try again.")
-        })?;
+        let saved = self
+            .store
+            .get(&self.registration_key)
+            .map_err(|_| failure("Could not read the ChatGPT sign-in registration. Try again."))?;
         let Some(saved) = saved else {
             return Ok(Registrations::default());
         };
@@ -747,10 +763,9 @@ impl ChatGptAuth {
                 "client",
                 "OpenAI rejected this app's client registration. Check the ChatGPT connection configuration.",
             ),
-            (Some("authorization_code"), "invalid_grant") => setup(
-                "code-expired",
-                "This sign-in code expired. Start again.",
-            ),
+            (Some("authorization_code"), "invalid_grant") => {
+                setup("code-expired", "This sign-in code expired. Start again.")
+            }
             (_, "temporarily_unavailable" | "server_error") => {
                 ExchangeError::Transient("ChatGPT could not complete sign-in. Try again.")
             }
@@ -758,10 +773,7 @@ impl ChatGptAuth {
                 "exchange",
                 "ChatGPT sign-in was declined. Sign in again when you are ready.",
             ),
-            _ => setup(
-                "exchange",
-                "ChatGPT could not complete sign-in. Try again.",
-            ),
+            _ => setup("exchange", "ChatGPT could not complete sign-in. Try again."),
         })
     }
 
@@ -794,8 +806,7 @@ impl ChatGptAuth {
         methods.extend(saved.profiles.iter().take(30).map(|profile| {
             let account = profile.email.as_ref().and_then(Option::as_deref);
             let label = profile.connection_label.as_deref().unwrap_or_default();
-            let incomplete =
-                profile.subject.is_none() && sessions.of(&profile.client_id).is_none();
+            let incomplete = profile.subject.is_none() && sessions.of(&profile.client_id).is_none();
             let mut method = json!({"id": format!("{PROFILE}{}", profile.client_id),
                 "canRemove": incomplete,
                 "name": format!("{} · {label}", account.unwrap_or("ChatGPT account"))});
@@ -910,49 +921,53 @@ impl ChatGptAuth {
         let hint = session
             .and_then(|session| session.id_token.as_deref())
             .or_else(|| self.reconnects.as_ref()?["idTokenHint"].as_str());
-        let mut query = Form::new(String::new());
-        query.append_pair(
-            "client_id",
-            registered.as_deref().unwrap_or("dynamic_agent_client"),
-        );
-        if registered.is_some() {
-            if let Some(email) = saved.and_then(Registration::email) {
-                query.append_pair("login_hint", email);
+        // Not `Send`, so it ends before the next await.
+        let query = {
+            let mut query = Form::new(String::new());
+            query.append_pair(
+                "client_id",
+                registered.as_deref().unwrap_or("dynamic_agent_client"),
+            );
+            if registered.is_some() {
+                if let Some(email) = saved.and_then(Registration::email) {
+                    query.append_pair("login_hint", email);
+                }
+                if let Some(hint) = hint.filter(|hint| !hint.is_empty()) {
+                    query.append_pair("id_token_hint", hint);
+                }
+                if saved.is_some_and(|profile| profile.sharing_enabled == Some(false))
+                    || session.is_some_and(|session| !session.shares_tokens())
+                {
+                    query.append_pair("prompt", "consent");
+                }
+            } else {
+                query.append_pair("agent_name_hint", "T3 Code");
             }
-            if let Some(hint) = hint.filter(|hint| !hint.is_empty()) {
-                query.append_pair("id_token_hint", hint);
+            let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
+            for (name, value) in [
+                (
+                    "ext_agent_host_id",
+                    format!("urn:uuid:{}", self.environment_id).as_str(),
+                ),
+                ("response_type", "code"),
+                ("redirect_uri", &redirect_uri),
+                (
+                    "scope",
+                    "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+                ),
+                ("resource", RESOURCE),
+                ("state", &state),
+                ("nonce", &nonce),
+                ("code_challenge_method", "S256"),
+                ("code_challenge", &challenge),
+            ] {
+                query.append_pair(name, value);
             }
-            if saved.is_some_and(|profile| profile.sharing_enabled == Some(false))
-                || session.is_some_and(|session| !session.shares_tokens())
-            {
-                query.append_pair("prompt", "consent");
-            }
-        } else {
-            query.append_pair("agent_name_hint", "T3 Code");
-        }
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
-        for (name, value) in [
-            (
-                "ext_agent_host_id",
-                format!("urn:uuid:{}", self.environment_id).as_str(),
-            ),
-            ("response_type", "code"),
-            ("redirect_uri", &redirect_uri),
-            (
-                "scope",
-                "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
-            ),
-            ("resource", RESOURCE),
-            ("state", &state),
-            ("nonce", &nonce),
-            ("code_challenge_method", "S256"),
-            ("code_challenge", &challenge),
-        ] {
-            query.append_pair(name, value);
-        }
+            query.finish()
+        };
         let mut url = Url::parse(&endpoints.authorization_endpoint)
             .map_err(|_| SetupError::new("discover", UNREACHABLE))?;
-        url.set_query(Some(&query.finish()));
+        url.set_query(Some(&query));
         let interaction = json!({"type": "browser", "id": ctx.flow_id, "url": url.as_str(),
             "requiresConsent": false, "acceptsCallback": true});
         let complete = {
@@ -1205,10 +1220,7 @@ impl ChatGptAuth {
                 return Ok(record);
             }
             self.remove()?;
-            return failure(
-                "refresh",
-                "Your ChatGPT connection expired. Sign in again.",
-            );
+            return failure("refresh", "Your ChatGPT connection expired. Sign in again.");
         };
         let fields = [
             ("grant_type", "refresh_token"),
@@ -1352,13 +1364,15 @@ impl ChatGptAuth {
             let registration = registrations.of(&credentials.client_id)?;
             let (id_token, issuer) = (credentials.id_token.as_ref()?, credentials.issuer.as_ref()?);
             let number = |value: f64| serde_json::to_value(JsNumber(value)).unwrap_or_default();
-            Some(json!({"registration": wire_registration(registration), "credentials": {
+            Some(
+                json!({"registration": wire_registration(registration), "credentials": {
                 "clientId": credentials.client_id, "accessToken": credentials.access_token,
                 "refreshToken": credentials.refresh_token, "idToken": id_token, "issuer": issuer,
                 "expiresAt": number(credentials.expires_at),
                 "earliestRefreshAt": credentials.earliest_refresh_at.map(number),
                 "scopes": credentials.scopes, "subject": credentials.subject,
-                "email": credentials.email}}))
+                "email": credentials.email}}),
+            )
         });
         exported.ok_or_else(|| {
             SetupError::new(
@@ -1592,8 +1606,7 @@ fn callback_url(value: &str, redirect_uri: &str, state: &str) -> Option<Url> {
 /// `providerAuthReturnUrl`: a T3 Code page to go back to, without anything else in its address.
 fn return_url(value: &str) -> Option<String> {
     let mut url = Url::parse(value).ok()?;
-    let desktop =
-        matches!(url.scheme(), "t3code" | "t3code-dev") && url.host_str() == Some("app");
+    let desktop = matches!(url.scheme(), "t3code" | "t3code-dev") && url.host_str() == Some("app");
     let loopback = matches!(
         url.host_str(),
         Some("localhost" | "127.0.0.1" | "0.0.0.0" | "[::1]")
@@ -1624,7 +1637,11 @@ fn return_url(value: &str) -> Option<String> {
             .iter()
             .filter(|(key, _)| path != "/welcome" && known.contains(&key.as_str()));
         let query = Form::new(String::new()).extend_pairs(kept).finish();
-        url.set_query(Some(&query).filter(|query| !query.is_empty()).map(String::as_str));
+        url.set_query(
+            Some(&query)
+                .filter(|query| !query.is_empty())
+                .map(String::as_str),
+        );
     }
     let agents = url.fragment().and_then(|hash| hash.strip_prefix("agents:"));
     let keeps_hash = path == "/welcome"
@@ -1719,7 +1736,9 @@ mod tests {
         let base = "http://127.0.0.1:5000/auth/callback";
         let taken = |value: &str| callback_url(value, base, "s1").is_some();
         assert!(taken(&format!("{base}?code=c&state=s1&client_id=oaiapp_1")));
-        assert!(taken("127.0.0.1:5000/auth/callback?error=access_denied&state=s1"));
+        assert!(taken(
+            "127.0.0.1:5000/auth/callback?error=access_denied&state=s1"
+        ));
         for query in [
             "?code=c&state=s2",
             "?code=c&state=s1&state=s1",
@@ -1730,6 +1749,8 @@ mod tests {
         ] {
             assert!(!taken(&format!("{base}{query}")), "{query}");
         }
-        assert!(!taken("http://127.0.0.1:5001/auth/callback?code=c&state=s1"));
+        assert!(!taken(
+            "http://127.0.0.1:5001/auth/callback?code=c&state=s1"
+        ));
     }
 }

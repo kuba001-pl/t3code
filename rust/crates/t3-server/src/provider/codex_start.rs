@@ -632,6 +632,7 @@ impl Starting {
             self.mcp.as_ref(),
             model,
             self.effort.as_deref(),
+            session.managed.is_none(),
         )
         .unwrap_or_default();
         // Its own entry, so the folder list reaches the model without T3 Code's MCP tools too.
@@ -654,7 +655,9 @@ impl Starting {
         params["summary"] = codex_config["model_reasoning_summary"]
             .as_str()
             .map_or_else(|| json!("auto"), |summary| json!(summary));
-        if let Some(tier) = service_tier(Some(&start.run["modelSelection"])) {
+        // ChatGPT's connections refuse service tiers.
+        let tier = service_tier(Some(&start.run["modelSelection"]));
+        if let Some(tier) = tier.filter(|_| session.managed.is_none()) {
             params["serviceTier"] = json!(tier);
         }
         if let Some(program) = cyber_access(start, &self.models) {
@@ -1240,6 +1243,7 @@ fn additional_context(
     mcp: Option<&McpProviderSessionConfig>,
     model: &str,
     effort: Option<&str>,
+    native_subagents: bool,
 ) -> Option<Map<String, Value>> {
     use super::instructions;
     let mcp = mcp?;
@@ -1251,7 +1255,7 @@ fn additional_context(
         .and_then(Value::as_str)
         .unwrap_or("off");
     let mut context = Map::new();
-    for (index, section) in instructions::orchestration_sections(true, true)
+    for (index, section) in instructions::orchestration_sections(native_subagents, true)
         .into_iter()
         .enumerate()
     {

@@ -274,9 +274,18 @@ impl Providers {
                     .filter_map(|image| attachments::resolve_path(&config.attachments_dir(), image))
                     .filter(|path| path.is_file())
                     .collect();
-                run_codex(&entry, snapshot.as_ref(), &selection, &request, images)
-                    .await
-                    .map_err(GenError::from)
+                let run = async |instance: &Value| {
+                    let (snapshot, custom) = (snapshot.as_ref(), &entry["config"]);
+                    run_codex(instance, custom, snapshot, &selection, &request, images).await
+                };
+                let generated = if super::codex_managed::is_managed(&entry) {
+                    let managed = &self.status.managed;
+                    let done = managed.run(&chosen, &entry, run).await;
+                    done.unwrap_or_else(|refused| Err(refused.detail()))
+                } else {
+                    run(&entry).await
+                };
+                generated.map_err(GenError::from)
             }
             "claudeAgent" => {
                 // One fixed folder for titles: Claude Code keeps a projects entry per cwd.
@@ -447,6 +456,7 @@ fn semver_at_least(version: &str, minimum: (u64, u64, u64)) -> bool {
 /// server, plugin, app and hook turned off.
 async fn run_codex(
     instance: &Value,
+    configured: &Value,
     snapshot: Option<&Value>,
     selection: &Value,
     request: &TextRequest,
@@ -457,6 +467,7 @@ async fn run_codex(
         .filter(|path| !path.is_empty())
         .unwrap_or("codex")
         .to_owned();
+    let unset = codex_launch::env_remove(instance);
     let mut env = vec![(
         "CODEX_INTERNAL_ORIGINATOR_OVERRIDE".to_owned(),
         "T3 Code".to_owned(),
@@ -466,6 +477,10 @@ async fn run_codex(
         env.push((key, value));
     }
     env.extend(super::acp_flavor::instance_env(instance));
+    if !super::codex_managed::is_managed(instance) {
+        super::vendor_path::append(&mut env);
+    }
+    env.retain(|(name, _)| !unset.contains(&name.as_str()));
     if let Some(home) = super::codex_home::Layout::of(instance).effective {
         env.push(("CODEX_HOME".into(), home.display().to_string()));
     }
@@ -476,10 +491,18 @@ async fn run_codex(
     let mut list_args = codex_launch::mcp_list_args(&launch_args);
     list_args.extend(CODEX_NO_PLUGIN_ARGS.iter().map(|a| (*a).to_owned()));
     list_args.extend(["mcp", "list", "--json"].map(str::to_owned));
-    let listed = run_cli(&binary, &list_args, &cwd, &env, &[], "", MCP_LIST_TIMEOUT)
-        .await
-        .map_err(|_| list_failed())?
-        .ok_or_else(list_failed)?;
+    let listed = run_cli(
+        &binary,
+        &list_args,
+        &cwd,
+        &env,
+        &unset,
+        "",
+        MCP_LIST_TIMEOUT,
+    )
+    .await
+    .map_err(|_| list_failed())?
+    .ok_or_else(list_failed)?;
     if listed.2 != 0 {
         return Err(list_failed());
     }
@@ -498,10 +521,17 @@ async fn run_codex(
         .iter()
         .filter(|m| m["isCustom"] != json!(true))
         .collect();
-    let matched = models
+    // A model the user added is sent as asked even when the status does not list it.
+    let custom = super::status_cursor::custom_model_entries(configured);
+    let known = models
         .iter()
         .any(|m| str_field(m, "slug") == Some(requested))
-        .then_some(requested);
+        || custom.iter().any(|entry| entry.slug == requested);
+    let family = super::model_manifest::codex_family(requested);
+    let matched = known.then_some(requested).or_else(|| {
+        let mut slugs = listed_models.iter().filter_map(|m| str_field(m, "slug"));
+        slugs.find(|slug| super::model_manifest::codex_family(slug) == family)
+    });
     let model = matched
         .or_else(|| {
             listed_models
@@ -531,7 +561,7 @@ async fn run_codex(
     } else {
         option(selection, "serviceTier")
             .and_then(Value::as_str)
-            .filter(|tier| *tier != "default")
+            .filter(|tier| *tier != "default" && !super::codex_managed::is_managed(instance))
     };
     let version = snapshot.and_then(|snapshot| {
         str_field(snapshot, "installedVersion").or_else(|| str_field(snapshot, "version"))
@@ -615,7 +645,7 @@ async fn run_codex(
         &args,
         &cwd,
         &env,
-        &[],
+        &unset,
         &request.prompt,
         CLI_TIMEOUT,
     )

@@ -148,6 +148,19 @@ fn main() {
                 Err(error) => fail(error, 2),
             }
         }
+        // A managed Codex's `auth.command`: the bare token on stdout.
+        Some("__managed-chatgpt-token") => {
+            use std::io::Write;
+            match t3_server::provider::chatgpt_broker::run_token_command(&args[1..]) {
+                Ok(token) => {
+                    let _ = std::io::stdout().write_all(token.as_bytes());
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+        }
         // Node's isolated extractor entry point: exit 2 rejects the document.
         Some("__document-text") => {
             let path = args.get(1).map(String::as_str).unwrap_or_default();

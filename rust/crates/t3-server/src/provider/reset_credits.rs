@@ -454,7 +454,7 @@ pub(crate) async fn redeem(
                 Ok("noCredit")
             }
         }
-        "codex" => {
+        "codex" if !super::codex_managed::is_managed(&instance) => {
             name = "Codex";
             let layout = codex_home::Layout::of(&instance);
             let pending = pending_of(layout.effective.unwrap_or(layout.shared));

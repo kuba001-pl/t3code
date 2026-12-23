@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -42,7 +41,9 @@ static VERSION: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$").ok());
 
 fn is_version(text: &str) -> bool {
-    VERSION.as_ref().is_some_and(|version| version.is_match(text))
+    VERSION
+        .as_ref()
+        .is_some_and(|version| version.is_match(text))
 }
 
 /// `CodexInstallationError`.
@@ -223,8 +224,7 @@ impl Drop for Lease {
     }
 }
 
-const INVALID_RECORD: &str =
-    "The managed Codex installation record is invalid. Reinstall Codex.";
+const INVALID_RECORD: &str = "The managed Codex installation record is invalid. Reinstall Codex.";
 const WITHDRAWN: &str = "This Codex release was withdrawn. Check for updates and try again.";
 const COULD_NOT_INSTALL: &str =
     "Could not install Codex. Check disk space and directory access, then try again.";
@@ -308,7 +308,11 @@ async fn validate(executable: &Executable) -> Result<(), InstallError> {
 }
 
 /// `fromDirectory`: an unpacked release that is whole and the one expected.
-fn from_directory(directory: &Path, version: &str, target: &str) -> Result<Executable, InstallError> {
+fn from_directory(
+    directory: &Path,
+    version: &str,
+    target: &str,
+) -> Result<Executable, InstallError> {
     let manifest = read_record(&directory.join("codex-package.json"))?;
     if manifest["layoutVersion"] != 1 || !manifest["target"].is_string() {
         return Err(unforeseen(()));
@@ -448,7 +452,9 @@ impl CodexInstallation {
 
     fn active_version(&self) -> Result<String, InstallError> {
         let active = read_record(&self.active_path)?;
-        let version = active["version"].as_str().filter(|version| is_version(version));
+        let version = active["version"]
+            .as_str()
+            .filter(|version| is_version(version));
         version.map(str::to_owned).ok_or_else(|| unforeseen(()))
     }
 
@@ -477,8 +483,14 @@ impl CodexInstallation {
             let answer = reqwest::get(url).await.ok()?;
             answer.error_for_status().ok()
         };
-        let latest: Value = get(UPSTREAM_LATEST_URL.to_owned()).await?.json().await.ok()?;
-        let version = latest["version"].as_str().filter(|version| is_version(version))?;
+        let latest: Value = get(UPSTREAM_LATEST_URL.to_owned())
+            .await?
+            .json()
+            .await
+            .ok()?;
+        let version = latest["version"]
+            .as_str()
+            .filter(|version| is_version(version))?;
         // Managed resolution refuses anything else, so offering it would break sessions.
         if !is_supported(version) {
             return Some(None);
@@ -694,8 +706,7 @@ impl CodexInstallation {
     /// `pruneInactiveReleases`: each update lands in its own folder. The caller holds the gate or
     /// is the only one running.
     fn prune(&self) {
-        let (Ok(active), Ok(entries)) =
-            (self.active_version(), std::fs::read_dir(&self.directory))
+        let (Ok(active), Ok(entries)) = (self.active_version(), std::fs::read_dir(&self.directory))
         else {
             return;
         };
@@ -758,7 +769,10 @@ impl CodexInstallation {
             let existing = self.completed(&release.version)?;
             let record = read_record(&destination.join(COMPLETE))?;
             if record["sha256"] != release.sha256.as_str() || record["target"] != release.target {
-                return Err(failed("verify", "The existing managed Codex release differs from the official package. Remove it and reinstall."));
+                return Err(failed(
+                    "verify",
+                    "The existing managed Codex release differs from the official package. Remove it and reinstall.",
+                ));
             }
             self.ensure_eligible(release)?;
             validate(&existing).await?;
@@ -804,7 +818,7 @@ impl CodexInstallation {
     async fn download(&self, release: &Release, archive: &Path) -> Result<(), InstallError> {
         const INTERRUPTED: &str = "The Codex download was interrupted. Check your internet connection, then retry installation.";
         let interrupted = |_| failed("download", INTERRUPTED);
-        let response = reqwest::get(&release.url).await.map_err(interrupted)?;
+        let mut response = reqwest::get(&release.url).await.map_err(interrupted)?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             return Err(failed(
@@ -823,9 +837,7 @@ impl CodexInstallation {
         let mut downloaded = 0;
         let mut shown_at = now_ms();
         let transfer = async {
-            let mut body = response.bytes_stream();
-            while let Some(chunk) = body.next().await {
-                let chunk = chunk.map_err(interrupted)?;
+            while let Some(chunk) = response.chunk().await.map_err(interrupted)? {
                 downloaded += chunk.len() as u64;
                 if downloaded > limit {
                     return Err(failed(
@@ -844,11 +856,19 @@ impl CodexInstallation {
         };
         let transferred = tokio::time::timeout(DOWNLOAD_TIMEOUT, transfer).await;
         transferred.map_err(|_| {
-            failed("download", "The Codex download timed out. Retry installation.")
+            failed(
+                "download",
+                "The Codex download timed out. Retry installation.",
+            )
         })??;
-        let whole = release.archive_bytes.is_none_or(|bytes| bytes == downloaded);
+        let whole = release
+            .archive_bytes
+            .is_none_or(|bytes| bytes == downloaded);
         if !whole || crate::host::assets::store::hex(&hash.finalize()) != release.sha256 {
-            return Err(failed("download", "The Codex download failed its size or SHA-256 check. Nothing was installed."));
+            return Err(failed(
+                "download",
+                "The Codex download failed its size or SHA-256 check. Nothing was installed.",
+            ));
         }
         Ok(())
     }
@@ -893,15 +913,28 @@ impl CodexInstallation {
         };
         if release.is_none() && installed.is_none() {
             let (platform, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-            return Err(failed("start", format!("OpenAI does not publish a Codex runtime for {platform}-{arch}. Use a supported remote environment or a custom executable.")));
+            return Err(failed(
+                "start",
+                format!(
+                    "OpenAI does not publish a Codex runtime for {platform}-{arch}. Use a supported remote environment or a custom executable."
+                ),
+            ));
         }
         let id = uuid::Uuid::new_v4().to_string();
         let next = self.update(|state| {
             state.operation_id = Some(id.clone());
-            state.phase = if release.is_some() { "downloading" } else { "verifying" };
+            state.phase = if release.is_some() {
+                "downloading"
+            } else {
+                "verifying"
+            };
             state.downloaded_bytes = 0;
             self.offer(state, installed.as_deref());
-            let message = if release.is_some() { "Downloading Codex." } else { "Checking Codex." };
+            let message = if release.is_some() {
+                "Downloading Codex."
+            } else {
+                "Checking Codex."
+            };
             state.message = Some(message.to_owned());
         });
         let mut running = lock(&self.running);
@@ -914,7 +947,8 @@ impl CodexInstallation {
                     .await
                     .map_err(|error| or_failed(error, "install", COULD_NOT_INSTALL)),
                 None => installation.reverify().await.map_err(|error| {
-                    let detail = "The installed Codex runtime could not start. Remove it and reinstall.";
+                    let detail =
+                        "The installed Codex runtime could not start. Remove it and reinstall.";
                     or_failed(error, "verify", detail)
                 }),
             };
@@ -949,7 +983,10 @@ impl CodexInstallation {
         let _gate = self.gate.lock().await;
         let current = lock(&self.state).clone();
         if current.operation_id.as_deref() != Some(operation) {
-            return Err(failed("cancel", "This installation is no longer current. Refresh its status before cancelling."));
+            return Err(failed(
+                "cancel",
+                "This installation is no longer current. Refresh its status before cancelling.",
+            ));
         }
         let work = lock(&self.running).take_if(|(id, _)| id == operation);
         if let Some((_, work)) = work.filter(|_| current.is_running()) {
@@ -977,7 +1014,10 @@ impl CodexInstallation {
                 real.is_ok_and(|real| real != managed && real.starts_with(&managed))
             };
             if protected.iter().any(inside) {
-                return Err(failed("remove", "A provider instance uses a custom path inside managed Codex. Clear that path before removing it."));
+                return Err(failed(
+                    "remove",
+                    "A provider instance uses a custom path inside managed Codex. Clear that path before removing it.",
+                ));
             }
             std::fs::remove_dir_all(&self.directory).map_err(|_| {
                 failed("remove", "Could not remove the managed Codex runtime. Check for open processes and try again.")
@@ -1050,14 +1090,18 @@ impl CodexInstallation {
             let Ok(version) = shown else {
                 self.update(|state| {
                     state.phase = "failed";
-                    state.message = Some("The managed Codex runtime is incomplete. Remove it and reinstall.".to_owned());
+                    state.message = Some(
+                        "The managed Codex runtime is incomplete. Remove it and reinstall."
+                            .to_owned(),
+                    );
                 });
                 return;
             };
             // A supported older runtime still resolves, so a raised pin needs its own update.
-            let outdated = self.pinned.as_ref().is_some_and(|pinned| {
-                compare_versions(&version, &pinned.version).is_lt()
-            });
+            let outdated = self
+                .pinned
+                .as_ref()
+                .is_some_and(|pinned| compare_versions(&version, &pinned.version).is_lt());
             if outdated {
                 let _ = self.start_now().await;
             }

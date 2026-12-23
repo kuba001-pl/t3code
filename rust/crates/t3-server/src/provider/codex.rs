@@ -195,6 +195,8 @@ fn t3_mcp_config(session: Option<&McpProviderSessionConfig>) -> Map<String, Valu
 
 pub struct CodexSession {
     pub(super) client: Arc<AcpClient>,
+    /// T3's own Codex on a ChatGPT connection, kept in place while this runs.
+    pub(super) managed: Option<super::codex_installation::Lease>,
     pub(super) provider_session_id: String,
     pub(super) payload: Mutex<Value>,
     /// Inbound traffic routed by native thread id.
@@ -785,7 +787,8 @@ impl Sessions {
         let Some(native_turn) = active.current_turn().await else {
             return Some(Err(failure()));
         };
-        if let Some(tier) = service_tier(message.model_selection.as_ref()) {
+        let tier = service_tier(message.model_selection.as_ref());
+        if let Some(tier) = tier.filter(|_| session.managed.is_none()) {
             // A tier Codex refuses leaves the turn on its current one.
             let applied = session
                 .client
@@ -1042,8 +1045,15 @@ pub(crate) async fn open_session(
         *lock(&session.last_activity) = tokio::time::Instant::now();
         return Ok(session.clone());
     }
-    let launch =
-        super::codex_launch::launch(&instance_entry(&providers.engine().config, instance_id));
+    let mut entry = instance_entry(&providers.engine().config, instance_id);
+    let mut lease = None;
+    if super::codex_managed::is_managed(&entry) {
+        let runtime = providers.status.managed.resolve(instance_id, &entry).await;
+        let runtime = runtime.map_err(|refused| ProviderError::Known(refused.detail()))?;
+        entry = runtime.entry;
+        lease = Some(runtime.lease);
+    }
+    let launch = super::codex_launch::launch(&entry);
     let zone = super::codex_failure::time_zone(&launch.env);
     let server_cwd = providers.engine().config.cwd.clone();
     let (client, mut inbound) = launch.spawn(&server_cwd, "codex app-server").await?;
@@ -1076,6 +1086,7 @@ pub(crate) async fn open_session(
     let (injected, mut injections) = mpsc::unbounded_channel();
     let session = Arc::new(CodexSession {
         client,
+        managed: lease,
         provider_session_id: provider_session_id.clone(),
         payload: Mutex::new(json!({
             "id": provider_session_id,

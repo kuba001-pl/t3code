@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::acp_flavor::instance_env;
 use super::codex::expand_home;
+use super::codex_managed::is_managed;
 use crate::orchestration::str_field;
 
 const SHARED_DIRECTORIES: [&str; 11] = [
@@ -47,7 +48,7 @@ impl Layout {
                 .filter(|path| !path.trim().is_empty())
                 .map(str::to_owned)
         };
-        let home = setting("homePath").or_else(|| {
+        let from_env = || {
             instance_env(instance)
                 .into_iter()
                 .rev()
@@ -55,7 +56,9 @@ impl Layout {
                 .map(|(_, home)| home)
                 .or_else(|| std::env::var("CODEX_HOME").ok())
                 .filter(|home| !home.trim().is_empty())
-        });
+        };
+        // A managed Codex goes by its settings alone.
+        let home = setting("homePath").or_else(|| from_env().filter(|_| !is_managed(instance)));
         let shared = resolve(home.as_deref().unwrap_or("~/.codex"));
         let shadow = setting("shadowHomePath").map(|path| resolve(path.trim()));
         Self {
@@ -99,6 +102,9 @@ fn resolve(path: &str) -> PathBuf {
 
 /// Why an instance cannot run for want of its shadow home, which this sets up.
 pub(crate) fn blocked(instance: &Value) -> Option<String> {
+    if is_managed(instance) {
+        return None;
+    }
     let layout = Layout::of(instance);
     let shadow = layout.effective.filter(|_| layout.shadow)?;
     let homes = (layout.shared, shadow);
@@ -114,6 +120,25 @@ pub(crate) fn blocked(instance: &Value) -> Option<String> {
             "Driver 'codex' failed to create instance: {detail}"
         )),
     }
+}
+
+/// `resolveManagedCodexHomeLayout`: every managed instance but the first runs in a home of its
+/// own over the shared one, which this sets up.
+pub(super) fn prepare_managed(
+    state_dir: &Path,
+    instance_id: &str,
+    entry: &Value,
+) -> Result<PathBuf, String> {
+    let layout = Layout::of(entry);
+    let shadow = layout.effective.filter(|_| layout.shadow).or_else(|| {
+        let own = state_dir.join("providers/codex").join(instance_id);
+        (instance_id != "codex").then(|| own.join("shadow"))
+    });
+    let Some(shadow) = shadow else {
+        return Ok(layout.shared);
+    };
+    materialize(&layout.shared, &shadow)?;
+    Ok(shadow)
 }
 
 fn is_private(name: &str) -> bool {

@@ -39,6 +39,10 @@ pub(crate) use native_fork::is_compaction_run;
 pub use rollback::RollbackTarget;
 mod agent_text;
 pub mod app_context;
+mod chatgpt_auth;
+pub mod chatgpt_broker;
+mod chatgpt_lock;
+mod chatgpt_token;
 pub mod claude;
 pub mod claude_adapter;
 mod claude_attachments;
@@ -70,8 +74,10 @@ mod codex_auth;
 mod codex_failure;
 mod codex_goals;
 pub(crate) mod codex_home;
+mod codex_installation;
 mod codex_items;
 mod codex_launch;
+pub(crate) mod codex_managed;
 mod codex_outcome;
 mod codex_rewind;
 mod codex_run;
@@ -148,6 +154,7 @@ pub mod stream_json;
 pub mod streaming;
 pub mod suggestions;
 pub mod text_generation;
+pub(crate) mod vendor_path;
 pub(crate) mod workspace_snapshots;
 
 use std::collections::{HashMap, HashSet};
@@ -3560,6 +3567,7 @@ impl Providers {
         }))
         .await;
         self.codex.shutdown().await;
+        self.status.managed.shutdown().await;
         self.claude.shutdown().await;
         self.pi.shutdown().await;
         self.muse.shutdown().await;

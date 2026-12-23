@@ -100,7 +100,9 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "server.listAcpRegistryProviders" => (READ, Kind::Unary),
         "server.deleteAcpRegistrySession" => ("orchestration:operate", Kind::Unary),
         "provider.install.subscribe" => (READ, Kind::Stream),
-        "provider.auth.subscribe" => ("providers:manage", Kind::Stream),
+        "provider.auth.subscribe" | "provider.chatgpt.handoff.subscribe" => {
+            ("providers:manage", Kind::Stream)
+        }
         "provider.install.start"
         | "provider.install.cancel"
         | "provider.install.remove"
@@ -109,7 +111,9 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "provider.auth.complete"
         | "provider.auth.cancel"
         | "provider.auth.removeMethod"
-        | "provider.auth.logout" => ("providers:manage", Kind::Unary),
+        | "provider.auth.logout"
+        | "provider.chatgpt.reconnect-profile"
+        | "provider.chatgpt.import-profile" => ("providers:manage", Kind::Unary),
         "server.acceptAcpRegistryUrlAuth"
         | "server.setAcpRegistryProvider"
         | "server.disableAcpRegistryProvider"
@@ -233,6 +237,26 @@ fn snapshot_error(message: impl std::fmt::Display) -> Value {
     json!({"_tag": "OrchestrationV2GetShellSnapshotError", "message": message.to_string()})
 }
 
+type SignInFeed = (
+    tokio::sync::mpsc::Receiver<Vec<Value>>,
+    tokio::sync::oneshot::Receiver<Value>,
+);
+
+fn sign_in_feed(opened: Result<SignInFeed, Value>) -> Reply {
+    match opened {
+        Ok((feed, failed)) => {
+            let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                if let Ok(error) = failed.await {
+                    let _ = exit_tx.send(fail(error));
+                }
+            });
+            Reply::FeedThenExit(feed, exit_rx)
+        }
+        Err(error) => Reply::Exit(fail(error)),
+    }
+}
+
 pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload: Value) -> Reply {
     if let Some(reply) = crate::device::rpc::dispatch(state, session, tag, &payload).await {
         return reply;
@@ -354,35 +378,43 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             }
         }
         "provider.install.subscribe" => {
-            match crate::provider::setup::install_subscribe(&state.orchestrator.providers, &payload)
-            {
-                Ok(value) => Reply::Stream(vec![value]),
+            let providers = &state.orchestrator.providers;
+            match crate::provider::setup::install_subscribe(providers, &payload).await {
+                Ok(feed) => Reply::Feed(feed),
                 Err(error) => Reply::Exit(fail(error)),
             }
         }
         "provider.install.start" | "provider.install.cancel" | "provider.install.remove" => {
-            match crate::provider::setup::install(&state.orchestrator.providers, tag, &payload) {
+            let providers = &state.orchestrator.providers;
+            match crate::provider::setup::install(providers, tag, &payload).await {
                 Ok(value) => success(value),
                 Err(error) => Reply::Exit(fail(error)),
             }
         }
-        "provider.auth.subscribe" => match crate::provider::auth::subscribe(
+        "provider.auth.subscribe" => sign_in_feed(crate::provider::auth::subscribe(
             &state.orchestrator.providers,
             &payload,
             &session.session_id,
             state.host.settings.subscribe(),
-        ) {
-            Ok((feed, failed)) => {
-                let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
-                tokio::spawn(async move {
-                    if let Ok(error) = failed.await {
-                        let _ = exit_tx.send(fail(error));
-                    }
-                });
-                Reply::FeedThenExit(feed, exit_rx)
+        )),
+        "provider.chatgpt.handoff.subscribe" => sign_in_feed(crate::provider::auth::hand_off(
+            &payload,
+            &session.session_id,
+        )),
+        "provider.chatgpt.reconnect-profile" => {
+            match crate::provider::auth::reconnect_profile(&state.orchestrator.providers, &payload)
+            {
+                Ok(value) => success(value),
+                Err(error) => Reply::Exit(fail(error)),
             }
-            Err(error) => Reply::Exit(fail(error)),
-        },
+        }
+        "provider.chatgpt.import-profile" => {
+            let providers = &state.orchestrator.providers;
+            match crate::provider::auth::import_profile(providers, &payload).await {
+                Ok(value) => success(value),
+                Err(error) => Reply::Exit(fail(error)),
+            }
+        }
         "provider.auth.start"
         | "provider.auth.respond"
         | "provider.auth.complete"

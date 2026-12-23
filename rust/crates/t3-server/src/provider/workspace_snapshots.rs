@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::Digest;
 use tokio::sync::watch;
 
+use super::codex_managed::is_managed;
 use super::status::Status;
 use super::{lock, status_opencode, status_pi};
 use crate::SharedState;
@@ -182,6 +183,21 @@ async fn scan(
 ) -> Option<Found> {
     match driver {
         "claudeAgent" => super::claude_probe::scan(instance, cwd).await,
+        "codex" if is_managed(&instance) => {
+            match status.managed.resolve(instance_id, &instance).await {
+                Ok(runtime) => {
+                    let skills = super::status_codex::scan_once(&runtime.entry, cwd).await?;
+                    Some(Found::skills(skills))
+                }
+                // Signed out, there is nothing to find.
+                Err(_) => {
+                    let snapshot =
+                        super::status::cached_snapshot(&status.caches_dir(), instance_id)?;
+                    (snapshot["auth"]["status"] == "unauthenticated")
+                        .then(|| Found::skills(Vec::new()))
+                }
+            }
+        }
         "codex" => {
             let helpers = &status.codex_helpers;
             let skills = super::status_codex::scan(helpers, instance_id, &instance, cwd).await?;

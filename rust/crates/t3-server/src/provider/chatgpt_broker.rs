@@ -107,8 +107,8 @@ impl Listener {
 
     fn open(config: &ServerConfig) -> std::io::Result<Arc<Self>> {
         let environment = crate::environment::load_or_create_environment_id(&config.state_dir)?;
-        let (folder, identity) = make_folder(&std::env::temp_dir())
-            .or_else(|_| make_folder(Path::new("/tmp")))?;
+        let (folder, identity) =
+            make_folder(&std::env::temp_dir()).or_else(|_| make_folder(Path::new("/tmp")))?;
         let listener = Arc::new(Self {
             endpoint: folder.join("s"),
             folder,
@@ -190,7 +190,11 @@ async fn read_frame(stream: &mut UnixStream) -> Option<Vec<u8>> {
     let mut frame = Vec::new();
     let mut chunk = [0; REQUEST_BYTES];
     loop {
-        let read = stream.read(&mut chunk).await.ok().filter(|read| *read > 0)?;
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .ok()
+            .filter(|read| *read > 0)?;
         frame.extend_from_slice(&chunk[..read]);
         if frame.len() > REQUEST_BYTES {
             return None;
@@ -218,7 +222,10 @@ impl TokenBroker {
                 .inspect_err(|error| eprintln!("provider: no managed token listener: {error}"))
                 .ok()
         });
-        opened.await.as_ref().map(|listener| listener.endpoint.clone())
+        opened
+            .await
+            .as_ref()
+            .map(|listener| listener.endpoint.clone())
     }
 
     /// Lets renewals in progress finish and be saved.
