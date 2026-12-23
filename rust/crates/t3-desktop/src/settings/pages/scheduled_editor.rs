@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::scheduled_tasks::{KEY, TEMPLATES, zone_label};
 use super::{dialogs, wizard};
+use crate::menu;
 use crate::settings::{Load, SettingsView, widgets};
 use crate::theme::{RADIUS, Theme};
 use crate::ui::icon;
@@ -1372,7 +1373,7 @@ pub(super) fn select(
                         on_pick(this, value.clone(), window, cx);
                         cx.notify();
                     }));
-                crate::menu::reachable(row, label, hover).into_any_element()
+                menu::reachable(row, label, hover).into_any_element()
             })
             .collect();
         deferred(
@@ -1382,7 +1383,7 @@ pub(super) fn select(
                 .left(px(-3.))
                 .right(px(-27.))
                 .child(
-                    crate::menu::surface(theme)
+                    menu::surface(theme)
                         .id(SharedString::from(format!("{id}-popup")))
                         .max_h(px(320.))
                         .overflow_y_scroll()
@@ -1459,7 +1460,6 @@ fn combo_popup(
     cx: &mut Context<SettingsView>,
     on_pick: impl Fn(&mut SettingsView, String, &mut Context<SettingsView>) + Clone + 'static,
 ) -> AnyElement {
-    let fresh = !view.inputs.contains_key(search_key);
     let search = view.bare_text_field(
         search_key,
         &text(view, search_key),
@@ -1474,9 +1474,14 @@ fn combo_popup(
             }
         },
     );
-    if fresh && let Some(state) = view.inputs.get(search_key).cloned() {
-        state.update(cx, |state, cx| state.focus(window, cx));
-    }
+    let field = view.inputs.get(search_key).map(|state| {
+        let state = state.read(cx);
+        (
+            gpui_kit::Focusable::focus_handle(state, cx),
+            !state.value().trim().is_empty(),
+        )
+    });
+    let picks = field.as_ref().is_some_and(|(_, typed)| *typed);
     let hover = theme.foreground.opacity(0.09);
     let list: Vec<AnyElement> = rows
         .into_iter()
@@ -1484,7 +1489,8 @@ fn combo_popup(
         .map(|(index, (value, title))| {
             let selected = value == current;
             let on_pick = on_pick.clone();
-            div()
+            let name = title.clone();
+            let row = div()
                 .id(SharedString::from(format!("{id}-row-{index}")))
                 .flex()
                 .items_center()
@@ -1497,6 +1503,7 @@ fn combo_popup(
                 .text_color(theme.foreground)
                 .cursor_pointer()
                 .when(selected, |row| row.bg(theme.foreground.opacity(0.06)))
+                .when(picks && index == 0, |row| row.bg(hover))
                 .hover(move |style| style.bg(hover))
                 .child(
                     div()
@@ -1510,8 +1517,8 @@ fn combo_popup(
                     this.open_menu = None;
                     on_pick(this, value.clone(), cx);
                     cx.notify();
-                }))
-                .into_any_element()
+                }));
+            menu::reachable(row, name, hover).into_any_element()
         })
         .collect();
     let empty_row = list.is_empty().then(|| {
@@ -1522,7 +1529,10 @@ fn combo_popup(
     });
     deferred(
         div().absolute().top(px(32.)).left_0().child(
-            crate::ui::popup(theme)
+            menu::panel(theme)
+                .when_some(field, |popup, (field, typed)| {
+                    popup.searched_by(field, typed)
+                })
                 .id(SharedString::from(format!("{id}-popup")))
                 .flex()
                 .flex_col()
@@ -1551,10 +1561,8 @@ fn combo_popup(
                 .children(empty_row)
                 .when(!list.is_empty(), |popup| {
                     popup.child(
-                        div()
-                            .id(SharedString::from(format!("{id}-list")))
+                        menu::List::new(SharedString::from(format!("{id}-list")))
                             .max_h(px(288.))
-                            .overflow_y_scroll()
                             .p_1()
                             .children(list),
                     )
@@ -2457,7 +2465,7 @@ fn model_picker(
             .collect();
         deferred(
             div().absolute().top(px(32.)).left_0().child(
-                crate::menu::surface(theme)
+                menu::surface(theme)
                     .id("sched-model-popup")
                     .min_w(px(224.))
                     .max_h(px(320.))

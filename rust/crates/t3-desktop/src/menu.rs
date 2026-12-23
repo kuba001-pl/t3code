@@ -23,7 +23,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred, div, point, px,
 };
 
-pub use keys::{Name, Surface, TYPING, reachable, typed_row};
+pub use keys::{List, Name, Surface, TYPING, reachable, typed_row};
 
 use crate::theme::Theme;
 use crate::ui::{Tipped as _, icon, popup};
@@ -73,6 +73,16 @@ pub fn surface(theme: &Theme) -> Surface {
             .line_height(px(20.))
             .text_color(theme.foreground),
     )
+}
+
+/// A bare popup whose rows a search field finds: give it [`Surface::searched_by`].
+pub fn panel(theme: &Theme) -> Surface {
+    Surface::new(popup(theme))
+}
+
+/// `PopoverPopup`: buttons and fields that Tab walks and Escape closes.
+pub fn popover(theme: &Theme) -> Surface {
+    Surface::new(popup(theme)).popover()
 }
 
 /// A [`row`] with only a label.

@@ -22,7 +22,15 @@ pub const TYPING: Duration = Duration::from_millis(500);
 const MOST: usize = 1000;
 
 type Close = Rc<dyn Fn(&mut Window, &mut App)>;
-type Names = Rc<RefCell<Vec<(Bounds<Pixels>, SharedString)>>>;
+type Names = Rc<RefCell<Named>>;
+
+/// What the frame on screen drew inside a surface.
+#[derive(Default)]
+struct Named {
+    rows: Vec<(Bounds<Pixels>, SharedString)>,
+    /// The [`List`] the rows scroll in, where that is not the surface itself.
+    list: Option<ScrollHandle>,
+}
 
 thread_local! {
     /// The names of the surface being laid out.
@@ -43,8 +51,21 @@ pub struct Surface {
     names: Names,
     id: ElementId,
     close: Option<Close>,
+    opens: Opens,
+}
+
+/// What an opened surface does with the focus and which keys it takes.
+#[derive(Clone, Default)]
+enum Opens {
+    #[default]
+    Menu,
     /// A submenu leaves the focus alone unless it was opened with a key.
-    follows: bool,
+    Submenu,
+    /// A search field above the rows has the focus. Enter in it picks the first row while
+    /// `picks`, which is when the row is drawn highlighted.
+    Search { field: FocusHandle, picks: bool },
+    /// Buttons and fields, which Tab walks. Only Escape closes it.
+    Popover,
 }
 
 impl Surface {
@@ -58,7 +79,7 @@ impl Surface {
             names,
             id: "menu".into(),
             close: None,
-            follows: false,
+            opens: Opens::Menu,
         }
     }
 
@@ -89,7 +110,19 @@ impl Surface {
     }
 
     pub(super) fn follows(mut self) -> Self {
-        self.follows = true;
+        self.opens = Opens::Submenu;
+        self
+    }
+
+    /// The popup of a combobox: `field` takes the focus, and Enter in it picks the first row
+    /// while `picks`.
+    pub fn searched_by(mut self, field: FocusHandle, picks: bool) -> Self {
+        self.opens = Opens::Search { field, picks };
+        self
+    }
+
+    pub(super) fn popover(mut self) -> Self {
+        self.opens = Opens::Popover;
         self
     }
 }
@@ -116,9 +149,9 @@ impl ParentElement for Surface {
 
 impl RenderOnce for Surface {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let follows = self.follows;
+        let opens = self.opens;
         let keyboard = window.use_keyed_state(self.id.clone(), cx, |window, cx| {
-            Keyboard::new(follows, window, cx)
+            Keyboard::new(&opens, window, cx)
         });
         let (focus, scroll) = keyboard.update(cx, |keyboard, _| {
             keyboard.names = self.names;
@@ -131,7 +164,7 @@ impl RenderOnce for Surface {
             .track_scroll(&scroll)
             .tab_group()
             .on_key_down(move |event, window, cx| {
-                if pressed(&keyboard, event, close.as_ref(), window, cx) {
+                if pressed(&keyboard, &opens, event, close.as_ref(), window, cx) {
                     window.prevent_default();
                     cx.stop_propagation();
                 }
@@ -140,25 +173,29 @@ impl RenderOnce for Surface {
 }
 
 impl Keyboard {
-    fn new(follows: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(opens: &Opens, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let by_key = window.last_input_was_keyboard();
-        if !follows || by_key {
+        if by_key || !matches!(opens, Opens::Submenu) {
             let back = window.focused(cx);
-            let handle = focus.clone();
+            let first = match opens {
+                Opens::Search { field, .. } => field.clone(),
+                _ => focus.clone(),
+            };
+            let (handle, enters) = (first.clone(), by_key && first == focus);
             window.defer(cx, move |window, cx| {
                 window.focus(&handle, cx);
-                if by_key {
+                if enters {
                     window.focus_next(cx);
                 }
             });
-            let (window, own) = (window.window_handle(), focus.clone());
+            let window = window.window_handle();
             cx.on_release(move |_, cx| {
                 let Some(back) = back else { return };
                 cx.defer(move |cx| {
                     let _ = window.update(cx, |_, window, cx| {
                         // A pick may have moved the focus on, to a dialog for one.
-                        if window.focused(cx).is_none_or(|focused| focused == own) {
+                        if window.focused(cx).is_none_or(|focused| focused == first) {
                             window.focus(&back, cx);
                         }
                     });
@@ -193,6 +230,7 @@ fn rows(focus: &FocusHandle, window: &mut Window, cx: &mut App) -> Vec<FocusHand
 
 fn pressed(
     keyboard: &Entity<Keyboard>,
+    opens: &Opens,
     event: &KeyDownEvent,
     close: Option<&Close>,
     window: &mut Window,
@@ -203,11 +241,15 @@ fn pressed(
     if modifiers.control || modifiers.alt || modifiers.platform {
         return false;
     }
-    if matches!(key, "escape" | "tab") {
+    let popover = matches!(opens, Opens::Popover);
+    if key == "escape" || (key == "tab" && !popover) {
         if let Some(close) = close {
             close(window, cx);
         }
         return close.is_some();
+    }
+    if popover {
+        return false;
     }
     let letter = event.keystroke.key_char.as_deref();
     let letter = letter.filter(|text| !text.trim().is_empty() && !matches!(key, "enter" | "space"));
@@ -215,7 +257,9 @@ fn pressed(
         .context_stack()
         .iter()
         .any(|part| part.contains("Input"));
-    let moves = matches!(key, "down" | "up") || (matches!(key, "home" | "end") && !searching);
+    let picks = key == "enter" && searching && matches!(opens, Opens::Search { picks: true, .. });
+    let moves =
+        picks || matches!(key, "down" | "up") || (matches!(key, "home" | "end") && !searching);
     if !moves && (letter.is_none() || searching) {
         return false;
     }
@@ -224,7 +268,8 @@ fn pressed(
         (keyboard.focus.clone(), keyboard.names.clone())
     };
     let rows = rows(&focus, window, cx);
-    let names = names.borrow();
+    let named = names.borrow();
+    let names = &named.rows;
     let focused = window.focused(cx);
     let at = rows.iter().position(|row| Some(row) == focused.as_ref());
     // The row under the pointer is the highlighted one until a key moves.
@@ -240,7 +285,8 @@ fn pressed(
     let target = match (key, at) {
         ("down", Some(at)) => Some((at + 1) % count),
         ("up", Some(at)) => Some((at + count - 1) % count),
-        ("down", None) | ("home", _) => Some(0),
+        // The row answers the same key when it is let go.
+        ("down", None) | ("home" | "enter", _) => Some(0),
         ("up", None) | ("end", _) => Some(count - 1),
         _ => {
             let typed = keyboard.update(cx, |keyboard, _| {
@@ -263,7 +309,10 @@ fn pressed(
         window.focus(row, cx);
         let row = target.filter(|_| names.len() == count);
         if let Some((row, _)) = row.and_then(|row| names.get(row)) {
-            show(row, &keyboard.read(cx).scroll);
+            show(
+                row,
+                named.list.as_ref().unwrap_or(&keyboard.read(cx).scroll),
+            );
         }
     }
     true
@@ -309,7 +358,7 @@ impl RenderOnce for Name {
         div().relative().min_w_0().truncate().child(self.0).child(
             canvas(
                 move |bounds, _, _| {
-                    NAMING.with_borrow(|names| names.borrow_mut().push((bounds, name)));
+                    NAMING.with_borrow(|names| names.borrow_mut().rows.push((bounds, name)));
                 },
                 |_, (), _, _| {},
             )
@@ -319,12 +368,51 @@ impl RenderOnce for Name {
     }
 }
 
+/// The scrolling part of a surface that keeps something else in place, a search field for one.
+#[derive(IntoElement)]
+pub struct List(Stateful<Div>, ElementId);
+
+impl List {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        let id = id.into();
+        Self(div().id(id.clone()), id)
+    }
+}
+
+impl Styled for List {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.0.style()
+    }
+}
+
+impl ParentElement for List {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.0.extend(elements);
+    }
+}
+
+impl RenderOnce for List {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let scroll = window.use_keyed_state(self.1, cx, |_, _| ScrollHandle::new());
+        let scroll = scroll.read(cx).clone();
+        let own = scroll.clone();
+        let probe = canvas(
+            move |_, _, _| NAMING.with_borrow(|names| names.borrow_mut().list = Some(own)),
+            |_, (), _, _| {},
+        );
+        self.0
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .child(probe.absolute().size_0())
+    }
+}
+
 /// Lets the menu's keys reach a row drawn elsewhere, which typing finds by `name`.
 pub fn reachable(row: Stateful<Div>, name: impl Into<SharedString>, fill: Hsla) -> Stateful<Div> {
     let name = name.into();
     let probe = canvas(
         move |bounds, _, _| {
-            NAMING.with_borrow(|names| names.borrow_mut().push((bounds, name)));
+            NAMING.with_borrow(|names| names.borrow_mut().rows.push((bounds, name)));
         },
         |_, (), _, _| {},
     );

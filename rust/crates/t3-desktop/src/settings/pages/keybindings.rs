@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
+use crate::menu;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section};
 use crate::theme::Theme;
@@ -735,12 +736,6 @@ fn new_row(
             cx,
             |_, _, cx| cx.notify(),
         );
-        if let Some(input) = view.inputs.get("kb-new-command-search") {
-            let focus = gpui_kit::Focusable::focus_handle(input.read(cx), cx);
-            if !focus.contains_focused(window, cx) {
-                window.focus(&focus, cx);
-            }
-        }
         let query = view
             .inputs
             .get("kb-new-command-search")
@@ -756,6 +751,9 @@ fn new_row(
                 .or_default()
                 .push((key_caps(&row.key).join("+"), row.when.clone()));
         }
+        let field = view.inputs.get("kb-new-command-search");
+        let field = field.map(|input| gpui_kit::Focusable::focus_handle(input.read(cx), cx));
+        let picks = !query.is_empty();
         let options: Vec<AnyElement> = command_options(all)
             .into_iter()
             .filter(|option| {
@@ -763,11 +761,12 @@ fn new_row(
                     || command_label(option).to_lowercase().contains(&query)
                     || option.to_lowercase().contains(&query)
             })
-            .map(|option| {
+            .enumerate()
+            .map(|(index, option)| {
                 let hover = theme.accent;
                 let labels = shortcuts.get(option.as_str()).cloned().unwrap_or_default();
                 let pick = option.clone();
-                div()
+                let row = div()
                     .id(SharedString::from(format!("kb-new-command-{option}")))
                     .flex()
                     .flex_none()
@@ -783,7 +782,9 @@ fn new_row(
                     .text_color(theme.foreground)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .when(option == command, |row| row.bg(theme.accent))
+                    .when(option == command || (picks && index == 0), |row| {
+                        row.bg(theme.accent)
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(draft) = this.scratch.get_mut(&draft_key("new")) {
                             draft["command"] = Value::from(pick.clone());
@@ -806,14 +807,15 @@ fn new_row(
                                         .map(|(label, _)| widgets::kbd(label, theme)),
                                 ),
                         )
-                    })
-                    .into_any_element()
+                    });
+                menu::reachable(row, command_label(&option), hover).into_any_element()
             })
             .collect();
         let empty = options.is_empty();
         deferred(
             div().absolute().top(px(32.)).left_0().child(
-                crate::ui::popup(theme)
+                menu::panel(theme)
+                    .when_some(field, |popup, field| popup.searched_by(field, picks))
                     .id("kb-new-command-popup")
                     .flex()
                     .flex_col()
@@ -839,12 +841,10 @@ fn new_row(
                             .child(div().flex_1().min_w_0().child(search)),
                     )
                     .child(
-                        div()
-                            .id("kb-new-command-list")
+                        menu::List::new("kb-new-command-list")
                             .flex()
                             .flex_col()
                             .max_h(px(320.))
-                            .overflow_y_scroll()
                             .p_1()
                             .when(empty, |list| {
                                 list.child(
@@ -1122,7 +1122,7 @@ fn keybinding_row(
         .children((open && !actions.is_empty()).then(|| {
             deferred(
                 div().absolute().top(px(32.)).right_0().child(
-                    crate::menu::surface(theme)
+                    menu::surface(theme)
                         .id(SharedString::from(format!("{id}-actions-popup")))
                         .min_w(px(160.))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {

@@ -1666,7 +1666,7 @@ pub fn popover(
             .when(align_end, Styled::right_0)
             .when(!align_end, Styled::left_0)
             .child(
-                crate::ui::popup(theme)
+                crate::menu::popover(theme)
                     .id(id)
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.open_menu = None;

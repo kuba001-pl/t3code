@@ -36,7 +36,7 @@ use crate::saved_views::{self, SavedViewsHost as _};
 use crate::session::{CallFailure, Machine, Page, Selection, Session};
 use crate::settings::widgets::{fade, field_bg, ghost_muted_button, shadow_xs};
 use crate::theme::{RADIUS, RADIUS_2XL, TOPBAR_HEIGHT, Theme};
-use crate::ui::{Tipped, host_mark, icon, popup, theme};
+use crate::ui::{Tipped, host_mark, icon, theme};
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 
@@ -944,8 +944,6 @@ impl IssuesView {
                 cx,
             );
         });
-        let handle = self.candidates_query.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
         let mut input = reference.input();
         if let Some(input) = input.as_object_mut() {
             input.remove("key");
@@ -3113,13 +3111,15 @@ pub(crate) fn link_picker<T: 'static>(
 ) -> AnyElement {
     let theme = &theme(cx).clone();
     let threads = thread_rows(session.read(cx), server, &input.read(cx).value());
+    let field = input.read(cx).focus_handle(cx);
     let rows: Vec<AnyElement> = threads
         .iter()
         .enumerate()
         .map(|(index, (id, title, project))| {
             let id = id.clone();
             let hover = theme.accent;
-            div()
+            let name = title.clone();
+            let row = div()
                 .id(("link-thread", index))
                 .flex()
                 .items_center()
@@ -3128,6 +3128,7 @@ pub(crate) fn link_picker<T: 'static>(
                 .px_2()
                 .rounded(px(6.))
                 .cursor_pointer()
+                .when(index == 0, |row| row.bg(hover))
                 .hover(move |style| style.bg(hover))
                 .on_click(cx.listener(move |this, _, _, cx| on_pick(this, id.clone(), cx)))
                 .child(icon("message-square", px(16.), theme.muted_foreground))
@@ -3146,8 +3147,8 @@ pub(crate) fn link_picker<T: 'static>(
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(project.clone()),
-                )
-                .into_any_element()
+                );
+            menu::reachable(row, name, hover).into_any_element()
         })
         .collect();
     let empty = rows.is_empty();
@@ -3169,19 +3170,18 @@ pub(crate) fn link_picker<T: 'static>(
             }),
         )
         .child(
-            popup(theme)
+            menu::panel(theme)
+                .searched_by(field, true)
+                .on_escape(cx.listener(move |this, (): &(), _, cx| {
+                    on_close(this, cx);
+                    cx.notify();
+                }))
                 .id("issue-link-picker")
                 .w(px(448.))
                 .rounded(RADIUS_2XL)
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" {
-                        on_close(this, cx);
-                        cx.notify();
-                    }
-                }))
                 .child(
                     div()
                         .flex()
@@ -3198,7 +3198,7 @@ pub(crate) fn link_picker<T: 'static>(
                         ),
                 )
                 .child(
-                    div()
+                    menu::List::new("issue-link-list")
                         .px_2()
                         .pb_2()
                         .max_h(px(320.))
@@ -4118,15 +4118,14 @@ impl IssuesView {
                 Picker::Assignees => actor(key, theme).flex_1().min_w_0(),
             };
             let pick = key.clone();
-            body.push(
-                menu::row(("issue-candidate", index), theme)
-                    .child(content)
-                    .when(picked, |row| {
-                        row.child(icon("check", px(14.), theme.foreground))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_pick(pick.clone(), cx)))
-                    .into_any_element(),
-            );
+            let row = menu::row(("issue-candidate", index), theme)
+                .when(index == 0 && !query.is_empty(), |row| row.bg(theme.accent))
+                .child(content)
+                .when(picked, |row| {
+                    row.child(icon("check", px(14.), theme.foreground))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_pick(pick.clone(), cx)));
+            body.push(menu::reachable(row, key.clone(), theme.accent).into_any_element());
         }
         if matches!(&self.issue_candidates, Some(Ok(answer)) if answer["truncated"] == true) {
             body.push(
@@ -4140,19 +4139,18 @@ impl IssuesView {
                     .into_any_element(),
             );
         }
-        popup(theme)
+        menu::panel(theme)
+            .searched_by(
+                self.candidates_query.read(cx).focus_handle(cx),
+                !query.is_empty(),
+            )
+            .on_escape(cx.listener(|this, (): &(), _, cx| this.close_candidates(cx)))
             .id("issue-candidates")
             .w(px(288.))
             .p_1()
             .text_sm()
             .line_height(px(20.))
             .text_color(theme.foreground)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.close_candidates(cx);
-                }
-            }))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if !this.over_candidates_trigger {
                     this.close_candidates(cx);
@@ -4165,10 +4163,8 @@ impl IssuesView {
                 theme,
             ))
             .child(
-                div()
-                    .id("issue-candidates-list")
+                menu::List::new("issue-candidates-list")
                     .max_h(px(288.))
-                    .overflow_y_scroll()
                     .children(body),
             )
             .into_any_element()

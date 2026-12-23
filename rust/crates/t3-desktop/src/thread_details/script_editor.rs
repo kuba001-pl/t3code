@@ -17,7 +17,7 @@ use crate::session::Session;
 use crate::settings::pages::keybindings::recorded_key;
 use crate::settings::widgets;
 use crate::theme::Theme;
-use crate::ui::{icon, popup, theme};
+use crate::ui::{icon, theme};
 
 /// Asks whether to delete the script: the project, its id and its name.
 pub struct DeleteScript {
@@ -284,7 +284,7 @@ impl ScriptEditor {
                 (false, true) => (clear, gpui_kit::white().opacity(0.035)),
                 (false, false) => (theme.border.opacity(0.7), clear),
             };
-            div()
+            let tile = div()
                 .id(kind)
                 .flex()
                 .flex_1()
@@ -306,7 +306,8 @@ impl ScriptEditor {
                     this.icon = kind;
                     this.picker_open = false;
                     cx.notify();
-                }))
+                }));
+            widgets::tabbed(tile, theme)
         };
         let tiles: Vec<Div> = ICONS
             .chunks(3)
@@ -319,7 +320,11 @@ impl ScriptEditor {
             .when(self.picker_open, |anchor| {
                 anchor.child(
                     gpui_kit::deferred(
-                        popup(theme)
+                        crate::menu::popover(theme)
+                            .on_escape(cx.listener(|this, (): &(), _, cx| {
+                                this.picker_open = false;
+                                cx.notify();
+                            }))
                             .id("script-icons")
                             .absolute()
                             .top(px(40.))

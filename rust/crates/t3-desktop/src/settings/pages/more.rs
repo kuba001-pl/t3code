@@ -922,7 +922,7 @@ fn store_button(
     let popover = open.then(|| {
         gpui_kit::deferred(
             div().absolute().top(px(32.)).right_0().child(
-                crate::ui::popup(theme)
+                crate::menu::popover(theme)
                     .id(SharedString::from(format!("mobile-{key}-popover")))
                     .p_4()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {

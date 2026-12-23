@@ -406,7 +406,8 @@ pub fn outline_bg(theme: &Theme) -> Hsla {
 }
 
 /// Reached with Tab, with the buttons' ring (`focus-visible:ring-2 ring-inset`) while it is.
-fn tabbed(control: Stateful<Div>, theme: &Theme) -> Stateful<Div> {
+/// A control that Tab reaches, with the web's focus ring.
+pub fn tabbed(control: Stateful<Div>, theme: &Theme) -> Stateful<Div> {
     let ring = crate::work_log::ring(theme);
     control
         .tab_index(0)
