@@ -445,8 +445,12 @@ pub async fn answer_pending(
     let values = match answer["type"].as_str() {
         Some("decline") => None,
         Some("reference") if item.get("fields").is_none_or(Value::is_null) => {
-            // No secret provider is configured on this server.
-            return Err("reference_unreadable");
+            let settings = state.host.settings.get();
+            let read =
+                crate::host::checks::read_secret_references(&settings, &[&answer["reference"]])
+                    .await;
+            let value = read.into_iter().next().flatten();
+            Some(vec![(None, value.ok_or("reference_unreadable")?)])
         }
         _ => Some(answer_values(item, answer).ok_or("fields_mismatch")?),
     };

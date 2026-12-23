@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::observability::Observability;
+
 pub const DEFAULT_PORT: u16 = 3773;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,7 @@ pub struct ServerConfig {
     pub dev_url: Option<String>,
     pub dev_allowed_origins: Vec<String>,
     pub cwd: PathBuf,
+    pub observability: Observability,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -40,6 +43,8 @@ pub enum ConfigError {
     Port(String),
     #[error("invalid mode {0:?} (expected web or desktop)")]
     Mode(String),
+    #[error("invalid {0} {1:?}")]
+    Variable(String, String),
     #[error("cannot determine the home directory; pass --base-dir")]
     NoHome,
 }
@@ -98,6 +103,8 @@ impl ServerConfig {
             })
             .unwrap_or_default();
         let cwd = std::env::current_dir().unwrap_or_else(|_| base_dir.clone());
+        let observability =
+            Observability::resolve(&state_dir.join("logs"), &state_dir.join("settings.json"))?;
         Ok(Self {
             mode,
             port,
@@ -107,6 +114,7 @@ impl ServerConfig {
             dev_url,
             dev_allowed_origins,
             cwd,
+            observability,
         })
     }
 

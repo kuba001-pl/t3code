@@ -22,6 +22,19 @@ use crate::orchestration::{shell_stream, shell_trim};
 use crate::{SharedState, time};
 
 pub fn router(state: SharedState) -> Router {
+    // Node's router knows a path only under its own methods, and names none of them. Axum adds
+    // `allow` outside every layer of the inner router.
+    Router::new()
+        .fallback_service(api(state))
+        .layer(middleware::map_response(|mut response: Response| async {
+            if response.status() != StatusCode::METHOD_NOT_ALLOWED {
+                response.headers_mut().remove(header::ALLOW);
+            }
+            response
+        }))
+}
+
+fn api(state: SharedState) -> Router {
     Router::new()
         .route("/.well-known/t3/environment", get(environment))
         .route("/api/auth/session", get(auth_session))
@@ -65,7 +78,10 @@ pub fn router(state: SharedState) -> Router {
         .merge(crate::host::preview_tunnel::routes())
         .merge(crate::host::server_browser::stream::routes())
         .merge(crate::guest::http::routes())
+        .merge(crate::observability::routes())
+        .merge(crate::project_http::routes())
         .fallback(crate::static_app::handle)
+        .method_not_allowed_fallback(crate::static_app::handle)
         .layer(middleware::from_fn_with_state(state.clone(), cors))
         .layer(middleware::from_fn(crate::http_compression::compress))
         .layer(middleware::from_fn(crate::dpop::stamp_target))
@@ -100,7 +116,7 @@ fn dpop_challenge(mut response: Response) -> Response {
 }
 
 /// `appendDpopChallengeOnUnauthorized`: an API route's refusal tells a DPoP client to sign again.
-fn denied(headers: &HeaderMap, failure: CredentialFailure) -> Response {
+pub(crate) fn denied(headers: &HeaderMap, failure: CredentialFailure) -> Response {
     let response = auth_failure(failure);
     let signed = auth::header(headers, "authorization")
         .and_then(|value| value.get(..5))
@@ -119,9 +135,20 @@ pub(crate) fn request_invalid(reason: &str) -> Response {
     )
 }
 
+/// A refusal of a route that is not traced: it names no trace.
+pub(crate) async fn untraced(response: Response) -> Response {
+    let (parts, body) = response.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    let mut body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    body["traceId"] = json!("unavailable");
+    json_response(parts.status, body)
+}
+
 /// What Effect's HttpApi answers for a request that fails its schema.
 /// `HttpApiSchemaError`: Effect's HTTP API answers a request it cannot decode with an empty 400.
-fn schema_error() -> Response {
+pub(crate) fn schema_error() -> Response {
     StatusCode::BAD_REQUEST.into_response()
 }
 
@@ -153,7 +180,7 @@ pub(crate) fn internal_error(reason: &str, detail: impl std::fmt::Display) -> Re
     )
 }
 
-async fn authenticate(
+pub(crate) async fn authenticate(
     state: &SharedState,
     headers: &HeaderMap,
 ) -> Result<Session, CredentialFailure> {

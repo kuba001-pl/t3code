@@ -92,17 +92,6 @@ fn history_input(payload: &Value) -> Result<(i64, i64, Option<i64>), Reply> {
     Ok((window, bucket, since))
 }
 
-fn trace_file(state: &SharedState) -> (std::path::PathBuf, f64) {
-    let path = std::env::var("T3CODE_TRACE_FILE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| state.config.logs_dir().join("server.trace.ndjson"));
-    let max_files = std::env::var("T3CODE_TRACE_MAX_FILES")
-        .ok()
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .unwrap_or(10);
-    (path, max_files as f64)
-}
-
 /// Handles the diagnostics and resource telemetry RPCs.
 pub async fn dispatch(
     state: &SharedState,
@@ -138,7 +127,9 @@ async fn handle(
     Ok(match tag {
         "server.getProcessDiagnostics" => success(telemetry.process_diagnostics().await),
         "server.getTraceDiagnostics" => {
-            let (path, max_files) = trace_file(state);
+            let config = &state.config.observability;
+            let path = config.trace_path.clone();
+            let max_files = f64::from(config.trace_max_files);
             let read_at = crate::time::now_ms();
             let result = tokio::task::spawn_blocking(move || {
                 trace::read_trace_diagnostics(&path, max_files, read_at)

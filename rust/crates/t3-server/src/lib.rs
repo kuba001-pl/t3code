@@ -23,11 +23,13 @@ pub mod http_compression;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod node_runtime;
+pub mod observability;
 pub mod orchestration;
 pub mod ownership;
 pub mod pair;
 pub mod peer;
 pub mod persistence;
+mod project_http;
 pub mod provider;
 pub mod review;
 pub mod rpc;
@@ -82,6 +84,7 @@ pub struct AppState {
     pub workflows: workflow_worker::Engine,
     pub finder: orchestration::find::Finder,
     pub settle_scripts: orchestration::settle_scripts::SettleScripts,
+    pub traces: observability::Traces,
 }
 
 pub type SharedState = Arc<AppState>;

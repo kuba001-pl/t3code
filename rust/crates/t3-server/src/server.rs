@@ -150,6 +150,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         workflows: Default::default(),
         finder: Default::default(),
         settle_scripts: Default::default(),
+        traces: crate::observability::Traces::start(&config.observability),
     });
     orchestrator.attach(&state);
     if let Some(policy) = managed_policy::current() {
@@ -280,6 +281,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     serving.workflows.shutdown().await;
     orchestrator.shutdown().await;
     serving.host.browser.stop().await;
+    serving.traces.flush();
     drop(ownership);
     Ok(())
 }

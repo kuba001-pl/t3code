@@ -32,7 +32,7 @@ pub mod settings;
 pub mod settings_file;
 mod settings_migration;
 pub mod settings_patch;
-mod settings_schema;
+pub(crate) mod settings_schema;
 pub mod settings_secrets;
 pub mod source_control_discovery;
 pub mod storage;
@@ -862,7 +862,15 @@ async fn answer_secret_request(state: &SharedState, payload: &Value) -> Reply {
             }
         }
     };
-    fail(json!({"_tag": error_tag, "reason": reason}))
+    let mut error = json!({"_tag": error_tag, "reason": reason});
+    if reason == "reference_unreadable" {
+        let provider = payload["answer"]["reference"]["provider"].as_str();
+        error["provider"] = json!(checks::secret_provider_label(
+            &state.host.settings.get(),
+            provider.unwrap_or_default(),
+        ));
+    }
+    fail(error)
 }
 
 /// A pending card's answer, while the run that asked is still live.

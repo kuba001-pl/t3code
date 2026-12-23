@@ -5,6 +5,9 @@
 //! The secret field lists mirror `secretSettingsFields(...)` of each settings schema; they are
 //! static because the schemas are, and a test pins them.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde_json::{Map, Value};
 
 /// Shown in place of a saved credential (`SECRET_REDACTED`).
@@ -245,31 +248,51 @@ fn redact_mcp_variable(variable: &mut Value) {
     }
 }
 
-/// `redactConfiguredUrl`: userinfo and every query value become `REDACTED`; text that is not an
-/// absolute URL is left alone, as Node does.
+/// Effect's `redactUrl`: userinfo and every query value become `REDACTED`. It reads the text, not a
+/// parsed URL, so an address no parser accepts loses its secrets too.
 pub fn redact_url(raw: &str) -> String {
-    let Ok(mut url) = url::Url::parse(raw) else {
-        return raw.to_owned();
-    };
-    if !url.username().is_empty() {
-        let _ = url.set_username("REDACTED");
-    }
-    if url.password().is_some() {
-        let _ = url.set_password(Some("REDACTED"));
-    }
-    if url.query().is_some() {
-        let names: Vec<String> = url
-            .query_pairs()
-            .map(|(name, _)| name.into_owned())
-            .collect();
-        url.set_query(None);
-        let mut pairs = url.query_pairs_mut();
-        for name in &names {
-            pairs.append_pair(name, "REDACTED");
+    static AUTHORITY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:(https?|ftp|wss?):[/\\]*|[a-z][a-z\d+.-]*://|[/\\]{2,})")
+            .expect("authority pattern")
+    });
+    // Tabs and newlines inside an address, and what precedes it, do not count to a URL parser.
+    let mut plain = String::new();
+    let mut offsets = Vec::new();
+    for (at, c) in raw.char_indices() {
+        if matches!(c, '\t' | '\n' | '\r') || (plain.is_empty() && c <= ' ') {
+            continue;
         }
-        drop(pairs);
+        offsets.extend(std::iter::repeat_n(at, c.len_utf8()));
+        plain.push(c);
     }
-    url.to_string()
+    let mut url = raw.to_owned();
+    if let Some(found) = AUTHORITY.captures(&plain) {
+        let start = found[0].len();
+        let special = found.get(1).is_some() || !found[0].contains(':');
+        let rest = &plain[start..];
+        let end = rest
+            .find(|c| matches!(c, '/' | '?' | '#') || (special && c == '\\'))
+            .unwrap_or(rest.len());
+        if let Some(at) = rest[..end].rfind('@') {
+            url = format!(
+                "{}REDACTED:REDACTED{}",
+                &raw[..offsets[start]],
+                &raw[offsets[start + at]..]
+            );
+        }
+    }
+    let (address, hash) = url.split_at(url.find('#').unwrap_or(url.len()));
+    let Some((address, query)) = address.split_once('?') else {
+        return url;
+    };
+    let query: Vec<String> = query
+        .split('&')
+        .map(|part| match part.split_once('=') {
+            Some((name, _)) => format!("{name}=REDACTED"),
+            None => part.to_owned(),
+        })
+        .collect();
+    format!("{address}?{}{hash}", query.join("&"))
 }
 
 #[cfg(test)]

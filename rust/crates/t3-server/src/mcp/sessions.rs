@@ -163,6 +163,11 @@ mod tests {
             dev_url: None,
             dev_allowed_origins: vec![],
             cwd: "/".into(),
+            observability: crate::observability::Observability::resolve(
+                std::path::Path::new("/logs"),
+                std::path::Path::new("/none"),
+            )
+            .unwrap(),
         };
         let auth = Auth::new(&config, 3794, "env-1", vec![7; 32]);
         let request = CredentialRequest {
