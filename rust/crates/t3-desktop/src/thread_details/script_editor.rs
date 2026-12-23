@@ -550,7 +550,7 @@ impl Render for ScriptEditor {
             _ => "Save action",
         };
         let saving = self.saving || self.locked(cx);
-        let body = crate::settings::lock::area(body, self.locked(cx));
+        let body = crate::settings::lock::area(body, self.locked(cx), true);
         let [delete, cancel, save] = &self.stops;
         let mut stops = vec![
             self.icon_focus.clone(),

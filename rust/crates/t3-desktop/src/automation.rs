@@ -52,11 +52,14 @@ pub fn start(
                 // `key ctrl-k`: a real keystroke through the keymap and focus, outside the
                 // workspace update so its action handlers can run.
                 if let Some(keys) = line.strip_prefix("key ") {
-                    return Ok(gpui_kit::Keystroke::parse(keys.to_owned().leak())
-                        .map(|keystroke| {
-                            window.dispatch_keystroke(keystroke, cx);
-                        })
-                        .map_err(|_| "key <keystroke>".to_owned()));
+                    let Ok(keystroke) = gpui_kit::Keystroke::parse(keys.to_owned().leak()) else {
+                        return Ok(Err("key <keystroke>".to_owned()));
+                    };
+                    window.dispatch_keystroke(keystroke.clone(), cx);
+                    // Focused controls answer Enter and Space when the key is let go.
+                    let up = gpui_kit::KeyUpEvent { keystroke };
+                    window.dispatch_event(gpui_kit::PlatformInput::KeyUp(up), cx);
+                    return Ok(Ok(()));
                 }
                 workspace.update(cx, |workspace, cx| run(&line, workspace, window, cx))
             });
@@ -219,29 +222,6 @@ fn run(
             composer.picker_provider = Some(rest.to_owned());
             cx.notify();
         }),
-        // `key ctrl-k`: one keystroke through the window's key dispatch, bindings included.
-        // Deferred: the workspace is mid-update here and an action may need it.
-        "key" => {
-            // `parse` wants a static string; automation keystrokes are few.
-            let source: &'static str = Box::leak(rest.to_owned().into_boxed_str());
-            let keystroke =
-                gpui_kit::Keystroke::parse(source).map_err(|error| error.to_string())?;
-            let up = gpui_kit::KeyUpEvent {
-                keystroke: keystroke.clone(),
-            };
-            window.defer(cx, move |window, cx| {
-                window.dispatch_keystroke(keystroke, cx);
-            });
-            let handle = window.window_handle();
-            cx.spawn(async move |_, cx| {
-                let pressed = std::time::Duration::from_millis(40);
-                cx.background_executor().timer(pressed).await;
-                let _ = handle.update(cx, |_, window, cx| {
-                    window.dispatch_event(gpui_kit::PlatformInput::KeyUp(up), cx);
-                });
-            })
-            .detach();
-        }
         // `text <characters>`: types into the focused field, one keystroke per character.
         "text" => {
             let text = rest.to_owned();

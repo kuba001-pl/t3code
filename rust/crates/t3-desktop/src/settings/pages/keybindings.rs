@@ -680,7 +680,7 @@ pub fn render(
         );
     }
     if locked {
-        let rows = sections.drain(head..).map(|rows| area(rows, true));
+        let rows = sections.drain(head..).map(|rows| area(rows, true, false));
         let rows: Vec<_> = rows.map(IntoElement::into_any_element).collect();
         sections.extend(rows);
     }

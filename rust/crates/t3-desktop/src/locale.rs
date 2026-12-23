@@ -1,5 +1,4 @@
-//! Numbers and numeric dates as a browser writes them in the system's locale (`toLocaleString`,
-//! `toLocaleDateString`). The table holds CLDR's patterns, as ICU gives them.
+//! Numbers and numeric dates as a browser writes them (`toLocaleString`, `toLocaleDateString`). The table holds CLDR's patterns, as ICU gives them.
 
 use std::sync::OnceLock;
 
@@ -99,11 +98,28 @@ pub fn system() -> String {
         .unwrap_or_default()
 }
 
-fn current() -> &'static Locale {
-    static CURRENT: OnceLock<Locale> = OnceLock::new();
+/// The locale of times and the dates beside them.
+fn times() -> &'static Locale {
+    static TIMES: OnceLock<Locale> = OnceLock::new();
     // Tests read the same everywhere.
     let name = || if cfg!(test) { String::new() } else { system() };
-    CURRENT.get_or_init(|| of(&name()))
+    TIMES.get_or_init(|| of(&name()))
+}
+
+/// The locale of the app's own words (`resolveWebLocaleSelection`): English, as its region
+/// writes it where the system is an English one.
+fn words() -> &'static Locale {
+    static WORDS: OnceLock<Locale> = OnceLock::new();
+    WORDS.get_or_init(|| of(&english(system())))
+}
+
+fn english(system: String) -> String {
+    let is_english = system.split(['_', '-', '.']).next() == Some("en");
+    if is_english && !cfg!(test) {
+        system
+    } else {
+        String::new()
+    }
 }
 
 /// A locale by its own row, else by its language's; English in the United States for any other.
@@ -165,19 +181,24 @@ impl Locale {
     }
 }
 
-/// `toLocaleDateString()`: "1/3/2026", or "1/3" without a year.
+/// The date beside a time: "1/3/2026", or "1/3" without a year.
 pub fn date(year: Option<i64>, month: i64, day: i64) -> String {
-    current().date((year, month, day))
+    times().date((year, month, day))
+}
+
+/// A date among the app's words: "1/3/2026".
+pub fn word_date(year: i64, month: i64, day: i64) -> String {
+    words().date((Some(year), month, day))
 }
 
 /// A whole number with its groups: "1,234".
 pub fn number(value: impl ToString) -> String {
-    current().number(&value.to_string())
+    words().number(&value.to_string())
 }
 
 /// A number with one digit after the point, without groups.
 pub fn tenths(value: f64) -> String {
-    format!("{value:.1}").replace('.', &current().decimal.to_string())
+    format!("{value:.1}").replace('.', &words().decimal.to_string())
 }
 
 #[cfg(test)]

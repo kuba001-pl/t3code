@@ -590,6 +590,17 @@ impl Session {
         if !opened && (!unseen_completion || already_sent) {
             return;
         }
+        // Only this window remembers what a session without the right to change threads read.
+        if self.grants.deny("orchestration:operate") {
+            let id = id.clone();
+            self.open_visit = None;
+            if let Some(thread) = self.shell.threads.get_mut(&id) {
+                thread
+                    .extra
+                    .insert("lastVisitedAt".into(), visited_at.into());
+            }
+            return;
+        }
         let command = Command::ThreadVisit {
             command_id: new_id(),
             thread_id: id.clone(),

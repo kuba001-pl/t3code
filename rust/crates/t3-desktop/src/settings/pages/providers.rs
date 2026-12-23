@@ -505,8 +505,7 @@ pub fn render(
             .iter()
             .find(|provider| *provider.instance_id == *row.id)
             .cloned();
-        let editor = editor(view, &row, live.as_ref(), &environment, theme, window, cx);
-        area(editor, read_only).into_any_element()
+        editor(view, &row, live.as_ref(), &environment, theme, window, cx)
     });
 
     let checked = providers
@@ -685,7 +684,7 @@ pub fn render(
             .flex_col()
             .gap(px(10.))
             .child(header)
-            .children(limited)
+            .children(limited.map(|note| note.mb(px(-5.))))
             .child(group)
             .into_any_element(),
     ];
@@ -741,6 +740,8 @@ fn list_row(
         theme,
         cx,
     );
+    let read_only = view.session.read(cx).grants.deny("providers:manage");
+    let switch = area(switch, read_only, true);
     let grok = row.driver == "grok";
     let select_id = row.id.clone();
     div()
@@ -1352,6 +1353,8 @@ fn editor(
         ));
     }
 
+    let sections = sections.into_iter().enumerate();
+    let sections = sections.map(|(index, section)| area(section, read_only, index > 0));
     div()
         .flex()
         .flex_col()

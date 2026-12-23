@@ -302,7 +302,7 @@ fn dated([day, today]: [i64; 2], clock: &str) -> String {
 pub fn day_of(at: i64, local: bool) -> String {
     let offset = if local { local_offset() } else { 0 };
     let (year, month, day) = civil_from_days((at + offset).div_euclid(86_400));
-    locale::date(Some(year), month, day)
+    locale::word_date(year, month, day)
 }
 
 pub fn now() -> i64 {

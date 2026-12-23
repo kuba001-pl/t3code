@@ -76,12 +76,12 @@ impl SettingsView {
     }
 }
 
-/// `inert` around a part of a page: dimmed, readable and scrollable, and out of the pointer's
-/// reach.
-pub fn area(content: impl IntoElement, locked: bool) -> Div {
+/// `inert` around a part of a page: readable and scrollable, and out of the pointer's reach.
+/// Where the web says so with the look too, it is `dim`.
+pub fn area(content: impl IntoElement, locked: bool, dim: bool) -> Div {
     div()
         .relative()
-        .when(locked, |area| area.opacity(0.5))
+        .when(locked && dim, |area| area.opacity(0.5))
         .child(content)
         .when(locked, |area| {
             let cover = div().id("locked").absolute().inset_0();

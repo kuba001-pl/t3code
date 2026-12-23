@@ -62,6 +62,26 @@ const OMITTED: [&str; 14] = [
     "math:annotation-xml",
 ];
 
+fn is_block(name: &str) -> bool {
+    let known = [
+        "p",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "ul",
+        "ol",
+        "dl",
+        "table",
+        "blockquote",
+        "pre",
+        "hr",
+    ];
+    known.contains(&name)
+}
+
 struct Source {
     path: String,
     mime: String,
@@ -648,22 +668,7 @@ impl Writer<'_> {
                 self.end_line(&within);
                 continue;
             }
-            let block = matches!(
-                name,
-                "p" | "h1"
-                    | "h2"
-                    | "h3"
-                    | "h4"
-                    | "h5"
-                    | "h6"
-                    | "ul"
-                    | "ol"
-                    | "dl"
-                    | "table"
-                    | "blockquote"
-                    | "pre"
-                    | "hr"
-            );
+            let block = is_block(name);
             if !block {
                 self.inline(element, &within)?;
                 continue;
@@ -696,6 +701,19 @@ impl Writer<'_> {
         }
         self.names.append(&mut found);
         Ok(html)
+    }
+
+    /// A list's item, which is only text unless it holds blocks.
+    fn item(&mut self, item: &Element, looks: &Looks) -> Result<String, Failure> {
+        let holds = |child: &Element| {
+            let name = child.name.as_str();
+            is_block(name) || WRAPPERS.contains(&name)
+        };
+        if item.elements().any(holds) {
+            self.inside(&item.children, looks)
+        } else {
+            self.text(&item.children, looks)
+        }
     }
 
     /// The text of an element, without blocks.
@@ -734,7 +752,7 @@ impl Writer<'_> {
                 for item in element.elements() {
                     self.name(item);
                     let within = looks.of(item, self.sheets);
-                    let inner = self.inside(&item.children, &within)?;
+                    let inner = self.item(item, &within)?;
                     html.push_str(&format!("<li>{inner}</li>"));
                 }
                 format!("{html}</{name}>")
@@ -745,7 +763,7 @@ impl Writer<'_> {
                     let tag = if item.name == "dt" { "dt" } else { "dd" };
                     self.name(item);
                     let within = looks.of(item, self.sheets);
-                    let inner = self.inside(&item.children, &within)?;
+                    let inner = self.item(item, &within)?;
                     html.push_str(&format!("<{tag}>{inner}</{tag}>"));
                 }
                 format!("{html}</dl>")

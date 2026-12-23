@@ -373,7 +373,8 @@ fn book_style(paper: &Theme, size: f32) -> gpui_kit::base::TextViewStyle {
         .border_color(none);
     let table = StyleRefinement::default()
         .rounded(px(0.))
-        .border_color(none);
+        .border_color(none)
+        .bg(none);
     let link = if paper.is_dark() { 0x9e9eff } else { 0x0000ee };
     html_style(paper, size, false)
         .with_link(gpui_kit::rgb(link).into())
