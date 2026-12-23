@@ -16,7 +16,8 @@ use crate::guest::http::{
     ACCESS_RECHECK_INTERVAL, HEARTBEAT_INTERVAL, bounded_snapshot, event_stream, param, sse_frame,
 };
 use crate::mcp::{authenticate_client, with_link_expiry};
-use crate::orchestration::thread::{read_thread_snapshot, read_turn_item};
+use crate::orchestration::thread::read_turn_item;
+use crate::orchestration::thread_stream::read_window;
 
 pub const STREAM_ROUTE: &str = "/api/links/thread/stream";
 pub const HISTORY_ROUTE: &str = "/api/links/thread/history";
@@ -97,17 +98,8 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
     let read_id = thread_id.clone();
     let snapshot = state
         .read(move |connection| {
-            let Ok(mut snapshot) = read_thread_snapshot(connection, &read_id) else {
-                return Ok(None);
-            };
-            let presented = crate::orchestration::shell::presented_run(connection, &read_id)?;
-            crate::guest::paging::snapshot_window(
-                &mut snapshot.projection,
-                presented.as_deref(),
-                crate::guest::paging::Window::SHARED,
-                None,
-            );
-            Ok(Some(snapshot))
+            let window = crate::guest::paging::Window::SHARED;
+            Ok(read_window(connection, &read_id, window, None).ok())
         })
         .await;
     let Ok(Some(snapshot)) = snapshot else {

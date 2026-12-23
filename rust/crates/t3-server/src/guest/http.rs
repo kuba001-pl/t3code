@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use super::{Access, Upload};
 use crate::SharedState;
 use crate::orchestration::str_field;
+use crate::orchestration::thread_stream::read_window;
 
 const PREFIX: &str = "/api/guest";
 const JSON_MAX_BODY_BYTES: usize = 64 * 1024;
@@ -480,18 +481,8 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
     let read_id = thread_id.clone();
     let snapshot = state
         .read(move |connection| {
-            let mut snapshot =
-                crate::orchestration::thread::read_thread_snapshot(connection, &read_id).ok();
-            if let Some(snapshot) = &mut snapshot {
-                let presented = crate::orchestration::shell::presented_run(connection, &read_id)?;
-                super::paging::snapshot_window(
-                    &mut snapshot.projection,
-                    presented.as_deref(),
-                    super::paging::Window::SHARED,
-                    None,
-                );
-            }
-            Ok(snapshot)
+            let window = super::paging::Window::SHARED;
+            Ok(read_window(connection, &read_id, window, None).ok())
         })
         .await
         .ok()

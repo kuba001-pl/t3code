@@ -2,6 +2,7 @@
 //! with no window), its `visibleTurnItems`, and the wire projection the socket sends to a client
 //! that opted into none of the compact forms.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension};
@@ -10,6 +11,7 @@ use serde_json::{Value, json};
 use super::shell::{decode_app_thread, inherited_run_fork};
 use super::wire::{project_context_handoff, project_rewind_checkpoint, project_turn_item};
 use super::{default_key, locale_compare, normalize_dates, parse_payload, str_field};
+use crate::guest::folding::with_deferred_work;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ThreadReadError {
@@ -53,6 +55,111 @@ fn payloads(connection: &Connection, sql: &str, thread_id: &str) -> rusqlite::Re
     let mut statement = connection.prepare(sql)?;
     let rows = statement.query_map([thread_id], |row| row.get::<_, String>(0))?;
     rows.map(|text| parse_payload(&text?)).collect()
+}
+
+/// How a projection reads the items of the thread's work, which hold nearly all of its bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Items {
+    Whole,
+    /// Work items as sketches: their columns alone, for a caller that keeps a few of them and has
+    /// [`Bodies`] load those. With `tools`, also what tells replies between the work apart.
+    Sketched {
+        tools: bool,
+    },
+}
+
+const SKETCH: &str = "sketch";
+
+fn is_sketch(item: &Value) -> bool {
+    item.get(SKETCH).is_some()
+}
+
+fn read_items(
+    connection: &Connection,
+    thread_id: &str,
+    items: Items,
+) -> rusqlite::Result<Vec<Value>> {
+    let Items::Sketched { tools } = items else {
+        return payloads(
+            connection,
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 ORDER BY ordinal ASC, turn_item_id ASC",
+            thread_id,
+        );
+    };
+    let mut statement = connection.prepare_cached(
+        "SELECT CASE WHEN type NOT IN ('command_execution', 'reasoning', 'file_change', 'file_search', 'web_search', 'dynamic_tool') THEN payload_json END,
+           turn_item_id, run_id, node_id, parent_item_id, ordinal, status, type,
+           CASE WHEN ?2 AND type = 'dynamic_tool' THEN json_extract(payload_json, '$.toolName') END,
+           CASE WHEN ?2 AND type = 'command_execution' THEN json_extract(payload_json, '$.input') END
+         FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1
+         ORDER BY ordinal ASC, turn_item_id ASC",
+    )?;
+    let rows = statement.query_map(rusqlite::params![thread_id, tools], |row| {
+        if let Some(payload) = row.get::<_, Option<String>>(0)? {
+            return parse_payload(&payload);
+        }
+        let text = |index: usize| row.get::<_, Option<String>>(index);
+        Ok(json!({
+            SKETCH: true,
+            "id": text(1)?,
+            "threadId": thread_id,
+            "runId": text(2)?,
+            "nodeId": text(3)?,
+            "parentItemId": text(4)?,
+            "ordinal": row.get::<_, i64>(5)?,
+            "status": text(6)?,
+            "type": text(7)?,
+            "toolName": text(8)?,
+            "input": text(9)?,
+        }))
+    })?;
+    rows.collect()
+}
+
+/// Loads the whole items behind a sketched projection's sketches, as the wire shows them. The
+/// first failed read is kept for [`Bodies::finish`], so choosing rows needs no error of its own.
+pub struct Bodies<'a> {
+    connection: &'a Connection,
+    failure: RefCell<Option<rusqlite::Error>>,
+}
+
+impl<'a> Bodies<'a> {
+    pub const fn new(connection: &'a Connection) -> Self {
+        Self {
+            connection,
+            failure: RefCell::new(None),
+        }
+    }
+
+    /// Fills `item` in if it is a sketch; the work folded behind it stays with it.
+    pub fn load(&self, item: &mut Value) {
+        if !is_sketch(item) {
+            return;
+        }
+        let read = || {
+            let mut statement = self.connection.prepare_cached(
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ?1",
+            )?;
+            let payload: String = statement.query_row([str_field(item, "id")], |row| row.get(0))?;
+            parse_payload(&payload)
+        };
+        match read() {
+            Ok(payload) => {
+                let mut whole = project_turn_item(&payload);
+                if let Some(work) = item.get("deferredWork") {
+                    with_deferred_work(&mut whole, work.clone());
+                }
+                *item = whole;
+            }
+            Err(error) => {
+                self.failure.borrow_mut().get_or_insert(error);
+            }
+        }
+    }
+
+    pub fn finish(self) -> rusqlite::Result<()> {
+        self.failure.into_inner().map_or(Ok(()), Err)
+    }
 }
 
 /// `createOrchestrationV2TurnItemVisibility` (`packages/shared/src/orchestrationV2Timeline.ts`).
@@ -188,7 +295,9 @@ fn renumber(rows: Vec<Value>) -> Vec<Value> {
         .map(|(position, row)| {
             let mut object = serde_json::Map::new();
             object.insert("position".into(), json!(position));
-            object.extend(row.as_object().cloned().unwrap_or_default());
+            if let Value::Object(row) = row {
+                object.extend(row);
+            }
             Value::Object(object)
         })
         .collect()
@@ -238,6 +347,7 @@ fn read_projection(
     connection: &Connection,
     thread_id: &str,
     seen: &HashSet<String>,
+    items: Items,
 ) -> Result<Value, ThreadReadError> {
     let thread_payload: Option<String> = connection
         .query_row(
@@ -251,11 +361,7 @@ fn read_projection(
     )?;
     decode_app_thread(&mut thread);
 
-    let turn_items = payloads(
-        connection,
-        "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 ORDER BY ordinal ASC, turn_item_id ASC",
-        thread_id,
-    )?;
+    let turn_items = read_items(connection, thread_id, items)?;
     let runs = payloads(
         connection,
         "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1 ORDER BY ordinal ASC",
@@ -366,7 +472,7 @@ fn read_projection(
         "visibleTurnItems": [],
         "updatedAt": updated_at,
     });
-    let visible = visible_turn_items(connection, thread_id, &projection, seen)?;
+    let visible = visible_turn_items(connection, thread_id, &projection, seen, items)?;
     projection["visibleTurnItems"] = Value::from(visible);
     Ok(projection)
 }
@@ -376,6 +482,7 @@ fn visible_turn_items(
     thread_id: &str,
     projection: &Value,
     seen: &HashSet<String>,
+    items: Items,
 ) -> Result<Vec<Value>, ThreadReadError> {
     let local: Vec<Value> = local_visible_items(projection)
         .into_iter()
@@ -411,7 +518,7 @@ fn visible_turn_items(
         .unwrap_or_default();
     let mut seen_next = seen.clone();
     seen_next.insert(thread_id.to_owned());
-    let source = read_projection(connection, source_id, &seen_next)?;
+    let source = read_projection(connection, source_id, &seen_next, items)?;
     let inherited = visible_items_through_run(&source, source_run_id, &inherited_run_ids);
     let marker = json!({
         "id": format!("turn-item:fork:{}", str_field(thread, "id").unwrap_or(thread_id)),
@@ -528,7 +635,9 @@ fn project_for_wire(mut projection: Value) -> Value {
     let map = |projection: &mut Value, key: &str, f: &dyn Fn(&Value) -> Value| {
         if let Some(Value::Array(rows)) = projection.get_mut(key) {
             for row in rows.iter_mut() {
-                *row = f(row);
+                if !is_sketch(row) {
+                    *row = f(row);
+                }
             }
         }
     };
@@ -537,7 +646,7 @@ fn project_for_wire(mut projection: Value) -> Value {
     map(&mut projection, "turnItems", &project_turn_item);
     if let Some(Value::Array(rows)) = projection.get_mut("visibleTurnItems") {
         for row in rows.iter_mut() {
-            if let Some(item) = row.get_mut("item") {
+            if let Some(item) = row.get_mut("item").filter(|item| !is_sketch(item)) {
                 *item = project_turn_item(item);
             }
         }
@@ -550,7 +659,25 @@ pub fn read_thread_snapshot(
     connection: &Connection,
     thread_id: &str,
 ) -> Result<ThreadSnapshot, ThreadReadError> {
-    let projection = read_projection(connection, thread_id, &HashSet::new())?;
+    read_snapshot(connection, thread_id, Items::Whole)
+}
+
+/// [`read_thread_snapshot`] with its work items as sketches, for a caller that shows a few rows
+/// and loads them through [`Bodies`]. Folding whole turns needs `tools`.
+pub fn read_thread_sketch(
+    connection: &Connection,
+    thread_id: &str,
+    tools: bool,
+) -> Result<ThreadSnapshot, ThreadReadError> {
+    read_snapshot(connection, thread_id, Items::Sketched { tools })
+}
+
+fn read_snapshot(
+    connection: &Connection,
+    thread_id: &str,
+    items: Items,
+) -> Result<ThreadSnapshot, ThreadReadError> {
+    let projection = read_projection(connection, thread_id, &HashSet::new(), items)?;
     if projection["thread"]
         .get("deletedAt")
         .is_some_and(|d| !d.is_null())
@@ -578,7 +705,7 @@ pub fn read_thread_transcript(
     connection: &Connection,
     thread_id: &str,
 ) -> Result<Option<Value>, ThreadReadError> {
-    let mut projection = read_projection(connection, thread_id, &HashSet::new())?;
+    let mut projection = read_projection(connection, thread_id, &HashSet::new(), Items::Whole)?;
     let thread = &projection["thread"];
     if !thread["deletedAt"].is_null() {
         return Err(ThreadReadError::NotFound(thread_id.to_owned()));
@@ -724,5 +851,5 @@ pub fn read_thread_projection(
     connection: &Connection,
     thread_id: &str,
 ) -> Result<Value, ThreadReadError> {
-    read_projection(connection, thread_id, &HashSet::new())
+    read_projection(connection, thread_id, &HashSet::new(), Items::Whole)
 }

@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use super::folding::{self, Fold, FoldFacts, INLINE_LIMIT, Row, Subagents};
 use crate::host::assets::signer::BASE64URL;
 use crate::orchestration::str_field;
-use crate::orchestration::thread::sort_messages;
+use crate::orchestration::thread::{Bodies, sort_messages};
 
 const MAX_RAW_TURNS: usize = 150;
 const CURSOR_MAX_LENGTH: usize = 4_096;
@@ -829,6 +829,26 @@ fn window_ancestry(
     rows
 }
 
+/// Puts the loaded items of the window where the projection still has sketches of them.
+fn put_loaded(projection: &mut Value, loaded: &[Value]) {
+    let loaded: HashMap<&str, &Value> = loaded
+        .iter()
+        .filter_map(|item| Some((str_field(item, "id")?, item)))
+        .collect();
+    let put = |item: &mut Value| {
+        if let Some(whole) = str_field(item, "id").and_then(|id| loaded.get(id)) {
+            *item = (*whole).clone();
+        }
+    };
+    for item in projection["turnItems"].as_array_mut().into_iter().flatten() {
+        put(item);
+    }
+    let rows = projection["visibleTurnItems"].as_array_mut();
+    for row in rows.into_iter().flatten() {
+        put(&mut row["item"]);
+    }
+}
+
 /// `getThreadSnapshotWindow`: the records the newest turns' items refer to, and whatever is still
 /// live. `presented_run` is the run the shell shows as the thread's latest.
 pub fn snapshot_window(
@@ -836,6 +856,7 @@ pub fn snapshot_window(
     presented_run: Option<&str>,
     window: Window,
     fold: Option<(Fold, &FoldFacts)>,
+    bodies: &Bodies,
 ) {
     let ids = |rows: &[Value], key: &str| -> HashSet<String> {
         rows.iter()
@@ -843,7 +864,9 @@ pub fn snapshot_window(
             .collect()
     };
     let ordinal = |item: &Value| item["ordinal"].as_i64().unwrap_or(0);
-    let (cohort, folded) = window_items(projection, window, fold);
+    let (mut cohort, folded) = window_items(projection, window, fold);
+    cohort.iter_mut().for_each(|item| bodies.load(item));
+    put_loaded(projection, &cohort);
 
     let active_runs: HashSet<String> = array(projection, "runs")
         .iter()
@@ -1005,7 +1028,11 @@ pub fn snapshot_window(
             }
         }
         let thread = id_text(&thread);
-        *rows = renumber(window_ancestry(kept, &thread, cohort.len(), window, fold));
+        let mut shown = window_ancestry(kept, &thread, cohort.len(), window, fold);
+        shown
+            .iter_mut()
+            .for_each(|row| bodies.load(&mut row["item"]));
+        *rows = renumber(shown);
     }
     for item in projection["turnItems"].as_array_mut().into_iter().flatten() {
         if let Some(work) = folded.get(&id_text(&item["id"])) {
@@ -1492,6 +1519,7 @@ pub struct Timeline<'a> {
     pub messages: &'a [Value],
     /// Read when the request folds work or opens a fold.
     pub facts: &'a FoldFacts,
+    pub bodies: &'a Bodies<'a>,
 }
 
 /// What a history request asks for beyond its cursor.
@@ -1512,6 +1540,11 @@ pub struct PageRequest {
 impl PageRequest {
     pub fn needs_facts(&self) -> bool {
         self.fold.is_some() || self.work
+    }
+
+    /// Whether replies fold too, which reads the tools between them.
+    pub fn needs_tools(&self) -> bool {
+        self.fold == Some(Fold::Turn) || self.work
     }
 }
 
@@ -1803,6 +1836,7 @@ fn load_newest(
             .and_then(|source| places.get(&source).copied())
             .unwrap_or(0);
         let mut row = row.clone();
+        timeline.bodies.load(&mut row["item"]);
         row["position"] = json!(place);
         let mut bytes = bytes_of(&row);
         let record = match str_field(&row["item"], "type") {

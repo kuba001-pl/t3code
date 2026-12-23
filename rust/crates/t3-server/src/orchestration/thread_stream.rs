@@ -12,7 +12,9 @@ use tokio::time::{Instant, sleep_until};
 use super::engine::Published;
 use super::live::{self, Chunks};
 use super::text_deltas::Encoder;
-use super::thread::{ThreadReadError, read_thread_snapshot};
+use super::thread::{
+    Bodies, ThreadReadError, ThreadSnapshot, read_thread_sketch, read_thread_snapshot,
+};
 use super::wire_compact::{BodyDeduper, compact_projection, compact_stream_item};
 use crate::guest::coalesce::{Coalescer, Offer, WINDOW};
 use crate::guest::compact::{Compactions, bounded_snapshot, dedupe_bodies, encode_id_table};
@@ -78,31 +80,28 @@ pub fn read_opening(
     {
         return Ok(replay);
     }
-    let mut snapshot = read_thread_snapshot(connection, thread_id)?;
-    let sequence = snapshot.snapshot_sequence;
-    let item = if options.bounded {
+    let (sequence, item) = if options.bounded {
         let window = Window::owner(options.prune_messages);
-        read_window(
-            connection,
-            thread_id,
-            &mut snapshot.projection,
-            window,
-            options.fold,
-        )?;
+        let snapshot = read_window(connection, thread_id, window, options.fold)?;
+        let sequence = snapshot.snapshot_sequence;
         let bounded = bounded_projection(&snapshot.projection, sequence, options.prune_messages);
-        bounded_snapshot(bounded, sequence, options.compactions)
+        let item = bounded_snapshot(bounded, sequence, options.compactions);
+        (sequence, item)
     } else {
+        let mut snapshot = read_thread_snapshot(connection, thread_id)?;
+        let sequence = snapshot.snapshot_sequence;
         if options.compactions.bodies {
             compact_projection(&mut snapshot.projection);
         }
         if options.compactions.dedupe {
             dedupe_bodies(&mut snapshot.projection);
         }
-        json!({
+        let item = json!({
             "kind": "snapshot",
             "snapshotSequence": sequence,
             "projection": snapshot.projection,
-        })
+        });
+        (sequence, item)
     };
     Ok(Opening {
         items: vec![item],
@@ -110,22 +109,25 @@ pub fn read_opening(
     })
 }
 
-/// Cuts a whole projection to `window`, with the completed work of long turns folded if asked.
+/// A thread's snapshot cut to `window`, with the completed work of long turns folded if asked.
 pub fn read_window(
     connection: &Connection,
     thread_id: &str,
-    projection: &mut Value,
     window: Window,
     fold: Option<Fold>,
-) -> rusqlite::Result<()> {
+) -> Result<ThreadSnapshot, ThreadReadError> {
+    let mut snapshot = read_thread_sketch(connection, thread_id, fold == Some(Fold::Turn))?;
+    let projection = &mut snapshot.projection;
     let presented = super::shell::presented_run(connection, thread_id)?;
     let facts = match fold {
         Some(_) => FoldFacts::of_timeline(connection, projection)?,
         None => FoldFacts::default(),
     };
     let fold = fold.map(|fold| (fold, &facts));
-    snapshot_window(projection, presented.as_deref(), window, fold);
-    Ok(())
+    let bodies = Bodies::new(connection);
+    snapshot_window(projection, presented.as_deref(), window, fold, &bodies);
+    bodies.finish()?;
+    Ok(snapshot)
 }
 
 /// Compaction stores a repeated prompt as the sequence of the event that still has it

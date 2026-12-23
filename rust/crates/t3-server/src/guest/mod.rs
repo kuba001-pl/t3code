@@ -23,7 +23,7 @@ use crate::host::assets::signer::{self, BASE64URL};
 use crate::orchestration::engine::CommitError;
 use crate::orchestration::guest_share::{self, BUSY, FILES_BUSY, INACTIVE, USED};
 use crate::orchestration::str_field;
-use crate::orchestration::thread::ThreadReadError;
+use crate::orchestration::thread::{Bodies, ThreadReadError, read_thread_sketch};
 
 pub use uploads::Upload;
 
@@ -565,43 +565,45 @@ pub async fn item(state: &SharedState, session: &str, item_id: &str) -> Result<V
 pub(crate) async fn read_history_page(
     state: &SharedState,
     thread_id: &str,
-    cursor: &paging::Cursor,
-    request: &paging::PageRequest,
+    cursor: paging::Cursor,
+    request: paging::PageRequest,
 ) -> Result<Option<Value>, ThreadReadError> {
     let read_id = thread_id.to_owned();
-    let needs_facts = request.needs_facts();
-    let (snapshot, facts) = state
+    state
         .read(move |connection| {
-            let snapshot =
-                match crate::orchestration::thread::read_thread_snapshot(connection, &read_id) {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => return Ok(Err(error)),
-                };
-            let facts = if needs_facts {
+            let tools = request.needs_tools();
+            let snapshot = match read_thread_sketch(connection, &read_id, tools) {
+                Ok(snapshot) => snapshot,
+                Err(error) => return Ok(Err(error)),
+            };
+            let facts = if request.needs_facts() {
                 folding::FoldFacts::of_timeline(connection, &snapshot.projection)?
             } else {
                 folding::FoldFacts::default()
             };
-            Ok(Ok((snapshot, facts)))
+            let rows = |key: &str| {
+                snapshot.projection[key]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice)
+            };
+            let bodies = Bodies::new(connection);
+            let timeline = paging::Timeline {
+                thread_id: &read_id,
+                sequence: snapshot.snapshot_sequence,
+                rows: rows("visibleTurnItems"),
+                items: rows("turnItems"),
+                subagents: rows("subagents"),
+                messages: rows("messages"),
+                facts: &facts,
+                bodies: &bodies,
+            };
+            let page = paging::history_page(timeline, &cursor, &request);
+            bodies.finish()?;
+            Ok(Ok(page))
         })
         .await
         .map_err(ThreadReadError::from)
-        .and_then(|inner| inner)?;
-    let rows = |key: &str| {
-        snapshot.projection[key]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice)
-    };
-    let timeline = paging::Timeline {
-        thread_id,
-        sequence: snapshot.snapshot_sequence,
-        rows: rows("visibleTurnItems"),
-        items: rows("turnItems"),
-        subagents: rows("subagents"),
-        messages: rows("messages"),
-        facts: &facts,
-    };
-    Ok(paging::history_page(timeline, cursor, request))
+        .and_then(|inner| inner)
 }
 
 /// `None` when the page cannot be read or the cursor means nothing.
@@ -611,7 +613,7 @@ pub(crate) async fn history_page(
     cursor: &str,
 ) -> Option<Value> {
     let cursor = paging::decode_cursor(cursor)?;
-    read_history_page(state, thread_id, &cursor, &paging::PageRequest::default())
+    read_history_page(state, thread_id, cursor, paging::PageRequest::default())
         .await
         .ok()
         .flatten()

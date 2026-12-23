@@ -127,17 +127,10 @@ async fn bounded(
     };
     let read = state
         .read(move |connection| {
-            let mut snapshot = match read_thread_snapshot(connection, &thread_id) {
+            let snapshot = match read_window(connection, &thread_id, window, fold) {
                 Ok(snapshot) => snapshot,
                 Err(error) => return Ok(Err(error)),
             };
-            read_window(
-                connection,
-                &thread_id,
-                &mut snapshot.projection,
-                window,
-                fold,
-            )?;
             let sequence = snapshot.snapshot_sequence;
             let bounded = bounded_projection(&snapshot.projection, sequence, window.prune_messages);
             Ok(Ok(bounded_snapshot(bounded, sequence, compactions)))
@@ -220,7 +213,7 @@ async fn history(
         work: view == Some("work"),
     };
     let mut page: Value =
-        match crate::guest::read_history_page(&state, &thread_id, &cursor, &request).await {
+        match crate::guest::read_history_page(&state, &thread_id, cursor, request).await {
             Ok(Some(page)) => page,
             Ok(None) => {
                 return internal_error(
