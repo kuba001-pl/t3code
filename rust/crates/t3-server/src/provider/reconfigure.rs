@@ -67,6 +67,7 @@ async fn reconcile(providers: &Arc<Providers>, retired: Vec<String>, built: Vec<
         providers.status.codex_helpers.forget(instance_id);
         super::opencode_catalog::forget(instance_id);
         super::claude_routes::forget(instance_id);
+        super::claude_probe::forget_answer(instance_id);
     }
     for instance_id in &retired {
         providers.close_instance_sessions(instance_id).await;

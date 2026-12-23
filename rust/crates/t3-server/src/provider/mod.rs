@@ -53,6 +53,7 @@ mod claude_memory_undo;
 mod claude_modes;
 mod claude_outcome;
 mod claude_output_tail;
+mod claude_probe;
 mod claude_roster;
 mod claude_routes;
 mod claude_skills;

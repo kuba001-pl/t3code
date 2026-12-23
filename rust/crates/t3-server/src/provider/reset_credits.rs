@@ -438,20 +438,21 @@ pub(crate) async fn redeem(
             };
             let version = str_field(&snapshot, "version").filter(|version| !version.is_empty());
             let home = ClaudeHome::of(&claude::launch_base(&instance));
-            let (Some(grant), Some(version), Some(home)) = (grant, version, home) else {
-                return Some(Ok("noCredit"));
-            };
-            let pending = pending_of(home.config_dir.clone());
-            let mut pending = pending.lock().await;
-            let id = pending.get_or_insert_with(new_id).clone();
-            let answer = consume_claude(&home, version, grant, &id).await;
-            if answer
-                .as_ref()
-                .map_or_else(|failure| failure.settled, |_| true)
-            {
-                *pending = None;
+            if let (Some(grant), Some(version), Some(home)) = (grant, version, home) {
+                let pending = pending_of(home.config_dir.clone());
+                let mut pending = pending.lock().await;
+                let id = pending.get_or_insert_with(new_id).clone();
+                let answer = consume_claude(&home, version, grant, &id).await;
+                if answer
+                    .as_ref()
+                    .map_or_else(|failure| failure.settled, |_| true)
+                {
+                    *pending = None;
+                }
+                answer
+            } else {
+                Ok("noCredit")
             }
-            answer
         }
         "codex" => {
             name = "Codex";
@@ -480,6 +481,7 @@ pub(crate) async fn redeem(
             tokio::time::sleep(wait).await;
             wait *= 2;
         }
+        super::claude_probe::forget_answer(instance_id);
         status.refresh_only(Some(instance_id)).await;
         let snapshot = usage();
         let limits = &snapshot["usageLimits"];

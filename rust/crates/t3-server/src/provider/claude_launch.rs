@@ -178,6 +178,16 @@ impl LaunchArgs {
         }
     }
 
+    /// [`Self::settings`] when they do not depend on the folder: inline, absolute or `~/`.
+    pub(super) fn machine_settings(&self) -> Option<Map<String, Value>> {
+        let value = self.flag("settings")??.trim();
+        let is_machine_wide =
+            value.starts_with('{') || Path::new(&expand_home(value)).is_absolute();
+        is_machine_wide
+            .then(|| self.settings(Path::new("/")).ok().flatten())
+            .flatten()
+    }
+
     /// The launch arguments' system prompt text: the file's, then the inline one.
     pub fn system_prompt(&self, cwd: &Path) -> Result<Vec<String>, String> {
         let missing = |flag: &str, what: &str| {
@@ -214,7 +224,7 @@ impl LaunchArgs {
     }
 }
 
-fn read_json(path: &Path) -> Option<Value> {
+pub(super) fn read_json(path: &Path) -> Option<Value> {
     parse_lenient_json(&std::fs::read_to_string(path).ok()?)
 }
 

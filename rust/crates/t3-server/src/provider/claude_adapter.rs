@@ -33,7 +33,7 @@ pub struct ClaudeContext {
     pub attempt_id: String,
     pub provider_turn_ordinal: i64,
     pub model: String,
-    pub scope: std::sync::Arc<super::claude_catalog::Scope>,
+    pub(super) scope: std::sync::Arc<super::claude_catalog::Scope>,
     /// The catalog window for the selected model and options, ahead of what Claude reports.
     pub selection: Value,
     pub context_window: Option<i64>,

@@ -19,9 +19,8 @@ use tokio::sync::{mpsc, watch};
 
 use super::model_manifest::Refresh;
 use super::opencode_catalog::{self, Notice};
-use super::stream_json::StreamJsonClient;
-use super::workspace_snapshots::{Found, Models, Workspaces};
-use super::{claude, claude_catalog, codex, model_manifest, status_codex};
+use super::workspace_snapshots::Workspaces;
+use super::{claude_catalog, codex, model_manifest, status_codex};
 use crate::config::ServerConfig;
 use crate::orchestration::str_field;
 use crate::server_config::{self, read_settings};
@@ -30,8 +29,8 @@ use crate::time::now_iso;
 /// How soon a failed periodic check is repeated.
 const FAILED_CHECK_RECHECK_DELAY: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
-/// An ACP agent's probe may install the agent first and bounds each of its steps itself.
-const ACP_PROBE_TIMEOUT: Duration = Duration::from_secs(1_800);
+/// These probes bound each of their steps themselves; an ACP agent's may install the agent first.
+const SELF_BOUNDED_TIMEOUT: Duration = Duration::from_secs(1_800);
 
 /// Each driver's presentation and static defaults (`*_PRESENTATION`, `buildServerProvider`
 /// inputs that do not come from a probe).
@@ -560,7 +559,7 @@ impl Status {
         self.workspaces.attach(providers);
     }
 
-    /// `ManagedServerProvider.refreshUsage`: Codex and Cursor read their usage without a whole
+    /// `ManagedServerProvider.refreshUsage`: Codex, Claude and Cursor read their usage without a whole
     /// check.
     pub async fn refresh_usage(&self, instance_id: &str) {
         let caches = self.config.caches_dir();
@@ -586,10 +585,15 @@ impl Status {
         let state = self.shared.instance(instance_id);
         let instance = super::instance_entry(&self.config, instance_id);
         match driver.as_str() {
-            "codex" => {
+            "codex" | "claudeAgent" => {
                 let _reading = state.reading_usage.lock().await;
-                let helpers = &self.codex_helpers;
-                let read = status_codex::probe_usage(helpers, instance_id, &instance).await;
+                let read = if driver == "codex" {
+                    let helpers = &self.codex_helpers;
+                    status_codex::probe_usage(helpers, instance_id, &instance).await
+                } else {
+                    let folder = &self.config.state_dir;
+                    super::claude_probe::usage(instance_id, &instance, folder, &snapshot).await
+                };
                 let Some((usage, auth)) = read else {
                     return;
                 };
@@ -787,6 +791,9 @@ impl Status {
             if provider["driver"] == "acpRegistry" && only.is_none_or(|only| only == id) {
                 super::status_acp::forget_learned(&self.config.caches_dir(), id);
                 self.forget_test(id);
+            }
+            if provider["driver"] == "claudeAgent" && only.is_none_or(|only| only == id) {
+                super::claude_probe::forget_answer(id);
             }
         }
         let Some(instance_id) = only else {
@@ -1151,15 +1158,15 @@ async fn probe_instance(placeholder: Value, instance: &Value, server: &ServerCon
     if snapshot["enabled"] != true {
         return snapshot;
     }
-    let limit = if driver == "acpRegistry" {
-        ACP_PROBE_TIMEOUT
+    let limit = if matches!(driver.as_str(), "acpRegistry" | "claudeAgent") {
+        SELF_BOUNDED_TIMEOUT
     } else {
         PROBE_TIMEOUT
     };
     let probed = tokio::time::timeout(limit, async {
         match driver.as_str() {
             "codex" => status_codex::probe(instance, cwd).await,
-            "claudeAgent" => probe_claude(&instance_id, instance, cwd).await,
+            "claudeAgent" => super::claude_probe::check(&instance_id, instance, cwd).await,
             "acpRegistry" => super::status_acp::probe(&instance_id, instance, server).await,
             "fx" => super::status_flavors::probe_fx(instance, cwd).await,
             "kiro" => super::status_flavors::probe_kiro(instance, cwd).await,
@@ -1468,321 +1475,6 @@ pub(super) fn sorted_windows(mut windows: Vec<Value>) -> Vec<Value> {
         (rank(left), left["id"].as_str()).cmp(&(rank(right), right["id"].as_str()))
     });
     windows
-}
-
-// ---------------------------------------------------------------- Claude
-
-/// The capabilities probe: a stream-json process that only answers control requests.
-fn claude_control(
-    launch: &claude::Launch,
-    cwd: &Path,
-) -> Result<Arc<StreamJsonClient>, super::stream_json::StreamError> {
-    let mut args = claude::stream_json_args();
-    args.extend([
-        "--setting-sources=user,project,local".to_owned(),
-        "--strict-mcp-config".to_owned(),
-        "--no-session-persistence".to_owned(),
-        "--settings".to_owned(),
-        r#"{"disableAllHooks":true}"#.to_owned(),
-    ]);
-    let mut probe_env = launch.env.clone();
-    probe_env.push((PROBE_ENV.0.to_owned(), PROBE_ENV.1.to_owned()));
-    // claude.ai MCP servers are discovered outside filesystem config.
-    probe_env.push(("ENABLE_CLAUDEAI_MCP_SERVERS".to_owned(), "false".to_owned()));
-    probe_env.push(("CLAUDE_CODE_AUTO_CONNECT_IDE".to_owned(), "0".to_owned()));
-    probe_env.push((
-        "CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL".to_owned(),
-        "1".to_owned(),
-    ));
-    probe_env.push((
-        "CLAUDE_AGENT_SDK_VERSION".to_owned(),
-        claude::AGENT_SDK_VERSION.to_owned(),
-    ));
-    probe_env.push((
-        "CLAUDE_CODE_SDK_READS_SESSION_STATE".to_owned(),
-        "1".to_owned(),
-    ));
-    let (client, _inbound) = StreamJsonClient::spawn(&launch.binary, &args, cwd, &probe_env)?;
-    Ok(client)
-}
-
-/// `parseClaudeInitializationCommands` + `dedupeSlashCommands`: names match case-blind, and a
-/// later duplicate fills a description or hint the first lacked.
-fn claude_commands(listed: &Value) -> Vec<Value> {
-    let compact = json!({"name": "compact", "description": "Summarize the conversation and reduce context usage"});
-    let mut commands = vec![compact];
-    for command in listed.as_array().into_iter().flatten() {
-        let trimmed = |key: &str| {
-            command[key]
-                .as_str()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-        };
-        let Some(name) = trimmed("name") else {
-            continue;
-        };
-        let mut entry = json!({"name": name});
-        if let Some(description) = trimmed("description") {
-            entry["description"] = json!(description);
-        }
-        if let Some(hint) = trimmed("argumentHint") {
-            entry["input"] = json!({"hint": hint});
-        }
-        let key = name.to_lowercase();
-        match commands
-            .iter_mut()
-            .find(|c| c["name"].as_str().is_some_and(|n| n.to_lowercase() == key))
-        {
-            Some(existing) => {
-                if existing["description"].is_null() && !entry["description"].is_null() {
-                    existing["description"] = entry["description"].clone();
-                }
-                if existing["input"]["hint"].is_null() && !entry["input"].is_null() {
-                    existing["input"] = entry["input"].clone();
-                }
-            }
-            None => commands.push(entry),
-        }
-    }
-    commands
-}
-
-/// `probeClaudeWorkspaceSnapshot`: the skills in Claude's files and the commands it names in
-/// `cwd`. A deleted folder can never answer, so it is not left pending.
-pub(super) async fn scan_claude(instance: Value, cwd: &Path) -> Option<Found> {
-    let launch = Arc::new(claude::launch_base(&instance));
-    let (files, folder) = (launch.clone(), cwd.to_owned());
-    let read = move || super::claude_skills::discover(&files, &folder);
-    let skills = tokio::task::spawn_blocking(read).await.ok()?;
-    let exists = cwd.exists();
-    let commands = async {
-        let client = claude_control(&launch, cwd).ok()?;
-        let initialize = json!({"subtype": "initialize", "systemPrompt": [""]});
-        let initialize = client.control(initialize).await;
-        client.close().await;
-        Some(claude_commands(&initialize.ok()?["commands"]))
-    };
-    let commands = if exists { commands.await } else { None };
-    Some(Found {
-        skills,
-        pending: Some(exists && commands.is_none()),
-        slash_commands: commands,
-        models: Models::Machine,
-    })
-}
-
-async fn probe_claude(instance_id: &str, instance: &Value, cwd: &Path) -> Value {
-    let launch = claude::launch_base(instance);
-    let version = match run_version(&launch.binary, cwd, &launch.env).await {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return json!({"installed": false, "version": null, "status": "error",
-                "auth": {"status": "unknown"},
-                "models": claude_catalog::all_models(&instance["config"]),
-                "message": "Claude Agent CLI (`claude`) was not found on PATH."});
-        }
-        Err(_) => {
-            return json!({"installed": true, "version": null, "status": "error",
-                "auth": {"status": "unknown"},
-                "message": "Failed to execute Claude Agent CLI health check."});
-        }
-        Ok((false, version)) => {
-            return json!({"installed": true, "version": version, "status": "error",
-                "auth": {"status": "unknown"},
-                "message": "Claude Agent CLI is installed but failed to run."});
-        }
-        Ok((true, version)) => version,
-    };
-    let mut fields = Map::new();
-    fields.insert("installed".into(), json!(true));
-    fields.insert("version".into(), json!(version));
-    fields.insert(
-        "setup".into(),
-        json!({"canAuthenticate": true, "canInstall": false}),
-    );
-    fields.insert(
-        "continuation".into(),
-        json!({"groupKey": continuation_group_key("claudeAgent", "claudeAgent", instance)}),
-    );
-    let required = claude_catalog::update_required_models(version.as_deref());
-    if !required.is_empty() {
-        fields.insert("updateRequiredModels".into(), Value::Array(required));
-    }
-    let probe = async {
-        let client = claude_control(&launch, cwd)?;
-        let initialize = client
-            .control(json!({"subtype": "initialize", "systemPrompt": [""]}))
-            .await;
-        let usage = client
-            .control(json!({"subtype": "get_usage", "skip_behaviors": true}))
-            .await;
-        let settings = client.control(json!({"subtype": "get_settings"})).await;
-        client.close().await;
-        Ok::<_, super::stream_json::StreamError>((initialize?, usage.ok(), settings.ok()))
-    };
-    let Ok((initialize, usage, settings)) = probe.await else {
-        fields.insert("status".into(), json!("warning"));
-        fields.insert("auth".into(), json!({"status": "unknown"}));
-        let config = &instance["config"];
-        let (models, _) = claude_catalog::installed_models(version.as_deref(), config, &[], None);
-        fields.insert("models".into(), json!(models));
-        fields.insert("slashCommands".into(), json!(claude_commands(&Value::Null)));
-        fields.insert(
-            "message".into(),
-            json!("Claude Agent CLI failed while checking account status."),
-        );
-        return Value::Object(fields);
-    };
-    let reported = initialize["models"].as_array().cloned().unwrap_or_default();
-    super::claude_routes::record(instance_id, instance, cwd, &reported);
-    let (models, reports_gateway) = claude_catalog::installed_models(
-        version.as_deref(),
-        &instance["config"],
-        &reported,
-        settings.as_ref(),
-    );
-    let commands = claude_commands(&initialize["commands"]);
-    let account = &initialize["account"];
-    let base_url = settings
-        .as_ref()
-        .and_then(|s| s["effective"]["env"]["ANTHROPIC_BASE_URL"].as_str())
-        .map(str::to_owned)
-        .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok());
-    let endpoint = base_url
-        .as_deref()
-        .and_then(|url| url::Url::parse(url.trim()).ok())
-        .filter(|url| {
-            !url.host_str()
-                .is_some_and(|host| host == "api.anthropic.com" || host.ends_with(".anthropic.com"))
-        })
-        .map(|url| url.origin().ascii_serialization());
-    let token_source = account["tokenSource"].as_str();
-    let api_key_source = account["apiKeySource"].as_str();
-    let api_provider = account["apiProvider"].as_str();
-    let subscription = account["subscriptionType"]
-        .as_str()
-        .filter(|subscription| !subscription.is_empty());
-    let email = account["email"].as_str();
-    let has_key = api_key_source.is_some_and(|s| s != "none");
-    let authenticated = api_provider.is_some_and(|p| p != "firstParty")
-        || token_source != Some("none")
-        || has_key
-        || email.is_some()
-        || subscription.is_some();
-    if endpoint.is_none() && !authenticated {
-        fields.insert("status".into(), json!("error"));
-        fields.insert("auth".into(), json!({"status": "unauthenticated"}));
-        fields.insert("models".into(), Value::Array(models));
-        fields.insert("slashCommands".into(), Value::Array(commands));
-        let own = launch
-            .env
-            .iter()
-            .rev()
-            .find(|(key, _)| key == "CLAUDE_CONFIG_DIR");
-        let config_dir = own
-            .map(|(_, dir)| dir.clone())
-            .or_else(|| std::env::var("CLAUDE_CONFIG_DIR").ok());
-        let message = match config_dir {
-            Some(dir) => super::claude_outcome::signed_out_message(Some(&dir), &cwd.to_string_lossy()),
-            None => "Claude Code is not signed in. Sign in to Claude Code in this provider's settings, or run `claude auth login`, then try again.".to_owned(),
-        };
-        fields.insert("message".into(), json!(message));
-        return Value::Object(fields);
-    }
-    let mut auth = json!({"status": "authenticated"});
-    if let Some(email) = email {
-        auth["email"] = json!(email);
-    }
-    if let Some(workspace) = super::reset_credits::claude_organization(instance, &launch).await {
-        auth["workspaceId"] = json!(workspace);
-    }
-    if api_provider == Some("bedrock") {
-        auth["type"] = json!("bedrock");
-        auth["label"] = json!("Amazon Bedrock");
-    } else if let Some(endpoint) = &endpoint {
-        auth["type"] = json!("customEndpoint");
-        auth["label"] = json!("Custom API endpoint");
-        auth["endpoint"] = json!(endpoint);
-    } else if has_key || is_api_key(token_source.unwrap_or_default()) {
-        auth["type"] = json!("apiKey");
-        auth["label"] = json!("Claude API Key");
-    } else if let Some(subscription) = subscription {
-        auth["type"] = json!(subscription);
-        auth["label"] = json!(subscription_label(subscription));
-    }
-    let mut usage_limits = super::claude_usage::limits(usage.as_ref());
-    if let (Some(_), Some(version), true) = (
-        subscription,
-        version.as_deref(),
-        usage_limits["unavailable"].is_null(),
-    ) && let Some(credits) = super::reset_credits::read_claude(instance, &launch, version).await
-    {
-        usage_limits["resetCredits"] = credits;
-    }
-    fields.insert("status".into(), json!("ready"));
-    fields.insert("auth".into(), auth);
-    if let Some(message) = claude_catalog::upgrade_message(version.as_deref(), None) {
-        fields.insert("message".into(), json!(message));
-    }
-    // Claude Code lists gateway models only while its gateway cache holds this base URL.
-    if !reports_gateway {
-        fields.insert("modelsIncomplete".into(), json!(true));
-    }
-    fields.insert("models".into(), Value::Array(models));
-    fields.insert("slashCommands".into(), Value::Array(commands));
-    fields.insert("usageLimits".into(), usage_limits);
-    Value::Object(fields)
-}
-
-/// Lowercase, without the separators the CLI's versions spell differently.
-fn squashed(value: &str) -> String {
-    let is_separator = |c: &char| c.is_whitespace() || matches!(c, '_' | '-');
-    value
-        .to_lowercase()
-        .chars()
-        .filter(|c| !is_separator(c))
-        .collect()
-}
-
-/// `normalizeClaudeAuthMethod`.
-fn is_api_key(token_source: &str) -> bool {
-    let source = squashed(token_source);
-    ["apikey", "anthropicapikey", "anthropicauthtoken"].contains(&source.as_str())
-}
-
-/// `formatClaudeSubscriptionAuthLabel`.
-fn subscription_label(subscription: &str) -> String {
-    let plan = match squashed(subscription).as_str() {
-        "claudemaxsubscription" | "claudemax5xsubscription" | "max" | "maxplan" | "max5" => {
-            "Max".to_owned()
-        }
-        "claudemax20xsubscription" | "max20" => "Ultra".to_owned(),
-        "claudeenterprisesubscription" | "enterprise" => "Enterprise".to_owned(),
-        "claudeteamsubscription" | "team" => "Team".to_owned(),
-        "claudeprosubscription" | "pro" => "Pro".to_owned(),
-        "claudefreesubscription" | "free" => "Free".to_owned(),
-        _ => title_case(subscription),
-    };
-    let known = squashed(&plan);
-    match (known.starts_with("claude"), known.ends_with("subscription")) {
-        (true, true) => plan,
-        (true, false) => format!("{plan} Subscription"),
-        (false, true) => format!("Claude {plan}"),
-        (false, false) => format!("Claude {plan} Subscription"),
-    }
-}
-
-fn title_case(value: &str) -> String {
-    value
-        .split(|c: char| c.is_whitespace() || c == '_' || c == '-')
-        .filter(|p| !p.is_empty())
-        .map(|p| {
-            let mut chars = p.chars();
-            chars.next().map_or_else(String::new, |first| {
-                first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
-            })
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 // ---------------------------------------------------------------- ACP and the rest

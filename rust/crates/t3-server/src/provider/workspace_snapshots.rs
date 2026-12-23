@@ -11,7 +11,7 @@ use sha2::Digest;
 use tokio::sync::watch;
 
 use super::status::Status;
-use super::{lock, status, status_opencode, status_pi};
+use super::{lock, status_opencode, status_pi};
 use crate::SharedState;
 use crate::workspace::worktree_restore;
 
@@ -181,7 +181,7 @@ async fn scan(
     cwd: &Path,
 ) -> Option<Found> {
     match driver {
-        "claudeAgent" => status::scan_claude(instance, cwd).await,
+        "claudeAgent" => super::claude_probe::scan(instance, cwd).await,
         "codex" => {
             let helpers = &status.codex_helpers;
             let skills = super::status_codex::scan(helpers, instance_id, &instance, cwd).await?;
