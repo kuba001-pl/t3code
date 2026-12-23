@@ -8,7 +8,7 @@ use serde_json::json;
 use super::connection::lock;
 use super::dom::limited;
 use super::error::{Error, Kind, Result};
-use super::frames::{Lifecycle, Navigation};
+use super::frames::{Lifecycle, Navigation, World};
 use super::page::Page;
 
 /// `completeUserURL`
@@ -196,28 +196,9 @@ impl Page {
     }
 
     pub async fn title(&self) -> Result<String> {
-        self.evaluate("document.title")
+        self.evaluate_in(World::Utility, "document.title")
             .await
             .map(|title| title.as_str().unwrap_or_default().to_owned())
-    }
-
-    /// Gives the page a function `name` that calls `callback`; the page passes it one string.
-    pub async fn expose(
-        &self,
-        name: &str,
-        callback: impl Fn(&str) + Send + Sync + 'static,
-    ) -> Result<()> {
-        let sessions = {
-            let mut state = lock(&self.state);
-            state.bindings.insert(name.to_owned(), Arc::new(callback));
-            super::page::sessions(&state)
-        };
-        for session in sessions {
-            session
-                .send("Runtime.addBinding", json!({"name": name}))
-                .await
-                .map_err(|error: Error| error.named("page.exposeFunction"))?;
-        }
-        Ok(())
+            .map_err(|error| error.named("page.title"))
     }
 }

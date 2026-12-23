@@ -2,7 +2,7 @@
 //! change this state in order; operations wait on it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::{Value, json};
@@ -31,6 +31,8 @@ pub struct Request {
     pub frame: Option<String>,
     pub is_navigation: bool,
     pub redirected_from: Option<Arc<Request>>,
+    /// For the page's listener to remember a request by.
+    pub mark: AtomicU64,
 }
 
 #[derive(Debug, Clone)]
@@ -68,12 +70,11 @@ pub enum PageEvent {
     Close,
 }
 
-type Binding = Arc<dyn Fn(&str) + Send + Sync>;
-
 type Handler = Arc<dyn Fn(&Arc<Page>, PageEvent) + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Media {
+    /// Empty for the browser's own.
     pub color_scheme: String,
     pub reduced_motion: String,
     pub contrast: String,
@@ -116,7 +117,6 @@ pub(super) struct State {
     window_id: Option<i64>,
     media: Media,
     choosing: bool,
-    pub bindings: HashMap<String, Binding>,
     pub intercepted_drag: Option<Value>,
 }
 
@@ -288,7 +288,6 @@ impl Page {
                 window_id: None,
                 media: Media::default(),
                 choosing: false,
-                bindings: HashMap::new(),
                 intercepted_drag: None,
             }),
             version: watch::Sender::new(0),
@@ -337,7 +336,15 @@ impl Page {
     }
 
     pub(super) fn emit(self: &Arc<Self>, event: PageEvent) {
-        let handler = lock(&self.handler).clone();
+        let handler = {
+            let mut handler = lock(&self.handler);
+            // Nothing follows, and the listener often holds the page itself.
+            if matches!(event, PageEvent::Close) {
+                handler.take()
+            } else {
+                handler.clone()
+            }
+        };
         if let Some(handler) = handler {
             handler(self, event);
         } else if let PageEvent::Dialog(dialog) = event {
@@ -403,13 +410,9 @@ impl Page {
             let platform = self.browser.upgrade().map_or("linux", |b| b.platform());
             post("Page.setFontFamilies", fonts[platform].clone());
         }
-        let (media, choosing, bindings) = {
+        let (media, choosing) = {
             let state = lock(&self.state);
-            (
-                state.media.clone(),
-                state.choosing,
-                state.bindings.keys().cloned().collect::<Vec<_>>(),
-            )
+            (state.media.clone(), state.choosing)
         };
         post("Emulation.setEmulatedMedia", media_params(&media));
         if choosing {
@@ -417,9 +420,6 @@ impl Page {
                 "Page.setInterceptFileChooserDialog",
                 json!({"enabled": true}),
             );
-        }
-        for name in bindings {
-            post("Runtime.addBinding", json!({"name": name}));
         }
         drop(session.post("Runtime.evaluate", json!({"expression": BADGE_STUB})));
         post("Runtime.runIfWaitingForDebugger", json!({}));
@@ -729,16 +729,6 @@ impl Page {
             "Input.dragIntercepted" => {
                 lock(&self.state).intercepted_drag = Some(params["data"].clone());
             }
-            "Runtime.bindingCalled" => {
-                let binding = lock(&self.state)
-                    .bindings
-                    .get(text(&params["name"]))
-                    .cloned();
-                if let Some(binding) = binding {
-                    binding(text(&params["payload"]));
-                }
-                return;
-            }
             "Page.fileChooserOpened" => self.chooser_opened(params),
             "Runtime.consoleAPICalled" => {
                 let context = params["executionContextId"].as_i64().unwrap_or_default();
@@ -1002,6 +992,7 @@ impl Page {
                         state.tree.attach(frame, None);
                     }
                     request = Arc::new(Request {
+                        mark: AtomicU64::new(0),
                         url: url.to_owned(),
                         method: text(&params["request"]["method"]).to_owned(),
                         frame: frame.clone(),
@@ -1258,6 +1249,19 @@ impl Page {
             .map_err(|error| error.named("browserContext.newCDPSession"))
     }
 
+    /// Lets the page object with a `beforeunload` dialog first; does not wait for the end.
+    pub async fn close_politely(&self) -> Result<()> {
+        self.session
+            .send("Page.close", json!({}))
+            .await
+            .map_err(|error| error.named("page.close"))?;
+        Ok(())
+    }
+
+    pub async fn closed(&self) {
+        self.wait(|state| state.closed.then_some(())).await;
+    }
+
     pub async fn close(&self) -> Result<()> {
         if self.is_closed() {
             return Ok(());
@@ -1269,7 +1273,7 @@ impl Page {
             .send("Target.closeTarget", json!({"targetId": self.target}))
             .await
             .map_err(|error| error.named("page.close"))?;
-        self.wait(|state| state.closed.then_some(())).await;
+        self.closed().await;
         Ok(())
     }
 }

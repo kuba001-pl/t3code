@@ -662,7 +662,7 @@ impl Page {
         ))
     }
 
-    async fn evaluate_in(&self, world: World, expression: &str) -> Result<Value> {
+    pub(super) async fn evaluate_in(&self, world: World, expression: &str) -> Result<Value> {
         let main = self.main_frame().ok_or_else(Error::closed)?;
         self.evaluate_frame(&main, world, expression).await
     }
@@ -1434,17 +1434,7 @@ impl Page {
         timeout: Duration,
     ) -> Result<()> {
         limited("locator.setInputFiles", timeout, async |progress| {
-            for path in paths {
-                if let Err(error) = tokio::fs::metadata(path).await {
-                    return Err(Error::other(
-                        if error.kind() == std::io::ErrorKind::NotFound {
-                            format!("ENOENT: no such file or directory, stat '{path}'")
-                        } else {
-                            error.to_string()
-                        },
-                    ));
-                }
-            }
+            all_exist(paths).await?;
             self.on_element(
                 progress,
                 selector,
@@ -1604,7 +1594,57 @@ impl Element {
     }
 }
 
+async fn all_exist(paths: &[String]) -> Result<()> {
+    for path in paths {
+        if let Err(error) = tokio::fs::metadata(path).await {
+            return Err(Error::other(
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    format!("ENOENT: no such file or directory, stat '{path}'")
+                } else {
+                    error.to_string()
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl FileChooser {
+    /// The input's `accept`, or nothing when its document is gone. Not whether it is attached:
+    /// upload helpers often click an input never added to the page.
+    pub async fn accept(&self) -> Option<String> {
+        let accept = self
+            .element
+            .call(
+                "(helper, node) => node.ownerDocument === document\
+                   ? node.getAttribute(\"accept\") ?? \"\" : null",
+                Value::Null,
+            )
+            .await;
+        accept.ok()?.as_str().map(str::to_owned)
+    }
+
+    pub async fn set_paths(&self, paths: &[String], timeout: Duration) -> Result<()> {
+        limited("fileChooser.setFiles", timeout, async |_| {
+            all_exist(paths).await?;
+            let object = self
+                .element
+                .file_input(paths.len())
+                .await?
+                .ok_or_else(|| Error::other(NOT_ATTACHED))?;
+            self.element
+                .context
+                .session
+                .send(
+                    "DOM.setFileInputFiles",
+                    json!({"objectId": object, "files": paths}),
+                )
+                .await?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn set_files(&self, files: &[FilePayload]) -> Result<()> {
         let fail = |error: Error| error.named("fileChooser.setFiles");
         let detached = || Error::other(NOT_ATTACHED);

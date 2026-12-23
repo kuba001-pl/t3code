@@ -265,7 +265,10 @@ impl Contexts {
         let Ok(browser) = launched.await else { return };
         {
             let mut state = lock(&self.state);
-            let current = state.browser.as_ref().is_some_and(|(known, _)| *known == id);
+            let current = state
+                .browser
+                .as_ref()
+                .is_some_and(|(known, _)| *known == id);
             if !current || state.opening > 0 || browser.context_count() > 0 {
                 return;
             }
@@ -289,7 +292,10 @@ impl Contexts {
             if let Some((_, known)) = state.contexts.get(&key) {
                 known.clone()
             } else {
-                let cleared = state.clearing.get(&key).map(|(_, clearing)| clearing.clone());
+                let cleared = state
+                    .clearing
+                    .get(&key)
+                    .map(|(_, clearing)| clearing.clone());
                 state.next += 1;
                 let id = state.next;
                 let (this, own) = (self.clone(), key.clone());
@@ -315,7 +321,11 @@ impl Contexts {
 
     fn forget(&self, key: &Key, id: u64) {
         let mut state = lock(&self.state);
-        if state.contexts.get(key).is_some_and(|(known, _)| *known == id) {
+        if state
+            .contexts
+            .get(key)
+            .is_some_and(|(known, _)| *known == id)
+        {
             state.contexts.remove(key);
         }
     }
@@ -420,7 +430,11 @@ impl Contexts {
                             .await
                             .map_err(|error| Failure::Other(error.to_string()));
                         let mut state = lock(&this.state);
-                        if state.clearing.get(&own).is_some_and(|(known, _)| *known == id) {
+                        if state
+                            .clearing
+                            .get(&own)
+                            .is_some_and(|(known, _)| *known == id)
+                        {
                             state.clearing.remove(&own);
                         }
                         cleared
@@ -443,8 +457,16 @@ impl Contexts {
         if let Some(closing) = &state.closing {
             return closing.clone();
         }
-        let clearing: Vec<_> = state.clearing.values().map(|(_, work)| work.clone()).collect();
-        let open: Vec<_> = state.contexts.values().map(|(_, work)| work.clone()).collect();
+        let clearing: Vec<_> = state
+            .clearing
+            .values()
+            .map(|(_, work)| work.clone())
+            .collect();
+        let open: Vec<_> = state
+            .contexts
+            .values()
+            .map(|(_, work)| work.clone())
+            .collect();
         let this = self.clone();
         let closing = start(
             async move {
@@ -472,7 +494,11 @@ impl Contexts {
 fn forget_browser(contexts: &Weak<Contexts>, id: u64) {
     if let Some(contexts) = contexts.upgrade() {
         let mut state = lock(&contexts.state);
-        if state.browser.as_ref().is_some_and(|(known, _)| *known == id) {
+        if state
+            .browser
+            .as_ref()
+            .is_some_and(|(known, _)| *known == id)
+        {
             state.browser = None;
         }
     }
@@ -507,7 +533,10 @@ mod tests {
             "Mozilla/5.0 (X11; Linux x86_64) Chrome/158.0.0.0 Safari/537.36"
         );
         let hints = &named["userAgentMetadata"];
-        assert_eq!(hints["brands"][1], json!({"brand": "Google Chrome", "version": "158"}));
+        assert_eq!(
+            hints["brands"][1],
+            json!({"brand": "Google Chrome", "version": "158"})
+        );
         assert_eq!(hints["fullVersionList"][0]["version"], "158.0.8127.88");
         assert_eq!(hints["fullVersionList"][2]["version"], "99.0.0.0");
         assert!(identity("Firefox/1", "").is_none());

@@ -12,7 +12,7 @@ mod styles;
 mod text;
 mod tree;
 mod widths;
-mod zip;
+pub(crate) mod zip;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

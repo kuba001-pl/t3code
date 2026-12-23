@@ -26,6 +26,7 @@ pub mod pressure;
 pub mod preview;
 pub mod preview_tunnel;
 pub mod relay_client;
+pub mod server_browser;
 pub mod server_icons;
 pub mod settings;
 pub mod settings_file;

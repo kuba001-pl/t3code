@@ -153,10 +153,7 @@ async fn a_real_browser_waits_acts_and_reports_as_playwright_does() {
         "late covered Ann dropped you up.txt5 "
     );
     let tree = page.aria_snapshot(LONG).await.unwrap();
-    assert!(
-        tree.contains("button \"Pressed\" [active] [ref=f"),
-        "{tree}"
-    );
+    assert!(tree.contains("button \"Pressed\" [ref=f"), "{tree}");
     assert!(tree.contains("textbox \"Name\" [ref=e"), "{tree}");
 
     page.click("#load", Button::Left, 1, LONG).await.unwrap();

@@ -1,4 +1,4 @@
-//! A DevTools-protocol connection: one pipe or socket, many sessions. Everything the browser
+//! A DevTools-protocol connection: one pipe, many sessions. Everything the browser
 //! sends is handled in order on one task, so a command's answer is never seen before the events
 //! that came ahead of it.
 
@@ -6,11 +6,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_tungstenite::tungstenite::Message;
 
 use super::error::{Error, Kind, Result};
 
@@ -203,49 +201,6 @@ impl Connection {
             shared.end();
         });
         connection
-    }
-
-    /// A browser's `webSocketDebuggerUrl`.
-    pub async fn over_socket(url: &str) -> Result<Self> {
-        let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
-        config.max_message_size = Some(256 << 20);
-        config.max_frame_size = Some(256 << 20);
-        let (socket, _) = tokio_tungstenite::connect_async_with_config(url, Some(config), true)
-            .await
-            .map_err(|error| Error::other(error.to_string()))?;
-        let (connection, mut queued) = Self::new();
-        let (mut sink, mut stream) = socket.split();
-        let mut closed = connection.shared.closed.subscribe();
-        tokio::spawn(async move {
-            loop {
-                let message = tokio::select! {
-                    message = queued.recv() => message,
-                    _ = closed.wait_for(|closed| *closed) => None,
-                };
-                let Some(message) = message else { break };
-                if sink.send(Message::text(message)).await.is_err() {
-                    break;
-                }
-            }
-            let _ = sink.close().await;
-        });
-        let shared = connection.shared.clone();
-        let mut ended = connection.shared.closed.subscribe();
-        tokio::spawn(async move {
-            loop {
-                let message = tokio::select! {
-                    message = stream.next() => message,
-                    _ = ended.wait_for(|closed| *closed) => None,
-                };
-                match message {
-                    Some(Ok(Message::Text(text))) => shared.receive(&text),
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                    Some(Ok(_)) => {}
-                }
-            }
-            shared.end();
-        });
-        Ok(connection)
     }
 
     pub fn root(&self) -> Session {

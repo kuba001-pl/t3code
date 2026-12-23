@@ -67,7 +67,7 @@ impl Default for Previews {
     }
 }
 
-fn base36(mut number: u64) -> String {
+pub fn base36(mut number: u64) -> String {
     let mut digits = Vec::new();
     loop {
         digits.push(char::from_digit((number % 36) as u32, 36).expect("a base 36 digit"));

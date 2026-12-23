@@ -313,13 +313,17 @@ mod tests {
             "Not allowed to load data:text/html,…"
         );
         assert_eq!(console_text("metadata:a,b", false), "metadata:a,b");
-        assert_eq!(console_text("data:text/html,mine", true), "data:text/html,mine");
+        assert_eq!(
+            console_text("data:text/html,mine", true),
+            "data:text/html,mine"
+        );
     }
 
     #[test]
     fn hidden_values_leave_the_tree_but_roles_and_refs_stay() {
         let hidden = Hidden::new(&["button".into(), "e4".into(), "a\"b\u{1}".into()]).unwrap();
-        let tree = "- button \"button e4 e42\" [ref=e4] [cursor=pointer]: button\n  - text: a\\\"b\\x01";
+        let tree =
+            "- button \"button e4 e42\" [ref=e4] [cursor=pointer]: button\n  - text: a\\\"b\\x01";
         assert_eq!(
             hidden.mask_tree(tree),
             format!(

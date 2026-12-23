@@ -146,33 +146,6 @@ impl Browser {
         Ok((browser, context))
     }
 
-    /// Joins a browser that someone else runs, over its DevTools address.
-    pub async fn connect(endpoint: &str, timeout: Duration) -> Result<Arc<Self>> {
-        let connecting = async {
-            let url = if endpoint.starts_with("ws") {
-                endpoint.to_owned()
-            } else {
-                socket_url(endpoint).await?
-            };
-            let connection = Connection::over_socket(&url).await?;
-            let options = ContextOptions {
-                viewport: None,
-                scale: 1.0,
-                fonts: false,
-            };
-            Self::begin(connection, None, Some(options)).await
-        };
-        tokio::time::timeout(timeout, connecting)
-            .await
-            .unwrap_or_else(|_| {
-                Err(Error::new(
-                    super::error::Kind::Timeout,
-                    format!("Timeout {}ms exceeded.", timeout.as_millis()),
-                ))
-            })
-            .map_err(|error| error.named("browserType.connectOverCDP"))
-    }
-
     pub fn is_connected(&self) -> bool {
         !self.connection.is_closed()
     }
@@ -378,30 +351,6 @@ impl Browser {
         }
         self.ended.send_replace(true);
     }
-}
-
-async fn socket_url(endpoint: &str) -> Result<String> {
-    let other = |error: &dyn std::fmt::Display| Error::other(error.to_string());
-    let mut url = url::Url::parse(endpoint).map_err(|error| other(&error))?;
-    let folder = url.path().trim_end_matches('/').to_owned();
-    url.set_path(&format!("{folder}/json/version/"));
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|error| other(&error))?
-        .get(url.clone())
-        .send()
-        .await
-        .map_err(|error| other(&error))?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(Error::other(format!(
-            "Unexpected status {} when connecting to {url}.\n\
-             This does not look like a DevTools server, try connecting via ws://.",
-            response.status().as_u16()
-        )));
-    }
-    let answer: Value = response.json().await.map_err(|error| other(&error))?;
-    Ok(text(&answer["webSocketDebuggerUrl"]).to_owned())
 }
 
 impl Context {

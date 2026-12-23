@@ -13,8 +13,10 @@ use crate::auth::Session;
 use crate::rpc::Reply;
 use crate::workspace::wire::{die, fail, require, success};
 
-pub use profiles::Profiles;
-pub use sessions::Previews;
+pub use decode::viewport;
+pub use profiles::{Profiles, folder_name as profile_folder};
+pub use sessions::{PreviewError, Previews, base36};
+pub use url::normalize;
 
 const READ: &str = "orchestration:read";
 const OPERATE: &str = "preview:operate";
@@ -63,15 +65,14 @@ async fn handle(
         "preview.adjust" => answer(previews.adjust(&decode::adjust(payload)?)),
         "preview.reportStatus" => answer(
             previews
-                .report_status(&decode::report_status(payload)?)
+                .report_status(&decode::report_status(payload)?, false)
                 .map(|()| Value::Null),
         ),
         "preview.close" => {
             let input = decode::close(payload)?;
-            previews.close(
-                input["threadId"].as_str().unwrap_or_default(),
-                input["tabId"].as_str(),
-            );
+            let thread_id = input["threadId"].as_str().unwrap_or_default();
+            let targets = previews.targets(thread_id, input["tabId"].as_str());
+            previews.close(thread_id, &targets);
             success(Value::Null)
         }
         "preview.list" => {

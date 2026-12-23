@@ -1047,7 +1047,8 @@ async fn clean_up_thread(
                 .map_err(|error| error.message())
         }
         "preview.cleanup" => {
-            state.host.previews.close(thread_id, None);
+            let previews = &state.host.previews;
+            previews.close(thread_id, &previews.targets(thread_id, None));
             Ok(())
         }
         _ => crate::scheduled_tasks::delete_for_thread(&state, thread_id)
