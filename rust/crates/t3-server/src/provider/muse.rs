@@ -876,7 +876,7 @@ pub(crate) async fn start_turn(
             &now_iso(),
             thread,
         );
-        record(providers, vec![started.tag(event)]).await;
+        record(providers, vec![started.tag(event).driver(Some(DRIVER))]).await;
     }
     opening.push(turn.turn_event());
     opening.push(turn.update_thread(json!({"status": "active",
@@ -1033,6 +1033,9 @@ async fn fail_start(
     *lock(&session.active) = None;
     turn.ended = true;
     let engine = providers.engine();
+    if engine.stopping.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let dead = session.client().exited() || error.message.ends_with(muse_rpc::HOST_EOF);
     let mut events = failed_start_terminal(engine, started).await;
     if !error.timed_out {

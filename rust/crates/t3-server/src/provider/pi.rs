@@ -19,8 +19,8 @@ use super::pi_launch::{self, RpcLaunch};
 use super::pi_pump::{Control, Input, Install, Pump};
 use super::pi_rpc::PiClient;
 use super::{
-    ProviderError, Providers, RunStartContext, SteerMessage, begin_run, canonical_session,
-    checkpoint_effects, failed, failed_start_terminal, lock, run_settled, session_events,
+    ProviderError, Providers, RunStartContext, START_FAILED, SteerMessage, begin_run,
+    canonical_session, failed, lock, record_failed_start, run_settled, session_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::sink::Event;
@@ -1195,12 +1195,7 @@ pub(crate) async fn start_turn(
         Ok(changed) => changed,
         Err(error) => {
             eprintln!("provider: pi could not apply the thread's model: {error}");
-            let events = failed_start_terminal(providers.engine(), &started).await;
-            providers
-                .engine()
-                .write(events, checkpoint_effects(&started))
-                .await
-                .map_err(|error| failed(error.to_string()))?;
+            record_failed_start(providers.engine(), &started, START_FAILED).await?;
             schedule_idle_stop(providers.clone(), session, generation);
             return Ok(());
         }

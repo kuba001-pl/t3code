@@ -3,6 +3,7 @@
 //! `compactThread` in `CodexAdapterV2.ts`).
 
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -245,6 +246,9 @@ impl Starting {
             Err(error) => error,
         };
         eprintln!("provider: codex turn not started: {}", error.detail());
+        if self.providers.engine().stopping.load(Ordering::SeqCst) {
+            return;
+        }
         // `forgetProviderThreadLoaded`: the next run loads the thread again.
         if let Some(load) = lock(&self.session.loaded).get_mut(&native) {
             load.key.clear();

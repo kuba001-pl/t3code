@@ -1696,6 +1696,7 @@ pub fn decide_message_dispatch(
     };
     let RunIds { run, node } = start.ids();
     let (mut events, mut effects, visited) = dispatch_preamble(connection, &thread, command, &now)?;
+    events.extend(released_queue(connection, command, &now)?);
     events.extend(super::switch::selection_event(
         &visited,
         &model_selection,
@@ -1934,6 +1935,39 @@ fn refuse_inactive_thread(thread: &Value, thread_id: &str) -> Result<(), Refusal
     Ok(())
 }
 
+/// Client messages that start or queue a run resume held queues (`heldRunsToRelease`); server
+/// continuations and scheduled tasks do not.
+pub(super) fn released_queue(
+    connection: &Connection,
+    command: &MessageDispatch,
+    now: &str,
+) -> Result<Vec<Event>, Refusal> {
+    let has = |key: &str| command.extra.get(key).is_some_and(|value| !value.is_null());
+    if message_actor(command) != "user"
+        || has("scheduledTaskId")
+        || has("steerFollowUpOfRunId")
+        || !matches!(
+            enum_text(&command.creation_source).as_deref(),
+            Some("web" | "mobile")
+        )
+    {
+        return Ok(Vec::new());
+    }
+    let thread_id = command.thread_id.as_str();
+    Ok(queued_runs(connection, thread_id)?
+        .into_iter()
+        .filter(|run| run["queueHeld"] == true)
+        .map(|mut run| {
+            run["queueHeld"] = json!(false);
+            let id = str_field(&run, "id").map(str::to_owned);
+            let instance = str_field(&run, "providerInstanceId").map(str::to_owned);
+            Event::new(thread_id, "run.updated", now, run)
+                .run(id.as_deref())
+                .instance(instance.as_deref())
+        })
+        .collect())
+}
+
 /// What any send does to the thread first (`dispatchMessage`): the prefix, then the first-title
 /// request. Each event starts from the thread the previous one left.
 pub(super) fn dispatch_preamble(
@@ -2073,28 +2107,9 @@ fn decide_queue_message(
     let now = crate::time::now_iso();
     let (mut events, preamble_effects, _) = dispatch_preamble(connection, &thread, command, &now)?;
     let queued = queued_runs(connection, thread_id)?;
-    // Client messages resume held queues; server continuations and scheduled tasks do not.
-    let user_sent = scheduled.is_none()
-        && matches!(
-            enum_text(&command.creation_source).as_deref(),
-            Some("web" | "mobile")
-        );
-    let mut released = false;
-    if user_sent {
-        for held in queued
-            .iter()
-            .filter(|run| run.get("queueHeld") == Some(&json!(true)))
-        {
-            let mut run = held.clone();
-            run["queueHeld"] = json!(false);
-            events.push(
-                Event::new(thread_id, "run.updated", &now, run)
-                    .run(str_field(held, "id"))
-                    .instance(str_field(held, "providerInstanceId")),
-            );
-            released = true;
-        }
-    }
+    let released = released_queue(connection, command, &now)?;
+    let was_released = !released.is_empty();
+    events.extend(released);
     let notification = command.extra.get("notification").filter(|n| n.is_object());
     let buffered = message_actor(command) == "agent"
         && enum_text(&command.creation_source).as_deref() == Some("provider")
@@ -2186,7 +2201,7 @@ fn decide_queue_message(
             str_field(&thread, "projectId").unwrap_or_default(),
         )?,
     };
-    let queue_held = !released
+    let queue_held = !was_released
         && !stop.as_ref().is_some_and(|stop| stop.skips_held)
         && queued
             .iter()
@@ -2329,7 +2344,7 @@ fn decide_queue_message(
     if follow_up_after.is_some() {
         for behind in queued.iter().filter(|run| position(run) >= queue_position) {
             let mut moved = behind.clone();
-            if released && moved.get("queueHeld") == Some(&json!(true)) {
+            if was_released && moved.get("queueHeld") == Some(&json!(true)) {
                 moved["queueHeld"] = json!(false);
             }
             moved["queuePosition"] = json!(position(behind) + 1);

@@ -24,8 +24,8 @@ use super::opencode1_state::{
     self as state, Begin, Idle, Signal, State, Wake, permission_rules, question_answers, same_rules,
 };
 use super::{
-    ProviderError, Providers, RunStartContext, begin_run, canonical_session, checkpoint_effects,
-    failed, failed_start_terminal, instructions, lock, run_settled, session_events,
+    ProviderError, Providers, RunStartContext, START_FAILED, begin_run, canonical_session, failed,
+    instructions, lock, record_failed_start, run_settled, session_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::ids;
@@ -1901,11 +1901,7 @@ pub(super) async fn start_turn(
             if start.provider_continuation {
                 session.drop_offered_wake(&session_id).await;
             }
-            let events = failed_start_terminal(&engine, &started).await;
-            engine
-                .write(events, checkpoint_effects(&started))
-                .await
-                .map_err(|error| failed(error.to_string()))?;
+            record_failed_start(&engine, &started, START_FAILED).await?;
             schedule_idle_stop(&session);
             return Ok(());
         }

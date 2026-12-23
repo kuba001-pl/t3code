@@ -3,6 +3,7 @@
 //! reports.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -115,6 +116,7 @@ async fn settle_run(engine: Arc<Engine>, ending: Ending, mut late: mpsc::Unbound
         writer,
     } = ending;
     if stop_seen
+        || (status.is_none() && engine.stopping.load(Ordering::SeqCst))
         || superseded(&engine, &started).await
         || run_settled(&engine, &started.run_id).await
     {

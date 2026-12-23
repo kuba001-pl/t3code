@@ -1903,15 +1903,7 @@ pub(crate) async fn start_turn(
                     if previous.is_none() {
                         lock(&providers.claude.unopened).insert(provider_session_id, payload);
                     }
-                    let events =
-                        super::failed_start_terminal_with(providers.engine(), &started, message)
-                            .await;
-                    providers
-                        .engine()
-                        .write(events, checkpoint_effects(&started))
-                        .await
-                        .map_err(|error| failed(error.to_string()))?;
-                    return Ok(());
+                    return super::record_failed_start(providers.engine(), &started, message).await;
                 }
             };
             providers

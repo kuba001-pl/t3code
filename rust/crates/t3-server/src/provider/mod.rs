@@ -1581,12 +1581,7 @@ impl Providers {
                         acp_flavor::ConfigureError::ModelRejected => model_refused(&model),
                         acp_flavor::ConfigureError::Acp(_) => START_FAILED.to_owned(),
                     };
-                    let events = failed_start_terminal_with(&self.engine, &started, &message).await;
-                    self.engine
-                        .write(events, checkpoint_effects(&started))
-                        .await
-                        .map_err(|error| failed(error.to_string()))?;
-                    return Ok(());
+                    return record_failed_start(&self.engine, &started, &message).await;
                 }
             }
         }
@@ -1624,12 +1619,7 @@ impl Providers {
         if compact && !session.compacts && !session.lists_compact().await {
             // `ProviderCompactionUnsupportedError`.
             let message = "This provider does not support /compact. Start a new thread to continue with a fresh context.";
-            let events = failed_start_terminal_with(&self.engine, &started, message).await;
-            self.engine
-                .write(events, checkpoint_effects(&started))
-                .await
-                .map_err(|error| failed(error.to_string()))?;
-            return Ok(());
+            return record_failed_start(&self.engine, &started, message).await;
         }
         let waking = start.provider_continuation && lock(&session.wake).ends.is_some();
         let prompt = if waking || (compact && session.compacts) {
@@ -1914,6 +1904,9 @@ impl Providers {
     /// fails with "The provider could not start this turn", its checkpoint is captured, and the
     /// session it no longer has an agent for is released.
     async fn fail_relaunched_turn(self: &Arc<Self>, started: &Started, dead: Arc<Session>) {
+        if self.engine.stopping.load(Ordering::SeqCst) {
+            return;
+        }
         let mut events = failed_start_terminal(&self.engine, started).await;
         let payload = lock(&dead.payload).clone();
         let driver = str_field(&payload, "driver").map(str::to_owned);
@@ -3726,6 +3719,23 @@ pub(crate) async fn failed_start_terminal_with(
     message: &str,
 ) -> Vec<Event> {
     failure_terminal(engine, started, "provider_error", message, Vec::new()).await
+}
+
+/// Writes [`failed_start_terminal_with`], unless this server is what ended the start: its
+/// shutdown reconcile keeps the prompt the provider never accepted.
+pub(crate) async fn record_failed_start(
+    engine: &Engine,
+    started: &Started,
+    message: &str,
+) -> Result<(), ProviderError> {
+    if engine.stopping.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let events = failed_start_terminal_with(engine, started, message).await;
+    engine
+        .write(events, checkpoint_effects(started))
+        .await
+        .map_err(|error| failed(error.to_string()))
 }
 
 /// The failed terminal of a run whose provider process is gone, with the work it left open.
