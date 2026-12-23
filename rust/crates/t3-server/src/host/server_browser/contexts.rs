@@ -285,6 +285,14 @@ impl Contexts {
         isolation: Option<String>,
     ) -> Result<Arc<Context>> {
         let key: Key = (profile.to_owned(), isolation);
+        let known = lock(&self.state).contexts.get(&key).cloned();
+        if let Some((id, known)) = known
+            && let Ok(context) = known.await
+            && context.is_closed()
+        {
+            // Its own cleanup has yet to run.
+            self.forget(&key, id);
+        }
         let opening = {
             let mut state = lock(&self.state);
             if state.closing.is_some() {

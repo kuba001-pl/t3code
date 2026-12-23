@@ -1149,8 +1149,8 @@ impl Tab {
             let mut status = tab.named();
             status["navStatus"] = json!({
                 "_tag": "LoadFailed",
-                "title": "",
                 "url": crash["url"],
+                "title": "",
                 "code": crash["code"],
                 "description": crash["description"],
             });
@@ -1168,7 +1168,14 @@ impl Tab {
                 .find(&tab.named())
                 .filter(|snapshot| snapshot["runtime"] == "server")
                 .ok_or(Failure::TabNotFound)?;
-            tab.server.create_tab(&snapshot, Some(tab.page.url())).await
+            let reopened = tab.server.create_tab(&snapshot, Some(tab.page.url())).await;
+            if let Err(error) = &reopened {
+                eprintln!(
+                    "server preview tab failed to reopen after a crash: {}",
+                    error.message()
+                );
+            }
+            reopened
         });
     }
 

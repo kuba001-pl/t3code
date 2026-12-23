@@ -28,6 +28,7 @@ pub struct Context {
     id: Option<String>,
     pub(super) options: ContextOptions,
     closed: watch::Sender<bool>,
+    closing: tokio::sync::Mutex<()>,
 }
 
 struct Known {
@@ -79,6 +80,7 @@ impl Browser {
                             ..options
                         },
                         closed: watch::Sender::new(false),
+                        closing: tokio::sync::Mutex::default(),
                     })
                 }),
                 pages: HashMap::new(),
@@ -226,6 +228,7 @@ impl Browser {
                 ..options
             },
             closed: watch::Sender::new(false),
+            closing: tokio::sync::Mutex::default(),
         });
         context.allow_downloads(self).await.map_err(named)?;
         lock(&self.known).contexts.insert(id, context.clone());
@@ -484,6 +487,8 @@ impl Context {
         let Ok(browser) = self.browser() else {
             return Ok(());
         };
+        // Another caller's close is waited for: the browser knows no context twice.
+        let _closing = self.closing.lock().await;
         if self.is_closed() {
             return Ok(());
         }
