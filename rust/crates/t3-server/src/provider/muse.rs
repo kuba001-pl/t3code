@@ -33,6 +33,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const TIMED_OUT: &str = "Operation timed out after '30s'";
 
 const HOST_CLOSED: &str = "Muse connection closed unexpectedly";
+const NO_SESSION_MCP: &str = "Update Muse Code to a version that supports session MCP servers";
 
 /// Node gives a Stop this long, and names the wait it cut off by the runtime's own words.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -597,6 +598,9 @@ async fn register(
         .await;
         session.client().shutdown(Duration::from_secs(10)).await;
     }
+    if error.message == NO_SESSION_MCP {
+        return Err(start.load_failure(format!("muse provider protocol error: {NO_SESSION_MCP}.")));
+    }
     Err(refused(error.message))
 }
 
@@ -608,11 +612,7 @@ async fn bind(
 ) -> Result<(), RequestError> {
     let prepared = start.prepare_mcp(providers, false).await;
     if prepared.is_some() && !lock(&session.grants).iter().any(|cap| cap == "sessionMcp") {
-        return Err(
-            "Update Muse Code to a version that supports session MCP servers"
-                .to_owned()
-                .into(),
-        );
+        return Err(NO_SESSION_MCP.to_owned().into());
     }
     let lease = prepared
         .as_ref()
@@ -1429,8 +1429,8 @@ async fn listen_idle(providers: &Arc<Providers>, session: &Arc<MuseSession>, mut
     // `failHost` without a turn: the next one starts another host for this session.
     turn.shared.wake = None;
     let mut events = vec![session.status_event("error", Some(&failure))];
-    // A run that failed stopped hearing its provider.
-    if turn.shared.busy() || turn.provider_turn["status"] == "completed" {
+    // A run whose work has all ended stopped hearing its provider.
+    if turn.shared.busy() {
         events.push(turn.update_thread(json!({"status": "error"})));
     }
     events.extend(turn.settle_observed("failed"));
