@@ -7,6 +7,9 @@ use super::string_rules::{StringRules, rule_path};
 
 use serde_json::{Map, Value};
 
+/// `Schema.isTrimmed`, as the advertised schemas spell it.
+const TRIMMED: &str = r"^\S[\s\S]*\S$|^\S$|^$";
+
 /// `Err(message)` for `Invalid parameters for tool '<name>': <message>`.
 pub fn check(schema: &Value, args: &Map<String, Value>) -> Result<(), String> {
     check_with(schema, args, &StringRules::default())
@@ -178,6 +181,12 @@ fn check_value(
                     && rules.non_blank.contains(&rule_path(path))
                 {
                     push(issues, path, "Expected a non-blank string".into());
+                } else if schema["pattern"] == TRIMMED && text.trim() != text {
+                    push(
+                        issues,
+                        path,
+                        "Expected a string with no leading or trailing whitespace".into(),
+                    );
                 } else if let Some(message) = length(
                     schema,
                     text.encode_utf16().count(),
@@ -193,6 +202,14 @@ fn check_value(
             Some(n) => {
                 if kind == "integer" && n.fract() != 0.0 {
                     push(issues, path, "Expected an integer".into());
+                } else if let Some(low) = schema["exclusiveMinimum"].as_f64()
+                    && n <= low
+                {
+                    push(issues, path, format!("Expected a value greater than {low}"));
+                } else if let Some(high) = schema["exclusiveMaximum"].as_f64()
+                    && n >= high
+                {
+                    push(issues, path, format!("Expected a value less than {high}"));
                 } else if let (Some(min), Some(max)) = (
                     schema.get("minimum").and_then(Value::as_f64),
                     schema.get("maximum").and_then(Value::as_f64),

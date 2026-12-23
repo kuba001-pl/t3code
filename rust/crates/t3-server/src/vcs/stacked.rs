@@ -295,6 +295,13 @@ async fn feature_branch_step(
     .map(str::to_owned)
     .collect();
     let resolved = writer::resolve_auto_feature_branch_name(&existing, Some(&preferred));
+    // Asked once the branch name is ready: preparing it can take a while.
+    crate::forge::pr_thread::assert_checkout_idle(
+        state,
+        "GitWorkflowService.runStackedAction",
+        cwd,
+    )
+    .await?;
     // Another checkout can switch HEAD while the branch name is generated.
     let checked_out = driver::current_branch(cwd).await?;
     if checked_out.as_deref() != branch || start_point(checked_out).await != start {

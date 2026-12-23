@@ -54,6 +54,15 @@ pub fn root_scope(thread_id: &str) -> String {
     format!("checkpoint-scope:thread:{}:name:root", enc(thread_id))
 }
 
+/// `repository` is the tracked path, which stays the same in every worktree.
+pub fn repository_scope(thread_id: &str, repository: &str) -> String {
+    format!(
+        "checkpoint-scope:thread:{}:name:{}",
+        enc(thread_id),
+        enc(&format!("repository:{repository}"))
+    )
+}
+
 pub fn checkpoint(scope_id: &str, ordinal: i64) -> String {
     format!("checkpoint:scope:{}:name:{ordinal}", enc(scope_id))
 }

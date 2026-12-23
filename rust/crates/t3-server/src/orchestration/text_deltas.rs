@@ -309,38 +309,33 @@ impl Encoder {
     fn seed(&mut self, snapshot: &Value) {
         self.clear();
         let projection = &snapshot["projection"];
-        let rows = |key: &str| projection[key].as_array().cloned().unwrap_or_default();
+        let rows = |key: &str| projection[key].as_array().into_iter().flatten();
         for message in rows("messages") {
             if message["streaming"] == true {
-                self.messages
-                    .remember(text(&message, "id"), message.clone());
+                self.messages.remember(text(message, "id"), message.clone());
             }
         }
         for plan in rows("plans") {
-            if is_streamable_plan(&plan) {
-                self.plans.remember(text(&plan, "id"), plan.clone());
+            if is_streamable_plan(plan) {
+                self.plans.remember(text(plan, "id"), plan.clone());
             }
         }
-        let mut items = rows("turnItems");
-        // The snapshot can leave these rows out of `turnItems`; the client puts them back.
-        if snapshot["turnItemsOmitLocalVisible"] == true {
-            let local = |row: &Value| {
-                row["visibility"] == "local" || row["sourceThreadId"] == projection["thread"]["id"]
-            };
-            items.extend(
-                rows("visibleTurnItems")
-                    .iter()
-                    .filter(|row| local(row))
-                    .map(|row| row["item"].clone()),
-            );
-        }
-        for mut item in items {
-            if !is_streamable_text_item(&item)
+        // The snapshot can leave the visible rows out of `turnItems`; the client puts them back.
+        let omits_visible = snapshot["turnItemsOmitLocalVisible"] == true;
+        let local = |row: &&Value| {
+            row["visibility"] == "local" || row["sourceThreadId"] == projection["thread"]["id"]
+        };
+        let visible = rows("visibleTurnItems")
+            .filter(|row| omits_visible && local(row))
+            .map(|row| &row["item"]);
+        for item in rows("turnItems").chain(visible) {
+            if !is_streamable_text_item(item)
                 || item["streaming"] != true
                 || item["status"] != "running"
             {
                 continue;
             }
+            let mut item = item.clone();
             // A blanked mirror counts from the message text the client restores.
             if item["type"] == "assistant_message" && item["textOmitted"] == true {
                 let messages = projection["messages"].as_array().into_iter().flatten();
@@ -355,12 +350,13 @@ impl Encoder {
                     object.shift_remove("textOmitted");
                 }
             }
-            self.turn_items.remember(text(&item, "id"), item.clone());
+            let id = text(&item, "id").to_owned();
+            self.turn_items.remember(&id, item);
         }
     }
 
     /// One delivered batch, with its streaming updates replaced by deltas.
-    pub fn encode(&mut self, items: Vec<Value>) -> Vec<Value> {
+    pub fn encode(&mut self, mut items: Vec<Value>) -> Vec<Value> {
         let mut out = Vec::with_capacity(items.len());
         let mut index = 0;
         while index < items.len() {
@@ -368,7 +364,7 @@ impl Encoder {
             index += 1;
             if item["kind"] == "snapshot" {
                 self.seed(item);
-                out.push(item.clone());
+                out.push(items[index - 1].take());
                 continue;
             }
             if item["kind"] != "event" {

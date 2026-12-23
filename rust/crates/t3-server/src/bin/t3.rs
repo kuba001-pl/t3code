@@ -12,6 +12,7 @@ const USAGE: &str = "usage:
       [--access read-only|approval-required|auto-accept-edits|full-access]
   t3 mcp-token --thread <id> [--base-dir <dir>]      a launched agent's token for that thread
       [--capabilities a,b] [--provider-instance <id>] [--subagent true]
+  t3 browser setup [--base-dir <dir>]                 allow Chrome's sandbox here, install its libraries and fonts
   t3 workflow <command> ...                           start, inspect and steer workflow runs
   t3 acp-mcp-bridge                                   MCP stdio bridge for ACP agents
   t3 acp-mcp-call <tool> <arguments-json|->           one T3 tool call from a terminal
@@ -124,6 +125,26 @@ fn main() {
             match t3_server::mcp::token::run_with(base_dir, label, thread, options) {
                 Ok(token) => println!("{token}"),
                 Err(error) => fail(error, 1),
+            }
+        }
+        Some("browser") => {
+            if args.get(1).map(String::as_str) != Some("setup") {
+                fail(USAGE, 2);
+            }
+            let mut base_dir = None;
+            for (name, value) in flag_pairs(&args[2..]) {
+                match name.as_str() {
+                    "base-dir" => base_dir = Some(value),
+                    other => fail(format!("unknown flag --{other}\n{USAGE}"), 2),
+                }
+            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap_or_else(|error| fail(error, 1));
+            let setup = t3_server::host::server_browser::host_check::setup(base_dir);
+            if let Err(error) = runtime.block_on(setup) {
+                fail(error, 1);
             }
         }
         // ACP agents spawn the bridge per session and the call per terminal tool call.

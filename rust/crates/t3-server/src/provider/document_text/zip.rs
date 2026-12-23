@@ -12,6 +12,8 @@ pub struct Entry {
     compressed_size: u64,
     pub uncompressed_size: u64,
     header_offset: u64,
+    /// `externalFileAttributes`; the high half is the Unix mode.
+    pub attributes: u32,
 }
 
 pub struct Archive {
@@ -149,6 +151,7 @@ impl Archive {
             validate_name(&name)?;
             entries.push(Entry {
                 name,
+                attributes: u32_at(&data, at + 38).unwrap_or(0),
                 flags,
                 method,
                 compressed_size,
@@ -164,11 +167,22 @@ impl Archive {
         entry.flags & 1 != 0
     }
 
+    pub fn is_readable(entry: &Entry) -> bool {
+        matches!(entry.method, 0 | 8)
+    }
+
     pub fn compressed_size(entry: &Entry) -> u64 {
         entry.compressed_size
     }
 
     pub fn read(&self, entry: &Entry) -> Result<Vec<u8>, Stop> {
+        let expected = usize::try_from(entry.uncompressed_size).map_err(|_| fail("bad size"))?;
+        let mut bytes = Vec::with_capacity(expected.min(64 << 20));
+        self.copy(entry, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn copy(&self, entry: &Entry, target: &mut impl std::io::Write) -> Result<(), Stop> {
         let at = usize::try_from(entry.header_offset).map_err(|_| fail("bad offset"))?;
         if u32_at(&self.data, at) != Some(0x0403_4b50) {
             return Err(fail("invalid local file header signature"));
@@ -181,22 +195,19 @@ impl Archive {
             .data
             .get(start..start.checked_add(size).ok_or_else(|| fail("bad size"))?)
             .ok_or_else(|| fail("file data overflows file bounds"))?;
-        let expected = usize::try_from(entry.uncompressed_size).map_err(|_| fail("bad size"))?;
-        let bytes = match entry.method {
-            0 => raw.to_vec(),
-            8 => {
-                let mut out = Vec::with_capacity(expected.min(64 << 20));
-                flate2::read::DeflateDecoder::new(raw)
-                    .take(entry.uncompressed_size.saturating_add(1))
-                    .read_to_end(&mut out)
-                    .map_err(|_| fail("invalid deflate data"))?;
-                out
-            }
+        let mut contents: Box<dyn Read + '_> = match entry.method {
+            0 => Box::new(raw),
+            8 => Box::new(flate2::read::DeflateDecoder::new(raw)),
             _ => return Err(fail("unsupported compression method")),
         };
-        if bytes.len() != expected {
+        let mut contents = contents
+            .by_ref()
+            .take(entry.uncompressed_size.saturating_add(1));
+        let copied =
+            std::io::copy(&mut contents, target).map_err(|_| fail("invalid deflate data"))?;
+        if copied != entry.uncompressed_size {
             return Err(fail("uncompressed size mismatch"));
         }
-        Ok(bytes)
+        Ok(())
     }
 }

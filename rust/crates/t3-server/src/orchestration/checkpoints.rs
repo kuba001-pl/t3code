@@ -3,9 +3,8 @@
 //! effect that records a settled run's checkpoint) and `CheckpointDiffQuery.ts`
 //! (`orchestration.getTurnDiff` / `getFullThreadDiff`).
 //!
-//! Not ported: tracked repository scopes (`repositoryScopes`, a project's nested repositories and
-//! a task folder's worktrees, each with checkpoints of their own); a thread here checkpoints its
-//! own folder only.
+//! A thread has a root scope for its own folder and one per tracked repository it reaches
+//! (`repository_scopes`); a repository's checkpoints are recorded only for runs that changed it.
 
 // Errors carry the whole wire context and are built once per failed request.
 #![allow(clippy::result_large_err)]
@@ -15,7 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
-use rusqlite::{Connection, OptionalExtension};
+use futures_util::StreamExt as _;
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use sha2::Digest as _;
 
@@ -26,9 +26,12 @@ use super::{ids, parse_payload, str_field};
 use crate::time::now_iso;
 use crate::vcs::checkpoints::{self as git, Range};
 use crate::vcs::process::VcsError;
+use crate::workspace::{paths, thread_folders};
 
 /// The provider turn waits on the baseline, so a workspace too slow for this starts without one.
 const BASELINE_CAPTURE_BUDGET: Duration = Duration::from_secs(5);
+/// Git processes are already capped server-wide; this keeps one thread from taking every slot.
+const REPOSITORY_CONCURRENCY: usize = 6;
 /// `CHECKPOINT_DIFF_TRUNCATED_MARKER`.
 const TRUNCATED_MARKER: &str = "\n\n[truncated]";
 /// Windows limits a command line to 32,767 characters; batches leave room for the rest.
@@ -59,6 +62,18 @@ struct State {
     timeouts: Mutex<HashMap<String, u32>>,
     /// Captures finished per folder, and whether the last one was a post-turn timeout.
     last_captures: Mutex<HashMap<String, (u64, bool)>>,
+    /// Per repository scope, its folder as of a run; unknown after a restart.
+    repositories: Mutex<HashMap<String, RepositoryState>>,
+}
+
+#[derive(Debug, Clone)]
+struct RepositoryState {
+    ordinal: i64,
+    /// The commit the folder matched exactly, whose snapshot ref need not exist until a turn
+    /// changes the folder. `None`: the ordinal's ref holds its state.
+    clean_head: Option<String>,
+    /// Epoch seconds.
+    seen_at: i64,
 }
 
 fn state() -> &'static State {
@@ -89,6 +104,20 @@ fn note_capture(cwd: &str, timed_out: bool) {
     let mut captures = guard(&state().last_captures);
     let count = captures.get(cwd).map_or(0, |c| c.0) + 1;
     captures.insert(cwd.to_owned(), (count, timed_out));
+}
+
+fn note_repository(scope_id: &str, ordinal: i64, clean_head: Option<String>) {
+    let seen_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| i64::try_from(now.as_secs()).unwrap_or(0));
+    guard(&state().repositories).insert(
+        scope_id.to_owned(),
+        RepositoryState {
+            ordinal,
+            clean_head,
+            seen_at,
+        },
+    );
 }
 
 /// A capture error, or the baseline budget running out (`TimeoutError`).
@@ -176,6 +205,7 @@ pub async fn capture_baseline(
     scope: &Scope,
     ordinal: i64,
     source: Option<i64>,
+    exclude_paths: Vec<String>,
 ) -> Result<(), String> {
     if source.is_none() && skip_baseline_after_timeouts(&scope.id, &scope.cwd, ordinal) {
         return Ok(());
@@ -220,12 +250,156 @@ pub async fn capture_baseline(
         cwd: scope.cwd.clone(),
         checkpoint_ref,
         previous_ref: None,
-        exclude_paths: Vec::new(),
+        exclude_paths,
     };
     match capture_workspace(&input, true).await {
         Ok(_) | Err(CaptureError::Git(git::Error::Unsupported(_))) => Ok(()),
         Err(error) => Err(failed(error.to_string())),
     }
+}
+
+/// `noteRepositoryBaseline`: a clean repository is only noted, which costs one status. One with
+/// uncommitted work is snapshotted now, before the turn can change it.
+async fn note_repository_baseline(
+    scope: Scope,
+    ordinal: i64,
+    exclude_paths: Vec<String>,
+) -> Result<(), git::Error> {
+    let _lock = lock(&scope.cwd).await;
+    // Usually the state its last run ended with, so most turns start without asking Git.
+    if guard(&state().repositories)
+        .get(&scope.id)
+        .is_some_and(|known| known.ordinal == ordinal)
+    {
+        return Ok(());
+    }
+    let clean_head = git::resolve_clean_head(&scope.cwd).await?;
+    if clean_head.is_none() {
+        let checkpoint_ref = ordinal_ref(&scope.id, ordinal);
+        if !git::has_checkpoint_ref(&scope.cwd, &checkpoint_ref).await? {
+            git::capture_checkpoint(&git::CaptureInput {
+                cwd: scope.cwd.clone(),
+                checkpoint_ref,
+                previous_ref: None,
+                exclude_paths,
+            })
+            .await?;
+        }
+    }
+    note_repository(&scope.id, ordinal, clean_head);
+    Ok(())
+}
+
+/// `captureRepositoryBaselines`: all within one budget, so many repositories delay a turn no longer
+/// than one. A repository that misses it has no baseline this turn.
+async fn capture_repository_baselines(
+    scopes: &[Scope],
+    ordinal: i64,
+    nested: &HashMap<String, Vec<String>>,
+) {
+    let mut captures = Vec::with_capacity(scopes.len());
+    for scope in scopes {
+        let exclude_paths = nested.get(&scope.id).cloned().unwrap_or_default();
+        let id = scope.id.clone();
+        let capture = note_repository_baseline(scope.clone(), ordinal, exclude_paths);
+        captures.push(async move {
+            match capture.await {
+                Ok(()) | Err(git::Error::Unsupported(_)) => {}
+                Err(cause) => eprintln!(
+                    "orchestration V2 repository baseline capture failed (scope {id}): {cause}"
+                ),
+            }
+        });
+    }
+    let all = futures_util::stream::iter(captures)
+        .buffer_unordered(REPOSITORY_CONCURRENCY)
+        .collect::<Vec<()>>();
+    if tokio::time::timeout(BASELINE_CAPTURE_BUDGET, all)
+        .await
+        .is_err()
+    {
+        eprintln!(
+            "orchestration V2 repository baselines ran out of time; the rest start without one \
+             ({} repositories)",
+            scopes.len()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Repository scopes
+
+/// What resolves the repositories a thread reaches.
+#[derive(Debug, Clone)]
+pub struct Reach {
+    pub project_id: String,
+    pub worktree_path: Option<String>,
+}
+
+impl Reach {
+    pub fn of(thread: &Value) -> Self {
+        Self {
+            project_id: str_field(thread, "projectId")
+                .unwrap_or_default()
+                .to_owned(),
+            worktree_path: str_field(thread, "worktreePath").map(str::to_owned),
+        }
+    }
+}
+
+/// `repositoryScopesIfReadable`: one scope per tracked Git folder the thread reaches now, under its
+/// root scope. Ids depend only on the thread and the tracked path, so every run names the same
+/// scope. `None` when the folders cannot be read: a rewind must not guess.
+pub async fn repository_scopes_if_readable(
+    engine: &super::engine::Engine,
+    root_scope: &Value,
+    reach: &Reach,
+) -> Option<Vec<Value>> {
+    let folders =
+        thread_folders::repositories(engine, &reach.project_id, reach.worktree_path.as_deref())
+            .await;
+    let thread_id = str_field(root_scope, "threadId").unwrap_or_default();
+    match folders {
+        Ok(folders) => Some(
+            folders
+                .into_iter()
+                .map(|folder| {
+                    json!({
+                        "id": ids::repository_scope(thread_id, &folder.repository),
+                        "threadId": thread_id,
+                        "runId": root_scope["runId"],
+                        "nodeId": root_scope["nodeId"],
+                        "parentScopeId": root_scope["id"],
+                        "providerThreadId": root_scope["providerThreadId"],
+                        "kind": "manual",
+                        "ordinalWithinParent": 1,
+                        "advancesAppRunCount": false,
+                        "cwd": folder.path,
+                        "label": folder.name,
+                        "repositoryPath": folder.repository,
+                        "createdAt": root_scope["createdAt"],
+                    })
+                })
+                .collect(),
+        ),
+        Err(cause) => {
+            eprintln!(
+                "orchestration V2 repository checkpoint scopes unavailable (thread {thread_id}): \
+                 {cause}"
+            );
+            None
+        }
+    }
+}
+
+fn nested_paths<'a>(scopes: impl Iterator<Item = &'a Value>) -> HashMap<String, Vec<String>> {
+    let named: Vec<(String, String)> = scopes
+        .map(|scope| {
+            let scope = Scope::from_payload(scope);
+            (scope.id, scope.cwd)
+        })
+        .collect();
+    thread_folders::nested(&named)
 }
 
 /// `probeRepository`: a failed probe is an operational error, not proof of no repository.
@@ -392,10 +566,19 @@ pub struct CaptureRequest<'a> {
     pub captured_at: &'a str,
     pub force_missing: bool,
     pub captures_before_lock: Option<u64>,
+    /// The commit a clean folder matches, which then needs no staging to snapshot.
+    pub clean_head: Option<String>,
+    pub exclude_paths: Vec<String>,
+}
+
+pub struct Captured {
+    pub checkpoint: Value,
+    /// The snapshot is there, but not what changed in it.
+    pub summary_failed: bool,
 }
 
 /// `captureSummarized`: the run's checkpoint, with the files it changed since the one before.
-pub async fn capture(request: &CaptureRequest<'_>) -> Value {
+pub async fn capture(request: &CaptureRequest<'_>) -> Captured {
     let scope = request.scope;
     let _lock = lock(&scope.cwd).await;
     let captures_before_lock = request
@@ -404,8 +587,8 @@ pub async fn capture(request: &CaptureRequest<'_>) -> Value {
     let parent = (request.ordinal > 0).then(|| ids::checkpoint(&scope.id, request.ordinal - 1));
     let checkpoint_ref = ordinal_ref(&scope.id, request.ordinal);
     let previous_ref = ordinal_ref(&scope.id, (request.ordinal - 1).max(0));
-    let record = |status: &str, files: Value| {
-        checkpoint_record(
+    let record = |status: &str, files: Value| Captured {
+        checkpoint: checkpoint_record(
             scope,
             request.ordinal,
             request.run_id,
@@ -415,7 +598,8 @@ pub async fn capture(request: &CaptureRequest<'_>) -> Value {
             status,
             files,
             request.captured_at,
-        )
+        ),
+        summary_failed: false,
     };
     let repository = if request.force_missing {
         "missing"
@@ -427,9 +611,10 @@ pub async fn capture(request: &CaptureRequest<'_>) -> Value {
     }
     // Threads sharing a folder queue on its lock; one that waited out another's timeout would
     // only time out again.
-    let timed_out_while_waiting = guard(&state().last_captures)
-        .get(&scope.cwd)
-        .is_some_and(|(count, timed_out)| *timed_out && *count > captures_before_lock);
+    let timed_out_while_waiting = request.clean_head.is_none()
+        && guard(&state().last_captures)
+            .get(&scope.cwd)
+            .is_some_and(|(count, timed_out)| *timed_out && *count > captures_before_lock);
     if timed_out_while_waiting {
         eprintln!(
             "orchestration V2 checkpoint capture skipped after a capture timed out in its folder \
@@ -437,13 +622,25 @@ pub async fn capture(request: &CaptureRequest<'_>) -> Value {
         );
         return record("error", json!([]));
     }
-    let input = git::CaptureInput {
-        cwd: scope.cwd.clone(),
-        checkpoint_ref: checkpoint_ref.clone(),
-        previous_ref: (request.ordinal > 0).then(|| previous_ref.clone()),
-        exclude_paths: Vec::new(),
+    let captured = match &request.clean_head {
+        None => {
+            capture_workspace(
+                &git::CaptureInput {
+                    cwd: scope.cwd.clone(),
+                    checkpoint_ref: checkpoint_ref.clone(),
+                    previous_ref: (request.ordinal > 0).then(|| previous_ref.clone()),
+                    exclude_paths: request.exclude_paths.clone(),
+                },
+                false,
+            )
+            .await
+        }
+        Some(head) => git::capture_head_checkpoint(&scope.cwd, &checkpoint_ref, head, None)
+            .await
+            .map(|()| None)
+            .map_err(CaptureError::Git),
     };
-    let range = match capture_workspace(&input, false).await {
+    let range = match captured {
         Ok(range) => range,
         Err(CaptureError::Git(git::Error::Unsupported(_))) => return record("missing", json!([])),
         Err(cause) => {
@@ -454,22 +651,36 @@ pub async fn capture(request: &CaptureRequest<'_>) -> Value {
             return record("error", json!([]));
         }
     };
-    let previous_exists = range.is_some();
+    // A clean folder's snapshot did not read the checkpoint before it.
+    let previous_exists = if request.clean_head.is_none() {
+        range.is_some()
+    } else {
+        git::has_checkpoint_ref(&scope.cwd, &previous_ref)
+            .await
+            .unwrap_or_else(|cause| {
+                eprintln!(
+                    "orchestration V2 previous checkpoint ref lookup failed ({previous_ref}): \
+                     {cause}"
+                );
+                false
+            })
+    };
     if !previous_exists || range.as_ref().is_some_and(|r| r.unchanged) {
         return record("ready", json!([]));
     }
-    let range = range.expect("checked");
     let numstat = git::diff_checkpoints(&git::DiffInput {
         cwd: scope.cwd.clone(),
         from_ref: previous_ref.clone(),
         to_ref: checkpoint_ref.clone(),
         numstat: true,
-        range: Some(range.clone()),
+        range: range.clone(),
+        // An earlier checkpoint can predate a nested folder getting its own scope.
+        exclude_paths: request.exclude_paths.clone(),
         ..git::DiffInput::default()
     })
     .await;
     let authored =
-        match git::list_authored_paths(&scope.cwd, &previous_ref, &checkpoint_ref, Some(&range))
+        match git::list_authored_paths(&scope.cwd, &previous_ref, &checkpoint_ref, range.as_ref())
             .await
         {
             Ok(authored) => authored,
@@ -499,10 +710,130 @@ pub async fn capture(request: &CaptureRequest<'_>) -> Value {
             eprintln!(
                 "orchestration V2 checkpoint diff summary failed ({checkpoint_ref}): {cause}"
             );
-            json!([])
+            return Captured {
+                summary_failed: true,
+                ..record("ready", json!([]))
+            };
         }
     };
     record("ready", files)
+}
+
+/// What a run did to a tracked repository.
+struct RepositoryCapture {
+    /// The scope, unless it is already recorded as it is now.
+    scope: Option<Value>,
+    baseline: Option<Value>,
+    checkpoint: Value,
+}
+
+struct RepositoryRequest {
+    scope: Value,
+    /// Whether the scope has to be recorded: it is new, or its folder moved or was renamed.
+    changed: bool,
+    run_id: String,
+    node_id: String,
+    ordinal: i64,
+    captured_at: String,
+    baseline_captured_at: String,
+    baseline_recorded: bool,
+    exclude_paths: Vec<String>,
+}
+
+/// `captureRepository`: a tracked repository's checkpoint for a run, with the baseline before it
+/// unless that is recorded. `None` when the run left the repository as it found it: a project can
+/// track dozens of repositories a turn never touches, and those cost no events or rows.
+async fn capture_repository(request: RepositoryRequest) -> Option<RepositoryCapture> {
+    let scope = Scope::from_payload(&request.scope);
+    let baseline_ordinal = request.ordinal - 1;
+    let captures_before_lock = captures_so_far(&scope.cwd);
+    let clean_head = {
+        let _lock = lock(&scope.cwd).await;
+        let clean_head = git::resolve_clean_head(&scope.cwd).await.unwrap_or(None);
+        let known = guard(&state().repositories)
+            .get(&scope.id)
+            .filter(|known| known.ordinal == baseline_ordinal)
+            .cloned();
+        let clean_at_start = known.as_ref().and_then(|known| known.clean_head.clone());
+        if clean_head.is_some() && clean_at_start == clean_head {
+            note_repository(&scope.id, request.ordinal, clean_head);
+            return None;
+        }
+        let baseline_ref = ordinal_ref(&scope.id, baseline_ordinal);
+        let baseline_exists = git::has_checkpoint_ref(&scope.cwd, &baseline_ref)
+            .await
+            .unwrap_or(false);
+        if !baseline_exists {
+            match (&known, &clean_at_start) {
+                // The turn started on a clean folder; its snapshot was left until one was needed.
+                (Some(known), Some(head)) => {
+                    let _ = git::capture_head_checkpoint(
+                        &scope.cwd,
+                        &baseline_ref,
+                        head,
+                        Some(known.seen_at),
+                    )
+                    .await;
+                }
+                // How the turn started is unknown and nothing is uncommitted: nothing to show.
+                _ if clean_head.is_some() => {
+                    note_repository(&scope.id, request.ordinal, clean_head);
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        clean_head
+    };
+    let baseline = if request.baseline_recorded {
+        None
+    } else {
+        Some(
+            materialize_baseline(
+                &scope,
+                baseline_ordinal,
+                &request.node_id,
+                &request.baseline_captured_at,
+                false,
+            )
+            .await,
+        )
+    };
+    let Captured {
+        checkpoint,
+        summary_failed,
+    } = capture(&CaptureRequest {
+        scope: &scope,
+        run_id: Some(&request.run_id),
+        node_id: &request.node_id,
+        ordinal: request.ordinal,
+        app_run_ordinal: None,
+        captured_at: &request.captured_at,
+        force_missing: false,
+        captures_before_lock: Some(captures_before_lock),
+        clean_head: clean_head.clone(),
+        exclude_paths: request.exclude_paths,
+    })
+    .await;
+    if checkpoint["status"] == "ready" {
+        note_repository(&scope.id, request.ordinal, clean_head);
+        // A pull or a commit of what was already there moves the snapshot and lists no file.
+        if !summary_failed
+            && checkpoint["files"].as_array().is_some_and(Vec::is_empty)
+            && baseline
+                .as_ref()
+                .is_none_or(|baseline| baseline["status"] == "ready")
+        {
+            return None;
+        }
+    } else {
+        guard(&state().repositories).remove(&scope.id);
+    }
+    Some(RepositoryCapture {
+        scope: request.changed.then_some(request.scope),
+        baseline,
+        checkpoint,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -516,6 +847,11 @@ struct CaptureContext {
     provider_thread: Option<Value>,
     preserved: Vec<i64>,
     side_chat: bool,
+    reach: Reach,
+    /// Every repository scope the thread has recorded so far.
+    repository_scopes: Vec<Value>,
+    /// Those whose baseline for this run is recorded.
+    repository_scopes_with_baseline: HashSet<String>,
 }
 
 fn load_capture_context(
@@ -524,15 +860,13 @@ fn load_capture_context(
     run_id: &str,
     scope_id: &str,
 ) -> rusqlite::Result<Option<CaptureContext>> {
-    let side_chat: Option<Option<i64>> = connection
-        .query_row(
-            "SELECT json_extract(payload_json, '$.lineage.sideChat')
-             FROM orchestration_v2_projection_threads WHERE thread_id = ?1 LIMIT 1",
-            [thread_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(side_chat) = side_chat else {
+    let Some(thread) = read_payload(
+        connection,
+        "orchestration_v2_projection_threads",
+        "thread_id",
+        thread_id,
+    )?
+    else {
         return Ok(None);
     };
     let run = read_payload(
@@ -582,14 +916,46 @@ fn load_capture_context(
             row.get(0)
         })?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
+    let repository_scopes = manual_scopes(connection, thread_id)?;
+    let repository_scopes_with_baseline = connection
+        .prepare(
+            "SELECT scope_id FROM orchestration_v2_projection_checkpoints
+             WHERE +thread_id = ?1 AND ordinal_within_scope = ?2
+               AND scope_id IN (SELECT scope_id FROM orchestration_v2_projection_checkpoint_scopes
+                 WHERE thread_id = ?1 AND kind = 'manual')
+               AND (status = 'ready' OR (status IN ('missing', 'error') AND run_id IS NOT NULL))",
+        )?
+        .query_map(
+            rusqlite::params![thread_id, baseline.unwrap_or_default()],
+            |row| row.get(0),
+        )?
+        .collect::<rusqlite::Result<HashSet<String>>>()?;
     Ok(Some(CaptureContext {
         run,
         root_node,
         scope,
         provider_thread,
         preserved,
-        side_chat: side_chat == Some(1),
+        side_chat: thread["lineage"]["sideChat"] == true,
+        reach: Reach::of(&thread),
+        repository_scopes,
+        repository_scopes_with_baseline,
     }))
+}
+
+fn manual_scopes(connection: &Connection, thread_id: &str) -> rusqlite::Result<Vec<Value>> {
+    let mut statement = connection.prepare(
+        "SELECT payload_json FROM orchestration_v2_projection_checkpoint_scopes
+         WHERE thread_id = ?1 AND kind = 'manual' ORDER BY scope_id ASC",
+    )?;
+    let rows = statement.query_map([thread_id], |row| row.get::<_, String>(0))?;
+    let mut scopes = Vec::new();
+    for row in rows {
+        if let Ok(scope) = parse_payload(&row?) {
+            scopes.push(scope);
+        }
+    }
+    Ok(scopes)
 }
 
 fn is_settled(status: &str) -> bool {
@@ -663,31 +1029,84 @@ pub async fn execute_capture(
     let preserved = |n: i64| context.preserved.contains(&n);
     let side_chat = context.side_chat;
 
-    let captures_before_lock = captures_so_far(&scope.cwd);
-    let thread_start = if baseline_ordinal == 0 || preserved(0) {
-        None
+    // The tracked Git folders the thread reaches now. One added since the turn began has no
+    // baseline, so its first checkpoint lists no files; one removed is simply not captured.
+    let repositories = if side_chat {
+        Vec::new()
     } else {
-        Some(materialize_baseline(&scope, 0, &node_id, &requested_at, side_chat).await)
+        repository_scopes_if_readable(&orchestrator.engine, scope_payload, &context.reach)
+            .await
+            .unwrap_or_default()
     };
-    let baseline = if preserved(baseline_ordinal) {
-        None
+    let nested = if repositories.is_empty() {
+        HashMap::new()
     } else {
-        Some(
-            materialize_baseline(&scope, baseline_ordinal, &node_id, &requested_at, side_chat)
-                .await,
-        )
+        nested_paths(std::iter::once(scope_payload).chain(&repositories))
     };
-    let checkpoint = capture(&CaptureRequest {
-        scope: &scope,
-        run_id: Some(run_id),
-        node_id: &node_id,
-        ordinal,
-        app_run_ordinal: Some(ordinal),
-        captured_at: &captured_at,
-        force_missing: side_chat,
-        captures_before_lock: Some(captures_before_lock),
-    })
-    .await;
+    let mut repository_captures = Vec::with_capacity(repositories.len());
+    for mut prepared in repositories {
+        let id = str_field(&prepared, "id").unwrap_or_default().to_owned();
+        let recorded = context
+            .repository_scopes
+            .iter()
+            .find(|recorded| str_field(recorded, "id") == Some(&id));
+        let changed = recorded.is_none_or(|recorded| {
+            recorded["cwd"] != prepared["cwd"] || recorded["label"] != prepared["label"]
+        });
+        // A recorded scope keeps the run that first used it; only a renamed folder rewrites it.
+        if let Some(recorded) = recorded {
+            for key in ["runId", "nodeId", "createdAt"] {
+                prepared[key] = recorded[key].clone();
+            }
+        }
+        repository_captures.push(capture_repository(RepositoryRequest {
+            scope: prepared,
+            changed,
+            run_id: run_id.to_owned(),
+            node_id: node_id.clone(),
+            ordinal,
+            captured_at: captured_at.clone(),
+            baseline_captured_at: requested_at.clone(),
+            baseline_recorded: context.repository_scopes_with_baseline.contains(&id),
+            exclude_paths: nested.get(&id).cloned().unwrap_or_default(),
+        }));
+    }
+    let root = async {
+        let captures_before_lock = captures_so_far(&scope.cwd);
+        let thread_start = if baseline_ordinal == 0 || preserved(0) {
+            None
+        } else {
+            Some(materialize_baseline(&scope, 0, &node_id, &requested_at, side_chat).await)
+        };
+        let baseline = if preserved(baseline_ordinal) {
+            None
+        } else {
+            Some(
+                materialize_baseline(&scope, baseline_ordinal, &node_id, &requested_at, side_chat)
+                    .await,
+            )
+        };
+        let captured = capture(&CaptureRequest {
+            scope: &scope,
+            run_id: Some(run_id),
+            node_id: &node_id,
+            ordinal,
+            app_run_ordinal: Some(ordinal),
+            captured_at: &captured_at,
+            force_missing: side_chat,
+            captures_before_lock: Some(captures_before_lock),
+            clean_head: None,
+            exclude_paths: nested.get(&scope.id).cloned().unwrap_or_default(),
+        })
+        .await;
+        (thread_start, baseline, captured.checkpoint)
+    };
+    let ((thread_start, baseline, checkpoint), repository_captures) = tokio::join!(
+        root,
+        futures_util::stream::iter(repository_captures)
+            .buffered(REPOSITORY_CONCURRENCY)
+            .collect::<Vec<_>>()
+    );
 
     let driver = str_field(provider_thread, "driver")
         .unwrap_or_default()
@@ -772,6 +1191,23 @@ pub async fn execute_capture(
                 let at = captured_at.as_str();
                 let tag = |event: Event| event.node(Some(&node_id)).instance(instance.as_deref());
                 let mut events = Vec::new();
+                // The thread's own records come last: a client that takes the latest ordinal-0
+                // baseline gets the thread's.
+                for repository in repository_captures.iter().flatten() {
+                    if let Some(scope) = &repository.scope {
+                        events.push(
+                            tag(Event::new(&owned_thread, "checkpoint-scope.created", at, scope.clone()))
+                                .run(Some(&owned_run)),
+                        );
+                    }
+                    for checkpoint in repository.baseline.iter().chain([&repository.checkpoint]) {
+                        events.push(
+                            tag(Event::new(&owned_thread, "checkpoint.captured", at, checkpoint.clone()))
+                                .run(str_field(checkpoint, "runId"))
+                                .driver(Some(&driver)),
+                        );
+                    }
+                }
                 for baseline in [thread_start.as_ref(), baseline.as_ref()].into_iter().flatten() {
                     events.push(
                         tag(Event::new(&owned_thread, "checkpoint.captured", at, baseline.clone()))
@@ -996,13 +1432,32 @@ pub async fn capture_run_baseline(engine: &super::engine::Engine, run_id: &str) 
             };
             let ordinal = run["ordinal"].as_i64().unwrap_or(1);
             let source = baseline_source_ordinal(connection, &thread_id, ordinal)?;
-            Ok(Some((Scope::from_payload(&scope), ordinal, source)))
+            let reach = thread.as_ref().map(Reach::of);
+            Ok(reach.map(|reach| (scope, reach, ordinal, source)))
         })
         .await;
-    let Ok(Some((scope, ordinal, source))) = loaded else {
+    let Ok(Some((root_scope, reach, ordinal, source))) = loaded else {
         return;
     };
-    if let Err(cause) = capture_baseline(&scope, (ordinal - 1).max(0), source).await {
+    let scope = Scope::from_payload(&root_scope);
+    let baseline = (ordinal - 1).max(0);
+    let repositories = repository_scopes_if_readable(engine, &root_scope, &reach)
+        .await
+        .unwrap_or_default();
+    let captured = if repositories.is_empty() {
+        capture_baseline(&scope, baseline, source, Vec::new()).await
+    } else {
+        let nested = nested_paths(std::iter::once(&root_scope).chain(&repositories));
+        let scopes: Vec<Scope> = repositories.iter().map(Scope::from_payload).collect();
+        let excluded = nested.get(&scope.id).cloned().unwrap_or_default();
+        // Side by side, so the repositories add no wait of their own.
+        let (captured, ()) = tokio::join!(
+            capture_baseline(&scope, baseline, source, excluded),
+            capture_repository_baselines(&scopes, baseline, &nested),
+        );
+        captured
+    };
+    if let Err(cause) = captured {
         eprintln!(
             "orchestration V2 checkpoint baseline capture failed; starting provider without a \
              baseline (run {run_id}): {cause}"
@@ -1043,7 +1498,10 @@ impl std::fmt::Display for RestoreError {
 /// `CheckpointService.restore`: every snapshot is checked before a folder changes, and each
 /// folder is snapshotted first (`pre-rewind`), so a restore that fails puts back the ones already
 /// restored.
-pub async fn restore(targets: &[RestoreTarget]) -> Result<(), RestoreError> {
+///
+/// `scopes` are every folder of the thread with checkpoints of its own: restoring one leaves the
+/// others' alone.
+pub async fn restore(targets: &[RestoreTarget], scopes: &[Value]) -> Result<(), RestoreError> {
     let failed = |target: &RestoreTarget, cause: Option<VcsError>, detail: String| RestoreError {
         scope_id: target.scope.id.clone(),
         checkpoint_id: ids::checkpoint(&target.scope.id, target.ordinal),
@@ -1077,7 +1535,10 @@ pub async fn restore(targets: &[RestoreTarget]) -> Result<(), RestoreError> {
             Err(error) => return Err(from_git(target, error)),
         }
     }
-    let mut snapshots: Vec<(String, String)> = Vec::new();
+    let nested = nested_paths(scopes.iter());
+    let mut snapshots: Vec<(&RestoreTarget, String)> = Vec::new();
+    let excluded =
+        |target: &RestoreTarget| nested.get(&target.scope.id).cloned().unwrap_or_default();
     let mut outcome = Ok(());
     for target in targets {
         let _lock = lock(&target.scope.cwd).await;
@@ -1090,12 +1551,20 @@ pub async fn restore(targets: &[RestoreTarget]) -> Result<(), RestoreError> {
                     cwd: target.scope.cwd.clone(),
                     checkpoint_ref: pre_rewind.clone(),
                     previous_ref: None,
-                    exclude_paths: Vec::new(),
+                    exclude_paths: excluded(target),
                 })
                 .await?;
             }
-            snapshots.push((target.scope.cwd.clone(), pre_rewind.clone()));
-            git::restore_checkpoint(&target.scope.cwd, &target.checkpoint_ref, false, &[]).await
+            snapshots.push((target, pre_rewind.clone()));
+            // What this process knew of the folder no longer holds.
+            guard(&state().repositories).remove(&target.scope.id);
+            git::restore_checkpoint(
+                &target.scope.cwd,
+                &target.checkpoint_ref,
+                false,
+                &excluded(target),
+            )
+            .await
         };
         match step.await {
             Ok(true) => {}
@@ -1115,19 +1584,21 @@ pub async fn restore(targets: &[RestoreTarget]) -> Result<(), RestoreError> {
     }
     let mut unrecovered = HashSet::new();
     if outcome.is_err() {
-        for (cwd, snapshot) in snapshots.iter().rev() {
+        for (target, snapshot) in snapshots.iter().rev() {
+            let cwd = &target.scope.cwd;
             let _lock = lock(cwd).await;
-            let restored = git::restore_checkpoint(cwd, snapshot, false, &[]).await;
+            let restored = git::restore_checkpoint(cwd, snapshot, false, &excluded(target)).await;
             if !matches!(restored, Ok(true)) {
                 unrecovered.insert(snapshot.clone());
                 eprintln!("A failed rewind left a folder partly restored ({cwd}, {snapshot})");
             }
         }
     }
-    for (cwd, snapshot) in &snapshots {
+    for (target, snapshot) in &snapshots {
         if unrecovered.contains(snapshot) {
             continue;
         }
+        let cwd = &target.scope.cwd;
         let _lock = lock(cwd).await;
         let _ = git::delete_checkpoint_refs(cwd, std::slice::from_ref(snapshot)).await;
     }
@@ -1247,6 +1718,45 @@ pub async fn delete_stale_refs(cwd: &str, refs: &[String]) -> Result<(), String>
     git::delete_checkpoint_refs(cwd, refs)
         .await
         .map_err(|error| error.to_string())
+}
+
+/// `discardRepositorySnapshots`: drops the snapshots the thread's repositories took at these run
+/// ordinals. A rollback reuses the ordinals, and one left behind would pass for a later turn's
+/// baseline. Most have no checkpoint record, so they are found by ordinal.
+pub async fn discard_repository_snapshots(
+    engine: &super::engine::Engine,
+    root_scope: &Value,
+    reach: &Reach,
+    ordinals: &[i64],
+) {
+    if ordinals.is_empty() {
+        return;
+    }
+    let repositories = repository_scopes_if_readable(engine, root_scope, reach)
+        .await
+        .unwrap_or_default();
+    let mut deletions = Vec::with_capacity(repositories.len());
+    for scope in &repositories {
+        let scope = Scope::from_payload(scope);
+        let refs: Vec<String> = ordinals
+            .iter()
+            .map(|ordinal| ordinal_ref(&scope.id, *ordinal))
+            .collect();
+        deletions.push(async move {
+            let _lock = lock(&scope.cwd).await;
+            guard(&state().repositories).remove(&scope.id);
+            if let Err(cause) = git::delete_checkpoint_refs(&scope.cwd, &refs).await {
+                eprintln!(
+                    "orchestration V2 stale repository snapshots kept (scope {}): {cause}",
+                    scope.id
+                );
+            }
+        });
+    }
+    futures_util::stream::iter(deletions)
+        .buffer_unordered(REPOSITORY_CONCURRENCY)
+        .collect::<Vec<()>>()
+        .await;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1383,6 +1893,143 @@ async fn patch_between(base: &git::DiffInput, max_bytes: usize) -> Result<String
     Ok(diff)
 }
 
+/// `repositoryDiffRange`: a repository's checkpoints for a turn range. Only turns that changed it are
+/// recorded, each with the baseline before it, so the range runs from its first record to its last
+/// turn checkpoint inside the range.
+fn repository_range<'a>(
+    checkpoints: &'a [Value],
+    scope_id: &str,
+    from: i64,
+    to: i64,
+) -> Option<(&'a str, &'a str)> {
+    let ordinal = |checkpoint: &Value| checkpoint["ordinalWithinScope"].as_i64().unwrap_or(0);
+    let mut ready: Vec<&Value> = checkpoints
+        .iter()
+        .filter(|checkpoint| {
+            str_field(checkpoint, "scopeId") == Some(scope_id)
+                && checkpoint["status"] == "ready"
+                && (from..=to).contains(&ordinal(checkpoint))
+        })
+        .collect();
+    ready.sort_by_key(|checkpoint| ordinal(checkpoint));
+    let first = ready.first()?;
+    let last = ready
+        .iter()
+        .rfind(|checkpoint| !checkpoint["runId"].is_null())?;
+    (first["id"] != last["id"])
+        .then(|| Some((str_field(first, "ref")?, str_field(last, "ref")?)))
+        .flatten()
+}
+
+/// The nested folders a diff up to turn `to` leaves out; `None` for a thread without repositories.
+fn diff_exclusions(
+    context: &DiffContext,
+    to_scope: &Value,
+    to: i64,
+) -> Option<HashMap<String, Vec<String>>> {
+    let repositories: Vec<&Value> = context
+        .scopes
+        .iter()
+        .filter(|scope| scope["repositoryPath"].is_string())
+        .collect();
+    if repositories.is_empty() {
+        return None;
+    }
+    // A folder that became a repository after the range still belongs to the thread's patch.
+    let recorded = repositories.into_iter().filter(|scope| {
+        context.checkpoints.iter().any(|checkpoint| {
+            checkpoint["scopeId"] == scope["id"]
+                && !checkpoint["runId"].is_null()
+                && checkpoint["ordinalWithinScope"]
+                    .as_i64()
+                    .is_some_and(|ordinal| ordinal <= to)
+        })
+    });
+    Some(nested_paths(std::iter::once(to_scope).chain(recorded)))
+}
+
+async fn changed_comparison(
+    scope: Value,
+    comparison: git::DiffInput,
+) -> Option<(Value, git::DiffInput)> {
+    let numstat = git::diff_checkpoints(&git::DiffInput {
+        numstat: true,
+        ..comparison.clone()
+    })
+    .await;
+    match numstat {
+        Ok(numstat) => (!numstat.text.is_empty()).then_some((scope, comparison)),
+        Err(cause) => {
+            eprintln!(
+                "checkpoint repository diff unavailable ({}): {cause}",
+                comparison.cwd
+            );
+            None
+        }
+    }
+}
+
+/// `repositoryDiffs`: most tracked repositories are untouched in a turn, so a numstat finds the few
+/// that changed before any patch is built. Those patches share what the thread's own patch left.
+async fn repository_diffs(
+    context: &DiffContext,
+    thread_cwd: &str,
+    range: (i64, i64),
+    ignore_whitespace: bool,
+    nested: &HashMap<String, Vec<String>>,
+    max_bytes: usize,
+) -> Vec<Value> {
+    let mut comparisons = Vec::new();
+    for scope in context
+        .scopes
+        .iter()
+        .filter(|s| s["repositoryPath"].is_string())
+    {
+        let id = str_field(scope, "id").unwrap_or_default();
+        let Some((from, to)) = repository_range(&context.checkpoints, id, range.0, range.1) else {
+            continue;
+        };
+        let comparison = git::DiffInput {
+            cwd: str_field(scope, "cwd").unwrap_or_default().to_owned(),
+            from_ref: from.to_owned(),
+            to_ref: to.to_owned(),
+            ignore_whitespace,
+            exclude_paths: nested.get(id).cloned().unwrap_or_default(),
+            ..git::DiffInput::default()
+        };
+        comparisons.push(changed_comparison(scope.clone(), comparison));
+    }
+    let changed: Vec<_> = futures_util::stream::iter(comparisons)
+        .buffered(REPOSITORY_CONCURRENCY)
+        .collect()
+        .await;
+    let mut remaining = max_bytes;
+    let mut repositories = Vec::new();
+    for (scope, comparison) in changed.into_iter().flatten() {
+        let diff = match patch_between(&comparison, remaining).await {
+            Ok(diff) if diff.is_empty() => continue,
+            Ok(diff) => diff,
+            Err(cause) => {
+                eprintln!(
+                    "checkpoint repository diff unavailable ({}): {cause}",
+                    comparison.cwd
+                );
+                continue;
+            }
+        };
+        remaining = remaining.saturating_sub(diff.len());
+        let name = str_field(&scope, "label")
+            .map_or_else(|| paths::basename(&comparison.cwd), str::to_owned);
+        repositories.push(json!({
+            "name": name,
+            "repositoryPath": scope["repositoryPath"],
+            "relativePath": paths::relative(thread_cwd, &comparison.cwd),
+            "diff": diff,
+        }));
+    }
+    repositories
+}
+
 fn turn_diff_result(thread_id: &str, from: i64, to: i64, diff: &str) -> Value {
     json!({
         "threadId": thread_id,
@@ -1512,8 +2159,24 @@ pub async fn get_turn_diff(
             json!({"threadId": thread_id}),
         ));
     };
+    let nested = diff_exclusions(&context, to_scope, to);
+    let thread_cwd = str_field(to_scope, "cwd").unwrap_or_default();
     if str_field(to_checkpoint, "status") == Some("missing") {
-        return Ok(turn_diff_result(thread_id, from, to, ""));
+        let mut result = turn_diff_result(thread_id, from, to, "");
+        if let Some(nested) = &nested {
+            result["repositories"] = Value::Array(
+                repository_diffs(
+                    &context,
+                    thread_cwd,
+                    (from, to),
+                    ignore_whitespace,
+                    nested,
+                    git::DIFF_MAX_OUTPUT_BYTES,
+                )
+                .await,
+            );
+        }
+        return Ok(result);
     }
     let to_ordinal = to_checkpoint["ordinalWithinScope"].as_i64().unwrap_or(0);
     let parent = (from == to - 1)
@@ -1550,12 +2213,16 @@ pub async fn get_turn_diff(
         return Err(ref_unavailable(from, "from"));
     };
     let base = git::DiffInput {
-        cwd: str_field(to_scope, "cwd").unwrap_or_default().to_owned(),
+        cwd: thread_cwd.to_owned(),
         from_ref,
         to_ref: str_field(to_checkpoint, "ref")
             .unwrap_or_default()
             .to_owned(),
         ignore_whitespace,
+        exclude_paths: nested
+            .as_ref()
+            .and_then(|nested| nested.get(to_scope_id).cloned())
+            .unwrap_or_default(),
         ..git::DiffInput::default()
     };
     let diff = patch_between(&base, git::DIFF_MAX_OUTPUT_BYTES)
@@ -1571,7 +2238,22 @@ pub async fn get_turn_diff(
                 }
             },
         })?;
-    Ok(turn_diff_result(thread_id, from, to, &diff))
+    let mut result = turn_diff_result(thread_id, from, to, &diff);
+    if let Some(nested) = &nested {
+        let left = git::DIFF_MAX_OUTPUT_BYTES.saturating_sub(diff.len());
+        result["repositories"] = Value::Array(
+            repository_diffs(
+                &context,
+                thread_cwd,
+                (from, to),
+                ignore_whitespace,
+                nested,
+                left,
+            )
+            .await,
+        );
+    }
+    Ok(result)
 }
 
 impl DiffError {

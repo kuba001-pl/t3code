@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use tokio::sync::{Notify, broadcast};
 
+use super::shell_changes::ChangeLog;
 use super::sink::{self, CommandMeta, Effect, Event, Outcome, SinkError, Stored};
 use crate::config::ServerConfig;
 use crate::persistence::Db;
@@ -105,6 +106,8 @@ pub struct Engine {
     /// Commits publish in commit order; clients drop sequences that arrive out of order.
     lane: tokio::sync::Mutex<()>,
     hub: broadcast::Sender<Arc<Published>>,
+    /// Recorded before publishing, so no cursor a subscriber reaches is past its head.
+    pub changes: Mutex<ChangeLog>,
     thread_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub work: Notify,
     /// Set when the server begins to stop: the effect worker claims nothing more, so effects
@@ -119,6 +122,7 @@ impl Engine {
             config,
             lane: tokio::sync::Mutex::new(()),
             hub: broadcast::channel(4096).0,
+            changes: Mutex::default(),
             thread_locks: Mutex::default(),
             work: Notify::new(),
             stopping: std::sync::atomic::AtomicBool::new(false),
@@ -287,10 +291,16 @@ impl Engine {
     /// batches' sequences keep rising for streams that follow every thread.
     fn publish(&self, stored: Vec<Stored>) {
         for (thread_id, events) in thread_batches(stored) {
-            let _ = self
-                .hub
-                .send(Arc::new(Published::Thread { thread_id, events }));
+            self.announce(Published::Thread { thread_id, events });
         }
+    }
+
+    fn announce(&self, message: Published) {
+        self.changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(&message);
+        let _ = self.hub.send(Arc::new(message));
     }
 
     /// Runs a write that publishes itself (project commits).
@@ -304,7 +314,7 @@ impl Engine {
             .await
             .expect("database task panicked")?;
         if let Some(published) = published {
-            let _ = self.hub.send(Arc::new(published));
+            self.announce(published);
         }
         Ok(value)
     }

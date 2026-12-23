@@ -2,13 +2,15 @@
 //! `runOnWorktreeCreate` in its `setup-<id>` terminal, the one marked `runOnSettle` in a terminal
 //! of its own. An observed command is wrapped so the shell prints a sentinel with its exit code.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 
+use super::engine::Engine;
+use crate::workspace::task_folders::{Asker, ProjectCommands};
 use crate::workspace::worktree_setup::Setup;
 
 const SENTINEL_PREFIX: &str = "__T3_SETUP_DONE__";
@@ -381,6 +383,26 @@ impl Output {
     }
 }
 
+/// Whether the script may still run for whoever asked, read again when its command's turn comes:
+/// a startup prompt can hold the shell for long (`canWriteCommand`).
+pub struct Gate {
+    pub engine: Arc<Engine>,
+    pub asker: Asker,
+}
+
+impl Gate {
+    async fn is_open(&self) -> bool {
+        self.asker.now(&self.engine).await == ProjectCommands::Permitted
+    }
+}
+
+enum Ended {
+    /// With the exit code, if the script reported one.
+    Exited(Option<i64>),
+    /// The command was not typed, since its [`Gate`] closed.
+    Skipped,
+}
+
 /// A started script: its terminal and, when observed, how it ends.
 pub struct Started {
     pub name: String,
@@ -388,7 +410,7 @@ pub struct Started {
     pub terminal_id: String,
     pub run_async: bool,
     written: Option<oneshot::Receiver<bool>>,
-    completion: Option<tokio::task::JoinHandle<Option<i64>>>,
+    completion: Option<tokio::task::JoinHandle<Ended>>,
 }
 
 impl Started {
@@ -405,16 +427,27 @@ impl Started {
 
     /// How an observed script ends: its exit code, `Some(None)` without one, `None` unobserved.
     pub async fn exit_code(&mut self) -> Option<Option<i64>> {
-        let completion = self.completion.take()?;
-        Some(completion.await.ok().flatten())
+        match self.completion.take()?.await {
+            Ok(Ended::Exited(code)) => Some(code),
+            Ok(Ended::Skipped) | Err(_) => Some(None),
+        }
     }
 
     /// `awaitCompletion`: records the exit on the setup stage; a synchronous script that fails
     /// fails the preparation.
     pub async fn await_completion(&mut self, setup: Option<&Setup>) -> Result<(), String> {
-        let Some(exit) = self.exit_code().await else {
+        let ended = match self.completion.take() {
+            Some(completion) => completion.await.unwrap_or(Ended::Exited(None)),
+            None => {
+                if let Some(setup) = setup {
+                    setup.stage_status("setup-script", "done", None);
+                }
+                return Ok(());
+            }
+        };
+        let Ended::Exited(exit) = ended else {
             if let Some(setup) = setup {
-                setup.stage_status("setup-script", "done", None);
+                setup.stage_status("setup-script", "skipped", None);
             }
             return Ok(());
         };
@@ -458,6 +491,7 @@ pub async fn start(
     worktree_path: &str,
     script: &Value,
     observe: Option<mpsc::UnboundedSender<String>>,
+    gate: Option<Gate>,
 ) -> Result<Started, String> {
     let terminal_id = format!("setup-{}", script["id"].as_str().unwrap_or_default());
     // A surviving setup shell may still hold a deleted worktree directory.
@@ -474,6 +508,7 @@ pub async fn start(
         script,
         terminal_id,
         Mode::Setup(observe),
+        gate,
     )
     .await
 }
@@ -495,7 +530,7 @@ pub async fn start_settle(
         project_root,
         path: worktree_path,
     };
-    run(thread_id, worktree, script, terminal_id, Mode::Settle).await
+    run(thread_id, worktree, script, terminal_id, Mode::Settle, None).await
 }
 
 async fn run(
@@ -504,6 +539,7 @@ async fn run(
     script: &Value,
     terminal_id: String,
     mode: Mode,
+    gate: Option<Gate>,
 ) -> Result<Started, String> {
     let manager = crate::terminal::manager::get();
     let input = json!({
@@ -568,7 +604,13 @@ async fn run(
         // PowerShell and cmd have no line-editor signal.
         let ready = match completion_shell {
             None | Some(CompletionShell::PowerShell) => true,
-            Some(_) => output.shell_ready(&mut events).await?,
+            Some(_) => match output.shell_ready(&mut events).await {
+                Some(ready) => ready,
+                None => return Ended::Exited(None),
+            },
+        };
+        let Some((_, pid)) = shell else {
+            return Ended::Exited(None);
         };
         let data = if ready && completion_shell == Some(CompletionShell::Posix) {
             format!("\x1b[200~ {}\x1b[201~\r", command_line.replace('\r', "\n"))
@@ -577,17 +619,22 @@ async fn run(
         };
         let mut write = json!({"threadId": thread, "terminalId": terminal, "data": data});
         // A shell that exited before this write would otherwise drop it without an error.
-        write["expectedPid"] = json!(shell?.1);
+        write["expectedPid"] = json!(pid);
+        if let Some(gate) = &gate
+            && !gate.is_open().await
+        {
+            return Ended::Skipped;
+        }
         if let Err(error) = manager.write(&write) {
             eprintln!(
                 "project script command was not written: {thread} {terminal}: {}",
                 error.to_wire()
             );
-            return None;
+            return Ended::Exited(None);
         }
         let _ = report_written.send(true);
         if !observed {
-            return None;
+            return Ended::Exited(None);
         }
         output.follow(&mut events, |o| o.ended.is_some()).await;
         let prompt = output.follow(&mut events, |o| o.prompt_returned);
@@ -604,7 +651,7 @@ async fn run(
                 manager.close_idle(&thread, Some(&terminal)).await;
             }
         }
-        exit
+        Ended::Exited(exit)
     });
     Ok(Started {
         name: script["name"].as_str().unwrap_or_default().to_owned(),

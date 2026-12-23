@@ -560,6 +560,29 @@ fn file_response(asset: Resolved, request: &Request) -> std::io::Result<Response
     Ok(build(status, &headers, file_stream(file, offset, length)))
 }
 
+/// `HttpServerResponse.file` with the headers of an asset to save.
+pub(crate) async fn file_download(path: &std::path::Path, name: &str) -> std::io::Result<Response> {
+    let file = tokio::fs::File::open(path).await?.into_std().await;
+    let info = file.metadata()?;
+    let mut headers = asset_headers(&path.to_string_lossy(), true, Some(name), None);
+    let mtime_ms = info.mtime() * 1000 + info.mtime_nsec() / 1_000_000;
+    set(&mut headers, "last-modified", http_date(info.mtime()));
+    // Effect's own tag for a file is a strong one, unlike the assets'.
+    let etag = weak_file_etag(info.size(), mtime_ms);
+    set(
+        &mut headers,
+        "etag",
+        etag.trim_start_matches("W/").to_owned(),
+    );
+    set(&mut headers, "content-length", info.size().to_string());
+    let body = if info.size() == 0 {
+        Body::empty()
+    } else {
+        file_stream(file, 0, info.size())
+    };
+    Ok(build(200, &headers, body))
+}
+
 fn bytes_response(bytes: Vec<u8>, mime_type: String, request: &Request) -> Response {
     let etag = format!("W/\"b-{}\"", &sha256_hex(&bytes)[..32]);
     let mut headers = vec![

@@ -7,6 +7,7 @@
 //! interrupt) and ACP providers.
 
 pub mod auth;
+pub mod browser;
 pub mod config;
 pub mod device;
 mod dpop;
@@ -15,6 +16,7 @@ pub mod feedback;
 pub mod forge;
 pub mod guest;
 pub mod host;
+mod html_render;
 pub mod http;
 pub mod http_compression;
 pub mod mcp;

@@ -1,9 +1,11 @@
-//! Browser tabs in the clients (`preview.*`, `subscribePreviewEvents`). Tabs the server itself
-//! drives (`ServerBrowser.ts`) are not ported: `serverBrowser` stays off.
+//! Browser tabs of threads (`preview.*`, `subscribePreviewEvents`), in the clients or in the
+//! browser this server runs.
 
 mod decode;
 mod profiles;
 mod sessions;
+
+pub(crate) use sessions::in_schema_order;
 mod url;
 
 use serde_json::Value;
@@ -13,8 +15,10 @@ use crate::auth::Session;
 use crate::rpc::Reply;
 use crate::workspace::wire::{die, fail, require, success};
 
-pub use profiles::Profiles;
-pub use sessions::Previews;
+pub use decode::viewport;
+pub use profiles::{Profiles, folder_name as profile_folder};
+pub use sessions::{PreviewError, Previews, base36};
+pub use url::normalize;
 
 const READ: &str = "orchestration:read";
 const OPERATE: &str = "preview:operate";
@@ -53,7 +57,7 @@ async fn handle(
     payload: &Value,
 ) -> Result<Reply, String> {
     let previews = &state.host.previews;
-    let answer = |result: Result<Value, sessions::PreviewError>| match result {
+    let answer = |result: Result<Value, PreviewError>| match result {
         Ok(value) => success(value),
         Err(error) => fail(error.to_wire()),
     };
@@ -63,15 +67,17 @@ async fn handle(
         "preview.adjust" => answer(previews.adjust(&decode::adjust(payload)?)),
         "preview.reportStatus" => answer(
             previews
-                .report_status(&decode::report_status(payload)?)
+                .report_status(&decode::report_status(payload)?, false)
                 .map(|()| Value::Null),
         ),
         "preview.close" => {
             let input = decode::close(payload)?;
-            previews.close(
-                input["threadId"].as_str().unwrap_or_default(),
-                input["tabId"].as_str(),
-            );
+            let thread_id = input["threadId"].as_str().unwrap_or_default();
+            state
+                .host
+                .browser
+                .close_tabs(thread_id, input["tabId"].as_str())
+                .await;
             success(Value::Null)
         }
         "preview.list" => {
@@ -81,9 +87,18 @@ async fn handle(
         "preview.clearProfile" => {
             let input = decode::clear_profile(payload)?;
             let profile_id = input["profileId"].as_str().unwrap_or_default();
-            match state.host.browser_profiles.clear(profile_id).await {
+            match state.host.browser.contexts.clear_profile(profile_id).await {
                 Ok(()) => success(Value::Null),
-                Err(error) => fail(error),
+                Err(error) => {
+                    let folder = state.host.browser.contexts.folder(profile_id);
+                    let cause =
+                        crate::workspace::wire::io_defect(&error, "rm", &folder.to_string_lossy());
+                    fail(serde_json::json!({
+                        "_tag": "PreviewClearProfileError",
+                        "profileId": profile_id,
+                        "cause": cause,
+                    }))
+                }
             }
         }
         "preview.reportProfiles" => {

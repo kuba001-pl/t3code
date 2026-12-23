@@ -6,6 +6,7 @@
 
 pub(crate) mod coalesce;
 pub(crate) mod compact;
+pub(crate) mod folding;
 pub mod http;
 pub(crate) mod paging;
 mod uploads;
@@ -22,7 +23,7 @@ use crate::host::assets::signer::{self, BASE64URL};
 use crate::orchestration::engine::CommitError;
 use crate::orchestration::guest_share::{self, BUSY, FILES_BUSY, INACTIVE, USED};
 use crate::orchestration::str_field;
-use crate::orchestration::thread::ThreadReadError;
+use crate::orchestration::thread::{Bodies, Sketch, ThreadReadError, read_thread_sketch};
 
 pub use uploads::Upload;
 pub(crate) use uploads::{destination_host_path, image_sources};
@@ -560,36 +561,53 @@ pub async fn item(state: &SharedState, session: &str, item_id: &str) -> Result<V
     Ok(json!({"item": item}))
 }
 
-/// An older page of a thread, from the cursor its snapshot or last page gave.
+/// An older page of a thread, from the cursor its snapshot or last page gave. `None` when the
+/// request opens a fold the cursor does not belong to.
 pub(crate) async fn read_history_page(
     state: &SharedState,
     thread_id: &str,
-    cursor: &paging::Cursor,
-    request: &paging::PageRequest,
-) -> Result<Value, ThreadReadError> {
+    cursor: paging::Cursor,
+    request: paging::PageRequest,
+) -> Result<Option<Value>, ThreadReadError> {
     let read_id = thread_id.to_owned();
-    let snapshot = state
+    state
         .read(move |connection| {
-            Ok(crate::orchestration::thread::read_thread_snapshot(
-                connection, &read_id,
-            ))
+            let sketch = Sketch {
+                window: None,
+                fold: request.fold_read(),
+            };
+            let snapshot = match read_thread_sketch(connection, &read_id, sketch) {
+                Ok(snapshot) => snapshot,
+                Err(error) => return Ok(Err(error)),
+            };
+            let facts = if request.needs_facts() {
+                folding::FoldFacts::of_timeline(connection, &snapshot.projection, snapshot.floor)?
+            } else {
+                folding::FoldFacts::default()
+            };
+            let rows = |key: &str| {
+                snapshot.projection[key]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice)
+            };
+            let bodies = Bodies::new(connection);
+            let timeline = paging::Timeline {
+                thread_id: &read_id,
+                sequence: snapshot.snapshot_sequence,
+                rows: rows("visibleTurnItems"),
+                items: rows("turnItems"),
+                subagents: rows("subagents"),
+                messages: rows("messages"),
+                facts: &facts,
+                bodies: &bodies,
+            };
+            let page = paging::history_page(timeline, &cursor, &request);
+            bodies.finish()?;
+            Ok(Ok(page))
         })
         .await
         .map_err(ThreadReadError::from)
-        .and_then(|inner| inner)?;
-    let rows = |key: &str| {
-        snapshot.projection[key]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice)
-    };
-    let timeline = paging::Timeline {
-        thread_id,
-        sequence: snapshot.snapshot_sequence,
-        rows: rows("visibleTurnItems"),
-        items: rows("turnItems"),
-        subagents: rows("subagents"),
-    };
-    Ok(paging::history_page(timeline, cursor, request))
+        .and_then(|inner| inner)
 }
 
 /// `None` when the page cannot be read or the cursor means nothing.
@@ -599,9 +617,10 @@ pub(crate) async fn history_page(
     cursor: &str,
 ) -> Option<Value> {
     let cursor = paging::decode_cursor(cursor)?;
-    read_history_page(state, thread_id, &cursor, &paging::PageRequest::default())
+    read_history_page(state, thread_id, cursor, paging::PageRequest::default())
         .await
         .ok()
+        .flatten()
 }
 
 /// `history`: older turns of the shared thread, as the owner's client pages them from the
