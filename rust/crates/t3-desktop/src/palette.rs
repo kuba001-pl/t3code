@@ -5,6 +5,8 @@
 
 mod search;
 
+use std::collections::HashMap;
+
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -27,7 +29,7 @@ use crate::session::machine::Machine;
 use crate::session::{OpenProjectSettings, OpenUsage, Page, Selection, Session};
 use crate::settings::ThemeCard;
 use crate::theme::{Appearance, AppearanceMode, RADIUS, RADIUS_2XL, Theme};
-use crate::thread_menu::ThreadAct;
+use crate::thread_menu::{self, ThreadAct};
 use crate::ui::{Tipped as _, icon, provider_icon, theme};
 use search::Query;
 
@@ -1484,7 +1486,6 @@ impl Palette {
         let shortcut = |command: &str, default: &'static str| {
             crate::keybindings::shortcut(command, default, cx)
         };
-        let busy = crate::thread_menu::busy(thread);
         let mut items = Vec::new();
         if let Some(target) = &self.copy {
             items.push(Item {
@@ -1568,181 +1569,7 @@ impl Palette {
                 ThreadAct::RestartSession,
             )
         });
-        if let Some(branch) = thread.branch.clone() {
-            items.push(item(
-                "new-thread-on-branch",
-                "message-square-plus",
-                format!("New thread on {branch}"),
-                ThreadAct::NewOnBranch,
-            ));
-        }
-        let pinned = crate::thread_list::is_pinned(thread);
-        items.push(Item {
-            shortcut: shortcut("thread.pin", "mod+shift+p"),
-            ..if pinned {
-                item(
-                    "unpin",
-                    "pin-off",
-                    "Unpin thread".into(),
-                    ThreadAct::Pin(false),
-                )
-            } else {
-                item("pin", "pin", "Pin thread".into(), ThreadAct::Pin(true))
-            }
-        });
-        items.push(Item {
-            shortcut: shortcut("thread.settle", "mod+shift+s"),
-            ..if crate::thread_list::is_settled(thread) {
-                item(
-                    "unsettle",
-                    "circle-check",
-                    "Un-settle thread".into(),
-                    ThreadAct::Unsettle,
-                )
-            } else {
-                item(
-                    "settle",
-                    "circle-check",
-                    "Settle thread".into(),
-                    ThreadAct::Settle,
-                )
-            }
-        });
-        if crate::snooze::effective(thread, crate::time::now_ms()) {
-            items.push(item(
-                "unsnooze",
-                "clock",
-                "Wake thread".into(),
-                ThreadAct::Wake,
-            ));
-        } else {
-            items.push(Item {
-                key: "thread-action:snooze".into(),
-                submenu: true,
-                disabled: !crate::snooze::can_snooze(thread),
-                pin: None,
-                act: Act::Open(View::Snooze),
-                ..item("snooze", "clock", "Snooze".into(), ThreadAct::Wake)
-            });
-        }
-        if session.machine(thread.server).thread_groups() {
-            items.push(if joinable_groups(session, thread).is_empty() {
-                Item {
-                    title: format!("{}…", group_label(thread)).into(),
-                    ..item(
-                        "group",
-                        "list-tree",
-                        group_label(thread).into(),
-                        ThreadAct::Group,
-                    )
-                }
-            } else {
-                Item {
-                    submenu: true,
-                    act: Act::Open(View::Group),
-                    ..item(
-                        "groups",
-                        "list-tree",
-                        group_label(thread).into(),
-                        ThreadAct::Group,
-                    )
-                }
-            });
-            if crate::thread_list::group(thread).is_some() {
-                items.push(item(
-                    "ungroup",
-                    "ungroup",
-                    "Remove from group".into(),
-                    ThreadAct::Ungroup,
-                ));
-            }
-        }
-        let regenerating = thread
-            .extra
-            .get("titleRegeneration")
-            .is_some_and(|state| !state.is_null());
-        items.push(Item {
-            shortcut: shortcut("thread.regenerateTitle", ""),
-            disabled: regenerating,
-            ..item(
-                "regenerate-title",
-                "refresh-cw",
-                if regenerating {
-                    "Regenerating…".into()
-                } else {
-                    "Regenerate title".into()
-                },
-                ThreadAct::RegenerateTitle,
-            )
-        });
-        if thread.status == ThreadStatus::Completed {
-            items.push(item(
-                "mark-unread",
-                "mail-open",
-                "Mark unread".into(),
-                ThreadAct::MarkUnread,
-            ));
-        }
-        for (offered, key, icon_name, title, act) in [
-            (
-                crate::thread_move::can_move(session, thread),
-                "move-workspace",
-                "folder",
-                "Move to project…",
-                ThreadAct::MoveToProject,
-            ),
-            (
-                crate::thread_move::can_continue_elsewhere(session, thread),
-                "continue-elsewhere",
-                "monitor-up",
-                "Continue on another machine…",
-                ThreadAct::ContinueElsewhere,
-            ),
-            (
-                crate::thread_move::can_become_project(session, thread),
-                "turn-into-project",
-                "folder-plus",
-                "Turn into project",
-                ThreadAct::TurnIntoProject,
-            ),
-        ] {
-            if offered {
-                items.push(Item {
-                    disabled: busy,
-                    ..item(key, icon_name, title.into(), act)
-                });
-            }
-        }
-        items.push(Item {
-            submenu: true,
-            act: Act::Open(View::AutoSettle),
-            ..item(
-                "auto-settle",
-                "timer",
-                "Auto-settle behavior".into(),
-                ThreadAct::AutoSettle(true),
-            )
-        });
-        items.push(Item {
-            submenu: true,
-            act: Act::Open(View::Copy),
-            ..item("copy", "copy", "Copy".into(), ThreadAct::CopyReference)
-        });
-        items.push(Item {
-            disabled: busy,
-            ..item(
-                "archive",
-                "archive",
-                "Archive thread".into(),
-                ThreadAct::Archive,
-            )
-        });
-        items.push(item(
-            "delete",
-            "trash-2",
-            "Delete".into(),
-            ThreadAct::Delete,
-        ));
+        items.extend(menu_rows(session, thread, None, cx));
         items
             .iter_mut()
             .filter(|item| item.shortcut.as_deref() == Some(""))
@@ -1750,7 +1577,7 @@ impl Palette {
         items
     }
 
-    /// A thread submenu's rows (`snoozeChildren`, auto-settle options, `copyChildren`).
+    /// The rows of one of the open thread's submenus.
     fn thread_submenu_items(&self, view: View, session: &Session, cx: &App) -> Vec<Item> {
         let Selection::Thread(id) = &session.selection else {
             return Vec::new();
@@ -1758,148 +1585,7 @@ impl Palette {
         let Some(thread) = session.shell.threads.get(id) else {
             return Vec::new();
         };
-        let _ = cx;
-        let option = |key: String, icon_name: &'static str, title: String, act: ThreadAct| Item {
-            key,
-            icon: ItemIcon::Lucide(icon_name),
-            terms: vec![title.clone()],
-            title: title.into(),
-            bold: None,
-            detail: Detail::None,
-            timestamp: None,
-            shortcut: None,
-            submenu: false,
-            secondary: false,
-            disabled: false,
-            pin: None,
-            act: Act::OnThread(id.clone(), act),
-        };
-        match view {
-            View::Snooze => {
-                crate::snooze::presets(session.snooze_presets.as_ref(), crate::time::now_ms())
-                    .into_iter()
-                    .map(|preset| Item {
-                        detail: if preset.when.is_empty() {
-                            Detail::None
-                        } else {
-                            Detail::Inline(preset.when.clone())
-                        },
-                        icon: ItemIcon::None,
-                        ..option(
-                            format!("snooze:{}", preset.id),
-                            "clock",
-                            preset.label,
-                            ThreadAct::Snooze(preset.until),
-                        )
-                    })
-                    .chain(std::iter::once(Item {
-                        icon: ItemIcon::None,
-                        ..option(
-                            "snooze:custom".into(),
-                            "clock",
-                            "Custom…".into(),
-                            ThreadAct::CustomSnooze,
-                        )
-                    }))
-                    .collect()
-            }
-            View::AutoSettle => {
-                let enabled = thread
-                    .extra
-                    .get("autoSettleDisabledAt")
-                    .is_none_or(Value::is_null);
-                vec![
-                    Item {
-                        detail: if enabled {
-                            Detail::Checked
-                        } else {
-                            Detail::None
-                        },
-                        icon: ItemIcon::None,
-                        ..option(
-                            "auto-settle:enabled".into(),
-                            "timer",
-                            "Follow settings".into(),
-                            ThreadAct::AutoSettle(true),
-                        )
-                    },
-                    Item {
-                        detail: if enabled {
-                            Detail::None
-                        } else {
-                            Detail::Checked
-                        },
-                        icon: ItemIcon::None,
-                        ..option(
-                            "auto-settle:disabled".into(),
-                            "timer",
-                            "Never".into(),
-                            ThreadAct::AutoSettle(false),
-                        )
-                    },
-                ]
-            }
-            View::Copy => {
-                let root = thread
-                    .worktree_path
-                    .clone()
-                    .filter(|path| !path.trim().is_empty())
-                    .or_else(|| session.project_root(&thread.project_id));
-                let mut items = vec![
-                    option(
-                        "copy-thread-id".into(),
-                        "hash",
-                        "Thread ID".into(),
-                        ThreadAct::Copy(thread.id.clone()),
-                    ),
-                    option(
-                        "copy-thread".into(),
-                        "message-square",
-                        "Thread link".into(),
-                        ThreadAct::CopyReference,
-                    ),
-                ];
-                if let Some(branch) = thread.branch.clone() {
-                    items.push(option(
-                        "copy-branch".into(),
-                        "git-branch",
-                        "Branch".into(),
-                        ThreadAct::Copy(branch),
-                    ));
-                }
-                if let Some(root) = root {
-                    items.push(option(
-                        "copy-path".into(),
-                        "folder",
-                        "Path".into(),
-                        ThreadAct::Copy(root),
-                    ));
-                }
-                items
-            }
-            View::Group => joinable_groups(session, thread)
-                .into_iter()
-                .map(|group| Item {
-                    icon: ItemIcon::None,
-                    ..option(
-                        format!("group:{}", group.id),
-                        "list-tree",
-                        group.name.clone(),
-                        ThreadAct::JoinGroup(group),
-                    )
-                })
-                .chain(std::iter::once(Item {
-                    icon: ItemIcon::None,
-                    ..option(
-                        "group".into(),
-                        "list-tree",
-                        "New group…".into(),
-                        ThreadAct::Group,
-                    )
-                }))
-                .collect(),
-            _ => Vec::new(),
-        }
+        menu_rows(session, thread, Some(view), cx)
     }
 
     /// `buildThreadActionItems` over the searchable threads, most recently used first.
@@ -2226,7 +1912,7 @@ impl Palette {
         }
         let focus_composer = match item.act {
             Act::OnThread(thread_id, act) => {
-                let Some(focus) = crate::thread_menu::run(&self.session, thread_id, act, cx) else {
+                let Some(focus) = thread_menu::run(&self.session, thread_id, act, cx) else {
                     return;
                 };
                 focus
@@ -2540,11 +2226,68 @@ fn repository_hint(kind: &str) -> &'static str {
 }
 
 /// The other groups the thread can join (`joinableGroups`).
-fn joinable_groups(session: &Session, thread: &ThreadShell) -> Vec<crate::thread_list::Group> {
-    let own = crate::thread_list::group(thread);
-    crate::thread_list::groups(&session.shell)
-        .into_iter()
-        .filter(|group| own.as_ref().is_none_or(|own| own.id != group.id))
+/// The open thread's menu as rows (`useCommandPaletteThreadActions`), or one of its submenus.
+/// Rename and the project's settings have no row; sharing has its own.
+fn menu_rows(session: &Session, thread: &ThreadShell, of: Option<View>, cx: &App) -> Vec<Item> {
+    let (items, entries) = thread_menu::header_items(session, thread, cx);
+    let view = |id: &str| match id {
+        "snooze" => Some(View::Snooze),
+        "groups" => Some(View::Group),
+        "auto-settle" => Some(View::AutoSettle),
+        "copy" => Some(View::Copy),
+        _ => None,
+    };
+    let shown = match of {
+        None => items,
+        Some(of) => {
+            let parent = items.into_iter().find(|item| view(&item.id) == Some(of));
+            let Some(parent) = parent else {
+                return Vec::new();
+            };
+            let lock = |child: crate::context_menu::Item| {
+                let disabled = child.disabled || parent.disabled;
+                child.disabled(disabled)
+            };
+            parent.children.into_iter().map(lock).collect()
+        }
+    };
+    let mut entries: HashMap<SharedString, thread_menu::Entry> = entries.into_iter().collect();
+    (shown.into_iter())
+        .filter(|item| {
+            !matches!(
+                item.id.as_ref(),
+                "rename" | "project-settings" | "share-guest"
+            )
+        })
+        .filter_map(|item| {
+            let act = match (view(&item.id), entries.remove(&item.id)) {
+                (Some(view), _) => Act::Open(view),
+                (None, Some(thread_menu::Entry::Act(act))) => Act::OnThread(thread.id.clone(), act),
+                (None, _) => return None,
+            };
+            let shortcut = thread_menu::action_shortcut(&item.id);
+            Some(Item {
+                key: format!("thread-action:{}", item.id),
+                icon: item.icon.map_or(ItemIcon::None, ItemIcon::Lucide),
+                terms: vec![item.label.to_string()],
+                title: item.label,
+                bold: None,
+                detail: match (item.checked, item.detail) {
+                    (Some(true), _) => Detail::Checked,
+                    (_, Some(detail)) if shortcut.is_none() => Detail::Inline(detail.to_string()),
+                    _ => Detail::None,
+                },
+                timestamp: None,
+                shortcut: shortcut.and_then(|(command, default)| {
+                    crate::keybindings::shortcut(command, default, cx)
+                }),
+                submenu: matches!(act, Act::Open(_)),
+                secondary: false,
+                disabled: item.disabled,
+                pin: None,
+                act,
+            })
+        })
         .collect()
 }
 

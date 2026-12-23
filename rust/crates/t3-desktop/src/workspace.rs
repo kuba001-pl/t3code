@@ -133,7 +133,12 @@ impl Workspace {
         composer.update(cx, |composer, _| {
             composer.context_strip = Some(branch_toolbar.clone().into());
         });
-        let thread_view = cx.new(|cx| ThreadView::new(session.clone(), composer.clone(), cx));
+        let thread_view = cx.new(|cx| {
+            let mut view = ThreadView::new(session.clone(), composer.clone(), cx);
+            view.header =
+                Some(cx.new(|cx| crate::chat_header::ChatHeader::new(session.clone(), cx)));
+            view
+        });
         let terminal = cx.new(|cx| TerminalDrawer::new(session.clone(), cx));
         let right_panel =
             cx.new(|cx| RightPanel::new(session.clone(), terminal.clone(), window, cx));

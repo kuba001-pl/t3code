@@ -27,11 +27,7 @@ impl ThreadPane {
     ) -> Self {
         let session = cx.new(|cx| Session::hosted(host, thread.clone(), cx));
         let composer = cx.new(|cx| Composer::new(session.clone(), window, cx));
-        let view = cx.new(|cx| {
-            let mut view = ThreadView::new(session.clone(), composer.clone(), cx);
-            view.embedded = true;
-            view
-        });
+        let view = cx.new(|cx| ThreadView::new(session.clone(), composer.clone(), cx));
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         Self {
             session,

@@ -217,18 +217,24 @@ fn shared<'a>(values: impl Iterator<Item = Option<&'a str>>) -> Option<&'a str> 
     values.all(|value| value == first).then_some(first)
 }
 
+/// A folder inside the repository `key` names.
+fn names_a_folder(key: &str, project: &ProjectShell) -> bool {
+    identity(project).and_then(repository_key) == Some(key)
+        && path_in_repository(project).is_some_and(|path| !path.is_empty())
+}
+
+/// The titles given by hand to a group's checkouts.
+fn renamed<'a>(key: &str, members: &[&'a ProjectShell]) -> impl Iterator<Item = Option<&'a str>> {
+    (members.iter())
+        .filter(|member| custom_title(member) && !names_a_folder(key, member))
+        .map(|member| Some(member.title.as_str()))
+}
+
 /// `deriveProjectGroupLabel`.
 fn label(key: &str, representative: &ProjectShell, members: &[&ProjectShell]) -> String {
     if members.len() < 2 {
         return representative.title.clone();
     }
-    let names_a_folder = |member: &ProjectShell| {
-        identity(member).and_then(repository_key) == Some(key)
-            && path_in_repository(member).is_some_and(|path| !path.is_empty())
-    };
-    let renamed = (members.iter())
-        .filter(|member| custom_title(member) && !names_a_folder(member))
-        .map(|member| Some(member.title.as_str()));
     let name = |member: &&ProjectShell| identity(member)?["name"].as_str().map(str::to_owned);
     let names: Vec<Option<String>> = members.iter().map(name).collect();
     let displayed = |member: &&ProjectShell| {
@@ -241,7 +247,7 @@ fn label(key: &str, representative: &ProjectShell, members: &[&ProjectShell]) ->
         let mut all = names.iter().chain(&displays);
         all.any(|name| name.as_deref() == Some(title))
     };
-    let chosen = shared(renamed)
+    let chosen = shared(renamed(key, members))
         .or_else(|| title.filter(|title| members.iter().any(|m| custom_title(m)) || !known(title)))
         .or_else(|| shared(displays.iter().map(Option::as_deref)))
         .or_else(|| shared(names.iter().map(Option::as_deref)));
@@ -300,11 +306,19 @@ pub fn shared_names(session: &Session, cx: &App) -> HashMap<ProjectId, String> {
         .collect()
 }
 
-/// `resolveProjectDisplayTitle`.
+/// `resolveProjectDisplayTitle`: a project's own title, unless one of its other checkouts was
+/// renamed.
 pub fn shown_name(project: &ProjectShell, session: &Session, cx: &App) -> String {
-    let mut groups = groups(session, cx).into_iter();
-    let group = groups.find(|group| group.contains(&project.id));
-    group.map_or_else(|| project.title.clone(), |group| group.label)
+    let grouping = Grouping::current(cx);
+    let own = key(project, grouping);
+    if custom_title(project) || names_a_folder(&own, project) {
+        return project.title.clone();
+    }
+    let projects = session.shell.projects.iter();
+    let members: Vec<_> = projects.filter(|p| key(p, grouping) == own).collect();
+    shared(renamed(&own, &members))
+        .unwrap_or(&project.title)
+        .to_owned()
 }
 
 /// `sortLogicalProjectsForSidebar`: by the "Project order" setting, over the threads listed.

@@ -33,6 +33,7 @@ use crate::session::{Selection, Session};
 use crate::theme::{TOPBAR_HEIGHT, Theme};
 use crate::thread_list::Shelves;
 use crate::thread_menu::Entry;
+use crate::thread_rename::Rename;
 use crate::ui::{Tipped, icon, indicator_style, popup, provider_icon, theme};
 use crate::{ToggleSidebar, snooze, time};
 
@@ -85,13 +86,6 @@ struct RowMenu {
     entries: Vec<(SharedString, Pick)>,
     /// What had the focus before the menu.
     restore: Option<gpui_kit::FocusHandle>,
-}
-
-struct Rename {
-    thread_id: ThreadId,
-    original: String,
-    input: Entity<InputState>,
-    _events: Subscription,
 }
 
 fn session_key(session: &Session) -> (u64, u64, Selection, crate::session::Page) {
@@ -416,70 +410,15 @@ impl Sidebar {
         }
     }
 
-    /// `startThreadRename`: the title becomes a field; Enter or leaving it saves, Escape doesn't.
     fn start_rename(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(original) = self
-            .session
-            .read(cx)
-            .shell
-            .threads
-            .get(&thread_id)
-            .map(|thread| thread.title.clone())
-        else {
-            return;
-        };
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(original.clone()));
-        input.update(cx, |input, cx| {
-            input.focus(window, cx);
-            input.select_all(window, cx);
-        });
-        let events = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                this.commit_rename(cx);
+        let save = |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+            if let Some(rename) = this.renaming.take() {
+                rename.save(&this.session, cx);
+                cx.notify();
             }
-        });
-        self.renaming = Some(Rename {
-            thread_id,
-            original,
-            input,
-            _events: events,
-        });
-        cx.notify();
-    }
-
-    fn commit_rename(&mut self, cx: &mut Context<Self>) {
-        use crate::toast::{Kind, Toast, show};
-        let Some(rename) = self.renaming.take() else {
-            return;
         };
+        self.renaming = Rename::start(&self.session, thread_id, save, window, cx);
         cx.notify();
-        let title = rename.input.read(cx).value().trim().to_owned();
-        if title.is_empty() {
-            show(
-                Toast::new(Kind::Warning, "Thread title cannot be empty"),
-                cx,
-            );
-            return;
-        }
-        if title == rename.original {
-            return;
-        }
-        self.session.update(cx, |session, cx| {
-            session.thread_command(
-                "thread.metadata.update",
-                &rename.thread_id,
-                serde_json::json!({ "title": title }),
-                cx,
-                |_, error, cx| {
-                    if let Some(error) = error {
-                        show(
-                            Toast::new(Kind::Error, "Failed to rename thread").description(error),
-                            cx,
-                        );
-                    }
-                },
-            );
-        });
     }
 
     /// `ThreadRenameInput`: `rounded-sm bg-card px-1 text-sm font-medium ring-1 ring-inset`.
