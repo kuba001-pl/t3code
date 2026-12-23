@@ -19,7 +19,7 @@ const MAX_ON_DEMAND_BYTES: usize = 256 * 1024;
 const MAX_DYNAMIC_VALUE_BYTES: usize = 16_384;
 const TRUNCATION_MARKER: &str = "\n… output truncated for transport";
 
-pub(super) fn utf16_len(text: &str) -> usize {
+pub(crate) fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
@@ -201,7 +201,7 @@ pub(super) fn is_js_space(unit: u16) -> bool {
     )
 }
 
-pub(super) fn js_trim(text: &str) -> &str {
+pub(crate) fn js_trim(text: &str) -> &str {
     text.trim_matches(|c: char| {
         let mut buffer = [0u16; 2];
         c.encode_utf16(&mut buffer).len() == 1 && is_js_space(buffer[0])

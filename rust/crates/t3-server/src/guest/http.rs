@@ -483,6 +483,7 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
                     &mut snapshot.projection,
                     presented.as_deref(),
                     super::paging::Window::SHARED,
+                    None,
                 );
             }
             Ok(snapshot)

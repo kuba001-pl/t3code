@@ -6,6 +6,7 @@
 
 pub(crate) mod coalesce;
 pub(crate) mod compact;
+pub(crate) mod folding;
 pub mod http;
 pub(crate) mod paging;
 mod uploads;
@@ -559,19 +560,29 @@ pub async fn item(state: &SharedState, session: &str, item_id: &str) -> Result<V
     Ok(json!({"item": item}))
 }
 
-/// An older page of a thread, from the cursor its snapshot or last page gave.
+/// An older page of a thread, from the cursor its snapshot or last page gave. `None` when the
+/// request opens a fold the cursor does not belong to.
 pub(crate) async fn read_history_page(
     state: &SharedState,
     thread_id: &str,
     cursor: &paging::Cursor,
     request: &paging::PageRequest,
-) -> Result<Value, ThreadReadError> {
+) -> Result<Option<Value>, ThreadReadError> {
     let read_id = thread_id.to_owned();
-    let snapshot = state
+    let needs_facts = request.needs_facts();
+    let (snapshot, facts) = state
         .read(move |connection| {
-            Ok(crate::orchestration::thread::read_thread_snapshot(
-                connection, &read_id,
-            ))
+            let snapshot =
+                match crate::orchestration::thread::read_thread_snapshot(connection, &read_id) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => return Ok(Err(error)),
+                };
+            let facts = if needs_facts {
+                folding::FoldFacts::of_timeline(connection, &snapshot.projection)?
+            } else {
+                folding::FoldFacts::default()
+            };
+            Ok(Ok((snapshot, facts)))
         })
         .await
         .map_err(ThreadReadError::from)
@@ -587,6 +598,8 @@ pub(crate) async fn read_history_page(
         rows: rows("visibleTurnItems"),
         items: rows("turnItems"),
         subagents: rows("subagents"),
+        messages: rows("messages"),
+        facts: &facts,
     };
     Ok(paging::history_page(timeline, cursor, request))
 }
@@ -601,6 +614,7 @@ pub(crate) async fn history_page(
     read_history_page(state, thread_id, &cursor, &paging::PageRequest::default())
         .await
         .ok()
+        .flatten()
 }
 
 /// `history`: older turns of the shared thread, as the owner's client pages them from the

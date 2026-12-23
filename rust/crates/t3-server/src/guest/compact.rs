@@ -258,15 +258,15 @@ pub fn bounded_snapshot(
     snapshot
 }
 
-/// `dedupeHistoryPageBodies`: a page carries no messages here, so only subagent items repeat one.
+/// `dedupeHistoryPageBodies`.
 pub fn dedupe_history_page(page: &mut Value) {
-    let subagents = records(page, "subagents");
+    let (messages, subagents) = (records(page, "messages"), records(page, "subagents"));
     let dedupe = |row: &Value| {
         let mut row = row.clone();
-        row["item"] = dedupe_item(&row["item"], &|list, id| {
-            (list == "subagents")
-                .then(|| subagents.get(id).copied())
-                .flatten()
+        row["item"] = dedupe_item(&row["item"], &|list, id| match list {
+            "messages" => messages.get(id).copied(),
+            "subagents" => subagents.get(id).copied(),
+            _ => None,
         });
         row
     };
@@ -276,7 +276,7 @@ pub fn dedupe_history_page(page: &mut Value) {
         .flatten()
         .map(dedupe)
         .collect();
-    drop(subagents);
+    drop((messages, subagents));
     page["items"] = Value::Array(items);
 }
 

@@ -16,6 +16,7 @@ use super::thread::{ThreadReadError, read_thread_snapshot};
 use super::wire_compact::{BodyDeduper, compact_projection, compact_stream_item};
 use crate::guest::coalesce::{Coalescer, Offer, WINDOW};
 use crate::guest::compact::{Compactions, bounded_snapshot, dedupe_bodies, encode_id_table};
+use crate::guest::folding::{Fold, FoldFacts};
 use crate::guest::paging::{Window, bounded_projection, snapshot_window};
 
 /// `THREAD_RESUME_MAX_REPLAY_EVENTS`; past any of these limits a snapshot is cheaper.
@@ -28,6 +29,7 @@ pub struct Options {
     after: Option<i64>,
     completion_marker: bool,
     bounded: bool,
+    fold: Option<Fold>,
     prune_messages: bool,
     text_deltas: bool,
     compactions: Compactions,
@@ -40,6 +42,14 @@ impl Options {
             after: payload["afterSequence"].as_i64(),
             completion_marker: accepts("requestCompletionMarker"),
             bounded: accepts("acceptBoundedSnapshot"),
+            fold: match (
+                accepts("acceptDeferredWork"),
+                accepts("acceptDeferredTurns"),
+            ) {
+                (true, true) => Some(Fold::Turn),
+                (true, false) => Some(Fold::Work),
+                (false, _) => None,
+            },
             prune_messages: accepts("acceptPrunedOffWindowMessages"),
             text_deltas: accepts("acceptTextDeltas"),
             compactions: Compactions {
@@ -72,7 +82,13 @@ pub fn read_opening(
     let sequence = snapshot.snapshot_sequence;
     let item = if options.bounded {
         let window = Window::owner(options.prune_messages);
-        read_window(connection, thread_id, &mut snapshot.projection, window)?;
+        read_window(
+            connection,
+            thread_id,
+            &mut snapshot.projection,
+            window,
+            options.fold,
+        )?;
         let bounded = bounded_projection(&snapshot.projection, sequence, options.prune_messages);
         bounded_snapshot(bounded, sequence, options.compactions)
     } else {
@@ -94,15 +110,21 @@ pub fn read_opening(
     })
 }
 
-/// Cuts a whole projection to `window`.
+/// Cuts a whole projection to `window`, with the completed work of long turns folded if asked.
 pub fn read_window(
     connection: &Connection,
     thread_id: &str,
     projection: &mut Value,
     window: Window,
+    fold: Option<Fold>,
 ) -> rusqlite::Result<()> {
     let presented = super::shell::presented_run(connection, thread_id)?;
-    snapshot_window(projection, presented.as_deref(), window);
+    let facts = match fold {
+        Some(_) => FoldFacts::of_timeline(connection, projection)?,
+        None => FoldFacts::default(),
+    };
+    let fold = fold.map(|fold| (fold, &facts));
+    snapshot_window(projection, presented.as_deref(), window, fold);
     Ok(())
 }
 

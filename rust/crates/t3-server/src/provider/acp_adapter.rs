@@ -1141,7 +1141,7 @@ fn ends_inside_code(text: &str) -> bool {
 }
 
 /// `looksLikeInterimNarration`: progress notes such as "Let me check" or "I'm running".
-fn looks_like_interim_narration(text: &str) -> bool {
+pub(crate) fn looks_like_interim_narration(text: &str) -> bool {
     static START: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)^(?:now )?(?:let me|i(?:['’]ll| will| am|['’]m) (?:now |going to )?(?:check|read|look|",

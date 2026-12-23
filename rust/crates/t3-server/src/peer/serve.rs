@@ -105,6 +105,7 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
                 &mut snapshot.projection,
                 presented.as_deref(),
                 crate::guest::paging::Window::SHARED,
+                None,
             );
             Ok(Some(snapshot))
         })
