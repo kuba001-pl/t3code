@@ -323,7 +323,7 @@ fn project_page(
                 )
                 .w(dp(160.))
                 .justify_between()
-                .child(icon("chevron-down", dp(16.), theme.foreground))
+                .child(icon("chevron-down", dp(16.), theme.foreground).mx(dp(widgets::ICON_INSET)))
                 .opacity(0.64),
             )
             .render(theme),
@@ -382,7 +382,7 @@ fn project_page(
                     )
                     .w(dp(288.))
                     .justify_between()
-                    .child(icon("chevron-down", dp(16.), theme.foreground))
+                    .child(icon("chevron-down", dp(16.), theme.foreground).mx(dp(widgets::ICON_INSET)))
                     .opacity(0.64),
                 )
                 .render(theme),

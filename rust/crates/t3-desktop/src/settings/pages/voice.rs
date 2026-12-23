@@ -143,15 +143,13 @@ fn dictionary_editor(
                         .child(div().flex_1().child(input)),
                 )
                 .child(
-                    widgets::outline_button(
+                    widgets::full_size(widgets::outline_button(
                         SharedString::from(format!("{id}-add")),
                         Some("plus"),
                         t("Add"),
                         false,
                         theme,
-                    )
-                    .h(dp(32.))
-                    .w(dp(72.))
+                    ))
                     .when(can_add, |button| {
                         button.on_click(cx.listener(move |this, _, window, cx| {
                             add_words(this, window, cx);

@@ -503,13 +503,15 @@ pub fn render(
         .child(t("Add provider"))
         .into_any_element();
     list.extend((!read_only).then_some(add_row));
+    // `@min-[48rem]/providers`: with less room the chosen provider stands under the list.
+    let beside = widgets::place() + 2. >= 768.;
     let detail = selected.map(|row| {
         let live = providers
             .iter()
             .find(|provider| *provider.instance_id == *row.id)
             .cloned();
         let around = widgets::set_place(0.);
-        widgets::set_place(around - 272.);
+        widgets::set_place(if beside { around - 272. } else { around });
         let editor = editor(view, &row, live.as_ref(), &environment, theme, window, cx);
         widgets::set_place(around);
         editor
@@ -637,9 +639,45 @@ pub fn render(
         .entry("provider-detail")
         .or_default()
         .clone();
+    let list = div()
+        .id("providers-list")
+        .flex()
+        .flex_col()
+        .flex_none()
+        .border_color(widgets::fade(theme.border, 0.6))
+        .bg(widgets::fade(theme.muted, 0.1))
+        .children(list);
+    let list = if beside {
+        widgets::nested_scroll(list.w(dp(272.)).h_full().border_r_1(), &list_scroll)
+    } else {
+        list.border_b_1()
+    };
+    let detail = detail.unwrap_or_else(|| {
+        div()
+            .p_6()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child(t("No providers configured."))
+            .into_any_element()
+    });
+    let detail = div().flex().flex_col().flex_none().child(detail);
+    let detail = if beside {
+        let pane = div().id("provider-detail").flex().flex_col();
+        widgets::nested_scroll(pane.flex_1().min_w_0().h_full(), &detail_scroll)
+            .child(detail)
+            .into_any_element()
+    } else {
+        detail.into_any_element()
+    };
     let group = div()
         .flex()
-        .h(px(card_height(window)))
+        .map(|group| {
+            if beside {
+                group.h(px(card_height(window)))
+            } else {
+                group.flex_col()
+            }
+        })
         .rounded(dp(12.))
         .border_1()
         .border_color(widgets::fade(theme.border, 0.6))
@@ -650,46 +688,8 @@ pub fn render(
         })
         .shadow(widgets::shadow_xs(theme))
         .overflow_hidden()
-        .child(
-            widgets::nested_scroll(
-                div()
-                    .id("providers-list")
-                    .flex()
-                    .flex_col()
-                    .w(dp(272.))
-                    .h_full()
-                    .flex_none()
-                    .border_r_1()
-                    .border_color(widgets::fade(theme.border, 0.6))
-                    .bg(widgets::fade(theme.muted, 0.1)),
-                &list_scroll,
-            )
-            .children(list),
-        )
-        .child(
-            widgets::nested_scroll(
-                div()
-                    .id("provider-detail")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full(),
-                &detail_scroll,
-            )
-            .child(div().flex().flex_col().flex_none().children(detail.or_else(
-                || {
-                    Some(
-                        div()
-                            .p_6()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(t("No providers configured."))
-                            .into_any_element(),
-                    )
-                },
-            ))),
-        );
+        .child(list)
+        .child(detail);
     let mut sections = vec![
         div()
             .flex()
@@ -973,7 +973,7 @@ fn flat_section(heading: AnyElement, rows: Vec<AnyElement>, theme: &Theme) -> An
             div()
                 .flex()
                 .flex_col()
-                .py(px(1.))
+                .p(px(1.))
                 .children(rows.into_iter().enumerate().map(move |(index, row)| {
                     div()
                         .when(index > 0, |row| row.border_t_1().border_color(divider))

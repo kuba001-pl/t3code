@@ -559,8 +559,8 @@ pub fn render(
             widgets::field(theme, None)
                 .flex_1()
                 .h(dp(34.))
-                .pl(dp(10.))
-                .gap(dp(8.))
+                .pl(dp(9.))
+                .gap(dp(4.))
                 .child(icon(
                     "search",
                     dp(14.),
@@ -569,14 +569,13 @@ pub fn render(
                 .child(div().flex_1().min_w_0().child(search)),
         )
         .child(
-            widgets::outline_button(
+            widgets::full_size(widgets::outline_button(
                 "keybindings-add",
                 Some("plus"),
                 t("Add keybinding"),
                 false,
                 theme,
-            )
-            .h(dp(32.))
+            ))
             .when(adding || locked, |button| button.opacity(0.64))
             .when(!adding && !locked, |button| {
                 button.on_click(cx.listener(|this, _, _, cx| {

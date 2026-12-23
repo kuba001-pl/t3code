@@ -349,7 +349,10 @@ fn template_tile(
                     24.,
                     theme,
                 )
-                .child(icon("arrow-right", dp(14.), theme.muted_foreground))
+                .child(
+                    icon("arrow-right", dp(14.), theme.muted_foreground)
+                        .mx(dp(widgets::ICON_INSET)),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     super::scheduled_editor::open(this, None, Some(index), cx);
                 })),

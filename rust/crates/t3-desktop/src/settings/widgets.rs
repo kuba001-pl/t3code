@@ -158,6 +158,10 @@ pub fn set_place(width: f32) -> f32 {
     PLACE.replace(width)
 }
 
+pub fn place() -> f32 {
+    PLACE.get()
+}
+
 /// A row here has its control under the words.
 pub fn is_narrow() -> bool {
     PLACE.get() - 32. < NARROW
@@ -541,6 +545,14 @@ pub fn outline_button(
     )
 }
 
+/// `[&_svg]:-mx-0.5`: a button's icon stands closer to the edge and to the label than its box says.
+pub const ICON_INSET: f32 = -2.;
+
+/// `Button size="default"` from the small one: 32px high with wider padding.
+pub fn full_size(button: Stateful<Div>) -> Stateful<Div> {
+    button.h(dp(32.)).px(dp(11.)).gap(dp(8.))
+}
+
 /// `outline_button` with any leading element (a machine icon at its own size).
 pub fn outline_button_with(
     id: impl Into<ElementId>,
@@ -554,6 +566,7 @@ pub fn outline_button_with(
     } else {
         theme.accent
     };
+    let label = label.into();
     // The web's padding counts the border in: 8px and 10px to the edge.
     let (height, pad) = if small { (24., 7.) } else { (28., 9.) };
     let control = div()
@@ -562,7 +575,7 @@ pub fn outline_button_with(
         .flex_none()
         .items_center()
         .justify_center()
-        .gap(dp(if small { 4. } else { 6. }))
+        .gap(dp(6.))
         .h(dp(height))
         .px(px(pad))
         .rounded(radius())
@@ -576,8 +589,8 @@ pub fn outline_button_with(
         .text_color(theme.foreground)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .children(leading)
-        .child(label.into());
+        .children(leading.map(|leading| div().mx(dp(ICON_INSET)).child(leading)))
+        .when(!label.is_empty(), |button| button.child(label));
     tabbed(control, theme)
 }
 
@@ -619,7 +632,7 @@ fn ghost_colored(
         .flex_none()
         .items_center()
         .justify_center()
-        .gap_1()
+        .gap(dp(6.))
         .h(dp(height))
         .when(square, |button| button.w(dp(height)))
         .when(!square, Styled::px_2)
@@ -636,6 +649,7 @@ fn ghost_colored(
                 dp(if square && height >= 28. { 16. } else { 14. }),
                 theme.muted_foreground,
             )
+            .mx(dp(ICON_INSET))
         }))
         .children(label);
     tabbed(control, theme)

@@ -498,7 +498,10 @@ impl Render for SignInDialog {
             let glyph = if self.copied { "check" } else { "copy" };
             let open = dialog::outline_button(true, "sign-in-open", "", open, &theme)
                 .gap(dp(6.))
-                .child(icon("external-link", dp(14.), theme.foreground))
+                .child(
+                    icon("external-link", dp(14.), theme.foreground)
+                        .mx(dp(crate::settings::widgets::ICON_INSET)),
+                )
                 .child(t("Open sign-in page"))
                 .on_click(move |_, _, cx| cx.open_url(&page));
             let copy = dialog::focusable(

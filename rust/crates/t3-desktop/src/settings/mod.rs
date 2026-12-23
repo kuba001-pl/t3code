@@ -554,6 +554,9 @@ pub struct SettingsView {
     pub submenus: crate::menu::Submenus,
     /// Text fields by id, made on first render.
     pub inputs: HashMap<String, Entity<InputState>>,
+    /// In a window too narrow for the navigation's labels, a search opens them over the page
+    /// (`compactSearchOpen`).
+    wide_nav: bool,
     /// The text areas, which are another kind of field.
     pub areas: HashMap<String, Entity<gpui_kit::component::input::TextareaState>>,
     /// Open collapsibles ("Advanced", folded cards) by id.
@@ -642,6 +645,7 @@ impl SettingsView {
             menu_typed: Default::default(),
             submenus: crate::menu::Submenus::default(),
             inputs: HashMap::new(),
+            wide_nav: false,
             areas: HashMap::new(),
             unfolded: HashSet::new(),
             data: HashMap::new(),
@@ -1081,9 +1085,12 @@ impl SettingsView {
             self.navigate(page, cx);
             item.aim();
         }
-        self.search
-            .update(cx, |search, cx| search.set_value("", window, cx));
-        window.focus(&self.focus, cx);
+        // The results stay for the next pick, except where they cover the page.
+        if narrow(window) {
+            self.search
+                .update(cx, |search, cx| search.set_value("", window, cx));
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
     }
 
@@ -1171,6 +1178,10 @@ impl SettingsView {
                 } else if searching {
                     self.search
                         .update(cx, |search, cx| search.set_value("", window, cx));
+                } else if self.wide_nav && narrow(window) {
+                    self.wide_nav = false;
+                    window.focus(&self.focus, cx);
+                    cx.notify();
                 } else {
                     cx.emit(SettingsEvent::Close);
                 }
@@ -1239,6 +1250,8 @@ impl SettingsView {
     }
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wide_nav = true;
+        cx.notify();
         self.search.update(cx, |search, cx| {
             search.focus(window, cx);
             search.select_all(window, cx);
@@ -1251,12 +1264,24 @@ impl SettingsView {
     }
 
     fn nav(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let query = self.query(cx);
-        let searching = !query.trim().is_empty();
+        let narrow = narrow(window);
+        let mut searching = !self.query(cx).trim().is_empty();
+        let focused = self.search.read(cx).focus_handle(cx).is_focused(window);
+        self.wide_nav = focused || (self.wide_nav && searching);
+        if narrow && searching && !self.wide_nav {
+            self.search
+                .update(cx, |search, cx| search.set_value("", window, cx));
+            searching = false;
+        }
+        // An icon rail; searching lays the whole navigation over the page.
+        let rail = narrow && !self.wide_nav;
+        let over = narrow && self.wide_nav;
         let active = self.page.nav_page();
         let row_hover = theme.sidebar_row_hover;
         let muted = fade(theme.sidebar_muted_foreground, 0.8);
         let search_row = div()
+            .id("settings-search-row")
+            .on_click(|_, _, cx| cx.stop_propagation())
             .flex()
             .items_center()
             .gap_2()
@@ -1299,7 +1324,26 @@ impl SettingsView {
             } else {
                 widgets::kbd("/", theme).into_any_element()
             });
-        let mut body: Vec<AnyElement> = vec![search_row.into_any_element()];
+        let search_row = if rail {
+            div()
+                .id("settings-search-open")
+                .map(|row| widgets::tabbed(row, theme))
+                .flex()
+                .items_center()
+                .h(dp(32.))
+                .px(dp(10.))
+                // The rows' gap is 8px, and 16px stand between the search and the first section.
+                .mb_2()
+                .rounded(radius())
+                .cursor_pointer()
+                .hover(move |style| style.bg(row_hover))
+                .child(icon("search", dp(16.), theme.sidebar_icon))
+                .on_click(cx.listener(|this, _, window, cx| this.focus_search(window, cx)))
+                .into_any_element()
+        } else {
+            search_row.into_any_element()
+        };
+        let mut body: Vec<AnyElement> = vec![search_row];
         if searching {
             let results = self.results(cx);
             if results.is_empty() {
@@ -1371,9 +1415,15 @@ impl SettingsView {
             }));
         } else {
             let mut groups = div().flex().flex_col().gap_4();
-            for (heading, hidden, pages) in self.nav_pages(cx) {
-                let mut group = div().flex().flex_col().gap_1();
-                if !hidden {
+            for (index, (heading, hidden, pages)) in self.nav_pages(cx).into_iter().enumerate() {
+                let mut group = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .when(narrow && index > 0, |group| {
+                        group.border_t_1().border_color(theme.sidebar_border).pt_4()
+                    });
+                if !hidden && !rail {
                     group = group.child(
                         div()
                             .px_2()
@@ -1414,27 +1464,49 @@ impl SettingsView {
                                 this.navigate(page, cx);
                             }))
                             .child(icon(page.icon(), dp(16.), theme.sidebar_icon))
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(page.label()),
-                            ),
+                            .when(!rail, |row| {
+                                row.child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(page.label()),
+                                )
+                            }),
                     );
                 }
                 groups = groups.child(group.child(menu));
             }
             body.push(groups.into_any_element());
         }
-        let _ = window;
         div()
-            .relative()
+            .id("settings-nav")
             .flex()
             .flex_col()
             .flex_none()
-            .w(dp(240.))
             .h_full()
+            .map(|nav| {
+                if over {
+                    nav.absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .occlude()
+                        // The search keeps the focus until the click lands: losing it puts the
+                        // labels away. So does a click beside the rows.
+                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
+                            window.prevent_default();
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.query(cx).trim().is_empty() {
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                            }
+                        }))
+                } else {
+                    nav.relative().w(dp(if rail { 56. } else { 240. }))
+                }
+            })
             .border_r_1()
             .border_color(theme.border)
             .bg(nav_bg(theme))
@@ -1464,7 +1536,7 @@ impl SettingsView {
                     )),
             )
             // `SidebarFooter`: the T3 Connect sign-in needs a cloud config this client lacks.
-            .child(div().flex_none().h(dp(12.)))
+            .when(!narrow, |nav| nav.child(div().flex_none().h(dp(12.))))
             .into_any_element()
     }
 
@@ -1503,6 +1575,8 @@ impl SettingsView {
             .items_center()
             .gap_3()
             .h(dp(48.))
+            // Centred on the pixel a browser picks.
+            .pt(px(1.))
             .pl_5()
             .pr_2()
             .border_b_1()
@@ -1732,19 +1806,13 @@ fn scope_trigger(
     theme: &Theme,
     cx: &Context<SettingsView>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    // `[&_svg]:-mx-0.5` on a `size-3.5` icon.
-    let leading = leading.map(|name| {
-        icon(name, dp(14.), theme.muted_foreground)
-            .ml(dp(-2.))
-            .into_any_element()
-    });
+    let leading =
+        leading.map(|name| icon(name, dp(14.), theme.muted_foreground).into_any_element());
     widgets::outline_button_with(id, leading, label, false, theme)
-        .gap_1()
-        .child(icon(
-            "chevron-down",
-            dp(14.),
-            fade(theme.muted_foreground, 0.7),
-        ))
+        .child(
+            icon("chevron-down", dp(14.), fade(theme.muted_foreground, 0.7))
+                .mx(dp(widgets::ICON_INSET)),
+        )
         .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(id, cx)))
 }
 
@@ -1821,6 +1889,11 @@ fn scope_environment(
         .into_any_element()
 }
 
+/// `max-md`: no room for the navigation's labels.
+fn narrow(window: &Window) -> bool {
+    window.viewport_size().width < px(768.)
+}
+
 /// Whether a text field has focus, where `/` must type.
 fn text_focused(window: &Window, cx: &gpui_kit::App, view: &SettingsView) -> bool {
     view.inputs
@@ -1850,10 +1923,12 @@ impl Render for SettingsView {
         } else {
             px(0.)
         };
-        let nav = self.nav(&theme, window, cx);
+        let mut nav = Some(self.nav(&theme, window, cx));
+        let over = narrow(window) && self.wide_nav;
         let header = self.header(&theme, cx);
         let popup = (viewport.width - inset * 2.).min(px(1280.)) - px(2.);
-        let column = (popup - dp(240. + 60.)).min(dp(848.)) - px(2.);
+        let rail = dp(if narrow(window) { 56. } else { 240. });
+        let column = (popup - rail - dp(60.)).min(dp(848.)) - px(2.);
         widgets::set_place(column / dp(1.));
         let mut content = pages::render(self, &theme, window, cx);
         if !self.page.device_only() {
@@ -1903,7 +1978,7 @@ impl Render for SettingsView {
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         this.on_key(event, window, cx);
                     }))
-                    .child(nav)
+                    .children((!over).then(|| nav.take()).flatten())
                     .child(
                         div()
                             .flex()
@@ -1953,7 +2028,8 @@ impl Render for SettingsView {
                                         &theme,
                                     )),
                             ),
-                    ),
+                    )
+                    .children(nav),
             )
             .children(pages::wizard::overlay(self, &theme, window, cx))
             .with_animation(

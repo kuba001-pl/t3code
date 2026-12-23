@@ -1174,15 +1174,13 @@ fn generator_models(
         theme,
     );
     let footer = wizard::footer(vec![
-        widgets::outline_button(
+        widgets::full_size(widgets::outline_button(
             "text-generator-models-refresh",
             Some("refresh-cw"),
             t("Refresh"),
             false,
             theme,
-        )
-        .h(dp(32.))
-        .px(dp(11.))
+        ))
         .when(refreshing, |button| button.opacity(0.64))
         .when(!refreshing, |button| {
             button.on_click(cx.listener(move |this, _, _, cx| refresh(this, cx)))

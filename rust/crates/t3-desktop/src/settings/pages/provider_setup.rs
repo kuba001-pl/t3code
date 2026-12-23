@@ -4,17 +4,19 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, Window, div,
+    AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::config::ServerProvider;
 
+use super::Choice;
 use crate::i18n::t;
 use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 
 /// What `useEnvironmentQuery` shows for a failed request.
 const REQUEST_FAILED: &str = "The environment request failed.";
@@ -107,7 +109,7 @@ pub fn rows(
         && (setup_info["canAuthenticate"].as_bool() == Some(true)
             || (live.driver == "acpRegistry" && live.installed))
     {
-        return authentication(view, id, live, environment, theme, cx);
+        return authentication(view, id, live, environment, theme, window, cx);
     }
     if driver == "cursor" && setup_info["canAuthenticate"].as_bool() == Some(false) {
         return vec![
@@ -382,7 +384,15 @@ fn setup_section(
                 ),
         );
     rows.push(runtime.render(theme));
-    rows.extend(authentication(view, id, live, environment, theme, cx));
+    rows.extend(authentication(
+        view,
+        id,
+        live,
+        environment,
+        theme,
+        window,
+        cx,
+    ));
     let error = view
         .scratch
         .get(&format!("provider-{id}-setup-error"))
@@ -472,6 +482,7 @@ fn authentication(
     live: &ServerProvider,
     environment: &str,
     theme: &Theme,
+    window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let query = snapshot(view, "provider.auth.subscribe", id, cx);
@@ -539,6 +550,50 @@ fn authentication(
         .contains_key(&format!("provider-{id}-auth-pending"));
     let disabled = pending || query_error || discovering;
     let mut controls = div().flex().flex_wrap().items_center().gap(dp(6.));
+    let method_key = format!("provider-{id}-auth-method");
+    let method = view.scratch.get(&method_key).cloned().unwrap_or("".into());
+    let known = |choice: &Value| (methods.iter().flatten()).any(|method| &method["id"] == choice);
+    let method = if known(&method) { method } else { "".into() };
+    if !active && methods.as_ref().is_some_and(|methods| methods.len() > 1) {
+        let mut options = vec![Choice::new("", t("Provider default"))];
+        options.extend(methods.iter().flatten().map(|method| {
+            let name = method["name"].as_str().unwrap_or_default().to_owned();
+            Choice::new(method["id"].clone(), name)
+        }));
+        let select = if disabled {
+            let label = options.iter().find(|option| option.value == method);
+            let label = label.map(|option| option.label.clone()).unwrap_or_default();
+            let id = SharedString::from(format!("{method_key}-locked"));
+            widgets::select_trigger(id, None, label, 176., theme)
+                .opacity(0.64)
+                .cursor_default()
+                .into_any_element()
+        } else {
+            let key = method_key.clone();
+            view.select(
+                &method_key,
+                &method,
+                options,
+                176.,
+                theme,
+                cx,
+                move |this, value, cx| {
+                    this.scratch.insert(key.clone(), value);
+                    cx.notify();
+                },
+            )
+        };
+        controls = controls.child(select);
+    }
+    let flow = auth["flowId"].as_str().map(str::to_owned);
+    let step = auth["interaction"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let consent = (interaction == Some("browser")
+        && auth["interaction"]["requiresConsent"].as_bool() == Some(true))
+    .then(|| flow.clone().zip(Some(step.clone())))
+    .flatten();
     let url = auth["interaction"]["url"]
         .as_str()
         .or(auth["authorizationUrl"].as_str())
@@ -552,8 +607,43 @@ fn authentication(
                 false,
                 theme,
             )
-            .when(disabled, |button| button.opacity(0.64))
-            .on_click(move |_, _, cx| cx.open_url(&url)),
+            .when(disabled, |button| button.opacity(0.64).cursor_default())
+            .when(!disabled, |button| {
+                let (id, url, consent) = (id.to_owned(), url.clone(), consent.clone());
+                button.on_click(cx.listener(move |this, _, _, cx| {
+                    if url::Url::parse(&url)
+                        .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+                    {
+                        accept(this, &id, consent.clone(), cx);
+                        cx.open_url(&url);
+                    } else {
+                        this.scratch.insert(
+                            format!("provider-{id}-auth-error"),
+                            t("This sign-in link is not a web address, so it was not opened.")
+                                .into(),
+                        );
+                        cx.notify();
+                    }
+                }))
+            }),
+        );
+        controls = controls.child(
+            widgets::ghost_muted_button(
+                SharedString::from(format!("provider-{id}-copy-link")),
+                Some("copy"),
+                None,
+                28.,
+                theme,
+            )
+            .tip(t("Copy sign-in link"))
+            .when(disabled, |button| button.opacity(0.64).cursor_default())
+            .when(!disabled, |button| {
+                let id = id.to_owned();
+                button.on_click(cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                    accept(this, &id, consent.clone(), cx);
+                }))
+            }),
         );
     }
     let docs = setup_info["documentationUrl"].as_str().map(str::to_owned);
@@ -617,13 +707,17 @@ fn authentication(
             .when(blocked, |button| button.opacity(0.64).cursor_default())
             .when(!blocked, |button| {
                 button.on_click(cx.listener(move |this, _, _, cx| {
-                    run_auth(
-                        this,
-                        &id,
-                        "provider.auth.start",
-                        json!({ "instanceId": id, "callbackMode": "loopback" }),
-                        cx,
-                    );
+                    // `readProviderAuthCallbackMode`: a browser here reaches a local server's
+                    // localhost, where the provider sends it at the end.
+                    let local = this.session.read(cx).is_local();
+                    let mut input = json!({
+                        "instanceId": id,
+                        "callbackMode": if local { "server" } else { "client" },
+                    });
+                    if method != "" {
+                        input["methodId"] = method.clone();
+                    }
+                    run_auth(this, &id, "provider.auth.start", input, cx);
                 }))
             }),
         );
@@ -693,7 +787,9 @@ fn authentication(
     let user_code = (interaction == Some("deviceCode"))
         .then(|| auth["interaction"]["userCode"].as_str().map(str::to_owned))
         .flatten();
-    if error.is_some() || user_code.is_some() {
+    let form = flow
+        .and_then(|flow| sign_in_form(view, id, live, &auth, flow, disabled, theme, window, cx));
+    if error.is_some() || user_code.is_some() || form.is_some() {
         row = row.children(
             div()
                 .flex()
@@ -706,6 +802,7 @@ fn authentication(
                         .text_color(theme.muted_foreground)
                         .child(tr!("Enter code {} in your browser.", _ = code))
                 }))
+                .children(form)
                 .children(error.map(|error| {
                     div()
                         .pt_2()
@@ -717,6 +814,157 @@ fn authentication(
         );
     }
     vec![row.render(theme)]
+}
+
+/// Tells the provider that the person agreed to open its page, where it asks for that.
+fn accept(
+    view: &mut SettingsView,
+    id: &str,
+    consent: Option<(String, String)>,
+    cx: &mut Context<SettingsView>,
+) {
+    let Some((flow, step)) = consent else { return };
+    let input = json!({
+        "instanceId": id, "flowId": flow, "interactionId": step,
+        "response": { "type": "browser", "action": "accept" },
+    });
+    run_auth(view, id, "provider.auth.respond", input, cx);
+}
+
+/// `ProviderAuthCredentialsForm`, or the field for the address or code the sign-in ended on.
+#[allow(clippy::too_many_arguments)]
+fn sign_in_form(
+    view: &mut SettingsView,
+    id: &str,
+    live: &ServerProvider,
+    auth: &Value,
+    flow: String,
+    disabled: bool,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> Option<AnyElement> {
+    let step = &auth["interaction"];
+    let credentials = step["type"].as_str() == Some("credentials");
+    let has_url = step["url"].is_string() || auth["authorizationUrl"].is_string();
+    let callback = has_url
+        && match step["type"].as_str() {
+            Some("browser") => step["acceptsCallback"].as_bool() == Some(true),
+            Some(_) => false,
+            None => true,
+        };
+    let claude = live.driver == "claudeAgent";
+    let fields: Vec<(String, String, bool)> = if credentials {
+        let fields = step["fields"].as_array().into_iter().flatten();
+        fields
+            .map(|field| {
+                let text = |key: &str| field[key].as_str().unwrap_or_default().to_owned();
+                (
+                    text("name"),
+                    text("label"),
+                    field["secret"].as_bool() == Some(true),
+                )
+            })
+            .collect()
+    } else if callback {
+        let label = if claude {
+            t("Paste the code")
+        } else {
+            t("If the final localhost page does not load, paste its full URL here.")
+        };
+        vec![("callback".into(), label.into(), claude)]
+    } else {
+        return None;
+    };
+    let step = step["id"].as_str().unwrap_or_default().to_owned();
+    let key = |name: &str| format!("{}{flow}:{step}:{name}", form_key(id));
+    let filled = view
+        .inputs
+        .get(&key("callback"))
+        .is_some_and(|input| !input.read(cx).value().trim().is_empty());
+    let blocked = disabled || (callback && !filled);
+    let mut rows = Vec::new();
+    for (name, label, secret) in &fields {
+        let field =
+            view.wide_text_field(&key(name), "", "", *secret, false, window, cx, |_, _, _| {});
+        rows.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(label.clone())
+                .child(field),
+        );
+    }
+    let names: Vec<(String, String)> = (fields.into_iter())
+        .map(|(name, _, _)| (key(&name), name))
+        .collect();
+    let submit = {
+        let id = id.to_owned();
+        std::rc::Rc::new(
+            move |view: &mut SettingsView, cx: &mut Context<SettingsView>| {
+                let values: serde_json::Map<String, Value> = names
+                    .iter()
+                    .filter_map(|(key, name)| {
+                        let value = view.inputs.get(key)?.read(cx).value().to_string();
+                        Some((name.clone(), value.into()))
+                    })
+                    .collect();
+                let mut input = json!({ "instanceId": id, "flowId": flow });
+                if credentials {
+                    input["interactionId"] = step.clone().into();
+                    input["response"] = json!({ "type": "credentials", "values": values });
+                    run_auth(view, &id, "provider.auth.respond", input, cx);
+                } else {
+                    input["callbackUrl"] = values["callback"].clone();
+                    run_auth(view, &id, "provider.auth.complete", input, cx);
+                }
+            },
+        )
+    };
+    let entered = submit.clone();
+    let form = div()
+        .id(SharedString::from(format!("provider-{id}-auth-form")))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .py_2()
+        .text_sm()
+        .line_height(dp(21.))
+        .children(rows)
+        .child(
+            div().flex().child(
+                widgets::outline_button(
+                    SharedString::from(format!("provider-{id}-auth-submit")),
+                    None,
+                    if credentials {
+                        crate::i18n::meaning(0x5469_6ff0_d5fe_1b8e, "Connect")
+                    } else {
+                        t("Continue")
+                    },
+                    false,
+                    theme,
+                )
+                .when(blocked, |button| button.opacity(0.64).cursor_default())
+                .when(!blocked, |button| {
+                    button.on_click(cx.listener(move |this, _, _, cx| submit(this, cx)))
+                }),
+            ),
+        )
+        .when(!blocked, |form| {
+            form.on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "enter" {
+                    cx.stop_propagation();
+                    entered(this, cx);
+                }
+            }))
+        });
+    Some(form.into_any_element())
+}
+
+/// The fields of a sign-in form keep their text under this, until the provider took it.
+fn form_key(id: &str) -> String {
+    format!("dialog-auth:{id}:")
 }
 
 fn run_auth(
@@ -739,8 +987,14 @@ fn run_auth(
         session.rpc(method, payload, cx, move |_, result, cx| {
             let _ = weak.update(cx, |view, cx| {
                 view.scratch.remove(&pending);
-                if let Err(error) = result {
-                    view.scratch.insert(error_key, Value::from(error));
+                match result {
+                    Ok(_) => {
+                        let form = form_key(&id);
+                        view.inputs.retain(|key, _| !key.starts_with(&form));
+                    }
+                    Err(error) => {
+                        view.scratch.insert(error_key, Value::from(error));
+                    }
                 }
                 view.data.remove(&format!("provider.auth.subscribe:{id}"));
                 cx.notify();

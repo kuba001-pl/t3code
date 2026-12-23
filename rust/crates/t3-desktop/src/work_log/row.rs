@@ -659,7 +659,10 @@ fn failure(id: &SharedString, error: Failure, place: &Place) -> Div {
                     true,
                     theme,
                 )
-                .child(icon("external-link", dp(14.), theme.foreground))
+                .child(
+                    icon("external-link", dp(14.), theme.foreground)
+                        .mx(dp(crate::settings::widgets::ICON_INSET)),
+                )
                 .on_click(move |_, _, cx| cx.open_url(&url)),
             )
         }))

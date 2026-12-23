@@ -659,7 +659,7 @@ impl PriceDialog {
             .gap(dp(6.))
             .track_focus(&self.list)
             .focus_visible(move |style| style.shadow(vec![ring]))
-            .child(icon("chevron-down", dp(14.), muted))
+            .child(icon("chevron-down", dp(14.), muted).mx(dp(widgets::ICON_INSET)))
             .map(|trigger| {
                 if locked {
                     return trigger.opacity(0.64).cursor_default();

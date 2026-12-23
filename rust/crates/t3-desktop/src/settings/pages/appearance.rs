@@ -50,7 +50,10 @@ fn details_items(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
             widgets::outline_button("thread-details-menu", None, count, false, theme)
                 .w(dp(160.))
                 .justify_between()
-                .child(crate::ui::icon("chevron-down", dp(16.), theme.foreground))
+                .child(
+                    crate::ui::icon("chevron-down", dp(16.), theme.foreground)
+                        .mx(dp(widgets::ICON_INSET)),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(id.clone(), cx))),
         )
         .children(popup)

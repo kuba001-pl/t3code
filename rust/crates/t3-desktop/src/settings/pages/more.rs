@@ -180,8 +180,6 @@ pub fn about(
         .child(
             div()
                 .id("app-version-copy")
-                .px_1()
-                .rounded(dp(4.))
                 .text_size(dp(11.))
                 .line_height(dp(16.))
                 .font_family(crate::prefs::mono_font())

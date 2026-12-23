@@ -414,7 +414,7 @@ fn manage(link: &Link, theme: &Theme) -> Stateful<Div> {
     widgets::ghost_muted_button(id, None, Some(t("Manage usage").into()), 24., theme)
         .tab_index(0)
         .focus_visible(move |style| style.shadow(vec![ring]))
-        .child(icon("external-link", dp(14.), theme.muted_foreground))
+        .child(icon("external-link", dp(14.), theme.muted_foreground).mx(dp(widgets::ICON_INSET)))
         .on_click(move |_, _, cx| cx.open_url(&url))
 }
 

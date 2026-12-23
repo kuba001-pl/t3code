@@ -225,7 +225,7 @@ fn navigation_entries(
     )
     .w(dp(176.))
     .justify_between()
-    .child(icon("chevron-down", dp(16.), theme.muted_foreground))
+    .child(icon("chevron-down", dp(16.), theme.muted_foreground).mx(dp(widgets::ICON_INSET)))
     .on_click(cx.listener({
         let menu_id = menu_id.clone();
         move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)

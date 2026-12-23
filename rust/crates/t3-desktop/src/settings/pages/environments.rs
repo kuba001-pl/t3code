@@ -1364,7 +1364,7 @@ pub(super) fn add_dialog(
                 ),
         );
     let error = Some(dialogs::text(view, ERROR)).filter(|error| !error.is_empty());
-    let submit = widgets::outline_button(
+    let submit = widgets::full_size(widgets::outline_button(
         "add-environment-submit",
         Some("plus"),
         match (busy, &route_of) {
@@ -1374,9 +1374,8 @@ pub(super) fn add_dialog(
         },
         false,
         theme,
-    )
+    ))
     .w_full()
-    .h(dp(32.))
     .when(busy, |button| button.opacity(0.64))
     .when(!busy, |button| {
         button.on_click(cx.listener(|this, _, _, cx| add(this, cx)))

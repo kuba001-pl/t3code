@@ -848,8 +848,8 @@ impl CosmicTextSystemState {
         }
     }
 
-    /// T3 patch: where each glyph goes, and the line's width, when a letter's own advance is
-    /// rounded and its kerning is not, as Blink does without subpixel positioning.
+    /// T3 patch: where each glyph goes, and the line's width, when a letter's own advance and its
+    /// kerning are each rounded, as Chromium does without subpixel positioning.
     fn whole_advances(
         &self,
         glyphs: &[cosmic_text::LayoutGlyph],
@@ -871,9 +871,9 @@ impl CosmicTextSystemState {
             }
             let own = (metrics.as_ref())
                 .map_or(glyph.w, |(_, metrics)| metrics.advance_width(glyph.glyph_id));
-            places[index] = f32::round(at);
+            places[index] = at;
             // A glyph the shaper gave no width, such as an accent, takes none.
-            at += if glyph.w == 0. { 0. } else { own.round() + glyph.w - own };
+            at += if glyph.w == 0. { 0. } else { own.round() + (glyph.w - own).round() };
         }
         (places, at)
     }
