@@ -121,7 +121,7 @@ fn find_existing_file(
 }
 
 /// `safeDecodeURIComponent`.
-fn safe_decode_uri_component(value: &str) -> String {
+pub(crate) fn safe_decode_uri_component(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -171,35 +171,59 @@ fn resolve_icon_href(href: &str, source_file: &str) -> Vec<String> {
     candidates
 }
 
-/// `decodeHtmlAttribute` for numeric references and the common named ones.
-fn decode_html_attribute(value: &str) -> String {
-    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)&(?:([a-z][a-z\d]*);|#(?:(\d+)|x([a-f\d]+));?)").expect("regex")
+/// Where HTML reads a numeric reference to a C1 control as Windows-1252; 0 where it does not.
+const C1_REPLACEMENTS: [u16; 32] = [
+    0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039,
+    0x0152, 0, 0x017d, 0, 0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc,
+    0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178,
+];
+
+#[derive(serde::Deserialize)]
+struct CharacterReferences {
+    entities: HashMap<String, String>,
+    /// Those HTML also reads without their `;`.
+    legacy: Vec<String>,
+}
+
+/// `decodeHtmlAttribute`: HTML, unlike JSX, reads legacy names without `;` unless `=` or an
+/// alphanumeric follows.
+pub(crate) fn decode_html_attribute(value: &str, html: bool) -> String {
+    static REFERENCES: LazyLock<CharacterReferences> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../assets/html-entities.json")).expect("entities")
     });
+    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)&(?:([a-z][a-z\d]*)([;=]?)|#(?:(\d+)|x([a-f\d]+));?)").expect("regex")
+    });
+    if !value.contains('&') {
+        return value.to_owned();
+    }
     REFERENCE
         .replace_all(value, |captures: &regex::Captures| {
-            if let Some(name) = captures.get(1) {
-                return match name.as_str() {
-                    "amp" => "&",
-                    "quot" => "\"",
-                    "apos" => "'",
-                    "lt" => "<",
-                    "gt" => ">",
-                    "sol" => "/",
-                    "period" => ".",
-                    _ => return captures[0].to_owned(),
-                }
-                .to_owned();
+            if let Some(name) = captures.get(1).map(|name| name.as_str()) {
+                let known = match &captures[2] {
+                    ";" => true,
+                    "" => html && REFERENCES.legacy.iter().any(|legacy| legacy == name),
+                    _ => false,
+                };
+                let decoded = known.then(|| REFERENCES.entities.get(name)).flatten();
+                return decoded.map_or_else(|| captures[0].to_owned(), String::clone);
             }
-            let code = match (captures.get(2), captures.get(3)) {
+            let code = match (captures.get(3), captures.get(4)) {
                 (Some(decimal), _) => decimal.as_str().parse::<u32>().ok(),
                 (_, Some(hex)) => u32::from_str_radix(hex.as_str(), 16).ok(),
                 _ => None,
             };
-            match code.and_then(char::from_u32).filter(|c| *c != '\0') {
-                Some(c) => c.to_string(),
-                None => "\u{FFFD}".into(),
-            }
+            let replaced = code
+                .and_then(|code| code.checked_sub(0x80))
+                .and_then(|index| C1_REPLACEMENTS.get(index as usize))
+                .filter(|code| **code != 0)
+                .map(|code| u32::from(*code));
+            replaced
+                .or(code)
+                .and_then(char::from_u32)
+                .filter(|c| *c != '\0')
+                .unwrap_or('\u{FFFD}')
+                .to_string()
         })
         .into_owned()
 }
@@ -316,7 +340,7 @@ fn extract_icon_hrefs(text: &str, html: bool) -> Vec<String> {
             continue;
         };
         let rel = if html {
-            decode_html_attribute(raw_rel)
+            decode_html_attribute(raw_rel, true)
         } else {
             raw_rel.clone()
         }
@@ -334,7 +358,7 @@ fn extract_icon_hrefs(text: &str, html: bool) -> Vec<String> {
             continue;
         }
         let decoded = if html {
-            decode_html_attribute(href)
+            decode_html_attribute(href, true)
         } else {
             href.clone()
         };

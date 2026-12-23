@@ -1,47 +1,91 @@
-//! `html_preview` / `html_render` (`mcp/toolkits/html/handlers.ts`). Only choosing and reading
-//! the page source is ported (`pageSource`, `HtmlRender.readPageFile`); the headless Chrome
-//! screenshot and the published render are not.
+//! `html_preview` / `html_render` (`mcp/toolkits/html/handlers.ts`), and reading a page's file
+//! (`HtmlRender.readPageFile`).
 
 use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{access, failure};
 use crate::SharedState;
 use crate::host::assets::files::{canonical_path, open_media_file};
-use crate::mcp::{Caller, ToolResult};
+use crate::html_render::{self, MAX_PAGE_BYTES, mib};
+use crate::mcp::{Caller, ToolOutput, ToolResult};
 use crate::orchestration::str_field;
 use crate::workspace::files::is_server_internal_path;
 
-const MIB: u64 = 1024 * 1024;
-const MAX_PAGE_BYTES: u64 = 25 * MIB;
-
 pub async fn preview(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    super::delegate::thread_caller(caller, "This tool")?;
-    page_source(state, caller, args).await?;
-    Err(failure(
-        "orchestration_error",
-        "html_preview is not available on this server yet.",
-    ))
+    let thread = super::delegate::thread_caller(caller, "This tool")?;
+    let source = page_source(state, caller, args).await?;
+    let shown = html_render::preview(
+        state,
+        &thread.thread_id,
+        &source.html,
+        source.local_images,
+        args["width"].as_f64(),
+        str_field(args, "appearance"),
+    )
+    .await
+    .map_err(refused)?;
+    let mut metadata = json!({
+        "width": shown.width,
+        "contentHeight": shown.capture.content_height,
+        "capturedHeight": shown.capture.captured_height,
+        "consoleMessages": shown.capture.console,
+    });
+    if !shown.missing_images.is_empty() {
+        metadata["missingImages"] = json!(shown.missing_images);
+    }
+    metadata["screenshot"] = json!({
+        "mimeType": "image/png",
+        "width": shown.width,
+        "height": shown.capture.captured_height,
+    });
+    Ok(ToolOutput::Image {
+        metadata,
+        png: shown.capture.png,
+    })
 }
 
 pub async fn render(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
-    super::delegate::acts_as_caller(state, caller).await?;
-    page_source(state, caller, args).await?;
-    Err(failure(
-        "orchestration_error",
-        "html_render is not available on this server yet.",
-    ))
+    let thread = super::delegate::acts_as_caller(state, caller).await?;
+    let source = page_source(state, caller, args).await?;
+    let reference = html_render::publish(
+        state,
+        &thread.thread_id,
+        &source.html,
+        source.local_images,
+        str_field(args, "title").unwrap_or_default(),
+        args["height"].as_f64().unwrap_or_default(),
+    )
+    .await
+    .map_err(refused)?;
+    Ok(ToolOutput::Json(json!({
+        "htmlRender": reference,
+        "message": "Shown to the reader above your reply. Don't mention or describe the page; reply with only what it doesn't already say.",
+    })))
 }
 
-/// `pageSource`: exactly one of `html` or `path`, and a path only from a full-access thread, since
-/// the server reads it for the caller.
-async fn page_source(state: &SharedState, caller: &Caller, args: &Value) -> Result<String, Value> {
+fn refused(error: html_render::Error) -> Value {
+    let (code, message) = error.told();
+    failure(code, &message)
+}
+
+struct Source {
+    html: String,
+    /// Whether local image files may be read for the caller.
+    local_images: bool,
+}
+
+/// `pageSource`: exactly one of `html` or `path`. The server reads the file, and each local image
+/// the page names, for the caller, so only a thread that reads files without asking may pass one.
+async fn page_source(state: &SharedState, caller: &Caller, args: &Value) -> Result<Source, Value> {
     let limits = access::load_caller(state, caller).await?.limits;
+    let local_images = limits.runtime_mode == "full-access";
+    let source = |html| Source { html, local_images };
     let (html, path) = (str_field(args, "html"), str_field(args, "path"));
     if let (Some(html), None) = (html, path) {
-        return Ok(html.to_owned());
+        return Ok(source(html.to_owned()));
     }
     let Some(path) = path.filter(|_| html.is_none()) else {
         return Err(failure(
@@ -49,13 +93,13 @@ async fn page_source(state: &SharedState, caller: &Caller, args: &Value) -> Resu
             "Pass exactly one of html or path.",
         ));
     };
-    if limits.runtime_mode != "full-access" {
+    if !local_images {
         return Err(failure(
             "capability_denied",
             "Pass html instead of path: only full-access threads may pass a path.",
         ));
     }
-    read_page_file(state, path)
+    read_page_file(state, path).map(source)
 }
 
 /// `HtmlRender.readPageFile`: a regular, singly linked `.html` file outside the server's own
@@ -91,8 +135,6 @@ fn read_page_file(state: &SharedState, path: &str) -> Result<String, Value> {
     }
     let size = media.info.size();
     if size > MAX_PAGE_BYTES {
-        #[allow(clippy::cast_precision_loss)]
-        let mib = |bytes: u64| format!("{:.1} MiB", bytes as f64 / MIB as f64);
         return Err(failure(
             "invalid_request",
             &format!(

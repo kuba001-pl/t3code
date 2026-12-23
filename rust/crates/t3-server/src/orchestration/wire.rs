@@ -154,7 +154,7 @@ fn tool_output_indicates_failure(text: &str) -> bool {
 }
 
 /// The first / last `n` UTF-16 units of `text`, as JS `slice` would cut them.
-fn utf16_slice(text: &str, start: usize, end: usize) -> String {
+pub(crate) fn utf16_slice(text: &str, start: usize, end: usize) -> String {
     let units: Vec<u16> = text.encode_utf16().collect();
     let end = end.min(units.len());
     String::from_utf16_lossy(&units[start.min(end)..end])

@@ -1210,8 +1210,8 @@ pub fn tool_result(name: &str, result: ToolResult) -> Value {
                 {"type": "text", "text": metadata.to_string()},
                 {
                     "type": "image",
-                    "mimeType": "image/png",
                     "data": base64::engine::general_purpose::STANDARD.encode(png),
+                    "mimeType": "image/png",
                 },
             ],
             "structuredContent": metadata,
@@ -1469,6 +1469,12 @@ async fn run_tool(
     .map_err(|message| format!("Invalid parameters for tool '{name}': {message}"));
     // An image tool answers its own failures, whatever they are.
     if let (Err(message), Some(operation)) = (&checked, image_tool_operation(name)) {
+        // Only this one sends the whole error, which starts with where it arose.
+        let message = if name == "html_preview" {
+            format!("Toolkit.{name}.handle: {message}")
+        } else {
+            message.clone()
+        };
         let failure = json!({"_tag": "AiError", "message": message});
         return Ok(image_tool_failure(name, operation, &failure));
     }

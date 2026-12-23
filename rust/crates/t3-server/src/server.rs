@@ -75,6 +75,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         config.state_dir.clone(),
         config.logs_dir(),
         config.caches_dir(),
+        config.attachments_dir(),
     ] {
         std::fs::create_dir_all(&dir).map_err(io(format!("create {}", dir.display())))?;
     }

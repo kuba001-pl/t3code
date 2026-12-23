@@ -21,7 +21,7 @@ pub mod text;
 pub mod viewer;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -122,6 +122,8 @@ pub struct ServerBrowser {
     previews: Arc<Previews>,
     profiles: Arc<Profiles>,
     pub contexts: Arc<Contexts>,
+    pub installer: Arc<Installer>,
+    base_dir: PathBuf,
     downloads: PathBuf,
     attachments: PathBuf,
     tables: Mutex<Tables>,
@@ -137,11 +139,14 @@ impl ServerBrowser {
         let folder = config.state_dir.join("server-browser");
         let installer = Installer::new(&config.base_dir);
         let base_dir = config.base_dir.clone();
+        let (own_installer, own_base_dir) = (installer.clone(), base_dir.clone());
         Arc::new_cyclic(|server: &std::sync::Weak<Self>| {
             let server = server.clone();
             Self {
                 previews,
                 profiles,
+                installer: own_installer,
+                base_dir: own_base_dir,
                 contexts: Contexts::new(Options {
                     profiles: folder.join("profiles"),
                     executable: Box::new(move || {
@@ -174,7 +179,7 @@ impl ServerBrowser {
     }
 
     /// Follows what clients do to the tabs, from the very first one.
-    pub fn start(self: &Arc<Self>, base_dir: &std::path::Path) {
+    pub fn start(self: &Arc<Self>, base_dir: &Path) {
         let mut events = self.previews.events();
         let server = self.clone();
         tokio::spawn(async move {
@@ -199,6 +204,12 @@ impl ServerBrowser {
                 host_check::setup_command(Some(base_dir))
             );
         }
+    }
+
+    /// Why a browser did not stay up, when the host is to blame.
+    pub async fn diagnose(&self, executable: &Path, error: crate::browser::Error) -> Failure {
+        let command = host_check::setup_command(Some(&self.base_dir));
+        host_check::diagnose(executable, error, command).await
     }
 
     /// Ends every browser process.
