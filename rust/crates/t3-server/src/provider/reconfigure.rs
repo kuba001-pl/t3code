@@ -63,6 +63,8 @@ pub fn start(state: &SharedState) {
 async fn reconcile(providers: &Arc<Providers>, retired: Vec<String>, built: Vec<String>) {
     for instance_id in retired.iter().chain(&built) {
         super::auth::rebuild(providers, instance_id);
+        providers.status.workspaces.forget(instance_id);
+        providers.status.codex_helpers.forget(instance_id);
     }
     for instance_id in &retired {
         providers.close_instance_sessions(instance_id).await;
@@ -71,4 +73,44 @@ async fn reconcile(providers: &Arc<Providers>, retired: Vec<String>, built: Vec<
         let status = providers.status.clone();
         tokio::spawn(async move { status.recheck(&instance_id).await });
     }
+}
+
+/// Closes the sessions of the instances whose secrets are no longer those of `before`.
+async fn retire_changed(providers: &Arc<Providers>, before: &HashMap<String, Value>) {
+    let settings = crate::server_config::read_settings(&providers.engine().config.settings_path());
+    let retired = super::secret_references::resolved(&settings)
+        .into_iter()
+        .filter(|(id, instance)| before.get(id).is_some_and(|before| before != instance))
+        .map(|(id, _)| id)
+        .collect();
+    reconcile(providers, retired, Vec::new()).await;
+}
+
+/// `ProviderInstanceRegistry.reloadSecrets`: asks the secret providers again, for one instance or
+/// for all. The caller checks the instances afterwards.
+pub(crate) async fn reload_secrets(providers: &Arc<Providers>, only: Option<&str>) {
+    let settings = crate::server_config::read_settings(&providers.engine().config.settings_path());
+    let before = super::secret_references::resolved(&settings);
+    super::secret_references::read(&settings, only, true).await;
+    retire_changed(providers, &before).await;
+}
+
+/// `SecretCheck.check`: whether a secret can be read now. The enabled instances that use it run
+/// with the value read.
+pub(crate) async fn check_secret(providers: &Arc<Providers>, reference: &Value) -> bool {
+    let settings = crate::server_config::read_settings(&providers.engine().config.settings_path());
+    let before = super::secret_references::resolved(&settings);
+    if !super::secret_references::read_one(&settings, reference).await {
+        return false;
+    }
+    retire_changed(providers, &before).await;
+    let instances = settings.get("providerInstances").and_then(Value::as_object);
+    for (id, instance) in instances.into_iter().flatten() {
+        if crate::server_config::instance_enabled(id, Some(instance))
+            && super::secret_references::uses(instance, reference)
+        {
+            providers.status.refresh_only(Some(id)).await;
+        }
+    }
+    true
 }

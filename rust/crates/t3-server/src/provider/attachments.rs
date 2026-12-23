@@ -20,6 +20,13 @@ const EXTRACTED_EXTENSIONS: &[&str] = &[
     "docx", "xlsx", "pptx", "odt", "ods", "odp", "rtf", "epub", "ipynb",
 ];
 
+/// `isProviderSendTurnSupportedImageMimeType`.
+pub(crate) fn is_supported_image(mime: &str) -> bool {
+    NATIVE_IMAGE_MIME_TYPES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(mime))
+}
+
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }

@@ -4,9 +4,13 @@
 //! session driver in `muse.rs` does the I/O.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use super::acp_adapter::with_plan_step_durations;
+use super::failure::Failure;
 use super::muse_subagents::{Shared, child_item_status};
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
@@ -14,11 +18,12 @@ use crate::time::now_iso;
 
 pub const DRIVER: &str = "muse";
 /// The adapter's 50 ms delta flush.
+/// The last instant a JavaScript `Date` holds.
+pub const LATEST_DATE_MS: f64 = 8.64e15;
 pub const FLUSH_MS: u64 = 50;
 const TOOLS_WITH_NATIVE_ROWS: &[&str] = &["write_todos", "request_user_input", "workflow"];
 /// Reminder children and other runtime items can start while the model is still retrying.
 const MODEL_OUTPUT_KINDS: &[&str] = &["agentMessage", "reasoning", "toolCall"];
-const MAX_FAILURE_MESSAGE: usize = 4_096;
 
 pub fn native_ref(native_id: &str) -> Value {
     json!({"driver": DRIVER, "nativeId": native_id, "strength": "strong"})
@@ -38,23 +43,16 @@ fn joined_summary(item: &Value) -> Option<String> {
     })
 }
 
-/// `makeProviderFailure` (bounded message).
+/// `makeProviderFailure`.
 pub fn failure(message: &str, class: &str, retryable: Option<bool>, code: Option<&str>) -> Value {
-    let message = if message.encode_utf16().count() <= MAX_FAILURE_MESSAGE {
-        message.to_owned()
-    } else {
-        let mut bounded: String = message.chars().take(MAX_FAILURE_MESSAGE - 1).collect();
-        while bounded.encode_utf16().count() > MAX_FAILURE_MESSAGE - 1 {
-            bounded.pop();
-        }
-        bounded + "…"
-    };
-    let message = if message.is_empty() {
-        "Provider turn failed.".to_owned()
-    } else {
-        message
-    };
-    json!({"class": class, "message": message, "code": code, "retryable": retryable})
+    Failure {
+        class: Some(class),
+        message: Some(message),
+        code,
+        retryable,
+        ..Failure::default()
+    }
+    .build()
 }
 
 /// `formatDuration`.
@@ -394,7 +392,6 @@ impl PendingRequest {
 pub struct Finished {
     pub status: &'static str,
     pub detail: Option<String>,
-    pub broken: bool,
 }
 
 pub struct MuseTurn {
@@ -412,10 +409,13 @@ pub struct MuseTurn {
     settled_requests: HashSet<String>,
     retries: Vec<RetryRow>,
     todo_plan_id: Option<String>,
+    /// The plan as last stored, which times the next one's steps.
+    todo_plan: Option<Value>,
     pub flush_at: Option<tokio::time::Instant>,
     pub interrupt_requested: bool,
     pub compact: bool,
     pub finished: Option<Finished>,
+    pub failure_rows: Vec<Event>,
     /// The nodes as last written: an unchanged node is not written again (`isNodeStored`).
     stored_nodes: HashMap<String, Value>,
 }
@@ -442,10 +442,12 @@ impl MuseTurn {
             settled_requests: HashSet::new(),
             retries: Vec::new(),
             todo_plan_id: None,
+            todo_plan: None,
             flush_at: None,
             interrupt_requested: false,
             compact,
             finished: None,
+            failure_rows: Vec::new(),
             stored_nodes: HashMap::new(),
         }
     }
@@ -960,6 +962,20 @@ impl MuseTurn {
             .clone();
         let node_id = base["nodeId"].as_str().unwrap_or_default().to_owned();
         let all_done = steps.iter().all(|step| step["status"] == "completed");
+        let plan = with_plan_step_durations(
+            &json!({
+                "id": plan_id,
+                "threadId": self.ctx.thread_id,
+                "runId": self.ctx.run_id,
+                "nodeId": node_id,
+                "kind": "todo_list",
+                "status": if all_done { "completed" } else { "active" },
+                "steps": steps,
+            }),
+            self.todo_plan.as_ref(),
+            &time,
+        );
+        self.todo_plan = Some(plan.clone());
         let mut item = base.clone();
         item.insert("nativeItemRef".into(), Value::Null);
         item.insert("type".into(), json!("todo_list"));
@@ -969,19 +985,7 @@ impl MuseTurn {
         item.insert("planId".into(), json!(plan_id));
         item.insert("steps".into(), json!(steps));
         vec![
-            self.event(
-                "plan.updated",
-                Some(&node_id),
-                json!({
-                    "id": plan_id,
-                    "threadId": self.ctx.thread_id,
-                    "runId": self.ctx.run_id,
-                    "nodeId": node_id,
-                    "kind": "todo_list",
-                    "status": if all_done { "completed" } else { "active" },
-                    "steps": steps,
-                }),
-            ),
+            self.event("plan.updated", Some(&node_id), plan),
             self.event(
                 "node.updated",
                 Some(&node_id),
@@ -1374,7 +1378,8 @@ impl MuseTurn {
         (status, detail, params["error"].get("quota").cloned())
     }
 
-    /// `finish`: open items settle, the provider turn ends and a failed turn gets its error row.
+    /// `finish`: open items settle and the provider turn ends. A failed turn leaves its error rows
+    /// in `failure_rows`, for the run's settlement.
     /// The session record and terminal bookkeeping are the driver's.
     pub fn finish(
         &mut self,
@@ -1432,14 +1437,13 @@ impl MuseTurn {
             } else {
                 "provider_error"
             };
-            let mut failure = failure(&message, class, None, None);
-            if usage_limited
-                && let Some(reset) = quota
-                    .and_then(|quota| quota["resetsAtMs"].as_f64())
-                    .filter(|ms| *ms > crate::time::now_ms() as f64)
-            {
-                failure["resetAt"] = json!(crate::time::format_iso(reset as i64));
+            let failure = Failure {
+                class: Some(class),
+                message: Some(&message),
+                reset_at: usage_limit_reset_at(self.shared.usage.as_ref(), quota, &message),
+                ..Failure::default()
             }
+            .build();
             let mut base = self.base_item(&format!("failure:{}", self.native_id), &completed_at);
             let node_id = base["nodeId"].as_str().unwrap_or_default().to_owned();
             base.insert("type".into(), json!("error"));
@@ -1453,15 +1457,36 @@ impl MuseTurn {
                 },
             );
             base.insert("completedAt".into(), json!(completed_at));
-            base.insert("failure".into(), failure);
-            events.push(self.event("turn-item.updated", Some(&node_id), Value::Object(base)));
+            base.insert("failure".into(), failure.clone());
+            let own = self.event("turn-item.updated", Some(&node_id), Value::Object(base));
+            let terminal_id = format!("terminal-failure:{}", self.provider_turn_id());
+            // Every failed turn gets the server's row too, beside the adapter's own.
+            let terminal = self.event(
+                "turn-item.updated",
+                Some(&self.ctx.root_node_id),
+                json!({
+                    "id": ids::provider_turn_item(DRIVER, &terminal_id),
+                    "threadId": self.ctx.thread_id,
+                    "runId": self.ctx.run_id,
+                    "nodeId": self.ctx.root_node_id,
+                    "providerThreadId": self.ctx.provider_thread_id,
+                    "providerTurnId": self.provider_turn_id(),
+                    "nativeItemRef": null,
+                    "parentItemId": null,
+                    "ordinal": 0,
+                    "status": "failed",
+                    "title": if usage_limited { "Usage limit reached" } else { "Provider error" },
+                    "startedAt": completed_at,
+                    "completedAt": completed_at,
+                    "updatedAt": completed_at,
+                    "type": "error",
+                    "failure": failure,
+                }),
+            );
+            self.failure_rows = vec![own, terminal];
         }
         self.ended = true;
-        self.finished = Some(Finished {
-            status,
-            detail,
-            broken,
-        });
+        self.finished = Some(Finished { status, detail });
         events
     }
 }
@@ -1473,6 +1498,43 @@ pub fn is_usage_limit_failure(message: &str) -> bool {
         .any(|word| word == "429");
     let lower = message.to_lowercase();
     has_429 && (lower.contains("quota") || lower.contains("usage limit"))
+}
+
+static NAMED_RESET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\bresets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))",
+    )
+    .expect("a valid built-in pattern")
+});
+
+/// `museUsageLimitResetAt`: when every exhausted window has reset, the latest future time that the
+/// quota, the refusal's own words or the last usage report name.
+fn usage_limit_reset_at(
+    usage: Option<&Value>,
+    quota: Option<&Value>,
+    message: &str,
+) -> Option<String> {
+    let exhausted = |window: &Value| {
+        window["resetsAtMs"].as_f64().filter(|_| {
+            window["usedPercent"]
+                .as_f64()
+                .is_some_and(|used| used >= 100.0)
+        })
+    };
+    let named = NAMED_RESET
+        .captures(message)
+        .and_then(|found| crate::time::parse_iso(&found[1]));
+    [
+        usage.and_then(|usage| exhausted(&usage["window"])),
+        usage.and_then(|usage| exhausted(&usage["weekly"])),
+        quota.and_then(|quota| quota["resetsAtMs"].as_f64()),
+        named.map(|ms| ms as f64),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|ms| *ms > crate::time::now_ms() as f64 && *ms <= LATEST_DATE_MS)
+    .reduce(f64::max)
+    .map(|ms| crate::time::format_iso(ms as i64))
 }
 
 #[cfg(test)]

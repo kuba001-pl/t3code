@@ -341,6 +341,11 @@ async fn fetch_index(cache_dir: &Path) -> Result<Value, Value> {
     Ok(index)
 }
 
+fn cached_index(cache_dir: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(cache_path(cache_dir)).ok()?;
+    decode_index(&text).ok()
+}
+
 /// `recentRegistry`: an index fetched within `max_age`, else a fresh fetch; when the network
 /// fails, the index already loaded or the disk cache.
 async fn recent_index(cache_dir: &Path, max_age: Option<Duration>) -> Result<Value, Value> {
@@ -361,10 +366,7 @@ async fn recent_index(cache_dir: &Path, max_age: Option<Duration>) -> Result<Val
             if let Some(index) = &state.index {
                 return Ok(index.clone());
             }
-            let cached = std::fs::read_to_string(cache_path(cache_dir))
-                .ok()
-                .and_then(|text| decode_index(&text).ok());
-            match cached {
+            match cached_index(cache_dir) {
                 Some(index) => {
                     state.index = Some(index.clone());
                     Ok(index)
@@ -377,6 +379,21 @@ async fn recent_index(cache_dir: &Path, max_age: Option<Duration>) -> Result<Val
 
 /// `refreshRegistry()` as `prepare` calls it: always a fresh fetch, falling back the same way.
 pub(crate) async fn recent_index_for_prepare(cache_dir: &Path) -> Result<Value, Value> {
+    recent_index(cache_dir, None).await
+}
+
+/// `loadRegistry`: the index already loaded, else the disk cache, else a fetch.
+pub(super) async fn loaded_index(cache_dir: &Path) -> Result<Value, Value> {
+    {
+        let mut state = state().lock().await;
+        if let Some(index) = &state.index {
+            return Ok(index.clone());
+        }
+        if let Some(index) = cached_index(cache_dir) {
+            state.index = Some(index.clone());
+            return Ok(index);
+        }
+    }
     recent_index(cache_dir, None).await
 }
 
@@ -411,19 +428,36 @@ pub(crate) fn resolve_distribution(
     agent: &Value,
     target: Option<&str>,
 ) -> Option<(&'static str, Value)> {
+    preferred_distribution(agent, target, "auto", false)
+}
+
+/// `resolveAcpRegistryDistribution`. An executable of the user's own (`overridden`) runs a glibc
+/// build's arguments on musl too.
+pub(super) fn preferred_distribution(
+    agent: &Value,
+    target: Option<&str>,
+    preference: &str,
+    overridden: bool,
+) -> Option<(&'static str, Value)> {
     let candidates: Vec<&str> = match target {
         Some("windows-aarch64") => vec!["windows-aarch64", "windows-x86_64"],
         Some(target) => vec![target],
         None => Vec::new(),
     };
     let distribution = &agent["distribution"];
-    if let Some(binary) = candidates
-        .iter()
-        .find_map(|t| distribution["binary"].get(*t))
-    {
+    let wanted = |kind: &str| preference == "auto" || preference == kind;
+    let binary = candidates.iter().find_map(|target| {
+        let binaries = &distribution["binary"];
+        binaries.get(*target).or_else(|| {
+            overridden
+                .then(|| binaries.get(target.trim_end_matches("-musl")))
+                .flatten()
+        })
+    });
+    if let Some(binary) = binary.filter(|_| wanted("binary")) {
         return Some(("binary", binary.clone()));
     }
-    for kind in ["npx", "uvx"] {
+    for kind in ["npx", "uvx"].into_iter().filter(|kind| wanted(kind)) {
         if let Some(entry) = distribution.get(kind) {
             return Some((kind, entry.clone()));
         }

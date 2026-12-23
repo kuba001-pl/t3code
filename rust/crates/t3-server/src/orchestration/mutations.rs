@@ -1191,13 +1191,20 @@ pub fn decide_thread_mutation_with(
     }
     let detaching = match cmd.kind {
         "thread.archive" | "thread.settle" => true,
-        // Agent sessions cannot switch runtime mode in place.
-        "thread.runtime-mode.set" => true,
         // A repaired project folder keeps the thread's path, but its sessions run in the old one.
         "thread.workspace.move" => true,
         _ => workspace_changed || tool_overrides_changed,
     };
-    let sessions = if detaching {
+    let sessions = if cmd.kind == "thread.runtime-mode.set" {
+        // A session that takes a new mode with its next turn stays open.
+        live_sessions(connection, tid)?
+            .into_iter()
+            .filter(|session| {
+                session["capabilities"]["sessions"]["supportsRuntimeModeSwitchInSession"]
+                    != json!(true)
+            })
+            .collect()
+    } else if detaching {
         live_sessions(connection, tid)?
     } else {
         selection_sessions
@@ -3076,10 +3083,21 @@ pub fn queued_cancel_events(
     Ok(events)
 }
 
+/// `worktreeSetupPending`: a run that never started because its worktree failed holds the queue.
+pub(super) fn worktree_setup_pending(thread: &Value, runs: &[Value]) -> bool {
+    is_null(thread, "worktreePath")
+        && runs.iter().any(|run| {
+            matches!(run_status(run), "failed" | "interrupted")
+                && is_null(run, "startedAt")
+                && run.pointer("/workspacePreparation/type") == Some(&json!("worktree"))
+        })
+}
+
 /// `queued-run.edit`.
 pub fn decide_queued_edit(
     connection: &Connection,
     cmd: &Cmd<'_>,
+    settings: &Map<String, Value>,
     now: &str,
 ) -> Result<Plan, Refusal> {
     let run_id = cmd.str("runId").unwrap_or_default();
@@ -3116,6 +3134,21 @@ pub fn decide_queued_edit(
     {
         return refuse("A guest's message cannot be edited. Cancel it instead.");
     }
+    let thread = load_thread(connection, cmd.thread_id)?;
+    let selection = match cmd.get("modelSelection") {
+        Some(selection) => selection,
+        None if super::queued_start::follows_current_conversation(&message) => {
+            &thread["modelSelection"]
+        }
+        None => &run["modelSelection"],
+    };
+    let sent = cmd.get("attachments").unwrap_or(&message["attachments"]);
+    super::goal_command::ensure_supported(
+        settings,
+        str_field(selection, "instanceId").unwrap_or_default(),
+        text,
+        sent.as_array().map_or(0, Vec::len),
+    )?;
     let node_id = str_field(&run, "rootNodeId").map(str::to_owned);
     let instance_of = |run: &Value| str_field(run, "providerInstanceId").map(str::to_owned);
     let mut events = Vec::new();
@@ -3226,14 +3259,7 @@ pub fn decide_queue_resume(
                 .map(|(run, _)| str_field(&run, "id").unwrap_or_default().to_owned()),
         );
     }
-    // `worktreeSetupPending`: a run that never started because its worktree failed holds the queue.
-    if is_null(&thread, "worktreePath")
-        && all_runs.iter().any(|run| {
-            matches!(run_status(run), "failed" | "interrupted")
-                && is_null(run, "startedAt")
-                && run.pointer("/workspacePreparation/type") == Some(&json!("worktree"))
-        })
-    {
+    if worktree_setup_pending(&thread, &all_runs) {
         return refuse("Retry worktree setup or choose a workspace before resuming the queue.");
     }
     let mut events = Vec::new();
@@ -3254,11 +3280,11 @@ pub fn decide_queue_resume(
         );
     }
     if events.is_empty() {
-        events.push(thread_event(
+        events.push(Event::new(
             cmd.thread_id,
             "thread.metadata-updated",
             now,
-            thread,
+            canonical_thread(thread),
         ));
     }
     Ok(Plan {

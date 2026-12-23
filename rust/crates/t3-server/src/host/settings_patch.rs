@@ -170,7 +170,7 @@ pub fn derive_legacy_project_overrides(settings: &mut Map<String, Value>) {
 }
 
 /// `globalIdleCompaction`.
-fn global_idle_compaction(settings: &Map<String, Value>) -> Value {
+pub fn global_idle_compaction(settings: &Map<String, Value>) -> Value {
     if let Some(mode) = settings.get("idleCompaction").filter(|v| v.is_string()) {
         return mode.clone();
     }

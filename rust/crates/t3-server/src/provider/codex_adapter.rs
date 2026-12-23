@@ -5,13 +5,15 @@
 //! `turn/plan/updated` todo list, the approval and user-input request handlers, token usage and
 //! `finalizeCodexTurn`).
 //!
-//! Ported for a root turn of a top-level thread: subagents, goals, retries, MCP app resources,
-//! proposed plans, image generation and compaction notices are not mapped here.
+//! `codex_outcome` maps what happens to the turn itself, `codex_items` image work and how tool
+//! calls present themselves.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
+use super::codex_items::{APP_READ, drop_app, readable_app, tool_fields};
+use super::codex_outcome::event_time;
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
 use crate::provider::acp_adapter::with_plan_step_durations;
@@ -69,14 +71,24 @@ pub struct Pending {
     pub node: Value,
     pub turn_item: Value,
     pub kind: PendingKind,
+    /// The native thread that asked and its runtime mode, which an answer for the session holds in.
+    pub asked_in: Option<(String, String)>,
 }
 
 #[derive(Clone)]
 pub enum PendingKind {
     Approval,
+    /// `execCommandApproval` and `applyPatchApproval`.
+    LegacyApproval,
     /// `item/permissions/requestApproval`: the permissions Codex asked for.
     Permissions(Value),
     UserInput,
+    /// `mcpServer/elicitation/request`: what the server asked.
+    Elicitation {
+        payload: Value,
+        /// T3's own request, whose answer it reads from the thread's MCP session.
+        own: bool,
+    },
 }
 
 /// A token breakdown; `cache_creation` is absent when Codex does not report cache writes.
@@ -231,6 +243,24 @@ impl TurnTokenUsageState {
     }
 }
 
+/// The running tool items by id, in the order they started.
+#[derive(Default)]
+struct OpenTools(Vec<(String, (Value, Value))>);
+
+impl OpenTools {
+    fn insert(&mut self, id: String, tool: (Value, Value)) {
+        match self.0.iter_mut().find(|(known, _)| *known == id) {
+            Some((_, known)) => *known = tool,
+            None => self.0.push((id, tool)),
+        }
+    }
+
+    fn remove(&mut self, id: &str) -> Option<(Value, Value)> {
+        let at = self.0.iter().position(|(known, _)| known == id)?;
+        Some(self.0.remove(at).1)
+    }
+}
+
 pub struct CodexTurn {
     pub ctx: CodexContext,
     /// When each native item was first seen (its `startedAt`).
@@ -239,8 +269,29 @@ pub struct CodexTurn {
     /// File change kinds by item, for the approval prompt.
     file_changes: HashMap<String, BTreeMap<String, Value>>,
     texts: Vec<(String, Text)>,
+    pub(super) outcome: super::codex_outcome::Outcome,
+    pub(super) images: super::codex_items::ImageWork,
+    /// Final answers still open, in the order they started (`finalAnswerItemIdsByTurn`).
+    open_answers: Vec<String>,
+    completed_answers: HashSet<String>,
+    /// Final answers a retry cut off, and whether a later one replaced each.
+    retried_answers: Vec<(String, bool)>,
+    async_messages: HashSet<String>,
+    /// The turn was sent a prompt, and whether Codex recorded it: Codex can answer `turn/start`
+    /// before that, so an interrupted turn may have dropped it.
+    pub sent_prompt: bool,
+    pub(super) prompt_recorded: bool,
+    prompt_dropped: bool,
+    /// The assistant messages the finished turn reported.
+    reported_messages: HashSet<String>,
+    /// Finished calls whose MCP App is still being read (`pendingMcpAppCaptures`).
+    apps: Vec<(String, Value)>,
+    /// The turn has ended; what its background work still reports is written at once.
+    pub(super) settled: bool,
+    /// The run goes on in a new native turn, so nothing here was cut off.
+    pub(super) continues: bool,
     /// Tool items still running, with their last turn item and node.
-    open_tools: HashMap<String, (Value, Value)>,
+    open_tools: OpenTools,
     /// The terminal each command runs in, by item id.
     processes: HashMap<String, String>,
     plan: Option<(String, String, Option<Value>)>,
@@ -308,7 +359,20 @@ impl CodexTurn {
             phases: HashMap::new(),
             file_changes: HashMap::new(),
             texts: Vec::new(),
-            open_tools: HashMap::new(),
+            outcome: super::codex_outcome::Outcome::default(),
+            images: super::codex_items::ImageWork::default(),
+            open_answers: Vec::new(),
+            completed_answers: HashSet::new(),
+            retried_answers: Vec::new(),
+            async_messages: HashSet::new(),
+            sent_prompt: false,
+            prompt_recorded: false,
+            prompt_dropped: false,
+            reported_messages: HashSet::new(),
+            apps: Vec::new(),
+            settled: false,
+            continues: false,
+            open_tools: OpenTools::default(),
             processes: HashMap::new(),
             plan: None,
             proposed_plans: HashMap::new(),
@@ -328,7 +392,7 @@ impl CodexTurn {
         }
     }
 
-    fn event(&self, kind: &'static str, node: Option<&str>, payload: Value) -> Event {
+    pub(super) fn event(&self, kind: &'static str, node: Option<&str>, payload: Value) -> Event {
         Event::new(&self.ctx.thread_id, kind, &now_iso(), payload)
             .run(Some(&self.ctx.run_id))
             .node(node)
@@ -336,7 +400,18 @@ impl CodexTurn {
             .instance(Some(&self.ctx.instance_id))
     }
 
-    fn started_at(&mut self, native_id: &str) -> String {
+    /// How many rows took a place in the turn so far (`itemPositions`).
+    pub(super) fn positions(&self) -> usize {
+        self.started.len()
+    }
+
+    pub(super) fn start_position(&mut self, native_id: &str, at: &str) {
+        self.started
+            .entry(native_id.to_owned())
+            .or_insert_with(|| at.to_owned());
+    }
+
+    pub(super) fn started_at(&mut self, native_id: &str) -> String {
         self.started
             .entry(native_id.to_owned())
             .or_insert_with(now_iso)
@@ -371,7 +446,7 @@ impl CodexTurn {
         self.turn_event(self.provider_turn())
     }
 
-    fn base_node(
+    pub(super) fn base_node(
         &self,
         native_id: &str,
         id: &str,
@@ -400,7 +475,7 @@ impl CodexTurn {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn base_item(
+    pub(super) fn base_item(
         &self,
         native_id: &str,
         id: &str,
@@ -478,20 +553,17 @@ impl CodexTurn {
             return Vec::new();
         }
         match method {
-            "item/started" => {
-                let item = &params["item"];
-                if item["type"] != "reasoning"
-                    && let (Some(id), Some(at)) =
-                        (item["id"].as_str(), params["startedAtMs"].as_i64())
-                {
-                    self.started
-                        .entry(id.to_owned())
-                        .or_insert_with(|| crate::time::format_iso(at));
-                }
-                self.on_item(item, false)
+            "item/started" => self.on_item_started(params),
+            "item/completed" => self.on_item_completed(params),
+            APP_READ => self.on_app(params),
+            "error" => self.on_error(params),
+            "hook/completed" => self.on_hook(&params["run"]),
+            "item/autoApprovalReview/completed" => {
+                self.on_auto_review(params);
+                Vec::new()
             }
-            "item/completed" => self.on_item(&params["item"], true),
             "item/agentMessage/delta" => {
+                let recovered = self.recover();
                 let item_id = params["itemId"].as_str().unwrap_or_default().to_owned();
                 self.append(
                     item_id.clone(),
@@ -499,9 +571,14 @@ impl CodexTurn {
                     &item_id,
                     params["delta"].as_str().unwrap_or_default(),
                 );
-                Vec::new()
+                recovered
             }
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                let delta = params["delta"].as_str().unwrap_or_default();
+                if delta.is_empty() {
+                    return Vec::new();
+                }
+                let recovered = self.recover();
                 let item_id = params["itemId"].as_str().unwrap_or_default();
                 let (stream, index) = if method == "item/reasoning/summaryTextDelta" {
                     ("summary", params["summaryIndex"].as_i64().unwrap_or(0))
@@ -509,15 +586,11 @@ impl CodexTurn {
                     ("content", params["contentIndex"].as_i64().unwrap_or(0))
                 };
                 let key = self.reasoning_key(item_id, stream, index);
-                self.append(
-                    key,
-                    TextKind::Reasoning,
-                    item_id,
-                    params["delta"].as_str().unwrap_or_default(),
-                );
-                Vec::new()
+                self.append(key, TextKind::Reasoning, item_id, delta);
+                recovered
             }
             "item/plan/delta" => {
+                let recovered = self.recover();
                 let item_id = params["itemId"].as_str().unwrap_or_default().to_owned();
                 self.append(
                     item_id.clone(),
@@ -525,11 +598,65 @@ impl CodexTurn {
                     &item_id,
                     params["delta"].as_str().unwrap_or_default(),
                 );
-                Vec::new()
+                recovered
             }
-            "turn/plan/updated" => self.on_plan(params),
+            "turn/plan/updated" => {
+                let mut events = self.recover();
+                events.extend(self.on_plan(params));
+                events
+            }
             "thread/tokenUsage/updated" => self.on_tokens(&params["tokenUsage"]),
             _ => Vec::new(),
+        }
+    }
+
+    fn on_item_started(&mut self, params: &Value) -> Vec<Event> {
+        let item = &params["item"];
+        let id = item["id"].as_str().unwrap_or_default();
+        let at = event_time(&params["startedAtMs"]);
+        let kind = item["type"].as_str().unwrap_or_default();
+        match kind {
+            "contextCompaction" => return vec![self.on_compaction(id, "running", &at)],
+            "userMessage" => {
+                self.prompt_recorded = true;
+                return Vec::new();
+            }
+            "subAgentActivity" => return Vec::new(),
+            _ => {}
+        }
+        let mut events = self.recover();
+        if kind != "reasoning" {
+            self.start_position(id, &at);
+        }
+        events.extend(self.on_item(item, false));
+        events
+    }
+
+    fn on_item_completed(&mut self, params: &Value) -> Vec<Event> {
+        let item = &params["item"];
+        match item["type"].as_str() {
+            Some("contextCompaction") => {
+                let id = item["id"].as_str().unwrap_or_default();
+                vec![self.on_compaction(id, "completed", &event_time(&params["completedAtMs"]))]
+            }
+            Some("userMessage") => {
+                self.prompt_recorded = true;
+                Vec::new()
+            }
+            _ => self.on_item(item, true),
+        }
+    }
+
+    /// Final answers still open when Codex retries: its next attempt may write them again.
+    pub(super) fn note_retried_answers(&mut self) {
+        for id in &self.open_answers {
+            if !self
+                .retried_answers
+                .iter()
+                .any(|(retried, _)| retried == id)
+            {
+                self.retried_answers.push((id.clone(), false));
+            }
         }
     }
 
@@ -565,9 +692,8 @@ impl CodexTurn {
 
     /// The process ids of the turn's running commands (`collectTrackedTerminals`).
     pub fn terminals(&self) -> Vec<String> {
-        self.open_tools
-            .keys()
-            .filter_map(|id| self.processes.get(id).cloned())
+        let open = self.open_tools.0.iter();
+        open.filter_map(|(id, _)| self.processes.get(id).cloned())
             .collect()
     }
 
@@ -619,6 +745,28 @@ impl CodexTurn {
             )
         };
         let interrupted = self.interrupted && !completed;
+        let ends = completed || interrupted;
+        let answer = kind == TextKind::Assistant && self.open_answers.iter().any(|id| id == key);
+        if answer {
+            // Other vendors' models leave messages untagged; only a tagged answer can repeat one.
+            let tagged = self
+                .phases
+                .get(key)
+                .is_some_and(|phase| phase == "final_answer");
+            let answered = !self.completed_answers.is_empty();
+            let repeats = if ends {
+                answered && (text.is_empty() || tagged && self.completed_answers.contains(&text))
+            } else {
+                tagged && (answered || self.open_answers.first().is_none_or(|first| first != key))
+            };
+            if repeats {
+                return Vec::new();
+            }
+            if ends {
+                self.images.answer = Some((key.to_owned(), text.clone(), interrupted));
+                self.completed_answers.insert(text.clone());
+            }
+        }
         let now = now_iso();
         let status = if interrupted {
             "interrupted"
@@ -636,56 +784,7 @@ impl CodexTurn {
         let item_id = turn_item_id(key);
         let streaming = !completed && !interrupted;
         match kind {
-            TextKind::Assistant => {
-                let message_id = message_id(key);
-                let node = self.base_node(
-                    &native_item_id,
-                    &node_id,
-                    "assistant_message",
-                    status,
-                    &started_at,
-                    &completed_at,
-                );
-                let message = json!({
-                    "createdBy": "agent",
-                    "creationSource": "provider",
-                    "id": message_id,
-                    "threadId": self.ctx.thread_id,
-                    "runId": self.run_json(),
-                    "nodeId": node_id,
-                    "role": "assistant",
-                    "text": text,
-                    "attachments": [],
-                    "streaming": streaming,
-                    "createdAt": started_at,
-                    "updatedAt": now,
-                });
-                let mut extra = Map::new();
-                extra.insert("type".into(), json!("assistant_message"));
-                if let Some(phase) = self.phases.get(key) {
-                    extra.insert("phase".into(), json!(phase));
-                }
-                extra.insert("messageId".into(), json!(message_id));
-                extra.insert("text".into(), json!(text));
-                extra.insert("streaming".into(), json!(streaming));
-                let item = self.base_item(
-                    &native_item_id,
-                    &item_id,
-                    &node_id,
-                    status,
-                    &started_at,
-                    &completed_at,
-                    &now,
-                    Value::Object(extra),
-                );
-                let mut events = vec![self.event("node.updated", Some(&node_id), node)];
-                // Only the finished text is a message; the turn item streams.
-                if !streaming {
-                    events.push(self.event("message.updated", Some(&node_id), message));
-                }
-                events.push(self.event("turn-item.updated", Some(&node_id), item));
-                events
-            }
+            TextKind::Assistant => self.assistant_events(key, &started_at, status, &text),
             TextKind::Plan => {
                 let plan_id = self
                     .proposed_plans
@@ -754,31 +853,160 @@ impl CodexTurn {
         }
     }
 
+    /// `buildAgentMessageArtifacts`: only finished text is a message; the turn item streams.
+    fn assistant_events(&self, id: &str, started_at: &str, status: &str, text: &str) -> Vec<Event> {
+        let now = now_iso();
+        let streaming = status == "running";
+        let completed_at = if streaming { Value::Null } else { json!(now) };
+        let (node_id, message_id) = (node_id(id), message_id(id));
+        let node = self.base_node(
+            id,
+            &node_id,
+            "assistant_message",
+            status,
+            started_at,
+            &completed_at,
+        );
+        let mut events = vec![self.event("node.updated", Some(&node_id), node)];
+        if !matches!(status, "running" | "cancelled") {
+            let message = json!({
+                "createdBy": "agent",
+                "creationSource": "provider",
+                "id": message_id,
+                "threadId": self.ctx.thread_id,
+                "runId": self.run_json(),
+                "nodeId": node_id,
+                "role": "assistant",
+                "text": text,
+                "attachments": [],
+                "streaming": false,
+                "createdAt": started_at,
+                "updatedAt": now,
+            });
+            events.push(self.event("message.updated", Some(&node_id), message));
+        }
+        let mut extra = Map::new();
+        extra.insert("type".into(), json!("assistant_message"));
+        if let Some(phase) = self.phases.get(id) {
+            extra.insert("phase".into(), json!(phase));
+        }
+        if self.async_messages.contains(id) {
+            extra.insert("delivery".into(), json!("async"));
+        }
+        extra.insert("messageId".into(), json!(message_id));
+        extra.insert("text".into(), json!(text));
+        extra.insert("streaming".into(), json!(streaming));
+        let item = self.base_item(
+            id,
+            &turn_item_id(id),
+            &node_id,
+            status,
+            started_at,
+            &completed_at,
+            &now,
+            Value::Object(extra),
+        );
+        events.push(self.event("turn-item.updated", Some(&node_id), item));
+        events
+    }
+
+    /// A finished answer in full, over what its row showed before.
+    pub(super) fn write_answer(&mut self, id: &str, text: &str, interrupted: bool) -> Vec<Event> {
+        let started_at = self.started_at(id);
+        let status = if interrupted {
+            "interrupted"
+        } else {
+            "completed"
+        };
+        self.assistant_events(id, &started_at, status, text)
+    }
+
+    fn on_agent_message(&mut self, id: &str, item: &Value, completed: bool) -> Vec<Event> {
+        let asynchronous = item["delivery"] == "async";
+        if completed
+            && asynchronous
+            && let Some(questions) = item["questions"].as_array().filter(|list| !list.is_empty())
+        {
+            self.open_answers.retain(|open| open != id);
+            return self.async_questions(id, questions);
+        }
+        if let Some(phase) = item["phase"].as_str() {
+            self.phases.insert(id.to_owned(), phase.to_owned());
+        }
+        if asynchronous {
+            self.async_messages.insert(id.to_owned());
+        }
+        let answers = item["phase"].is_null() || item["phase"] == "final_answer";
+        if answers && !self.open_answers.iter().any(|open| open == id) {
+            self.open_answers.push(id.to_owned());
+        }
+        let started_at = self.started_at(id);
+        if !completed {
+            if answers {
+                self.retried_answers.retain(|(retried, _)| retried != id);
+            }
+            return Vec::new();
+        }
+        let text = item["text"].as_str().unwrap_or_default();
+        self.open_text(id, TextKind::Assistant, started_at);
+        let events = self.write_text(id, true, Some(text));
+        self.open_answers.retain(|open| open != id);
+        self.retried_answers.retain(|(retried, _)| retried != id);
+        if answers && !text.trim().is_empty() {
+            for (_, superseded) in &mut self.retried_answers {
+                *superseded = true;
+            }
+        }
+        events
+    }
+
+    /// Questions Codex asks without waiting: the answer goes back as a message.
+    fn async_questions(&mut self, id: &str, questions: &[Value]) -> Vec<Event> {
+        let questions: Vec<Value> = questions
+            .iter()
+            .enumerate()
+            .map(|(index, question)| {
+                let options: Vec<Value> = question["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|label| json!({"label": label, "description": ""}))
+                    .collect();
+                json!({"id": index.to_string(), "header": "Question",
+                    "question": question["title"], "options": options})
+            })
+            .collect();
+        let (mut request, node, mut item) =
+            self.question_card(id, &format!("async:{id}"), &questions);
+        request["responseCapability"] = json!({"type": "message"});
+        item["responseMode"] = json!("message");
+        self.card_events(&request, &node, &item)
+    }
+
+    fn open_text(&mut self, key: &str, kind: TextKind, started_at: String) {
+        if !self.texts.iter().any(|(open, _)| open == key) {
+            self.texts.push((
+                key.to_owned(),
+                Text {
+                    kind,
+                    native_item_id: key.to_owned(),
+                    started_at,
+                    text: String::new(),
+                    dirty: false,
+                    completed: false,
+                },
+            ));
+        }
+    }
+
     fn on_item(&mut self, item: &Value, completed: bool) -> Vec<Event> {
         let Some(id) = item["id"].as_str().map(str::to_owned) else {
             return Vec::new();
         };
         match item["type"].as_str().unwrap_or_default() {
-            "agentMessage" => {
-                if let Some(phase) = item["phase"].as_str() {
-                    self.phases.insert(id.clone(), phase.to_owned());
-                }
-                self.started_at(&id);
-                if !completed {
-                    return Vec::new();
-                }
-                let text = item["text"].as_str().unwrap_or_default();
-                if !self.texts.iter().any(|(key, _)| *key == id) {
-                    if text.is_empty() {
-                        return Vec::new();
-                    }
-                    self.append(id.clone(), TextKind::Assistant, &id, text);
-                }
-                self.write_text(&id, true, Some(text))
-            }
+            "agentMessage" => self.on_agent_message(&id, item, completed),
             "reasoning" => {
                 if !completed {
-                    self.started_at(&id);
                     return Vec::new();
                 }
                 let mut events = Vec::new();
@@ -793,7 +1021,8 @@ impl CodexTurn {
                             }
                             self.append(key.clone(), TextKind::Reasoning, &id, final_text);
                         }
-                        events.extend(self.write_text(&key, true, Some(final_text)));
+                        let final_text = Some(final_text).filter(|text| !text.is_empty());
+                        events.extend(self.write_text(&key, true, final_text));
                     }
                 }
                 // Parts that streamed but the completed item no longer lists.
@@ -812,20 +1041,26 @@ impl CodexTurn {
                 if let Some(process) = item["processId"].as_str() {
                     self.processes.insert(id.clone(), process.to_owned());
                 }
-                self.tool_item(&id, item, |turn, status| {
+                let mut output = item["aggregatedOutput"].clone();
+                if item["status"] == "declined"
+                    && let Some(denial) = self.take_denial(&id)
+                    && output.as_str().is_none_or(str::is_empty)
+                {
+                    output = json!(denial);
+                }
+                self.tool_item(&id, item, |turn| {
                     let mut extra = Map::new();
                     if item["status"] == "declined" {
                         extra.insert("toolNonExecutionKind".into(), json!("declined"));
                     }
                     extra.insert("type".into(), json!("command_execution"));
                     extra.insert("input".into(), item["command"].clone());
-                    if !item["aggregatedOutput"].is_null() {
-                        extra.insert("output".into(), item["aggregatedOutput"].clone());
+                    if !output.is_null() {
+                        extra.insert("output".into(), output);
                     }
                     if !item["exitCode"].is_null() {
                         extra.insert("exitCode".into(), item["exitCode"].clone());
                     }
-                    let _ = status;
                     // Matches the continuation offered when it completes after the turn; a
                     // subagent's command wakes no one.
                     if !turn.ctx.child {
@@ -846,7 +1081,7 @@ impl CodexTurn {
                 if !completed {
                     return Vec::new();
                 }
-                self.tool_item(&id, item, |_, _| {
+                self.tool_item(&id, item, |_| {
                     let first = changes.first()?;
                     let mut extra = Map::new();
                     if item["status"] == "declined" {
@@ -902,75 +1137,68 @@ impl CodexTurn {
                     return Vec::new();
                 }
                 let text = item["text"].as_str().unwrap_or_default();
-                if !self.texts.iter().any(|(key, _)| *key == id) {
-                    let started_at = self.started_at(&id);
-                    self.texts.push((
-                        id.clone(),
-                        Text {
-                            kind: TextKind::Plan,
-                            native_item_id: id.clone(),
-                            started_at,
-                            text: String::new(),
-                            dirty: false,
-                            completed: false,
-                        },
-                    ));
-                }
+                let started_at = self.started_at(&id);
+                self.open_text(&id, TextKind::Plan, started_at);
                 self.write_text(&id, true, (!text.is_empty()).then_some(text))
             }
-            "mcpToolCall" | "dynamicToolCall" => self.tool_item(&id, item, |_, status| {
-                let tool_name = if item["type"] == "mcpToolCall" {
-                    format!(
-                        "{}.{}",
-                        item["server"].as_str().unwrap_or_default(),
-                        item["tool"].as_str().unwrap_or_default()
-                    )
-                } else {
-                    [item["namespace"].as_str(), item["tool"].as_str()]
-                        .into_iter()
-                        .flatten()
-                        .map(str::trim)
-                        .filter(|part| !part.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(".")
-                };
-                let mut extra = Map::new();
-                extra.insert("type".into(), json!("dynamic_tool"));
-                extra.insert("toolName".into(), json!(tool_name));
-                extra.insert("input".into(), item["arguments"].clone());
-                extra.insert("status".into(), json!(status));
-                let output = if item["type"] == "mcpToolCall" {
-                    if !item["result"].is_null() {
-                        Some(item["result"].clone())
-                    } else if !item["error"].is_null() {
-                        Some(item["error"].clone())
-                    } else {
-                        None
-                    }
-                } else if !item["contentItems"].is_null() {
-                    Some(item["contentItems"].clone())
-                } else if item["success"] == false {
-                    Some(json!({"success": false}))
-                } else {
-                    None
-                };
-                if let Some(output) = output {
-                    extra.insert("output".into(), output);
+            "mcpToolCall" | "dynamicToolCall" => {
+                if completed && readable_app(item).is_some() {
+                    self.open_tools.remove(&id);
+                    self.apps.push((id, item.clone()));
+                    return Vec::new();
                 }
-                Some(Value::Object(extra))
-            }),
+                self.dynamic_tool(&id, item)
+            }
+            "imageGeneration" => self.on_image_job(&id, item, completed),
+            "imageView" if completed => {
+                let call = json!({"type": "dynamicToolCall", "tool": "view_image",
+                    "arguments": {"path": item["path"]}});
+                let mut extra = Value::Object(tool_fields(&call, "completed"));
+                extra["type"] = json!("dynamic_tool");
+                extra["viewedImagePath"] = item["path"].clone();
+                self.untracked_tool(&id, "completed", extra)
+            }
             _ => Vec::new(),
         }
+    }
+
+    fn dynamic_tool(&mut self, id: &str, item: &Value) -> Vec<Event> {
+        let (status, _) = item_status(item["status"].as_str());
+        let mut extra = Value::Object(tool_fields(item, status));
+        extra["type"] = json!("dynamic_tool");
+        self.tool_item_with_status(id, status, |_| Some(extra))
+    }
+
+    /// A finished call's row with the app it shows; without one it is a plain row. The turn may
+    /// have settled the row already, which leaves the app without a use.
+    fn on_app(&mut self, params: &Value) -> Vec<Event> {
+        let id = &params["itemId"];
+        let Some(index) = self.apps.iter().position(|(waiting, _)| id == waiting) else {
+            drop_app(params);
+            return Vec::new();
+        };
+        let (id, item) = self.apps.remove(index);
+        let mut events = self.dynamic_tool(&id, &item);
+        if !params["app"].is_null()
+            && let Some(row) = events.last_mut()
+        {
+            let mut result = item["result"].clone();
+            if item["status"] == "failed" {
+                result["isError"] = json!(true);
+            }
+            row.payload["output"] = super::mcp_app::output(params["app"].clone(), result);
+        }
+        events
     }
 
     fn tool_item(
         &mut self,
         id: &str,
         item: &Value,
-        build: impl FnOnce(&Self, &str) -> Option<Value>,
+        build: impl FnOnce(&Self) -> Option<Value>,
     ) -> Vec<Event> {
         let (status, _) = item_status(item["status"].as_str());
-        self.tool_item_with_status(id, status, |turn| build(turn, status))
+        self.tool_item_with_status(id, status, build)
     }
 
     fn tool_item_with_status(
@@ -982,10 +1210,25 @@ impl CodexTurn {
         let Some(extra) = build(self) else {
             return Vec::new();
         };
+        let events = self.untracked_tool(id, status, extra);
+        if status != "running" {
+            self.open_tools.remove(id);
+        } else if let [node, item] = events.as_slice() {
+            let tool = (node.payload.clone(), item.payload.clone());
+            self.open_tools.insert(id.to_owned(), tool);
+        }
+        events
+    }
+
+    /// A tool call's node and row, which the turn's end leaves alone.
+    pub(super) fn untracked_tool(&mut self, id: &str, status: &str, extra: Value) -> Vec<Event> {
         let started_at = self.started_at(id);
         let now = now_iso();
-        let done = status != "running";
-        let completed_at = if done { json!(now) } else { Value::Null };
+        let completed_at = if status == "running" {
+            Value::Null
+        } else {
+            json!(now)
+        };
         let node_id = node_id(id);
         let node = self.base_node(
             id,
@@ -1005,12 +1248,6 @@ impl CodexTurn {
             &now,
             extra,
         );
-        if done {
-            self.open_tools.remove(id);
-        } else {
-            self.open_tools
-                .insert(id.to_owned(), (node.clone(), item.clone()));
-        }
         vec![
             self.event("node.updated", Some(&node_id), node),
             self.event("turn-item.updated", Some(&node_id), item),
@@ -1021,6 +1258,7 @@ impl CodexTurn {
         let entries = params["plan"].as_array().cloned().unwrap_or_default();
         let now = now_iso();
         let native_id = format!("turn-plan:{}", self.ctx.native_turn_id);
+        self.start_position(&native_id, &now);
         let (plan_id, started_at, previous) = self.plan.take().unwrap_or_else(|| {
             (
                 ids::plan(&self.ctx.thread_id, DRIVER, &self.ctx.run_id),
@@ -1196,103 +1434,31 @@ impl CodexTurn {
                         )
                     }
                 };
-                let now = now_iso();
-                let request_id = ids::runtime_request(DRIVER, &self.ctx.provider_turn_id, &item_id);
-                let node_id = ids::approval_node(&request_id);
-                let node = self.request_node(
-                    &node_id,
-                    &subagent_node.map_or_else(|| self::node_id(&item_id), str::to_owned),
-                    "approval_request",
-                    &item_id,
-                    &request_id,
-                    &now,
-                );
-                let request = self.runtime_request(&request_id, &node_id, &item_id, kind, &now);
-                let mut extra = Map::new();
-                extra.insert("type".into(), json!("approval_request"));
-                extra.insert("requestId".into(), json!(request_id));
-                extra.insert("requestKind".into(), json!(kind));
+                let mut fields = Map::new();
                 if let Some(prompt) = prompt {
-                    extra.insert("prompt".into(), json!(prompt));
+                    fields.insert("prompt".into(), json!(prompt));
                 }
-                if let Some(reason) = params["reason"].as_str().filter(|r| !r.trim().is_empty()) {
-                    extra.insert("reason".into(), json!(reason));
+                if let Some(reason) = params["reason"].as_str().map(str::trim)
+                    && !reason.is_empty()
+                {
+                    fields.insert("reason".into(), json!(reason));
                 }
-                let item = self.base_item(
+                let native_request = params["approvalId"].as_str().unwrap_or(&item_id);
+                Some(self.approval_card(
+                    transport_id,
                     &item_id,
-                    &ids::approval_turn_item(&request_id),
-                    &node_id,
-                    "waiting",
-                    &now,
-                    &Value::Null,
-                    &now,
-                    Value::Object(extra),
-                );
-                let events = vec![
-                    self.event("node.updated", Some(&node_id), node.clone()),
-                    self.event("turn-item.updated", Some(&node_id), item.clone()),
-                    self.event("runtime-request.updated", Some(&node_id), request.clone()),
-                ];
-                Some((
-                    Pending {
-                        transport_id,
-                        request,
-                        node,
-                        turn_item: item,
-                        kind: pending_kind,
-                    },
-                    events,
+                    native_request,
+                    kind,
+                    fields,
+                    subagent_node,
+                    pending_kind,
                 ))
             }
             "item/tool/requestUserInput" => {
                 let item_id = params["itemId"].as_str()?.to_owned();
-                let questions: Vec<Value> = params["questions"]
-                    .as_array()?
-                    .iter()
-                    .map(|question| {
-                        let mut entry = json!({
-                            "id": question["id"],
-                            "header": question["header"],
-                            "question": question["question"],
-                            "options": question["options"].as_array().cloned().unwrap_or_default()
-                                .iter()
-                                .map(|option| json!({"label": option["label"], "description": option["description"]}))
-                                .collect::<Vec<_>>(),
-                        });
-                        if question["isOther"] == false {
-                            entry["allowCustomAnswer"] = json!(false);
-                        }
-                        entry
-                    })
-                    .collect();
-                let now = now_iso();
-                let request_id = ids::runtime_request(DRIVER, &self.ctx.provider_turn_id, &item_id);
-                let node_id = node_id(&item_id);
-                let node = self.request_node(
-                    &node_id,
-                    &self.ctx.root_node_id,
-                    "user_input_request",
-                    &item_id,
-                    &request_id,
-                    &now,
-                );
-                let request =
-                    self.runtime_request(&request_id, &node_id, &item_id, "user_input", &now);
-                let item = self.base_item(
-                    &item_id,
-                    &turn_item_id(&item_id),
-                    &node_id,
-                    "waiting",
-                    &now,
-                    &Value::Null,
-                    &now,
-                    json!({"type": "user_input_request", "requestId": request_id, "questions": questions}),
-                );
-                let events = vec![
-                    self.event("node.updated", Some(&node_id), node.clone()),
-                    self.event("turn-item.updated", Some(&node_id), item.clone()),
-                    self.event("runtime-request.updated", Some(&node_id), request.clone()),
-                ];
+                let questions = params["questions"].as_array()?;
+                let (request, node, item) = self.question_card(&item_id, &item_id, questions);
+                let events = self.card_events(&request, &node, &item);
                 Some((
                     Pending {
                         transport_id,
@@ -1300,12 +1466,222 @@ impl CodexTurn {
                         node,
                         turn_item: item,
                         kind: PendingKind::UserInput,
+                        asked_in: None,
                     },
                     events,
                 ))
             }
+            // The approvals of older app-servers name the call and its conversation.
+            "execCommandApproval" | "applyPatchApproval" => {
+                let call_id = params["callId"].as_str()?.to_owned();
+                let (kind, prompt) = if method == "applyPatchApproval" {
+                    let changes = params["fileChanges"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(path, change)| (path.clone(), change.clone()))
+                        .collect();
+                    (
+                        "file-change",
+                        file_change_approval_prompt(params, Some(&changes)),
+                    )
+                } else {
+                    let words = params["command"].as_array().into_iter().flatten();
+                    let command: Vec<&str> = words.filter_map(Value::as_str).collect();
+                    let asked = json!({"command": command.join(" "), "cwd": params["cwd"]});
+                    ("command", command_approval_prompt(&asked))
+                };
+                let mut fields = Map::new();
+                if let Some(prompt) = prompt {
+                    fields.insert("prompt".into(), json!(prompt));
+                }
+                if let Some(reason) = params["reason"].as_str().map(str::trim)
+                    && !reason.is_empty()
+                {
+                    fields.insert("reason".into(), json!(reason));
+                }
+                let native_request = params["approvalId"].as_str().unwrap_or(&call_id);
+                Some(self.approval_card(
+                    transport_id,
+                    &call_id,
+                    native_request,
+                    kind,
+                    fields,
+                    None,
+                    PendingKind::LegacyApproval,
+                ))
+            }
             _ => None,
         }
+    }
+
+    /// `buildUserInputRequestArtifacts`: the request, its node and its row.
+    fn question_card(
+        &mut self,
+        item_id: &str,
+        native_request: &str,
+        questions: &[Value],
+    ) -> (Value, Value, Value) {
+        let text = |value: &Value, fallback: &str| {
+            let text = value
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            json!(text.unwrap_or(fallback))
+        };
+        let questions: Vec<Value> = questions
+            .iter()
+            .enumerate()
+            .map(|(index, question)| {
+                let options: Vec<Value> = question["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(index, option)| {
+                        let label = option["label"].as_str().unwrap_or_default();
+                        json!({"label": text(&option["label"], &format!("Option {}", index + 1)),
+                            "description": text(&option["description"], label)})
+                    })
+                    .collect();
+                json!({"id": text(&question["id"], &format!("question-{}", index + 1)),
+                    "header": text(&question["header"], "Question"),
+                    "question": text(&question["question"], "Choose an answer."),
+                    "options": options})
+            })
+            .collect();
+        let now = now_iso();
+        self.start_position(item_id, &now);
+        let request_id = ids::runtime_request(DRIVER, &self.ctx.provider_turn_id, native_request);
+        let node_id = node_id(item_id);
+        let node = self.request_node(
+            &node_id,
+            &self.ctx.root_node_id,
+            "user_input_request",
+            item_id,
+            &request_id,
+            &now,
+        );
+        let request =
+            self.runtime_request(&request_id, &node_id, native_request, "user_input", &now);
+        let item = self.base_item(
+            item_id,
+            &turn_item_id(item_id),
+            &node_id,
+            "waiting",
+            &now,
+            &Value::Null,
+            &now,
+            json!({"type": "user_input_request", "requestId": request_id, "questions": questions}),
+        );
+        (request, node, item)
+    }
+
+    fn card_events(&self, request: &Value, node: &Value, item: &Value) -> Vec<Event> {
+        let node_id = node["id"].as_str();
+        vec![
+            self.event("node.updated", node_id, node.clone()),
+            self.event("turn-item.updated", node_id, item.clone()),
+            self.event("runtime-request.updated", node_id, request.clone()),
+        ]
+    }
+
+    /// The card for what an MCP server asks; `own` is the request when T3's own tools ask.
+    pub(crate) fn on_elicitation(
+        &mut self,
+        transport_id: Value,
+        payload: &Value,
+        subagent_node: Option<&str>,
+        own: Option<&crate::mcp::client_input::KeptRequest>,
+    ) -> (Pending, Vec<Event>) {
+        let native_id = if payload["mode"] == "url" {
+            super::str_field(payload, "elicitationId")
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            format!(
+                "mcp-elicitation:{}",
+                super::str_field(payload, "serverName").unwrap_or_default()
+            )
+        };
+        let (app, options) = super::mcp_elicitation::describe(payload);
+        let mut extra = Map::new();
+        extra.insert("prompt".into(), payload["message"].clone());
+        match own {
+            None => {
+                extra.insert("appName".into(), json!(app));
+            }
+            Some(request) => {
+                if let Some(hooks) = &request.push_hooks {
+                    extra.insert("pushHooks".into(), hooks.clone());
+                }
+            }
+        }
+        extra.insert("options".into(), options);
+        self.approval_card(
+            transport_id,
+            &native_id,
+            &native_id,
+            "mcp-elicitation",
+            extra,
+            subagent_node,
+            PendingKind::Elicitation {
+                payload: payload.clone(),
+                own: own.is_some(),
+            },
+        )
+    }
+
+    /// `buildApprovalRequestArtifacts`: the request, its node and its row with `fields`.
+    #[allow(clippy::too_many_arguments)]
+    fn approval_card(
+        &mut self,
+        transport_id: Value,
+        native_id: &str,
+        native_request: &str,
+        kind: &str,
+        fields: Map<String, Value>,
+        subagent_node: Option<&str>,
+        pending_kind: PendingKind,
+    ) -> (Pending, Vec<Event>) {
+        let now = now_iso();
+        self.start_position(&format!("{native_id}:approval:{native_request}"), &now);
+        let request_id = ids::runtime_request(DRIVER, &self.ctx.provider_turn_id, native_request);
+        let node_id = ids::approval_node(&request_id);
+        let node = self.request_node(
+            &node_id,
+            &subagent_node.map_or_else(|| self::node_id(native_id), str::to_owned),
+            "approval_request",
+            native_id,
+            &request_id,
+            &now,
+        );
+        let request = self.runtime_request(&request_id, &node_id, native_request, kind, &now);
+        let mut extra = Map::new();
+        extra.insert("type".into(), json!("approval_request"));
+        extra.insert("requestId".into(), json!(request_id));
+        extra.insert("requestKind".into(), json!(kind));
+        extra.extend(fields);
+        let item = self.base_item(
+            native_id,
+            &ids::approval_turn_item(&request_id),
+            &node_id,
+            "waiting",
+            &now,
+            &Value::Null,
+            &now,
+            Value::Object(extra),
+        );
+        let events = self.card_events(&request, &node, &item);
+        let pending = Pending {
+            transport_id,
+            request,
+            node,
+            turn_item: item,
+            kind: pending_kind,
+            asked_in: None,
+        };
+        (pending, events)
     }
 
     /// `cancelPendingRuntimeRequests`: a stopped turn's open questions and approvals.
@@ -1329,33 +1705,66 @@ impl CodexTurn {
         ]
     }
 
-    /// `finalizeCodexTurn`: open text completes, open tools of a stopped turn show as
-    /// interrupted, and the provider turn settles with the turn's token usage.
-    pub fn finish(&mut self, status: &str, completed_at: &str) -> Vec<Event> {
-        let mut events = Vec::new();
-        let open: Vec<String> = self
-            .texts
+    /// What Codex's `turn/completed` says about the messages it recorded.
+    pub fn note_end(&mut self, native: &Value) {
+        let items = native["items"].as_array().map_or(&[][..], Vec::as_slice);
+        self.prompt_dropped = native["status"] == "interrupted"
+            && self.sent_prompt
+            && !self.prompt_recorded
+            && !items.iter().any(|item| item["type"] == "userMessage");
+        self.reported_messages = items
             .iter()
-            .filter(|(_, text)| !text.completed)
-            .map(|(key, _)| key.clone())
+            .filter(|item| item["type"] == "agentMessage")
+            .filter_map(|item| item["id"].as_str().map(str::to_owned))
             .collect();
-        for key in open {
-            let plan = self
+    }
+
+    /// Open text ends: finished, or cut off when the turn did not complete.
+    fn end_texts(&mut self, completed: bool) -> Vec<Event> {
+        let mut events = Vec::new();
+        let interrupted = std::mem::replace(&mut self.interrupted, !completed);
+        for kind in [TextKind::Assistant, TextKind::Reasoning, TextKind::Plan] {
+            let open: Vec<String> = self
                 .texts
                 .iter()
-                .any(|(k, text)| *k == key && text.kind == TextKind::Plan);
-            if plan && status != "completed" {
-                // A plan cut off by a stopped or failed turn ends interrupted.
-                let interrupted = std::mem::replace(&mut self.interrupted, true);
-                events.extend(self.write_text(&key, false, None));
-                self.interrupted = interrupted;
-            } else {
-                events.extend(self.write_text(&key, status != "interrupted", None));
+                .filter(|(_, text)| text.kind == kind && !text.completed)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in open {
+                // A retry replaced this answer, and Codex no longer lists it.
+                let replaced = completed
+                    && self.retried_answers.contains(&(key.clone(), true))
+                    && !self.reported_messages.contains(&key);
+                if replaced {
+                    let started_at = self.started_at(&key);
+                    events.extend(self.assistant_events(&key, &started_at, "cancelled", ""));
+                } else {
+                    events.extend(self.write_text(&key, completed, None));
+                }
             }
+        }
+        self.interrupted = interrupted;
+        self.texts.clear();
+        events
+    }
+
+    /// `finalizeCodexTurn`: a retry, open text, compactions and images end, then the provider turn
+    /// settles with its token usage, then what a stopped turn leaves running.
+    pub fn finish(&mut self, status: &str, completed_at: &str) -> Vec<Event> {
+        let completed = status == "completed";
+        let mut events = self.end_retry(status);
+        events.extend(self.end_texts(completed || self.continues));
+        events.extend(self.end_compactions(status, completed_at));
+        events.extend(self.show_images());
+        if !completed {
+            events.extend(self.cancel_images());
         }
         let mut turn = self.provider_turn();
         turn["status"] = json!(status);
         turn["completedAt"] = json!(completed_at);
+        if self.prompt_dropped {
+            turn["promptDropped"] = json!(true);
+        }
         turn["turnTokenUsage"] = std::mem::take(&mut self.turn_token_usage);
         if let Some(model) = &self.executed_model {
             turn["model"] = json!(model);
@@ -1364,26 +1773,44 @@ impl CodexTurn {
         // Open calls end after the turn that ran them (`finalizeCodexTurn`). A finished turn leaves
         // its commands and persistent tools running.
         let now = now_iso();
-        let stopped = if status == "completed" {
-            "cancelled"
-        } else {
-            status
+        let stopped = if completed { "cancelled" } else { status };
+        let mut tools = std::mem::take(&mut self.open_tools).0;
+        // Commands end first, then searches, then other tools.
+        let rank = |item: &Value| match item["type"].as_str() {
+            Some("command_execution") => 0,
+            Some("web_search") => 1,
+            _ => 2,
         };
-        let mut tools: Vec<(String, (Value, Value))> = self.open_tools.drain().collect();
-        tools.sort_by(|(_, (left, _)), (_, (right, _))| {
-            left["startedAt"].as_str().cmp(&right["startedAt"].as_str())
+        tools.sort_by(|(_, (_, left)), (_, (_, right))| {
+            (rank(left), left["startedAt"].as_str())
+                .cmp(&(rank(right), right["startedAt"].as_str()))
         });
+        let mut waiting = std::mem::take(&mut self.apps);
         for (id, (node, item)) in tools {
-            if status == "completed"
-                && (!matches!(item["type"].as_str(), Some("dynamic_tool" | "web_search"))
-                    || item["input"]["persistent"] == true)
-            {
+            if completed && (rank(&item) == 0 || item["input"]["persistent"] == true) {
                 self.open_tools.insert(id, (node, item));
                 continue;
             }
+            if !completed && rank(&item) > 0 {
+                events.extend(self.end_apps(&mut waiting));
+            }
             events.extend(self.close_tool(node, item, stopped, &now));
         }
+        if completed {
+            self.apps = waiting;
+        } else {
+            events.extend(self.end_apps(&mut waiting));
+        }
+        self.settled = true;
         events
+    }
+
+    /// `terminalizeMcpAppCaptures`: calls whose app was not read in time show as plain rows.
+    fn end_apps(&mut self, apps: &mut Vec<(String, Value)>) -> Vec<Event> {
+        std::mem::take(apps)
+            .into_iter()
+            .flat_map(|(id, item)| self.dynamic_tool(&id, &item))
+            .collect()
     }
 
     fn close_tool(&self, mut node: Value, mut item: Value, status: &str, now: &str) -> Vec<Event> {
@@ -1404,14 +1831,36 @@ impl CodexTurn {
 
     /// `turnHasRetainedBackgroundWork`: a command or persistent tool outlives this turn.
     pub fn has_background_work(&self) -> bool {
-        self.open_tools.values().any(|(_, item)| {
-            item["type"] == "command_execution" || item["input"]["persistent"] == true
-        })
+        self.images.is_pending()
+            || !self.apps.is_empty()
+            || self.open_tools.0.iter().any(|(_, (_, item))| {
+                item["type"] == "command_execution" || item["input"]["persistent"] == true
+            })
+    }
+
+    /// A Stop after the turn ended reaches everything it left running.
+    pub fn end_background(&mut self) -> Vec<Event> {
+        let now = now_iso();
+        let mut tools = std::mem::take(&mut self.open_tools).0;
+        tools.sort_by(|(_, (_, left)), (_, (_, right))| {
+            let rank = |item: &Value| item["type"] != "command_execution";
+            (rank(left), left["startedAt"].as_str())
+                .cmp(&(rank(right), right["startedAt"].as_str()))
+        });
+        let mut events: Vec<Event> = tools
+            .into_iter()
+            .flat_map(|(_, (node, item))| self.close_tool(node, item, "interrupted", &now))
+            .collect();
+        let mut waiting = std::mem::take(&mut self.apps);
+        events.extend(self.end_apps(&mut waiting));
+        events.extend(self.cancel_images());
+        events
     }
 
     /// The turn's running commands with the process id Codex gave each, if any.
     pub fn running_commands(&self) -> Vec<(String, Option<String>)> {
         self.open_tools
+            .0
             .iter()
             .filter(|(_, (_, item))| item["type"] == "command_execution")
             .map(|(id, _)| (id.clone(), self.processes.get(id).cloned()))
@@ -1444,9 +1893,7 @@ pub fn answer_result(
     match &pending.kind {
         PendingKind::Permissions(permissions) => match decision {
             Some("accept") => json!({"permissions": permissions, "scope": "turn"}),
-            Some("acceptForSession" | "acceptAlways") => {
-                json!({"permissions": permissions, "scope": "session"})
-            }
+            Some("acceptForSession") => json!({"permissions": permissions, "scope": "session"}),
             _ => json!({"permissions": {}, "scope": "turn"}),
         },
         PendingKind::Approval => {
@@ -1458,16 +1905,25 @@ pub fn answer_result(
             };
             json!({"decision": decision})
         }
+        PendingKind::LegacyApproval => json!({"decision": match decision {
+            Some("accept") => json!("approved"),
+            Some("acceptForSession" | "acceptAlways") => json!("approved_for_session"),
+            Some("decline") => json!({"denied": {"rejection": "User declined the request."}}),
+            _ => json!("abort"),
+        }}),
+        PendingKind::Elicitation { payload, .. } => {
+            super::mcp_elicitation::response(payload, decision.unwrap_or("cancel"))
+        }
         PendingKind::UserInput => {
             let mut out = Map::new();
             for (id, value) in answers.into_iter().flatten() {
                 let list: Vec<Value> = match value {
                     Value::Array(values) => values
                         .iter()
-                        .filter_map(|v| v.as_str().map(|s| json!(s)))
+                        .map(|value| json!(super::claude_adapter::json_for_tool(value)))
                         .collect(),
-                    Value::String(text) => vec![json!(text)],
-                    _ => Vec::new(),
+                    Value::Null => Vec::new(),
+                    value => vec![json!(super::claude_adapter::json_for_tool(value))],
                 };
                 out.insert(id.clone(), json!({"answers": list}));
             }
@@ -1480,8 +1936,10 @@ pub fn answer_result(
 pub fn cancelled_result(pending: &Pending) -> Value {
     match pending.kind {
         PendingKind::Approval => json!({"decision": "cancel"}),
+        PendingKind::LegacyApproval => json!({"decision": "abort"}),
         PendingKind::Permissions(_) => json!({"permissions": {}, "scope": "turn"}),
         PendingKind::UserInput => json!({"answers": {}}),
+        PendingKind::Elicitation { .. } => json!({"action": "cancel"}),
     }
 }
 

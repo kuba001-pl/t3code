@@ -198,6 +198,104 @@ fn retains_ready_catalog(previous: &Value, next: &Value, models: &[Value]) -> bo
             || (is(previous, "modelsRetained") && previous["checkedAt"] == next["checkedAt"]))
 }
 
+fn differs(left: &Value, right: &Value) -> bool {
+    match (left.as_str(), right.as_str()) {
+        (Some(left), Some(right)) => left.to_lowercase() != right.to_lowercase(),
+        _ => false,
+    }
+}
+
+fn is_available(usage: &Value) -> bool {
+    !usage.is_null() && usage["unavailable"].is_null()
+}
+
+/// `resolveUsageLimitsAfterProbe`: a failed read keeps what is known, and windows an agent
+/// reported during the read win.
+pub fn resolve_usage(published: &Value, probed: Value) -> Value {
+    if !is_available(published) {
+        return probed;
+    }
+    if probed["unavailable"]["reason"] == "probeFailed" {
+        return published.clone();
+    }
+    let checked = |usage: &Value| usage["checkedAt"].as_str().and_then(crate::time::parse_iso);
+    let is_newer = checked(published) > checked(&probed);
+    if !is_available(&probed) || probed["needsUsageAccess"] == true || !is_newer {
+        return probed;
+    }
+    let mut usage = probed;
+    usage["checkedAt"] = published["checkedAt"].clone();
+    usage["windows"] = published["windows"].clone();
+    usage
+}
+
+/// The usage limits of a whole check: those of the snapshot it replaces survive a failed read
+/// for the same account. `previous` is that snapshot when the check started, `current` when it
+/// ended; the first check of a process trusts only what was reported since.
+pub fn keep_usage(previous: &Value, current: &Value, is_first: bool, next: &mut Value) {
+    let (known, workspace) = (&current["auth"], &current["auth"]["workspaceId"]);
+    let own_workspace = next["auth"]["workspaceId"].clone();
+    let is_switched = differs(&known["email"], &next["auth"]["email"])
+        || (!own_workspace.is_null() && own_workspace != *workspace);
+    let published = &current["usageLimits"];
+    let is_reported = *published != previous["usageLimits"];
+    if published.is_null() || is_switched || (is_first && !is_reported) {
+        return;
+    }
+    let probed = next["usageLimits"].clone();
+    let usage = if probed.is_null() && is_reported {
+        published.clone()
+    } else {
+        resolve_usage(published, probed.clone())
+    };
+    if usage == probed {
+        return;
+    }
+    next["usageLimits"] = usage;
+    if own_workspace.is_null() && !workspace.is_null() {
+        next["auth"]["workspaceId"] = workspace.clone();
+    }
+}
+
+/// `applyUsageLimitsProbe`: a read of the usage alone, and of the account it belongs to, over
+/// the snapshot. `false` when nothing is to be written.
+pub fn apply_usage_read(
+    before: &Value,
+    snapshot: &mut Value,
+    probed: Value,
+    probed_auth: Map<String, Value>,
+) -> bool {
+    let is_other = |left: &Value, right: &Value| {
+        differs(&left["email"], &right["email"])
+            || differs(&left["workspaceId"], &right["workspaceId"])
+    };
+    if !is(snapshot, "enabled")
+        || auth_status(snapshot) == "unauthenticated"
+        || is_other(&snapshot["auth"], &before["auth"])
+    {
+        return false;
+    }
+    let is_switched = is_other(&Value::Object(probed_auth.clone()), &snapshot["auth"]);
+    let usage = if is_switched {
+        probed
+    } else {
+        resolve_usage(&snapshot["usageLimits"], probed)
+    };
+    if let Some(auth) = snapshot["auth"].as_object_mut() {
+        if is_switched {
+            auth.retain(|key, _| !matches!(key.as_str(), "email" | "workspaceId" | "label"));
+        }
+        for (key, value) in probed_auth {
+            // The usage read asks the backend for the plan; the rest is as good as known.
+            if key == "label" || !auth.contains_key(&key) {
+                auth.insert(key, value);
+            }
+        }
+    }
+    snapshot["usageLimits"] = usage;
+    true
+}
+
 /// `mergeProviderSnapshot` without workspace snapshots or saved Antigravity accounts.
 pub fn merge(previous: Option<&Value>, next: Value) -> Value {
     let Some(previous) = previous else {

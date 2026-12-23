@@ -33,6 +33,8 @@ pub(crate) struct Outcome {
     pub(crate) compact_command: bool,
     /// `claudeSignedOutMessage` for this turn's configuration.
     pub(crate) signed_out: String,
+    /// The model `seven_day_overage_included` limits.
+    pub(crate) overage_model: Option<String>,
     retry: Option<Retry>,
     /// When a silent retry fails the turn (`PROVIDER_RETRY_BUDGET_MS`).
     retry_deadline: Option<tokio::time::Instant>,
@@ -71,7 +73,7 @@ fn join_text(earlier: &str, text: &str) -> String {
 }
 
 /// `claudeUsageLimitResetAt`.
-fn reset_time(resets_at: &Value) -> Option<String> {
+pub(super) fn reset_time(resets_at: &Value) -> Option<String> {
     let ms = resets_at.as_f64()? * 1000.0;
     (ms > 0.0 && ms < 8.64e15).then(|| format_iso(ms as i64))
 }
@@ -85,13 +87,14 @@ fn overage_allowed(info: &Value) -> bool {
 }
 
 /// `describeClaudeUsageLimit`.
-fn describe_limit(info: &Value, now: i64) -> String {
+fn describe_limit(info: &Value, overage: Option<&str>, now: i64) -> String {
+    let named = overage.map(|model| format!("7-day {model} "));
     let label = match info["rateLimitType"].as_str() {
         Some("five_hour") => "5-hour ",
         Some("seven_day") => "7-day ",
         Some("seven_day_opus") => "7-day Opus ",
         Some("seven_day_sonnet") => "7-day Sonnet ",
-        Some("seven_day_overage_included") => "7-day model ",
+        Some("seven_day_overage_included") => named.as_deref().unwrap_or("7-day model "),
         Some("overage") => "overage ",
         _ => "",
     };
@@ -319,7 +322,13 @@ pub(crate) fn signed_out_message(config_dir: Option<&str>, cwd: &str) -> String 
 }
 
 impl ClaudeTurn {
-    fn turn_item(&self, native_id: &str, native: Value, status: &str, fields: Value) -> Value {
+    pub(crate) fn turn_item(
+        &self,
+        native_id: &str,
+        native: Value,
+        status: &str,
+        fields: Value,
+    ) -> Value {
         let now = now_iso();
         let mut item = json!({
             "id": turn_item_id(native_id),
@@ -342,7 +351,7 @@ impl ClaudeTurn {
         item
     }
 
-    fn item_event(&self, item: Value) -> Event {
+    pub(crate) fn item_event(&self, item: Value) -> Event {
         self.event("turn-item.updated", Some(&self.ctx.root_node_id), item)
     }
 
@@ -359,6 +368,18 @@ impl ClaudeTurn {
             native_ref(native_id, strength),
             "completed",
             json!({"type": "system_notice", "title": title, "message": text}),
+        ))
+    }
+
+    pub(crate) fn sign_in_notice(&self, server: &str) -> Event {
+        let native_id = format!("mcp-sign-in:{}:{server}", self.ctx.provider_turn_id());
+        self.item_event(self.turn_item(
+            &native_id,
+            native_ref(&native_id, "weak"),
+            "completed",
+            json!({"type": "system_notice", "title": format!("MCP server {server} needs a sign-in"),
+                "message": format!("The {server} MCP server needs a sign-in before Claude can use it."),
+                "mcpSignIn": {"server": server}}),
         ))
     }
 
@@ -423,7 +444,7 @@ impl ClaudeTurn {
             let key = format!("{kind}:{resets}");
             if self.outcome.announced.insert(key.clone()) {
                 let native_id = format!("usage-limit:{}:{key}", self.ctx.provider_turn_id());
-                let text = describe_limit(info, now_ms());
+                let text = describe_limit(info, self.outcome.overage_model.as_deref(), now_ms());
                 return vec![self.notice_item(&native_id, "weak", &text, &text)];
             }
         } else if allowed || matches!(info["status"].as_str(), Some("allowed" | "allowed_warning"))

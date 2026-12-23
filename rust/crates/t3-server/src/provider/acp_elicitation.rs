@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
+use super::acp_forms::NativeForm;
+
 #[derive(Clone, Debug)]
 enum Field {
     Text {
@@ -33,6 +35,8 @@ pub struct Form {
     /// Free-text fields that answer "other" for a single choice, by that choice.
     companions: HashMap<String, String>,
     allow_other: bool,
+    /// An agent's own form, asked and answered its way.
+    native: Option<Box<NativeForm>>,
 }
 
 struct Choice {
@@ -350,11 +354,30 @@ impl Form {
             required,
             companions,
             allow_other,
+            native: None,
+        })
+    }
+
+    /// The form as `agent` means it (`extractElicitationForm`), or as its schema says.
+    pub fn of(agent: &str, params: &Value) -> Option<Self> {
+        let Some(native) = NativeForm::parse(agent, params) else {
+            return Self::parse(params);
+        };
+        Some(Self {
+            questions: native.questions.clone(),
+            fields: Vec::new(),
+            required: HashSet::new(),
+            companions: HashMap::new(),
+            allow_other: false,
+            native: Some(Box::new(native)),
         })
     }
 
     /// The elicitation response the answers make; one that leaves a required field open cancels.
     pub fn respond(&self, answers: &Map<String, Value>) -> Value {
+        if let Some(native) = &self.native {
+            return native.respond(answers);
+        }
         let mut content = Map::new();
         for (id, field) in &self.fields {
             if self.companions.values().any(|companion| companion == id) {

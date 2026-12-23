@@ -19,10 +19,13 @@ use tokio::sync::{mpsc, watch};
 use super::child::{GroupChild, next_line};
 use super::lock;
 
-const IDLE_TTL: Duration = Duration::from_secs(30);
+pub(super) const IDLE_TTL: Duration = Duration::from_secs(30);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const INFO_TIMEOUT: Duration = Duration::from_secs(5);
 const TERMINATE_GRACE: Duration = Duration::from_secs(1);
+/// How long a server that exited while starting has for its last output.
+const EXIT_DRAIN: Duration = Duration::from_millis(500);
+const STARTUP_OUTPUT_MAX: usize = 64 * 1024;
 
 /// A verified connection to an OpenCode 2 server.
 pub struct Conn {
@@ -31,8 +34,8 @@ pub struct Conn {
     pub external: bool,
     auth: Option<String>,
     http: reqwest::Client,
-    /// Flips once the owned process exits; a configured server never does.
-    pub exited: watch::Receiver<bool>,
+    /// The owned process's exit code once it exits; a configured server never does.
+    pub exited: watch::Receiver<Option<i32>>,
 }
 
 /// An HTTP failure: the status (0 when the server was not reached) and the decoded body.
@@ -102,7 +105,7 @@ impl Conn {
                 )
             }),
             http,
-            exited: watch::channel(false).1,
+            exited: watch::channel(None).1,
         })
     }
 
@@ -163,6 +166,18 @@ impl Conn {
     pub async fn post(&self, path: &str, body: &Value) -> Result<Value, HttpError> {
         self.call(reqwest::Method::POST, path, &[], Some(body))
             .await
+    }
+
+    /// A file as OpenCode reads it from a location.
+    pub(super) async fn read_file(&self, directory: &str, file: &str) -> Option<Vec<u8>> {
+        let file: String = url::form_urlencoded::byte_serialize(file.as_bytes()).collect();
+        let path = format!("/api/fs/read/{}", file.replace('+', "%20"));
+        let mut request = self.http.get(self.endpoint(&path, &location(directory)));
+        if let Some(auth) = &self.auth {
+            request = request.header("authorization", auth);
+        }
+        let response = request.send().await.ok()?.error_for_status().ok()?;
+        Some(response.bytes().await.ok()?.to_vec())
     }
 
     /// `GET /api/event`: each server-sent event's JSON, until the stream ends.
@@ -271,11 +286,21 @@ impl Launch {
             env: Vec::new(),
         }
     }
+
+    /// A variable as the server sees it: the instance's own, else the inherited one.
+    pub fn env_value(&self, name: &str) -> Option<String> {
+        self.env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var(name).ok())
+    }
 }
 
 struct Owned {
     conn: Arc<Conn>,
-    child: Arc<tokio::sync::Mutex<GroupChild>>,
+    process: Process,
 }
 
 #[derive(Default)]
@@ -301,7 +326,7 @@ fn owner(instance_id: &str) -> Arc<tokio::sync::Mutex<Owner>> {
         .clone()
 }
 
-fn password() -> String {
+pub(super) fn password() -> String {
     let mut bytes = [0u8; 32];
     let _ = getrandom::fill(&mut bytes);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
@@ -314,9 +339,83 @@ fn free_port() -> Result<u16, String> {
         .map_err(|error| format!("Failed to find available port: {error}"))
 }
 
-async fn spawn(launch: &Launch) -> Result<Owned, String> {
-    let port = free_port()?;
-    let password = password();
+/// A server process that announced its address.
+pub(super) struct Process {
+    pub child: Arc<tokio::sync::Mutex<GroupChild>>,
+    pub url: String,
+    pub exited: watch::Receiver<Option<i32>>,
+}
+
+impl Process {
+    pub async fn stop(&self) {
+        self.child.lock().await.stop(true, TERMINATE_GRACE).await;
+    }
+}
+
+struct StartError {
+    detail: String,
+    /// OpenCode's shared database was locked (`databaseLocked`).
+    locked: bool,
+}
+
+/// `startOpenCodeServerProcess`: `opencode serve` on a free loopback port; locks on the shared
+/// `opencode.db` are transient, so those starts are tried again.
+pub(super) async fn start_process(
+    launch: &Launch,
+    env: &[(&str, &str)],
+) -> Result<Process, String> {
+    let mut retries = 0;
+    loop {
+        match start_attempt(launch, env).await {
+            Ok(process) => return Ok(process),
+            Err(error) if error.locked && retries < 3 => {
+                retries += 1;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(error) => return Err(error.detail),
+        }
+    }
+}
+
+/// Collects one output stream until the server is up, then only drains it.
+fn read_output(
+    stream: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>,
+    text: Arc<Mutex<Option<String>>>,
+    url: Option<mpsc::UnboundedSender<String>>,
+) -> tokio::task::JoinHandle<()> {
+    static LISTENING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)server listening on\s+(https?://[^\s]+)")
+            .expect("listening pattern")
+    });
+    tokio::spawn(async move {
+        let Some(stream) = stream else { return };
+        let mut reader = BufReader::new(stream);
+        let mut buffer = Vec::new();
+        while let Some(line) = next_line(&mut reader, &mut buffer).await {
+            if let Some(url) = &url
+                && let Some(captures) = LISTENING.captures(&line)
+            {
+                let _ = url.send(captures[1].to_owned());
+            }
+            if let Some(text) = lock(&text).as_mut()
+                && text.len() < STARTUP_OUTPUT_MAX
+            {
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+    })
+}
+
+async fn start_attempt(launch: &Launch, env: &[(&str, &str)]) -> Result<Process, StartError> {
+    let plain = |detail: String| StartError {
+        detail,
+        locked: false,
+    };
+    let port = free_port().map_err(plain)?;
+    let config = launch
+        .env_value("OPENCODE_CONFIG_CONTENT")
+        .unwrap_or_else(|| "{}".to_owned());
     let mut command = Command::new(&launch.binary);
     command
         .args([
@@ -325,60 +424,69 @@ async fn spawn(launch: &Launch) -> Result<Owned, String> {
             format!("--port={port}"),
         ])
         .current_dir(&launch.cwd)
-        .env_remove("OPENCODE_SERVER_PASSWORD")
         .envs(launch.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .env("OPENCODE_PASSWORD", &password)
-        .env("OPENCODE_SERVER_PASSWORD", self::password())
-        .env(
-            "OPENCODE_CONFIG_CONTENT",
-            std::env::var("OPENCODE_CONFIG_CONTENT").unwrap_or_else(|_| "{}".to_owned()),
-        )
+        .env("OPENCODE_CONFIG_CONTENT", config)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = GroupChild::spawn(&mut command)
-        .map_err(|error| format!("Failed to spawn OpenCode server process: {error}"))?;
-    let stdout = child.inner().stdout.take();
-    let stderr = child.inner().stderr.take();
+        .map_err(|error| plain(format!("Failed to spawn OpenCode server process: {error}")))?;
+    let stdout = Arc::new(Mutex::new(Some(String::new())));
+    let stderr = Arc::new(Mutex::new(Some(String::new())));
     let (url_tx, mut url_rx) = mpsc::unbounded_channel::<String>();
-    if let Some(stdout) = stdout {
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout);
-            let mut buffer = Vec::new();
-            let pattern = regex::Regex::new(r"(?i)server listening on\s+(https?://[^\s]+)")
-                .expect("listening pattern");
-            while let Some(line) = next_line(&mut reader, &mut buffer).await {
-                if let Some(captures) = pattern.captures(&line) {
-                    let _ = url_tx.send(captures[1].to_owned());
+    // The receiver outlives the reader, so an early end of output is seen as the exit it is.
+    let readers = [
+        read_output(
+            child.inner().stdout.take(),
+            stdout.clone(),
+            Some(url_tx.clone()),
+        ),
+        read_output(child.inner().stderr.take(), stderr.clone(), None),
+    ];
+    let started = tokio::time::timeout(STARTUP_TIMEOUT, async {
+        tokio::select! {
+            biased;
+            url = url_rx.recv() => Ok(url.unwrap_or_default()),
+            exit = child.inner().wait() => Err(exit),
+        }
+    })
+    .await;
+    drop(url_tx);
+    let url = match started {
+        Ok(Ok(url)) => url,
+        Ok(Err(exit)) => {
+            for reader in readers {
+                let _ = tokio::time::timeout(EXIT_DRAIN, reader).await;
+            }
+            child.kill().await;
+            let code = exit.ok().and_then(|status| status.code()).unwrap_or(0);
+            let stderr = lock(&stderr).take().unwrap_or_default();
+            let stdout = lock(&stdout).take().unwrap_or_default();
+            let mut detail =
+                format!("OpenCode server exited before startup completed (code: {code}).");
+            for (name, text) in [("stdout", stdout.trim()), ("stderr", stderr.trim())] {
+                if !text.is_empty() {
+                    detail.push_str(&format!("\n\n{name}:\n{text}"));
                 }
             }
-        });
-    }
-    if let Some(stderr) = stderr {
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            let mut buffer = Vec::new();
-            while next_line(&mut reader, &mut buffer).await.is_some() {}
-        });
-    }
-    let url = match tokio::time::timeout(STARTUP_TIMEOUT, url_rx.recv()).await {
-        Ok(Some(url)) => url,
-        Ok(None) => {
-            child.stop(true, TERMINATE_GRACE).await;
-            return Err("OpenCode server exited before it started listening.".to_owned());
+            let stderr = stderr.to_lowercase();
+            return Err(StartError {
+                detail,
+                locked: stderr.contains("sqlite_busy") || stderr.contains("database is locked"),
+            });
         }
         Err(_) => {
             child.stop(true, TERMINATE_GRACE).await;
-            return Err("Timed out waiting for the OpenCode server to start.".to_owned());
+            return Err(plain(format!(
+                "Timed out waiting for OpenCode server start after {}ms.",
+                STARTUP_TIMEOUT.as_millis()
+            )));
         }
     };
-    let mut conn = Conn::build(&url, Some(&password))?;
-    if let Err(error) = conn.verify().await {
-        child.stop(true, TERMINATE_GRACE).await;
-        return Err(error);
-    }
-    let (exit_tx, exit_rx) = watch::channel(false);
-    conn.exited = exit_rx;
+    lock(&stdout).take();
+    lock(&stderr).take();
+    let (exit_tx, exited) = watch::channel(None);
     let child = Arc::new(tokio::sync::Mutex::new(child));
     let watched = Arc::downgrade(&child);
     tokio::spawn(async move {
@@ -388,15 +496,45 @@ async fn spawn(launch: &Launch) -> Result<Owned, String> {
                 break;
             };
             let mut child = child.lock().await;
-            if !matches!(child.inner().try_wait(), Ok(None)) {
-                break;
+            match child.inner().try_wait() {
+                Ok(None) => {}
+                // Node reports a killed server as code 0.
+                exit => {
+                    let code = exit.ok().flatten().and_then(|status| status.code());
+                    let _ = exit_tx.send(Some(code.unwrap_or(0)));
+                    break;
+                }
             }
         }
-        let _ = exit_tx.send(true);
     });
+    Ok(Process { child, url, exited })
+}
+
+async fn spawn(launch: &Launch) -> Result<Owned, String> {
+    let password = password();
+    let process = start_process(
+        launch,
+        &[
+            ("OPENCODE_PASSWORD", &password),
+            ("OPENCODE_SERVER_PASSWORD", &self::password()),
+        ],
+    )
+    .await?;
+    let mut conn = match Conn::build(&process.url, Some(&password)) {
+        Ok(conn) => conn,
+        Err(error) => {
+            process.stop().await;
+            return Err(error);
+        }
+    };
+    if let Err(error) = conn.verify().await {
+        process.stop().await;
+        return Err(error);
+    }
+    conn.exited = process.exited.clone();
     Ok(Owned {
         conn: Arc::new(conn),
-        child,
+        process,
     })
 }
 
@@ -419,15 +557,15 @@ pub async fn borrow(instance_id: &str, launch: &Launch) -> Result<Arc<Conn>, Str
         return Ok(conn);
     }
     if let Some(live) = &state.live {
-        let running = matches!(live.child.lock().await.inner().try_wait(), Ok(None));
-        if running && !*live.conn.exited.borrow() {
+        let running = matches!(live.process.child.lock().await.inner().try_wait(), Ok(None));
+        if running && live.conn.exited.borrow().is_none() {
             let conn = live.conn.clone();
             state.borrowers += 1;
             return Ok(conn);
         }
         let live = state.live.take();
         if let Some(live) = live {
-            live.child.lock().await.stop(true, TERMINATE_GRACE).await;
+            live.process.stop().await;
         }
     }
     let owned = spawn(launch).await?;
@@ -466,7 +604,7 @@ pub async fn release(instance_id: &str, conn: &Arc<Conn>) {
             return;
         }
         if let Some(live) = state.live.take() {
-            live.child.lock().await.stop(true, TERMINATE_GRACE).await;
+            live.process.stop().await;
         }
     });
 }
@@ -479,7 +617,7 @@ pub async fn shutdown() {
         state.generation += 1;
         state.borrowers = 0;
         if let Some(live) = state.live.take() {
-            live.child.lock().await.stop(true, TERMINATE_GRACE).await;
+            live.process.stop().await;
         }
     }
 }

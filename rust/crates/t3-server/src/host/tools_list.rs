@@ -308,7 +308,9 @@ pub async fn list(state: &SharedState, payload: &Value) -> Result<Value, Value> 
             .ok()
             .flatten();
     }
-    let providers = crate::server_config::read_providers(&state.config.caches_dir(), &settings);
+    let mut providers = crate::server_config::read_providers(&state.config.caches_dir(), &settings);
+    let status = &state.orchestrator.providers.status;
+    status.attach_workspaces(&mut providers);
     Ok(list_agent_tools(
         &settings,
         project_id.as_deref(),

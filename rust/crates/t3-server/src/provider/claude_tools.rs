@@ -51,19 +51,41 @@ pub(crate) fn file_name(tool: &str, input: &Value) -> String {
     .map_or_else(|| format!("{tool} result"), str::to_owned)
 }
 
-/// `dynamicToolTitle`.
-fn dynamic_title(tool: &str, input: &Value) -> Option<String> {
-    if matches!(tool, "js" | "cua_repl.js" | "node_repl.js") {
-        if let Some(title) = first_field(input, &["title"]) {
-            return Some(title.to_owned());
-        }
-        let code = input["code"].as_str().unwrap_or_default();
-        let sky = regex::Regex::new(r#"\bsky\s*\.|["']@oai/sky["']"#).expect("valid regex");
-        return Some(if tool == "cua_repl.js" || sky.is_match(code) {
-            "Computer use".to_owned()
-        } else {
-            "Run JavaScript".to_owned()
+fn is_js_repl(tool: &str) -> bool {
+    matches!(tool, "js" | "cua_repl.js" | "node_repl.js")
+}
+
+/// `dynamicToolSurface`: a script that drives the computer.
+pub(crate) fn is_computer_use(tool: &str, input: &Value) -> bool {
+    static SKY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\bsky\s*\.|["']@oai/sky["']"#).expect("valid regex")
+    });
+    tool == "cua_repl.js"
+        || (is_js_repl(tool)
+            && input["code"]
+                .as_str()
+                .is_some_and(|code| SKY.is_match(code)))
+}
+
+/// `dynamicToolTitle`; `retained` is the title the row already has.
+pub(crate) fn dynamic_title(tool: &str, input: &Value, retained: Option<&str>) -> Option<String> {
+    if is_js_repl(tool) {
+        let retained = retained.map(str::trim).filter(|title| {
+            !title.is_empty()
+                && !title.eq_ignore_ascii_case("js")
+                && !title.eq_ignore_ascii_case(tool)
         });
+        let title = first_field(input, &["title"]).or(retained);
+        return Some(title.map_or_else(
+            || {
+                if is_computer_use(tool, input) {
+                    "Computer use".to_owned()
+                } else {
+                    "Run JavaScript".to_owned()
+                }
+            },
+            str::to_owned,
+        ));
     }
     (tool == "Skill")
         .then(|| first_field(input, &["skill"]))
@@ -86,7 +108,7 @@ pub(crate) fn title(tool: &str, input: &Value) -> Option<String> {
     matches!(normalized_name(tool).as_str(), "grep" | "glob" | "ls")
         .then(|| search_tool_label(input, None))
         .flatten()
-        .or_else(|| dynamic_title(tool, input))
+        .or_else(|| dynamic_title(tool, input, None))
 }
 
 const IMAGE_EXTENSIONS: &[&str] = &[
@@ -178,6 +200,13 @@ impl ToolOutput {
         Self {
             structured: structured.cloned(),
             content: (!content.is_null()).then(|| content.clone()),
+        }
+    }
+
+    pub(crate) fn structured(value: Value) -> Self {
+        Self {
+            structured: Some(value),
+            content: None,
         }
     }
 

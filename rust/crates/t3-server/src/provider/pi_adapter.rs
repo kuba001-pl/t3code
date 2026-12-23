@@ -1,12 +1,14 @@
 //! Pi agent events mapped to T3 domain events (`packages/provider-pi/src/server/adapter.ts`:
-//! `emitStreamItem`, `emitToolItem`, `emitCompaction`, `emitProviderRetry`,
-//! `handleExtensionUiRequest`, `emitExtensionError`, `finalizeTurn`). Pure state: the session
-//! driver in `pi.rs` does the I/O.
+//! `emitStreamItem`, `emitToolItem`, `emitCompaction`, `emitProviderRetry`, `emitExtensionError`,
+//! `finalizeTurn`). Pure state: the session's pump in `pi_pump.rs` does the I/O.
 
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
+use super::failure::Failure;
+use super::pi_dialogs::FILE_CHANGE_TOOLS;
+use super::pi_subagents::OpenTasks;
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
 use crate::time::now_iso;
@@ -14,8 +16,6 @@ use crate::time::now_iso;
 pub const DRIVER: &str = "pi";
 /// `STREAM_FLUSH_MS`.
 pub const STREAM_FLUSH_MS: u64 = 50;
-/// Pi's file-changing tools (`PI_FILE_CHANGE_TOOLS`).
-const FILE_CHANGE_TOOLS: &[&str] = &["edit", "write"];
 
 pub fn native_ref(native_id: &str, strength: &str) -> Value {
     json!({"driver": DRIVER, "nativeId": native_id, "strength": strength})
@@ -45,7 +45,13 @@ pub fn content_text(content: &Value) -> String {
 
 /// `makeProviderFailure` for the classes Pi reports.
 pub fn failure(message: &str, class: &str, retryable: Option<bool>) -> Value {
-    json!({"class": class, "message": message, "code": null, "retryable": retryable})
+    Failure {
+        class: Some(class),
+        message: Some(message),
+        retryable,
+        ..Failure::default()
+    }
+    .build()
 }
 
 /// `piMessageTokenUsage`: Pi counts cache reads and writes apart from uncached input.
@@ -105,18 +111,6 @@ pub struct PiContext {
     pub provider_turn_ordinal: i64,
 }
 
-/// A pending extension dialog (`PendingPiPrompt`).
-#[derive(Clone)]
-pub struct PendingPrompt {
-    pub native_request_id: String,
-    pub method: String,
-    pub approval_key: String,
-    pub request: Value,
-    pub node: Value,
-    pub turn_item: Value,
-    pub expires_at: Option<tokio::time::Instant>,
-}
-
 pub struct PiTurn {
     pub ctx: PiContext,
     /// The adapter's running provider turn (`ActivePiTurn.providerTurn`).
@@ -125,8 +119,12 @@ pub struct PiTurn {
     message_ordinal: i64,
     items: HashMap<String, StreamItem>,
     item_order: Vec<String>,
-    tool_args: HashMap<String, Value>,
+    /// In call order.
+    tool_args: Vec<(String, Value)>,
     tool_started: HashMap<String, String>,
+    /// How much of each shell call's output was streamed.
+    streamed_bytes: HashMap<String, usize>,
+    pub(super) open_tasks: OpenTasks,
     pub interrupted: bool,
     pub native_aborted: bool,
     /// The turn ended: its run takes no more nodes, so a late notice stands alone.
@@ -157,8 +155,10 @@ impl PiTurn {
             message_ordinal: 0,
             items: HashMap::new(),
             item_order: Vec::new(),
-            tool_args: HashMap::new(),
+            tool_args: Vec::new(),
             tool_started: HashMap::new(),
+            streamed_bytes: HashMap::new(),
+            open_tasks: OpenTasks::default(),
             interrupted: false,
             native_aborted: false,
             settled: false,
@@ -182,11 +182,15 @@ impl PiTurn {
         self.provider_turn["id"].as_str().unwrap_or_default()
     }
 
+    pub fn was_interrupted(&self) -> bool {
+        self.interrupted || self.native_aborted
+    }
+
     pub fn compacting(&self) -> bool {
         self.compaction.is_some()
     }
 
-    fn event(&self, kind: &'static str, node_id: Option<&str>, payload: Value) -> Event {
+    pub(super) fn event(&self, kind: &'static str, node_id: Option<&str>, payload: Value) -> Event {
         Event::new(&self.ctx.thread_id, kind, &now_iso(), payload)
             .run(Some(&self.ctx.run_id))
             .node(node_id)
@@ -208,7 +212,12 @@ impl PiTurn {
         self.next_item_ordinal += 1;
     }
 
-    fn base_item(&self, native_item_id: &str, started_at: &str, updated_at: &str) -> Value {
+    pub(super) fn base_item(
+        &self,
+        native_item_id: &str,
+        started_at: &str,
+        updated_at: &str,
+    ) -> Value {
         json!({
             "id": ids::provider_turn_item(DRIVER, native_item_id),
             "threadId": self.ctx.thread_id,
@@ -256,7 +265,7 @@ impl PiTurn {
         )
     }
 
-    fn item_event(&self, item: Value) -> Event {
+    pub(super) fn item_event(&self, item: Value) -> Event {
         let node = item["nodeId"].as_str().map(str::to_owned);
         self.event("turn-item.updated", node.as_deref(), item)
     }
@@ -507,35 +516,75 @@ impl PiTurn {
         events
     }
 
+    /// When an item first showed; a new one consumes an ordinal.
+    pub(super) fn item_started(&mut self, native_id: &str, now: &str) -> String {
+        if let Some(started) = self.tool_started.get(native_id) {
+            return started.clone();
+        }
+        self.take_ordinal();
+        self.tool_started
+            .insert(native_id.to_owned(), now.to_owned());
+        now.to_owned()
+    }
+
+    /// The arguments of every call the turn started, for the ask-user extension's dialogs.
+    pub fn tool_args(&self) -> impl Iterator<Item = &Value> {
+        self.tool_args.iter().map(|(_, args)| args)
+    }
+
+    pub(super) fn ended_tool_status(&self, event: &Value) -> &'static str {
+        match event["isError"] == true {
+            false => "completed",
+            true if self.interrupted => "interrupted",
+            true => "failed",
+        }
+    }
+
+    /// `emitCommandOutputDelta`: what a shell call printed since its last update, which resends
+    /// the whole tail.
+    pub fn live_output(&mut self, call_id: &str, result: &Value) -> Option<(String, String)> {
+        let tail = content_text(&result["content"]);
+        let total = result["details"]["truncation"]["totalBytes"]
+            .as_f64()
+            .map_or(tail.len(), |total| total as usize);
+        let before = self
+            .streamed_bytes
+            .insert(call_id.to_owned(), total)
+            .unwrap_or(0);
+        let mut start = tail.len().saturating_sub(total.checked_sub(before)?);
+        while !tail.is_char_boundary(start) {
+            start += 1;
+        }
+        let chunk = &tail[start..];
+        (total > before && !chunk.is_empty())
+            .then(|| (ids::provider_turn_item(DRIVER, call_id), chunk.to_owned()))
+    }
+
     /// `emitToolItem`.
     pub fn on_tool(&mut self, event: &Value, phase: &str) -> Vec<Event> {
         let Some(call_id) = record_str(event, "toolCallId").map(str::to_owned) else {
             return Vec::new();
         };
         let tool_name = record_str(event, "toolName").unwrap_or("tool").to_owned();
-        // Live shell output is a transient delta in Node, never stored.
-        if phase == "update" && matches!(tool_name.as_str(), "bash" | "powershell") {
-            return Vec::new();
-        }
         if phase == "start" {
-            self.tool_args
-                .insert(call_id.clone(), event["args"].clone());
+            let args = event["args"].clone();
+            match self.tool_args.iter_mut().find(|(id, _)| *id == call_id) {
+                Some((_, known)) => *known = args,
+                None => self.tool_args.push((call_id.clone(), args)),
+            }
         }
         let args = if event.get("args").is_some_and(|args| !args.is_null()) {
             event["args"].clone()
         } else {
-            self.tool_args.get(&call_id).cloned().unwrap_or(Value::Null)
+            self.tool_args
+                .iter()
+                .find(|(id, _)| *id == call_id)
+                .map_or(Value::Null, |(_, args)| args.clone())
         };
         let now = now_iso();
-        let fresh = !self.tool_started.contains_key(&call_id);
-        let started = self
-            .tool_started
-            .entry(call_id.clone())
-            .or_insert_with(|| now.clone())
-            .clone();
-        if fresh {
-            self.take_ordinal();
-        }
+        // `isNodeStored`: a call's node stays as it is until the call ends.
+        let node_stored = phase == "update" && self.tool_started.contains_key(&call_id);
+        let started = self.item_started(&call_id, &now);
         let completed = phase == "end";
         let is_error = event["isError"] == true;
         let result = if completed {
@@ -544,11 +593,10 @@ impl PiTurn {
             &event["partialResult"]
         };
         let output_text = content_text(&result["content"]);
-        let status = match (completed, is_error) {
-            (false, _) => "running",
-            (true, false) => "completed",
-            (true, true) if self.interrupted => "interrupted",
-            (true, true) => "failed",
+        let status = if completed {
+            self.ended_tool_status(event)
+        } else {
+            "running"
         };
         let parent = record_str(event, "parentToolCallId");
         let completed_at = completed.then_some(now.as_str());
@@ -560,7 +608,7 @@ impl PiTurn {
         }
         item["status"] = json!(status);
         item["completedAt"] = json!(completed_at);
-        let mut events = vec![node];
+        let mut events = if node_stored { Vec::new() } else { vec![node] };
         if matches!(tool_name.as_str(), "bash" | "powershell") {
             let exit_code = result["structuredContent"]["exit_code"]
                 .as_i64()
@@ -608,10 +656,19 @@ impl PiTurn {
                 item[key.as_str()] = value;
             }
         }
+        let viewed = (tool_name == "read")
+            .then(|| record_str(&args, "path").or_else(|| record_str(&args, "file_path")))
+            .flatten()
+            // Pi strips an @ only at the start of the argument as given.
+            .map(|path| path.strip_prefix('@').unwrap_or(path).trim())
+            .and_then(|path| super::claude_tools::viewed_image("read", &json!({"path": path})));
         item["toolName"] = json!(tool_name);
         item["input"] = if args.is_null() { json!({}) } else { args };
         if let Some(output) = tool_output(result, &tool_name) {
             item["output"] = output;
+        }
+        if let Some(path) = viewed {
+            item["viewedImagePath"] = json!(path);
         }
         events.push(self.item_event(item));
         events
@@ -886,131 +943,8 @@ impl PiTurn {
         vec![node, self.item_event(item)]
     }
 
-    /// `handleExtensionUiRequest` for a dialog: the runtime request, its node and item.
-    pub fn begin_prompt(&mut self, event: &Value) -> (PendingPrompt, Vec<Event>) {
-        let method = record_str(event, "method").unwrap_or_default().to_owned();
-        let native_id = record_str(event, "id").unwrap_or_default().to_owned();
-        let title_raw = record_str(event, "title").unwrap_or_default();
-        let approval_key = format!(
-            "{}:{title_raw}{}",
-            title_raw.encode_utf16().count(),
-            record_str(event, "message").unwrap_or_default()
-        );
-        let now = now_iso();
-        let expires_at = event["timeout"]
-            .as_f64()
-            .filter(|t| *t != 0.0)
-            .map(|timeout| {
-                tokio::time::Instant::now()
-                    + std::time::Duration::from_millis(timeout.max(0.0) as u64)
-            });
-        let request_id = ids::runtime_request(DRIVER, self.provider_turn_id(), &native_id);
-        let node_id = ids::approval_node(&request_id);
-        let confirm = method == "confirm";
-        let title = record_str(event, "title").unwrap_or(&method).to_owned();
-        let request = json!({
-            "id": request_id,
-            "nodeId": node_id,
-            "providerTurnId": self.provider_turn_id(),
-            "nativeRequestRef": native_ref(&native_id, "strong"),
-            "kind": if confirm { "command" } else { "user_input" },
-            "status": "pending",
-            "responseCapability": {"type": "live", "providerSessionId": self.ctx.provider_session_id},
-            "createdAt": now,
-            "resolvedAt": null,
-        });
-        let node = json!({
-            "id": node_id,
-            "threadId": self.ctx.thread_id,
-            "runId": self.ctx.run_id,
-            "parentNodeId": self.ctx.root_node_id,
-            "rootNodeId": self.ctx.root_node_id,
-            "kind": if confirm { "approval_request" } else { "user_input_request" },
-            "status": "waiting",
-            "countsForRun": false,
-            "providerThreadId": self.ctx.provider_thread_id,
-            "providerTurnId": self.provider_turn_id(),
-            "nativeItemRef": native_ref(&native_id, "strong"),
-            "runtimeRequestId": request_id,
-            "checkpointScopeId": null,
-            "startedAt": now,
-            "completedAt": null,
-        });
-        self.take_ordinal();
-        let mut item = json!({
-            "id": ids::approval_turn_item(&request_id),
-            "threadId": self.ctx.thread_id,
-            "runId": self.ctx.run_id,
-            "nodeId": node_id,
-            "providerThreadId": self.ctx.provider_thread_id,
-            "providerTurnId": self.provider_turn_id(),
-            "nativeItemRef": native_ref(&native_id, "strong"),
-            "parentItemId": null,
-            "ordinal": 0,
-            "status": "waiting",
-            "title": title,
-            "startedAt": now,
-            "completedAt": null,
-            "updatedAt": now,
-        });
-        if confirm {
-            item["type"] = json!("approval_request");
-            item["requestId"] = json!(request_id);
-            item["requestKind"] = json!(approval_kind(&title));
-            item["prompt"] = json!(record_str(event, "message").unwrap_or(&title));
-        } else {
-            item["type"] = json!("user_input_request");
-            item["requestId"] = json!(request_id);
-            item["questions"] = json!([question(&native_id, &method, &title, event)]);
-        }
-        let events = vec![
-            self.event("runtime-request.updated", Some(&node_id), request.clone()),
-            self.event("node.updated", Some(&node_id), node.clone()),
-            self.event("turn-item.updated", Some(&node_id), item.clone()),
-        ];
-        (
-            PendingPrompt {
-                native_request_id: native_id,
-                method,
-                approval_key,
-                request,
-                node,
-                turn_item: item,
-                expires_at,
-            },
-            events,
-        )
-    }
-
-    /// `cancelPrompt`'s events.
-    pub fn cancel_prompt(&self, pending: &PendingPrompt) -> Vec<Event> {
-        let now = now_iso();
-        let node_id = pending.node["id"].as_str().map(str::to_owned);
-        let mut request = pending.request.clone();
-        request["status"] = json!("cancelled");
-        request["resolvedAt"] = json!(now);
-        let mut node = pending.node.clone();
-        node["status"] = json!("cancelled");
-        node["completedAt"] = json!(now);
-        let mut item = pending.turn_item.clone();
-        item["status"] = json!("cancelled");
-        item["completedAt"] = json!(now);
-        item["updatedAt"] = json!(now);
-        vec![
-            self.event("runtime-request.updated", node_id.as_deref(), request),
-            self.event("node.updated", node_id.as_deref(), node),
-            self.event("turn-item.updated", node_id.as_deref(), item),
-        ]
-    }
-
-    /// The adapter's half of `finalizeTurn`: open work settles and the provider turn ends with
-    /// its tree refs and usage. Returns the terminal status and the events.
-    pub fn finish(
-        &mut self,
-        tree: Option<&TreeRefs>,
-        stats_usage: Option<Value>,
-        native_thread_ref: &Value,
-    ) -> (&'static str, Vec<Event>) {
+    /// The first half of `finalizeTurn`: what the turn still shows as going on ends.
+    pub fn close_open_work(&mut self) -> Vec<Event> {
         let interrupted = self.interrupted || self.native_aborted;
         let mut events = self.complete_open_items();
         if self.compaction.is_some() {
@@ -1033,6 +967,19 @@ impl PiTurn {
                 self.retry = None;
             }
         }
+        events
+    }
+
+    /// The second half: the provider turn ends with its tree refs and usage. Returns the terminal
+    /// status and the events.
+    pub fn finish(
+        &mut self,
+        tree: Option<&TreeRefs>,
+        stats_usage: Option<Value>,
+        native_thread_ref: &Value,
+    ) -> (&'static str, Vec<Event>) {
+        let interrupted = self.interrupted || self.native_aborted;
+        let mut events = Vec::new();
         let failure = if interrupted {
             None
         } else {
@@ -1116,6 +1063,77 @@ pub fn tree_refs(listing: &Value, stop: Option<&str>, cursor_was_stale: bool) ->
     })
 }
 
+/// `readToolOutputImage` of a block with inline data.
+fn output_image(block: &Value) -> Option<(String, Option<&str>)> {
+    if block["type"] != "image" {
+        return None;
+    }
+    let source = &block["source"];
+    let (mime, data) = match source.is_object() {
+        true if source["type"] != "base64" => return None,
+        true => (&source["media_type"], &source["data"]),
+        false => (&block["mimeType"], &block["data"]),
+    };
+    let mime = mime.as_str()?.to_lowercase();
+    super::attachments::is_supported_image(&mime).then(|| (mime, data.as_str()))
+}
+
+/// Pi's own `read` repeats the image and its note as structured output.
+fn mirrors_image(structured: &Value, content: &[Value]) -> bool {
+    let Some(fields) = structured.as_object() else {
+        return false;
+    };
+    let note = content
+        .iter()
+        .find(|block| block["type"] == "text")
+        .and_then(|block| block["text"].as_str())
+        .unwrap_or_default();
+    output_image(structured).is_some_and(|image| {
+        fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "type" | "data" | "mimeType" | "note"))
+            && structured["note"] == note
+            && content
+                .iter()
+                .any(|block| output_image(block).as_ref() == Some(&image))
+    })
+}
+
+/// `isBoundedStructuredToolValue`.
+fn is_bounded(value: &Value) -> bool {
+    fn visit(value: &Value, depth: usize, nodes: &mut usize, bytes: &mut usize) -> bool {
+        let spend = |bytes: &mut usize, spent: usize| match bytes.checked_sub(spent) {
+            Some(left) => {
+                *bytes = left;
+                true
+            }
+            None => false,
+        };
+        if depth > 32 || *nodes == 0 {
+            return false;
+        }
+        *nodes -= 1;
+        match value {
+            Value::Array(items) => {
+                spend(bytes, 2 + items.len())
+                    && items
+                        .iter()
+                        .all(|item| visit(item, depth + 1, nodes, bytes))
+            }
+            Value::Object(fields) => {
+                spend(bytes, 2)
+                    && fields.iter().all(|(key, field)| {
+                        spend(bytes, json!(key).to_string().len() + 2)
+                            && visit(field, depth + 1, nodes, bytes)
+                    })
+            }
+            Value::String(text) if text.len() > *bytes => false,
+            other => spend(bytes, other.to_string().len()),
+        }
+    }
+    visit(value, 0, &mut 4096, &mut (64 * 1024))
+}
+
 /// `piToolOutput`.
 fn tool_output(result: &Value, tool_name: &str) -> Option<Value> {
     let content = match &result["content"] {
@@ -1139,8 +1157,16 @@ fn tool_output(result: &Value, tool_name: &str) -> Option<Value> {
             .cloned()
             .unwrap_or(Value::Null);
     }
-    if structured.as_str() == Some(content_text(&content_value).as_str()) {
+    if structured.as_str() == Some(content_text(&content_value).as_str())
+        || (tool_name == "read" && mirrors_image(&structured, &content))
+    {
         structured = Value::Null;
+    }
+    if !is_bounded(&structured) {
+        let mut content = content;
+        content.push(json!({"type": "text", "text":
+            "Structured output omitted because it exceeds the stored result limit."}));
+        return Some(json!({"content": content}));
     }
     if !is_mcp && structured.is_null() && content.iter().all(|block| block["type"] == "text") {
         let text = content_text(&content_value);
@@ -1182,88 +1208,6 @@ fn extension_display_name(path: Option<&str>) -> String {
     }
 }
 
-/// `piApprovalRequestKind`.
-fn approval_kind(title: &str) -> &'static str {
-    let tool = title
-        .strip_prefix("Allow ")
-        .and_then(|rest| rest.strip_suffix('?'))
-        .filter(|tool| !tool.is_empty() && !tool.contains(char::is_whitespace));
-    if tool.is_some_and(|tool| FILE_CHANGE_TOOLS.contains(&tool)) {
-        "file-change"
-    } else {
-        "command"
-    }
-}
-
-/// `piQuestion`.
-fn question(id: &str, method: &str, title: &str, event: &Value) -> Value {
-    let options: Vec<Value> = if method == "select" {
-        event["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(|option| {
-                let shown = if option.is_empty() {
-                    "Empty value"
-                } else {
-                    option
-                };
-                json!({"label": shown, "description": shown, "value": option})
-            })
-            .collect()
-    } else if method == "editor" {
-        Vec::new()
-    } else {
-        vec![json!({"label": "Submit empty value",
-            "description": "Send an empty string to the extension.", "value": ""})]
-    };
-    let detail = [
-        record_str(event, "message"),
-        record_str(event, "placeholder"),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|text| !text.trim().is_empty());
-    let question_title = if title.trim().is_empty() {
-        "Question"
-    } else {
-        title
-    };
-    let mut question = json!({
-        "id": id,
-        "header": if detail.is_none() { "Question" } else { question_title },
-        "question": detail.unwrap_or(question_title),
-    });
-    if method == "editor" {
-        question["initialAnswer"] = json!(record_str(event, "prefill").unwrap_or_default());
-    }
-    question["options"] = Value::Array(options);
-    question
-}
-
-/// `piUiResponse`: the fields of an `extension_ui_response`.
-pub fn ui_response(
-    pending: &PendingPrompt,
-    decision: Option<&str>,
-    answers: Option<&Map<String, Value>>,
-) -> Value {
-    if pending.method == "confirm" {
-        return match decision {
-            Some("accept" | "acceptForSession") => json!({"confirmed": true}),
-            Some("decline") => json!({"confirmed": false}),
-            _ => json!({"cancelled": true}),
-        };
-    }
-    match answers
-        .and_then(|answers| answers.get(&pending.native_request_id))
-        .and_then(Value::as_str)
-    {
-        Some(answer) => json!({"value": answer}),
-        None => json!({"cancelled": true}),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1285,7 +1229,5 @@ mod tests {
         assert_eq!(extension_display_name(Some("/x/foo.ts")), "foo");
         assert_eq!(extension_display_name(Some("/x/bar/index.ts")), "bar");
         assert_eq!(extension_display_name(None), "Pi extension");
-        assert_eq!(approval_kind("Allow edit?"), "file-change");
-        assert_eq!(approval_kind("Allow bash?"), "command");
     }
 }

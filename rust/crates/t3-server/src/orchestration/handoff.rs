@@ -945,17 +945,6 @@ impl Delivery {
         render_history(&self.selected.messages, &self.selected.context)
     }
 
-    /// A pending handoff is uncertain when an earlier injection into this native thread never
-    /// confirmed (`ContextHandoffDeliveryUncertainError`).
-    pub fn uncertain(&self) -> bool {
-        self.native_thread_id.is_some()
-            && self.pending.iter().any(|handoff| {
-                str_field(&handoff["delivery"], "nativeThreadId")
-                    == self.native_thread_id.as_deref()
-                    && str_field(&handoff["delivery"], "status") == Some("pending")
-            })
-    }
-
     /// Each pending handoff marked `status` for this native thread (unchanged when the provider
     /// has not named one), stamped `updated_at`.
     pub fn marked(&self, status: &str, run_id: Option<&str>, updated_at: &str) -> Vec<Value> {

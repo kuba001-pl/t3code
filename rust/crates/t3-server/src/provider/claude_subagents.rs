@@ -31,7 +31,14 @@ struct PendingLaunch {
 }
 
 /// `CLAUDE_WORKFLOW_TASK_TYPE`.
-const WORKFLOW_TASK_TYPE: &str = "local_workflow";
+pub(crate) const WORKFLOW_TASK_TYPE: &str = "local_workflow";
+
+/// A subagent's child thread and its root node.
+#[derive(Clone)]
+pub(crate) struct ChildThread {
+    pub thread: String,
+    pub root: String,
+}
 
 /// `ActiveClaudeSubagent`.
 #[derive(Clone)]
@@ -39,13 +46,12 @@ pub struct Subagent {
     pub task: Value,
     native_task_type: Option<String>,
     root_node_id: String,
-    child_thread_id: String,
-    child_root_node_id: String,
+    pub(crate) child: ChildThread,
     turn_item_id: String,
     provider_turn_id: String,
     run_tool_use_id: Option<String>,
-    /// Its child thread was offered to the store.
-    child_offered: bool,
+    /// Its child thread, once offered to the store.
+    pub(crate) child_thread: Option<Value>,
     effort: Option<String>,
     result_native_item_id: String,
     last_assistant_text: Option<String>,
@@ -61,7 +67,7 @@ impl Subagent {
             .to_owned()
     }
 
-    fn running(&self) -> bool {
+    pub(crate) fn running(&self) -> bool {
         self.task["status"] == "running"
     }
 
@@ -92,6 +98,7 @@ pub struct Registry {
     pub(crate) closed_runs: HashSet<String>,
     pub(crate) transcripts: Option<super::claude_transcripts::Transcripts>,
     pub(crate) running: super::claude_transcripts::Running,
+    pub(crate) watched: super::claude_workflows::Watched,
     /// Task notifications already applied to a finished turn while idle, by frame uuid.
     pub(crate) applied: HashSet<String>,
 }
@@ -112,6 +119,10 @@ pub struct Update {
     pub status: &'static str,
     pub reopen: bool,
     pub native_run_id: Option<String>,
+    /// The frame a workflow's progress is read from, its name and its files.
+    pub workflow_frame: Option<Value>,
+    pub workflow_name: Option<String>,
+    pub run_handles: Option<Value>,
 }
 
 /// `idAllocator.derive.subagentThread`: the hashed legacy id of the native child thread.
@@ -125,20 +136,20 @@ pub fn subagent_thread_id(native_thread_id: &str) -> String {
     format!("thread:subagent:{}", &hex[..16])
 }
 
-fn native_ref(native_id: &str) -> Value {
+pub(crate) fn native_ref(native_id: &str) -> Value {
     json!({"driver": DRIVER, "nativeId": native_id, "strength": "strong"})
 }
 
 /// `resolveClaudeModelSlug`: a catalog slug, or the model an alias names.
 pub fn canonical_model(model: &str) -> String {
-    super::status::claude_model_slug(model).unwrap_or_else(|| model.to_owned())
+    super::claude_catalog::model_slug(model).unwrap_or_else(|| model.to_owned())
 }
 
 /// `claudeSubagentModelSelection`: effort only when the model offers that level.
 fn model_selection(instance_id: &str, model: &str, effort: Option<&str>) -> Value {
     let mut selection = json!({"instanceId": instance_id, "model": model});
     if let Some(effort) = effort
-        && super::status::claude_offers_option(model, "effort", effort)
+        && super::claude_catalog::offers_option(model, "effort", effort)
     {
         selection["options"] = json!([{"id": "effort", "value": effort}]);
     }
@@ -259,8 +270,8 @@ fn is_async_launch_ack(output: Option<&Value>) -> bool {
 
 /// `claudeToolResultSettlesSubagent`: a background launch only acknowledges the start.
 pub fn result_settles(is_error: bool, output: Option<&Value>) -> bool {
-    let run_handles = output.is_some_and(|value| value["runHandles"].is_object());
-    is_error || (!run_handles && !is_async_launch_ack(output))
+    is_error
+        || (super::claude_workflows::run_handles(output).is_none() && !is_async_launch_ack(output))
 }
 
 impl Registry {
@@ -300,6 +311,34 @@ impl Registry {
             .iter()
             .position(|(id, _)| id == tool_use_id)?;
         Some(self.pending_launches.remove(index).1)
+    }
+
+    pub(crate) fn task(&self, task_id: &str) -> Option<&Subagent> {
+        self.by_task.get(task_id)
+    }
+
+    pub(crate) fn set_task(&mut self, task_id: &str, task: Value) {
+        if let Some(subagent) = self.by_task.get_mut(task_id) {
+            subagent.task = task;
+        }
+    }
+
+    /// Keeps a subagent's last reply, whose blocks arrive as separate messages of one id.
+    pub(crate) fn note_reply(&mut self, task_id: &str, message_id: Option<&str>, text: &str) {
+        let Some(subagent) = self.by_task.get_mut(task_id) else {
+            return;
+        };
+        subagent.last_assistant_text = Some(
+            if message_id.is_some() && message_id == subagent.last_assistant_message_id.as_deref() {
+                format!(
+                    "{}\n{text}",
+                    subagent.last_assistant_text.as_deref().unwrap_or_default()
+                )
+            } else {
+                text.to_owned()
+            },
+        );
+        subagent.last_assistant_message_id = message_id.map(str::to_owned);
     }
 
     /// `resolveSubagentByToolUseId` at session scope.
@@ -399,6 +438,13 @@ impl Registry {
         if super::claude_echo::is_root_turn_frame(message) {
             self.wake.absorbed = false;
         }
+        let first_start = turn_start
+            && !held
+                .iter()
+                .any(|frame| frame["type"] == "system" && frame["subtype"] == "init");
+        if first_start {
+            self.wake.monitor_event = self.roster.runs_monitor();
+        }
         if notification && let Some(summary) = message["summary"].as_str().filter(|s| !s.is_empty())
         {
             self.wake.detail = Some(summary.to_owned());
@@ -423,7 +469,7 @@ impl Registry {
                 kind: "subagent",
                 label,
                 outcome: super::claude_wake::task_outcome(message["status"].as_str()),
-                child_thread_id: registered.map(|subagent| subagent.child_thread_id.clone()),
+                child_thread_id: registered.map(|subagent| subagent.child.thread.clone()),
                 exit_code: None,
             };
             self.wake.record(task, report);
@@ -479,12 +525,16 @@ impl Registry {
         !started_held && self.by_task.get(&task).is_some_and(Subagent::running)
     }
 
-    /// A task notification for a running, non-nested subagent.
+    /// A task notification its finished turn takes while idle: for a running, non-nested subagent.
+    /// A workflow's settles in the wake it starts.
     pub fn running_notification(&self, message: &Value) -> bool {
         message["type"] == "system"
             && message["subtype"] == "task_notification"
             && message["task_id"].as_str().is_some_and(|task| {
-                !self.nested.contains(task) && self.by_task.get(task).is_some_and(Subagent::running)
+                !self.nested.contains(task)
+                    && self.by_task.get(task).is_some_and(|subagent| {
+                        subagent.running() && !subagent.task["workflow"].is_object()
+                    })
             })
     }
 
@@ -509,6 +559,17 @@ impl Registry {
         self.by_task.values().any(Subagent::running)
     }
 
+    /// Work Claude's own goal check waits for (`liveProcessRunsBackgroundWork` `forGoalCheck`).
+    pub fn defers_goal(&self) -> bool {
+        self.roster.runs_tasks()
+            || self.by_task.values().any(|subagent| {
+                subagent.running()
+                    && subagent.native_task_type.as_deref().is_none_or(|kind| {
+                        super::claude_goals::GOAL_DEFERRING_TASK_TYPES.contains(&kind)
+                    })
+            })
+    }
+
     /// The run a frame's subagent belongs to: a task frame's task (a start moves it to the
     /// current run), else the subagent that streams the frame (`by_parent`).
     pub fn owner_run(&self, message: &Value, by_parent: Option<String>) -> Option<String> {
@@ -517,7 +578,7 @@ impl Registry {
                 message["subtype"].as_str(),
                 Some("task_progress" | "task_notification")
             )
-            || message["type"] == super::claude_transcripts::EFFORT_FRAME
+            || super::claude_transcripts::is_added(message)
         {
             let task = message["task_id"].as_str()?;
             return self.by_task.get(task)?.task["runId"]
@@ -540,7 +601,13 @@ impl Registry {
 }
 
 impl ClaudeTurn {
-    fn child_event(&self, thread: &str, kind: &'static str, node: &str, payload: Value) -> Event {
+    pub(crate) fn child_event(
+        &self,
+        thread: &str,
+        kind: &'static str,
+        node: &str,
+        payload: Value,
+    ) -> Event {
         Event::new(thread, kind, &now_iso(), payload)
             .run(Some(self.event_run.as_deref().unwrap_or(&self.ctx.run_id)))
             .node(Some(node))
@@ -619,7 +686,17 @@ impl ClaudeTurn {
                         .and_then(|owner| owner.task["model"].as_str().map(str::to_owned))
                 });
                 self.recover_resumed(&task_id, tool_use_id.as_deref(), message);
+                if let Some(call) = self.subagents.watched.start_skill(message) {
+                    self.subagents
+                        .task_by_tool_use
+                        .insert(call, task_id.clone());
+                }
+                let workflow = message["task_type"] == WORKFLOW_TASK_TYPE;
                 self.update_subagent(Update {
+                    workflow_frame: workflow.then(|| message.clone()),
+                    workflow_name: super::claude_transcripts::named(&message["workflow_name"])
+                        .filter(|_| workflow)
+                        .map(str::to_owned),
                     task_id,
                     tool_use_id,
                     prompt: message["prompt"].as_str().map(str::to_owned),
@@ -640,13 +717,21 @@ impl ClaudeTurn {
                     .unwrap_or_default()
                     .trim()
                     .to_owned();
-                if progress.is_empty() || self.ignored_tasks.contains(&task_id) {
+                let telemetry = super::claude_workflows::has_snapshot(message);
+                let coordinates = self
+                    .subagents
+                    .task(&task_id)
+                    .is_some_and(|subagent| subagent.task["workflow"].is_object());
+                if !(telemetry || (!progress.is_empty() && !coordinates))
+                    || self.ignored_tasks.contains(&task_id)
+                {
                     return Vec::new();
                 }
                 self.update_subagent(Update {
                     task_id,
                     tool_use_id,
-                    progress: Some(progress),
+                    progress: (!progress.is_empty()).then_some(progress),
+                    workflow_frame: Some(message.clone()),
                     status: "running",
                     ..Update::default()
                 })
@@ -668,16 +753,25 @@ impl ClaudeTurn {
                             .and_then(|subagent| subagent.task["title"].as_str())
                             .map(str::to_owned),
                         outcome: status,
-                        child_thread_id: registered
-                            .map(|subagent| subagent.child_thread_id.clone()),
+                        child_thread_id: registered.map(|subagent| subagent.child.thread.clone()),
                         exit_code: None,
                     };
                     self.subagents.wake.record(&task_id, report);
                 }
+                // A forked skill's summary is only its name; its last reply is the report.
+                let result = if self.subagents.watched.is_skill(&task_id) {
+                    self.subagents.watched.forget_skill(&task_id);
+                    self.subagents
+                        .task(&task_id)
+                        .and_then(|subagent| subagent.last_assistant_text.clone())
+                } else {
+                    message["summary"].as_str().map(str::to_owned)
+                };
                 self.update_subagent(Update {
                     task_id,
                     tool_use_id,
-                    result: message["summary"].as_str().map(str::to_owned),
+                    result,
+                    workflow_frame: Some(message.clone()),
                     status,
                     ..Update::default()
                 })
@@ -739,18 +833,17 @@ impl ClaudeTurn {
                 task: crate::orchestration::delegation::canonical_subagent(task),
                 native_task_type: None,
                 root_node_id: self.ctx.root_node_id.clone(),
-                child_thread_id,
-                child_root_node_id: ids::provider_node(
-                    DRIVER,
-                    &format!("{native_item_id}:thread-root"),
-                ),
+                child: ChildThread {
+                    thread: child_thread_id,
+                    root: ids::provider_node(DRIVER, &format!("{native_item_id}:thread-root")),
+                },
                 turn_item_id: ids::provider_turn_item(
                     DRIVER,
                     &format!("{native_item_id}:subagent"),
                 ),
                 provider_turn_id: self.ctx.provider_turn_id(),
                 run_tool_use_id: Some(launch.clone()),
-                child_offered: false,
+                child_thread: None,
                 effort: None,
                 result_native_item_id: format!("{native_item_id}:result"),
                 last_assistant_text: None,
@@ -888,10 +981,7 @@ impl ClaudeTurn {
         let Some(subagent) = self.subagent_by_tool_use(parent) else {
             return Vec::new();
         };
-        tool.child = Some((
-            subagent.child_thread_id.clone(),
-            subagent.child_root_node_id.clone(),
-        ));
+        tool = tool.on(&subagent.child);
         let events = self.tool_artifacts(id, &tool, "running");
         self.subagents.tool_calls.insert(id.to_owned(), tool);
         events
@@ -909,41 +999,7 @@ impl ClaudeTurn {
             .cloned()
             .unwrap_or_default();
         let now = now_iso();
-        let mut events = Vec::new();
-        let thinking: Vec<&str> = content
-            .iter()
-            .filter(|block| block["type"] == "thinking")
-            .filter_map(|block| block["thinking"].as_str())
-            .filter(|text| !text.trim().is_empty())
-            .collect();
-        for (index, text) in thinking.iter().enumerate() {
-            let native = format!("{uuid}:thinking:{index}");
-            let item = json!({
-                "id": ids::provider_turn_item(DRIVER, &native),
-                "threadId": subagent.child_thread_id,
-                "runId": null,
-                "nodeId": subagent.child_root_node_id,
-                "providerThreadId": null,
-                "providerTurnId": null,
-                "nativeItemRef": native_ref(&native),
-                "parentItemId": null,
-                "ordinal": 0,
-                "type": "reasoning",
-                "title": "Thinking",
-                "text": text,
-                "streaming": false,
-                "status": "completed",
-                "startedAt": now,
-                "completedAt": now,
-                "updatedAt": now,
-            });
-            events.push(self.child_event(
-                &subagent.child_thread_id,
-                "turn-item.updated",
-                &subagent.child_root_node_id,
-                item,
-            ));
-        }
+        let mut events = self.child_thinking(&subagent.child, message, &now);
         let text: String = content
             .iter()
             .filter(|block| block["type"] == "text")
@@ -952,22 +1008,10 @@ impl ClaudeTurn {
         if text.is_empty() {
             return events;
         }
-        let message_id = message["message"]["id"].as_str().map(str::to_owned);
-        if let Some(entry) = self.subagents.by_task.get_mut(&task_id) {
-            entry.last_assistant_text = Some(
-                if message_id.is_some() && message_id == entry.last_assistant_message_id {
-                    format!(
-                        "{}\n{text}",
-                        entry.last_assistant_text.as_deref().unwrap_or_default()
-                    )
-                } else {
-                    text.clone()
-                },
-            );
-            entry.last_assistant_message_id = message_id;
-        }
+        self.subagents
+            .note_reply(&task_id, message["message"]["id"].as_str(), &text);
         events.extend(self.conversation_message(
-            &subagent,
+            &subagent.child,
             &uuid,
             None,
             "assistant",
@@ -978,11 +1022,53 @@ impl ClaudeTurn {
         events
     }
 
+    /// `emitSubagentThinking`.
+    pub(crate) fn child_thinking(
+        &self,
+        child: &ChildThread,
+        message: &Value,
+        at: &str,
+    ) -> Vec<Event> {
+        let uuid = message["uuid"].as_str().unwrap_or_default();
+        message["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "thinking")
+            .filter_map(|block| block["thinking"].as_str())
+            .filter(|text| !text.trim().is_empty())
+            .enumerate()
+            .map(|(index, text)| {
+                let native = format!("{uuid}:thinking:{index}");
+                let item = json!({
+                    "id": ids::provider_turn_item(DRIVER, &native),
+                    "threadId": child.thread,
+                    "runId": null,
+                    "nodeId": child.root,
+                    "providerThreadId": null,
+                    "providerTurnId": null,
+                    "nativeItemRef": native_ref(&native),
+                    "parentItemId": null,
+                    "ordinal": 0,
+                    "type": "reasoning",
+                    "title": "Thinking",
+                    "text": text,
+                    "streaming": false,
+                    "status": "completed",
+                    "startedAt": at,
+                    "completedAt": at,
+                    "updatedAt": at,
+                });
+                self.child_event(&child.thread, "turn-item.updated", &child.root, item)
+            })
+            .collect()
+    }
+
     /// `emitSubagentConversationMessage`.
     #[allow(clippy::too_many_arguments)]
-    fn conversation_message(
+    pub(crate) fn conversation_message(
         &self,
-        subagent: &Subagent,
+        child: &ChildThread,
         native_item_id: &str,
         sender: Option<&str>,
         role: &str,
@@ -995,9 +1081,9 @@ impl ClaudeTurn {
             "createdBy": "agent",
             "creationSource": "provider",
             "id": message_id,
-            "threadId": subagent.child_thread_id,
+            "threadId": child.thread,
             "runId": null,
-            "nodeId": subagent.child_root_node_id,
+            "nodeId": child.root,
             "role": role,
         });
         if role == "user" {
@@ -1019,9 +1105,9 @@ impl ClaudeTurn {
         }
         let mut item = json!({
             "id": ids::provider_turn_item(DRIVER, native_item_id),
-            "threadId": subagent.child_thread_id,
+            "threadId": child.thread,
             "runId": null,
-            "nodeId": subagent.child_root_node_id,
+            "nodeId": child.root,
             "providerThreadId": null,
             "providerTurnId": null,
             "nativeItemRef": native_ref(native_item_id),
@@ -1052,18 +1138,8 @@ impl ClaudeTurn {
             item["streaming"] = json!(false);
         }
         vec![
-            self.child_event(
-                &subagent.child_thread_id,
-                "message.updated",
-                &subagent.child_root_node_id,
-                message,
-            ),
-            self.child_event(
-                &subagent.child_thread_id,
-                "turn-item.updated",
-                &subagent.child_root_node_id,
-                item,
-            ),
+            self.child_event(&child.thread, "message.updated", &child.root, message),
+            self.child_event(&child.thread, "turn-item.updated", &child.root, item),
         ]
     }
 
@@ -1086,6 +1162,71 @@ impl ClaudeTurn {
             status: if is_error { "failed" } else { "completed" },
             ..Update::default()
         }))
+    }
+
+    /// The answer to a workflow's background launch names its files.
+    pub(crate) fn workflow_launched(
+        &mut self,
+        tool_use_id: &str,
+        output: Option<&Value>,
+    ) -> Vec<Event> {
+        let Some(handles) = super::claude_workflows::run_handles(output) else {
+            return Vec::new();
+        };
+        let Some(task_id) = self
+            .subagent_by_tool_use(tool_use_id)
+            .map(Subagent::task_id)
+        else {
+            return Vec::new();
+        };
+        self.update_subagent(Update {
+            task_id,
+            tool_use_id: Some(tool_use_id.to_owned()),
+            run_handles: Some(handles),
+            status: "running",
+            ..Update::default()
+        })
+    }
+
+    /// Workflows end with the turn that ran them, unless it completed.
+    pub(crate) fn end_workflows(&mut self, status: &str) -> Vec<Event> {
+        let status = if status == "failed" {
+            "failed"
+        } else {
+            "cancelled"
+        };
+        self.running_workflows()
+            .into_iter()
+            .flat_map(|task_id| {
+                self.update_subagent(Update {
+                    task_id,
+                    status,
+                    ..Update::default()
+                })
+            })
+            .collect()
+    }
+
+    /// The workflows this run started that still run, oldest first.
+    pub(crate) fn running_workflows(&self) -> Vec<String> {
+        let mut running: Vec<(&str, &String)> = self
+            .subagents
+            .by_task
+            .iter()
+            .filter(|(_, subagent)| {
+                subagent.running()
+                    && subagent.task["workflow"].is_object()
+                    && subagent.task["runId"] == self.ctx.run_id.as_str()
+            })
+            .map(|(id, subagent)| {
+                (
+                    str_field(&subagent.task, "startedAt").unwrap_or_default(),
+                    id,
+                )
+            })
+            .collect();
+        running.sort_unstable();
+        running.into_iter().map(|(_, id)| id.clone()).collect()
     }
 
     /// `endSubagentsOfClosedQuery`: subagents die with the CLI, unless `buffered` holds the end one
@@ -1184,7 +1325,7 @@ impl ClaudeTurn {
         );
         let child_root_node_id = existing.as_ref().map_or_else(
             || ids::provider_node(DRIVER, &format!("{native_item_id}:thread-root")),
-            |existing| existing.child_root_node_id.clone(),
+            |existing| existing.child.root.clone(),
         );
         let child_thread_id = existing.as_ref().map_or_else(
             || {
@@ -1193,7 +1334,7 @@ impl ClaudeTurn {
                     self.ctx.provider_thread_id, input.task_id
                 ))
             },
-            |existing| existing.child_thread_id.clone(),
+            |existing| existing.child.thread.clone(),
         );
         let prior_task = existing.as_ref().map(|existing| {
             let mut task = existing.task.clone();
@@ -1203,6 +1344,13 @@ impl ClaudeTurn {
             }
             task
         });
+        let workflow = super::claude_workflows::merge_progress(
+            prior_task.as_ref().and_then(|task| task.get("workflow")),
+            input.workflow_name.as_deref(),
+            input.run_handles.as_ref(),
+            input.workflow_frame.as_ref(),
+            &child_thread_id,
+        );
         // An unstated effort stays unknown until the transcript reports it: a custom agent
         // definition may override the owner's.
         let effort = match &existing {
@@ -1272,6 +1420,9 @@ impl ClaudeTurn {
         if let Some(progress) = &input.progress {
             task["progress"] = json!(progress);
         }
+        if let Some(workflow) = &workflow {
+            task["workflow"] = workflow.clone();
+        }
         if let Some(result) = &input.result {
             task["result"] = json!(result);
         }
@@ -1298,8 +1449,10 @@ impl ClaudeTurn {
             root_node_id: existing
                 .as_ref()
                 .map_or_else(|| self.ctx.root_node_id.clone(), |e| e.root_node_id.clone()),
-            child_thread_id: child_thread_id.clone(),
-            child_root_node_id: child_root_node_id.clone(),
+            child: ChildThread {
+                thread: child_thread_id.clone(),
+                root: child_root_node_id.clone(),
+            },
             turn_item_id: existing.as_ref().map_or_else(
                 || ids::provider_turn_item(DRIVER, &format!("{native_item_id}:subagent")),
                 |e| e.turn_item_id.clone(),
@@ -1314,7 +1467,7 @@ impl ClaudeTurn {
                     .clone()
                     .or_else(|| existing.run_tool_use_id.clone()),
             },
-            child_offered: existing.as_ref().is_some_and(|e| e.child_offered),
+            child_thread: existing.as_ref().and_then(|e| e.child_thread.clone()),
             effort: effort.clone(),
             result_native_item_id: match (&existing, &input.native_run_id) {
                 (None, _) => format!("{native_item_id}:result"),
@@ -1342,6 +1495,10 @@ impl ClaudeTurn {
                 .then(|| task["runId"].as_str())
                 .flatten(),
         );
+        self.subagents.running.set_workflow(
+            &input.task_id,
+            input.status == "running" && workflow.is_some(),
+        );
         let mut events = Vec::new();
         if existing.is_some() && input.status != "running" {
             let open: Vec<String> = self
@@ -1367,8 +1524,11 @@ impl ClaudeTurn {
             }
         }
         // Node applies a running subagent's frame read while the root was idle to the settled
-        // turn (`settledTurnForSubagentFrame`), so it counts for no later turn.
-        let counts = self.event_run.is_none() || !self.idle_frame;
+        // turn (`settledTurnForSubagentFrame`), so it counts for no later turn. A workflow's end
+        // waits for the turn it wakes.
+        let counts = self.event_run.is_none()
+            || !self.idle_frame
+            || (workflow.is_some() && input.status != "running");
         if counts {
             self.turn_subagent_tasks.insert(input.task_id.clone());
         }
@@ -1381,8 +1541,11 @@ impl ClaudeTurn {
                 .task_by_tool_use
                 .insert(tool_use_id.clone(), input.task_id.clone());
         }
-        if !subagent.child_offered {
-            let workflow_title = None::<String>;
+        if subagent.child_thread.is_none() {
+            let workflow_title = workflow.as_ref().map(|workflow| {
+                let name = workflow["name"].as_str().or_else(|| task["title"].as_str());
+                format!("Workflow · {}", name.unwrap_or("Untitled"))
+            });
             let title = crate::orchestration::delegation::subagent_thread_title(
                 str_field(&self.app_thread, "title").unwrap_or_default(),
                 workflow_title.as_deref().or_else(|| task["title"].as_str()),
@@ -1408,7 +1571,7 @@ impl ClaudeTurn {
                 &child_thread_id,
                 "thread.created",
                 &self.ctx.root_node_id,
-                child,
+                child.clone(),
             );
             // Recovery cannot tell whether the child thread was already persisted.
             events.push(if existing.is_some() {
@@ -1416,7 +1579,7 @@ impl ClaudeTurn {
             } else {
                 created
             });
-            subagent.child_offered = true;
+            subagent.child_thread = Some(child);
         }
         let task_thread = str_field(&task, "threadId").unwrap_or_default().to_owned();
         let node = |status: &str, completed_at: &Value| {
@@ -1479,14 +1642,23 @@ impl ClaudeTurn {
         if let Some(prompt_item) = prompt_item {
             let thread_id = self.ctx.thread_id.clone();
             events.extend(self.conversation_message(
-                &subagent,
+                &subagent.child,
                 &prompt_item,
                 Some(&thread_id),
                 "user",
                 task["prompt"].as_str().unwrap_or_default(),
-                existing.is_none().then_some(false),
+                existing.is_none().then_some(workflow.is_some()),
                 &now,
             ));
+        }
+        if workflow.is_some() {
+            self.subagents
+                .by_task
+                .insert(input.task_id.clone(), subagent.clone());
+            events.extend(self.project_members(&input.task_id, false));
+            if let Some(shown) = self.subagents.task(&input.task_id) {
+                subagent.task.clone_from(&shown.task);
+            }
         }
         let mut item = json!({
             "id": subagent.turn_item_id,
@@ -1541,7 +1713,7 @@ impl ClaudeTurn {
         {
             let native = subagent.result_native_item_id.clone();
             events.extend(self.conversation_message(
-                &subagent,
+                &subagent.child,
                 &native,
                 None,
                 "assistant",

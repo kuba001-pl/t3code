@@ -34,7 +34,7 @@ impl GroupChild {
         &mut self.child
     }
 
-    fn signal(&self, signal: Signal) {
+    pub(super) fn signal(&self, signal: Signal) {
         if let (false, Some(pgid)) = (self.done, self.pgid) {
             let _ = kill_process_group(pgid, signal);
         }

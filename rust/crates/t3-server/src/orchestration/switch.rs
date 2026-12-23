@@ -294,7 +294,8 @@ pub fn decide_switch_dispatch(
         }
         _ => None,
     };
-    let capabilities = super::fork_dispatch::driver_capabilities(&driver).unwrap_or(Value::Null);
+    let capabilities =
+        super::fork_dispatch::driver_capabilities(&driver, instance).unwrap_or(Value::Null);
     let merge = super::fork_dispatch::prepare_merge_back(
         connection,
         thread_id,
@@ -350,6 +351,7 @@ pub fn decide_switch_dispatch(
         )?,
     };
     let (mut events, mut effects, visited) = dispatch_preamble(connection, thread, command, &now)?;
+    events.extend(super::commands::released_queue(connection, command, &now)?);
     events.extend(selection_event(&visited, selection, &now));
     let tag = |event: Event| event.run(Some(&run)).instance(Some(instance));
     events.push(

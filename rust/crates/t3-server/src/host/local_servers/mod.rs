@@ -120,7 +120,11 @@ async fn stop(state: &SharedState, payload: &Value) -> Reply {
         Err(defect) => return die(defect),
     };
     let stopped = match (u32::try_from(pid), u16::try_from(port)) {
-        (Ok(pid), Ok(port)) => scanner_for(state).stop_server(pid, port).await,
+        (Ok(pid), Ok(port)) => {
+            scanner_for(state)
+                .stop_server(&state.orchestrator.providers, pid, port)
+                .await
+        }
         _ => Err(StopError::NotFound),
     };
     let (reason, cause) = match stopped {

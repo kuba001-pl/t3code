@@ -38,68 +38,128 @@ pub fn secret_provider_label(settings: &Map<String, Value>, provider: &str) -> S
         .to_owned()
 }
 
-/// `SecretResolver.read` for one reference: only a configured provider this build can read
+/// The account a reference is read with: its provider is configured and this build can read it.
+fn one_password_account<'a>(
+    settings: &'a Map<String, Value>,
+    reference: &Value,
+) -> Option<&'a str> {
+    let provider = reference.get("provider")?.as_str()?;
+    let reference = reference.get("reference")?.as_str()?;
+    let config = settings.get("secretProviders")?.get(provider)?;
+    let account = config.get("config")?.get("account")?.as_str()?;
+    (config.get("kind")?.as_str()? == "one_password"
+        && reference.len() <= 1024
+        && ONE_PASSWORD_REFERENCE.is_match(reference)
+        && account.len() <= 253
+        && ONE_PASSWORD_ACCOUNT.is_match(account))
+    .then_some(account)
+}
+
+/// What `op` printed. `--cache=false` skips the `op daemon`, which hangs on prompts a background
+/// server can't show.
+async fn one_password(args: &[&str]) -> Option<String> {
+    let output = tokio::process::Command::new("op")
+        .arg("--cache=false")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+/// One `op inject` costs one unlock for all of an account's references. A random separator behind
+/// each keeps one secret from shifting the others.
+async fn read_together(account: &str, references: &[&str]) -> Option<Vec<Option<String>>> {
+    use std::io::Write;
+    let separator = format!("__t3-secret-{}__", uuid::Uuid::new_v4());
+    let mut template = tempfile::Builder::new()
+        .prefix("t3code-op-inject-")
+        .tempfile()
+        .ok()?;
+    for reference in references {
+        write!(template, "{{{{ {reference} }}}}{separator}").ok()?;
+    }
+    let account = format!("--account={account}");
+    let path = template.path().to_string_lossy().into_owned();
+    let printed = one_password(&["inject", &account, "-i", &path]).await?;
+    let mut values: Vec<&str> = printed.split(&separator).collect();
+    let trailing = values.pop()?;
+    (values.len() == references.len() && trailing.trim().is_empty())
+        .then(|| values.into_iter().map(readable).collect())
+}
+
+/// A secret is passed on verbatim; surrounding whitespace can be part of it.
+fn readable(value: &str) -> Option<String> {
+    (!value.trim().is_empty()).then(|| value.to_owned())
+}
+
+/// `SecretResolver.read`, without its cache: only a configured provider this build can read
 /// answers; an unreadable or blank secret is `None`.
+pub async fn read_secret_references(
+    settings: &Map<String, Value>,
+    references: &[&Value],
+) -> Vec<Option<String>> {
+    let mut values = vec![None; references.len()];
+    let mut accounts: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (index, reference) in references.iter().enumerate() {
+        let Some(account) = one_password_account(settings, reference) else {
+            continue;
+        };
+        match accounts.iter_mut().find(|(known, _)| *known == account) {
+            Some((_, indexes)) => indexes.push(index),
+            None => accounts.push((account, vec![index])),
+        }
+    }
+    let text = |index: usize| references[index]["reference"].as_str().unwrap_or_default();
+    for (account, indexes) in accounts {
+        // One deadline covers the batch and the fallback.
+        let _ = tokio::time::timeout(Duration::from_secs(45), async {
+            if indexes.len() > 1 {
+                let batch: Vec<&str> = indexes.iter().map(|index| text(*index)).collect();
+                if let Some(read) = read_together(account, &batch).await {
+                    for (index, value) in indexes.iter().zip(read) {
+                        values[*index] = value;
+                    }
+                    return;
+                }
+            }
+            let account = format!("--account={account}");
+            for index in &indexes {
+                let args = ["read", &account, "--no-newline", text(*index)];
+                values[*index] = one_password(&args).await.as_deref().and_then(readable);
+            }
+        })
+        .await;
+    }
+    values
+}
+
 pub async fn read_secret_reference(
     settings: &Map<String, Value>,
     reference: &Value,
 ) -> Option<String> {
-    let provider = reference.get("provider")?.as_str()?;
-    let reference = reference.get("reference")?.as_str()?;
-    let config = settings.get("secretProviders")?.get(provider)?;
-    if config.get("kind")?.as_str()? != "one_password" {
-        return None;
-    }
-    if reference.len() > 1024 || !ONE_PASSWORD_REFERENCE.is_match(reference) {
-        return None;
-    }
-    let account = config.get("config")?.get("account")?.as_str()?;
-    if account.len() > 253 || !ONE_PASSWORD_ACCOUNT.is_match(account) {
-        return None;
-    }
-    // `--cache=false` skips the `op daemon`, which hangs on prompts a background server can't show.
-    let output = tokio::time::timeout(
-        Duration::from_secs(45),
-        tokio::process::Command::new("op")
-            .args([
-                "--cache=false",
-                "read",
-                &format!("--account={account}"),
-                "--no-newline",
-                reference,
-            ])
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value = String::from_utf8(output.stdout).ok()?;
-    (!value.trim().is_empty()).then_some(value)
+    let read = read_secret_references(settings, &[reference]).await;
+    read.into_iter().next().flatten()
 }
 
-/// `SecretCheck.check`.
-pub async fn check_secret_source(settings: &Map<String, Value>, source: &Value) -> Value {
-    match read_secret_reference(settings, source).await {
-        Some(_) => json!({"_tag": "Resolved"}),
-        None => {
-            let provider = source
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            json!({
-                "_tag": "Failed",
-                "detail": format!(
-                    "Could not read this secret from \"{}\". Check the provider's settings and that its store is unlocked.",
-                    secret_provider_label(settings, provider)
-                ),
-            })
-        }
+/// `SecretCheck.check`'s answer for a source that was `read` or not.
+pub fn secret_check(settings: &Map<String, Value>, source: &Value, read: bool) -> Value {
+    if read {
+        return json!({"_tag": "Resolved"});
     }
+    let provider = source["provider"].as_str().unwrap_or_default();
+    json!({
+        "_tag": "Failed",
+        "detail": format!(
+            "Could not read this secret from \"{}\". Check the provider's settings and that its store is unlocked.",
+            secret_provider_label(settings, provider)
+        ),
+    })
 }
 
 // ---- OTLP endpoint check ----

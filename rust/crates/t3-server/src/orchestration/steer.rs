@@ -9,7 +9,7 @@ use t3_protocol::commands::{DeliveryIntent, DispatchMode, MessageDispatch};
 
 use super::engine::Refusal;
 use super::sink::{Effect, Event, read_payload};
-use super::{commands, ids, mutations, str_field};
+use super::{commands, goal_command, ids, mutations, str_field};
 
 /// `PROVIDER_SEND_TURN_MAX_INPUT_CHARS`.
 const MAX_INPUT_CHARS: usize = 120_000;
@@ -21,9 +21,20 @@ fn sql(error: rusqlite::Error) -> Refusal {
 /// Where a send to a busy thread goes.
 pub enum Route {
     /// Behind the active run; `steer_when_ready` parks a steer until that run's turn starts.
-    Queue { steer_when_ready: Option<String> },
+    Queue {
+        steer_when_ready: Option<String>,
+        stop: Option<QueuedStop>,
+    },
     /// Into the target run (`steer_active` / `restart_active`).
     Steer { target: String, force_restart: bool },
+}
+
+/// The run a queued message stops to go first (`queuedRunStop`).
+pub struct QueuedStop {
+    pub run_id: String,
+    pub reason: &'static str,
+    /// The message replaces the stopped turn, so an older held queue does not hold it.
+    pub skips_held: bool,
 }
 
 enum Mode {
@@ -137,15 +148,6 @@ pub fn is_slash_command(text: &str, attachments: usize) -> bool {
     }
 }
 
-/// `parseGoalCommand(...) !== null`.
-fn is_goal_command(text: &str, attachments: usize) -> bool {
-    let text = text.trim();
-    attachments == 0
-        && text
-            .strip_prefix("/goal")
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-}
-
 /// `ensureSteeringMessage`.
 fn ensure_steering_message(text: &str, attachments: usize) -> Result<(), Refusal> {
     let length = text.encode_utf16().count();
@@ -163,7 +165,7 @@ fn ensure_steering_message(text: &str, attachments: usize) -> Result<(), Refusal
             "Signing out must run as a separate turn. Queue it or wait for the active turn to finish.".into()
         }));
     }
-    if is_goal_command(text, attachments) {
+    if goal_command::parse(text, attachments).is_some() {
         return Err(Refusal(
             "Goal commands must run as a separate turn. Queue it or wait for the active turn to finish."
                 .into(),
@@ -311,12 +313,56 @@ fn is_status(run: &Value, statuses: &[&str]) -> bool {
     str_field(run, "status").is_some_and(|status| statuses.contains(&status))
 }
 
+/// Whether the run's own message is a maintenance command, which nothing interrupts.
+fn runs_maintenance(connection: &Connection, run: &Value) -> Result<bool, Refusal> {
+    Ok(message(
+        connection,
+        str_field(run, "userMessageId").unwrap_or_default(),
+    )?
+    .is_some_and(|m| {
+        is_native_maintenance(
+            str_field(&m, "text").unwrap_or_default(),
+            attachment_count(&m),
+        )
+    }))
+}
+
+/// The stop a goal command needs before it can run.
+fn goal_stop(
+    connection: &Connection,
+    goal: &goal_command::GoalCommand,
+    target: &Value,
+) -> Result<Option<QueuedStop>, Refusal> {
+    let run_id = str_field(target, "id").unwrap_or_default();
+    let provider_thread = payload(
+        connection,
+        "orchestration_v2_projection_provider_threads",
+        "provider_thread_id",
+        str_field(target, "providerThreadId").unwrap_or_default(),
+    )?
+    .unwrap_or_default();
+    let stops = is_live_run(target)
+        && goal.stops_active_run(&provider_thread["goal"])
+        && !runs_maintenance(connection, target)?
+        && !stop_reached(
+            connection,
+            str_field(target, "threadId").unwrap_or_default(),
+            run_id,
+        )?;
+    Ok(stops.then(|| QueuedStop {
+        run_id: run_id.to_owned(),
+        reason: "Stopped to apply /goal",
+        skips_held: false,
+    }))
+}
+
 /// `resolveMessageDispatch` and the dispatch-mode adjustments before `dispatchSteerIntoRun`, for a
 /// send while `active` (the latest active run, capture hold included) owns the thread.
 pub fn route(
     connection: &Connection,
     command: &MessageDispatch,
     active: &Value,
+    settings: &Map<String, Value>,
 ) -> Result<Route, Refusal> {
     let thread_id = command.thread_id.as_str();
     let attachments = command.attachments.len();
@@ -371,19 +417,35 @@ pub fn route(
             mode = Mode::Queue;
         }
     }
+    // A goal command never joins a running turn: one that starts or ends goal work stops it.
+    let selected = match &command.model_selection {
+        Some(selection) => selection.instance_id.clone(),
+        None => {
+            let thread = mutations::load_thread(connection, thread_id)?;
+            str_field(&thread["modelSelection"], "instanceId")
+                .unwrap_or_default()
+                .to_owned()
+        }
+    };
+    if let Some(goal) = goal_command::native(settings, &selected, &command.text, attachments) {
+        let target = match &mode {
+            Mode::Steer(id) | Mode::Restart(id) => run_by_id(connection, active, id)?,
+            Mode::Queue if command.delivery_intent.is_some() => Some(active.clone()),
+            _ => None,
+        };
+        let stop = match target {
+            Some(target) => goal_stop(connection, &goal, &target)?,
+            None => None,
+        };
+        return Ok(Route::Queue {
+            steer_when_ready: None,
+            stop,
+        });
+    }
     // `resolveMessageDispatchIntent`, then commands never steer.
     if let Mode::Steer(target_id) = &mode {
         if let Some(target) = run_by_id(connection, active, target_id)? {
-            let target_message = message(
-                connection,
-                str_field(&target, "userMessageId").unwrap_or_default(),
-            )?;
-            let maintenance = target_message.is_some_and(|m| {
-                is_native_maintenance(
-                    str_field(&m, "text").unwrap_or_default(),
-                    attachment_count(&m),
-                )
-            });
+            let maintenance = runs_maintenance(connection, &target)?;
             // A provider that can neither steer nor restart takes the message after the turn.
             let waits = mutations::is_active_run(&target)
                 && turn_capabilities(connection, &target)?.is_some_and(|turns| {
@@ -454,8 +516,29 @@ pub fn route(
             ensure_steering_message(&command.text, attachments)?;
             return Ok(Route::Queue {
                 steer_when_ready: Some(target_id.clone()),
+                stop: None,
             });
         }
+    }
+    if let Mode::Restart(target_id) = &mode
+        && let Some(target) = run_by_id(connection, active, target_id)?
+        && is_status(&target, &["running"])
+        && turn_capabilities(connection, &target)?.is_some_and(|turns| {
+            capable(&turns, "supportsInterrupt")
+                && capable(&turns, "supportsQueuedMessages")
+                && !capable(&turns, "supportsSteeringByInterruptRestart")
+        })
+        && !is_native_maintenance(&command.text, attachments)
+        && !runs_maintenance(connection, &target)?
+    {
+        return Ok(Route::Queue {
+            steer_when_ready: None,
+            stop: Some(QueuedStop {
+                run_id: target_id.clone(),
+                reason: "Stopped to send a new message",
+                skips_held: true,
+            }),
+        });
     }
     Ok(match mode {
         Mode::Steer(target) => Route::Steer {
@@ -468,6 +551,7 @@ pub fn route(
         },
         Mode::Queue | Mode::Start => Route::Queue {
             steer_when_ready: None,
+            stop: None,
         },
     })
 }
@@ -638,9 +722,13 @@ pub fn steer_into_run(
     let next_attempt_id = ids::attempt(target_id, attempt_ordinal);
     let next_root_id = ids::root_node_attempt(target_id, attempt_ordinal);
     let thread = mutations::load_thread(connection, thread_id)?;
-    let cwd = str_field(&thread, "worktreePath")
-        .or_else(|| str_field(&session, "cwd"))
-        .map(str::to_owned);
+    let cwd = match str_field(&thread, "worktreePath") {
+        Some(worktree) => worktree.to_owned(),
+        None => commands::project_root(
+            connection,
+            str_field(&thread, "projectId").unwrap_or_default(),
+        )?,
+    };
     let scope_id = ids::root_scope(thread_id);
     let mut events = Vec::new();
     let old = |event: Event| {
@@ -959,6 +1047,7 @@ pub fn decide_promote(
     queued_run_id: &str,
     target_run_id: &str,
     live_sessions: &[String],
+    settings: &Map<String, Value>,
 ) -> Result<(Vec<Event>, Vec<Effect>), Refusal> {
     let thread = mutations::load_thread(connection, thread_id)?;
     if !thread["archivedAt"].is_null() || thread.get("deletedAt").is_some_and(|d| !d.is_null()) {
@@ -1027,6 +1116,8 @@ pub fn decide_promote(
         .unwrap_or_default()
         .to_owned();
     let attachments = attachment_count(&queued_message);
+    let instance = str_field(&model_selection, "instanceId").unwrap_or_default();
+    let goal = goal_command::native(settings, instance, &text, attachments);
     let target = payload(
         connection,
         "orchestration_v2_projection_runs",
@@ -1055,6 +1146,7 @@ pub fn decide_promote(
             .eq_ignore_ascii_case("/compact")
         && attachment_count(target_message) == 0
     {
+        goal_command::ensure_supported(settings, instance, &text, attachments)?;
         let mut events = Vec::new();
         first(&mut events);
         let stops = is_live_run(target) && !stop_reached(connection, thread_id, target_run_id)?;
@@ -1083,12 +1175,17 @@ pub fn decide_promote(
         ));
     }
     // A steered command replaces the turn's task, so promoting one only moves it first.
-    if is_slash_command(&text, attachments) {
+    if goal.is_some() || is_slash_command(&text, attachments) {
+        goal_command::ensure_supported(settings, instance, &text, attachments)?;
+        let stop = match (&goal, &target) {
+            (Some(goal), Some(target)) => goal_stop(connection, goal, target)?,
+            _ => None,
+        };
         let already_first = mutations::queued_in_delivery_order(connection, thread_id)?
             .into_iter()
             .find(|(_, automatic)| !automatic)
             .is_some_and(|(run, _)| str_field(&run, "id") == Some(queued_run_id));
-        if already_first {
+        if stop.is_none() && already_first {
             return Err(Refusal(
                 "Commands can't be sent into a running turn; it will run next.".into(),
             ));
@@ -1101,7 +1198,7 @@ pub fn decide_promote(
             command_id,
             thread_id,
             queued_run_id,
-            None,
+            stop.as_ref().map(|stop| stop.run_id.as_str()),
             "Stopped to apply /goal",
             &now,
             &mut events,
@@ -1168,7 +1265,7 @@ pub fn decide_promote(
 
 /// `stopRunForQueuedCommand`: the promoted run goes first, the rest follow, and the target stops.
 #[allow(clippy::too_many_arguments)]
-fn stop_for_queued_command(
+pub(super) fn stop_for_queued_command(
     connection: &Connection,
     command_id: &str,
     thread_id: &str,
