@@ -245,7 +245,7 @@ fn precedes_subcommand(
     globals: &'static [Param],
 ) -> bool {
     let mut cursor = Cursor::new(cursor.rest());
-    let mut skip = |token: &Token, known: Option<(&Param, bool)>, cursor: &mut Cursor<'_>| {
+    let skip = |token: &Token, known: Option<(&Param, bool)>, cursor: &mut Cursor<'_>| {
         if let (Token::Flag { raw, value, .. }, Some((flag, negated))) = (token, known) {
             let _ = consume(cursor, raw, value.as_deref(), flag, negated);
         }

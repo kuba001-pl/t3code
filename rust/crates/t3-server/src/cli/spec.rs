@@ -127,7 +127,7 @@ impl Command {
         }
     }
 
-    pub fn flags(&self) -> impl Iterator<Item = &Param> {
+    pub fn flags(&self) -> impl Iterator<Item = &Param> + Clone {
         self.params.iter().filter(|param| param.kind == Kind::Flag)
     }
 

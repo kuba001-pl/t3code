@@ -65,8 +65,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// `serverVersion` as reported to clients; distinct from the Node server's versions so client
 /// caches keyed on it never mix data from the two.
-pub fn server_version() -> String {
-    format!("{VERSION}-rust")
+pub fn server_version() -> &'static str {
+    static FULL: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("{VERSION}-rust"));
+    &FULL
 }
 
 /// Everything a request handler needs.

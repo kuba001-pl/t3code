@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::process::Stdio;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, json};
 
 use crate::config::{Mode, StartupPresentation};
 use crate::host_address;

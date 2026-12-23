@@ -1,6 +1,6 @@
 //! Questions asked on the terminal, drawn and answered as `effect/cli`'s `Prompt` does.
 
-use std::io::{IsTerminal as _, Read as _, Write as _};
+use std::io::{IsTerminal as _, Write as _};
 
 const ERASE_LINE: &str = "\x1b[2K";
 const CURSOR_LEFT: &str = "\x1b[G";

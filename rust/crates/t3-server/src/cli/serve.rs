@@ -122,7 +122,7 @@ fn pairs(args: &[String]) -> Result<Vec<(&str, &str)>, Failure> {
             Some(pair) => pair,
             None => {
                 let missing = || Failure::User(format!("Missing value for flag --{name}."));
-                (name, rest.next().ok_or_else(missing)?)
+                (name, &**rest.next().ok_or_else(missing)?)
             }
         });
     }

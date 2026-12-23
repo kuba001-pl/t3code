@@ -189,7 +189,7 @@ pub async fn run(args: &Args) -> Outcome {
     // Triage is for the installed app: always its state, never a development server's.
     let config = ServerConfig::of_home(&base_dir)?;
     let entry = Entry::Cli {
-        cli_version: crate::server_version(),
+        cli_version: crate::server_version().to_owned(),
         launched_as: invocation::cli_command("triage"),
     };
     let server = describe_server(&config.state_dir);
