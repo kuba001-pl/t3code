@@ -2,7 +2,7 @@
 //! itself; its [`Link`] is the live connection behind it. [`t3_client::Client`] alone decides when
 //! to retry, and [`Session`] alone starts and drops links, so no view owns a connection.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::time::Duration;
@@ -772,12 +772,26 @@ impl Session {
         if self.selection != Selection::None || self.host.is_some() || self.is_loading() {
             return;
         }
-        let listed = self.shell.threads.values();
-        let latest = listed
-            .filter(|thread| thread.is_listed() && thread.archived_at.is_none())
-            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
-            .map(|thread| thread.project_id.clone())
-            .or_else(|| Some(self.shell.projects.first()?.id.clone()));
+        // `sortScopedProjectsForSidebar` by "updated_at": the last message, or an unused
+        // project's own time.
+        let time = |stamp: &str| crate::time::parse_iso_ms(stamp).unwrap_or(i64::MIN);
+        let mut used: HashMap<&ProjectId, i64> = HashMap::new();
+        for thread in self.shell.threads.values() {
+            if thread.is_listed() && thread.archived_at.is_none() {
+                let sent = thread.extra.get("latestUserMessageAt");
+                let at = time(sent.and_then(Value::as_str).unwrap_or(&thread.updated_at));
+                let latest = used.entry(&thread.project_id).or_insert(at);
+                *latest = at.max(*latest);
+            }
+        }
+        let projects = self.shell.projects.iter();
+        let latest = projects
+            .filter(|project| !crate::project_groups::has_stamp(project, "archivedAt"))
+            .max_by_key(|project| {
+                let used = used.get(&project.id).copied();
+                used.unwrap_or_else(|| time(&project.updated_at))
+            })
+            .map(|project| project.id.clone());
         if let Some(project) = latest {
             self.start_draft(project, cx);
         }

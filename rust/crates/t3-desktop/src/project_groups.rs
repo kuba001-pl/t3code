@@ -76,7 +76,7 @@ impl Group<'_> {
     }
 }
 
-fn has_stamp(project: &ProjectShell, name: &str) -> bool {
+pub fn has_stamp(project: &ProjectShell, name: &str) -> bool {
     project.extra.get(name).is_some_and(Value::is_string)
 }
 

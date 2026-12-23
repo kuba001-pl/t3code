@@ -16,7 +16,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 
 use crate::attempt::{self, ConnectError, FailureReason, Opened};
-use crate::{CallError, ConnectOptions, ConnectionStatus, Direction, Op, ResumeCursor, StreamMsg};
+use crate::{
+    CallError, ConnectOptions, ConnectionStatus, Direction, Op, ResumeCursor, Route, StreamMsg,
+};
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -110,6 +112,8 @@ impl State {
 enum Outcome {
     ClientGone,
     SocketLost,
+    /// The machine's addresses changed: connect again, by the first that answers.
+    Rerouted,
 }
 
 /// Owns the connection for the client's whole life: it is the only place that retries.
@@ -157,10 +161,12 @@ pub(crate) async fn run(
             state.end_streams(&CallError::Disconnected);
             break;
         }
-        if since.elapsed() >= STABLE_AFTER {
+        if since.elapsed() >= STABLE_AFTER || matches!(outcome, Outcome::Rerouted) {
             ladder = Ladder::default();
         }
-        ladder.lost();
+        if matches!(outcome, Outcome::SocketLost) {
+            ladder.lost();
+        }
     }
     status.send_replace(ConnectionStatus::Closed);
 }
@@ -365,10 +371,18 @@ async fn drive(
                     let _ = socket.close(None).await;
                     return Outcome::ClientGone;
                 };
-                // The open socket stays; the next attempt uses the new routes.
                 if let Op::Routes { routes, environment_id } = op {
+                    let addresses = |routes: &[Route]| -> Vec<_> {
+                        routes.iter().map(|route| route.base_url.clone()).collect()
+                    };
+                    let moved = addresses(&routes) != addresses(&options.routes);
                     options.routes = routes;
                     options.environment_id = environment_id;
+                    if moved {
+                        let _ = socket.close(None).await;
+                        return Outcome::Rerouted;
+                    }
+                    // A renewed token serves the next attempt.
                     continue;
                 }
                 if send_op(options, socket, state, op).await.is_err() {
