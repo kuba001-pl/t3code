@@ -79,6 +79,8 @@ pub struct Sketch {
 }
 
 const SKETCH: &str = "sketch";
+const ITEM_PAYLOAD: &str =
+    "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ?1";
 
 fn is_sketch(item: &Value) -> bool {
     item.get(SKETCH).is_some()
@@ -239,17 +241,18 @@ impl<'a> Bodies<'a> {
         if !is_sketch(item) {
             return;
         }
-        let whole = self.read(
-            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ?1",
-            item,
-        );
-        if let Some(mut whole) = whole {
+        if let Some(mut whole) = self.stored(item) {
             turn_item_for_wire(&mut whole);
             if let Some(work) = item.get("deferredWork") {
                 with_deferred_work(&mut whole, work.clone());
             }
             *item = whole;
         }
+    }
+
+    /// The stored item behind `item`, unlike [`Bodies::load`] not cut for the wire.
+    pub fn stored(&self, item: &Value) -> Option<Value> {
+        self.read(ITEM_PAYLOAD, item)
     }
 
     /// Fills `node` in if it is a sketch.
@@ -967,6 +970,24 @@ fn omit_checkpoint_files(projection: &mut Value) {
             }
         }
     }
+}
+
+/// [`read_thread_projection`] with all its work as sketches.
+pub fn read_sketched_projection(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Value, ThreadReadError> {
+    let sketch = Sketch {
+        window: None,
+        fold: None,
+    };
+    read_projection(
+        connection,
+        thread_id,
+        &HashSet::new(),
+        Items::Sketched(sketch),
+    )
+    .map(|(projection, _)| projection)
 }
 
 /// One thread's canonical projection with `visibleTurnItems` (domain rows, not wire-projected).
