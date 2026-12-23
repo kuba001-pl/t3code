@@ -413,6 +413,15 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input.get(key).and_then(Value::as_str)
 }
 
+/// The id OpenAI gives an app it registered.
+pub(crate) fn is_client_id(id: &Value) -> bool {
+    let own = id.as_str().and_then(|id| id.strip_prefix("oaiapp_"));
+    own.is_some_and(|own| {
+        let is_word = |byte: u8| byte.is_ascii_alphanumeric() || b"_-".contains(&byte);
+        !own.is_empty() && own.bytes().all(is_word)
+    })
+}
+
 const NO_TRANSFER: &str = "This provider does not support ChatGPT profile transfer.";
 
 fn chatgpt(
@@ -479,6 +488,7 @@ pub(crate) fn hand_off(
     let auth = ChatGptAuth::for_handoff(input).map_err(|error| error.wire(&instance_id))?;
     let binding = ("t3", auth.key.clone());
     let flow = AuthFlow::new(&instance_id, binding, Backend::ChatGpt(auth.clone()));
+    let mut states = flow.subscribe(owner);
     let started = flow.start(
         owner,
         Box::pin(async { Ok(()) }),
@@ -489,9 +499,9 @@ pub(crate) fn hand_off(
     started.map_err(|error| error.wire(&instance_id))?;
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let (failed_tx, failed_rx) = tokio::sync::oneshot::channel();
-    let owner = owner.to_owned();
     tokio::spawn(async move {
-        let mut states = flow.subscribe(&owner);
+        // How it was before the start.
+        let _ = states.recv().await;
         loop {
             let states = tokio::select! {
                 states = states.recv() => states,

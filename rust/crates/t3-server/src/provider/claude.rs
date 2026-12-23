@@ -1286,6 +1286,35 @@ impl Sessions {
         true
     }
 
+    /// `hasPendingBackgroundWork` of a live session.
+    pub(super) async fn has_background_work(&self, provider_session_id: &str) -> bool {
+        let sessions = self.by_session.lock().await;
+        let session = sessions.get(provider_session_id);
+        session.is_some_and(|session| session.has_pending_background_work())
+    }
+
+    /// `applyModelSelection`: effort and the other flags change at once; a changed model waits for
+    /// the next turn, so the running one keeps its model.
+    pub(super) async fn apply_live_selection(&self, provider_session_id: &str, selection: &Value) {
+        let session = self
+            .by_session
+            .lock()
+            .await
+            .get(provider_session_id)
+            .cloned();
+        let Some(session) = session else {
+            return;
+        };
+        let scope = session.scope();
+        let keeps_model = session.selection.lock().await.0 == compiled(&scope, selection).0;
+        if keeps_model
+            && session.switches_to(&scope, selection).await
+            && let Err(error) = session.apply_selection(&scope, selection).await
+        {
+            eprintln!("provider: Claude did not take the changed selection: {error}");
+        }
+    }
+
     /// `applyThreadTitle`: a live session takes a renamed thread's title at once; any other picks
     /// it up when its next turn starts.
     pub async fn apply_thread_title(

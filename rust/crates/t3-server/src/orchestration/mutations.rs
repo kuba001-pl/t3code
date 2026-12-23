@@ -134,6 +134,33 @@ impl<'a> Cmd<'a> {
     }
 }
 
+/// The provider thread and session of the running turn, when its agent takes a changed selection
+/// before the next turn (`applyModelSelection`).
+pub(crate) fn switchable_turn(
+    connection: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    connection
+        .query_row(
+            "SELECT thread.provider_thread_id,
+                    json_extract(thread.payload_json, '$.providerSessionId')
+             FROM (SELECT * FROM orchestration_v2_projection_runs
+                   WHERE thread_id = ?1 AND status = 'running' ORDER BY ordinal LIMIT 1) AS run
+             JOIN orchestration_v2_projection_provider_threads AS thread
+               ON thread.provider_thread_id = json_extract(run.payload_json, '$.providerThreadId')
+             JOIN orchestration_v2_projection_provider_turns AS turn
+               ON turn.provider_thread_id = thread.provider_thread_id
+              AND turn.run_attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
+              AND turn.node_id = json_extract(run.payload_json, '$.rootNodeId')
+              AND turn.status = 'running'
+             WHERE json_extract(thread.payload_json, '$.driver') IN ('codex', 'claudeAgent')
+               AND json_extract(thread.payload_json, '$.providerSessionId') IS NOT NULL",
+            [thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+}
+
 /// The encoded thread: schema key order, unknown keys dropped.
 pub fn canonical_thread(value: Value) -> Value {
     let Value::Object(mut object) = value else {
@@ -1627,6 +1654,18 @@ pub fn decide_thread_mutation_with(
         effects.push(cmd.effect(
             "provider-session.apply-thread-title",
             json!({"type": "provider-session.apply-thread-title", "title": updated["title"]}),
+        ));
+    }
+    if cmd.kind == "thread.model-selection.set"
+        && sessions.is_empty()
+        && thread["providerInstanceId"] == updated["providerInstanceId"]
+        && let Some((provider_thread, session)) = switchable_turn(connection, tid).map_err(sql)?
+    {
+        effects.push(cmd.effect(
+            "provider-session.apply-model-selection",
+            json!({"type": "provider-session.apply-model-selection",
+                "providerSessionId": session, "providerThreadId": provider_thread,
+                "modelSelection": updated["modelSelection"]}),
         ));
     }
     if cmd.kind == "thread.metadata.update" && cmd.bool("regenerateTitle") == Some(true) {

@@ -632,7 +632,7 @@ impl Starting {
             self.mcp.as_ref(),
             model,
             self.effort.as_deref(),
-            session.managed.is_none(),
+            !session.managed,
         )
         .unwrap_or_default();
         // Its own entry, so the folder list reaches the model without T3 Code's MCP tools too.
@@ -657,7 +657,7 @@ impl Starting {
             .map_or_else(|| json!("auto"), |summary| json!(summary));
         // ChatGPT's connections refuse service tiers.
         let tier = service_tier(Some(&start.run["modelSelection"]));
-        if let Some(tier) = tier.filter(|_| session.managed.is_none()) {
+        if let Some(tier) = tier.filter(|_| !session.managed) {
             params["serviceTier"] = json!(tier);
         }
         if let Some(program) = cyber_access(start, &self.models) {

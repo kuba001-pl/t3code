@@ -925,6 +925,19 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                 .await;
             Ok(())
         }
+        "provider-session.apply-model-selection" => {
+            let field = |name| str_field(payload, name).unwrap_or_default();
+            orchestrator
+                .providers
+                .apply_model_selection(
+                    &effect.thread_id,
+                    field("providerThreadId"),
+                    field("providerSessionId"),
+                    &payload["modelSelection"],
+                )
+                .await;
+            Ok(())
+        }
         "provider-session.apply-thread-title" => {
             orchestrator
                 .providers

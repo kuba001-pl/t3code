@@ -195,8 +195,10 @@ fn t3_mcp_config(session: Option<&McpProviderSessionConfig>) -> Map<String, Valu
 
 pub struct CodexSession {
     pub(super) client: Arc<AcpClient>,
-    /// T3's own Codex on a ChatGPT connection, kept in place while this runs.
-    pub(super) managed: Option<super::codex_installation::Lease>,
+    /// It is T3's own Codex on a ChatGPT connection.
+    pub(super) managed: bool,
+    /// Keeps that Codex in place while this runs.
+    pub(super) lease: Mutex<Option<super::codex_installation::Lease>>,
     pub(super) provider_session_id: String,
     pub(super) payload: Mutex<Value>,
     /// Inbound traffic routed by native thread id.
@@ -664,6 +666,12 @@ impl CodexSession {
         }
     }
 
+    /// What the process held, once it is gone.
+    fn let_go(&self) {
+        lock(&self.mcp).clear();
+        lock(&self.lease).take();
+    }
+
     /// The app thread a live or settled native turn projects into.
     pub(super) fn turn_thread(&self, native_turn_id: &str) -> Option<String> {
         if let Some(child) = lock(&self.subagents).turns.get(native_turn_id) {
@@ -705,6 +713,29 @@ impl CodexSession {
             names.insert(native_thread_id.to_owned(), name.to_owned());
         } else {
             names.remove(native_thread_id);
+        }
+    }
+
+    /// `applyServiceTier`: `turn/steer` carries no settings, and the turns Codex starts on its own
+    /// reuse the thread's. A tier Codex refuses leaves the turn on its current one.
+    async fn set_service_tier(&self, active: &ActiveTurn, selection: &Value) {
+        let tier = service_tier(Some(selection)).filter(|_| !self.managed);
+        let Some(tier) = tier else {
+            return;
+        };
+        let settings = json!({"threadId": active.native_thread_id, "serviceTier": tier});
+        let applied = self.client.request("thread/settings/update", settings);
+        if applied.await.is_ok() {
+            *lock(&active.tier) = Some(tier);
+        }
+    }
+
+    /// A tier chosen while a turn of `thread_id` runs.
+    pub(super) async fn apply_service_tier(&self, thread_id: &str, selection: &Value) {
+        let turns: Vec<_> = lock(&self.turns).values().cloned().collect();
+        let mut turns = turns.into_iter();
+        if let Some(active) = turns.find(|turn| turn.thread_id == thread_id) {
+            self.set_service_tier(&active, selection).await;
         }
     }
 
@@ -787,19 +818,8 @@ impl Sessions {
         let Some(native_turn) = active.current_turn().await else {
             return Some(Err(failure()));
         };
-        let tier = service_tier(message.model_selection.as_ref());
-        if let Some(tier) = tier.filter(|_| session.managed.is_none()) {
-            // A tier Codex refuses leaves the turn on its current one.
-            let applied = session
-                .client
-                .request(
-                    "thread/settings/update",
-                    json!({"threadId": active.native_thread_id, "serviceTier": tier}),
-                )
-                .await;
-            if applied.is_ok() {
-                *lock(&active.tier) = Some(tier);
-            }
+        if let Some(selection) = &message.model_selection {
+            session.set_service_tier(&active, selection).await;
         }
         let model = lock(&session.reported)
             .rerouted_turns
@@ -999,7 +1019,7 @@ impl Sessions {
             .collect();
         for session in sessions {
             session.client.shutdown(Duration::from_secs(2)).await;
-            lock(&session.mcp).clear();
+            session.let_go();
         }
     }
 
@@ -1009,7 +1029,7 @@ impl Sessions {
             return Vec::new();
         };
         session.client.shutdown(Duration::from_secs(2)).await;
-        lock(&session.mcp).clear();
+        session.let_go();
         vec![session.provider_session_id.clone()]
     }
 
@@ -1086,7 +1106,8 @@ pub(crate) async fn open_session(
     let (injected, mut injections) = mpsc::unbounded_channel();
     let session = Arc::new(CodexSession {
         client,
-        managed: lease,
+        managed: lease.is_some(),
+        lease: Mutex::new(lease),
         provider_session_id: provider_session_id.clone(),
         payload: Mutex::new(json!({
             "id": provider_session_id,
@@ -1229,7 +1250,7 @@ pub(crate) async fn open_session(
                     let _ = route.send(Inbound::Exited);
                 }
                 // Credentials end with the process that held them.
-                lock(&session.mcp).clear();
+                session.let_go();
                 lock(&session.settled_turns).clear();
                 break;
             }
@@ -2409,7 +2430,7 @@ async fn release_idle_session(
         sessions.remove(instance_id);
     }
     session.client.shutdown(Duration::from_secs(2)).await;
-    lock(&session.mcp).clear();
+    session.let_go();
     let mut payload = lock(&session.payload).clone();
     payload["status"] = json!("stopped");
     payload["updatedAt"] = json!(now_iso());
@@ -2456,7 +2477,7 @@ async fn detach_idle(
 
 impl CodexSession {
     /// `hasPendingBackgroundWork`, for one native thread's turns and subagents or for all.
-    fn has_pending_work(&self, native_thread_id: Option<&str>) -> bool {
+    pub(super) fn has_pending_work(&self, native_thread_id: Option<&str>) -> bool {
         lock(&self.settled_turns).values().any(|settled| {
             settled.turn.has_background_work()
                 && native_thread_id.is_none_or(|native| native == settled.native_thread_id)

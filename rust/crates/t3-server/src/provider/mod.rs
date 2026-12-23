@@ -14,6 +14,7 @@ mod acp_devin;
 mod acp_elicitation;
 pub mod acp_flavor;
 mod acp_forms;
+mod acp_kimi;
 mod acp_kiro;
 pub(crate) mod acp_permission;
 pub(crate) mod acp_registry;
@@ -1265,6 +1266,9 @@ struct TurnStart {
     compact_command: Option<String>,
 }
 
+const HANDOFF_TOO_LARGE: &str = "handoff_budget_exhausted";
+const BACKGROUND_WORK: &str = "The target provider still has background work running. Wait for it to finish or stop it before retrying the handoff.";
+
 /// How long Codex may take to answer `turn/start` and still have its turn interrupted by a detach.
 const SHARED_START_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -1449,6 +1453,7 @@ impl Providers {
         start: &RunStartContext,
     ) -> Result<(Option<&'static str>, bool), ProviderError> {
         let source = start.clone();
+        let model = self.model_context(start);
         let (turns, abandoned) = self
             .engine
             .read(move |connection| {
@@ -1461,13 +1466,25 @@ impl Providers {
                     connection,
                     &source.thread_id,
                 )?;
-                Ok((
-                    start_note::abandoned_turns(&records, run),
-                    records.abandons_native_session(connection, run, provider_thread)?,
-                ))
+                let abandoned =
+                    match records.abandons_native_session(connection, run, provider_thread)? {
+                        None if handoffs::outgrows_native_session(
+                            connection, &records, &source, model,
+                        )? =>
+                        {
+                            Some(HANDOFF_TOO_LARGE)
+                        }
+                        abandoned => abandoned,
+                    };
+                Ok((start_note::abandoned_turns(&records, run), abandoned))
             })
             .await
             .map_err(|error| failed(error.to_string()))?;
+        if abandoned.is_some_and(|reason| reason != "uncertain_history_delivery")
+            && self.has_background_work(&start.provider_thread).await
+        {
+            return Err(ProviderError::Known(BACKGROUND_WORK.to_owned()));
+        }
         let Some((last, _)) = turns.last() else {
             return Ok((abandoned, false));
         };
@@ -1497,6 +1514,16 @@ impl Providers {
             .await
             .map_err(|error| failed(error.to_string()))?;
         Ok((abandoned, true))
+    }
+
+    /// `hasPendingWork`: a fresh native session would lose what this one still runs.
+    async fn has_background_work(&self, provider_thread: &Value) -> bool {
+        let session = str_field(provider_thread, "providerSessionId").unwrap_or_default();
+        let native = provider_thread["nativeThreadRef"]["nativeId"].as_str();
+        if let Some(codex) = self.codex.find(session).await {
+            return codex.has_pending_work(native);
+        }
+        self.claude.has_background_work(session).await
     }
 
     /// `loadProviderThread` after a failed resume: a fresh native session takes over the thread.
@@ -3268,10 +3295,44 @@ impl Providers {
             .ok()
             .flatten();
         if let Some((session, native)) = target {
+            if let Some(codex) = self.codex.find(&session).await {
+                codex.apply_thread_name(&native, title).await;
+            }
             self.claude
                 .apply_thread_title(&session, &native, title)
                 .await;
         }
+    }
+
+    /// `applyModelSelection`: the running turn takes what its agent can change at once. A turn
+    /// that ended meanwhile leaves the selection to the next one.
+    pub async fn apply_model_selection(
+        &self,
+        thread_id: &str,
+        provider_thread_id: &str,
+        provider_session_id: &str,
+        selection: &Value,
+    ) {
+        let id = thread_id.to_owned();
+        let running = self
+            .engine
+            .read(move |connection| {
+                crate::orchestration::mutations::switchable_turn(connection, &id)
+            })
+            .await
+            .ok()
+            .flatten();
+        if running.is_none_or(|(thread, session)| {
+            thread != provider_thread_id || session != provider_session_id
+        }) {
+            return;
+        }
+        if let Some(codex) = self.codex.find(provider_session_id).await {
+            codex.apply_service_tier(thread_id, selection).await;
+        }
+        self.claude
+            .apply_live_selection(provider_session_id, selection)
+            .await;
     }
 
     pub async fn is_live(&self, provider_session_id: &str) -> bool {
@@ -4527,6 +4588,13 @@ async fn run_turn(
     if let Some(notice) = skipped_mcp_servers_notice(&providers, &session, &turn) {
         emit(vec![notice]);
     }
+    let kimi = (session.flavor.agent == "kimi-code")
+        .then(|| {
+            let entry = instance_entry(&engine.config, &start.started.instance_id);
+            let home = cursor::instance_env_value(&entry, "KIMI_CODE_HOME");
+            acp_kimi::Watch::start(home, &native_id)
+        })
+        .flatten();
     let compaction = acp_kiro::compact(&client, &native_id);
     tokio::pin!(compaction);
     let compacting = prompt_parts.is_none() && !start.waking;
@@ -4807,6 +4875,10 @@ async fn run_turn(
     };
     let mut failure = match &outcome {
         _ if turn.interrupted => None,
+        Ok(result) if result["stopReason"] == "end_turn" => match kimi {
+            Some(kimi) => kimi.failure().await,
+            None => None,
+        },
         Ok(result) => acp_adapter::stop_reason_failure(kind, result),
         Err(error) => Some(acp_adapter::prompt_failure(kind, error, &exit_reason)),
     };

@@ -82,6 +82,7 @@ fn registry_agent(config: &Value) -> String {
     match command_name(config).as_str() {
         "claude-agent-acp" => "claude-acp",
         "copilot" => COPILOT,
+        "kimi" => "kimi-code",
         "omp" => "omp",
         "opencode" | "opencode-v2" => "opencode",
         "droid" | "factory-droid" => "factory-droid",

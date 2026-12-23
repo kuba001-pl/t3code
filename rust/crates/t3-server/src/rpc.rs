@@ -397,6 +397,14 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             &session.session_id,
             state.host.settings.subscribe(),
         )),
+        "provider.chatgpt.handoff.subscribe"
+            if !payload["profile"].is_null()
+                && !crate::provider::auth::is_client_id(&payload["profile"]["clientId"]) =>
+        {
+            Reply::Exit(die(
+                "Expected a string matching the RegExp ^oaiapp_[\\w-]+$\n  at [\"profile\"][\"clientId\"]",
+            ))
+        }
         "provider.chatgpt.handoff.subscribe" => sign_in_feed(crate::provider::auth::hand_off(
             &payload,
             &session.session_id,
