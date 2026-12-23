@@ -359,6 +359,7 @@ struct Enrichment {
 
 /// What the probes and the background version lookups share.
 struct Shared {
+    workspaces: Arc<Workspaces>,
     caches: std::path::PathBuf,
     round: watch::Sender<u64>,
     instances: std::sync::Mutex<HashMap<String, Arc<Instance>>>,
@@ -401,6 +402,10 @@ impl Shared {
     }
 
     fn write(&self, instance_id: &str, snapshot: &Value) {
+        let known = cached_snapshot(&self.caches, instance_id);
+        if known.is_some_and(|known| known["models"] != snapshot["models"]) {
+            self.workspaces.expect_models(instance_id);
+        }
         if let Ok(text) = serde_json::to_string_pretty(snapshot) {
             let path = self.caches.join(format!("{instance_id}.json"));
             let _ = crate::ownership::write_atomically(&path, text.as_bytes());
@@ -486,7 +491,7 @@ pub struct Status {
     config: ServerConfig,
     /// The catalogue the last check of every instance ran with (`probedManifestUpdatedAt`).
     checked_catalog: std::sync::Mutex<Value>,
-    pub(super) workspaces: Workspaces,
+    pub(super) workspaces: Arc<Workspaces>,
     pub(super) codex_helpers: Arc<status_codex::Helpers>,
     /// Folders an instance reported a change of.
     rescans: mpsc::UnboundedSender<(String, String)>,
@@ -498,7 +503,9 @@ pub struct Status {
 impl Status {
     pub fn new(config: ServerConfig) -> Arc<Self> {
         model_manifest::load(&config);
+        let workspaces = Arc::<Workspaces>::default();
         let shared = Arc::new(Shared {
+            workspaces: workspaces.clone(),
             caches: config.caches_dir(),
             round: watch::channel(0).0,
             instances: std::sync::Mutex::default(),
@@ -510,7 +517,7 @@ impl Status {
             reported: std::sync::Mutex::new(Some(reported)),
             config,
             checked_catalog: std::sync::Mutex::new(catalog_date()),
-            workspaces: Workspaces::default(),
+            workspaces,
             codex_helpers: Arc::default(),
             managed,
             shared,

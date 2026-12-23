@@ -55,6 +55,7 @@ mod claude_goals;
 mod claude_launch;
 mod claude_memory_undo;
 mod claude_modes;
+pub(crate) use claude_modes::mode_limits;
 mod claude_outcome;
 mod claude_output_tail;
 mod claude_probe;

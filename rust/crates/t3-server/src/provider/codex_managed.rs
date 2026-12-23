@@ -326,7 +326,7 @@ impl Model {
             };
         }
         // ChatGPT's connections refuse service tiers.
-        if let Some(options) = model["capabilities"]["optionDescriptors"].as_array_mut() {
+        if let Some(Value::Array(options)) = model.pointer_mut("/capabilities/optionDescriptors") {
             options.retain(|option| option["id"] != "serviceTier");
         }
         model["slug"] = json!(self.slug);

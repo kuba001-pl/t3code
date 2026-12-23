@@ -93,6 +93,15 @@ impl Workspaces {
         lock(&self.running).retain(|(id, _), _| id != instance_id);
     }
 
+    /// The instance lists other models than before: what its folders have of their own was found
+    /// against the old list, so clients ask for them again.
+    pub fn expect_models(&self, instance_id: &str) {
+        let mut held = lock(&self.held);
+        for snapshot in held.get_mut(instance_id).into_iter().flatten() {
+            snapshot["modelsPending"] = json!(true);
+        }
+    }
+
     /// Adds the snapshots held to the providers they belong to.
     pub fn attach(&self, providers: &mut [Value]) {
         let (held, rescanned) = (lock(&self.held), lock(&self.rescanned));

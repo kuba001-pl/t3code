@@ -384,11 +384,10 @@ async fn handle(
                 .get("instanceId")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            success(json!({"limits": checks::runtime_mode_limits(
-                &host.settings.get(),
-                instance_id,
-                std::path::Path::new(cwd),
-            )}))
+            let engine = &state.orchestrator.engine;
+            let cwd = crate::workspace::worktree_restore::scan_directory(engine, cwd).await;
+            let limits = crate::provider::mode_limits(&engine.config, instance_id, cwd.as_ref());
+            success(json!({"limits": limits}))
         }
         "tools.agentMcpServers" => success(agent_mcp::list()),
         "server.prepareTriage" => match triage::prepare(state, payload).await {
