@@ -241,6 +241,8 @@ pub struct CodexSession {
     /// MCP servers that failed to start and no turn has shown yet, by native thread
     /// (`mcpStartupFailures`).
     pub(super) mcp_failures: Mutex<HashMap<String, Vec<McpStartupFailure>>>,
+    /// MCP sign-ins this app-server waits for, by server.
+    pub(super) sign_ins: Mutex<HashMap<String, Arc<super::mcp_live::CodexSignIn>>>,
     /// Completed root turns whose commands or persistent tools still run, by native turn
     /// (`settledTurns`).
     pub(super) settled_turns: Mutex<HashMap<String, SettledTurn>>,
@@ -524,6 +526,7 @@ impl Sessions {
         session: &CodexSession,
         native_thread_id: &str,
         settings: &Map<String, Value>,
+        gateway_sign_in: impl Fn(&str) -> bool,
         turn: &mut CodexTurn,
     ) -> Vec<Event> {
         let Some(failures) = lock(&session.mcp_failures).remove(native_thread_id) else {
@@ -540,15 +543,19 @@ impl Sessions {
         failures
             .into_iter()
             .filter_map(|failure| {
-                if shown.get(&failure.server) == Some(&failure.message)
-                    || (failure.sign_in
-                        && (listed("dismissedMcpSignIns", &failure.server)
-                            || listed("disabledAgentMcpServers", &failure.server)))
+                if shown.get(&failure.server) == Some(&failure.message) {
+                    return None;
+                }
+                // A server T3 relays fails its handshake when T3 must sign it in again.
+                let sign_in = failure.sign_in || gateway_sign_in(&failure.server);
+                if sign_in
+                    && (listed("dismissedMcpSignIns", &failure.server)
+                        || listed("disabledAgentMcpServers", &failure.server))
                 {
                     return None;
                 }
                 shown.insert(failure.server.clone(), failure.message.clone());
-                Some(turn.mcp_startup_notice(&failure.server, &failure.message, failure.sign_in))
+                Some(turn.mcp_startup_notice(&failure.server, &failure.message, sign_in))
             })
             .collect()
     }
@@ -734,7 +741,7 @@ impl CodexSession {
 }
 
 impl Sessions {
-    async fn find(&self, provider_session_id: &str) -> Option<Arc<CodexSession>> {
+    pub(super) async fn find(&self, provider_session_id: &str) -> Option<Arc<CodexSession>> {
         self.by_instance
             .lock()
             .await
@@ -1105,6 +1112,7 @@ pub(crate) async fn open_session(
         child_roots: Mutex::new(HashMap::new()),
         last_roots: Mutex::new(HashMap::new()),
         mcp_failures: Mutex::default(),
+        sign_ins: Mutex::default(),
         settled_turns: Mutex::new(HashMap::new()),
         contexts: Mutex::default(),
         compacted: Mutex::default(),
@@ -1216,6 +1224,9 @@ pub(crate) async fn open_session(
             }
             if let Inbound::Notification { method, params } = &message {
                 session.restore_context(method, params);
+                if method == "mcpServer/oauthLogin/completed" {
+                    session.sign_in_ended(params);
+                }
                 if let Some(providers) = weak_providers.upgrade() {
                     match method.as_str() {
                         "account/rateLimits/updated" => {

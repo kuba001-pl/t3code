@@ -2395,12 +2395,28 @@ impl ClaudeSession {
         self.check_sign_ins.store(waits, Ordering::Relaxed);
     }
 
+    pub(super) async fn control(
+        &self,
+        request: Value,
+    ) -> Result<Value, super::stream_json::StreamError> {
+        self.client.control(request).await
+    }
+
+    /// `mcpServerStatus`: this process's MCP servers with their tools.
+    pub(super) async fn mcp_servers(&self) -> Result<Vec<Value>, super::stream_json::StreamError> {
+        let status = self.control(json!({"subtype": "mcp_status"})).await?;
+        Ok(status["mcpServers"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// `claudeSupportsMcpApps`.
+    pub(super) fn shows_apps(&self) -> bool {
+        self.shows_apps.load(Ordering::Relaxed)
+    }
+
     /// `captureClaudeMcpApp`: the `ui://` document a settled MCP call shows, saved as an attachment.
     async fn capture_app(&self, providers: &Providers, name: &str) -> Option<Value> {
-        let status = self.client.control(json!({"subtype": "mcp_status"})).await;
-        let status = status.ok()?;
-        let servers = status["mcpServers"].as_array()?;
-        let (server, tool) = super::mcp_app::claude_tool(servers, name)?;
+        let servers = self.mcp_servers().await.ok()?;
+        let (server, tool) = super::mcp_app::claude_tool(&servers, name)?;
         let uri = super::mcp_app::resource_uri(&tool["_meta"])?;
         let read = self
             .client
@@ -2424,13 +2440,8 @@ impl ClaudeSession {
         if !self.check_sign_ins.load(Ordering::Relaxed) {
             return Vec::new();
         }
-        let answer = tokio::time::timeout(
-            Duration::from_secs(2),
-            self.client.control(json!({"subtype": "mcp_status"})),
-        )
-        .await;
-        let status = answer.ok().and_then(Result::ok).unwrap_or_default();
-        let servers = status["mcpServers"].as_array().cloned().unwrap_or_default();
+        let answer = tokio::time::timeout(Duration::from_secs(2), self.mcp_servers()).await;
+        let servers = answer.ok().and_then(Result::ok).unwrap_or_default();
         let pending = servers.iter().any(|server| server["status"] == "pending");
         self.check_sign_ins.store(pending, Ordering::Relaxed);
         let settings = read_settings(&providers.engine().config.settings_path());
@@ -3192,7 +3203,7 @@ async fn run_turn(
                         if let Some(left) = turn.workflow_flush(&message) {
                             tokio::time::sleep(left).await;
                         }
-                        if session.shows_apps.load(Ordering::Relaxed) {
+                        if session.shows_apps() {
                             for (id, name) in turn.app_calls(&message) {
                                 let capture = session.capture_app(&providers, &name);
                                 if let Ok(Some(app)) =
