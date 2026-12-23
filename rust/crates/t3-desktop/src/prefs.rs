@@ -23,6 +23,7 @@ const ROOT_SIZE: f32 = 16.;
 static CHAT_WIDTH: AtomicU32 = AtomicU32::new(COMFORTABLE.to_bits());
 static BLUE_ORANGE: AtomicBool = AtomicBool::new(false);
 static EFFORT_BARS: AtomicBool = AtomicBool::new(false);
+static MATH: AtomicBool = AtomicBool::new(true);
 static WORKING_SHELF: AtomicBool = AtomicBool::new(true);
 static CLOCK: AtomicU8 = AtomicU8::new(0);
 static TOOL_CALLS: AtomicU8 = AtomicU8::new(0);
@@ -136,6 +137,11 @@ pub fn effort_bars() -> bool {
     EFFORT_BARS.load(Ordering::Relaxed)
 }
 
+/// `mathRenderingEnabled`.
+pub fn math() -> bool {
+    MATH.load(Ordering::Relaxed)
+}
+
 /// The sidebar's Working section.
 pub fn working_shelf() -> bool {
     WORKING_SHELF.load(Ordering::Relaxed)
@@ -198,6 +204,7 @@ pub fn apply(cx: &mut App) {
     };
     let blue_orange = text("diffColorScheme") == "blue-orange";
     let shelf = values.get("sidebarWorkingShelfEnabled") != Some(&Value::Bool(false));
+    let math = values.get("mathRenderingEnabled") != Some(&Value::Bool(false));
     let bars = text("effortDisplay") == "bars";
     let language = text("language").to_owned();
     let apart = values.get("typographyAdvanced") == Some(&Value::Bool(true));
@@ -249,6 +256,7 @@ pub fn apply(cx: &mut App) {
     changed |= TOOL_CALLS.swap(tool_calls, Ordering::Relaxed) != tool_calls;
     changed |= BLUE_ORANGE.swap(blue_orange, Ordering::Relaxed) != blue_orange;
     changed |= WORKING_SHELF.swap(shelf, Ordering::Relaxed) != shelf;
+    changed |= MATH.swap(math, Ordering::Relaxed) != math;
     changed |= EFFORT_BARS.swap(bars, Ordering::Relaxed) != bars;
     changed |= swap(&TERMINAL_SIZE, size);
     changed |= swap(&CODE, code) | swap(&PROMPT, prompt);

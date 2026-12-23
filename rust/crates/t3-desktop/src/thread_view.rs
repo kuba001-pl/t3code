@@ -1783,7 +1783,9 @@ fn message_text(ix: usize, model: &ThreadModel, session: &Session) -> Option<Mes
                 MessageText {
                     id: format!("user-{}", item.base.id).into(),
                     entry,
-                    markdown: crate::chips::message_markdown(text, session).into(),
+                    markdown: crate::math::prepare(&crate::chips::message_markdown(text, session))
+                        .into_owned()
+                        .into(),
                     sent: true,
                 }
             })
@@ -1791,7 +1793,7 @@ fn message_text(ix: usize, model: &ThreadModel, session: &Session) -> Option<Mes
         TurnItemBody::AssistantMessage { text, .. } => Some(MessageText {
             id: item.base.id.clone().into(),
             entry,
-            markdown: text.clone().into(),
+            markdown: crate::math::prepare(text).into_owned().into(),
             sent: false,
         }),
         _ => None,
@@ -2008,7 +2010,8 @@ pub fn chat_markdown(
     text: impl Into<SharedString>,
     theme: &Theme,
 ) -> gpui_kit::base::TextView {
-    let text = text.into();
+    let text = crate::math::prepare(&text.into()).into_owned();
+    let text = SharedString::from(text);
     dress(
         gpui_kit::base::TextView::markdown(id, text.clone()),
         &text,

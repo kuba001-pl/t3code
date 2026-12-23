@@ -6,6 +6,7 @@
 //! stripped so the card draws the one surface.
 
 use std::hash::{Hash, Hasher};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use gpui_kit::component::text::{
@@ -39,40 +40,49 @@ struct Code {
 /// The chat markdown extensions: fenced code becomes a [`Code`] card. Built once: a new set
 /// carries a new parser revision, which would make every text view parse again.
 pub fn extensions() -> MarkdownExtensions {
-    static EXTENSIONS: std::sync::LazyLock<MarkdownExtensions> = std::sync::LazyLock::new(build);
-    EXTENSIONS.clone()
+    static SETS: Sets = LazyLock::new(|| [false, true].map(build));
+    SETS[usize::from(crate::prefs::math())].clone()
 }
 
 /// [`extensions`] plus the chips a sent message shows for its files, threads, models and skills.
 pub fn message_extensions() -> MarkdownExtensions {
-    static EXTENSIONS: std::sync::LazyLock<MarkdownExtensions> =
-        std::sync::LazyLock::new(|| build().plugin(crate::chips::ChipLinks));
-    EXTENSIONS.clone()
+    static SETS: Sets =
+        LazyLock::new(|| [false, true].map(|math| build(math).plugin(crate::chips::ChipLinks)));
+    SETS[usize::from(crate::prefs::math())].clone()
 }
 
-fn build() -> MarkdownExtensions {
-    MarkdownExtensions::default()
-        .block_parser(|node, _| {
-            let markdown_ast::Node::Code(code) = node else {
-                return None;
-            };
-            let lang = code.lang.clone().unwrap_or_default().to_ascii_lowercase();
-            Some(
-                MarkdownNode::new(
-                    NODE,
-                    Code {
-                        lang: lang.into(),
-                        code: code.value.clone().into(),
-                        closed: code.position.as_ref().is_some_and(|at| {
-                            at.end.line > at.start.line + code.value.lines().count()
-                        }),
-                    },
-                )
-                .text(code.value.clone()),
+/// Without formulas, and with them.
+type Sets = LazyLock<[MarkdownExtensions; 2]>;
+
+fn build(math: bool) -> MarkdownExtensions {
+    let base = MarkdownExtensions::default();
+    let base = if math {
+        crate::math::extend(base)
+    } else {
+        base
+    };
+    base.block_parser(|node, _| {
+        let markdown_ast::Node::Code(code) = node else {
+            return None;
+        };
+        let lang = code.lang.clone().unwrap_or_default().to_ascii_lowercase();
+        Some(
+            MarkdownNode::new(
+                NODE,
+                Code {
+                    lang: lang.into(),
+                    code: code.value.clone().into(),
+                    closed: code
+                        .position
+                        .as_ref()
+                        .is_some_and(|at| at.end.line > at.start.line + code.value.lines().count()),
+                },
             )
-        })
-        .block_renderer(NODE, render)
-        .plugin(crate::file_link::FileLinks)
+            .text(code.value.clone()),
+        )
+    })
+    .block_renderer(NODE, render)
+    .plugin(crate::file_link::FileLinks)
 }
 
 /// `syntheticFileNameForLanguageId`, for the header icon.

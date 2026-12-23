@@ -33,6 +33,10 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 regex = "1"
 # The text a quoted response shows, from the parser the chat's text views use.
 markdown = "1"
+# TeX formulas: a port of KaTeX's parser and layout, drawn by `math.rs`.
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-types = "0.1.16"
 reqwest = { workspace = true, features = ["stream"] }
 serde.workspace = true
 # Results of workflow steps list their fields in the order the workflow wrote them.
