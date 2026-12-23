@@ -8,6 +8,7 @@ use image::codecs::webp::WebPDecoder;
 use image::metadata::Orientation;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
+use crate::binary::{le16, le32};
 use crate::protocol::{Failure, Reply, Request};
 use crate::{Answer, Document, Opened, svg};
 
@@ -70,6 +71,11 @@ fn decode(bytes: &[u8], format: Option<ImageFormat>) -> Answer {
                 return Ok(animation);
             }
         }
+        ImageFormat::Ico => {
+            if let Some(png) = icon_png(bytes) {
+                return decode(png, Some(ImageFormat::Png));
+            }
+        }
         _ => {}
     }
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
@@ -84,6 +90,21 @@ fn decode(bytes: &[u8], format: Option<ImageFormat>) -> Answer {
     let mut picture = DynamicImage::from_decoder(decoder).map_err(damaged)?;
     picture.apply_orientation(orientation);
     Ok(still(picture))
+}
+
+/// The largest picture of an icon file where that is a PNG. `image` takes only those with an
+/// alpha channel; a browser takes all.
+fn icon_png(bytes: &[u8]) -> Option<&[u8]> {
+    let count = usize::from(le16(bytes, 4)?);
+    let entry = (0..count)
+        .filter_map(|index| bytes.get(6 + index * 16..)?.first_chunk::<16>())
+        .max_by_key(|entry| match entry[0] {
+            0 => 256,
+            width => u32::from(width),
+        })?;
+    let (size, start) = (le32(entry, 8)? as usize, le32(entry, 12)? as usize);
+    let picture = bytes.get(start..start.checked_add(size)?)?;
+    picture.starts_with(b"\x89PNG\r\n").then_some(picture)
 }
 
 fn damaged(_: image::ImageError) -> Failure {
@@ -177,4 +198,33 @@ fn heif(bytes: &[u8]) -> Answer {
     let picture = image::RgbaImage::from_raw(picture.width, picture.height, picture.data)
         .ok_or(Failure::ImageDecodeFailed)?;
     Ok(still(DynamicImage::ImageRgba8(picture)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_icon_of_pictures_without_alpha_shows_its_largest() {
+        let png = |side: u32| {
+            let mut png = Vec::new();
+            let picture = image::RgbImage::from_pixel(side, side, image::Rgb([10, 20, 30]));
+            let written = picture.write_to(&mut Cursor::new(&mut png), ImageFormat::Png);
+            written.expect("a PNG");
+            png
+        };
+        let pictures = [png(16), png(48)];
+        let mut icon = vec![0, 0, 1, 0, 2, 0];
+        let mut start = 6 + 16 * pictures.len() as u32;
+        for (picture, side) in pictures.iter().zip([16, 48]) {
+            icon.extend([side, side, 0, 0, 1, 0, 24, 0]);
+            icon.extend((picture.len() as u32).to_le_bytes());
+            icon.extend(start.to_le_bytes());
+            start += picture.len() as u32;
+        }
+        icon.extend(pictures.concat());
+        let (_, reply, pixels) = open("app.ico", icon, &[]).expect("a picture");
+        assert!(matches!(reply, Reply::Picture { width: 48, .. }));
+        assert_eq!(pixels[..4], [30, 20, 10, 255]);
+    }
 }
