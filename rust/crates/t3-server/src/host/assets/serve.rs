@@ -567,7 +567,13 @@ pub(crate) async fn file_download(path: &std::path::Path, name: &str) -> std::io
     let mut headers = asset_headers(&path.to_string_lossy(), true, Some(name), None);
     let mtime_ms = info.mtime() * 1000 + info.mtime_nsec() / 1_000_000;
     set(&mut headers, "last-modified", http_date(info.mtime()));
-    set(&mut headers, "etag", weak_file_etag(info.size(), mtime_ms));
+    // Effect's own tag for a file is a strong one, unlike the assets'.
+    let etag = weak_file_etag(info.size(), mtime_ms);
+    set(
+        &mut headers,
+        "etag",
+        etag.trim_start_matches("W/").to_owned(),
+    );
     set(&mut headers, "content-length", info.size().to_string());
     let body = if info.size() == 0 {
         Body::empty()

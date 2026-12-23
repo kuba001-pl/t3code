@@ -168,6 +168,27 @@ impl Browser {
         }
     }
 
+    /// What the window adds to its page. A browser that hides being headless is taken for one
+    /// with a window frame, and must be: a window of the page's own size draws no new frame.
+    fn window_frame(&self, keeps_profile: bool) -> Size {
+        if self.user_agent.contains("Headless") {
+            return Size {
+                width: 0,
+                height: 0,
+            };
+        }
+        let (width, height) = match std::env::consts::OS {
+            "windows" => (16, 88),
+            "linux" => (8, 85),
+            "macos" => (2, 80),
+            _ => (24, 88),
+        };
+        Size {
+            width,
+            height: if keeps_profile { height + 46 } else { height },
+        }
+    }
+
     /// A session with a target through a browser session apart from the one that drives pages.
     pub(super) async fn attach(&self, target: &str) -> Result<Session> {
         let second = self
@@ -401,6 +422,21 @@ impl Context {
             .filter(|page| Arc::ptr_eq(page.context(), self) && page.is_ready())
             .cloned()
             .collect()
+    }
+
+    /// The window that shows a page of this size.
+    pub(super) fn window_for(&self, page: Size) -> Size {
+        let frame = self.browser().map_or(
+            Size {
+                width: 0,
+                height: 0,
+            },
+            |browser| browser.window_frame(self.id.is_none()),
+        );
+        Size {
+            width: page.width + frame.width,
+            height: page.height + frame.height,
+        }
     }
 
     pub async fn new_page(self: &Arc<Self>) -> Result<Arc<Page>> {

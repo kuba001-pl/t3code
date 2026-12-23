@@ -1116,7 +1116,6 @@ impl Page {
             "screenHeight": size.height,
             "deviceScaleFactor": self.context.options.scale,
             "screenOrientation": {"angle": 0, "type": "landscapePrimary"},
-            "dontSetVisibleSize": false,
         });
         if state.metrics.as_ref() == Some(&metrics) {
             return Vec::new();
@@ -1124,11 +1123,12 @@ impl Page {
         state.metrics = Some(metrics.clone());
         let mut commands = Vec::new();
         if let Some(window) = state.window_id {
+            let bounds = self.context.window_for(size);
             commands.push((
                 "Browser.setWindowBounds",
                 json!({
                     "windowId": window,
-                    "bounds": {"width": size.width, "height": size.height},
+                    "bounds": {"width": bounds.width, "height": bounds.height},
                 }),
             ));
         }
