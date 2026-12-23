@@ -2598,9 +2598,30 @@ pub fn decide_rollback(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Res
         }
     }
     let status = str_field(&checkpoint, "status").unwrap_or_default();
+    let task_folder = match str_field(&thread, "worktreePath") {
+        Some(path) if restore_files != Some(false) => {
+            crate::workspace::projects::find_task_folder(connection, path).map_err(sql)?
+        }
+        _ => None,
+    };
+    // A task folder's linked project folder has no snapshot; its repositories can still restore.
+    let restores_repositories = || -> Result<bool, Refusal> {
+        if !task_folder
+            .as_ref()
+            .is_some_and(|folder| folder["projectIsWorktree"] != true)
+        {
+            return Ok(false);
+        }
+        let recorded = super::rollback::repository_checkpoints(connection, tid).map_err(sql)?;
+        let target = app_ordinal.unwrap_or(within);
+        Ok(recorded.iter().any(|checkpoint| {
+            let scope = str_field(checkpoint, "scopeId").unwrap_or_default();
+            super::rollback::repository_rewind_checkpoint(&recorded, scope, target).is_some()
+        }))
+    };
     let restorable = status == "ready"
         || (status == "error" && restore_files == Some(false))
-        || (status == "missing" && restore_files == Some(false));
+        || (status == "missing" && (restore_files == Some(false) || restores_repositories()?));
     if !restorable {
         return refuse(format!(
             "Checkpoint {checkpoint_id} is {status} and cannot be restored."
@@ -2620,7 +2641,7 @@ pub fn decide_rollback(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Res
             "Checkpoint {checkpoint_id} belongs to scope {actual}, not {scope_id}."
         ));
     }
-    if str_field(&scope, "kind") == Some("repository") {
+    if scope["repositoryPath"].is_string() {
         return refuse(format!(
             "Checkpoint {checkpoint_id} belongs to a tracked repository; roll back to the thread's own checkpoint instead."
         ));
@@ -2630,6 +2651,7 @@ pub fn decide_rollback(connection: &Connection, cmd: &Cmd<'_>, now: &str) -> Res
             connection,
             &thread,
             str_field(&scope, "cwd").unwrap_or_default(),
+            task_folder.as_ref(),
         )
         .map_err(sql)?
     {

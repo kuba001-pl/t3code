@@ -482,7 +482,7 @@ fn owns_history(folder: &str) -> bool {
     std::fs::metadata(&git).is_ok_and(|m| m.is_dir())
 }
 
-fn classify(folder: &str) -> &'static str {
+pub(super) fn classify(folder: &str) -> &'static str {
     let exists = |path: &str| std::path::Path::new(path).exists();
     if exists(&paths::join(&[folder, ".git"])) {
         "git"
