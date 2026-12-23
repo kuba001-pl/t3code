@@ -21,9 +21,9 @@ use t3_protocol::shell::{
     ProjectShell, ServerKey, ShellLocation, ShellStreamItem, ThreadShell, ThreadStatus,
 };
 use t3_protocol::thread::{
-    AppThread, DomainEvent, DomainEventBody, ItemStatus, ProjectedTurnItem, Run, RuntimeRequest,
-    RuntimeRequestStatus, TextDelta, TextDeltaTarget, ThreadProjection, ThreadSnapshot,
-    ThreadStreamItem, TurnItem, TurnItemBody, UserInputQuestion,
+    AppThread, ConversationMessage, DomainEvent, DomainEventBody, ItemStatus, MessageRole,
+    ProjectedTurnItem, Run, RuntimeRequest, RuntimeRequestStatus, TextDelta, TextDeltaTarget,
+    ThreadProjection, ThreadSnapshot, ThreadStreamItem, TurnItem, TurnItemBody, UserInputQuestion,
 };
 use t3_protocol::utf16;
 
@@ -430,6 +430,8 @@ pub struct ThreadDetail {
     /// The turn a provider runs by itself, in one of its own subagents: the newest root node
     /// without a run.
     pub own_turn: Option<Value>,
+    /// What the user sent for turns that wait or run: a queued turn has no item yet.
+    pub messages: Vec<ConversationMessage>,
     /// Every turn item received, in arrival order.
     pub items: Vec<TurnItem>,
     /// What the timeline shows, in order.
@@ -449,6 +451,17 @@ fn is_queued_placeholder(provider_thread: &Value) -> bool {
             .all(|name| provider_thread[*name].is_null())
 }
 
+/// Whether the message's turn has yet to end. One without a run is on its way to get it.
+fn is_waited_for(message: &ConversationMessage, runs: &[Run]) -> bool {
+    message.role == MessageRole::User
+        && runs
+            .iter()
+            .rfind(|run| {
+                run.user_message_id == message.id || Some(&run.id) == message.run_id.as_ref()
+            })
+            .is_none_or(|run| run.status.is_active())
+}
+
 fn is_own_turn(node: &Value) -> bool {
     node["kind"] == "root_turn" && node["runId"].is_null()
 }
@@ -456,7 +469,10 @@ fn is_own_turn(node: &Value) -> bool {
 impl ThreadDetail {
     pub fn from_snapshot(snapshot: ThreadSnapshot) -> Self {
         let projection = snapshot.projection;
+        let mut messages = projection.messages;
+        messages.retain(|message| is_waited_for(message, &projection.runs));
         Self {
+            messages,
             thread: projection.thread,
             runs: projection.runs,
             attempts: projection.attempts,
@@ -495,7 +511,7 @@ impl ThreadDetail {
                 provider_threads: self.provider_threads,
                 provider_turns: self.provider_turns,
                 runtime_requests: self.runtime_requests,
-                messages: Vec::new(),
+                messages: self.messages,
                 plans: self.plans,
                 turn_items: self.items,
                 checkpoint_scopes: self.checkpoint_scopes,
@@ -570,11 +586,29 @@ impl ThreadDetail {
                 let left_queue = was_queued && run.status != RunStatus::Queued;
                 let run_id = run.id.clone();
                 upsert_by(&mut self.runs, run, |held, new| held.id == new.id);
+                let runs = &self.runs;
+                self.messages.retain(|message| is_waited_for(message, runs));
                 let mut rows = self.recheck_visibility();
                 if left_queue {
                     rows.merge(self.restore_queued_user_items(&run_id));
                 }
                 ThreadChange { rows, meta: true }
+            }
+            DomainEventBody::Other {
+                event_type,
+                payload,
+            } if event_type == "message.updated" && payload["role"] == "user" => {
+                let Ok(message) = serde_json::from_value::<ConversationMessage>(payload) else {
+                    return ThreadChange::default();
+                };
+                if !is_waited_for(&message, &self.runs) {
+                    return ThreadChange::default();
+                }
+                upsert_by(&mut self.messages, message, |held, new| held.id == new.id);
+                ThreadChange {
+                    rows: RowsChange::None,
+                    meta: true,
+                }
             }
             DomainEventBody::RuntimeRequestUpdated(request) => {
                 let rows = self.rows_for_request(&request.id);

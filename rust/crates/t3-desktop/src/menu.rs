@@ -23,7 +23,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred, div, point, px,
 };
 
-pub use keys::{Name, Surface};
+pub use keys::{Name, Surface, reachable};
 
 use crate::theme::Theme;
 use crate::ui::{Tipped as _, icon, popup};

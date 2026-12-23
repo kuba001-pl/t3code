@@ -569,9 +569,11 @@ impl SettingsView {
         key: &'static str,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> super::lock::Saved {
         let default = store::default_of(key);
-        let resets = !WITHOUT_RESET.contains(&key)
+        let locked = self.lock(key, cx);
+        let resets = locked.is_none()
+            && !WITHOUT_RESET.contains(&key)
             && (self.mixed(key, cx) || self.value(key, cx) != default);
         let reset = resets.then(|| {
             widgets::reset_button(SharedString::from(format!("{id}-reset")), theme)
@@ -582,10 +584,11 @@ impl SettingsView {
                 }))
         });
         let source = self.value_source(id, key, theme, cx);
-        (reset.is_some() || source.is_some()).then(|| {
+        let marks = (reset.is_some() || source.is_some()).then(|| {
             let marks = div().flex().gap(px(6.));
             marks.children(reset).children(source).into_any_element()
-        })
+        });
+        super::lock::Saved { marks, locked }
     }
 
     /// A row whose control is a switch on a boolean setting.
@@ -794,7 +797,7 @@ impl SettingsView {
                                     .child(description),
                             )
                     } else {
-                        widgets::menu_item(
+                        widgets::select_item(
                             SharedString::from(format!("{id}-option-{index}")),
                             lead.or_else(|| {
                                 choice.icon.map(|name| {

@@ -5,6 +5,7 @@
 mod attachments;
 mod draft_store;
 mod handoff;
+mod queued;
 pub use attachments::{ConfirmRemoveImage, DraftRow, SavedDraft, SavedDrafts, draft_written};
 
 use std::collections::{HashMap, HashSet};
@@ -34,6 +35,7 @@ use t3_client::{ConnectionStatus, FailureCause};
 
 use crate::mentions::{self, Mentions};
 use crate::permissions::{Closed, PermissionsMenu};
+use crate::session::queue::{Delivery, Queue};
 use crate::session::{DraftRestored, Outgoing, Selection, SelectionChanged, Session};
 use crate::settings::widgets::ghost_button;
 use crate::subagents::bar::{BarStatus, bar, is_provider_subagent};
@@ -86,6 +88,8 @@ pub struct Composer {
     stashed_prompt: Option<String>,
     /// Terminal excerpts added to chat, as context records by context id (`terminalContexts`).
     terminal_contexts: HashMap<String, serde_json::Value>,
+    /// The queued message in the text box, in place of the thread's draft.
+    editing: Option<queued::Editing>,
     /// The record of the response the draft replies to (`replyTo`).
     reply: Option<serde_json::Value>,
     /// Threads whose next message starts a fresh provider session (`freshSessionArms`).
@@ -93,6 +97,7 @@ pub struct Composer {
     /// Failed moves hidden here until the machine clears them, and an answer to one on its way.
     dismissed_handoffs: HashSet<String>,
     handoff_busy: bool,
+    child_approvals: Entity<crate::approval::ChildApprovals>,
     attachments: attachments::Attachments,
     _subscriptions: Vec<Subscription>,
 }
@@ -114,7 +119,10 @@ impl Composer {
             vec![
                 cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
                     match event {
-                        InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
+                        InputEvent::PressEnter {
+                            shift: false,
+                            secondary,
+                        } => this.submit_as(*secondary, window, cx),
                         InputEvent::Change => {
                             this.cancel_hold(cx);
                             this.typed_answer(cx);
@@ -151,11 +159,19 @@ impl Composer {
                     |this, _, _: &SelectionChanged, window, cx| {
                         this.picker_open = false;
                         this.close_permissions(cx);
+                        this.end_edit(true, window, cx);
                         this.switch_draft(window, cx);
                         cx.notify();
                     },
                 ),
                 cx.subscribe_in(&session, window, Self::restore_draft),
+                cx.subscribe_in(
+                    &session,
+                    window,
+                    |this, _, event: &crate::thread_end::EditQueued, window, cx| {
+                        this.edit_queued(&event.0, window, cx);
+                    },
+                ),
                 cx.subscribe_in(
                     &session,
                     window,
@@ -167,7 +183,8 @@ impl Composer {
                     this.follow_connection(window, cx);
                     cx.notify();
                 }),
-                cx.observe(&thread, |this, _, cx| {
+                cx.observe_in(&thread, window, |this, _, window, cx| {
+                    this.follow_edit(window, cx);
                     this.session.update(cx, Session::settle_picks);
                     cx.notify();
                 }),
@@ -194,8 +211,11 @@ impl Composer {
                     })
                 },
             ];
+        let child_approvals =
+            cx.new(|cx| crate::approval::ChildApprovals::new(session.clone(), cx));
         let mut composer = Self {
             session,
+            child_approvals,
             input,
             chip_ids: Vec::new(),
             chips_settle: false,
@@ -216,6 +236,7 @@ impl Composer {
             question_index: 0,
             stashed_prompt: None,
             terminal_contexts: HashMap::new(),
+            editing: None,
             reply: None,
             fresh: HashSet::new(),
             dismissed_handoffs: HashSet::new(),
@@ -772,7 +793,20 @@ impl Composer {
             "v" if modifiers.control && !modifiers.alt && !modifiers.platform => {
                 self.paste(modifiers.shift, window, cx)
             }
-            "escape" if !self.mentions.open() => self.cancel_hold(cx),
+            "escape" if !self.mentions.open() => {
+                let editing = self.editing.is_some();
+                self.cancel_hold(cx) || {
+                    self.end_edit(false, window, cx);
+                    editing
+                }
+            }
+            "enter" if modifiers.control && modifiers.shift && !modifiers.alt => {
+                self.steer_next(cx);
+                true
+            }
+            "up" if modifiers.alt && !modifiers.control && !modifiers.shift => {
+                self.input.read(cx).cursor() == 0 && self.edit_latest(window, cx)
+            }
             _ => false,
         };
         if taken {
@@ -1244,13 +1278,20 @@ impl Composer {
     /// Enter or the primary button: answer the pending question (or go to its next one), or
     /// send the prompt. The text stays until the send is on its way, and comes back if it fails.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_as(false, window, cx);
+    }
+
+    /// With `other`, a message for a running turn does the opposite of the "Follow-up behavior"
+    /// setting; on an empty composer it sends the next queued message.
+    pub fn submit_as(&mut self, other: bool, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         // A new thread is being launched from this draft; one send makes one thread.
         if session.thread.read(cx).busy {
             return;
         }
         let text = self.input.read(cx).value().to_string();
-        if let Some(prompt) = crate::session::side_chat::parse_command(&text)
+        if self.editing.is_none()
+            && let Some(prompt) = crate::session::side_chat::parse_command(&text)
             && self.submit_side_chat(prompt, window, cx)
         {
             return;
@@ -1281,10 +1322,17 @@ impl Composer {
             return;
         }
         let text = self.input.read(cx).value().trim().to_owned();
-        if text.is_empty() && self.attached(cx).is_empty() || self.send_block(cx).is_some() {
+        if text.is_empty() && self.attached(cx).is_empty() {
+            if other {
+                self.steer_next(cx);
+            }
+            return;
+        }
+        if self.send_block(cx).is_some() {
             return;
         }
         if text.eq_ignore_ascii_case("/clear")
+            && self.editing.is_none()
             && self.reply.is_none()
             && self.attached(cx).is_empty()
             && self.fresh_offered(cx)
@@ -1295,7 +1343,7 @@ impl Composer {
         }
         if !self.attachments_ready(cx) {
             if self.session.read(cx).can_send() {
-                self.hold(window, cx);
+                self.hold(other, window, cx);
             }
             return;
         }
@@ -1305,8 +1353,13 @@ impl Composer {
             attachments: self.attached(cx).to_vec(),
             reply: self.reply.clone(),
             fresh: self.is_fresh(cx),
+            delivery: self.session.read(cx).delivery(other, cx),
             text,
         };
+        if self.editing.is_some() {
+            self.save_edit(message, window, cx);
+            return;
+        }
         let sent = self
             .session
             .update(cx, |session, cx| session.send(message, model, cx));
@@ -1349,7 +1402,7 @@ impl Composer {
             return true;
         }
         if !self.attachments_ready(cx) {
-            self.hold(window, cx);
+            self.hold(false, window, cx);
             return true;
         }
         let model = self.effective_model(cx);
@@ -1360,6 +1413,7 @@ impl Composer {
                 attachments,
                 reply: self.reply.clone(),
                 fresh: false,
+                delivery: Delivery::Auto,
             },
             model,
         ));
@@ -1371,6 +1425,21 @@ impl Composer {
         }
         self.set_text("", window, cx);
         true
+    }
+
+    /// "Send into the current turn", for the first queued message.
+    fn steer_next(&mut self, cx: &mut Context<Self>) {
+        self.session.update(cx, |session, cx| {
+            let model = session.thread.read(cx);
+            let next = model.detail.as_ref().and_then(|detail| {
+                let queue = Queue::of(detail);
+                let next = queue.runs.first().filter(|next| queue.can_send(next))?;
+                Some(next.run.id.clone())
+            });
+            if let Some(run) = next.filter(|_| session.can_send()) {
+                session.send_queued(&run, cx, |_| {});
+            }
+        });
     }
 
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
@@ -2471,7 +2540,7 @@ fn ghost_icon_button(
 }
 
 /// Stop; inert while the stop it already sent lands (`stopPhase` "pending").
-fn stop_button(theme: &Theme, size: f32, stopping: bool, cx: &Context<Composer>) -> AnyElement {
+fn stop_button(theme: &Theme, size: f32, disabled: bool, cx: &Context<Composer>) -> AnyElement {
     let destructive = theme.destructive;
     div()
         .id("stop")
@@ -2483,7 +2552,7 @@ fn stop_button(theme: &Theme, size: f32, stopping: bool, cx: &Context<Composer>)
         .rounded_full()
         .bg(destructive.opacity(0.9))
         .when_else(
-            stopping,
+            disabled,
             |button| button.opacity(0.64),
             |button| {
                 button
@@ -2564,8 +2633,11 @@ impl Render for Composer {
         let notice = session.notice.clone();
         let running = self.is_running(cx);
         let stopping = session.is_interrupting(cx);
+        let locked = session.grants.deny("orchestration:operate");
         let blocked = self.send_block(cx);
-        let can_send = session.can_send() && !session.thread.read(cx).busy && blocked.is_none();
+        let saving = self.editing.as_ref().is_some_and(|editing| editing.saving);
+        let can_send =
+            session.can_send() && !session.thread.read(cx).busy && blocked.is_none() && !saving;
         let has_text =
             !self.input.read(cx).value().trim().is_empty() || !self.attached(cx).is_empty();
         let selection = self.effective_model(cx);
@@ -2577,6 +2649,15 @@ impl Render for Composer {
         let mode_chip = (matches!(session.selection, Selection::Thread(_)) && mode != default_mode)
             .then(|| crate::ui::runtime_mode_label(mode));
 
+        let follow_up = match (running, session.delivery(false, cx)) {
+            _ if self.editing.is_some() => "Update queued message",
+            (false, _) | (_, Delivery::Auto) => "Submit message",
+            (true, Delivery::Steer) => "Click to steer, Ctrl-click or Ctrl+Enter to queue",
+            (true, Delivery::Queue) if session.delivery(true, cx) == Delivery::Steer => {
+                "Click to queue, Ctrl-click or Ctrl+Enter to steer"
+            }
+            (true, Delivery::Queue) => "Queue message",
+        };
         let primary: AnyElement = if let Some((request_id, questions, index)) = &question {
             let index = *index;
             let last = index + 1 >= questions.len();
@@ -2626,8 +2707,8 @@ impl Render for Composer {
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                 .child(label)
                 .into_any_element()
-        } else if running && !has_text {
-            stop_button(&theme, 32., stopping, cx)
+        } else if running && !has_text && self.editing.is_none() {
+            stop_button(&theme, 32., stopping || locked, cx)
         } else {
             let hover = theme.primary_hover;
             div()
@@ -2650,12 +2731,19 @@ impl Render for Composer {
                 .when(has_text && can_send, |button| {
                     button.cursor_pointer().hover(move |style| style.bg(hover))
                 })
-                .when_some(blocked, Tipped::tip)
-                .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+                .map(|button| match blocked {
+                    Some(blocked) => button.tip(blocked),
+                    None if !can_send => button,
+                    None => button.tip(follow_up),
+                })
+                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                    this.submit_as(event.modifiers().secondary(cx), window, cx);
+                }))
                 .into_any_element()
         };
         // A question keeps the stop button beside its submit pill, and Previous before it.
-        let stop = (question.is_some() && running).then(|| stop_button(&theme, 28., stopping, cx));
+        let stop = (question.is_some() && running)
+            .then(|| stop_button(&theme, 28., stopping || locked, cx));
         let previous = question
             .as_ref()
             .is_some_and(|(_, _, index)| *index > 0)
@@ -2948,7 +3036,9 @@ impl Render for Composer {
                     .max_w(CONTENT_MAX_WIDTH)
                     .relative()
                     .when(!is_draft, |column| {
-                        column.children(self.notices(false, &theme, cx))
+                        column
+                            .child(self.child_approvals.clone())
+                            .children(self.notices(false, &theme, cx))
                     })
                     .children(notice.map(|notice| {
                         div()

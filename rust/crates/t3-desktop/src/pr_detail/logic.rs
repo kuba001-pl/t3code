@@ -2,7 +2,7 @@
 //! checks summary, the header's primary control, review outcomes, the Summary's conversation
 //! items and the Timeline's events.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn instant(iso: &str) -> i64 {
     crate::time::parse_iso_ms(iso).unwrap_or(0)
@@ -610,6 +610,19 @@ pub fn autolink(text: &str, url: &str) -> Option<String> {
         link(rest, &mut out);
     }
     (out != text).then_some(out)
+}
+
+/// A connection without `source-control:write` sees nothing to change (`usePullRequestDetail`).
+pub fn lock_writes(detail: &mut Value) {
+    detail["capabilities"]["reactions"] = json!(false);
+    detail["capabilities"]["edit"] = json!({ "changeRequest": false, "comment": false });
+    let permissions = &mut detail["viewerPermissions"];
+    for list in ["actions", "verdicts", "updateMethods"] {
+        permissions[list] = json!([]);
+    }
+    for action in ["comment", "resolve", "requestReviewers", "labels"] {
+        permissions[action] = json!(false);
+    }
 }
 
 /// [`autolink`] over every `body` in a detail or activity answer.

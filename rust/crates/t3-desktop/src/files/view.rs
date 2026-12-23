@@ -863,9 +863,6 @@ impl FilesPanel {
                     .when(!menu_open, |button| button.tip("Choose editor"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.editor_menu = !this.editor_menu;
-                        if this.editor_menu {
-                            this.editor_focus.focus(window, cx);
-                        }
                         cx.notify();
                     })),
             )
@@ -876,21 +873,8 @@ impl FilesPanel {
                 anchor.child(
                     deferred(
                         div().absolute().top(px(28.)).right_0().child(
-                            popup(theme)
+                            crate::menu::surface(theme)
                                 .id("files-editor-menu")
-                                .track_focus(&self.editor_focus)
-                                .on_key_down(cx.listener(
-                                    |this, event: &KeyDownEvent, window, cx| {
-                                        if event.keystroke.key == "escape" {
-                                            this.editor_menu = false;
-                                            this.code_focus.focus(window, cx);
-                                            cx.stop_propagation();
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                                .min_w(px(160.))
-                                .p_1()
                                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                     this.editor_menu = false;
                                     cx.notify();

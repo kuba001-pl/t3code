@@ -282,10 +282,9 @@ fn navigation_entries(
             .collect();
         deferred(
             div().absolute().top(px(32.)).right_0().child(
-                crate::ui::popup(theme)
+                crate::menu::surface(theme)
                     .id("navigation-entries-popup")
                     .min_w(px(176.))
-                    .p_1()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.open_menu = None;
                         cx.notify();

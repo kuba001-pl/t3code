@@ -169,7 +169,6 @@ pub struct FilesPanel {
     /// The breadcrumb menu takes the keyboard while it is open.
     pub crumb_focus: FocusHandle,
     /// The editor menu holds focus while open, as the web's menu popup does.
-    pub editor_focus: FocusHandle,
     pub focus_crumb: bool,
     /// A tree row's right-click menu and the row it acts on.
     pub row_menu: Option<(crate::context_menu::MenuState, Row)>,
@@ -247,7 +246,6 @@ impl FilesPanel {
             code_focus: cx.focus_handle(),
             focus_code: false,
             crumb_focus: cx.focus_handle(),
-            editor_focus: cx.focus_handle(),
             focus_crumb: false,
             row_menu: None,
             tasks: Vec::new(),

@@ -14,12 +14,13 @@ use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ServerKey;
 
 use super::Sidebar;
+use crate::force_stop::{force_stop, is_stopping};
 use crate::session::{Machine, Session};
 use crate::settings::pages::diagnostics::bytes;
 use crate::theme::Theme;
 use crate::time;
 use crate::toast::{self, Toast};
-use crate::ui::{Tipped as _, icon, popup};
+use crate::ui::{Tipped as _, icon, link, popup};
 
 /// `HOST_PRESSURE_KINDS`: what ends turns first, what slows them after it.
 const KINDS: [&str; 4] = ["memory", "disk", "cpu", "io"];
@@ -217,81 +218,6 @@ fn pill_title(strained: &[Strained]) -> String {
         "disk" => format!("{count} machines are almost out of disk space"),
         _ => format!("{count} machines are overloaded"),
     }
-}
-
-/// The threads being force stopped, wherever that was asked for.
-#[derive(Default)]
-struct Stopping(Vec<ThreadId>);
-
-impl Global for Stopping {}
-
-/// `useForceStopThread`: ends an agent that no longer answers Stop.
-fn force_stop(session: &Entity<Session>, server: ServerKey, thread: ThreadId, cx: &mut App) {
-    let stopping = cx.default_global::<Stopping>();
-    if stopping.0.contains(&thread) {
-        return;
-    }
-    stopping.0.push(thread.clone());
-    let answer = session.read(cx).send_request(
-        server,
-        "orchestration.forceStopThread",
-        json!({ "threadId": thread }),
-    );
-    let session = session.clone();
-    cx.spawn(async move |cx| {
-        let answer = answer.await;
-        cx.update(|cx| {
-            cx.default_global::<Stopping>().0.retain(|id| *id != thread);
-            session.update(cx, |_, cx| cx.notify());
-            match answer {
-                Err(error) => toast::show(
-                    Toast::new(toast::Kind::Error, "Could not force stop the agent")
-                        .description(error),
-                    cx,
-                ),
-                Ok(result) => settled(&result, cx),
-            }
-        });
-    })
-    .detach();
-}
-
-fn settled(result: &Value, cx: &mut App) {
-    let info = |title: &'static str| Toast::new(toast::Kind::Info, title);
-    match result["outcome"].as_str() {
-        Some("releasing") => {
-            toast::show(info("Turn stopped; the agent is still shutting down"), cx);
-        }
-        Some("shared") => {
-            let others = result["sharedWithThreadIds"].as_array().map_or(0, Vec::len);
-            let description = match others {
-                0 => "It is shared with other working threads. Stop those to free it.".into(),
-                1 => "It is shared with 1 working thread. Stop that thread to free it.".into(),
-                _ => format!("It is shared with {others} working threads. Stop those to free it."),
-            };
-            toast::show(
-                info("Turn stopped; the agent process kept running").description(description),
-                cx,
-            );
-        }
-        _ => {}
-    }
-}
-
-/// `InlineButton`.
-fn link(id: impl Into<SharedString>, label: &str, muted: bool, theme: &Theme) -> Stateful<Div> {
-    let (ink, hover) = (theme.muted_foreground, theme.foreground);
-    let ring = crate::ui::outline(theme);
-    div()
-        .id(id.into())
-        .flex_none()
-        .cursor_pointer()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(if muted { ink } else { hover })
-        .tab_index(0)
-        .hover(move |style| style.underline().text_color(hover))
-        .focus_visible(move |style| style.rounded(px(2.)).shadow(vec![ring]))
-        .child(label.to_owned())
 }
 
 impl Sidebar {
@@ -566,7 +492,6 @@ impl Sidebar {
         let session = self.session.read(cx);
         let machine = session.machine(entry.key);
         let stops = machine.may_operate() && machine.supports("threadForceStop");
-        let stopping = cx.try_global::<Stopping>();
         let rows = agents.iter().enumerate().map(|(at, agent)| {
             let kind = agent["agent"].as_str().unwrap_or_default();
             let thread = agent["threadId"].as_str().map(ThreadId::from);
@@ -595,7 +520,7 @@ impl Sidebar {
                 }
             };
             let stop = thread.filter(|_| stops).map(|thread| {
-                let busy = stopping.is_some_and(|stopping| stopping.0.contains(&thread));
+                let busy = is_stopping(&thread, cx);
                 let (session, server) = (self.session.clone(), entry.key);
                 link(
                     format!("pressure-stop-{at}"),
@@ -609,7 +534,7 @@ impl Sidebar {
                 )
                 .when(busy, |button| button.opacity(0.64))
                 .on_click(cx.listener(move |_, _, _, cx| {
-                    force_stop(&session, server, thread.clone(), cx);
+                    force_stop(&session, server, thread.clone(), None, cx);
                     cx.notify();
                 }))
             });

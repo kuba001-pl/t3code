@@ -133,6 +133,7 @@ pub fn user(
                 .children(rewind.map(|target| {
                     let state = session.read(cx);
                     let busy = state.rewinding.is_some()
+                        || state.grants.deny("orchestration:operate")
                         || (state.thread.read(cx).detail.as_ref())
                             .is_some_and(|detail| detail.activity_run().is_some());
                     let session = session.clone();

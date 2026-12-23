@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Div, ElementId, FontWeight, HighlightStyle, Hsla, InteractiveElement,
     IntoElement, ParentElement, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, StyledText, Window, div, px,
+    StyleRefinement, Styled, StyledText, Window, div, px,
 };
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
@@ -389,6 +389,19 @@ fn mono(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    selectable(id, (text, language), ink, bare_code(ink), spans, window, cx)
+}
+
+/// Text that can be selected, drawn exactly as it is.
+pub fn selectable(
+    id: &str,
+    (text, language): (&str, Option<&str>),
+    ink: Hsla,
+    style: StyleRefinement,
+    spans: &[Span],
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let ticks = text
         .split(|c| c != '`')
         .map(str::len)
@@ -423,7 +436,7 @@ fn mono(
         }
     }
     TextView::new(&state)
-        .style(TextViewStyle::default().with_code_block(bare_code(ink)))
+        .style(TextViewStyle::default().with_code_block(style))
         // An (empty) action slot keeps the block from drawing its own language label.
         .code_block_actions(|_, _, _| div())
         .text_color(ink)

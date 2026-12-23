@@ -651,16 +651,13 @@ impl PrDetail {
         id: &'static str,
         cx: &mut Context<Self>,
         theme: &Theme,
-    ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        popup(theme)
+    ) -> menu::Surface {
+        menu::surface(theme)
             .id(id)
-            .track_focus(&self.menu_focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.menu = None;
-                    this.armed = None;
-                    cx.notify();
-                }
+            .on_escape(cx.listener(|this, (), _, cx| {
+                this.menu = None;
+                this.armed = None;
+                cx.notify();
             }))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if !this.over_trigger {
@@ -726,7 +723,7 @@ impl PrDetail {
                     tone: Option<Hsla>| {
             let hover = theme.accent;
             let fg = tone.unwrap_or(theme.foreground);
-            div()
+            let row = div()
                 .id(id)
                 .flex()
                 .items_center()
@@ -739,7 +736,14 @@ impl PrDetail {
                 .text_color(fg)
                 .hover(move |style| style.bg(hover))
                 .child(icon(icon_name, px(14.), tone.unwrap_or(theme.muted_foreground)).mx(px(-2.)))
-                .child(div().flex_1().min_w_0().whitespace_nowrap().child(label))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .child(label.clone()),
+                );
+            menu::reachable(row, label, hover)
         };
         let shortcut = |keys: &'static str| {
             div()
@@ -835,28 +839,26 @@ impl PrDetail {
                 let checked = selected.as_deref() == Some(method.as_str());
                 let label = logic::merge_method_label(&method);
                 let hover = theme.accent;
-                group.push(
-                    div()
-                        .id(ElementId::Name(format!("pr-menu-method-{method}").into()))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .min_h(px(28.))
-                        .px_2()
-                        .py_1()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
-                        .hover(move |style| style.bg(hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.merge_method = Some(method.clone());
-                            this.menu = None;
-                            cx.notify();
-                        }))
-                        .child(icon("git-merge", px(14.), theme.muted_foreground).mx(px(-2.)))
-                        .child(label)
-                        .into_any_element(),
-                );
+                let row = div()
+                    .id(ElementId::Name(format!("pr-menu-method-{method}").into()))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_h(px(28.))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.merge_method = Some(method.clone());
+                        this.menu = None;
+                        cx.notify();
+                    }))
+                    .child(icon("git-merge", px(14.), theme.muted_foreground).mx(px(-2.)))
+                    .child(label);
+                group.push(menu::reachable(row, label, hover).into_any_element());
             }
         }
         if !group.is_empty() {
@@ -1651,7 +1653,7 @@ impl PrDetail {
                 let check_row =
                     |id: &'static str, label: &'static str, checked: bool, flip: fn(&mut Self)| {
                         let hover = theme.accent;
-                        div()
+                        let row = div()
                             .id(id)
                             .flex()
                             .items_center()
@@ -1669,7 +1671,8 @@ impl PrDetail {
                             .child(div().flex().w(px(16.)).children(
                                 checked.then(|| icon("check", px(14.), theme.foreground)),
                             ))
-                            .child(label)
+                            .child(label);
+                        menu::reachable(row, label, hover)
                     };
                 let bots = check_row("pr-filter-bots", "Bot comments", self.show_bots, |this| {
                     this.show_bots = !this.show_bots;
@@ -2379,7 +2382,7 @@ impl PrDetail {
                                     let verdict = *verdict;
                                     let (glyph, label) = verdict_presentation(verdict);
                                     let hover = theme.accent;
-                                    div()
+                                    let row = div()
                                         .id(ElementId::Name(format!("pr-verdict-{verdict}").into()))
                                         .flex()
                                         .items_center()
@@ -2395,7 +2398,8 @@ impl PrDetail {
                                             cx.notify();
                                         }))
                                         .child(icon(glyph, px(12.), theme.foreground))
-                                        .child(label)
+                                        .child(label);
+                                    menu::reachable(row, label, hover)
                                 });
                                 let rows: Vec<_> = rows.collect();
                                 deferred(

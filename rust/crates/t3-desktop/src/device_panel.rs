@@ -1668,8 +1668,7 @@ impl DevicePanel {
                 (theme.foreground, theme.muted_foreground)
             };
             let hover = theme.accent;
-            div()
-                .id(id)
+            crate::menu::reachable(div().id(id), label.to_owned(), hover)
                 .flex()
                 .items_center()
                 .gap_2()
@@ -1689,18 +1688,17 @@ impl DevicePanel {
                 .child(div().flex_1().whitespace_nowrap().child(label.to_owned()))
         };
         let popup = || {
-            crate::ui::popup(theme)
+            crate::menu::surface(theme)
+                .id("device-rail-menu")
                 .flex()
                 .flex_col()
-                .min_w(px(160.))
-                .p_1()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.menu_closed = this.menu.take().map(|menu| (menu, Instant::now()));
                     cx.notify();
                 }))
         };
         // `MenuPopup side="left"`: 4px beside its trigger, centred on it or ending with it.
-        let beside = |menu: gpui_kit::Div, rows: Option<u8>| {
+        let beside = |menu: crate::menu::Surface, rows: Option<u8>| {
             div()
                 .absolute()
                 .right(px(32.))

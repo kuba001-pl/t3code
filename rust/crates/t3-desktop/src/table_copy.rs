@@ -45,10 +45,8 @@ pub fn actions(data: &TableData, window: &mut Window, cx: &mut App) -> AnyElemen
     let id = move |part: &str| ElementId::Name(format!("table-{key:x}-{part}").into());
     let open = window.use_keyed_state(id("open"), cx, |_, _| false);
     let copied = window.use_keyed_state(id("copied"), cx, |_, _| false);
-    let focus = window.use_keyed_state(id("focus"), cx, |_, cx| cx.focus_handle());
     let is_open = *open.read(cx);
     let is_copied = *copied.read(cx);
-    let focus: FocusHandle = focus.read(cx).clone();
 
     let hover = theme.accent;
     let trigger = div()
@@ -75,16 +73,12 @@ pub fn actions(data: &TableData, window: &mut Window, cx: &mut App) -> AnyElemen
         })
         .on_click({
             let open = open.clone();
-            let focus = focus.clone();
-            move |_, window, cx| {
+            move |_, _, cx| {
                 let next = !*open.read(cx);
                 open.update(cx, |open, cx| {
                     *open = next;
                     cx.notify();
                 });
-                if next {
-                    window.focus(&focus, cx);
-                }
             }
         });
 
@@ -98,27 +92,13 @@ pub fn actions(data: &TableData, window: &mut Window, cx: &mut App) -> AnyElemen
         }
     };
     let menu = is_open.then(|| {
-        let item_hover = theme.accent;
-        let close_key = close.clone();
         let rows = ITEMS.iter().enumerate().map(|(index, (format, label))| {
             let format = *format;
             let data = data.clone();
             let copied = copied.clone();
             let close = close.clone();
-            div()
-                .id(("table-copy-item", index))
-                .flex()
-                .items_center()
-                .min_h(px(28.))
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .cursor_pointer()
-                .text_sm()
-                .text_color(theme.foreground)
-                .hover(move |style| style.bg(item_hover))
-                .child(*label)
-                .on_click(move |_, _, cx| {
+            crate::menu::item(("table-copy-item", index), *label, &theme).on_click(
+                move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(serialize(&data, format)));
                     close(cx);
                     copied.update(cx, |copied, cx| {
@@ -134,21 +114,14 @@ pub fn actions(data: &TableData, window: &mut Window, cx: &mut App) -> AnyElemen
                         });
                     })
                     .detach();
-                })
+                },
+            )
         });
         let close_out = close.clone();
         deferred(
             div().absolute().top(px(28.)).right_0().child(
-                popup(&theme)
+                crate::menu::surface(&theme)
                     .id(id("menu"))
-                    .track_focus(&focus)
-                    .min_w(px(160.))
-                    .p_1()
-                    .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                        if event.keystroke.key == "escape" {
-                            close_key(cx);
-                        }
-                    })
                     .on_mouse_down_out(move |_, _, cx| close_out(cx))
                     .children(rows),
             ),

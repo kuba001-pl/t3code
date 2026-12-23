@@ -41,6 +41,7 @@ pub mod grants;
 mod hosted;
 pub mod machine;
 pub mod picks;
+pub mod queue;
 pub mod rewind;
 pub mod side_chat;
 pub mod triage;
@@ -105,6 +106,7 @@ pub struct Outgoing {
     pub reply: Option<Value>,
     /// Starts a fresh provider session (`/clear`).
     pub fresh: bool,
+    pub delivery: queue::Delivery,
 }
 
 impl Outgoing {
@@ -480,7 +482,7 @@ impl Session {
     /// Whether a send can go out now. The web app refuses to send while the socket is down and
     /// keeps the draft (`useComposerSend`: "Not connected: message not sent").
     pub fn can_send(&self) -> bool {
-        self.is_connected()
+        self.is_connected() && !self.grants.deny("orchestration:operate")
     }
 
     /// Opens a page; the chat comes back on the next thread or draft picked.
@@ -899,6 +901,7 @@ impl Session {
                 if let Some(context) = message.context.clone() {
                     dispatch.extra.insert("context".into(), context);
                 }
+                message.delivery.mark(&mut dispatch, message.fresh);
                 if message.fresh {
                     dispatch.extra.insert("freshContext".into(), true.into());
                 }
@@ -2500,6 +2503,7 @@ pub struct ThreadModel {
     delta_mismatches: u8,
     /// Repaints what counts seconds once a second, only while something is at work.
     ticker: Option<Task<()>>,
+    pub end: crate::thread_end::State,
     /// The thread's file in the machine's cache.
     kept_at: Option<std::path::PathBuf>,
     /// Writes that file a while after a change; set while one waits.
@@ -2532,6 +2536,7 @@ impl ThreadModel {
             kept_at: None,
             keep: None,
             working_drawn: std::cell::Cell::new(false),
+            end: crate::thread_end::State::default(),
         }
     }
 
@@ -2604,6 +2609,7 @@ impl ThreadModel {
         self.pump = None;
         self.task = None;
         self.ticker = None;
+        self.end = crate::thread_end::State::default();
         self.client = None;
         self.thread_id = None;
         self.detail = None;
@@ -2853,6 +2859,13 @@ impl ThreadModel {
                     .iter()
                     .any(|row| matches!(row, Row::Subagents { .. })))
         })
+    }
+
+    /// What follows the last row changed its height.
+    pub fn resized_end(&self) {
+        if let Some(last) = self.list.item_count().checked_sub(1) {
+            self.list.remeasure_items(last..last + 1);
+        }
     }
 
     fn ensure_ticker(&mut self, cx: &mut Context<Self>) {

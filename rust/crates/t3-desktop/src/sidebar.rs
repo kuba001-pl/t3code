@@ -423,6 +423,10 @@ impl Sidebar {
     }
 
     fn start_rename(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let machine = self.session.read(cx).machine_of_thread(&thread_id);
+        if machine.grants.deny("orchestration:operate") {
+            return;
+        }
         let save = |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
             if let Some(rename) = this.renaming.take() {
                 rename.save(&this.session, cx);
@@ -557,11 +561,7 @@ impl Sidebar {
                             .when(
                                 lifted.map_or(section == Section::Pinned, |row| row.shows_pin),
                                 |line| {
-                                    line.child(icon(
-                                        "pin",
-                                        px(12.),
-                                        theme.muted_foreground.opacity(0.65),
-                                    ))
+                                    line.child(self.pin_mark(thread, lifted.is_some(), theme, cx))
                                 },
                             )
                             .children(
@@ -894,6 +894,52 @@ impl Sidebar {
 
     /// The status slot's hover controls (`SidebarThreadRow.tsx`): Snooze and Settle on listed
     /// rows, Wake on snoozed rows, Un-settle on settled rows. `compact` rows show icons alone.
+    /// The pin of a pinned row, which unpins it.
+    fn pin_mark(
+        &self,
+        thread: &ThreadShell,
+        lifted: bool,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let ink = theme.muted_foreground.opacity(0.65);
+        let machine = self.session.read(cx).machine(thread.server);
+        if lifted || machine.grants.deny("orchestration:operate") {
+            return icon("pin", px(12.), ink).into_any_element();
+        }
+        let (session, id) = (self.session.clone(), thread.id.clone());
+        let ring = crate::work_log::row::ring(theme);
+        let foreground = theme.foreground;
+        div()
+            .id("unpin")
+            .group("unpin")
+            .relative()
+            .flex_none()
+            .size(px(12.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(move |style| style.shadow(vec![ring]))
+            .child(icon("pin", px(12.), ink).group_hover("unpin", |pin| pin.opacity(0.)))
+            .child(
+                icon("pin-off", px(12.), foreground)
+                    .absolute()
+                    .inset_0()
+                    .opacity(0.)
+                    .group_hover("unpin", |pin| pin.opacity(1.)),
+            )
+            .tip("Unpin thread")
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation()
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let unpin = crate::thread_menu::ThreadAct::Pin(false);
+                crate::thread_menu::run(&session, id.clone(), unpin, cx);
+            })
+            .into_any_element()
+    }
+
     fn row_controls(
         &self,
         thread: &ThreadShell,
@@ -921,6 +967,8 @@ impl Sidebar {
         };
         let thread_id = thread.id.clone();
         let session = self.session.clone();
+        let machine = session.read(cx).machine(thread.server);
+        let read_only = machine.grants.deny("orchestration:operate");
         let buttons: Vec<AnyElement> = match section {
             Section::Snoozed => vec![
                 control("wake", "alarm-clock-off", 12.)
@@ -942,7 +990,7 @@ impl Sidebar {
             ],
             _ => {
                 let mut buttons = Vec::new();
-                if snooze::can_snooze(thread) {
+                if snooze::can_snooze(thread) && !read_only {
                     let menu_id = thread.id.clone();
                     buttons.push(
                         div()
@@ -1013,46 +1061,21 @@ impl Sidebar {
         let hover = theme.accent;
         let has_presets = !presets.is_empty();
         let custom_thread = thread.id.clone();
-        let custom = div()
-            .id("snooze-custom")
-            .flex()
-            .items_center()
-            .min_h(px(28.))
-            .px_2()
-            .py_1()
-            .rounded(px(4.))
-            .cursor_pointer()
-            .text_sm()
-            .line_height(px(20.))
-            .text_color(theme.foreground)
-            .hover(move |style| style.bg(hover))
-            .child("Custom…")
-            .on_click(cx.listener(move |this, _, _, cx| {
+        let custom = crate::menu::item("snooze-custom", "Custom…", theme).on_click(cx.listener(
+            move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.snooze_menu = None;
                 let thread_id = custom_thread.clone();
                 this.session.update(cx, |_, cx| {
                     cx.emit(crate::session::RequestCustomSnooze(vec![thread_id]));
                 });
-            }));
+            },
+        ));
         let separator = has_presets.then(|| div().mx_2().my_1().h(px(1.)).bg(theme.border));
         let rows = presets.into_iter().enumerate().map(|(index, preset)| {
             let thread_id = thread.id.clone();
-            div()
-                .id(("snooze-preset", index))
-                .flex()
-                .items_center()
-                .gap_2()
-                .min_h(px(28.))
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .cursor_pointer()
-                .text_sm()
-                .line_height(px(20.))
-                .text_color(theme.foreground)
-                .hover(move |style| style.bg(hover))
-                .child(preset.label)
+            crate::menu::row(("snooze-preset", index), theme)
+                .child(crate::menu::Name(preset.label.into()))
                 .child(
                     div()
                         .ml_auto()
@@ -1074,10 +1097,8 @@ impl Sidebar {
         // web's collision avoidance opens it from the trigger's left edge instead.
         deferred(
             div().absolute().top(px(24.)).left_0().child(
-                popup(theme)
+                crate::menu::surface(theme)
                     .id("snooze-menu")
-                    .min_w(px(160.))
-                    .p_1()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.snooze_menu = None;
                         cx.notify();

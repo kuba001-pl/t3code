@@ -1340,7 +1340,7 @@ pub(super) fn select(
             .map(|(index, (value, label, detail))| {
                 let selected = value == current;
                 let on_pick = on_pick.clone();
-                div()
+                let row = div()
                     .id(SharedString::from(format!("{id}-option-{index}")))
                     .flex()
                     .flex_col()
@@ -1356,7 +1356,7 @@ pub(super) fn select(
                     .cursor_pointer()
                     .when(selected, |row| row.bg(selected_bg))
                     .hover(move |style| style.bg(hover))
-                    .child(label)
+                    .child(label.clone())
                     .children(detail.map(|detail| {
                         div()
                             .max_w(px(288.))
@@ -1371,8 +1371,8 @@ pub(super) fn select(
                         this.open_menu = None;
                         on_pick(this, value.clone(), window, cx);
                         cx.notify();
-                    }))
-                    .into_any_element()
+                    }));
+                crate::menu::reachable(row, label, hover).into_any_element()
             })
             .collect();
         deferred(
@@ -1382,11 +1382,10 @@ pub(super) fn select(
                 .left(px(-3.))
                 .right(px(-27.))
                 .child(
-                    crate::ui::popup(theme)
+                    crate::menu::surface(theme)
                         .id(SharedString::from(format!("{id}-popup")))
                         .max_h(px(320.))
                         .overflow_y_scroll()
-                        .p_1()
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             this.open_menu = None;
                             cx.notify();
@@ -2458,12 +2457,11 @@ fn model_picker(
             .collect();
         deferred(
             div().absolute().top(px(32.)).left_0().child(
-                crate::ui::popup(theme)
+                crate::menu::surface(theme)
                     .id("sched-model-popup")
                     .min_w(px(224.))
                     .max_h(px(320.))
                     .overflow_y_scroll()
-                    .p_1()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.open_menu = None;
                         cx.notify();

@@ -41,6 +41,11 @@ fn guest(theme: &Theme) -> (Hsla, Hsla) {
     (line, text.into())
 }
 
+/// `--guest`.
+pub fn line(theme: &Theme) -> Hsla {
+    guest(theme).0
+}
+
 /// `--guest-foreground`.
 pub fn ink(theme: &Theme) -> Hsla {
     guest(theme).1

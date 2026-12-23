@@ -261,6 +261,13 @@ fn oklch_to_rgb(color: Oklch) -> Rgb {
     rgb(r, g, b)
 }
 
+/// CSS `oklch(l c h)`.
+pub fn oklch(l: f64, c: f64, h: f64) -> gpui_kit::Hsla {
+    let Rgb { r, g, b } = oklch_to_rgb(Oklch { l, c, h });
+    let [r, g, b] = [r, g, b].map(|channel| (channel / 255.) as f32);
+    gpui_kit::Rgba { r, g, b, a: 1. }.into()
+}
+
 fn trimmed(value: f64, precision: usize) -> String {
     let text = format!("{value:.precision$}");
     let text = text.trim_end_matches('0').trim_end_matches('.');

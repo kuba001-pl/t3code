@@ -26,7 +26,7 @@ pub fn option(value: &Value) -> Option<&str> {
 }
 
 /// `RedactedSensitiveText`: the account scrambled until clicked.
-pub(super) fn redact(account: &str) -> String {
+pub fn redact(account: &str) -> String {
     const ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     account

@@ -652,12 +652,11 @@ fn scope_picker(
         let rows: Vec<_> = rows.collect();
         deferred(
             div().absolute().top(px(32.)).right_0().child(
-                crate::ui::popup(theme)
+                crate::menu::surface(theme)
                     .id(SharedString::from(format!("{id}-popup")))
                     .min_w(px(224.))
                     .max_h(px(320.))
                     .overflow_y_scroll()
-                    .p_1()
                     .on_mouse_down_out(cx.listener(|view, _, _, cx| {
                         view.open_menu = None;
                         cx.notify();

@@ -824,12 +824,11 @@ impl SettingsView {
         let popup = open.then(|| {
             deferred(
                 div().absolute().top(px(32.)).right_0().child(
-                    crate::ui::popup(theme)
+                    crate::menu::surface(theme)
                         .id(SharedString::from(format!("{id}-model-popup")))
                         .min_w(px(224.))
                         .max_h(px(320.))
                         .overflow_y_scroll()
-                        .p_1()
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             this.open_menu = None;
                             cx.notify();

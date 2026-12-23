@@ -11,6 +11,7 @@ use t3_client::t3_protocol::common::{ChatAttachment, RunStatus, ThreadId, TurnIt
 use t3_client::t3_protocol::thread::{Run, TurnItem, TurnItemBody};
 use url::Url;
 
+use super::queue::Delivery;
 use super::{DraftRestored, Outgoing, Selection, Session};
 use crate::attachments::{self, Attachment, Source};
 
@@ -213,6 +214,28 @@ async fn attachments_again(
 }
 
 impl Session {
+    /// The files of a sent message, for the composer.
+    pub fn attachments_again(
+        &self,
+        sent: Vec<ChatAttachment>,
+        context: Option<Value>,
+    ) -> impl Future<Output = Result<Vec<Attachment>, String>> + 'static + use<> {
+        let route = self
+            .client()
+            .cloned()
+            .zip(self.media().map(|(base, _)| base.clone()));
+        let files = route.map(|(client, base)| {
+            crate::bridge::spawn(attachments_again(client, base, sent, context))
+        });
+        async move {
+            let files = match files {
+                Some(files) => files.await,
+                None => None,
+            };
+            files.unwrap_or_else(|| Err("The environment is not connected.".into()))
+        }
+    }
+
     /// The pencil of a sent message.
     pub fn ask_rewind(&mut self, target: Target, cx: &mut Context<Self>) {
         let model = self.thread.read(cx);
@@ -229,7 +252,8 @@ impl Session {
             .find(|provider| provider.instance_id == *instance)
             .is_some_and(|provider| {
                 provider.extra.get("supportsConversationRollback") != Some(&json!(false))
-            });
+            })
+            && !self.grants.deny("orchestration:operate");
         let refusal = if !supported {
             Some(
                 "This provider does not support reverting conversation history. Start a new thread instead."
@@ -345,6 +369,7 @@ impl Session {
             attachments: Vec::new(),
             reply,
             fresh: false,
+            delivery: Delivery::Auto,
         };
         let timeout = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(TIMEOUT).await;

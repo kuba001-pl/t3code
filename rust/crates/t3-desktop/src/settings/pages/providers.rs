@@ -911,7 +911,7 @@ pub fn parse_hex(text: &str) -> Option<Hsla> {
 }
 
 /// Black or white text on an accent (`providerAccentForegroundColor`).
-fn accent_foreground(accent: Hsla) -> Hsla {
+pub fn accent_foreground(accent: Hsla) -> Hsla {
     let rgb = accent.to_rgb();
     let luminance = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
     if luminance > 0.55 {

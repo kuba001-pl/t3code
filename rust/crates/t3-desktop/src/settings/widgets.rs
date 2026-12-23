@@ -148,7 +148,7 @@ pub struct Row {
     pub title_element: Option<AnyElement>,
     pub description: Option<AnyElement>,
     pub status: Option<AnyElement>,
-    pub reset: Option<AnyElement>,
+    pub reset: super::lock::Saved,
     pub control: Option<AnyElement>,
     pub children: Option<AnyElement>,
     pub disabled: bool,
@@ -164,7 +164,7 @@ impl Row {
             title_element: None,
             description: None,
             status: None,
-            reset: None,
+            reset: super::lock::Saved::default(),
             control: None,
             children: None,
             disabled: false,
@@ -198,8 +198,8 @@ impl Row {
         self
     }
 
-    pub fn reset(mut self, element: Option<AnyElement>) -> Self {
-        self.reset = element;
+    pub fn reset(mut self, saved: impl Into<super::lock::Saved>) -> Self {
+        self.reset = saved.into();
         self
     }
 
@@ -224,6 +224,12 @@ impl Row {
         let has_children = self.children.is_some();
         let stacked = self.stacked;
         let muted = theme.muted_foreground;
+        let locked = self.reset.locked;
+        let name = SharedString::from(format!("locked:{}", self.title));
+        let lock = |control: AnyElement| match &locked {
+            Some(reason) => super::lock::inert(name.clone(), reason.clone(), control, theme),
+            None => control,
+        };
         div()
             .group(super::value_source::ROW_GROUP)
             .flex()
@@ -266,7 +272,7 @@ impl Row {
                                                 None => self.title.into_any_element(),
                                             }),
                                     )
-                                    .children(self.reset.map(|reset| {
+                                    .children(self.reset.marks.map(|reset| {
                                         div()
                                             .flex()
                                             .flex_none()
@@ -302,10 +308,10 @@ impl Row {
                             .gap_2()
                             .when(stacked, Styled::w_full)
                             .when(!stacked, Styled::justify_end)
-                            .child(control)
+                            .child(lock(control))
                     })),
             )
-            .children(self.children)
+            .children(self.children.map(lock))
             .into_any_element()
     }
 }
@@ -677,6 +683,20 @@ pub fn kbd(label: impl Into<SharedString>, theme: &Theme) -> Div {
 
 /// A menu row inside a select or dropdown popup (`SelectItem`, `MenuItem`): 32px, text-sm.
 pub fn menu_item(
+    id: impl Into<ElementId>,
+    lead: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    check: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let label = label.into();
+    let row = select_item(id, lead, label.clone(), selected, check, theme);
+    crate::menu::reachable(row, label, theme.accent)
+}
+
+/// A row of a select's list, whose trigger keeps the focus and walks the list itself.
+pub fn select_item(
     id: impl Into<ElementId>,
     lead: Option<AnyElement>,
     label: impl Into<SharedString>,

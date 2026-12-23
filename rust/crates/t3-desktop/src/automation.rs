@@ -455,6 +455,15 @@ fn run(
             })
             .detach();
         }
+        // `pressure <json>`: what the first machine says about its load (`HostPressure`).
+        "pressure" => {
+            let pressure = serde_json::from_str(rest).unwrap_or_default();
+            session.update(cx, |session, cx| {
+                let key = session.machines[0].key;
+                session.machine_mut(key).server_config["hostPressure"] = pressure;
+                cx.notify();
+            });
+        }
         // `toast <plain|success|info|warning|error> <title>[|<description>]`.
         "toast" => {
             let (kind, text) = rest.split_once(' ').unwrap_or((rest, ""));

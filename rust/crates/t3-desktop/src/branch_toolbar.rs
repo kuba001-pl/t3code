@@ -723,7 +723,10 @@ impl BranchToolbar {
             .collect();
         let name = sanitize_new_ref_name(&query);
         let exact = self.refs.refs.iter().any(|entry| entry.name == name);
-        if !self.new_worktree && !query.is_empty() && !exact {
+        let grants = &self.session.read(cx).grants;
+        let denied = grants.deny("source-control:write")
+            || self.thread.is_some() && grants.deny("orchestration:operate");
+        if !self.new_worktree && !query.is_empty() && !exact && !denied {
             items.push(Item::Create(query));
         }
         items
@@ -902,6 +905,7 @@ impl BranchToolbar {
         cx.notify();
         match item {
             Item::Create(raw) => self.create_ref(&raw, cx),
+            Item::Ref(entry) if self.denied(&entry, cx) => {}
             Item::Ref(entry) if self.new_worktree => {
                 self.chosen = Some(entry.name);
                 self.publish(cx);
@@ -943,6 +947,15 @@ impl BranchToolbar {
             threads.get(id).is_some_and(|t| t.active_run_id.is_some())
         });
         running && !self.new_worktree && self.target(entry).worktree != self.worktree_path
+    }
+
+    /// The connection may neither move the thread nor switch the checkout.
+    fn denied(&self, entry: &VcsRef, cx: &App) -> bool {
+        let grants = &self.session.read(cx).grants;
+        self.thread.is_some() && grants.deny("orchestration:operate")
+            || grants.deny("source-control:write")
+                && !self.new_worktree
+                && !self.target(entry).reuses
     }
 
     /// Records the picked branch and worktree on the draft, or on the thread through the server.
@@ -1508,6 +1521,7 @@ impl BranchToolbar {
                 let item = item.clone();
                 let blocked = matches!(&item, Item::Ref(entry) if self.blocked(entry, cx));
                 notice |= blocked;
+                let denied = matches!(&item, Item::Ref(entry) if self.denied(entry, cx));
                 div()
                     .id(("ref", index))
                     .flex()
@@ -1519,7 +1533,7 @@ impl BranchToolbar {
                     .px_2()
                     .rounded(px(4.))
                     .map(|row| {
-                        if blocked {
+                        if blocked || denied {
                             row.opacity(0.64)
                         } else {
                             row.cursor_pointer()

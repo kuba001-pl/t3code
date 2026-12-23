@@ -98,6 +98,22 @@ pub fn inline_button(
         .child(label.into())
 }
 
+/// `InlineButton`.
+pub fn link(id: impl Into<SharedString>, label: &str, muted: bool, theme: &Theme) -> Stateful<Div> {
+    let (ink, hover) = (theme.muted_foreground, theme.foreground);
+    let ring = outline(theme);
+    div()
+        .id(id.into())
+        .flex_none()
+        .cursor_pointer()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if muted { ink } else { hover })
+        .tab_index(0)
+        .hover(move |style| style.underline().text_color(hover))
+        .focus_visible(move |style| style.rounded(px(2.)).shadow(vec![ring]))
+        .child(label.to_owned())
+}
+
 /// `button` with a 16px glyph before its label.
 pub fn icon_button(
     id: impl Into<ElementId>,

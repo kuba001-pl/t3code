@@ -10,7 +10,7 @@ mod gauges;
 pub mod git;
 pub mod git_logic;
 pub mod items;
-mod limits;
+pub mod limits;
 mod lineage;
 pub mod publish;
 pub mod pull_requests;
@@ -81,6 +81,8 @@ pub enum Request {
     /// The scheduled tasks page, with this task's editor open.
     Automations(Option<Value>),
     Usage,
+    /// "Set up" of an agent's limits, which need its sign-in read.
+    UsageAccess(crate::usage::access::Prompt),
     /// Text for the composer (Fix and Resolve).
     Compose(String),
 }

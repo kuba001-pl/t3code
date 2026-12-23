@@ -17,9 +17,8 @@ use gpui_kit::{
 };
 use serde_json::Value;
 use t3_client::store::ThreadDetail;
-use t3_client::t3_protocol::common::ApprovalDecision;
 use t3_client::t3_protocol::shell::ProjectShell;
-use t3_client::t3_protocol::thread::{RuntimeRequestStatus, TurnItem, TurnItemBody};
+use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 
 use crate::assets::MONO_FONT;
 use crate::chat_header::ChatHeader;
@@ -1039,6 +1038,25 @@ fn render_row(
         Some(fold_row(key, label, sent, *expanded, &place, window, cx))
     });
     let work = drawn.and_then(|row| work_log::row::render(&row, &place, window, cx));
+    let now = {
+        let state = model.read(cx);
+        let detail = state.detail.as_ref();
+        detail
+            .filter(|_| ix + 1 == state.rows().len())
+            .map(|detail| {
+                let end = crate::thread_end::End {
+                    detail,
+                    model,
+                    session,
+                    theme: &theme,
+                };
+                (end.now(cx), end.queue(cx))
+            })
+    };
+    let (now, queued) = now.unzip();
+    let now = now
+        .map(|now| now.draw(&theme, window, cx))
+        .unwrap_or_default();
     let model = model.read(cx);
     let (Some(detail), Some(row)) = (&model.detail, model.rows().get(ix)) else {
         return div().into_any_element();
@@ -1142,7 +1160,8 @@ fn render_row(
             }),
         ),
         Row::Approval(item) => (
-            approval_card(&detail.rows[*item].item, detail, session, &theme, cx),
+            crate::approval::Card::of(&detail.rows[*item].item, detail, session)
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             px(16.),
         ),
         Row::Meta(item) => (
@@ -1185,6 +1204,12 @@ fn render_row(
     } else {
         (None, None)
     };
+    let after = After {
+        now,
+        status,
+        waiting,
+        queued: queued.flatten(),
+    };
     let end = if last { px(24. + tail) } else { px(0.) };
     let origin = (ix == 0)
         .then(|| origin_divider(&detail.thread, session, &theme, cx))
@@ -1193,15 +1218,31 @@ fn render_row(
         Some(origin) => content_lane(div().pt_2().child(origin).child(content)),
         None => content_lane(content).when(ix == 0, |lane| lane.pt(px(24.))),
     };
-    if status.is_none() && waiting.is_none() {
-        return lane.pb(bottom + end).into_any_element();
-    }
     div()
         .child(lane.pb(bottom))
-        .children(status)
-        .children(waiting)
+        .child(after.draw())
         .pb(end)
         .into_any_element()
+}
+
+/// `timelineFooter`: what the thread is doing now, its status, a guest's messages waiting for an
+/// answer, then the queued ones.
+#[derive(Default)]
+struct After {
+    now: Vec<AnyElement>,
+    status: Option<gpui_kit::Div>,
+    waiting: Option<AnyElement>,
+    queued: Option<AnyElement>,
+}
+
+impl After {
+    fn draw(self) -> gpui_kit::Div {
+        div()
+            .children(self.now)
+            .children(self.status)
+            .children(self.waiting)
+            .children(self.queued)
+    }
 }
 
 /// `timelineRowIsWorkLog`: rows without space between them.
@@ -2087,145 +2128,4 @@ fn fold_row(
         .child(div().flex_1())
         .children(is_hovered.then(|| work_log::row::timestamp(sent, theme)));
     work_log::row::track(line, hover).into_any_element()
-}
-
-fn approval_title(kind: &str) -> &'static str {
-    match kind {
-        "command" => "Command approval",
-        "file-change" => "File change approval",
-        "file-read" => "File read approval",
-        "mcp-elicitation" => "App access approval",
-        _ => "App permission approval",
-    }
-}
-
-/// `chat/TimelinePendingApprovalRow.tsx`.
-fn approval_card(
-    item: &TurnItem,
-    detail: &ThreadDetail,
-    session: &Entity<Session>,
-    theme: &Theme,
-    cx: &App,
-) -> AnyElement {
-    let TurnItemBody::ApprovalRequest {
-        request_id,
-        request_kind,
-        extra,
-    } = &item.body
-    else {
-        return div().into_any_element();
-    };
-    let pending = detail
-        .runtime_request(request_id)
-        .is_some_and(|request| request.status == RuntimeRequestStatus::Pending);
-    // One click sends one response: the buttons go inert once it is on its way.
-    let responding = session.read(cx).responding.contains(request_id);
-    let subject = extra
-        .get("command")
-        .or_else(|| extra.get("prompt"))
-        .or_else(|| extra.get("reason"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| item.base.title.clone());
-    let mono = matches!(
-        request_kind.as_str(),
-        "command" | "file-change" | "file-read"
-    );
-    let respond = |decision: ApprovalDecision| {
-        let session = session.clone();
-        let id = request_id.clone();
-        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
-            session.update(cx, |session, cx| {
-                session.respond_approval(id.clone(), decision, cx);
-            });
-        }
-    };
-    let outline_hover = theme.accent;
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .my(px(6.))
-        .rounded(RADIUS_XL)
-        .border_1()
-        .border_color(theme.border.opacity(0.6))
-        .bg(theme.card)
-        .p_3()
-        .text_xs()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(icon("shield", px(16.), theme.warning))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .child(approval_title(request_kind)),
-                ),
-        )
-        .children(subject.map(|subject| {
-            div()
-                .rounded(RADIUS)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.background)
-                .px(px(10.))
-                .py_2()
-                .text_color(theme.foreground)
-                .when(mono, |text| text.font_family(MONO_FONT))
-                .child(subject)
-        }))
-        .when(pending, |card| {
-            card.child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        button(
-                            SharedString::from(format!("decline-{request_id}")),
-                            "Decline",
-                            ButtonKind::Outline,
-                            theme,
-                        )
-                        .when_else(
-                            responding,
-                            |button| button.opacity(0.64),
-                            |button| button.on_click(respond(ApprovalDecision::Decline)),
-                        ),
-                    )
-                    .child(
-                        button(
-                            SharedString::from(format!("approve-{request_id}")),
-                            "Approve",
-                            ButtonKind::Primary,
-                            theme,
-                        )
-                        .when_else(
-                            responding,
-                            |button| button.opacity(0.64),
-                            |button| button.on_click(respond(ApprovalDecision::Accept)),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("approval-more-{request_id}")))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(28.))
-                            .rounded(RADIUS)
-                            .border_1()
-                            .border_color(theme.input)
-                            .bg(crate::settings::widgets::outline_bg(theme))
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(outline_hover))
-                            .child(icon("ellipsis", px(16.), theme.muted_foreground)),
-                    ),
-            )
-        })
-        .into_any_element()
 }

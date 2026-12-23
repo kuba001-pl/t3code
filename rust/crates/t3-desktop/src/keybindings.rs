@@ -57,6 +57,7 @@ fn action_name(command: &str) -> Option<&'static str> {
         "chat.newWithoutProject" => "t3::NewScratchThread",
         "appearance.cycle" => "t3::CycleAppearance",
         "usage.open" => "t3::OpenUsage",
+        _ if is_usage(command) => "usage::Show",
         "thread.settle" => "t3::SettleThread",
         "thread.pin" => "t3::PinThread",
         "thread.copyReference" => "t3::CopyReference",
@@ -78,6 +79,11 @@ fn script_id(command: &str) -> Option<&str> {
     command.strip_prefix("script.")?.strip_suffix(".run")
 }
 
+/// A metric or period of the Usage page.
+fn is_usage(command: &str) -> bool {
+    crate::usage::commands().any(|(known, _)| known == command)
+}
+
 fn action(command: &str) -> Option<Box<dyn Action>> {
     Some(match command {
         "sidebar.toggle" => Box::new(ToggleSidebar),
@@ -96,6 +102,7 @@ fn action(command: &str) -> Option<Box<dyn Action>> {
         "chat.newWithoutProject" => Box::new(NewScratchThread),
         "appearance.cycle" => Box::new(CycleAppearance),
         "usage.open" => Box::new(crate::OpenUsage),
+        _ if is_usage(command) => Box::new(crate::usage::Show(command.to_owned())),
         "thread.settle" => Box::new(SettleThread),
         "thread.pin" => Box::new(PinThread),
         "thread.copyReference" => Box::new(crate::CopyReference),
@@ -140,6 +147,17 @@ fn unbind(keys: &str, command: &str, context: Option<&str>, cx: &App) -> Option<
     )
 }
 
+/// What Shift makes of a digit or symbol: on Linux and Windows GPUI reports Ctrl+Shift+1 as
+/// `ctrl-!`. The browser names the unshifted key, whose layout is taken to be the US one.
+fn shifted(key: &str) -> Option<&'static str> {
+    const PAIRS: &str = "1!2@3#4$5%6^7&8*9(0)-_=+[{]}\\|;:'\",<.>/?`~";
+    if key.len() != 1 {
+        return None;
+    }
+    let at = PAIRS.find(key).filter(|at| at % 2 == 0)?;
+    PAIRS.get(at + 1..at + 2)
+}
+
 /// A compiled shortcut (`{key, metaKey, ctrlKey, shiftKey, altKey, modKey}`) as GPUI keystrokes
 /// and as the web's label spec.
 fn keystroke(shortcut: &Value) -> Option<(String, String)> {
@@ -173,11 +191,16 @@ fn keystroke(shortcut: &Value) -> Option<(String, String)> {
         gpui.push("alt");
         spec.push("alt");
     }
+    let shifted = (!mac && flag("shiftKey"))
+        .then(|| shifted(gpui_key))
+        .flatten();
     if flag("shiftKey") {
-        gpui.push("shift");
+        if shifted.is_none() {
+            gpui.push("shift");
+        }
         spec.push("shift");
     }
-    gpui.push(gpui_key);
+    gpui.push(shifted.unwrap_or(gpui_key));
     spec.push(&key);
     Some((gpui.join("-"), spec.join("+")))
 }
@@ -200,6 +223,7 @@ fn when(node: &Value) -> Result<When, ()> {
             Some("terminalFocus") => When::Context("Terminal".to_owned()),
             // Text fields (gpui-kit's inputs and the composer) carry the `Input` context.
             Some("editableFocus") => When::Context("Input".to_owned()),
+            Some("usagePageOpen") => When::Context(crate::usage::CONTEXT.to_owned()),
             // There is no browser panel to focus here.
             Some("previewFocus") => When::Never,
             Some("isMac") if cfg!(target_os = "macos") => When::Always,

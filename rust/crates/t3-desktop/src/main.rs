@@ -3,6 +3,7 @@
 mod activity;
 mod add_project;
 mod add_to_machine;
+mod approval;
 mod assets;
 mod attachment_view;
 mod attachments;
@@ -33,6 +34,7 @@ mod file_icons;
 mod file_link;
 mod files;
 mod find;
+mod force_stop;
 mod frames;
 mod guest_share;
 mod highlight;
@@ -76,6 +78,7 @@ mod theme_editor;
 mod theme_import;
 mod theme_palette;
 mod thread_details;
+mod thread_end;
 mod thread_groups;
 mod thread_list;
 mod thread_menu;
@@ -202,6 +205,7 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
     let pick = |mac_key: &'static str, other: &'static str| if mac { mac_key } else { other };
     let terminal = Some("Terminal");
     let not_terminal = Some("!Terminal");
+    let usage = Some(usage::CONTEXT);
     vec![
         (pick("cmd-b", "ctrl-b"), "sidebar.toggle", None),
         (pick("cmd-alt-b", "ctrl-alt-b"), "rightPanel.toggle", None),
@@ -274,6 +278,13 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
             "thread.undo",
             Some("!Terminal && !Input"),
         ),
+        ("c", "usage.cost", usage),
+        ("t", "usage.tokens", usage),
+        ("l", "usage.limits", usage),
+        (pick("cmd-shift-1", "ctrl-!"), "usage.period.day", usage),
+        (pick("cmd-shift-2", "ctrl-@"), "usage.period.week", usage),
+        (pick("cmd-shift-3", "ctrl-#"), "usage.period.month", usage),
+        (pick("cmd-shift-4", "ctrl-$"), "usage.period.quarter", usage),
     ]
 }
 

@@ -1337,7 +1337,10 @@ impl RightPanel {
             Some(Launch::Device) => self.session.read(cx).surface_thread_id().is_some(),
             Some(Launch::Diff) => true,
             Some(Launch::Files) => self.files.read(cx).workspace(cx).is_some(),
-            Some(Launch::Terminal) => self.terminal.read(cx).available(cx),
+            Some(Launch::Terminal) => {
+                let terminal = self.terminal.read(cx);
+                terminal.available(cx) && !terminal.is_read_only(cx)
+            }
             Some(Launch::PullRequest) => self.thread_pull_request(cx).is_some(),
             Some(Launch::LinkedItems) => has_linked_items(self.session.read(cx)),
             Some(Launch::Subagents) => has_subagents(self.session.read(cx), cx),

@@ -105,6 +105,16 @@ pub fn client(cx: &mut App) -> &ClientSettings {
     cx.global::<ClientSettings>()
 }
 
+/// The same for renderers, once the settings are loaded.
+pub fn client_read(key: &str, cx: &App) -> Value {
+    let settings = cx.try_global::<ClientSettings>();
+    settings
+        .and_then(|settings| settings.values.get(key))
+        .or_else(|| client_default(key))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
 pub fn client_value(key: &str, cx: &mut App) -> Value {
     client(cx).values.get(key).cloned().unwrap_or(Value::Null)
 }

@@ -1,6 +1,7 @@
 //! Settings (`routes/_chat.settings*.tsx`): the `AppRouteModal` over the app, its section
 //! navigation with search (`SettingsSidebarNav`), the breadcrumb header and the pages.
 
+mod lock;
 pub mod pages;
 pub use pages::appearance::{Card as ThemeCard, cards as theme_cards, set_halves, use_theme};
 pub use pages::color_picker::{hex_to_hsv, hsv_to_hex};
@@ -1502,10 +1503,9 @@ impl SettingsView {
                     .collect();
                 gpui_kit::deferred(
                     div().absolute().top(px(32.)).left_0().child(
-                        crate::ui::popup(theme)
+                        crate::menu::surface(theme)
                             .id(SharedString::from(format!("{id}-popup")))
                             .w(px(320.))
-                            .p_1()
                             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                 this.open_menu = None;
                                 cx.notify();

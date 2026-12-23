@@ -297,7 +297,7 @@ impl Subagents {
                     .label(crate::time::now_ms())
                     .map(|elapsed| format!("\u{b7} {elapsed}")),
             );
-        let stop = stop.map(|stop| {
+        let stop = stop.filter(|_| self.may_stop(cx)).map(|stop| {
             let label = match stop {
                 Stop::Workflow { .. } => "Stop entire workflow",
                 _ => "Stop subagent",
@@ -316,6 +316,10 @@ impl Subagents {
             line: line.into_any_element(),
             stop,
         }
+    }
+
+    fn may_stop(&self, cx: &App) -> bool {
+        !self.session.read(cx).grants.deny("orchestration:operate")
     }
 
     fn stop(&mut self, key: String, stop: &Stop, cx: &mut Context<Self>) {
@@ -1069,7 +1073,7 @@ impl Subagents {
 
     fn actions(&self, row: &Row, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut actions = Vec::new();
-        if let Some(stop) = row.stop.clone() {
+        if let Some(stop) = row.stop.clone().filter(|_| self.may_stop(cx)) {
             let key = row.key.clone();
             let busy = self.stopping.is_some();
             let label = if matches!(stop, Stop::Workflow { .. }) {

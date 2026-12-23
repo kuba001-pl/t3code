@@ -479,6 +479,16 @@ impl Workspace {
         cx.subscribe_in(
             &session,
             window,
+            |this, _, _: &crate::thread_end::ShowBackgroundWork, window, cx| {
+                this.show_thread_dialog(window, cx, |session, _, cx| {
+                    crate::thread_end::WorkDialog::new(session, cx)
+                });
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
             |this, _, event: &crate::session::RequestThreadMove, window, cx| {
                 let thread = event.0.clone();
                 this.show_thread_dialog(window, cx, |session, window, cx| {
@@ -952,6 +962,12 @@ impl Workspace {
             }
             Request::Diff => self.right_panel.update(cx, RightPanel::toggle_diff),
             Request::Usage => self.open_usage(window, cx),
+            Request::UsageAccess(prompt) => {
+                let prompt = prompt.clone();
+                self.show_thread_dialog(window, cx, |session, window, cx| {
+                    crate::usage::access::Question::dialog(session, prompt, window, cx)
+                });
+            }
             Request::Script(script) => self.edit_script(script.as_ref(), window, cx),
             Request::RunScript(script) => self
                 .terminal

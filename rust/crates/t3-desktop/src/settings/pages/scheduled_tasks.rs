@@ -621,7 +621,11 @@ fn task_row(
     let title = task["title"].as_str().unwrap_or_default().to_owned();
     let enabled = task["enabled"].as_bool().unwrap_or(false);
     let webhook = task["schedule"]["type"] == "webhook";
-    let busy = view.scratch.contains_key(BUSY);
+    let denied = {
+        let session = view.session.read(cx);
+        session.grants.deny("orchestration:operate")
+    };
+    let busy = denied || view.scratch.contains_key(BUSY);
     let state = if let Some(policy) = task["blockedByPolicy"].as_str() {
         policy.to_owned()
     } else if !enabled {
@@ -684,10 +688,9 @@ fn task_row(
         let delete_title = title.clone();
         deferred(
             div().absolute().top(px(32.)).right_0().child(
-                crate::ui::popup(theme)
+                crate::menu::surface(theme)
                     .id(SharedString::from(format!("scheduled-popup-{id}")))
                     .min_w(px(160.))
-                    .p_1()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.open_menu = None;
                         cx.notify();
@@ -749,14 +752,16 @@ fn task_row(
                 busy,
                 theme,
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                act(
-                    this,
-                    "scheduledTasks.setEnabled",
-                    json!({ "id": switch_id, "enabled": !enabled }),
-                    cx,
-                );
-            })),
+            .when(!denied, |switch| {
+                switch.on_click(cx.listener(move |this, _, _, cx| {
+                    act(
+                        this,
+                        "scheduledTasks.setEnabled",
+                        json!({ "id": switch_id, "enabled": !enabled }),
+                        cx,
+                    );
+                }))
+            }),
         )
         .child(
             div()
@@ -764,9 +769,11 @@ fn task_row(
                 .child(
                     widgets::ghost_button(menu_id.clone(), Some("ellipsis"), None, 28., theme)
                         .when(busy, |button| button.opacity(0.64))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_menu(menu_id.clone(), cx);
-                        })),
+                        .when(!denied, |button| {
+                            button.on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_menu(menu_id.clone(), cx);
+                            }))
+                        }),
                 )
                 .children(popup),
         );

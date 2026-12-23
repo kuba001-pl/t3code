@@ -10,9 +10,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, Div, ElementId, Entity, FocusHandle, InteractiveElement,
-    Interactivity, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement, Pixels, RenderOnce,
-    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, canvas, div,
+    AnyElement, App, Bounds, Context, Div, ElementId, Entity, FocusHandle, Hsla,
+    InteractiveElement, Interactivity, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement,
+    Pixels, RenderOnce, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
+    StyleRefinement, Styled, Window, canvas, div, px,
 };
 
 /// How long typed letters count as one word (`TYPEAHEAD_RESET_MS`).
@@ -32,6 +33,7 @@ struct Keyboard {
     focus: FocusHandle,
     names: Names,
     typed: (String, Option<Instant>),
+    scroll: ScrollHandle,
 }
 
 /// A menu's popup. Made by [`super::surface`].
@@ -118,14 +120,15 @@ impl RenderOnce for Surface {
         let keyboard = window.use_keyed_state(self.id.clone(), cx, |window, cx| {
             Keyboard::new(follows, window, cx)
         });
-        let focus = keyboard.update(cx, |keyboard, _| {
+        let (focus, scroll) = keyboard.update(cx, |keyboard, _| {
             keyboard.names = self.names;
-            keyboard.focus.clone()
+            (keyboard.focus.clone(), keyboard.scroll.clone())
         });
         let close = self.close;
         self.div
             .id(self.id)
             .track_focus(&focus)
+            .track_scroll(&scroll)
             .tab_group()
             .on_key_down(move |event, window, cx| {
                 if pressed(&keyboard, event, close.as_ref(), window, cx) {
@@ -167,6 +170,7 @@ impl Keyboard {
             focus,
             names: Names::default(),
             typed: (String::new(), None),
+            scroll: ScrollHandle::new(),
         }
     }
 }
@@ -257,8 +261,25 @@ fn pressed(
     };
     if let Some(row) = target.and_then(|target| rows.get(target)) {
         window.focus(row, cx);
+        let row = target.filter(|_| names.len() == count);
+        if let Some((row, _)) = row.and_then(|row| names.get(row)) {
+            show(row, &keyboard.read(cx).scroll);
+        }
     }
     true
+}
+
+/// Scrolls a long menu so far that the row is in view.
+fn show(row: &Bounds<Pixels>, scroll: &ScrollHandle) {
+    let (view, edge) = (scroll.bounds(), px(5.));
+    let below = row.bottom() + edge - view.bottom();
+    let above = view.top() + edge - row.top();
+    let by = below.max(px(0.)) - above.max(px(0.));
+    if by != px(0.) && scroll.max_offset().y > px(0.) {
+        let mut offset = scroll.offset();
+        offset.y = (offset.y - by).clamp(-scroll.max_offset().y, px(0.));
+        scroll.set_offset(offset);
+    }
 }
 
 /// The row that starts with what was typed. One letter, also when repeated, goes on to the next.
@@ -296,6 +317,21 @@ impl RenderOnce for Name {
             .size_full(),
         )
     }
+}
+
+/// Lets the menu's keys reach a row drawn elsewhere, which typing finds by `name`.
+pub fn reachable(row: Stateful<Div>, name: impl Into<SharedString>, fill: Hsla) -> Stateful<Div> {
+    let name = name.into();
+    let probe = canvas(
+        move |bounds, _, _| {
+            NAMING.with_borrow(|names| names.borrow_mut().push((bounds, name)));
+        },
+        |_, (), _, _| {},
+    );
+    row.relative()
+        .tab_index(0)
+        .focus(move |style| style.bg(fill))
+        .child(probe.absolute().inset_0())
 }
 
 #[cfg(test)]

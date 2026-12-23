@@ -108,7 +108,6 @@ pub struct PullRequestsView {
     error: Option<String>,
     tasks: Vec<Task<()>>,
     menu: Option<Menu>,
-    menu_focus: FocusHandle,
     over_trigger: bool,
     selected: Option<String>,
     /// The picked pull request's panel, kept while hidden so reopening keeps its place.
@@ -200,7 +199,6 @@ impl PullRequestsView {
             error: None,
             tasks: Vec::new(),
             menu: None,
-            menu_focus: cx.focus_handle(),
             over_trigger: false,
             selected: None,
             detail: None,
@@ -809,9 +807,6 @@ impl PullRequestsView {
     fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = (self.menu != Some(menu)).then_some(menu);
         self.submenus.close();
-        if self.menu.is_some() {
-            window.focus(&self.menu_focus, cx);
-        }
         cx.notify();
     }
 
@@ -845,14 +840,11 @@ impl PullRequestsView {
                 menu::pick_rows("hosts", options, host, false, theme, cx, pick)
             }
         };
-        popup(theme)
+        menu::surface(theme)
             .id("pr-menu")
-            .track_focus(&self.menu_focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.close_menu();
-                    cx.notify();
-                }
+            .on_escape(cx.listener(|this, (), _, cx| {
+                this.close_menu();
+                cx.notify();
             }))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if !this.over_trigger && !this.submenus.pointer_inside() {
@@ -860,8 +852,6 @@ impl PullRequestsView {
                     cx.notify();
                 }
             }))
-            .p_1()
-            .min_w(px(160.))
             .children(rows)
             .into_any_element()
     }

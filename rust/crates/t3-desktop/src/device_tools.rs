@@ -1210,9 +1210,9 @@ impl DevicePanel {
             .child(div().flex_1().min_w_0().truncate().child(label))
             .child(icon("chevron-down", px(14.), theme.icon_muted.opacity(0.8)).flex_none());
         let popup = open.then(|| {
-            let mut list = crate::ui::popup(theme)
+            let mut list = crate::menu::surface(theme)
+                .id("device-tools-choice")
                 .min_w(px(width))
-                .p_1()
                 .flex()
                 .flex_col()
                 .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
@@ -1225,15 +1225,16 @@ impl DevicePanel {
             if choice == Choice::Preset {
                 for (index, (name, latitude, longitude)) in LOCATION_PRESETS.iter().enumerate() {
                     let (latitude, longitude) = (*latitude, *longitude);
+                    let row = menu_item(
+                        ElementId::Name(format!("tools-preset-{index}").into()),
+                        None,
+                        *name,
+                        false,
+                        false,
+                        theme,
+                    );
                     list = list.child(
-                        menu_item(
-                            ElementId::Name(format!("tools-preset-{index}").into()),
-                            None,
-                            *name,
-                            false,
-                            false,
-                            theme,
-                        )
+                        crate::menu::reachable(row, *name, theme.accent)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.tools.choice = None;
                             this.tools.preset = Some((latitude, longitude));
@@ -1249,15 +1250,16 @@ impl DevicePanel {
                     let option: &'static str = option;
                     let pick = pick.clone();
                     let selected = value == Some(option);
+                    let row = menu_item(
+                        ElementId::Name(format!("tools-{choice:?}-{option}").into()),
+                        None,
+                        *label,
+                        selected,
+                        false,
+                        theme,
+                    );
                     list = list.child(
-                        menu_item(
-                            ElementId::Name(format!("tools-{choice:?}-{option}").into()),
-                            None,
-                            *label,
-                            selected,
-                            false,
-                            theme,
-                        )
+                        crate::menu::reachable(row, *label, theme.accent)
                         .when(selected, |row| row.bg(theme.accent))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.tools.choice = None;

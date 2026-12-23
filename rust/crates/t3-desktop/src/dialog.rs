@@ -126,6 +126,8 @@ pub struct Frame {
     pub width: f32,
     /// A 16px glyph before the title.
     pub icon: Option<&'static str>,
+    /// A mark of its own there.
+    pub mark: Option<AnyElement>,
     pub title: SharedString,
     pub description: Option<SharedString>,
     /// Under the description, above the scrolling body.
@@ -211,6 +213,7 @@ impl Frame {
                                         crate::ui::icon(name, px(16.), theme.foreground)
                                     }),
                                 )
+                                .children(self.mark)
                                 .child(self.title),
                         )
                         .children(self.description.map(|description| {

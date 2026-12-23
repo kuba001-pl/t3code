@@ -270,6 +270,26 @@ impl SentAttachments {
         }
     }
 
+    /// The images of a queued message, small.
+    pub fn thumbnails(&self, theme: &Theme) -> Option<gpui_kit::Div> {
+        let corners = Corners::all(6.);
+        (!self.images.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .children((0..self.images.len()).map(|index| {
+                    corners
+                        .apply(div())
+                        .size(px(32.))
+                        .border_1()
+                        .border_color(theme.border.opacity(0.7))
+                        .child(self.cell(index, Corners::all(5.), theme))
+                }))
+        })
+    }
+
     /// `UserFileCards`. `joined`: the bubble follows, so the last card's corner tightens.
     pub fn cards(
         &self,

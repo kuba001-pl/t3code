@@ -10,7 +10,10 @@ pub mod replies;
 pub mod row;
 mod tables;
 
+pub use ansi::Span;
 pub use body::revision;
+pub use panel::selectable;
+pub use row::ring;
 
 use std::collections::HashSet;
 use std::sync::LazyLock;

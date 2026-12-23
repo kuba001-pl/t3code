@@ -1,0 +1,101 @@
+//! `useSettingsControlLock`: why a machine setting cannot be changed from here, and the inert
+//! control that says so (`SettingsInertControl`).
+
+use gpui_kit::{
+    AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
+};
+use serde_json::Value;
+
+use super::{SettingsView, store};
+use crate::theme::Theme;
+use crate::ui::Tipped;
+
+/// What a setting's row shows for its saved value: the marks after its title, and why its control
+/// is locked.
+#[derive(Default)]
+pub struct Saved {
+    pub marks: Option<AnyElement>,
+    pub locked: Option<SharedString>,
+}
+
+impl From<Option<AnyElement>> for Saved {
+    fn from(marks: Option<AnyElement>) -> Self {
+        Self {
+            marks,
+            locked: None,
+        }
+    }
+}
+
+/// `isManagedSettingPath`.
+fn is_managed(policy: &Value, path: &str) -> bool {
+    let inside = |inner: &str, outer: &str| {
+        inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.starts_with('.'))
+    };
+    let locked = policy["lockedSettings"].as_array();
+    locked.is_some_and(|locked| {
+        let mut locked = locked.iter().filter_map(Value::as_str);
+        locked.any(|locked| locked == path || inside(locked, path) || inside(path, locked))
+    })
+}
+
+impl SettingsView {
+    /// Why no machine in scope lets this app change the setting, or `None` when it can.
+    pub fn lock(&self, key: &str, cx: &App) -> Option<SharedString> {
+        if store::is_client_key(key) {
+            return None;
+        }
+        let targets = self.targets(cx);
+        let host = self.host.read(cx);
+        let machines = || targets.iter().map(|target| host.machine(*target));
+        let managed = machines()
+            .map(|machine| &machine.server_config["managedPolicy"])
+            .find(|policy| is_managed(policy, key));
+        if let Some(policy) = managed {
+            let organization = policy["organization"].as_str().unwrap_or_default();
+            return Some(format!("Managed by {organization}.").into());
+        }
+        if targets.is_empty() {
+            return Some(
+                "This connection lacks permission to change settings on the selected environment."
+                    .into(),
+            );
+        }
+        let refusing: Vec<&str> = machines()
+            .filter(|machine| machine.grants.deny("settings:write"))
+            .map(|machine| machine.environment_label())
+            .collect();
+        (!refusing.is_empty()).then(|| {
+            let names = refusing.join(", ");
+            format!("This connection lacks permission to change settings on {names}.").into()
+        })
+    }
+}
+
+/// Dims a control and keeps the pointer off it; hovering or focusing it says why.
+pub fn inert(
+    id: SharedString,
+    reason: SharedString,
+    control: AnyElement,
+    theme: &Theme,
+) -> AnyElement {
+    let ring = theme.ring;
+    div()
+        .relative()
+        .child(div().opacity(0.5).child(control))
+        .child(
+            div()
+                .id(id)
+                .absolute()
+                .inset_0()
+                .occlude()
+                .rounded(px(6.))
+                .tab_index(0)
+                .focus_visible(move |style| style.border_2().border_color(ring))
+                .tip(reason),
+        )
+        .into_any_element()
+}

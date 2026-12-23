@@ -696,27 +696,27 @@ impl HandoffDialog {
                 .as_ref()
                 .is_some_and(|picked| picked.id == project.id);
             let label = format!("{} · {}", project.title, project.folder);
-            menu_item(
+            let row = menu_item(
                 ("handoff-project", index),
                 None,
-                label,
+                label.clone(),
                 selected,
                 false,
                 theme,
-            )
-            .when(selected, |row| row.bg(fade(theme.foreground, 0.08)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.project = Some(project.id.clone());
-                this.project_open = false;
-                cx.notify();
-            }))
+            );
+            crate::menu::reachable(row, label, theme.accent)
+                .when(selected, |row| row.bg(fade(theme.foreground, 0.08)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.project = Some(project.id.clone());
+                    this.project_open = false;
+                    cx.notify();
+                }))
         });
         let popup = self.project_open.then(|| {
             deferred(
                 div().absolute().top(px(32.)).left_0().child(
-                    crate::ui::popup(theme)
+                    crate::menu::surface(theme)
                         .id("handoff-projects")
-                        .p_1()
                         .min_w(px(462.))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             this.project_open = false;
@@ -728,15 +728,19 @@ impl HandoffDialog {
             .with_priority(1)
         });
         Some(
+            // The web's select ends in a hidden input, which the panel spaces from it.
             div()
                 .relative()
+                .mb_4()
                 .child(
-                    select_trigger("handoff-project-trigger", None, label, 462., theme).on_click(
-                        cx.listener(|this, _, _, cx| {
+                    select_trigger("handoff-project-trigger", None, label, 462., theme)
+                        .when(picked.is_none(), |trigger| {
+                            trigger.text_color(theme.muted_foreground)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.project_open = !this.project_open;
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 )
                 .children(popup)
                 .into_any_element(),

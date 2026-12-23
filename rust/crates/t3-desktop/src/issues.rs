@@ -146,6 +146,8 @@ pub struct IssuesView {
     search: Entity<InputState>,
     /// The search the list was read with (`useDebouncedValue(q, 300)`).
     query: String,
+    /// The picked issue's machine lets this app only read it.
+    write_denied: bool,
     debounce: Option<Task<()>>,
     /// `status`: open, closed or all.
     state: &'static str,
@@ -179,7 +181,6 @@ pub struct IssuesView {
     /// The machine and tracker host whose next page is being read.
     loading_more: Option<(ServerKey, String)>,
     menu: Option<Menu>,
-    menu_focus: FocusHandle,
     over_trigger: bool,
     selected: Option<IssueRef>,
     panel_open: bool,
@@ -341,6 +342,7 @@ impl IssuesView {
             alone: false,
             search,
             query: String::new(),
+            write_denied: false,
             debounce: None,
             state: "open",
             who: "all",
@@ -364,7 +366,6 @@ impl IssuesView {
             list_tasks: Vec::new(),
             loading_more: None,
             menu: None,
-            menu_focus: cx.focus_handle(),
             over_trigger: false,
             selected: None,
             panel_open: false,
@@ -784,7 +785,8 @@ impl IssuesView {
 
     /// `issueWriteAccess`, for a viewer holding the write scope.
     fn may(&self, detail: &Value, what: &str) -> bool {
-        detail["writable"] != false
+        !self.write_denied
+            && detail["writable"] != false
             && detail["capabilities"][what] == true
             && (what == "reactions" || detail["viewerPermissions"][what] == true)
     }
@@ -1119,9 +1121,6 @@ impl IssuesView {
     fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = (self.menu != Some(menu)).then_some(menu);
         self.submenus.close();
-        if self.menu.is_some() {
-            window.focus(&self.menu_focus, cx);
-        }
         // The pickers' choices are read when the menu opens, not with every listing.
         if self.menu == Some(Menu::Filters) && self.filter_scopes() != self.candidates.scopes {
             self.read_candidates(cx);
@@ -1995,7 +1994,7 @@ impl IssuesView {
                         let (glyph, ink) = state_glyph(&state, theme);
                         let hover = theme.accent;
                         let pick = name.clone();
-                        div()
+                        let row = div()
                             .id(ElementId::Name(format!("state-{name}").into()))
                             .flex()
                             .items_center()
@@ -2011,20 +2010,17 @@ impl IssuesView {
                                 this.set_state(pick.clone(), cx);
                             }))
                             .child(icon(glyph, px(14.), ink))
-                            .child(name)
-                            .into_any_element()
+                            .child(name.clone());
+                        menu::reachable(row, name, hover).into_any_element()
                     })
                     .collect()
             }
         };
-        popup(theme)
+        menu::surface(theme)
             .id("issues-menu")
-            .track_focus(&self.menu_focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.close_menu();
-                    cx.notify();
-                }
+            .on_escape(cx.listener(|this, (), _, cx| {
+                this.close_menu();
+                cx.notify();
             }))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if !this.over_trigger && !this.submenus.pointer_inside() {
@@ -2032,8 +2028,6 @@ impl IssuesView {
                     cx.notify();
                 }
             }))
-            .p_1()
-            .min_w(px(160.))
             .children(body)
             .into_any_element()
     }
@@ -2534,6 +2528,7 @@ impl IssuesView {
             .unwrap_or_default()
             .to_owned();
         let can_set_state = detail["viewerPermissions"]["setState"].as_bool() == Some(true)
+            && !self.write_denied
             && detail["writable"].as_bool() != Some(false)
             && detail["states"]
                 .as_array()
@@ -2994,6 +2989,7 @@ impl IssuesView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let can_comment = detail["viewerPermissions"]["comment"].as_bool() == Some(true)
+            && !self.write_denied
             && detail["writable"].as_bool() != Some(false);
         if !can_comment {
             return div().into_any_element();
@@ -4012,7 +4008,9 @@ impl IssuesView {
                     this.toggle_candidates(picker, window, cx);
                 }))
         } else {
-            let reason: &'static str = if detail["writable"] == false {
+            let reason: &'static str = if self.write_denied {
+                "Writing to this tracker needs the source-control write scope."
+            } else if detail["writable"] == false {
                 "This issue is outside every project's own scope, so it is read-only here."
             } else if picker == Picker::Labels {
                 "Changing labels needs triage access on this tracker."
@@ -4547,6 +4545,7 @@ pub fn tracker_name(kind: &str) -> String {
 
 impl Render for IssuesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.write_denied = self.machine(cx).grants.deny("source-control:write");
         let theme = theme(cx).clone();
         let now = crate::time::now();
         let panel = self.panel_open && self.selected.is_some();

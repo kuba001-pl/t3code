@@ -546,10 +546,18 @@ impl ThreadDetails {
         if let Some(progress) = self.runner.running.get(folder) {
             return progress_row(progress, theme);
         }
-        let quick = git_logic::quick_action(status, false);
+        let mut quick = git_logic::quick_action(status, false);
+        if self.source_control_denied(cx) {
+            quick.kind = Quick::Hint;
+            quick.hint = Some("This connection cannot change source control.".into());
+        }
         let success = self.runner.success.as_ref().filter(|s| s.folder == folder);
         let success = success.map(|s| (s.title.clone(), s.detail.clone()));
         self.action_row(status, &quick, success, folder, menu, cx)
+    }
+
+    fn source_control_denied(&self, cx: &Context<Self>) -> bool {
+        self.session.read(cx).grants.deny("source-control:write")
     }
 
     /// `quietUntilWork`: a draft, or a thread no turn has run in.
@@ -574,6 +582,7 @@ impl ThreadDetails {
     ) -> AnyElement {
         let folder = folder.to_owned();
         let pending = self.runner.initializing.contains(&folder);
+        let denied = self.source_control_denied(cx);
         rows::row("details-init-git", theme)
             .child(icon("git-branch-plus", px(14.), theme.muted_foreground))
             .child(rows::label(if pending {
@@ -581,8 +590,15 @@ impl ThreadDetails {
             } else {
                 "Initialize Git"
             }))
-            .when(pending, |row| row.opacity(0.64))
-            .on_click(cx.listener(move |this, _, _, cx| this.init_git(folder.clone(), cx)))
+            .when_else(
+                pending || denied,
+                |row| row.opacity(0.64),
+                |row| {
+                    row.on_click(
+                        cx.listener(move |this, _, _, cx| this.init_git(folder.clone(), cx)),
+                    )
+                },
+            )
             .into_any_element()
     }
 
@@ -637,11 +653,17 @@ impl ThreadDetails {
                     })
             }
         };
-        let items = git_logic::menu_items(status, false);
+        let mut items = git_logic::menu_items(status, false);
+        let denied = self.source_control_denied(cx);
+        if denied {
+            for item in &mut items {
+                item.disabled = quick.hint.clone();
+            }
+        }
         let detached = status.is_some_and(|s| s.branch.is_none());
         let behind = status
             .is_some_and(|s| s.branch.is_some() && !s.changes && s.behind > 0 && s.ahead == 0);
-        let publish = status.is_some_and(|s| !s.primary_remote);
+        let publish = !denied && status.is_some_and(|s| !s.primary_remote);
         let usable =
             publish || detached || behind || items.iter().any(|item| item.disabled.is_none());
         let open = self.menu == Some(own_menu) && usable;
