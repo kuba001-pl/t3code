@@ -366,7 +366,7 @@ impl Sidebar {
             .focus_visible(move |style| style.shadow(vec![ring]))
             .tab_index(0)
             .cursor_pointer()
-            .text_xs()
+            .text_sm()
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink)
             .child(icon("triangle-alert", px(14.), ink).flex_none())

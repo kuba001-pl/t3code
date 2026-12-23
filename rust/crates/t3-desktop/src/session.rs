@@ -179,6 +179,9 @@ pub struct Session {
     /// project's own composer.
     told_clones: HashMap<ProjectId, clones::Told>,
     quiet_clones: HashSet<ProjectId>,
+    /// Clones being started, which get no toast yet.
+    held_clones: HashSet<ProjectId>,
+    waiting: Vec<clones::Waiting>,
     copies: HashMap<ProjectId, clones::Copy>,
     /// The sidebar footer's undo notice (`useThreadUndoNotice`).
     pub undo: Option<UndoNotice>,
@@ -367,6 +370,8 @@ impl Session {
             favicon_loading: HashSet::new(),
             told_clones: HashMap::new(),
             quiet_clones: HashSet::new(),
+            held_clones: HashSet::new(),
+            waiting: Vec::new(),
             copies: HashMap::new(),
             observed_prs: HashMap::new(),
             issue_states: HashMap::new(),

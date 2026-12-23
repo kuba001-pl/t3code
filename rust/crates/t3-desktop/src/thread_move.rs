@@ -9,9 +9,10 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, Window, deferred, div, px,
 };
 use serde_json::{Value, json};
-use t3_client::t3_protocol::common::ThreadId;
-use t3_client::t3_protocol::shell::ThreadShell;
+use t3_client::t3_protocol::common::{ProjectId, ThreadId};
+use t3_client::t3_protocol::shell::{ProjectShell, ServerKey, ThreadShell};
 
+use crate::add_to_machine::{AddToMachineDialog, Cloned};
 use crate::composer::radio;
 use crate::dialog::{self, Dismissed};
 use crate::session::Session;
@@ -404,6 +405,8 @@ pub struct HandoffDialog {
     machine: Option<String>,
     project: Option<String>,
     project_open: bool,
+    /// Clones the project onto the chosen machine first.
+    adding: Option<Entity<AddToMachineDialog>>,
     /// Cancel and the primary button.
     stops: [FocusHandle; 2],
 }
@@ -458,6 +461,7 @@ impl HandoffDialog {
             machine: None,
             project: None,
             project_open: false,
+            adding: None,
             stops,
         }
     }
@@ -530,8 +534,46 @@ impl HandoffDialog {
         candidates.into_iter().find(|known| known.id == id)
     }
 
+    /// The thread's project, when the chosen machine needs one and can clone it.
+    fn clonable(&self, cx: &App) -> Option<(ProjectShell, ServerKey)> {
+        let chosen = self.chosen()?;
+        if chosen["projectSelectionRequired"] != true || self.destination(cx).is_some() {
+            return None;
+        }
+        let session = self.session.read(cx);
+        let from = &session.shell.threads.get(&self.thread)?.project_id;
+        let project = session.shell.projects.iter().find(|p| p.id == *from)?;
+        let there = session
+            .machine_by_id(chosen["environmentId"].as_str()?)?
+            .key;
+        let able = crate::add_to_machine::targets(session, project, cx).contains(&there);
+        able.then(|| (project.clone(), there))
+    }
+
+    /// Moves the thread, after its project was cloned there when that is needed.
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((project, there)) = self.clonable(cx) else {
+            return self.start(None, cx);
+        };
+        let session = self.session.clone();
+        let dialog = cx
+            .new(|cx| AddToMachineDialog::new(session, project, Some(there), window, cx).waiting());
+        cx.subscribe_in(&dialog, window, |this, _, _: &Dismissed, window, cx| {
+            this.adding = None;
+            window.focus(&this.stops[1], cx);
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&dialog, |this, _, Cloned(project), cx| {
+            this.start(Some(project.clone()), cx);
+        })
+        .detach();
+        self.adding = Some(dialog);
+        cx.notify();
+    }
+
     /// The move outlasts the dialog: the thread's own notice shows how it goes.
-    fn start(&mut self, cx: &mut Context<Self>) {
+    fn start(&mut self, cloned: Option<ProjectId>, cx: &mut Context<Self>) {
         let Some(chosen) = self.chosen() else {
             return;
         };
@@ -540,10 +582,11 @@ impl HandoffDialog {
             "environmentId": chosen["environmentId"],
         });
         if chosen["projectSelectionRequired"] == true {
-            let Some(project) = self.destination(cx) else {
+            let project = cloned.or_else(|| Some(self.destination(cx)?.id));
+            let Some(project) = project else {
                 return;
             };
-            input["projectId"] = json!(project.id);
+            input["projectId"] = json!(project);
         }
         let failure = format!(
             "Could not move the thread to {}",
@@ -742,11 +785,14 @@ impl Render for HandoffDialog {
             .child(state)
             .children(self.project_picker(&theme, cx));
         let chosen = self.chosen();
-        let label = chosen.map_or("Move thread".to_owned(), |chosen| {
-            format!("Move to {}", chosen["label"].as_str().unwrap_or_default())
-        });
+        let clones = self.clonable(cx).is_some();
+        let label = match chosen {
+            Some(_) if clones => "Add project and move".to_owned(),
+            Some(chosen) => format!("Move to {}", chosen["label"].as_str().unwrap_or_default()),
+            None => "Move thread".to_owned(),
+        };
         let disabled = chosen.is_none_or(|chosen| {
-            chosen["projectSelectionRequired"] == true && self.destination(cx).is_none()
+            chosen["projectSelectionRequired"] == true && !clones && self.destination(cx).is_none()
         });
         let [cancel, submit] = &self.stops;
         let footer = dialog::footer(&theme)
@@ -756,14 +802,14 @@ impl Render for HandoffDialog {
             )
             .child(
                 dialog::submit_button(true, label, disabled, submit, &theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
             );
         let mut stops = vec![cancel.clone()];
         if !disabled {
             stops.push(submit.clone());
         }
         let close = cx.weak_entity();
-        dialog::Frame {
+        let frame = dialog::Frame {
             id: "thread-handoff-dialog",
             width: 512.,
             title: "Continue on another machine".into(),
@@ -773,6 +819,11 @@ impl Render for HandoffDialog {
         }
         .render(body, footer, &theme, move |_, cx| {
             let _ = close.update(cx, |_, cx| cx.emit(Dismissed));
-        })
+        });
+        div()
+            .absolute()
+            .inset_0()
+            .child(frame)
+            .children(self.adding.clone())
     }
 }

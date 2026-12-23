@@ -11,6 +11,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, Task, Window, deferred, div, px,
 };
 use serde_json::{Value, json};
+use t3_client::t3_protocol::common::ProjectId;
 use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 
 use crate::assets::MONO_FONT;
@@ -38,6 +39,7 @@ pub fn targets(session: &Session, project: &ProjectShell, cx: &App) -> Vec<Serve
     let has = project_groups::on_machines(session, project, cx);
     let mut machines: Vec<_> = (session.connected_machines().into_iter())
         .filter(|machine| machine.supports("projectCloneTracking"))
+        .filter(|machine| machine.may("source-control:write"))
         .filter(|machine| !has.iter().any(|(key, _)| *key == machine.key))
         .collect();
     machines
@@ -82,6 +84,8 @@ pub struct AddToMachineDialog {
     /// The remote it was cloned from, without a login.
     remote: String,
     target: Option<ServerKey>,
+    /// Only `target` will do: [`Cloned`] comes once the project is ready there (`onReady`).
+    waits: bool,
     targets_open: bool,
     protocol: Option<Protocol>,
     path: Entity<InputState>,
@@ -105,6 +109,11 @@ pub struct AddToMachineDialog {
 }
 
 impl EventEmitter<Dismissed> for AddToMachineDialog {}
+
+/// The project a waiting dialog cloned.
+pub struct Cloned(pub ProjectId);
+
+impl EventEmitter<Cloned> for AddToMachineDialog {}
 
 impl AddToMachineDialog {
     pub fn new(
@@ -141,6 +150,7 @@ impl AddToMachineDialog {
             project,
             remote,
             target,
+            waits: false,
             targets_open: false,
             path,
             path_typed: false,
@@ -163,8 +173,19 @@ impl AddToMachineDialog {
         this
     }
 
+    pub fn waiting(mut self) -> Self {
+        self.waits = true;
+        self
+    }
+
+    fn targets(&self, cx: &App) -> Vec<ServerKey> {
+        let mut targets = targets(self.session.read(cx), &self.project, cx);
+        targets.retain(|key| !self.waits || self.target == Some(*key));
+        targets
+    }
+
     fn target(&self, cx: &App) -> Option<ServerKey> {
-        let targets = targets(self.session.read(cx), &self.project, cx);
+        let targets = self.targets(cx);
         let picked = self.target.filter(|key| targets.contains(key));
         let session = self.session.read(cx);
         let label = |key: &ServerKey| session.machine(*key).saved.label.to_lowercase();
@@ -270,6 +291,7 @@ impl AddToMachineDialog {
             remote: self.remote_url(),
             destination,
             files: self.picked.keys().cloned().collect(),
+            waits: self.waits,
         };
         let dialog = cx.weak_entity();
         self.session.update(cx, |session, cx| {
@@ -277,7 +299,8 @@ impl AddToMachineDialog {
                 let _ = dialog.update(cx, |this: &mut Self, cx| {
                     this.busy = false;
                     match result {
-                        Ok(()) => cx.emit(Dismissed),
+                        Ok(project) if this.waits => cx.emit(Cloned(project)),
+                        Ok(_) => cx.emit(Dismissed),
                         Err(error) => this.error = Some(error.into()),
                     }
                     cx.notify();
@@ -350,7 +373,7 @@ impl AddToMachineDialog {
                     .child(div().ml(px(-4.)).child(icon("arrow-right", px(14.), muted))),
             )
             .child(files);
-        let targets = targets(session, &self.project, cx);
+        let targets = self.targets(cx);
         let there = match target.map(|key| session.machine(key)) {
             None => Self::place("server", "No machine available".into(), theme).into_any_element(),
             Some(machine) if targets.len() < 2 => {
