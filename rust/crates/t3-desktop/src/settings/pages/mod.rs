@@ -761,6 +761,7 @@ impl SettingsView {
             let rows: Vec<AnyElement> = options
                 .into_iter()
                 .enumerate()
+                .filter(|(_, choice)| !choice.disabled)
                 .map(|(index, choice)| {
                     let selected = &choice.value == current;
                     let on_pick = on_pick.clone();
@@ -820,34 +821,46 @@ impl SettingsView {
                         let highlighted = highlighted == Some(index);
                         widgets::select_row_fill(row, highlighted, selected, theme)
                     });
-                    if choice.disabled {
-                        row.opacity(0.64).into_any_element()
-                    } else {
-                        row.on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                            if *over && this.menu_at.replace(Some(index)) != Some(index) {
-                                cx.notify();
-                            }
-                        }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_menu = None;
-                            on_pick(this, value.clone(), cx);
+                    row.on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        if *over && this.menu_at.replace(Some(index)) != Some(index) {
                             cx.notify();
-                        }))
-                        .into_any_element()
-                    }
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_menu = None;
+                        on_pick(this, value.clone(), cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
                 })
                 .collect();
+            let list = crate::ui::popup(theme)
+                .id(SharedString::from(format!("{id}-popup")))
+                .min_w(px(width))
+                .p_1()
+                .occlude()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.open_menu = None;
+                    cx.notify();
+                }))
+                .children(rows);
+            // Above the trigger where there is no room below it.
+            let trigger = gpui_kit::size(px(width), px(if tall { 32. } else { 28. }));
+            let trigger = gpui_kit::Bounds::new(gpui_kit::Point::default(), trigger);
+            // `align="end"` in a settings row, else `align="start"`.
+            let (anchor, corner) = match tall {
+                true => (gpui_kit::Anchor::TopLeft, gpui_kit::Anchor::BottomLeft),
+                false => (gpui_kit::Anchor::TopRight, gpui_kit::Anchor::BottomRight),
+            };
             deferred(
-                div().absolute().top(px(32.)).right_0().child(
-                    crate::ui::popup(theme)
-                        .id(SharedString::from(format!("{id}-popup")))
-                        .min_w(px(width))
-                        .p_1()
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.open_menu = None;
-                            cx.notify();
-                        }))
-                        .children(rows),
+                div().absolute().inset_0().child(
+                    gpui_kit::anchored()
+                        .position_mode(gpui_kit::AnchoredPositionMode::Local)
+                        .anchor(anchor)
+                        .attach(trigger, corner)
+                        .offset(gpui_kit::point(px(0.), px(4.)))
+                        .snap_to_window_with_margin(px(4.))
+                        .child(list),
                 ),
             )
             .with_priority(1)
