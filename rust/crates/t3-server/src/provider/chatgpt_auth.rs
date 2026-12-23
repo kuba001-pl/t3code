@@ -64,7 +64,7 @@ fn number_or_null<S: Serializer>(value: &Option<f64>, serializer: S) -> Result<S
 /// A saved sign-in (`Record`).
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Credentials {
+pub(crate) struct Credentials {
     pub client_id: String,
     pub access_token: String,
     refresh_token: Option<String>,
@@ -405,7 +405,6 @@ pub(crate) struct ChatGptAuth {
     registration_key: String,
     pub(super) shared: Arc<Shared>,
     environment_id: String,
-    default_return_url: Option<String>,
     /// The profile a sign-in for another server reuses.
     reconnects: Option<Value>,
     cached: Mutex<Cached>,
@@ -413,11 +412,7 @@ pub(crate) struct ChatGptAuth {
 
 impl ChatGptAuth {
     /// The connection of an instance of this server.
-    pub fn of_instance(
-        config: &ServerConfig,
-        instance_id: &str,
-        default_return_url: Option<String>,
-    ) -> std::io::Result<Arc<Self>> {
+    pub fn of_instance(config: &ServerConfig, instance_id: &str) -> std::io::Result<Arc<Self>> {
         let environment_id = crate::environment::load_or_create_environment_id(&config.state_dir)?;
         let dir = config.secrets_dir();
         let key = binding_key("codex-chatgpt", instance_id);
@@ -434,7 +429,6 @@ impl ChatGptAuth {
             registration_key: binding_key("codex-chatgpt-registration", instance_id),
             shared,
             environment_id,
-            default_return_url,
             reconnects: None,
             cached: Mutex::default(),
         }))
@@ -450,7 +444,6 @@ impl ChatGptAuth {
             registration_key: binding_key("codex-chatgpt-registration", &instance_id),
             shared: Shared::new(),
             environment_id: text("environmentId"),
-            default_return_url: Some(text("returnUrl")),
             reconnects: Some(input["profile"].clone()).filter(|profile| !profile.is_null()),
             cached: Mutex::default(),
         };
@@ -885,9 +878,7 @@ impl ChatGptAuth {
         let nonce = random_token(32)?;
         let verifier = random_token(64)?;
         let page_nonce = random_token(24)?;
-        let return_url = [&ctx.return_url, &self.default_return_url]
-            .into_iter()
-            .find_map(|url| return_url(url.as_deref()?));
+        let return_url = ctx.return_url.as_deref().and_then(return_url);
 
         let used = Arc::new(AtomicBool::new(false));
         let (deliver, mut delivered) = mpsc::unbounded_channel::<Received>();
@@ -1451,7 +1442,7 @@ impl ChatGptAuth {
     }
 }
 
-pub(super) struct Import {
+pub(crate) struct Import {
     registration: Registration,
     credentials: Credentials,
 }
@@ -1604,7 +1595,7 @@ fn callback_url(value: &str, redirect_uri: &str, state: &str) -> Option<Url> {
 }
 
 /// `providerAuthReturnUrl`: a T3 Code page to go back to, without anything else in its address.
-fn return_url(value: &str) -> Option<String> {
+pub(super) fn return_url(value: &str) -> Option<String> {
     let mut url = Url::parse(value).ok()?;
     let desktop = matches!(url.scheme(), "t3code" | "t3code-dev") && url.host_str() == Some("app");
     let loopback = matches!(

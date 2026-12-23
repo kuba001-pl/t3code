@@ -122,22 +122,32 @@ pub(crate) fn blocked(instance: &Value) -> Option<String> {
     }
 }
 
-/// `resolveManagedCodexHomeLayout`: every managed instance but the first runs in a home of its
-/// own over the shared one, which this sets up.
-pub(super) fn prepare_managed(
+/// `resolveManagedCodexHomeLayout`: the shared home, and the one over it that every managed
+/// instance but the first runs in.
+pub(super) fn managed(
     state_dir: &Path,
     instance_id: &str,
     entry: &Value,
-) -> Result<PathBuf, String> {
+) -> (PathBuf, Option<PathBuf>) {
     let layout = Layout::of(entry);
     let shadow = layout.effective.filter(|_| layout.shadow).or_else(|| {
         let own = state_dir.join("providers/codex").join(instance_id);
         (instance_id != "codex").then(|| own.join("shadow"))
     });
+    (layout.shared, shadow)
+}
+
+/// Sets up the home of a managed instance.
+pub(super) fn prepare_managed(
+    state_dir: &Path,
+    instance_id: &str,
+    entry: &Value,
+) -> Result<PathBuf, String> {
+    let (shared, shadow) = managed(state_dir, instance_id, entry);
     let Some(shadow) = shadow else {
-        return Ok(layout.shared);
+        return Ok(shared);
     };
-    materialize(&layout.shared, &shadow)?;
+    materialize(&shared, &shadow)?;
     Ok(shadow)
 }
 

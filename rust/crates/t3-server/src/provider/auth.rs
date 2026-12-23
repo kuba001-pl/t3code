@@ -222,8 +222,7 @@ fn lookup(providers: &Providers, instance_id: &str) -> Lookup {
         }
         "codex" => {
             let config = &providers.engine().config;
-            let Ok(auth) = ChatGptAuth::of_instance(config, instance_id, return_page(providers))
-            else {
+            let Ok(auth) = ChatGptAuth::of_instance(config, instance_id) else {
                 return Lookup::NoStorage;
             };
             let binding = ("t3", auth.key.clone());
@@ -545,7 +544,9 @@ pub(crate) async fn handle(
                     stop,
                     text(input, "methodId").map(str::to_owned),
                     text(input, "callbackMode").map(str::to_owned),
-                    text(input, "returnUrl").map(str::to_owned),
+                    text(input, "returnUrl")
+                        .and_then(super::chatgpt_auth::return_url)
+                        .or_else(|| return_page(providers)),
                 ),
                 Controller::Cursor(auth) => auth.start(owner, stop).await,
             }

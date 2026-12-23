@@ -76,7 +76,7 @@ impl ManagedCodex {
     }
 
     fn auth(&self, instance_id: &str) -> Result<Arc<ChatGptAuth>, SetupError> {
-        ChatGptAuth::of_instance(&self.config, instance_id, None)
+        ChatGptAuth::of_instance(&self.config, instance_id)
             .map_err(|_| SetupError::new("access", "Could not read the saved ChatGPT connection."))
     }
 
@@ -157,6 +157,8 @@ impl ManagedCodex {
         mut base: Value,
         cwd: &Path,
     ) -> Option<Value> {
+        let (shared, shadow) = codex_home::managed(&self.config.state_dir, instance_id, entry);
+        base["runtimePaths"] = json!({"homePath": shared, "shadowHomePath": shadow});
         let Ok(executable) = self.installation.resolve().await else {
             base["message"] = json!("Set up Codex to get started.");
             base["auth"] = json!({"status": "unauthenticated"});

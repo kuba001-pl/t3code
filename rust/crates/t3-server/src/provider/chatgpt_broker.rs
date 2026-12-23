@@ -166,7 +166,7 @@ impl Listener {
         let Ok(_job) = self.jobs.clone().try_acquire_owned() else {
             return;
         };
-        let Ok(auth) = ChatGptAuth::of_instance(config, &request.instance_id, None) else {
+        let Ok(auth) = ChatGptAuth::of_instance(config, &request.instance_id) else {
             return;
         };
         // A renewal that started is saved even when nobody waits for it any longer.
