@@ -363,6 +363,7 @@ async fn mode_within_link(state: &SharedState, environment_id: &str, mode: &str)
 
 async fn project_of(state: &SharedState, thread: &Value) -> Option<Value> {
     let id = str_field(thread, "projectId")?.to_owned();
+    crate::workspace::folder_sync::sync(&state.orchestrator.engine, &id);
     state
         .read(move |connection| crate::orchestration::runtime::read_project_row(connection, &id))
         .await

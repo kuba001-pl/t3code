@@ -48,7 +48,6 @@ pub async fn dispatch(
         return Some(denied);
     }
     let manager = manager::get();
-    manager.set_logs_dir(state.config.logs_dir().join("terminals"));
     if tag == "subscribeTerminalMetadata" {
         return Some(Reply::Feed(manager.subscribe_metadata()));
     }

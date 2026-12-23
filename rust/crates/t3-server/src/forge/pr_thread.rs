@@ -1420,6 +1420,16 @@ pub async fn assert_checkout_idle(
     {
         checkout_paths.push(root.clone());
     }
+    // A thread in a task folder records its project folder, beside or above each checkout.
+    let mut thread_paths = checkout_paths.clone();
+    for path in &checkout_paths {
+        if let Ok(Some(folder)) =
+            crate::workspace::task_folders::find(&state.orchestrator.engine, path).await
+        {
+            thread_paths.push(folder.project_path);
+        }
+    }
+    crate::workspace::folder_sync::sync_all(state).await;
     let (projects, threads) = state
         .read(|connection| {
             let projects = crate::orchestration::shell::read_project_shells(connection)?;
@@ -1456,6 +1466,23 @@ pub async fn assert_checkout_idle(
             continue;
         }
         let Some(root) = &root else { continue };
+        if strictly_inside(root, workspace) {
+            // The stored folders follow the disk later: a repository just cloned is only there.
+            let live = project.clone();
+            let folders = tokio::task::spawn_blocking(move || {
+                crate::workspace::projects::project_folders(&live)
+            })
+            .await
+            .unwrap_or_default();
+            if folders
+                .iter()
+                .filter_map(|folder| folder["path"].as_str())
+                .any(matches_checkout)
+            {
+                project_ids.insert(id);
+                continue;
+            }
+        }
         for folder in &paths {
             if !strictly_inside(folder, root) {
                 continue;
@@ -1476,7 +1503,7 @@ pub async fn assert_checkout_idle(
         }
         let busy = match thread["worktreePath"].as_str() {
             None => project_ids.contains(thread["projectId"].as_str().unwrap_or_default()),
-            Some(path) => matches_checkout(path),
+            Some(path) => thread_paths.iter().any(|c| same_path(path, c)),
         };
         let id = thread["id"].as_str().unwrap_or_default().to_owned();
         if busy && !titles.iter().any(|(existing, _)| *existing == id) {

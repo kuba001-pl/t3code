@@ -185,6 +185,7 @@ pub(super) async fn project_row(
     state: &SharedState,
     project_id: &str,
 ) -> Result<Option<Value>, Value> {
+    crate::workspace::folder_sync::sync(&state.orchestrator.engine, project_id);
     let id = project_id.to_owned();
     state
         .read(move |connection| crate::orchestration::runtime::read_project_row(connection, &id))

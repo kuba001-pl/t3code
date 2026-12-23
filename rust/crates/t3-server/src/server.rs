@@ -128,6 +128,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     ));
     orchestrator.start().await?;
     crate::workspace::projects::probe_scratch_root(&config.base_dir).await;
+    crate::terminal::manager::get().set_logs_dir(config.logs_dir().join("terminals"));
     let state = Arc::new(AppState {
         config: config.clone(),
         port,
@@ -164,6 +165,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     tokio::spawn(async move { watched.host.settings.watch_file().await });
     state.host.browser.start(&config.base_dir);
     crate::host::telemetry::start(&state);
+    crate::workspace::folder_sync::sync_all(&state).await;
     crate::dpop::start_marker_sweep(config.secrets_dir());
     crate::host::cleanup::start(&state);
     crate::host::storage::start(&state);
