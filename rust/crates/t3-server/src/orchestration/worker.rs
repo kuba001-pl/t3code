@@ -331,23 +331,34 @@ pub fn reconcile(
              ORDER BY json_extract(payload_json, '$.ordinal')",
             &thread_id,
         )?;
+        // A user's message the provider never accepted goes back to the head of the held queue.
+        let mut unsent = Vec::new();
+        for mut run in std::mem::take(&mut runs) {
+            if rewind_unaccepted(connection, &mut run)? && sent_by_user(connection, &run)? {
+                events.extend(unsent_prompt_events(connection, &run, &now)?);
+                unsent.push(run);
+            } else {
+                runs.push(run);
+            }
+        }
+        let renumber = !unsent.is_empty();
+        unsent.extend(
+            super::commands::queued_runs(connection, &thread_id)
+                .map_err(|refusal| rusqlite::Error::ToSqlConversionFailure(refusal.0.into()))?,
+        );
         // Queued messages wait for the user; an agent's own reports are read from its runtime again.
-        for mut run in super::commands::queued_runs(connection, &thread_id)
-            .map_err(|refusal| rusqlite::Error::ToSqlConversionFailure(refusal.0.into()))?
-        {
-            let message = super::sink::read_payload(
-                connection,
-                "orchestration_v2_projection_messages",
-                "message_id",
-                str_field(&run, "userMessageId").unwrap_or_default(),
-            )?;
-            if message
+        for (index, mut run) in unsent.into_iter().enumerate() {
+            if user_message(connection, &run)?
                 .as_ref()
                 .is_some_and(super::queued_start::is_buffered_notification)
             {
                 runs.push(run);
-            } else if run["queueHeld"] != true {
+            } else if renumber || run["queueHeld"] != true {
+                run["status"] = json!("queued");
                 run["queueHeld"] = json!(true);
+                if renumber {
+                    run["queuePosition"] = json!(index + 1);
+                }
                 let (id, instance) = (run["id"].clone(), run["providerInstanceId"].clone());
                 events.push(
                     Event::new(
@@ -673,6 +684,111 @@ pub fn reconcile(
         }
     }
     Ok(out)
+}
+
+fn user_message(connection: &Connection, run: &Value) -> rusqlite::Result<Option<Value>> {
+    super::sink::read_payload(
+        connection,
+        "orchestration_v2_projection_messages",
+        "message_id",
+        str_field(run, "userMessageId").unwrap_or_default(),
+    )
+}
+
+/// `retryableMessageIds`: nobody reviews a scheduled, agent-sent or delegated prompt in a queue.
+fn sent_by_user(connection: &Connection, run: &Value) -> rusqlite::Result<bool> {
+    Ok(user_message(connection, run)?.is_some_and(|message| {
+        message["createdBy"] == "user"
+            && ["scheduledTaskId", "notification", "delegatedCompletion"]
+                .iter()
+                .all(|key| message[*key].is_null())
+    }))
+}
+
+/// `rewindUnacceptedRuns`: a run is marked running before its provider accepts the prompt, so
+/// only a provider turn of one of its attempts proves the prompt arrived. True for a run that
+/// never started and waits on no request.
+fn rewind_unaccepted(connection: &Connection, run: &mut Value) -> rusqlite::Result<bool> {
+    if !matches!(str_field(run, "status"), Some("starting" | "running")) {
+        return Ok(false);
+    }
+    let run_id = str_field(run, "id").unwrap_or_default().to_owned();
+    let exists = |sql: &str| connection.query_row(sql, [&run_id], |row| row.get::<_, bool>(0));
+    if exists(
+        "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_turns t
+           JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id
+           WHERE a.run_id = ?1)",
+    )? {
+        return Ok(false);
+    }
+    run["status"] = json!("starting");
+    run["startedAt"] = Value::Null;
+    Ok(super::background_note::never_started(run)
+        && !exists(
+            "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests r
+               JOIN orchestration_v2_projection_nodes n ON n.node_id = r.node_id
+               WHERE n.run_id = ?1 AND r.status = 'pending')",
+        )?)
+}
+
+/// The attempt, root node and message of a prompt that waits in the queue again.
+fn unsent_prompt_events(
+    connection: &Connection,
+    run: &Value,
+    now: &str,
+) -> rusqlite::Result<Vec<Event>> {
+    let thread_id = str_field(run, "threadId").unwrap_or_default();
+    let run_id = str_field(run, "id");
+    let instance = str_field(run, "providerInstanceId");
+    let mut events = Vec::new();
+    for (kind, table, id_column, id, node) in [
+        (
+            "run-attempt.updated",
+            "orchestration_v2_projection_run_attempts",
+            "attempt_id",
+            "activeAttemptId",
+            "rootNodeId",
+        ),
+        (
+            "node.updated",
+            "orchestration_v2_projection_nodes",
+            "node_id",
+            "rootNodeId",
+            "id",
+        ),
+    ] {
+        let id = str_field(run, id).unwrap_or_default();
+        if let Some(mut row) = super::sink::read_payload(connection, table, id_column, id)?
+            && row["status"] == "running"
+        {
+            row["status"] = json!("pending");
+            row["startedAt"] = Value::Null;
+            let node = str_field(&row, node).map(str::to_owned);
+            events.push(
+                Event::new(thread_id, kind, now, row)
+                    .run(run_id)
+                    .node(node.as_deref())
+                    .instance(instance),
+            );
+        }
+    }
+    let mut statement = connection.prepare(
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items
+         WHERE run_id = ?1 AND type = 'user_message'",
+    )?;
+    let items = statement.query_map([run_id], |row| row.get::<_, String>(0))?;
+    for item in items {
+        let mut item = parse_payload(&item?)?;
+        if item["messageId"] == run["userMessageId"] {
+            item["inputIntent"] = json!("queued_turn");
+            item["status"] = json!("pending");
+            item["startedAt"] = Value::Null;
+            item["completedAt"] = Value::Null;
+            item["updatedAt"] = json!(now);
+            events.push(Event::new(thread_id, "turn-item.updated", now, item).run(run_id));
+        }
+    }
+    Ok(events)
 }
 
 fn orphaned_subagent_events(
