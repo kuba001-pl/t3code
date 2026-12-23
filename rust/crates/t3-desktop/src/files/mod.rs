@@ -1425,10 +1425,7 @@ fn failure(error: &RpcError) -> Option<&str> {
 }
 
 fn error_message(error: &CallError) -> String {
-    match error {
-        CallError::Failed(error) => error.message().unwrap_or("An error occurred.").to_owned(),
-        other => other.to_string(),
-    }
+    error.to_string()
 }
 
 /// `filePreviewReadErrorMessage`.

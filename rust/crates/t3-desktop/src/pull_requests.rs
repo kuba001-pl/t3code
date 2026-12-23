@@ -19,6 +19,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ProjectId;
+use t3_client::t3_protocol::errors::RpcError;
 use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 
 use gpui_kit::Focusable as _;
@@ -97,8 +98,11 @@ pub struct PullRequestsView {
     answers: [BTreeMap<SourceKey, Value>; 3],
     /// What the last listing asked.
     asked: Vec<Source>,
-    /// Projects whose host the machine could not read, so another with the repository reads it.
-    unreadable: HashSet<ProjectId>,
+    /// Whether each machine can read a host, and the listing that said so (`PullRequestHostRead`).
+    hosts: HashMap<(ServerKey, String), (bool, u64)>,
+    /// Hosts of projects whose remote names another one, such as an SSH alias.
+    project_hosts: HashMap<ProjectId, String>,
+    listing: u64,
     pending: usize,
     /// "<machine>: <why>" of a request that failed.
     error: Option<String>,
@@ -189,7 +193,9 @@ impl PullRequestsView {
             order: "ready",
             answers: Default::default(),
             asked: Vec::new(),
-            unreadable: HashSet::new(),
+            hosts: HashMap::new(),
+            project_hosts: HashMap::new(),
+            listing: 0,
             pending: 0,
             error: None,
             tasks: Vec::new(),
@@ -272,7 +278,7 @@ impl PullRequestsView {
                 continue;
             };
             let owner = owners.entry(repository).or_insert(project);
-            if self.unreadable.contains(&owner.id) && !self.unreadable.contains(&project.id) {
+            if self.unreadable(owner) && !self.unreadable(project) {
                 *owner = project;
             }
         }
@@ -326,7 +332,8 @@ impl PullRequestsView {
 
     /// Reads the hosts again, those a machine could not reach before too.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.unreadable.clear();
+        self.hosts.clear();
+        self.project_hosts.clear();
         self.load(cx);
     }
 
@@ -335,6 +342,7 @@ impl PullRequestsView {
         let sources = self.sources(cx);
         self.tasks.clear();
         self.error = None;
+        self.listing += 1;
         for (index, (involvement, _, _)) in GROUPS.iter().enumerate() {
             if !self.wanted(involvement) {
                 self.answers[index].clear();
@@ -351,10 +359,13 @@ impl PullRequestsView {
                         match result {
                             Ok(answer) => {
                                 this.observe(&answer, cx);
-                                this.note_hosts(&answer);
+                                this.note_hosts(source.server, &answer);
                                 this.answers[index].insert(source.key, answer);
                             }
                             Err(error) => {
+                                if let Some(RpcError::Other(failed)) = error.error.as_deref() {
+                                    this.note_hosts(source.server, &failed["listResult"]);
+                                }
                                 let session = this.session.read(cx);
                                 let label = &session.machine(source.server).saved.label;
                                 this.error = Some(format!("{label}: {}", error.message));
@@ -373,20 +384,28 @@ impl PullRequestsView {
         cx.notify();
     }
 
-    /// `rememberPullRequestHosts`: which projects this machine can read.
-    fn note_hosts(&mut self, answer: &Value) {
+    /// `rememberPullRequestHosts`: which hosts this machine can read. One readable answer in a
+    /// listing is enough.
+    fn note_hosts(&mut self, server: ServerKey, answer: &Value) {
         for provider in answer["providers"].as_array().into_iter().flatten() {
+            let host = provider["host"].as_str().unwrap_or_default().to_lowercase();
             for project in provider["projectIds"].as_array().into_iter().flatten() {
-                let Some(project) = project.as_str() else {
-                    continue;
-                };
-                if provider["configured"] == false {
-                    self.unreadable.insert(project.to_owned());
-                } else {
-                    self.unreadable.remove(project);
+                if let Some(project) = project.as_str() {
+                    self.project_hosts.insert(project.to_owned(), host.clone());
                 }
             }
+            let configured = provider["configured"] == true;
+            let held = self.hosts.entry((server, host)).or_default();
+            let readable = configured || (held.1 == self.listing && held.0);
+            *held = (readable, self.listing);
         }
+    }
+
+    fn unreadable(&self, project: &ProjectShell) -> bool {
+        let named = self.project_hosts.get(&project.id).cloned();
+        let host = named.or_else(|| project_groups::change_request_host(project));
+        host.and_then(|host| self.hosts.get(&(project.server, host)))
+            .is_some_and(|(readable, _)| !readable)
     }
 
     fn observe(&self, answer: &Value, cx: &mut Context<Self>) {
