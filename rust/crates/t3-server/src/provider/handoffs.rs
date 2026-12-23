@@ -155,9 +155,13 @@ impl Providers {
     fn model_context(&self, start: &RunStartContext) -> turn::ModelContext {
         match str_field(&start.provider_thread, "driver") {
             Some("claudeAgent") => turn::ModelContext {
-                window: self
-                    .claude
-                    .model_window(start.instance_id(), &start.run["modelSelection"]),
+                window: self.claude.model_window(
+                    &super::claude_catalog::Scope::of(
+                        &self.status.instance_entry(start.instance_id())["config"],
+                    ),
+                    start.instance_id(),
+                    &start.run["modelSelection"],
+                ),
                 ..Default::default()
             },
             Some("codex") => turn::ModelContext {

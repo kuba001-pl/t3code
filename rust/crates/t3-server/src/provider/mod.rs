@@ -54,6 +54,7 @@ mod claude_modes;
 mod claude_outcome;
 mod claude_output_tail;
 mod claude_roster;
+mod claude_routes;
 mod claude_skills;
 mod claude_subagents;
 mod claude_tasks;

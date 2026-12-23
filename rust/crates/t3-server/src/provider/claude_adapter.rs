@@ -33,6 +33,7 @@ pub struct ClaudeContext {
     pub attempt_id: String,
     pub provider_turn_ordinal: i64,
     pub model: String,
+    pub scope: std::sync::Arc<super::claude_catalog::Scope>,
     /// The catalog window for the selected model and options, ahead of what Claude reports.
     pub selection: Value,
     pub context_window: Option<i64>,
@@ -1199,7 +1200,7 @@ impl ClaudeTurn {
         let mut events = Vec::new();
         // Token usage and model ride on every assistant message, reported before its content.
         if let Some(model) = message["model"].as_str().filter(|m| *m != "<synthetic>") {
-            let slug = super::claude_catalog::reported_slug(model);
+            let slug = self.ctx.scope.reported_slug(model);
             if !self.root_models.contains(&slug) {
                 self.root_models.push(slug.clone());
             }
@@ -2632,11 +2633,10 @@ mod tests {
             attempt_id: "run-attempt:run:x:attempt:1".into(),
             provider_turn_ordinal: 1,
             model: "claude-haiku-5-5".into(),
+            scope: Default::default(),
             selection: Value::Null,
-            context_window: super::super::claude_catalog::context_window(
-                "claude-haiku-5-5",
-                &Value::Null,
-            ),
+            context_window: super::super::claude_catalog::Scope::default()
+                .context_window("claude-haiku-5-5", &Value::Null),
             latest_plans: LatestPlans::default(),
             tasks: super::super::claude_tasks::Tasks::default(),
             auto_compact_window: None,

@@ -286,9 +286,19 @@ impl Providers {
                     PathBuf::from(&request.cwd)
                 };
                 let attachments = config.attachments_dir();
-                run_claude(&entry, &directory, &selection, &request, &attachments)
-                    .await
-                    .map_err(GenError::from)
+                std::fs::create_dir_all(&directory)
+                    .map_err(|_| "Failed to create title directory".to_owned())?;
+                let scope = super::claude_routes::scope(&chosen, &entry, &directory, None).await;
+                run_claude(
+                    &entry,
+                    &scope,
+                    &directory,
+                    &selection,
+                    &request,
+                    &attachments,
+                )
+                .await
+                .map_err(GenError::from)
             }
             "opencode" => {
                 let attachments = config.attachments_dir();
@@ -665,6 +675,7 @@ fn claude_error_result(stdout: &str) -> Option<String> {
 /// in one fixed folder.
 async fn run_claude(
     instance: &Value,
+    scope: &claude_catalog::Scope,
     directory: &Path,
     selection: &Value,
     request: &TextRequest,
@@ -678,19 +689,17 @@ async fn run_claude(
         )
         .expect("a valid built-in pattern")
     });
-    std::fs::create_dir_all(directory)
-        .map_err(|_| "Failed to create title directory".to_owned())?;
     let base = super::claude::launch_base(instance);
     let options = &selection["options"];
     let picked = str_field(selection, "model").unwrap_or_default();
-    let listed = claude_catalog::model_slug(picked);
-    let model = claude_catalog::api_model(listed.as_deref().unwrap_or(picked), options);
-    let effort = claude_catalog::effort(picked, options);
+    let listed = scope.model_slug(picked);
+    let model = scope.api_model(listed.as_deref().unwrap_or(picked), options);
+    let effort = scope.effort(picked, options);
     let own_settings = base.launch_args.settings(Path::new(&request.cwd))?;
     let mut settings = own_settings.unwrap_or_default();
     settings.insert("disableAllHooks".into(), json!(true));
     if listed.is_some() {
-        let picks = claude_catalog::selection_settings(picked, options);
+        let picks = scope.selection_settings(picked, options);
         settings.extend(
             picks
                 .into_iter()

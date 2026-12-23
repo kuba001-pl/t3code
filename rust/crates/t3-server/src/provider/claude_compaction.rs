@@ -621,14 +621,15 @@ async fn compact_copy(
     let copy_id = forked.session_id;
     *lock(made) = Some(copy_id.clone());
     let launch = &session.copy;
+    let scope = session.scope();
     let (model, options) = (
         source.selection["model"].as_str().unwrap_or_default(),
         &source.selection["options"],
     );
     let args = copy_args(
         &launch.args,
-        &super::claude_catalog::api_model(model, options),
-        super::claude_catalog::effort(model, options).as_deref(),
+        &scope.api_model(model, options),
+        scope.effort(model, options).as_deref(),
         &copy_id,
     );
     let (client, inbound) =

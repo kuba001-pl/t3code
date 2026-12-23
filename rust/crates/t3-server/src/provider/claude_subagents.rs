@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::claude_adapter::{ClaudeTurn, DRIVER, Tool};
+use super::claude_catalog::Scope;
 use crate::orchestration::sink::Event;
 use crate::orchestration::{ids, str_field};
 use crate::time::now_iso;
@@ -141,15 +142,15 @@ pub(crate) fn native_ref(native_id: &str) -> Value {
 }
 
 /// `resolveClaudeModelSlug`: a catalog slug, or the model an alias names.
-pub fn canonical_model(model: &str) -> String {
-    super::claude_catalog::model_slug(model).unwrap_or_else(|| model.to_owned())
+fn canonical_model(scope: &Scope, model: &str) -> String {
+    scope.model_slug(model).unwrap_or_else(|| model.to_owned())
 }
 
 /// `claudeSubagentModelSelection`: effort only when the model offers that level.
-fn model_selection(instance_id: &str, model: &str, effort: Option<&str>) -> Value {
+fn model_selection(scope: &Scope, instance_id: &str, model: &str, effort: Option<&str>) -> Value {
     let mut selection = json!({"instanceId": instance_id, "model": model});
     if let Some(effort) = effort
-        && super::claude_catalog::offers_option(model, "effort", effort)
+        && scope.offers_option(model, "effort", effort)
     {
         selection["options"] = json!([{"id": "effort", "value": effort}]);
     }
@@ -641,7 +642,7 @@ impl ClaudeTurn {
         let requested = str_input(input, "model");
         let model = match requested.as_deref() {
             Some("inherit") => owner.is_none().then(|| self.ctx.model.clone()),
-            Some(requested) => Some(canonical_model(requested)),
+            Some(requested) => Some(canonical_model(&self.ctx.scope, requested)),
             None => None,
         };
         let launch = PendingLaunch {
@@ -918,7 +919,7 @@ impl ClaudeTurn {
             .flat_map(|(model, task_id, status)| {
                 self.update_subagent(Update {
                     task_id,
-                    model: Some(canonical_model(&model)),
+                    model: Some(canonical_model(&self.ctx.scope, &model)),
                     status,
                     ..Update::default()
                 })
@@ -931,7 +932,7 @@ impl ClaudeTurn {
         let Some(model) = model
             .map(str::trim)
             .filter(|model| !model.is_empty() && *model != "<synthetic>")
-            .map(canonical_model)
+            .map(|model| canonical_model(&self.ctx.scope, model))
         else {
             return Vec::new();
         };
@@ -1414,8 +1415,12 @@ impl ClaudeTurn {
                 .as_str()
                 .filter(|m| !m.is_empty())
                 .unwrap_or(&self.ctx.model);
-            task["modelSelection"] =
-                model_selection(&self.ctx.instance_id, model, effort.as_deref());
+            task["modelSelection"] = model_selection(
+                &self.ctx.scope,
+                &self.ctx.instance_id,
+                model,
+                effort.as_deref(),
+            );
         }
         if let Some(progress) = &input.progress {
             task["progress"] = json!(progress);

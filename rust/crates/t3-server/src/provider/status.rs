@@ -1147,6 +1147,7 @@ async fn probe_instance(placeholder: Value, instance: &Value, server: &ServerCon
         .unwrap_or_default()
         .to_owned();
     let mut snapshot = placeholder;
+    let _checked = (driver == "claudeAgent").then(|| super::claude_routes::Check::of(&instance_id));
     if snapshot["enabled"] != true {
         return snapshot;
     }
@@ -1158,7 +1159,7 @@ async fn probe_instance(placeholder: Value, instance: &Value, server: &ServerCon
     let probed = tokio::time::timeout(limit, async {
         match driver.as_str() {
             "codex" => status_codex::probe(instance, cwd).await,
-            "claudeAgent" => probe_claude(instance, cwd).await,
+            "claudeAgent" => probe_claude(&instance_id, instance, cwd).await,
             "acpRegistry" => super::status_acp::probe(&instance_id, instance, server).await,
             "fx" => super::status_flavors::probe_fx(instance, cwd).await,
             "kiro" => super::status_flavors::probe_kiro(instance, cwd).await,
@@ -1570,7 +1571,7 @@ pub(super) async fn scan_claude(instance: Value, cwd: &Path) -> Option<Found> {
     })
 }
 
-async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
+async fn probe_claude(instance_id: &str, instance: &Value, cwd: &Path) -> Value {
     let launch = claude::launch_base(instance);
     let version = match run_version(&launch.binary, cwd, &launch.env).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1632,6 +1633,7 @@ async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
         return Value::Object(fields);
     };
     let reported = initialize["models"].as_array().cloned().unwrap_or_default();
+    super::claude_routes::record(instance_id, instance, cwd, &reported);
     let (models, reports_gateway) = claude_catalog::installed_models(
         version.as_deref(),
         &instance["config"],

@@ -244,7 +244,8 @@ impl MuseTurn {
             .collect();
         for (owner, item) in open {
             let mut settled = self.on_owner(&owner, |turn| turn.publish_item(&item, Some(status)));
-            if self.ended || owner != self.native_id {
+            // A workflow's agents end with it, before the run notices.
+            if item["kind"] == "subagent" && (self.ended || owner != self.native_id) {
                 self.stop_recording(&mut settled);
             }
             events.extend(settled);

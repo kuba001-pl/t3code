@@ -270,7 +270,7 @@ pub(crate) fn with_custom_models(models: Vec<Value>, config: &Value) -> Vec<Valu
 pub(crate) struct CustomModel {
     pub slug: String,
     name: String,
-    capabilities: Option<Value>,
+    pub(super) capabilities: Option<Value>,
 }
 
 pub(crate) fn custom_model_entries(config: &Value) -> Vec<CustomModel> {

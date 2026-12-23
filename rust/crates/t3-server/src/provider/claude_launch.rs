@@ -298,7 +298,7 @@ fn truthy(value: Option<&str>) -> bool {
 
 /// `claudeLocalSettingsDirectory`: Claude Code keeps `settings.local.json` at the main checkout's
 /// root, or in `cwd` outside a repository or when that root is the home directory.
-fn local_settings_directory(cwd: &Path) -> PathBuf {
+pub(super) fn local_settings_directory(cwd: &Path) -> PathBuf {
     let Some(checkout) = cwd.ancestors().find(|dir| dir.join(".git").exists()) else {
         return cwd.to_owned();
     };

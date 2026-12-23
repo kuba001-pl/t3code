@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use super::claude_adapter::{self, ClaudeContext, ClaudeTurn, Pending};
+use super::claude_catalog::Scope;
 use super::claude_launch::{self, LaunchArgs};
 use super::claude_tasks;
 use super::claude_tools;
@@ -253,6 +254,7 @@ fn append_system_prompt(t3_mcp: bool, browser: bool, device: bool, agent_feedbac
 /// What starting this session reads from the launch arguments and Claude's settings files.
 struct LaunchPlan<'a> {
     base: &'a Launch,
+    scope: &'a Scope,
     settings: Option<Map<String, Value>>,
     /// The launch arguments' own system prompt text.
     system_prompt: Vec<String>,
@@ -261,11 +263,12 @@ struct LaunchPlan<'a> {
 }
 
 impl<'a> LaunchPlan<'a> {
-    fn read(base: &'a Launch, start: &RunStartContext) -> Result<Self, String> {
+    fn read(base: &'a Launch, scope: &'a Scope, start: &RunStartContext) -> Result<Self, String> {
         let cwd = Path::new(&start.cwd);
         let settings = base.launch_args.settings(cwd)?;
         Ok(Self {
             base,
+            scope,
             system_prompt: base.launch_args.system_prompt(cwd)?,
             mode: policy_mode(start, base),
             forces_tool_search: claude_launch::Snapshot::read(
@@ -349,34 +352,41 @@ fn t3_mcp_servers(session: Option<&McpProviderSessionConfig>) -> Option<Value> {
     Some(Value::Object(servers))
 }
 
-fn flag_settings(selection: &Value) -> Value {
-    super::claude_catalog::flag_settings(
-        selection["model"].as_str().unwrap_or_default(),
-        &selection["options"],
+/// What a process runs a selection as: the model's id and its flag settings.
+fn compiled(scope: &Scope, selection: &Value) -> (String, Value) {
+    let model = selection["model"].as_str().unwrap_or_default();
+    let options = &selection["options"];
+    (
+        scope.api_model(model, options),
+        scope.flag_settings(model, options),
     )
+}
+
+fn pinned_alias(scope: &Scope, selection: &Value) -> Option<String> {
+    let model = selection["model"].as_str().unwrap_or_default();
+    scope.pinned_alias(model, &selection["options"])
 }
 
 impl ClaudeSession {
     /// Whether this process can run the turn: its permission mode, folders and thinking are fixed
     /// at launch (`queryPolicyKey`, `canApplyClaudeSelectionLive`).
-    async fn runs(&self, start: &RunStartContext, mode: &str) -> bool {
+    async fn runs(&self, start: &RunStartContext, mode: &str, scope: &Scope) -> bool {
         if self.requested_mode != mode || self.cwd != start.cwd {
             return false;
         }
-        self.switches_to(&start.run["modelSelection"]).await
+        self.switches_to(scope, &start.run["modelSelection"]).await
     }
 
     /// `canApplyClaudeSelectionLive`, and a model Claude may only change in the mode it opened in.
-    async fn switches_to(&self, selection: &Value) -> bool {
+    async fn switches_to(&self, scope: &Scope, selection: &Value) -> bool {
         let model = selection["model"].as_str().unwrap_or_default();
-        let wanted = super::claude_catalog::api_model(model, &selection["options"]);
-        let settings = super::claude_catalog::selection_settings(model, &selection["options"]);
+        let (wanted, flags) = compiled(scope, selection);
+        let settings = scope.selection_settings(model, &selection["options"]);
         let live = self.selection.lock().await;
         let opened = lock(&self.opened_mode).clone();
         self.thinking == settings.get("alwaysThinkingEnabled").cloned()
-            && self.pinned_alias == pinned_alias(selection)
-            && (live.1.get("effortLevel").is_none()
-                || !flag_settings(selection)["effortLevel"].is_null())
+            && self.pinned_alias == pinned_alias(scope, selection)
+            && (live.1.get("effortLevel").is_none() || !flags["effortLevel"].is_null())
             && (live.0 == wanted || opened.is_none_or(|opened| opened == self.requested_mode))
     }
 
@@ -407,12 +417,8 @@ impl ClaudeSession {
 
     /// `applySelectionLive`: a changed selection switches the model if its id changed, then
     /// sends its flag settings.
-    async fn apply_selection(&self, selection: &Value) -> Result<(), ProviderError> {
-        let model = selection["model"].as_str().unwrap_or_default();
-        let wanted = (
-            super::claude_catalog::api_model(model, &selection["options"]),
-            flag_settings(selection),
-        );
+    async fn apply_selection(&self, scope: &Scope, selection: &Value) -> Result<(), ProviderError> {
+        let wanted = compiled(scope, selection);
         let mut live = self.selection.lock().await;
         if *live == wanted {
             return Ok(());
@@ -435,20 +441,6 @@ impl ClaudeSession {
     }
 }
 
-/// The id Claude Code is given for the selected model (`compileClaudeModelSelection().apiModelId`).
-fn api_model(start: &RunStartContext) -> String {
-    super::claude_catalog::api_model(start.model(), &start.run["modelSelection"]["options"])
-}
-
-/// `pinnedAlias`: a custom model named like one of Claude Code's aliases.
-fn pinned_alias(selection: &Value) -> Option<String> {
-    let model = selection["model"].as_str().unwrap_or_default();
-    let api_model = super::claude_catalog::api_model(model, &selection["options"]);
-    (matches!(api_model.as_str(), "opus" | "sonnet" | "haiku" | "fable")
-        && super::claude_subagents::canonical_model(model) == api_model)
-        .then_some(api_model)
-}
-
 /// The SDK's argv for this session (`ProcessTransport`'s flag order).
 fn session_args(
     start: &RunStartContext,
@@ -461,7 +453,7 @@ fn session_args(
 ) -> Vec<String> {
     let launch = &plan.base.launch_args;
     let options = &start.run["modelSelection"]["options"];
-    let selection = super::claude_catalog::selection_settings(start.model(), options);
+    let selection = plan.scope.selection_settings(start.model(), options);
     let summaries =
         selection.get("alwaysThinkingEnabled") != Some(&json!(false)) && !launch.omits_thinking();
     let mut args = stream_json_args();
@@ -469,10 +461,13 @@ fn session_args(
         args.push("--thinking=adaptive".into());
         args.push("--thinking-display=summarized".into());
     }
-    if let Some(effort) = super::claude_catalog::effort(start.model(), options) {
+    if let Some(effort) = plan.scope.effort(start.model(), options) {
         args.push(format!("--effort={effort}"));
     }
-    args.push(format!("--model={}", api_model(start)));
+    args.push(format!(
+        "--model={}",
+        plan.scope.api_model(start.model(), options)
+    ));
     args.push("--permission-prompt-tool=stdio".into());
     if resume {
         args.push(format!("--resume={native_id}"));
@@ -526,7 +521,7 @@ fn session_args(
     settings.extend(selection);
     let mut env = Map::new();
     // Claude Code would expand a custom model named like one of its aliases to its own model.
-    if let Some(model) = pinned_alias(&start.run["modelSelection"]) {
+    if let Some(model) = pinned_alias(plan.scope, &start.run["modelSelection"]) {
         let name = format!("ANTHROPIC_DEFAULT_{}_MODEL", model.to_uppercase());
         env.insert(name, json!(model));
     }
@@ -644,6 +639,7 @@ pub struct ClaudeSession {
     mode: Mutex<Option<String>>,
     /// The title the native session last took (`appliedSessionTitles`); `claude --resume` shows it.
     applied_title: Mutex<Option<String>>,
+    scope: Mutex<Arc<Scope>>,
     pub(super) copy: super::claude_compaction::CopyLaunch,
     pub(super) compaction_point: super::claude_compaction::Point,
     /// The message the last turn ended on, while it is the newest and completed
@@ -652,11 +648,14 @@ pub struct ClaudeSession {
 }
 
 impl ClaudeSession {
+    /// The catalogue its last turn used.
+    pub(super) fn scope(&self) -> Arc<Scope> {
+        lock(&self.scope).clone()
+    }
+
     /// The live process runs this model selection as it is.
     pub(super) async fn runs_selection(&self, selection: &Value) -> bool {
-        let model = selection["model"].as_str().unwrap_or_default();
-        let wanted = super::claude_catalog::api_model(model, &selection["options"]);
-        *self.selection.lock().await == (wanted, flag_settings(selection))
+        *self.selection.lock().await == compiled(&self.scope(), selection)
     }
 
     /// Closing the process now would drop what it still owes the agent, such as an idle task
@@ -947,23 +946,30 @@ pub struct Sessions {
 impl Sessions {
     /// `claudeContextWindow`: the catalogue's, else what Claude Code reported for the model. It
     /// may report a `[1m]` id without that suffix.
-    pub(super) fn model_window(&self, instance_id: &str, selection: &Value) -> Option<i64> {
+    pub(super) fn model_window(
+        &self,
+        scope: &Scope,
+        instance_id: &str,
+        selection: &Value,
+    ) -> Option<i64> {
         let model = selection["model"].as_str().unwrap_or_default();
-        super::claude_catalog::context_window(model, &selection["options"]).or_else(|| {
-            let id = super::claude_catalog::api_model(model, &selection["options"]);
-            let windows = lock(&self.windows);
-            let of = |id: &str| {
-                windows
-                    .get(&(instance_id.to_owned(), id.to_owned()))
-                    .copied()
-            };
-            let short = id.len().checked_sub("[1m]".len());
-            let short = short.filter(|at| {
-                id.get(*at..)
-                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case("[1m]"))
-            });
-            of(&id).or_else(|| of(&id[..short?]))
-        })
+        scope
+            .context_window(model, &selection["options"])
+            .or_else(|| {
+                let id = scope.own_model(model, &selection["options"]);
+                let windows = lock(&self.windows);
+                let of = |id: &str| {
+                    windows
+                        .get(&(instance_id.to_owned(), id.to_owned()))
+                        .copied()
+                };
+                let short = id.len().checked_sub("[1m]".len());
+                let short = short.filter(|at| {
+                    id.get(*at..)
+                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("[1m]"))
+                });
+                of(&id).or_else(|| of(&id[..short?]))
+            })
     }
 
     /// `awaitBackgroundTasks` on a live session; `None` when this adapter has no such session.
@@ -1131,14 +1137,15 @@ impl Sessions {
                 thread["nativeMetadata"][DELIVERED_NOTES].clone(),
             )
         };
+        let scope = session.scope();
         // A selection sent with the steer applies when the running process can switch to it.
         let live_selection = match &message.model_selection {
-            Some(selection) if session.switches_to(selection).await => Some(selection),
+            Some(selection) if session.switches_to(&scope, selection).await => Some(selection),
             _ => None,
         };
         let user_content = match super::claude_attachments::user_content(
             &providers.engine().config.attachments_dir(),
-            &super::claude_catalog::prompt_text(
+            &scope.prompt_text(
                 live_selection.unwrap_or(&active.model_selection),
                 &message.text,
             ),
@@ -1196,7 +1203,7 @@ impl Sessions {
             eprintln!("claude steer budget: {error}");
         }
         if let Some(selection) = live_selection
-            && let Err(error) = session.apply_selection(selection).await
+            && let Err(error) = session.apply_selection(&scope, selection).await
         {
             lock(&active.steers).retain(|steer| steer.uuid != uuid);
             return Some(Err(error.to_string()));
@@ -1400,12 +1407,13 @@ async fn open_session(
     resume: bool,
     reported: Option<&'static str>,
     applied_title: Option<String>,
+    scope: &Arc<Scope>,
 ) -> Result<Arc<ClaudeSession>, ProviderError> {
     let base = launch_base(&instance_entry(
         &providers.engine().config,
         start.instance_id(),
     ));
-    let plan = LaunchPlan::read(&base, start).map_err(ProviderError::Known)?;
+    let plan = LaunchPlan::read(&base, scope, start).map_err(ProviderError::Known)?;
     let open_phase = if resume { "resume" } else { "launch" };
     let write = |phase| {
         providers.engine().write(
@@ -1588,17 +1596,13 @@ async fn open_session(
         thread_id: start.thread_id.clone(),
         native_id: Mutex::new(native_id),
         left_native_ids: Mutex::default(),
-        selection: tokio::sync::Mutex::new((
-            api_model(start),
-            flag_settings(&start.run["modelSelection"]),
-        )),
-        thinking: super::claude_catalog::selection_settings(
-            start.model(),
-            &start.run["modelSelection"]["options"],
-        )
-        .get("alwaysThinkingEnabled")
-        .cloned(),
-        pinned_alias: pinned_alias(&start.run["modelSelection"]),
+        selection: tokio::sync::Mutex::new(compiled(scope, &start.run["modelSelection"])),
+        thinking: scope
+            .selection_settings(start.model(), &start.run["modelSelection"]["options"])
+            .get("alwaysThinkingEnabled")
+            .cloned(),
+        pinned_alias: pinned_alias(scope, &start.run["modelSelection"]),
+        scope: Mutex::new(scope.clone()),
         payload,
         inbound: tokio::sync::Mutex::new(inbound),
         active: Mutex::new(None),
@@ -1829,9 +1833,19 @@ pub(crate) async fn start_turn(
         !start.recover && !reset && head.is_none() && !session.process_gone.load(Ordering::Relaxed)
     });
     let mut blocked = false;
+    let scope = {
+        let instance = instance_entry(&providers.engine().config, &instance_id);
+        let cwd = Path::new(&start.cwd);
+        let launch = launch_base(&instance).launch_args.settings(cwd);
+        let launch = launch.ok().flatten();
+        super::claude_routes::scope(&instance_id, &instance, cwd, launch.as_ref()).await
+    };
     if let Some(session) = live.clone().filter(|_| !start.provider_continuation) {
         let base = launch_base(&instance_entry(&providers.engine().config, &instance_id));
-        if !session.runs(&start, policy_mode(&start, &base)).await {
+        if !session
+            .runs(&start, policy_mode(&start, &base), &scope)
+            .await
+        {
             live = None;
             blocked = session.runs_background_work();
         }
@@ -1888,10 +1902,7 @@ pub(crate) async fn start_turn(
     let handoffs = providers
         .prepare_handoffs(&start, &native_id, true, false)
         .await?;
-    let prompt = super::claude_catalog::prompt_text(
-        &start.run["modelSelection"],
-        &handoffs.prompt(&start.text),
-    );
+    let prompt = scope.prompt_text(&start.run["modelSelection"], &handoffs.prompt(&start.text));
     // The prompt's encoded size (and any images or PDFs) counts against Claude's attachment budget.
     let used = &start.provider_thread["nativeMetadata"]["claudeAttachmentBudget"];
     let (used_bytes, used_pages) = (
@@ -1991,6 +2002,7 @@ pub(crate) async fn start_turn(
                     resume,
                     reported,
                     applied_title,
+                    &scope,
                 )
                 .await
             };
@@ -2028,8 +2040,9 @@ pub(crate) async fn start_turn(
     };
     let generation = session.turns.fetch_add(1, Ordering::Relaxed) + 1;
     session.compaction_point.stale.store(true, Ordering::SeqCst);
+    *lock(&session.scope) = scope.clone();
     session
-        .apply_selection(&start.run["modelSelection"])
+        .apply_selection(&scope, &start.run["modelSelection"])
         .await
         .map_err(|error| failed(error.to_string()))?;
     session.restore_mode().await?;
@@ -2062,10 +2075,13 @@ pub(crate) async fn start_turn(
             .to_owned(),
         provider_turn_ordinal: start.provider_turn_ordinal,
         model: start.model().to_owned(),
+        scope: scope.clone(),
         selection: start.run["modelSelection"].clone(),
-        context_window: providers
-            .claude
-            .model_window(&instance_id, &start.run["modelSelection"]),
+        context_window: providers.claude.model_window(
+            &scope,
+            &instance_id,
+            &start.run["modelSelection"],
+        ),
         latest_plans: providers.claude.latest_plans.clone(),
         auto_compact_window: {
             // An unreadable `--settings` only matters to the next process.
@@ -2075,7 +2091,10 @@ pub(crate) async fn start_turn(
                 .ok()
                 .flatten();
             claude_launch::Snapshot::read(&base.env, &start.cwd, settings.as_ref())
-                .auto_compact_window(&base.auto_compact_window, &api_model(&start))
+                .auto_compact_window(
+                    &base.auto_compact_window,
+                    &scope.api_model(start.model(), &start.run["modelSelection"]["options"]),
+                )
         },
         tasks: {
             let list_id = claude_tasks::list_id(&base.env, &start.thread_id);
@@ -2991,7 +3010,11 @@ async fn run_turn(
                             fresh |= lock(&providers.claude.windows).insert((instance.clone(), model), window) != Some(window);
                         }
                         if fresh {
-                            turn.ctx.context_window = providers.claude.model_window(&instance, &turn.ctx.selection);
+                            turn.ctx.context_window = providers.claude.model_window(
+                                &turn.ctx.scope,
+                                &instance,
+                                &turn.ctx.selection,
+                            );
                             writer.emit(turn.republish_usage());
                         }
                         if let Some((held, held_ledger)) = held_result.take() {
