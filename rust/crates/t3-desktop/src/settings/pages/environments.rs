@@ -332,6 +332,14 @@ pub(super) fn row(
     if diagnosis.is_none() {
         subtitle = format!("{subtitle} · {status}");
     }
+    let mut hint = status_hint(&machine);
+    if let Some(version) = machine.outdated_version() {
+        if enabled {
+            subtitle = format!("{subtitle} · {version}");
+        }
+        let ours = env!("CARGO_PKG_VERSION");
+        hint = format!("{hint}\nUpdate available: {version} → {ours}");
+    }
     let [routes, permissions, details] =
         ["routes", "permissions", "diagnosis"].map(|part| format!("env-{part}-{key}"));
     let fold = |id: &String, label: String| {
@@ -357,7 +365,7 @@ pub(super) fn row(
                     text.text_color(theme.destructive)
                 })
                 .child(subtitle)
-                .tip(status_hint(&machine)),
+                .tip(hint),
         )
         .child(dot())
         .child(fold(&routes, route_count))

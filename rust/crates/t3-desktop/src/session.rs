@@ -770,8 +770,15 @@ impl Session {
     fn open_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         let client = self.client().cloned();
         let root = self.workspace_root_of_thread(&id);
-        self.thread
-            .update(cx, |thread, cx| thread.open(id, root, client, None, cx));
+        let kept_at = self.thread_file(&id);
+        let away = !self.is_connected();
+        self.thread.update(cx, |thread, cx| {
+            thread.open(id, root, client, None, cx);
+            thread.kept_at = kept_at;
+            if away {
+                thread.show_kept(cx);
+            }
+        });
     }
 
     fn workspace_root_of_thread(&self, id: &str) -> String {
@@ -987,8 +994,10 @@ impl Session {
                             .project_root(&seed.projection.thread.project_id)
                             .unwrap_or_default();
                         this.open_visit = Some(launched.thread_id.clone());
+                        let kept_at = this.thread_file(&launched.thread_id);
                         this.thread.update(cx, |thread, cx| {
                             thread.open(launched.thread_id, root, client, Some(seed), cx);
+                            thread.kept_at = kept_at;
                         });
                         this.visit_open_thread(cx);
                         cx.emit(SelectionChanged);
@@ -1845,11 +1854,10 @@ impl Session {
         .detach();
     }
 
-    /// `useOpenInPreferredEditor`: opens a host path (with an optional `:line:col`) in the
-    /// editor last used here, else the first available one in `EDITORS` order.
+    /// `useOpenInPreferredEditor`: the machine's server opens its own path (with an optional
+    /// `:line:col`), even when the machine is another one.
     pub fn open_in_editor(&mut self, target: String, cx: &mut Context<Self>) {
-        let (_, editor) = self.editors(cx);
-        let Some(editor) = editor else {
+        let Some(editor) = self.host_editor(cx) else {
             crate::toast::show(
                 crate::toast::Toast::new(crate::toast::Kind::Error, "Unable to open path")
                     .description("No available editors found."),
@@ -1858,20 +1866,8 @@ impl Session {
             return;
         };
         crate::settings::store::set_client(vec![("lastEditor".into(), Value::from(editor))], cx);
-        self.rpc(
-            "shell.openInEditor",
-            serde_json::json!({"cwd": target, "editor": editor}),
-            cx,
-            |_, result, cx| {
-                if let Err(error) = result {
-                    crate::toast::show(
-                        crate::toast::Toast::new(crate::toast::Kind::Error, "Unable to open path")
-                            .description(error),
-                        cx,
-                    );
-                }
-            },
-        );
+        let payload = serde_json::json!({ "cwd": target, "editor": editor });
+        self.open_on_host(payload, "Unable to open path", cx);
     }
 
     /// The first item of a stream (a subscription's snapshot), then unsubscribes.
@@ -2439,6 +2435,10 @@ pub struct ThreadModel {
     delta_mismatches: u8,
     /// Repaints the "Working for" row once a second, only while a run is live.
     ticker: Option<Task<()>>,
+    /// The thread's file in the machine's cache.
+    kept_at: Option<std::path::PathBuf>,
+    /// Writes that file a while after a change; set while one waits.
+    keep: Option<Task<()>>,
     /// The "Working for" row was drawn since its last tick. A thread hidden behind another screen
     /// doesn't draw it, so its ticks repaint nothing.
     pub working_drawn: std::cell::Cell<bool>,
@@ -2463,6 +2463,8 @@ impl ThreadModel {
             resume: ResumeCursor::default(),
             delta_mismatches: 0,
             ticker: None,
+            kept_at: None,
+            keep: None,
             working_drawn: std::cell::Cell::new(false),
         }
     }
@@ -2476,7 +2478,63 @@ impl ThreadModel {
         cx.notify();
     }
 
+    /// Writes the changes that are waiting; for when the app quits.
+    fn keep_now(&mut self) {
+        if self.keep.take().is_some()
+            && let (Some(path), Some(detail)) = (&self.kept_at, &self.detail)
+        {
+            cache::write_thread(path, detail.clone().into_snapshot());
+        }
+    }
+
+    fn keep_soon(&mut self, cx: &mut Context<Self>) {
+        if self.keep.is_some() || self.kept_at.is_none() {
+            return;
+        }
+        self.keep = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(cache::WRITE_DELAY).await;
+            let kept = this.update(cx, |this, _| {
+                if let Some(waiting) = this.keep.take() {
+                    waiting.detach();
+                }
+                Some((this.kept_at.clone()?, this.detail.clone()?))
+            });
+            if let Ok(Some((path, detail))) = kept {
+                cx.background_spawn(async move {
+                    cache::write_thread(&path, detail.into_snapshot());
+                })
+                .await;
+            }
+        }));
+    }
+
+    /// The thread as it was when last open, until its machine answers.
+    fn show_kept(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.kept_at.clone().filter(|_| self.detail.is_none()) else {
+            return;
+        };
+        let read = cx.background_spawn(async move { cache::read_thread(&path) });
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let Some(kept) = read.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.detail = Some(ThreadDetail::from_snapshot(kept));
+                this.facts += 1;
+                this.rederive(None, true, cx);
+                cx.notify();
+            });
+        }));
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
+        if self.keep.take().is_some()
+            && let (Some(path), Some(detail)) = (self.kept_at.take(), self.detail.take())
+        {
+            cx.background_spawn(async move {
+                cache::write_thread(&path, detail.into_snapshot());
+            })
+            .detach();
+        }
+        self.kept_at = None;
         self.pump = None;
         self.task = None;
         self.ticker = None;
@@ -2503,6 +2561,11 @@ impl ThreadModel {
     ) {
         if self.thread_id.as_ref() != Some(&id) {
             self.delta_mismatches = 0;
+        } else if self.client.is_none() && self.detail.is_some() && seed.is_none() {
+            // The kept copy stays up until the snapshot replaces it.
+            self.client = client;
+            self.subscribe(cx);
+            return;
         }
         self.close(cx);
         self.thread_id = Some(id);
@@ -2589,6 +2652,9 @@ impl ThreadModel {
         }
         if snapshot || change.meta {
             self.facts += 1;
+        }
+        if snapshot || change.meta || change.rows != RowsChange::None {
+            self.keep_soon(cx);
         }
         if snapshot {
             self.rederive(None, true, cx);

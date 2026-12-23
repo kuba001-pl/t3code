@@ -1,7 +1,7 @@
 //! What each machine last sent, kept in the config directory, so its threads, settings and icon
-//! are there before it answers, or while it is away.
+//! are there before it answers, or while it is away. The threads that were open are next to it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui_kit::{AppContext, Context};
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use t3_client::t3_protocol::config::ServerConfigEvent;
 use t3_client::t3_protocol::shell::{ProjectShell, ServerKey, ThreadShell};
+use t3_client::t3_protocol::thread::ThreadSnapshot;
 
 use super::Session;
 use super::machine::Machine;
@@ -16,7 +17,9 @@ use crate::credentials;
 
 const VERSION: u32 = 1;
 /// A working machine sends changes all the time; one write covers them.
-const WRITE_DELAY: Duration = Duration::from_secs(20);
+pub(super) const WRITE_DELAY: Duration = Duration::from_secs(20);
+/// `THREAD_CACHE_MAX_JSON_LENGTH`.
+const MAX_THREAD_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Kept {
@@ -26,17 +29,56 @@ struct Kept {
     config: Value,
 }
 
-/// `None` for an id that is no plain file name: the server picked it.
-fn path(id: &str) -> Option<PathBuf> {
+#[derive(Serialize, Deserialize)]
+struct KeptThread {
+    version: u32,
+    snapshot: ThreadSnapshot,
+}
+
+/// The server picks its ids; they become file names.
+fn is_plain(id: &str) -> bool {
     let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    if id.is_empty() || !id.chars().all(plain) {
-        return None;
-    }
+    !id.is_empty() && id.chars().all(plain)
+}
+
+/// The folder of the machine's threads; its own file is beside it.
+fn folder(id: &str) -> Option<PathBuf> {
+    is_plain(id).then_some(())?;
     Some(
         credentials::config_dir()?
             .join("environment-cache")
-            .join(format!("{id}.json")),
+            .join(id),
     )
+}
+
+fn path(id: &str) -> Option<PathBuf> {
+    Some(folder(id)?.with_extension("json"))
+}
+
+fn thread_path(id: &str, thread: &str) -> Option<PathBuf> {
+    is_plain(thread).then_some(())?;
+    Some(folder(id)?.join(format!("{thread}.json")))
+}
+
+pub(super) fn read_thread(path: &Path) -> Option<ThreadSnapshot> {
+    let kept: KeptThread = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (kept.version == VERSION).then_some(kept.snapshot)
+}
+
+pub(super) fn write_thread(path: &Path, snapshot: ThreadSnapshot) {
+    let kept = KeptThread {
+        version: VERSION,
+        snapshot,
+    };
+    let written = match serde_json::to_vec(&kept) {
+        Ok(bytes) if bytes.len() <= MAX_THREAD_BYTES => credentials::write_private(path, &bytes),
+        // What was kept of it before is too old to show.
+        Ok(_) => std::fs::remove_file(path).or(Ok(())),
+        Err(error) => Err(error.into()),
+    };
+    if let Err(error) = written {
+        eprintln!("the thread could not be kept: {error}");
+    }
 }
 
 fn read(id: &str) -> Option<Kept> {
@@ -52,15 +94,31 @@ fn write(id: &str, kept: &Kept) {
     if let Err(error) = written {
         eprintln!("the environment cache could not be written: {error}");
     }
+    let threads = folder(id).and_then(|folder| std::fs::read_dir(folder).ok());
+    for file in threads.into_iter().flatten().flatten() {
+        let path = file.path();
+        let name = path.file_stem().and_then(|name| name.to_str());
+        if !kept.threads.iter().any(|thread| name == Some(&thread.id)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 pub(super) fn forget(id: &str) {
     if let Some(path) = path(id) {
         let _ = std::fs::remove_file(path);
     }
+    if let Some(folder) = folder(id) {
+        let _ = std::fs::remove_dir_all(folder);
+    }
 }
 
 impl Machine {
+    /// Where a thread of this machine is kept.
+    pub(super) fn thread_file(&self, thread: &str) -> Option<PathBuf> {
+        thread_path(self.saved.id.as_deref()?, thread)
+    }
+
     /// The config stream's snapshot, brought up to date with what came after it.
     fn kept_config(&self) -> Value {
         let mut config = self.server_config.clone();
@@ -96,7 +154,8 @@ impl Session {
             });
         })
         .detach();
-        cx.on_app_quit(|this, _| {
+        cx.on_app_quit(|this, cx| {
+            this.thread.update(cx, |thread, _| thread.keep_now());
             let due: Vec<_> = (this.links.iter())
                 .filter(|(_, link)| link.keep.is_some())
                 .filter_map(|(key, _)| this.kept(*key))

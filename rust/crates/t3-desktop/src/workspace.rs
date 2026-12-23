@@ -1724,7 +1724,7 @@ impl Workspace {
         }
         if let Some((cwd, _)) = files.read(cx).workspace(cx) {
             self.session
-                .update(cx, |session, cx| session.open_in_editor(cwd, cx));
+                .update(cx, |session, cx| session.open_in_preferred(cwd, false, cx));
         }
     }
 

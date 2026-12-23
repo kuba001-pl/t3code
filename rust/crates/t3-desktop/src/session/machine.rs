@@ -156,6 +156,17 @@ impl Machine {
         self.server_config["environment"]["serverVersion"].as_str()
     }
 
+    /// `resolveVersionMismatch`: its version, when it is behind this app's.
+    pub fn outdated_version(&self) -> Option<&str> {
+        let number = |version: &str| {
+            let core = version.split(['-', '+']).next()?;
+            let parts: Option<Vec<u64>> = core.split('.').map(|part| part.parse().ok()).collect();
+            parts.filter(|parts| parts.len() == 3)
+        };
+        let version = self.server_version()?;
+        (number(version)? < number(env!("CARGO_PKG_VERSION"))?).then_some(version)
+    }
+
     /// The address in use while connected.
     pub fn route_in_use(&self) -> Option<&Url> {
         match &self.status {
@@ -878,6 +889,9 @@ impl Session {
             .filter(|project| project.server == key)
             .map(|project| project.id.clone())
             .collect();
+        if self.current == key {
+            self.thread.update(cx, |thread, _| thread.kept_at = None);
+        }
         self.unlink(key, cx);
         if let Some(id) = self.machine(key).environment_id() {
             super::cache::forget(id);

@@ -16,13 +16,14 @@ use std::ops::Range;
 
 use serde_json::Value;
 use t3_protocol::common::{RunStatus, ThreadId, TurnItemId};
+use t3_protocol::serde_util::Extra;
 use t3_protocol::shell::{
     ProjectShell, ServerKey, ShellLocation, ShellStreamItem, ThreadShell, ThreadStatus,
 };
 use t3_protocol::thread::{
     AppThread, DomainEvent, DomainEventBody, ItemStatus, ProjectedTurnItem, Run, RuntimeRequest,
-    RuntimeRequestStatus, TextDelta, TextDeltaTarget, ThreadSnapshot, ThreadStreamItem, TurnItem,
-    TurnItemBody, UserInputQuestion,
+    RuntimeRequestStatus, TextDelta, TextDeltaTarget, ThreadProjection, ThreadSnapshot,
+    ThreadStreamItem, TurnItem, TurnItemBody, UserInputQuestion,
 };
 use t3_protocol::utf16;
 
@@ -476,6 +477,35 @@ impl ThreadDetail {
             synchronized: false,
             versions: HashMap::new(),
             next_version: 0,
+        }
+    }
+
+    /// What [`Self::from_snapshot`] reads, to keep the thread on disk.
+    pub fn into_snapshot(self) -> ThreadSnapshot {
+        ThreadSnapshot {
+            snapshot_sequence: self.cursor,
+            projection: ThreadProjection {
+                updated_at: self.thread.updated_at.clone(),
+                thread: self.thread,
+                runs: self.runs,
+                attempts: self.attempts,
+                nodes: self.own_turn.into_iter().collect(),
+                subagents: self.subagents,
+                provider_sessions: self.provider_sessions,
+                provider_threads: self.provider_threads,
+                provider_turns: self.provider_turns,
+                runtime_requests: self.runtime_requests,
+                messages: Vec::new(),
+                plans: self.plans,
+                turn_items: self.items,
+                checkpoint_scopes: self.checkpoint_scopes,
+                checkpoints: self.checkpoints,
+                context_handoffs: self.context_handoffs,
+                context_transfers: self.context_transfers,
+                visible_turn_items: self.rows,
+                extra: Extra::new(),
+            },
+            extra: Extra::new(),
         }
     }
 

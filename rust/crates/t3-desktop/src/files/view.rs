@@ -790,7 +790,8 @@ impl FilesPanel {
     /// `OpenInPicker compact`: the preferred editor, and the menu that picks it.
     fn open_in(&mut self, path: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.clone();
-        let (available, preferred) = session.update(cx, |session, cx| session.editors(cx));
+        let choice = session.update(cx, |session, cx| session.editor_choice(cx));
+        let enabled = choice.can_open() && self.editor_opens(choice.preferred, cx);
         let border = theme.input;
         let bg = if theme.is_dark() {
             theme.foreground.opacity(0.035)
@@ -817,11 +818,17 @@ impl FilesPanel {
                     .border_color(border)
                     .rounded_l(px(8.))
                     .bg(bg)
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover))
-                    .child(crate::editors::mark(preferred, px(14.), theme))
-                    .tip("Open file in preferred editor")
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_in_editor(&target, cx))),
+                    .child(crate::editors::mark(choice.preferred, px(14.), theme))
+                    .when(!enabled, |button| button.opacity(0.64))
+                    .when(enabled, |button| {
+                        button
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .tip("Open file in preferred editor")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_in_preferred(&target, cx);
+                            }))
+                    }),
             )
             .child(div().w(px(1.)).h(px(24.)).bg(border))
             .child(
@@ -851,10 +858,9 @@ impl FilesPanel {
                     })),
             )
             .when(menu_open, |anchor| {
-                let rows =
-                    crate::editors::rows(&available, preferred, theme, cx, |this: &mut Self, _| {
-                        this.editor_menu = false;
-                    });
+                let rows = crate::editors::rows(&choice, theme, cx, |this: &mut Self, _| {
+                    this.editor_menu = false;
+                });
                 anchor.child(
                     deferred(
                         div().absolute().top(px(28.)).right_0().child(

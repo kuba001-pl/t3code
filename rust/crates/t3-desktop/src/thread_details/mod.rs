@@ -763,30 +763,28 @@ impl ThreadDetails {
     fn open_in(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let folder = self.session.read(cx).workspace_folder();
         let session = self.session.clone();
-        let (editors, preferred) = session.update(cx, |session, cx| session.editors(cx));
-        let label = match preferred {
-            Some(editor) => format!("Open in {}", crate::editors::label(editor)),
-            None => "Open in editor".to_owned(),
-        };
+        let choice = session.update(cx, |session, cx| session.editor_choice(cx));
+        let label = choice.label();
         let open = self.menu == Some(Menu::Editors);
-        let enabled = preferred.is_some() && folder.is_some();
+        let enabled = choice.can_open() && folder.is_some();
         let primary = rows::primary("details-open-in", theme)
-            .child(crate::editors::mark(preferred, px(16.), theme))
+            .child(crate::editors::mark(choice.preferred, px(16.), theme))
             .child(rows::label(label.clone()))
             .when(!enabled, |row| row.opacity(0.64).cursor_default())
             .when(enabled && !open, |row| row.tip(label))
             .when(enabled, |row| {
                 row.on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(folder) = folder.clone() {
-                        this.session
-                            .update(cx, |session, cx| session.open_in_editor(folder, cx));
+                        this.session.update(cx, |session, cx| {
+                            session.open_in_preferred(folder, false, cx);
+                        });
                     }
                 }))
             });
         let split = self.split(primary, Menu::Editors, "Choose editor", true, theme, cx);
         split
             .when(open, |anchor| {
-                let body = crate::editors::rows(&editors, preferred, theme, cx, Self::close_menu);
+                let body = crate::editors::rows(&choice, theme, cx, Self::close_menu);
                 anchor.child(self.row_menu(body, theme, cx))
             })
             .into_any_element()
