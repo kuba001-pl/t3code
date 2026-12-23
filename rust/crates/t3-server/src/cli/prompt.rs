@@ -2,6 +2,8 @@
 
 use std::io::{IsTerminal as _, Write as _};
 
+use crate::cloud::cli_token::LoginAction;
+
 const ERASE_LINE: &str = "\x1b[2K";
 const CURSOR_LEFT: &str = "\x1b[G";
 const CURSOR_HIDE: &str = "\x1b[?25l";
@@ -105,6 +107,8 @@ fn columns() -> usize {
 struct Keys {
     #[cfg(unix)]
     before: Option<nix::sys::termios::Termios>,
+    /// Whether the prompt hid the cursor.
+    cursor_hidden: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -115,7 +119,9 @@ enum Key {
     Tab,
     Space,
     Text(String),
-    /// Escape, Ctrl+C, Ctrl+D or the end of input. A key also beeps, as any unknown one does.
+    /// Leaves a question, as `Quit` does.
+    Escape,
+    /// Ctrl+C, Ctrl+D or the end of input. A key also beeps, as any unknown one does.
     Quit {
         pressed: bool,
     },
@@ -124,6 +130,13 @@ enum Key {
 
 impl Keys {
     fn open() -> Self {
+        Self {
+            cursor_hidden: true,
+            ..Self::raw()
+        }
+    }
+
+    fn raw() -> Self {
         #[cfg(unix)]
         {
             use nix::sys::termios::{InputFlags, LocalFlags, SetArg, tcgetattr, tcsetattr};
@@ -137,10 +150,15 @@ impl Keys {
                 raw.input_flags.remove(InputFlags::ICRNL | InputFlags::IXON);
                 let _ = tcsetattr(&input, SetArg::TCSADRAIN, &raw);
             }
-            Self { before }
+            Self {
+                before,
+                cursor_hidden: false,
+            }
         }
         #[cfg(not(unix))]
-        Self {}
+        Self {
+            cursor_hidden: false,
+        }
     }
 
     fn byte() -> Option<u8> {
@@ -155,6 +173,10 @@ impl Keys {
 
     /// Whether more input arrives soon enough to belong to an escape sequence.
     fn more() -> bool {
+        Self::waits_for(50_000_000)
+    }
+
+    fn waits_for(nanoseconds: i64) -> bool {
         #[cfg(unix)]
         {
             use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -162,12 +184,15 @@ impl Keys {
             let mut waiting = [PollFd::new(&input, PollFlags::IN)];
             let limit = Timespec {
                 tv_sec: 0,
-                tv_nsec: 50_000_000,
+                tv_nsec: nanoseconds,
             };
             poll(&mut waiting, Some(&limit)).is_ok_and(|ready| ready > 0)
         }
         #[cfg(not(unix))]
-        false
+        {
+            let _ = nanoseconds;
+            false
+        }
     }
 
     fn next() -> Key {
@@ -181,7 +206,7 @@ impl Keys {
             3 | 4 => Key::Quit { pressed: true },
             0x1b => {
                 if !Self::more() {
-                    return Key::Quit { pressed: true };
+                    return Key::Escape;
                 }
                 match Self::byte() {
                     Some(b'[' | b'O') => loop {
@@ -223,7 +248,9 @@ impl Drop for Keys {
             use nix::sys::termios::{SetArg, tcsetattr};
             let _ = tcsetattr(std::io::stdin(), SetArg::TCSADRAIN, before);
         }
-        show(CURSOR_SHOW);
+        if self.cursor_hidden {
+            show(CURSOR_SHOW);
+        }
     }
 }
 
@@ -242,12 +269,11 @@ pub fn confirm(message: &str, initial: bool) -> Option<bool> {
     let answer = loop {
         match Keys::next() {
             Key::Enter => break initial,
-            Key::Quit { pressed } => {
-                if pressed {
-                    show(BEEP);
-                }
+            Key::Escape | Key::Quit { pressed: true } => {
+                show(BEEP);
                 return None;
             }
+            Key::Quit { pressed: false } => return None,
             Key::Text(text) => match text.to_lowercase().as_str() {
                 "y" | "t" => break true,
                 "n" | "f" => break false,
@@ -264,6 +290,38 @@ pub fn confirm(message: &str, initial: bool) -> Option<bool> {
         theme.question(message, true, word)
     ));
     Some(answer)
+}
+
+/// The keys that matter while a sign-in waits for the browser: Enter opens it, H gives it up for a
+/// code. Leaving with Ctrl+C or the end of input closes the channel. The thread ends soon after
+/// the receiver is gone and then puts the terminal back.
+pub fn login_actions() -> (
+    tokio::sync::mpsc::UnboundedReceiver<LoginAction>,
+    std::thread::JoinHandle<()>,
+) {
+    let (send, actions) = tokio::sync::mpsc::unbounded_channel();
+    // Raw before the thread runs, so that no early key shows up.
+    let keys = Keys::raw();
+    let reader = std::thread::spawn(move || {
+        let _keys = keys;
+        while !send.is_closed() {
+            if cfg!(unix) && !Keys::waits_for(100_000_000) {
+                continue;
+            }
+            let sent = match Keys::next() {
+                Key::Enter => send.send(LoginAction::OpenBrowser),
+                Key::Text(text) if text.eq_ignore_ascii_case("h") => {
+                    send.send(LoginAction::Headless)
+                }
+                Key::Quit { .. } => return,
+                _ => Ok(()),
+            };
+            if sent.is_err() {
+                return;
+            }
+        }
+    });
+    (actions, reader)
 }
 
 pub struct Choice {
@@ -363,12 +421,11 @@ pub fn multi_select(
         ));
         let key = loop {
             match Keys::next() {
-                Key::Quit { pressed } => {
-                    if pressed {
-                        show(BEEP);
-                    }
+                Key::Escape | Key::Quit { pressed: true } => {
+                    show(BEEP);
                     return None;
                 }
+                Key::Quit { pressed: false } => return None,
                 Key::Other => show(BEEP),
                 Key::Text(text) => match text.to_lowercase().as_str() {
                     "k" => break Key::Up,

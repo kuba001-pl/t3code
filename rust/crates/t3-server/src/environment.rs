@@ -162,7 +162,7 @@ fn machine_kind() -> Option<&'static str> {
 
 /// Capabilities this server implements, in Node's order. Keep this list honest: each one changes
 /// client behavior. Left out because the feature is missing: hostPressure off Linux, serverBrowser on
-/// Windows, voice, mcpHostedApproval.
+/// Windows, voice.
 fn capabilities() -> Value {
     let mut capabilities = Map::new();
     for name in [
@@ -254,6 +254,7 @@ fn capabilities() -> Value {
         "runScopedThreadWait",
         "mcpApprovalCodes",
         "peerLinkPairingCodes",
+        "mcpHostedApproval",
         "shellThreadFamilies",
         "shellOlderSettled",
         "htmlPreviewTheme",
@@ -284,6 +285,22 @@ pub fn named(descriptor: &Value, settings: &Map<String, Value>) -> Value {
         descriptor["label"] = json!(name);
     }
     descriptor
+}
+
+/// What the `t3 connect` command and the passing of days change while this server runs.
+pub fn add_runtime_fields(descriptor: &mut Value, secrets: &crate::secrets::SecretStore) {
+    descriptor["capabilities"]["agentActivityPublishing"] =
+        json!(crate::cloud::config::publishing_active(secrets));
+    if let (Some(always_on), Some(descriptor)) = (
+        crate::cloud::always_on::read(secrets),
+        descriptor.as_object_mut(),
+    ) {
+        let before = descriptor
+            .keys()
+            .position(|key| key == "capabilities")
+            .unwrap_or(descriptor.len());
+        descriptor.shift_insert(before, "alwaysOn".into(), json!(always_on));
+    }
 }
 
 pub fn descriptor(environment_id: &str, label: &str) -> Value {

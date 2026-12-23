@@ -27,6 +27,7 @@ pub const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const DPOP_TOKEN_TTL_MS: i64 = 60 * 60 * 1000;
 /// `PAIRING_LINK_SUBJECT`.
 pub const PAIRING_LINK_SUBJECT: &str = "one-time-token";
+pub const CLOUD_CONNECT_SUBJECT: &str = "cloud-connect";
 pub const WEBSOCKET_TICKET_TTL_MS: i64 = 5 * 60 * 1000;
 pub const PAIRING_TTL_MS: i64 = 5 * 60 * 1000;
 pub const DEV_STARTUP_PAIRING_TTL_MS: i64 = 24 * 60 * 60 * 1000;
@@ -239,6 +240,29 @@ pub struct ClientMetadata {
     pub browser: Option<String>,
 }
 
+impl ClientMetadata {
+    /// `AuthClientMetadata`.
+    fn encode(&self) -> Value {
+        let mut encoded = json!({});
+        for (name, value) in [
+            ("label", self.label.as_deref()),
+            ("ipAddress", self.ip_address.as_deref()),
+            ("userAgent", self.user_agent.as_deref()),
+            (
+                "deviceType",
+                Some(self.device_type.as_deref().unwrap_or("unknown")),
+            ),
+            ("os", self.os.as_deref()),
+            ("browser", self.browser.as_deref()),
+        ] {
+            if let Some(value) = value {
+                encoded[name] = json!(value);
+            }
+        }
+        encoded
+    }
+}
+
 pub struct IssuedSession {
     pub token: String,
     pub session_id: String,
@@ -261,6 +285,8 @@ pub struct PairingGrant {
 pub enum ConsumeFailure {
     Invalid,
     ScopeNotGranted,
+    /// A T3 Connect credential whose device this environment has not approved yet.
+    ApprovalPending { pairing_link_id: String },
 }
 
 /// What [`Auth::issue`] puts in a session.
@@ -933,9 +959,96 @@ impl Auth {
         proof_key: Option<&str>,
     ) -> rusqlite::Result<PairingLink> {
         let link =
-            insert_pairing_link(connection, scopes, subject, label, ttl_ms, None, proof_key)?;
+            insert_pairing_link(connection, scopes, subject, label, ttl_ms, None, proof_key, false)?;
         self.notify_access_changed();
         Ok(link)
+    }
+
+    /// `issueConnectCredential`: what the relay hands a device that connects through it. Where
+    /// new devices need an approval, one that waits keeps its credential.
+    pub fn issue_connect_credential(
+        &self,
+        connection: &Connection,
+        proof_key: &str,
+        require_approval: bool,
+    ) -> rusqlite::Result<PairingLink> {
+        let waits = require_approval
+            && !connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM auth_connect_devices WHERE proof_key_thumbprint = ?1)",
+                [proof_key],
+                |row| row.get::<_, bool>(0),
+            )?;
+        if waits {
+            let waiting = connection
+                .query_row(
+                    "SELECT id, credential, expires_at FROM auth_pairing_links
+                     WHERE proof_key_thumbprint = ?1 AND requires_connect_approval = 1
+                       AND (revoked_at IS NULL OR connect_denied = 1)
+                       AND consumed_at IS NULL AND expires_at > ?2
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT 1",
+                    [proof_key, &time::now_iso()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
+                )
+                .optional()?;
+            if let Some((id, credential, expires_at)) = waiting {
+                return Ok(PairingLink {
+                    id,
+                    credential,
+                    expires_at_ms: time::parse_iso(&expires_at).unwrap_or_default(),
+                });
+            }
+        }
+        // Someone has to notice a request before they can approve it.
+        let ttl_ms = if waits { 10 * 60_000 } else { 2 * 60_000 };
+        let link = insert_pairing_link(
+            connection,
+            &standard_scopes(),
+            CLOUD_CONNECT_SUBJECT,
+            Some("T3 Connect"),
+            ttl_ms,
+            None,
+            Some(proof_key),
+            waits,
+        )?;
+        self.notify_access_changed();
+        Ok(link)
+    }
+
+    /// Notes what a waiting device says about itself, the first time it asks.
+    pub fn record_connect_request(
+        &self,
+        connection: &Connection,
+        pairing_link_id: &str,
+        client: &ClientMetadata,
+    ) -> rusqlite::Result<()> {
+        let noted = connection.execute(
+            "UPDATE auth_pairing_links SET requested_client_json = ?1
+             WHERE id = ?2 AND requires_connect_approval = 1 AND requested_client_json IS NULL",
+            [&client.encode().to_string(), pairing_link_id],
+        )?;
+        if noted > 0 {
+            self.notify_access_changed();
+        }
+        Ok(())
+    }
+
+    /// Remembers a device key that got in, so turning approval on later keeps it.
+    pub fn trust_connect_device(
+        &self,
+        connection: &Connection,
+        proof_key: &str,
+        client: &ClientMetadata,
+    ) -> rusqlite::Result<()> {
+        connection.execute(
+            "INSERT INTO auth_connect_devices (proof_key_thumbprint, client_json, approved_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (proof_key_thumbprint) DO UPDATE
+               SET client_json = COALESCE(excluded.client_json, auth_connect_devices.client_json)",
+            [proof_key, &client.encode().to_string(), &time::now_iso()],
+        )?;
+        self.notify_access_changed();
+        Ok(())
     }
 
     pub fn notify_access_changed(&self) {
@@ -973,7 +1086,8 @@ impl Auth {
                    AND expires_at > ?1
                    AND subject NOT LIKE 'mcp-approval:%'
                    AND (proof_key_thumbprint IS NULL OR proof_key_thumbprint = ?4)
-                   AND requires_connect_approval = 0
+                   AND (requires_connect_approval = 0 OR proof_key_thumbprint IN
+                     (SELECT proof_key_thumbprint FROM auth_connect_devices))
                    AND (?3 IS NULL OR EXISTS (
                      SELECT 1 FROM json_each(?3) AS requested
                      WHERE requested.value IN (SELECT value FROM json_each(auth_pairing_links.scopes))))
@@ -990,25 +1104,30 @@ impl Auth {
             .optional()
             .map_err(|_| ConsumeFailure::Invalid)?;
         let Some((scopes, subject, label)) = row else {
-            // A code that is good for other scopes stays unspent, and its client is told so.
-            let usable = connection
+            // A code that is good for other scopes, or for later, stays unspent, and its client
+            // is told so.
+            let unspent = connection
                 .query_row(
-                    "SELECT 1 FROM auth_pairing_links
+                    "SELECT id, ?4 IS NULL OR EXISTS (
+                       SELECT 1 FROM json_each(?4) AS requested
+                       WHERE requested.value IN
+                         (SELECT value FROM json_each(auth_pairing_links.scopes)))
+                     FROM auth_pairing_links
                      WHERE credential = ?1 AND revoked_at IS NULL AND consumed_at IS NULL
                        AND expires_at > ?2
-                       AND (proof_key_thumbprint IS NULL OR proof_key_thumbprint = ?3)
-                       AND ?4 IS NOT NULL AND NOT EXISTS (
-                         SELECT 1 FROM json_each(?4) AS requested
-                         WHERE requested.value IN
-                           (SELECT value FROM json_each(auth_pairing_links.scopes)))",
+                       AND subject NOT LIKE 'mcp-approval:%'
+                       AND (proof_key_thumbprint IS NULL OR proof_key_thumbprint = ?3)",
                     params![lookup, now, proof_key, requested_json],
-                    |_| Ok(()),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
                 )
                 .optional()
                 .map_err(|_| ConsumeFailure::Invalid)?;
-            return Err(match usable {
-                Some(()) => ConsumeFailure::ScopeNotGranted,
+            return Err(match unspent {
                 None => ConsumeFailure::Invalid,
+                Some((_, false)) => ConsumeFailure::ScopeNotGranted,
+                Some((pairing_link_id, true)) => {
+                    ConsumeFailure::ApprovalPending { pairing_link_id }
+                }
             });
         };
         self.notify_access_changed();
@@ -1063,7 +1182,7 @@ pub fn create_pairing_link(
     label: Option<&str>,
     ttl_ms: i64,
 ) -> rusqlite::Result<PairingLink> {
-    insert_pairing_link(connection, scopes, subject, label, ttl_ms, None, None)
+    insert_pairing_link(connection, scopes, subject, label, ttl_ms, None, None, false)
 }
 
 /// `revokePairedClientsThePolicyDisallows`: ends sessions and unused codes whose way of pairing a
@@ -1114,10 +1233,11 @@ pub fn create_mcp_approval_code(
         None => format!("mcp-approval:peer-link:{access}"),
     };
     insert_pairing_link(
-        connection, scopes, &subject, label, ttl_ms, prefix, proof_key,
+        connection, scopes, &subject, label, ttl_ms, prefix, proof_key, false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_pairing_link(
     connection: &Connection,
     scopes: &[String],
@@ -1126,6 +1246,7 @@ fn insert_pairing_link(
     ttl_ms: i64,
     approval_prefix: Option<&str>,
     proof_key: Option<&str>,
+    needs_approval: bool,
 ) -> rusqlite::Result<PairingLink> {
     let id = uuid::Uuid::new_v4().to_string();
     let code = generate_pairing_code();
@@ -1138,7 +1259,7 @@ fn insert_pairing_link(
     connection.execute(
         "INSERT INTO auth_pairing_links (id, credential, method, scopes, subject, label,
            proof_key_thumbprint, requires_connect_approval, created_at, expires_at, consumed_at, revoked_at)
-         VALUES (?1, ?2, 'one-time-token', ?3, ?4, ?5, ?8, 0, ?6, ?7, NULL, NULL)",
+         VALUES (?1, ?2, 'one-time-token', ?3, ?4, ?5, ?8, ?9, ?6, ?7, NULL, NULL)",
         params![
             id,
             credential,
@@ -1148,6 +1269,7 @@ fn insert_pairing_link(
             time::format_iso(created_at),
             time::format_iso(expires_at),
             proof_key,
+            needs_approval,
         ],
     )?;
     Ok(PairingLink {

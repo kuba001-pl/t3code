@@ -134,6 +134,18 @@ impl Drop for ServerClient<'_> {
     }
 }
 
+/// The failure in one line, for the log.
+pub fn describe(error: &CallError) -> String {
+    match error {
+        CallError::NotConnected | CallError::Unanswered => "HttpClientError: Transport error".into(),
+        CallError::Refused { status, body } => match refusal(*status, body) {
+            Failure::Error { tag, message } => format!("{tag}: {message}"),
+            _ => format!("HTTP {status}"),
+        },
+        CallError::Failed(_) => "The command failed.".into(),
+    }
+}
+
 /// A refusal under the name and words the server gave it.
 pub fn refusal(status: u16, body: &Value) -> Failure {
     let known = |key: &str| body[key].as_str().map(str::to_owned);

@@ -604,7 +604,7 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
                     }
                     // Unlinking T3 Connect or turning the beta off closes it quietly.
                     _ = recheck.tick() => {
-                        let host = crate::host::connect_tunnel::hostname().await;
+                        let host = state.connect.runtime.hostname().await;
                         if host.as_deref() != Some(share_host.as_str()) || !super::sharing_enabled(&state) {
                             return;
                         }

@@ -10,8 +10,6 @@ pub mod assets;
 pub mod background;
 pub mod checks;
 pub mod cleanup;
-pub mod connect_config;
-pub mod connect_tunnel;
 pub mod host_resources;
 pub mod keybindings;
 pub mod lifecycle;
@@ -46,10 +44,13 @@ pub mod usage_sources;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use futures_util::future::{BoxFuture, FutureExt as _};
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use serde_json::{Map, Value, json};
 
 use crate::SharedState;
 use crate::auth::Session;
+use crate::discovery::Found;
 use crate::provider::workspace_snapshots::OnDemand;
 use crate::rpc::Reply;
 use crate::server_config;
@@ -246,6 +247,7 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
         | "provider.mcpSignIn.complete" => vec![PROVIDERS_MANAGE],
         "server.prepareTriage" => vec![OPERATE],
         "cloud.getRelayClientStatus" => vec!["relay:read"],
+        "cloud.installRelayClient" => vec!["relay:write"],
         "server.updateSettings" => settings_update_scopes(payload),
         "subscribeAuthAccess" => vec!["access:read"],
         "secrets.answerRequest" => {
@@ -322,7 +324,7 @@ async fn handle(
                 Err(error) => fail(error.to_wire(&host.settings.path())),
             }
         }
-        "subscribeServerConfig" => subscribe_server_config(state, session, payload),
+        "subscribeServerConfig" => subscribe_server_config(state, session, payload).await,
         "subscribeServerLifecycle" => Reply::Stream(lifecycle::with_targets(
             &host.lifecycle,
             host.bootstrap_targets.get(),
@@ -407,8 +409,9 @@ async fn handle(
             Err(error) => fail(error),
         },
         "cloud.getRelayClientStatus" => {
-            success(relay_client::resolve(&state.config.base_dir).await)
+            success(state.connect.client.resolve().await.encode())
         }
+        "cloud.installRelayClient" => relay_client::install_with_progress(state),
         "mcpGateway.servers" => success(mcp_gateway::servers(state).await),
         "mcpGateway.serverIcons" => success(mcp_gateway::server_icons(state).await),
         "provider.mcpSignIn.start" | "provider.mcpSignIn.complete" => {
@@ -517,8 +520,9 @@ fn config_snapshot(
     payload: &Value,
     (sparse, overrides_only): (bool, bool),
     settings: &Map<String, Value>,
+    found: Found,
 ) -> Value {
-    let mut first = server_config::first_event(&state.config_inputs(session), payload);
+    let mut first = server_config::first_event(&state.config_inputs(session, found), payload);
     let loaded = keybindings::load(&state.config.keybindings_path());
     let compacted = overrides_only
         .then(|| keybindings::extract_overrides(&loaded.keybindings))
@@ -555,9 +559,15 @@ fn config_snapshot(
     first
 }
 
+/// What was still being looked for when the snapshot went out.
+enum Late {
+    Targets(Vec<Value>),
+    Endpoints(Vec<Value>),
+}
+
 /// `subscribeServerConfig`: the snapshot, then provider statuses after each probe round and the
 /// settings after each change (`settingsPatched` for sparse subscribers).
-fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Value) -> Reply {
+async fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Value) -> Reply {
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     let client = session.settings_client;
     let sparse = payload.get("sparseSettings") == Some(&json!(true))
@@ -582,19 +592,31 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
         .then(|| crate::mcp::tools::theme::Changes::new(state));
     let snapshot = {
         let (state, session, payload) = (state.clone(), session.clone(), payload.clone());
-        move |settings: &Map<String, Value>| {
+        move |settings: &Map<String, Value>, found: &Found| {
             config_snapshot(
                 &state,
                 &session,
                 &payload,
                 (sparse, overrides_only),
                 settings,
+                found.clone(),
             )
         }
     };
+    let discovery = state.discovery.clone();
+    let mut found = Found {
+        remote_open_targets: discovery.known_targets().unwrap_or_default(),
+        direct_endpoints: discovery.available_endpoints().await,
+    };
+    // What the snapshot misses follows it.
+    let mut late: FuturesUnordered<BoxFuture<'static, Late>> = FuturesUnordered::new();
+    let (targets, endpoints) = (discovery.clone(), discovery);
+    late.push(async move { Late::Targets(targets.settled_targets().await) }.boxed());
+    late.push(async move { Late::Endpoints(endpoints.endpoints().await) }.boxed());
+    let discovery_deltas = payload.get("discoveryDeltas") == Some(&json!(true));
     let on_demand = OnDemand::of(payload);
     let status = state.orchestrator.providers.status.clone();
-    let mut first = snapshot(&last_sent);
+    let mut first = snapshot(&last_sent, &found);
     let mut label = first["config"]["environment"]["label"].clone();
     let sources = &state.host.usage_sources;
     let mut usage =
@@ -615,6 +637,14 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
         let usage = coverage.as_mut().map(|usage| usage.borrow_and_update());
         for_client(providers, usage.as_ref().map(|usage| usage.as_slice()));
     }
+    let trim = for_client.clone();
+    let whole = move |settings: &Map<String, Value>, found: &Found, usage: Option<&[Value]>| {
+        let mut event = snapshot(settings, found);
+        if let Some(providers) = event["config"]["providers"].as_array_mut() {
+            trim(providers, usage);
+        }
+        event
+    };
     // Provider lists already sent are not sent again (`Stream.changesWith`), and a burst of
     // changes sends only its last list (`PROVIDER_STATUS_DEBOUNCE_MS`).
     let mut last_providers = first["config"]["providers"].clone();
@@ -666,12 +696,9 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
                     let renamed = crate::environment::named(&machine_descriptor, &next);
                     let event = if renamed["label"] != label {
                         label = renamed["label"].clone();
-                        let mut event = snapshot(&redacted);
-                        if let Some(providers) = event["config"]["providers"].as_array_mut() {
-                            let usage = coverage.as_ref().map(|usage| usage.borrow());
-                            for_client(providers, usage.as_ref().map(|usage| usage.as_slice()));
-                        }
-                        event
+                        let usage = coverage.as_ref().map(|usage| usage.borrow());
+                        let usage = usage.as_ref().map(|usage| usage.as_slice());
+                        whole(&redacted, &found, usage)
                     } else if sparse {
                         json!({"version": 1, "type": "settingsPatched",
                             "payload": settings::diff_wire(&last_sent, &redacted)})
@@ -681,6 +708,27 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
                     };
                     last_sent = redacted;
                     event
+                }
+                Some(late) = late.next() => {
+                    let (name, new, known) = match late {
+                        Late::Targets(new) => {
+                            ("remoteOpenTargets", new, &mut found.remote_open_targets)
+                        }
+                        Late::Endpoints(new) => {
+                            ("directEndpoints", new, &mut found.direct_endpoints)
+                        }
+                    };
+                    if new == *known {
+                        continue;
+                    }
+                    known.clone_from(&new);
+                    if discovery_deltas {
+                        json!({"version": 1, "type": "discoveryUpdated", "payload": {name: new}})
+                    } else {
+                        let usage = coverage.as_ref().map(|usage| usage.borrow());
+                        let usage = usage.as_ref().map(|usage| usage.as_slice());
+                        whole(&last_sent, &found, usage)
+                    }
                 }
                 change = keybinding_changes.recv() => {
                     let Ok(change) = change else {

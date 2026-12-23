@@ -243,7 +243,7 @@ pub async fn authorize(
         || !is_null(&thread, "deletedAt")
         || expired
         || (!invite && is_null(&share, "guestName"))
-        || crate::host::connect_tunnel::hostname().await.as_deref() != str_field(&share, "host")
+        || state.connect.runtime.hostname().await.as_deref() != str_field(&share, "host")
     {
         return Err(Access::Inactive);
     }
@@ -259,7 +259,7 @@ pub async fn create(state: &SharedState, thread_id: &str) -> Result<Value, &'sta
     if !sharing_enabled(state) {
         return Err("disabled");
     }
-    let Some(host) = crate::host::connect_tunnel::hostname().await else {
+    let Some(host) = state.connect.runtime.hostname().await else {
         return Err("connect_unavailable");
     };
     let mut bytes = [0u8; SHARE_ID_BYTES];

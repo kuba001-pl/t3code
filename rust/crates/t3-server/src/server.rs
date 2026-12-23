@@ -56,7 +56,7 @@ async fn bind(config: &ServerConfig) -> Result<tokio::net::TcpListener, ServeErr
 /// The state a server works on, with nothing of it running yet.
 fn assemble(
     config: ServerConfig,
-    port: u16,
+    address: SocketAddr,
     db: Arc<Db>,
     auth: Auth,
     environment_id: String,
@@ -68,7 +68,13 @@ fn assemble(
         environment::descriptor(&environment_id, &environment::machine_label(&config.cwd));
     let named = environment::named(&machine_descriptor, &settings);
     Arc::new(AppState {
-        port,
+        port: address.port(),
+        connect: Arc::new(crate::cloud::Connect::new(&config, address)),
+        discovery: Arc::new(crate::discovery::Discovery::new(
+            &config,
+            address.port(),
+            &environment_id,
+        )),
         db,
         auth,
         environment_id,
@@ -100,7 +106,7 @@ pub fn offline_state(
     let orchestrator = Orchestrator::new(db.clone(), config.clone());
     let state = assemble(
         config,
-        0,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
         db,
         auth,
         environment_id,
@@ -177,7 +183,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     crate::host::keybindings::sync_defaults_on_startup(&config.keybindings_path());
     let state = assemble(
         config.clone(),
-        port,
+        address,
         db,
         auth,
         environment_id,
@@ -185,6 +191,10 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         orchestrator.clone(),
     );
     orchestrator.attach(&state);
+    state
+        .connect
+        .key()
+        .map_err(io("read secrets/cloud-link-ed25519-key-pair.bin"))?;
     if let Some(policy) = managed_policy::current() {
         let remote = managed_policy::allows_remote_clients(&policy.document);
         let connect = managed_policy::allows_connect(&policy.document);
@@ -211,30 +221,10 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     crate::workflows::start(&state);
     crate::host::mcp_relay::watch_policy(&state);
     crate::device::follow_x86sim_setting(&state);
-    {
-        // `loopbackUrlHostForAddress`: an unspecified bind address reads as 127.0.0.1.
-        let host = if address.ip().is_unspecified() {
-            "127.0.0.1".to_owned()
-        } else {
-            address.ip().to_string()
-        };
-        let (base_dir, secrets_dir) = (config.base_dir.clone(), config.secrets_dir());
-        // A policy that turns T3 Connect off keeps its tunnel down.
-        let connect = managed_policy::current()
-            .is_none_or(|policy| managed_policy::allows_connect(&policy.document));
-        tokio::spawn(async move {
-            if !connect {
-                return;
-            }
-            crate::host::connect_tunnel::start_if_origin_confirmed(
-                &base_dir,
-                &secrets_dir,
-                &host,
-                port,
-            )
-            .await;
-        });
-    }
+    let discovery = state.discovery.clone();
+    // Checked now, so that the first client does not wait for its timeout.
+    tokio::spawn(async move { discovery.on_cloud_vm().await });
+    let connect = crate::cloud::startup::start(&state).await;
     crate::orchestration::settlement::start(&state);
     state.orchestrator.start_run_end_reactions();
     state.orchestrator.start_question_reactions();
@@ -281,6 +271,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
             result.expect("server task panicked").map_err(io("serve"))?;
         }
         () = shutdown_signal() => {
+            serving.connect.runtime.begin_shutdown();
             stop.notify_one();
             // Open subscriptions never end on their own; give requests a moment, then exit.
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
@@ -289,7 +280,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     if let Some(tailscale) = tailscale {
         tailscale.stop().await;
     }
-    crate::host::connect_tunnel::stop().await;
+    connect.stop().await;
     // Before the orchestrator, which the engine's steps still call into.
     serving.workflows.shutdown().await;
     orchestrator.shutdown().await;

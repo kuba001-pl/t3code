@@ -349,6 +349,7 @@ pub struct ConfigInputs<'a> {
     pub upload_route: UploadRoute,
     /// `ManagedProjectFolders.scratchRoot`, absent while threads without a project are off.
     pub scratch_root: Option<String>,
+    pub found: crate::discovery::Found,
 }
 
 /// `FeatureFlags` from `T3CODE_FEATURE_FLAGS` (`name[=value],...`; a bare name is on).
@@ -433,6 +434,14 @@ pub fn build_config(inputs: &ConfigInputs<'_>, compact: bool) -> Value {
     object.insert("providers".into(), Value::from(providers));
     let editors = crate::workspace::editor::available_editors();
     object.insert("availableEditors".into(), json!(editors.editors));
+    object.insert(
+        "remoteOpenTargets".into(),
+        json!(inputs.found.remote_open_targets),
+    );
+    object.insert(
+        "directEndpoints".into(),
+        json!(inputs.found.direct_endpoints),
+    );
     object.insert(
         "observability".into(),
         config.observability.describe(&config.logs_dir()),

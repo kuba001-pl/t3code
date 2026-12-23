@@ -1,23 +1,37 @@
-//! `t3 up` (`cli/up.ts`): asks which devices may connect, writes that to `service.env` and has the
-//! background service take it on. This build cannot make a T3 Connect link or install the service,
-//! so it offers the local network only and otherwise names the command to keep running.
+//! `t3 up` (`cli/up.ts`): asks which devices may connect, links or unlinks T3 Connect, writes the
+//! local network's part to `service.env` and has the background service take it on. This build
+//! cannot install the service, so without one it names the command to keep running.
 
 use std::io::IsTerminal as _;
 
-use crate::config::ServerConfig;
+use crate::cloud::config::{self, LinkMode};
 use crate::host::managed_policy;
 
-use super::home::{self, Home};
+use super::connect::{Cloud, Install};
 use super::invocation::host_cli_hint;
 use super::parser::Args;
 use super::prompt::{Choice, SelectWords, confirm, multi_select};
 use super::service::env_file::ServiceEnv;
-use super::service::manager::{Host, Problem, Restarted, Service, compare_versions};
-use super::service::{CANNOT_INSTALL, serves_other_home, service_of};
+use super::service::manager::{Host, Problem, Restarted, compare_versions};
+use super::service::{reconcile, serves_other_home, service_of};
 use super::setup::{self, Setup};
 use super::{Failure, Outcome};
 
 const LAN: &str = "T3CODE_LAN";
+
+/// How the caller wants this machine reached; `None` keeps the route as it is, or asks.
+pub(super) struct Access {
+    pub connect: Option<bool>,
+    pub lan: Option<bool>,
+    pub yes: bool,
+    pub headless: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Routes {
+    connect: bool,
+    lan: bool,
+}
 
 const WORDS: SelectWords = SelectWords {
     all: "Select all",
@@ -25,17 +39,17 @@ const WORDS: SelectWords = SelectWords {
     invert: "Invert selection",
 };
 
-fn next_steps(setup: &Setup, lan: bool, base_dir: Option<&str>) -> String {
+fn next_steps(routes: Routes, installed: bool, base_dir: Option<&str>) -> String {
     let mut lines = Vec::new();
-    if setup.connect == Some(true) {
+    if routes.connect {
         lines.push("On your other device, sign in to T3 Connect with the same account.".to_owned());
     }
-    if lan {
+    if routes.lan {
         let pair = host_cli_hint("pair", base_dir, &[]);
         lines.push(format!("Run `{pair}`. Use the code on your other device."));
     }
     if lines.is_empty() {
-        lines.push(if setup.service.installed {
+        lines.push(if installed {
             "Remote access is off. T3 Code still runs here in the background.".into()
         } else {
             let run = host_cli_hint("", base_dir, &[]);
@@ -57,40 +71,62 @@ fn print_serve_command(reason: &str, lan: bool, base_dir: Option<&str>) {
     }
 }
 
-/// The local network choice, asked for unless a flag or `--yes` settles it; `None` when the
-/// question was left.
-fn choose_lan(
-    args: &Args,
+/// `planRoutes`, asked about unless a flag or `--yes` settles it; `None` when the question was
+/// left. Any route flag means that nothing is asked and the other route stays as it is.
+fn choose_routes(
+    access: &Access,
     before: &Setup,
     interactive: bool,
     base_dir: Option<&str>,
-) -> Result<Option<bool>, Failure> {
-    let flag = args.given_flag("lan");
-    if flag.is_some() || args.given_flag("connect").is_some() {
-        return Ok(Some(flag.unwrap_or(before.lan)));
+) -> Result<Option<Routes>, Failure> {
+    let on = before.connect == Some(true);
+    if access.lan.is_some() || access.connect.is_some() {
+        return Ok(Some(Routes {
+            connect: access.connect.unwrap_or(on),
+            lan: access.lan.unwrap_or(before.lan),
+        }));
     }
+    let start = Routes {
+        // A new machine starts from T3 Connect.
+        connect: on || (!before.service.installed && before.connect.is_some()),
+        lan: before.lan,
+    };
     if interactive {
         if before.service.installed {
             println!("Current setup\n{}\n", setup::format(before, base_dir));
         }
-        let choice = Choice {
+        let connect = before.connect.map(|_| Choice {
+            title: "T3 Connect".into(),
+            description: Some("Creates a tunnel to control your PC."),
+            selected: start.connect,
+        });
+        let offers_connect = connect.is_some();
+        let lan = Choice {
             title: "Local network".into(),
             description: Some("LAN and tailnet. Pairing code required."),
-            selected: before.lan,
+            selected: start.lan,
         };
-        let picked = multi_select("Allow connections through:", &WORDS, vec![choice]);
-        return Ok(picked.map(|picked| !picked.is_empty()));
+        let choices = connect.into_iter().chain([lan]).collect();
+        let picked = multi_select("Allow connections through:", &WORDS, choices);
+        return Ok(picked.map(|picked| Routes {
+            connect: offers_connect && picked.contains(&0),
+            lan: picked.contains(&usize::from(offers_connect)),
+        }));
     }
-    if !args.flag("yes") && !before.service.installed {
-        return Err(Failure::User(
-            "No terminal. Choose access with --lan, or use --yes for the default. See `t3 up --help`."
-                .into(),
-        ));
+    if !access.yes && !before.service.installed {
+        let flags = if before.connect.is_some() {
+            "--connect or --lan"
+        } else {
+            "--lan"
+        };
+        return Err(Failure::User(format!(
+            "No terminal. Choose access with {flags}, or use --yes for the default. See `t3 up --help`."
+        )));
     }
-    Ok(Some(before.lan))
+    Ok(Some(start))
 }
 
-fn refuse_what_policy_forbids() -> Outcome {
+fn refuse_remote_clients() -> Outcome {
     match managed_policy::current() {
         Some(policy) if !managed_policy::allows_remote_clients(&policy.document) => {
             Err(Failure::error(
@@ -102,34 +138,76 @@ fn refuse_what_policy_forbids() -> Outcome {
     }
 }
 
-fn set_up(args: &Args, service: &Service, config: &ServerConfig) -> Outcome {
-    let base_dir = args.text("base-dir");
-    let write_lan = |value: Option<&str>| ServiceEnv::read(&config.base_dir)?.set(LAN, value);
-    let before = setup::read(service, config)?;
-    if let Some(other) = &before.service.other_base_dir {
-        return Err(serves_other_home(other, config));
+/// What a failed service step has to put back, so that the choices match what still runs.
+struct Undo<'a> {
+    cloud: &'a Cloud,
+    lan: Option<String>,
+    /// A link this run asked for, and whether one that only publishes was there before.
+    linked: bool,
+    published_only: bool,
+}
+
+impl Undo<'_> {
+    /// The sign-in stays. With the link goes any tunnel the failed start stored, so that another
+    /// run sees a change and restarts.
+    async fn run(&self) -> Outcome {
+        ServiceEnv::read(&self.cloud.home.config.base_dir)?.set(LAN, self.lan.as_deref())?;
+        if !self.linked {
+            return Ok(());
+        }
+        if self.published_only {
+            let secrets = &self.cloud.connect.secrets;
+            return config::set_desired_link(secrets, Some(LinkMode::PublishOnly))
+                .map_err(|error| Failure::error("SecretStoreError", error));
+        }
+        self.cloud.disconnect(false).await.map(drop)
     }
-    let connect = args.given_flag("connect");
-    if connect.is_some_and(|on| on != before.connect.unwrap_or(false)) {
+}
+
+pub(super) async fn set_up(args: &Args, access: &Access) -> Outcome {
+    let cloud = Cloud::open(args)?;
+    let home = &cloud.home.config;
+    let host = Host::this();
+    let service = service_of(home, &host);
+    let base_dir = args.text("base-dir");
+    let write_lan = |value: Option<&str>| ServiceEnv::read(&home.base_dir)?.set(LAN, value);
+    let before = setup::read(&service, home)?;
+    // Before any question or change.
+    if let Some(other) = &before.service.other_base_dir {
+        return Err(serves_other_home(other, home));
+    }
+    if before.connect.is_none() && access.connect == Some(true) {
         return Err(Failure::User(
             "T3 Connect is unavailable in this build.".into(),
         ));
     }
+    let on = before.connect == Some(true);
+    let published_only = before.connect.is_some()
+        && config::desired_link(&cloud.connect.secrets)
+            .map_err(|error| Failure::error("SecretStoreError", error))?
+            == Some(LinkMode::PublishOnly);
     let interactive =
-        !args.flag("yes") && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let Some(lan) = choose_lan(args, &before, interactive, base_dir)? else {
+        !access.yes && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let Some(routes) = choose_routes(access, &before, interactive, base_dir)? else {
         println!("Nothing changed.");
         return Ok(());
     };
-    if lan && !before.lan {
-        refuse_what_policy_forbids()?;
+    if routes.connect && !on {
+        cloud.require_allowed()?;
+    }
+    if routes.lan && !before.lan {
+        refuse_remote_clients()?;
     }
     let installed = before.service.installed;
-    if !installed && !lan && before.connect != Some(true) {
+    // Nothing to run in the background, but a route left on is still turned off.
+    if !installed && !routes.connect && !routes.lan {
+        if on || before.connect_revoked {
+            cloud.disconnect(false).await?;
+        }
         if before.lan {
             write_lan(Some("false"))?;
         }
-        println!("{}", next_steps(&before, false, base_dir));
+        println!("{}", next_steps(routes, false, base_dir));
         return Ok(());
     }
 
@@ -138,7 +216,9 @@ fn set_up(args: &Args, service: &Service, config: &ServerConfig) -> Outcome {
         version.is_some_and(|version| compare_versions(version, crate::server_version()).is_gt());
     // A stopped service needs a start even when nothing else changed.
     let stopped = before.service.problems.contains(&Problem::ServiceStopped);
-    let restart = installed && (before.service.current || newer) && (lan != before.lan || stopped);
+    // The service reads both routes only when it starts.
+    let changes = routes.lan != before.lan || (routes.connect && !on);
+    let restart = installed && (before.service.current || newer) && (changes || stopped);
     let update = installed && !before.service.current && !newer && !stopped;
     if (restart || update) && interactive && !stopped {
         let question = if update {
@@ -152,19 +232,39 @@ fn set_up(args: &Args, service: &Service, config: &ServerConfig) -> Outcome {
         }
     }
 
-    let previous = ServiceEnv::read(&config.base_dir)?
-        .get(LAN)
-        .map(str::to_owned);
+    if routes.connect && !on {
+        let linked = cloud
+            .link(access.headless, LinkMode::Managed, Install::Quietly)
+            .await?;
+        let Some(identity) = linked else {
+            return Ok(());
+        };
+        let identity = identity
+            .filter(|identity| !identity.is_empty())
+            .map_or_else(String::new, |identity| format!(" as {identity}"));
+        println!("✓ Signed in to T3 Connect{identity}");
+    }
+    // A running server unlinks at once; when that fails, only a restart stops its tunnel.
+    let unlink_failed = !routes.connect
+        && (on || before.connect_revoked)
+        && cloud.disconnect(false).await?;
+    let undo = Undo {
+        cloud: &cloud,
+        lan: ServiceEnv::read(&home.base_dir)?.get(LAN).map(str::to_owned),
+        linked: routes.connect && !on,
+        published_only,
+    };
     // Also with no service manager: the file records the choice that `t3 status` shows.
-    write_lan(Some(if lan { "true" } else { "false" }))?;
+    write_lan(Some(if routes.lan { "true" } else { "false" }))?;
     if let Some(host) = &before.host {
         eprintln!(
             "T3CODE_HOST={host} in service.env overrides the network choice. Remove it to apply it."
         );
     }
 
+    let mut started = false;
     if !before.service.supported {
-        print_serve_command("Background service unavailable.", lan, base_dir);
+        print_serve_command("Background service unavailable.", routes.lan, base_dir);
     } else {
         if let Some(version) = version.filter(|_| newer) {
             println!("Keeping installed service version t3@{version}.");
@@ -172,50 +272,77 @@ fn set_up(args: &Args, service: &Service, config: &ServerConfig) -> Outcome {
         if update && !interactive {
             println!("Updating T3 Code. Running agent turns will stop.");
         }
-        if !newer && !before.service.current {
+        let failed = match if newer { Ok(()) } else { reconcile(&service, home) } {
+            Ok(()) => None,
+            Err(Failure::User(message)) => Some(message),
+            Err(error) => return Err(error),
+        };
+        let restart = restart || (unlink_failed && installed);
+        if let Some(reason) = failed {
+            let reason = format!("Service setup failed: {reason}");
             if installed {
-                // The old service still runs on the old value.
-                write_lan(previous.as_deref())?;
+                // The old service still runs on the old values, and a second server would clash
+                // with it.
+                undo.run().await?;
                 let up = host_cli_hint("up", base_dir, &[]);
-                println!("Service setup failed: {CANNOT_INSTALL} Fix that, then run `{up}` again.");
+                println!("{reason} Fix that, then run `{up}` again.");
             } else {
-                let reason = format!("Service setup failed: {CANNOT_INSTALL}");
-                print_serve_command(&reason, lan, base_dir);
+                print_serve_command(&reason, routes.lan, base_dir);
             }
         } else if restart {
-            if !interactive && !stopped {
-                println!("Restarting T3 Code. Running agent turns will stop.");
-            }
-            let outcome = service.restart().inspect_err(|_| {
-                // The failed restart may have started it with the new value.
-                if write_lan(previous.as_deref()).is_ok() {
-                    let _ = service.restart();
+            let only_unlinked = !(changes || stopped);
+            let question = "The running service still has T3 Connect on. Restart it? Running agent turns will stop.";
+            if only_unlinked && interactive && confirm(question, true) != Some(true) {
+                let command = host_cli_hint("service restart", base_dir, &[]);
+                println!("Run `{command}` to turn T3 Connect off.");
+            } else {
+                if !interactive && !stopped {
+                    println!("Restarting T3 Code. Running agent turns will stop.");
                 }
-            })?;
-            match outcome {
-                Restarted::Done => {}
-                Restarted::Queued => {
-                    println!("Restart queued. This session will disconnect.");
+                match service.restart() {
+                    Ok(Restarted::Done) => started = true,
+                    Ok(Restarted::Queued) => {
+                        println!("Restart queued. This session will disconnect.");
+                    }
+                    Ok(Restarted::Skipped) => println!(
+                        "The installed service was not restarted. Run `t3 service status` to see why."
+                    ),
+                    Err(error) => {
+                        // The failed restart may have started it with the new values.
+                        undo.run().await?;
+                        let _ = service.restart();
+                        return Err(error);
+                    }
                 }
-                Restarted::Skipped => println!(
-                    "The installed service was not restarted. Run `t3 service status` to see why."
-                ),
             }
         }
     }
+    let reached = if started && routes.connect && !on {
+        cloud.wait_for_reachability().await
+    } else {
+        Ok(())
+    };
 
     // From what took effect: a failed service step can undo a choice.
-    let after = setup::read(service, config)?;
+    let after = setup::read(&service, home)?;
+    let took = Routes {
+        connect: after.connect == Some(true),
+        lan: after.lan,
+    };
     println!(
         "\nThis machine\n{}\n\n{}",
         setup::format(&after, base_dir),
-        next_steps(&after, after.lan, base_dir)
+        next_steps(took, after.service.installed, base_dir)
     );
-    Ok(())
+    reached
 }
 
-pub fn run(args: &Args) -> Outcome {
-    let home = Home::open(home::config(args)?)?;
-    let host = Host::this();
-    set_up(args, &service_of(&home.config, &host), &home.config)
+pub async fn run(args: &Args) -> Outcome {
+    let access = Access {
+        connect: args.given_flag("connect"),
+        lan: args.given_flag("lan"),
+        yes: args.flag("yes"),
+        headless: args.flag("headless"),
+    };
+    set_up(args, &access).await
 }

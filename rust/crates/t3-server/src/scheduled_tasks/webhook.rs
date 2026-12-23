@@ -18,6 +18,7 @@ use super::{
     run_task_for, service, write,
 };
 use crate::SharedState;
+use crate::cloud::jwt;
 use crate::host::managed_policy;
 use crate::host::telemetry::js_trim;
 use crate::orchestration::str_field;
@@ -37,7 +38,6 @@ const REPLAY_KEPT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const RELAY_CLAIM_KEPT_MS: i64 = 48 * 60 * 60 * 1000;
 /// Covers the relay's 24-hour hold plus a margin.
 const MAX_PROOF_AGE_S: f64 = 25.0 * 60.0 * 60.0;
-const CLOCK_TOLERANCE_S: f64 = 60.0;
 
 /// One request to a task's URL.
 pub struct Delivery {
@@ -1310,13 +1310,15 @@ pub fn verify_relay_delivery(
     };
     let key = read("cloud-mint-ed25519-public-key")?;
     let issuer = read("cloud-relay-issuer").or_else(|| read("cloud-relay-url"))?;
-    let claims = verify_relay_jwt(
+    let claims = jwt::verify(
         &key,
         proof,
-        "t3-relay-hook-delivery+jwt",
-        js_trim(&issuer).trim_end_matches('/'),
-        &format!("t3-env:{environment_id}"),
-        MAX_PROOF_AGE_S,
+        &jwt::Expected {
+            typ: jwt::HOOK_DELIVERY,
+            issuer: jwt::normalize_issuer(&issuer),
+            audience: &format!("t3-env:{environment_id}"),
+            max_age_s: MAX_PROOF_AGE_S,
+        },
         now_ms(),
     )?;
     let claim = |name: &str| claims[name].as_str().map(js_trim);
@@ -1332,66 +1334,4 @@ pub fn verify_relay_delivery(
         id: id.to_owned(),
         received_at: received_at.to_owned(),
     })
-}
-
-/// The Ed25519 key of an SPKI PEM.
-fn ed25519_public_key(pem: &str) -> Option<[u8; 32]> {
-    const SPKI_PREFIX: [u8; 12] = [
-        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-    ];
-    let pem = pem.replace("\\n", "\n");
-    let body = pem
-        .trim()
-        .strip_prefix("-----BEGIN PUBLIC KEY-----")?
-        .strip_suffix("-----END PUBLIC KEY-----")?;
-    let der = base64::engine::general_purpose::STANDARD
-        .decode(body.split_whitespace().collect::<String>())
-        .ok()?;
-    der.strip_prefix(&SPKI_PREFIX)?.try_into().ok()
-}
-
-/// `verifyRelayJwt`: an EdDSA token of this type, issuer and audience, within its lifetime.
-pub fn verify_relay_jwt(
-    public_key: &str,
-    token: &str,
-    typ: &str,
-    issuer: &str,
-    audience: &str,
-    max_age_s: f64,
-    now: i64,
-) -> Option<Value> {
-    let key = ed25519_public_key(public_key)?;
-    let decode = |part: &str| {
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(part)
-            .ok()
-    };
-    let (signed, signature) = token.rsplit_once('.')?;
-    let (header, payload) = signed.split_once('.')?;
-    let head: Value = serde_json::from_slice(&decode(header)?).ok()?;
-    if head["alg"] != "EdDSA"
-        || head.get("crit").is_some()
-        || !head["typ"]
-            .as_str()
-            .is_some_and(|found| found.eq_ignore_ascii_case(typ))
-    {
-        return None;
-    }
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
-        .verify(signed.as_bytes(), &decode(signature)?)
-        .ok()?;
-    let claims: Value = serde_json::from_slice(&decode(payload)?).ok()?;
-    let now = now as f64 / 1000.0;
-    let time = |name: &str| claims.get(name).map(Value::as_f64);
-    let for_us = match &claims["aud"] {
-        Value::String(aud) => aud == audience,
-        Value::Array(all) => all.iter().any(|aud| aud == audience),
-        _ => false,
-    };
-    let issued = time("iat")??;
-    let live = time("exp").is_none_or(|exp| exp.is_some_and(|exp| now < exp + CLOCK_TOLERANCE_S))
-        && time("nbf").is_none_or(|nbf| nbf.is_some_and(|nbf| nbf <= now + CLOCK_TOLERANCE_S))
-        && issued <= now + CLOCK_TOLERANCE_S
-        && now - issued <= max_age_s + CLOCK_TOLERANCE_S;
-    (claims["iss"] == issuer && for_us && live).then_some(claims)
 }

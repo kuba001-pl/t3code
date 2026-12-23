@@ -4,7 +4,7 @@
 
 mod config;
 mod otlp;
-mod sink;
+pub(crate) mod sink;
 
 use axum::Router;
 use axum::body::Body;
@@ -70,7 +70,12 @@ impl Traces {
 
     async fn forward(&self, endpoint: &Endpoint, kind: &str, body: Vec<u8>) -> Result<(), String> {
         let client = self.client.as_ref().ok_or("no HTTP client")?;
-        let mut request = client.post(&endpoint.url);
+        let url = url::Url::parse(&endpoint.url).map_err(|error| error.to_string())?;
+        // As `fetch` does, which takes no address with credentials.
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("its address includes credentials".into());
+        }
+        let mut request = client.post(url);
         for (name, value) in &endpoint.headers {
             request = request.header(name, value);
         }

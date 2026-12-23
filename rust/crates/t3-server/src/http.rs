@@ -73,6 +73,7 @@ fn api(state: SharedState) -> Router {
         .merge(crate::mcp::routes())
         .merge(crate::host::mcp_relay::routes())
         .merge(crate::mcp_oauth::routes())
+        .merge(crate::cloud::http::routes())
         .merge(crate::peer::pairing::routes())
         .merge(crate::peer::serve::routes())
         .merge(crate::host::assets::routes())
@@ -93,7 +94,7 @@ pub(crate) fn json_response(status: StatusCode, body: Value) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
-fn no_store(mut response: Response) -> Response {
+pub(crate) fn no_store(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
@@ -532,7 +533,10 @@ async fn browser_session(
             no_store(response)
         }
         Ok(Err(ConsumeFailure::ScopeNotGranted)) => request_invalid("scope_not_granted"),
-        Ok(Err(ConsumeFailure::Invalid)) => auth_failure(CredentialFailure::Invalid),
+        // Only a client that proves its key can wait for an approval, and this one has none.
+        Ok(Err(ConsumeFailure::Invalid | ConsumeFailure::ApprovalPending { .. })) => {
+            auth_failure(CredentialFailure::Invalid)
+        }
         Err(error) => internal_error("browser_session_issuance_failed", error),
     }
 }
@@ -637,7 +641,22 @@ async fn oauth_token(
                 Err(ConsumeFailure::Invalid) => {
                     return Ok(Err(auth_failure(CredentialFailure::Invalid)));
                 }
+                Err(ConsumeFailure::ApprovalPending { pairing_link_id }) => {
+                    let auth = &inner.auth;
+                    auth.record_connect_request(connection, &pairing_link_id, &client)?;
+                    return Ok(Err(json_response(
+                        StatusCode::FORBIDDEN,
+                        json!({
+                            "_tag": "EnvironmentConnectApprovalPendingError",
+                            "code": "connect_approval_pending",
+                            "traceId": auth::trace_id(),
+                        }),
+                    )));
+                }
             };
+            if let Some(key) = key.filter(|_| grant.subject == auth::CLOUD_CONNECT_SUBJECT) {
+                inner.auth.trust_connect_device(connection, key, &client)?;
+            }
             if let Some(proof) = &proof
                 && let Err(failure) = inner.auth.spend_binding_proof(&grant.subject, proof)
             {

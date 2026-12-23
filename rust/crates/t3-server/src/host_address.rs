@@ -23,7 +23,7 @@ pub fn is_loopback_name(host: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
-fn is_shared_address_space(address: Ipv4Addr) -> bool {
+pub fn is_shared_address_space(address: Ipv4Addr) -> bool {
     let [first, second, ..] = address.octets();
     first == 100 && (64..=127).contains(&second)
 }
@@ -46,7 +46,7 @@ pub fn is_private_network_address(address: IpAddr) -> bool {
 }
 
 /// Interfaces of containers and virtual machines, which no other device reaches.
-fn is_virtual_interface(name: &str) -> bool {
+pub fn is_virtual_interface(name: &str) -> bool {
     const PREFIXES: [&str; 14] = [
         "docker",
         "veth",
@@ -80,15 +80,26 @@ fn is_virtual_interface(name: &str) -> bool {
         || (cfg!(target_os = "linux") && CONTAINERS.iter().any(|prefix| name.starts_with(prefix)))
 }
 
-/// `(interface, address)` of this machine, grouped by interface as `os.networkInterfaces()` is.
+/// One address of an interface that is up, as `os.networkInterfaces()` lists them.
+#[derive(Debug, Clone)]
+pub struct Interface {
+    pub name: String,
+    pub address: IpAddr,
+    /// A loopback interface.
+    pub internal: bool,
+}
+
+/// The addresses of this machine, grouped by interface.
 #[cfg(unix)]
-fn interface_addresses() -> Vec<(String, IpAddr)> {
+pub fn interfaces() -> Vec<Interface> {
+    use nix::net::if_::InterfaceFlags;
     let Ok(found) = nix::ifaddrs::getifaddrs() else {
         return Vec::new();
     };
     let mut names: Vec<String> = Vec::new();
     let mut addresses = Vec::new();
-    for interface in found {
+    let up = InterfaceFlags::IFF_UP | InterfaceFlags::IFF_RUNNING;
+    for interface in found.filter(|interface| interface.flags.contains(up)) {
         let Some(address) = interface.address else {
             continue;
         };
@@ -102,27 +113,31 @@ fn interface_addresses() -> Vec<(String, IpAddr)> {
         if !names.contains(&interface.interface_name) {
             names.push(interface.interface_name.clone());
         }
-        addresses.push((interface.interface_name, address));
+        addresses.push(Interface {
+            internal: interface.flags.contains(InterfaceFlags::IFF_LOOPBACK),
+            name: interface.interface_name,
+            address,
+        });
     }
-    addresses.sort_by_key(|(name, _)| names.iter().position(|known| known == name));
+    addresses.sort_by_key(|address| names.iter().position(|known| *known == address.name));
     addresses
 }
 
 #[cfg(not(unix))]
-fn interface_addresses() -> Vec<(String, IpAddr)> {
+pub fn interfaces() -> Vec<Interface> {
     Vec::new()
 }
 
 /// `resolveHeadlessConnectionString`: the address another device would reach this server at.
 pub fn connection_string(host: Option<&str>, port: u16, private_network_only: bool) -> String {
-    let host = connection_host(host, private_network_only, interface_addresses());
+    let host = connection_host(host, private_network_only, interfaces());
     format!("http://{}:{port}", format_host_for_url(&host))
 }
 
 fn connection_host(
     host: Option<&str>,
     private_network_only: bool,
-    mut interfaces: Vec<(String, IpAddr)>,
+    mut interfaces: Vec<Interface>,
 ) -> String {
     let bare = |host: &str| {
         host.strip_prefix('[')
@@ -141,14 +156,14 @@ fn connection_host(
     } else {
         "127.0.0.1"
     };
-    interfaces.retain(|(name, address)| {
-        !address.is_loopback() && !(private_network_only && is_virtual_interface(name))
+    interfaces.retain(|interface| {
+        !interface.internal && !(private_network_only && is_virtual_interface(&interface.name))
     });
     if private_network_only {
         // A user-made bridge may be a container network, so it comes last.
-        interfaces.sort_by_key(|(name, _)| name.starts_with("br-"));
+        interfaces.sort_by_key(|interface| interface.name.starts_with("br-"));
     }
-    let v4 = interfaces.iter().filter_map(|(_, address)| match address {
+    let v4 = interfaces.iter().filter_map(|interface| match &interface.address {
         IpAddr::V4(address) => Some(*address),
         IpAddr::V6(_) => None,
     });
@@ -167,8 +182,8 @@ fn connection_host(
         .or_else(|| {
             interfaces
                 .iter()
-                .find(|(_, address)| address.is_ipv6())
-                .map(|(_, address)| address.to_string())
+                .find(|interface| interface.address.is_ipv6())
+                .map(|interface| interface.address.to_string())
         })
         .unwrap_or_else(|| own.to_owned())
 }
@@ -179,15 +194,19 @@ mod tests {
 
     #[test]
     fn a_shared_server_names_the_address_other_devices_reach() {
-        let interfaces: Vec<(String, IpAddr)> = [
+        let interfaces: Vec<Interface> = [
             ("docker0", "172.17.0.1"),
             ("br-lan", "10.9.0.1"),
             ("tailscale0", "100.100.1.2"),
             ("eth0", "192.168.1.5"),
         ]
-        .map(|(name, address)| (name.to_owned(), address.parse().expect("address")))
+        .map(|(name, address)| Interface {
+            name: name.to_owned(),
+            address: address.parse().expect("address"),
+            internal: false,
+        })
         .to_vec();
-        let host = |private, interfaces: &[(String, IpAddr)]| {
+        let host = |private, interfaces: &[Interface]| {
             connection_host(Some("0.0.0.0"), private, interfaces.to_vec())
         };
         assert_eq!(host(false, &interfaces), "172.17.0.1");
