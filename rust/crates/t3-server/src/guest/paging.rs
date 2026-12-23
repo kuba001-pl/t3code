@@ -517,33 +517,38 @@ struct Selection {
     folded: HashMap<String, Value>,
 }
 
-/// `retainedWindowRows`: the rows of the newest turns, at most `limit` of them unless the newest
-/// turn fits a page whole. `rows` are one thread's visible rows in order, `live` the ordinals of
-/// the items of the run at work.
-fn select_window(
-    rows: &[Row],
-    limit: usize,
+/// Where a window can begin.
+pub struct Edge {
+    /// The newest rows start here; `None` when the window can reach the thread's start.
+    pub boundary: Option<i64>,
+    /// The newest turns a person started, newest first.
+    user_turns: Vec<i64>,
+}
+
+/// The lower edge of a window over one thread's visible items, which its messages and
+/// notifications decide.
+pub fn window_edge<'a>(
+    items: impl Iterator<Item = &'a Value>,
     window: Window,
     has_run: &dyn Fn(&str) -> bool,
-    fold: Option<(Fold, &FoldFacts)>,
-    live: &[i64],
-) -> Selection {
-    let mut starts: Vec<(i64, bool)> = rows
-        .iter()
-        .filter(|row| is_turn_start(row.item))
-        .map(|row| (row.ordinal(), is_user_turn(row.item)))
-        .collect();
+) -> Edge {
+    let ordinal = |item: &Value| item["ordinal"].as_i64().unwrap_or(0);
+    let mut starts: Vec<(i64, bool)> = Vec::new();
     let mut started: HashSet<&str> = HashSet::new();
-    for row in rows {
-        if matches!(
-            str_field(row.item, "type"),
-            Some("user_message" | "notification")
-        ) && let Some(run) = row.run()
+    for item in items {
+        let kind = str_field(item, "type");
+        if !matches!(kind, Some("user_message" | "notification")) {
+            continue;
+        }
+        if is_turn_start(item) {
+            starts.push((ordinal(item), is_user_turn(item)));
+        }
+        if let Some(run) = run_id(item)
             && started.insert(run)
-            && row.item["type"] == "notification"
+            && kind == Some("notification")
             && has_run(run)
         {
-            starts.push((row.ordinal(), false));
+            starts.push((ordinal(item), false));
         }
     }
     starts.sort_unstable_by(|a, b| b.cmp(a));
@@ -560,8 +565,26 @@ fn select_window(
         starts.last().map(|(ordinal, _)| *ordinal)
     } else {
         None
+    };
+    Edge {
+        boundary,
+        user_turns,
     }
-    .unwrap_or(0);
+}
+
+/// `retainedWindowRows`: the rows of the newest turns, at most `limit` of them unless the newest
+/// turn fits a page whole. `rows` are one thread's visible rows in order, `live` the ordinals of
+/// the items of the run at work.
+fn select_window(
+    rows: &[Row],
+    limit: usize,
+    window: Window,
+    has_run: &dyn Fn(&str) -> bool,
+    fold: Option<(Fold, &FoldFacts)>,
+    live: &[i64],
+) -> Selection {
+    let edge = window_edge(rows.iter().map(|row| row.item), window, has_run);
+    let (boundary, user_turns) = (edge.boundary.unwrap_or(0), edge.user_turns);
     let mut folds = Folds::default();
     if let (Some((fold, facts)), Some(latest)) = (fold, user_turns.first()) {
         folds = fold_window(rows, fold, facts, boundary, *latest, limit, live);
@@ -1148,6 +1171,10 @@ pub fn snapshot_window(
     retain("turnItems", &|item| {
         field_in(item, "id", &shown) || is_open_card(item)
     });
+    let rows = projection["nodes"].as_array_mut();
+    rows.into_iter()
+        .flatten()
+        .for_each(|node| bodies.load_node(node));
     if window.prune_messages {
         let items = array(projection, "turnItems");
         let kept = needed_messages(projection, items, messages, &user_messages, false);
@@ -1570,9 +1597,13 @@ impl PageRequest {
         self.fold.is_some() || self.work
     }
 
-    /// Whether replies fold too, which reads the tools between them.
-    pub fn needs_tools(&self) -> bool {
-        self.fold == Some(Fold::Turn) || self.work
+    /// The folding whose facts the page needs of each item; opening a fold can plan whole turns.
+    pub fn fold_read(&self) -> Option<Fold> {
+        if self.work {
+            Some(Fold::Turn)
+        } else {
+            self.fold
+        }
     }
 }
 

@@ -11,7 +11,8 @@ use serde_json::{Map, Value, json};
 use super::shell::{decode_app_thread, inherited_run_fork};
 use super::wire::{project_context_handoff, project_rewind_checkpoint, turn_item_for_wire};
 use super::{default_key, locale_compare, normalize_dates, parse_payload, str_field};
-use crate::guest::folding::with_deferred_work;
+use crate::guest::folding::{Fold, with_deferred_work};
+use crate::guest::paging::{Window, window_edge};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ThreadReadError {
@@ -24,6 +25,8 @@ pub enum ThreadReadError {
 pub struct ThreadSnapshot {
     pub snapshot_sequence: i64,
     pub projection: Value,
+    /// The ordinal the thread's work items were read from.
+    pub floor: i64,
 }
 
 /// `ProviderThread` decoding defaults.
@@ -57,15 +60,22 @@ fn payloads(connection: &Connection, sql: &str, thread_id: &str) -> rusqlite::Re
     rows.map(|text| parse_payload(&text?)).collect()
 }
 
-/// How a projection reads the items of the thread's work, which hold nearly all of its bytes.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// How a projection reads the items and nodes of the thread's work, which hold nearly all of its
+/// bytes.
+#[derive(Clone, Copy)]
 enum Items {
     Whole,
-    /// Work items as sketches: their columns alone, for a caller that keeps a few of them and has
-    /// [`Bodies`] load those. With `tools`, also what tells replies between the work apart.
-    Sketched {
-        tools: bool,
-    },
+    Sketched(Sketch),
+}
+
+/// Work items and nodes read as sketches: their columns alone, for a caller that keeps a few of
+/// them and has [`Bodies`] load those.
+#[derive(Clone, Copy)]
+pub struct Sketch {
+    /// Leaves out work items below this window, of a thread that shows no other's.
+    pub window: Option<Window>,
+    /// Also reads what decides whether whole turns fold.
+    pub fold: Option<Fold>,
 }
 
 const SKETCH: &str = "sketch";
@@ -74,44 +84,137 @@ fn is_sketch(item: &Value) -> bool {
     item.get(SKETCH).is_some()
 }
 
+/// A sketch of the columns that hold something.
+fn sketch(columns: &[(&str, Option<String>)]) -> Map<String, Value> {
+    let mut out = Map::with_capacity(columns.len() + 3);
+    out.insert(SKETCH.into(), json!(true));
+    for (key, value) in columns {
+        if let Some(value) = value {
+            out.insert((*key).into(), json!(value));
+        }
+    }
+    out
+}
+
+/// The items and the ordinal its work was read from.
 fn read_items(
+    connection: &Connection,
+    thread: &Value,
+    thread_id: &str,
+    runs: &[Value],
+    attempts: &[Value],
+    items: Items,
+) -> rusqlite::Result<(Vec<Value>, i64)> {
+    let Items::Sketched(Sketch { window, fold }) = items else {
+        let items = payloads(
+            connection,
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 ORDER BY ordinal ASC, turn_item_id ASC",
+            thread_id,
+        )?;
+        return Ok((items, i64::MIN));
+    };
+    let mut statement = connection.prepare_cached(
+        "SELECT ordinal, turn_item_id, payload_json FROM orchestration_v2_projection_turn_items
+         WHERE thread_id = ?1
+           AND type NOT IN ('command_execution', 'reasoning', 'file_change', 'file_search', 'web_search', 'dynamic_tool')
+         ORDER BY ordinal ASC, turn_item_id ASC",
+    )?;
+    let talk: Vec<(i64, String, Value)> = statement
+        .query_map([thread_id], |row| {
+            let payload = parse_payload(&row.get::<_, String>(2)?)?;
+            Ok((row.get(0)?, row.get(1)?, payload))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut floor = i64::MIN;
+    if let Some(window) = window
+        && inherited_run_fork(thread).is_none()
+    {
+        let items: Vec<&Value> = talk.iter().map(|(.., item)| item).collect();
+        let visible = visibility(runs.iter().map(run_fields), attempts, &items);
+        let shown = items.into_iter().filter(|item| visible.is_visible(item));
+        let has_run = |id: &str| runs.iter().any(|run| str_field(run, "id") == Some(id));
+        if let Some(edge) = window_edge(shown, window, &has_run).boundary {
+            floor = edge;
+            // A run folds as a whole, so its work below the window counts.
+            if fold.is_some() {
+                floor = connection.query_row(
+                    "SELECT COALESCE(MIN(ordinal), ?2) FROM orchestration_v2_projection_turn_items
+                     WHERE thread_id = ?1 AND run_id IN (
+                       SELECT run_id FROM orchestration_v2_projection_turn_items
+                       WHERE thread_id = ?1 AND ordinal >= ?2)",
+                    rusqlite::params![thread_id, edge],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                floor = floor.min(edge);
+            }
+        }
+    }
+    let mut statement = connection.prepare_cached(
+        "SELECT ordinal, turn_item_id, run_id, node_id, parent_item_id, status, type,
+           CASE WHEN ?2 AND type = 'dynamic_tool' THEN json_extract(payload_json, '$.toolName') END,
+           CASE WHEN ?2 AND type = 'command_execution' THEN json_extract(payload_json, '$.input') END
+         FROM orchestration_v2_projection_turn_items
+         WHERE thread_id = ?1 AND ordinal >= ?3
+           AND type IN ('command_execution', 'reasoning', 'file_change', 'file_search', 'web_search', 'dynamic_tool')
+         ORDER BY ordinal ASC, turn_item_id ASC",
+    )?;
+    let whole_turns = fold == Some(Fold::Turn);
+    let work: Vec<(i64, String, Value)> = statement
+        .query_map(rusqlite::params![thread_id, whole_turns, floor], |row| {
+            let (ordinal, id): (i64, String) = (row.get(0)?, row.get(1)?);
+            let mut item = sketch(&[
+                ("id", Some(id.clone())),
+                ("threadId", Some(thread_id.to_owned())),
+                ("runId", row.get(2)?),
+                ("nodeId", row.get(3)?),
+                ("parentItemId", row.get(4)?),
+                ("status", row.get(5)?),
+                ("type", row.get(6)?),
+                ("toolName", row.get(7)?),
+                ("input", row.get(8)?),
+            ]);
+            item.insert("ordinal".into(), json!(ordinal));
+            Ok((ordinal, id, Value::Object(item)))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut merged = Vec::with_capacity(talk.len() + work.len());
+    let (mut talk, mut work) = (talk.into_iter().peekable(), work.into_iter().peekable());
+    loop {
+        let next = match (talk.peek(), work.peek()) {
+            (Some(left), Some(right)) if (left.0, &left.1) < (right.0, &right.1) => talk.next(),
+            (_, Some(_)) => work.next(),
+            _ => talk.next(),
+        };
+        let Some((.., item)) = next else { break };
+        merged.push(item);
+    }
+    Ok((merged, floor))
+}
+
+fn read_nodes(
     connection: &Connection,
     thread_id: &str,
     items: Items,
 ) -> rusqlite::Result<Vec<Value>> {
-    let Items::Sketched { tools } = items else {
+    if matches!(items, Items::Whole) {
         return payloads(
             connection,
-            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 ORDER BY ordinal ASC, turn_item_id ASC",
+            "SELECT payload_json FROM orchestration_v2_projection_nodes AS node WHERE node.thread_id = ?1 ORDER BY COALESCE(node.started_at, ''), node.node_id ASC",
             thread_id,
         );
-    };
+    }
     let mut statement = connection.prepare_cached(
-        "SELECT CASE WHEN type NOT IN ('command_execution', 'reasoning', 'file_change', 'file_search', 'web_search', 'dynamic_tool') THEN payload_json END,
-           turn_item_id, run_id, node_id, parent_item_id, ordinal, status, type,
-           CASE WHEN ?2 AND type = 'dynamic_tool' THEN json_extract(payload_json, '$.toolName') END,
-           CASE WHEN ?2 AND type = 'command_execution' THEN json_extract(payload_json, '$.input') END
-         FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1
-         ORDER BY ordinal ASC, turn_item_id ASC",
+        "SELECT node_id, run_id, parent_node_id, kind, status FROM orchestration_v2_projection_nodes
+         WHERE thread_id = ?1 ORDER BY COALESCE(started_at, ''), node_id ASC",
     )?;
-    let rows = statement.query_map(rusqlite::params![thread_id, tools], |row| {
-        if let Some(payload) = row.get::<_, Option<String>>(0)? {
-            return parse_payload(&payload);
-        }
-        let text = |index: usize| row.get::<_, Option<String>>(index);
-        Ok(json!({
-            SKETCH: true,
-            "id": text(1)?,
-            "threadId": thread_id,
-            "runId": text(2)?,
-            "nodeId": text(3)?,
-            "parentItemId": text(4)?,
-            "ordinal": row.get::<_, i64>(5)?,
-            "status": text(6)?,
-            "type": text(7)?,
-            "toolName": text(8)?,
-            "input": text(9)?,
-        }))
+    let rows = statement.query_map([thread_id], |row| {
+        Ok(Value::Object(sketch(&[
+            ("id", row.get(0)?),
+            ("runId", row.get(1)?),
+            ("parentNodeId", row.get(2)?),
+            ("kind", row.get(3)?),
+            ("status", row.get(4)?),
+        ])))
     })?;
     rows.collect()
 }
@@ -136,26 +239,43 @@ impl<'a> Bodies<'a> {
         if !is_sketch(item) {
             return;
         }
+        let whole = self.read(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ?1",
+            item,
+        );
+        if let Some(mut whole) = whole {
+            turn_item_for_wire(&mut whole);
+            if let Some(work) = item.get("deferredWork") {
+                with_deferred_work(&mut whole, work.clone());
+            }
+            *item = whole;
+        }
+    }
+
+    /// Fills `node` in if it is a sketch.
+    pub fn load_node(&self, node: &mut Value) {
+        if !is_sketch(node) {
+            return;
+        }
+        let whole = self.read(
+            "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE node_id = ?1",
+            node,
+        );
+        if let Some(whole) = whole {
+            *node = whole;
+        }
+    }
+
+    fn read(&self, sql: &str, sketch: &Value) -> Option<Value> {
         let read = || {
-            let mut statement = self.connection.prepare_cached(
-                "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ?1",
-            )?;
-            let payload: String = statement.query_row([str_field(item, "id")], |row| row.get(0))?;
+            let mut statement = self.connection.prepare_cached(sql)?;
+            let id = str_field(sketch, "id");
+            let payload: String = statement.query_row([id], |row| row.get(0))?;
             parse_payload(&payload)
         };
-        match read() {
-            Ok(payload) => {
-                let mut whole = payload;
-                turn_item_for_wire(&mut whole);
-                if let Some(work) = item.get("deferredWork") {
-                    with_deferred_work(&mut whole, work.clone());
-                }
-                *item = whole;
-            }
-            Err(error) => {
-                self.failure.borrow_mut().get_or_insert(error);
-            }
-        }
+        read()
+            .map_err(|error| self.failure.borrow_mut().get_or_insert(error).to_string())
+            .ok()
     }
 
     pub fn finish(self) -> rusqlite::Result<()> {
@@ -173,7 +293,7 @@ struct Visibility {
 fn visibility<'a>(
     runs: impl Iterator<Item = (&'a str, &'a str, bool)>,
     attempts: &[Value],
-    items: &[Value],
+    items: &[impl std::borrow::Borrow<Value>],
 ) -> Visibility {
     let mut statuses: HashMap<String, String> = HashMap::new();
     for (id, status, started) in runs {
@@ -201,7 +321,7 @@ fn visibility<'a>(
     }
     let mut interrupt_runs: HashSet<String> = HashSet::new();
     if !superseded.is_empty() {
-        for item in items {
+        for item in items.iter().map(std::borrow::Borrow::borrow) {
             if str_field(item, "type") == Some("run_interrupt_request")
                 && str_field(item, "status") != Some("cancelled")
                 && let Some(run) = str_field(item, "runId")
@@ -349,7 +469,7 @@ fn read_projection(
     thread_id: &str,
     seen: &HashSet<String>,
     items: Items,
-) -> Result<Value, ThreadReadError> {
+) -> Result<(Value, i64), ThreadReadError> {
     let thread_payload: Option<String> = connection
         .query_row(
             "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?1 LIMIT 1",
@@ -362,7 +482,6 @@ fn read_projection(
     )?;
     decode_app_thread(&mut thread);
 
-    let turn_items = read_items(connection, thread_id, items)?;
     let runs = payloads(
         connection,
         "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1 ORDER BY ordinal ASC",
@@ -373,11 +492,8 @@ fn read_projection(
         "SELECT payload_json FROM orchestration_v2_projection_run_attempts WHERE thread_id = ?1 ORDER BY run_id ASC, attempt_ordinal ASC",
         thread_id,
     )?;
-    let nodes = payloads(
-        connection,
-        "SELECT payload_json FROM orchestration_v2_projection_nodes AS node WHERE node.thread_id = ?1 ORDER BY COALESCE(node.started_at, ''), node.node_id ASC",
-        thread_id,
-    )?;
+    let (turn_items, floor) = read_items(connection, &thread, thread_id, &runs, &attempts, items)?;
+    let nodes = read_nodes(connection, thread_id, items)?;
     let subagents = payloads(
         connection,
         "SELECT payload_json FROM orchestration_v2_projection_subagents AS subagent WHERE thread_id = ?1 ORDER BY COALESCE(started_at, ''), subagent_id ASC",
@@ -479,7 +595,7 @@ fn read_projection(
     let mut projection = Value::Object(projection);
     let visible = visible_turn_items(connection, thread_id, &projection, seen, items)?;
     projection["visibleTurnItems"] = Value::Array(visible);
-    Ok(projection)
+    Ok((projection, floor))
 }
 
 fn visible_turn_items(
@@ -523,7 +639,7 @@ fn visible_turn_items(
         .unwrap_or_default();
     let mut seen_next = seen.clone();
     seen_next.insert(thread_id.to_owned());
-    let source = read_projection(connection, source_id, &seen_next, items)?;
+    let (source, _) = read_projection(connection, source_id, &seen_next, items)?;
     let inherited = visible_items_through_run(&source, source_run_id, &inherited_run_ids);
     let marker = json!({
         "id": format!("turn-item:fork:{}", str_field(thread, "id").unwrap_or(thread_id)),
@@ -667,14 +783,14 @@ pub fn read_thread_snapshot(
     read_snapshot(connection, thread_id, Items::Whole)
 }
 
-/// [`read_thread_snapshot`] with its work items as sketches, for a caller that shows a few rows
-/// and loads them through [`Bodies`]. Folding whole turns needs `tools`.
+/// [`read_thread_snapshot`] with its work as sketches, for a caller that shows a few rows and
+/// loads them through [`Bodies`].
 pub fn read_thread_sketch(
     connection: &Connection,
     thread_id: &str,
-    tools: bool,
+    sketch: Sketch,
 ) -> Result<ThreadSnapshot, ThreadReadError> {
-    read_snapshot(connection, thread_id, Items::Sketched { tools })
+    read_snapshot(connection, thread_id, Items::Sketched(sketch))
 }
 
 fn read_snapshot(
@@ -682,7 +798,7 @@ fn read_snapshot(
     thread_id: &str,
     items: Items,
 ) -> Result<ThreadSnapshot, ThreadReadError> {
-    let projection = read_projection(connection, thread_id, &HashSet::new(), items)?;
+    let (projection, floor) = read_projection(connection, thread_id, &HashSet::new(), items)?;
     if projection["thread"]
         .get("deletedAt")
         .is_some_and(|d| !d.is_null())
@@ -698,6 +814,7 @@ fn read_snapshot(
     Ok(ThreadSnapshot {
         snapshot_sequence,
         projection: project_for_wire(projection),
+        floor,
     })
 }
 
@@ -710,7 +827,8 @@ pub fn read_thread_transcript(
     connection: &Connection,
     thread_id: &str,
 ) -> Result<Option<Value>, ThreadReadError> {
-    let mut projection = read_projection(connection, thread_id, &HashSet::new(), Items::Whole)?;
+    let (mut projection, _) =
+        read_projection(connection, thread_id, &HashSet::new(), Items::Whole)?;
     let thread = &projection["thread"];
     if !thread["deletedAt"].is_null() {
         return Err(ThreadReadError::NotFound(thread_id.to_owned()));
@@ -857,4 +975,5 @@ pub fn read_thread_projection(
     thread_id: &str,
 ) -> Result<Value, ThreadReadError> {
     read_projection(connection, thread_id, &HashSet::new(), Items::Whole)
+        .map(|(projection, _)| projection)
 }

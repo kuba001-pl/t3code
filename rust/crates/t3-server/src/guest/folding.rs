@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::{Map, Value, json};
 
 use super::paging::{encode_cursor, id_text};
@@ -58,19 +58,24 @@ pub struct FoldFacts {
 static NO_FACTS: LazyLock<Facts> = LazyLock::new(Facts::default);
 
 impl FoldFacts {
-    /// The facts of every thread a projection's timeline shows items of.
-    pub fn of_timeline(connection: &Connection, projection: &Value) -> rusqlite::Result<Self> {
+    /// The facts of every thread a projection's timeline shows items of, of those from `floor` on.
+    pub fn of_timeline(
+        connection: &Connection,
+        projection: &Value,
+        floor: i64,
+    ) -> rusqlite::Result<Self> {
         let rows = projection["visibleTurnItems"].as_array();
         let threads = rows
             .into_iter()
             .flatten()
             .filter_map(|row| str_field(row, "sourceThreadId"));
-        Self::read(connection, threads)
+        Self::read(connection, threads, floor)
     }
 
     fn read<'a>(
         connection: &Connection,
         threads: impl IntoIterator<Item = &'a str>,
+        floor: i64,
     ) -> rusqlite::Result<Self> {
         let mut facts = Self::default();
         let mut read = HashSet::new();
@@ -103,9 +108,9 @@ impl FoldFacts {
                      WHERE run_id = item.run_id
                        AND root_node_id = COALESCE(node.root_node_id, item.node_id)
                      ORDER BY attempt_ordinal DESC LIMIT 1)
-                 WHERE item.thread_id = ?1",
+                 WHERE item.thread_id = ?1 AND item.ordinal >= ?2",
             )?;
-            let rows = statement.query_map([thread], |row| {
+            let rows = statement.query_map(params![thread, floor], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     Facts {

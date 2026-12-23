@@ -23,7 +23,7 @@ use crate::host::assets::signer::{self, BASE64URL};
 use crate::orchestration::engine::CommitError;
 use crate::orchestration::guest_share::{self, BUSY, FILES_BUSY, INACTIVE, USED};
 use crate::orchestration::str_field;
-use crate::orchestration::thread::{Bodies, ThreadReadError, read_thread_sketch};
+use crate::orchestration::thread::{Bodies, Sketch, ThreadReadError, read_thread_sketch};
 
 pub use uploads::Upload;
 
@@ -571,13 +571,16 @@ pub(crate) async fn read_history_page(
     let read_id = thread_id.to_owned();
     state
         .read(move |connection| {
-            let tools = request.needs_tools();
-            let snapshot = match read_thread_sketch(connection, &read_id, tools) {
+            let sketch = Sketch {
+                window: None,
+                fold: request.fold_read(),
+            };
+            let snapshot = match read_thread_sketch(connection, &read_id, sketch) {
                 Ok(snapshot) => snapshot,
                 Err(error) => return Ok(Err(error)),
             };
             let facts = if request.needs_facts() {
-                folding::FoldFacts::of_timeline(connection, &snapshot.projection)?
+                folding::FoldFacts::of_timeline(connection, &snapshot.projection, snapshot.floor)?
             } else {
                 folding::FoldFacts::default()
             };

@@ -13,7 +13,7 @@ use super::engine::Published;
 use super::live::{self, Chunks};
 use super::text_deltas::Encoder;
 use super::thread::{
-    Bodies, ThreadReadError, ThreadSnapshot, read_thread_sketch, read_thread_snapshot,
+    Bodies, Sketch, ThreadReadError, ThreadSnapshot, read_thread_sketch, read_thread_snapshot,
 };
 use super::wire_compact::{BodyDeduper, compact_projection, compact_stream_item};
 use crate::guest::coalesce::{Coalescer, Offer, WINDOW};
@@ -117,11 +117,15 @@ pub fn read_window(
     window: Window,
     fold: Option<Fold>,
 ) -> Result<ThreadSnapshot, ThreadReadError> {
-    let mut snapshot = read_thread_sketch(connection, thread_id, fold == Some(Fold::Turn))?;
+    let sketch = Sketch {
+        window: Some(window),
+        fold,
+    };
+    let mut snapshot = read_thread_sketch(connection, thread_id, sketch)?;
     let projection = &mut snapshot.projection;
     let presented = super::shell::presented_run(connection, thread_id)?;
     let facts = match fold {
-        Some(_) => FoldFacts::of_timeline(connection, projection)?,
+        Some(_) => FoldFacts::of_timeline(connection, projection, snapshot.floor)?,
         None => FoldFacts::default(),
     };
     let fold = fold.map(|fold| (fold, &facts));
