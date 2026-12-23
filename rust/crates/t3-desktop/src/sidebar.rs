@@ -8,6 +8,7 @@ mod drag;
 mod drop;
 mod groups;
 mod hover_card;
+mod pressure;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -67,6 +68,13 @@ pub struct Sidebar {
     /// hover style, because the swap changes layout.
     hovered: Option<ThreadId>,
     hover_card: hover_card::HoverCard,
+    /// The details of the notice about a strained machine.
+    pressure_open: bool,
+    pressure_focus: gpui_kit::FocusHandle,
+    /// The pointer is over the notice itself, which toggles its details.
+    over_pressure: bool,
+    /// Draws the notice again on the minute, while there is one.
+    pressure_clock: Option<Task<()>>,
     /// The session state cards show (shell, providers, selection); other changes don't redraw.
     seen: (u64, u64, Selection, crate::session::Page),
     scroll: gpui_kit::ScrollHandle,
@@ -135,6 +143,10 @@ impl Sidebar {
             group_buttons: Rc::default(),
             hovered: None,
             hover_card: hover_card::HoverCard::default(),
+            pressure_open: false,
+            pressure_focus: cx.focus_handle(),
+            over_pressure: false,
+            pressure_clock: None,
             seen,
             scroll: gpui_kit::ScrollHandle::new(),
             gesture: None,
@@ -551,6 +563,11 @@ impl Sidebar {
                                         theme.muted_foreground.opacity(0.65),
                                     ))
                                 },
+                            )
+                            .children(
+                                pressure::note(session.machine(thread.server), &thread.id).map(
+                                    |_| icon("triangle-alert", px(12.), theme.warning_foreground),
+                                ),
                             )
                             .child(
                                 div()
@@ -1263,7 +1280,7 @@ impl Sidebar {
                 .h(px(24.))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_size(px(10.))
+                .text_size(px(11.))
                 .line_height(px(24.))
                 .text_color(theme.sidebar_muted_foreground)
                 .child(
@@ -1445,6 +1462,7 @@ impl Render for Sidebar {
         let query = self.search.read(cx).value().trim().to_lowercase();
         self.refresh_shelves(query.clone(), cx);
         let toggled = crate::thread_groups::toggled(cx);
+        let pressure = self.pressure_notice(&theme, cx);
         let session = self.session.read(cx);
         let issues = (session.machines.iter()).any(|machine| machine.supports("issues"));
         let now = time::now();
@@ -1617,6 +1635,7 @@ impl Render for Sidebar {
                     .child(list)
                     .child(crate::ui::scroll_fades(&self.scroll, 12., background)),
             )
+            .children(pressure)
             .child(self.footer(issues, &theme, cx))
             .child(div().absolute().top_0().child(drag::probe(
                 cx.entity(),

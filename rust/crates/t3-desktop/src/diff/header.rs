@@ -1145,7 +1145,7 @@ pub fn render(
                 .gap_1()
                 .mr_1()
                 .font_family(MONO_FONT)
-                .text_size(px(10.))
+                .text_size(px(11.))
                 .child(
                     div()
                         .text_color(view::addition_foreground(theme))

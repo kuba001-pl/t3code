@@ -359,7 +359,7 @@ fn run(
         }
         // `expand fold|group|entry|plan`: opens every closed row of a kind in the timeline.
         "expand" => {
-            use crate::timeline::{Row, entry_key, plan_key};
+            use crate::timeline::{Row, entry_key, plan_key, subagents_key};
             let thread = session.read(cx).thread.clone();
             thread.update(cx, |thread, cx| {
                 let Some(detail) = &thread.detail else {
@@ -393,6 +393,9 @@ fn run(
                         ) => vec![entry_key(&detail.rows[*item].item)],
                         ("plan", Row::Plan { item, open: false }) => {
                             vec![plan_key(&detail.rows[*item].item)]
+                        }
+                        ("subagents", Row::Subagents { items, open: false }) => {
+                            vec![subagents_key(&detail.rows[items[0]].item)]
                         }
                         _ => Vec::new(),
                     })

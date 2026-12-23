@@ -406,6 +406,17 @@ impl gpui_kit::Render for Tip {
     }
 }
 
+/// `outline-2 outline-ring` around a control in the text.
+pub fn outline(theme: &Theme) -> gpui_kit::BoxShadow {
+    gpui_kit::BoxShadow {
+        color: theme.ring,
+        offset: gpui_kit::point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(2.),
+        inset: false,
+    }
+}
+
 /// The tooltip surface, for popovers placed by their owner (`side="bottom"` and the like).
 pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
     div()

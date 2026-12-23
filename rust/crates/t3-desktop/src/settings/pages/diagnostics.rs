@@ -820,8 +820,8 @@ fn resource_telemetry(
                 .flex_none()
                 .items_center()
                 .gap_2()
-                .text_size(px(10.))
-                .line_height(px(14.))
+                .text_size(px(11.))
+                .line_height(px(16.))
                 .text_color(muted(theme, 0.65))
                 .child(dot(
                     if has && sampling > 0. { rgb(SUCCESS).into() } else { muted(theme, 0.55) },

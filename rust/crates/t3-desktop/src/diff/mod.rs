@@ -351,8 +351,6 @@ impl DiffPanel {
                 },
             ),
         ];
-        let default_collapsed = crate::settings::store::client_value("diffFilesCollapsed", cx);
-        let _ = default_collapsed;
         Self {
             session,
             model,
@@ -456,6 +454,9 @@ impl DiffPanel {
     }
 
     fn files_collapsed_default(&self, cx: &mut App) -> bool {
+        if matches!(self.choice(cx), Choice::ToolCall(_)) && self.pull_request.is_none() {
+            return false;
+        }
         crate::settings::store::client_value("diffFilesCollapsed", cx)
             .as_bool()
             .unwrap_or(true)
@@ -1801,8 +1802,8 @@ fn recorded_content<'a>(
                     .id(*label)
                     .overflow_x_scroll()
                     .font_family(crate::assets::MONO_FONT)
-                    .text_size(px(10.))
-                    .line_height(px(14.))
+                    .text_size(px(11.))
+                    .line_height(px(16.))
                     .map(|block| {
                         if wraps {
                             block
@@ -1962,8 +1963,8 @@ impl DiffPanel {
                 .bg(theme.muted.opacity(0.4))
                 .px_3()
                 .py(px(6.))
-                .text_size(px(10.))
-                .line_height(px(14.))
+                .text_size(px(11.))
+                .line_height(px(16.))
                 .text_color(theme.muted_foreground)
                 .child(text)
         };
@@ -2003,7 +2004,7 @@ impl DiffPanel {
                     div().px_3().child(
                         div()
                             .mb_2()
-                            .text_size(px(10.))
+                            .text_size(px(11.))
                             .text_color(theme.error_foreground.opacity(0.8))
                             .child(error.clone()),
                     ),

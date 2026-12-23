@@ -125,7 +125,7 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
         // No specific icon: the language itself, in mono `text-2xs`.
         div()
             .font_family(MONO_FONT)
-            .text_size(px(10.))
+            .text_size(px(11.))
             .truncate()
             .child(data.lang.clone())
             .into_any_element()

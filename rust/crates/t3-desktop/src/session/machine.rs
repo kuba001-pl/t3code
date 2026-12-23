@@ -315,8 +315,10 @@ impl Machine {
                 self.server_config["usageLimitSources"] = payload["sources"].take();
             }
             ServerConfigEvent::HostPressureUpdated { payload } => {
+                if self.server_config["hostPressure"] == payload {
+                    return false;
+                }
                 self.server_config["hostPressure"] = payload;
-                return false;
             }
             _ => return false,
         }
