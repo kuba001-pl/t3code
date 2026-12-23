@@ -956,7 +956,7 @@ impl Render for FilePreview {
                     text.clone(),
                     self.lines.clone(),
                     (!wrap).then_some(self.scroll_x),
-                    0,
+                    [0; 2],
                     |_, _| {},
                     move |scroll_x, cx| {
                         let _ = view.update(cx, |this, cx| {

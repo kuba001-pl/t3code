@@ -50,6 +50,15 @@ pub struct Target {
     pub trail: Option<String>,
 }
 
+/// A line a search opened its file at (`revealLine`).
+pub struct Reveal {
+    pub path: String,
+    pub line: usize,
+    /// The file shows as source until its rendered view is asked for.
+    pub source: bool,
+    pub scrolled: bool,
+}
+
 /// What the surface asks the right panel to do (`onOpenFile`, `onNavigateFolder`, …).
 pub enum FilesEvent {
     /// `openFile(path, tabMode)`: `kept` false opens the preview tab.
@@ -147,6 +156,7 @@ pub struct FilesPanel {
     pub table: Option<(Arc<Text>, Entity<table::TablePreview>)>,
     /// The editor's caret line (1-based), drawn as the current line.
     pub active_line: usize,
+    pub revealed: Option<Reveal>,
     pub code: ListState,
     pub tree_scroll: UniformListScrollHandle,
     pub crumb_menu: Option<CrumbMenu>,
@@ -230,6 +240,7 @@ impl FilesPanel {
             wrap_override: None,
             table: None,
             active_line: 1,
+            revealed: None,
             code: ListState::new(0, ListAlignment::Top, px(800.)),
             tree_scroll: UniformListScrollHandle::new(),
             crumb_menu: None,
@@ -250,26 +261,7 @@ impl FilesPanel {
 
     /// `activeCwd`: the thread's worktree, else its project's folder.
     pub fn workspace(&self, cx: &App) -> Option<(String, String)> {
-        let session = self.session.read(cx);
-        let (worktree, project) = match &session.selection {
-            Selection::Thread(id) => {
-                let thread = session.shell.threads.get(id)?;
-                (thread.worktree_path.clone(), thread.project_id.clone())
-            }
-            Selection::Draft { project, .. } => (None, project.clone()),
-            Selection::None => return None,
-        };
-        let name = session
-            .shell
-            .projects
-            .iter()
-            .find(|p| p.id == project)
-            .map(|p| p.title.clone())?;
-        let cwd = worktree
-            .filter(|path| !path.is_empty())
-            .or_else(|| session.project_root(&project))
-            .filter(|path| !path.is_empty())?;
-        Some((cwd, name))
+        self.session.read(cx).workspace()
     }
 
     pub fn absolute(&self, path: &str) -> Option<String> {
@@ -315,6 +307,17 @@ impl FilesPanel {
                 self.focus_search = true;
             }
         }
+        cx.notify();
+    }
+
+    /// Marks `line` of the file at `path` and scrolls to it, or forgets the line marked.
+    pub fn reveal_line(&mut self, path: String, line: Option<usize>, cx: &mut Context<Self>) {
+        self.revealed = line.map(|line| Reveal {
+            path,
+            line,
+            source: true,
+            scrolled: false,
+        });
         cx.notify();
     }
 

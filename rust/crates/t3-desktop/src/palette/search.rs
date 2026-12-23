@@ -136,6 +136,27 @@ impl Field {
     }
 }
 
+/// `findMatchIndices`: where the letters of `query` are in `value`, in order; none unless all
+/// are there.
+pub(super) fn letters(value: &str, query: &str) -> Vec<Range<usize>> {
+    let (value, query) = (Field::new(value), Field::new(query));
+    let mut wanted = query.text.iter().peekable();
+    let mut found: Vec<Range<usize>> = Vec::new();
+    for (index, c) in value.text.iter().enumerate() {
+        if wanted.next_if_eq(&c).is_some() {
+            let range = value.source(&(index..index + 1));
+            match found.last_mut() {
+                Some(last) if last.end == range.start => last.end = range.end,
+                _ => found.push(range),
+            }
+        }
+    }
+    if wanted.peek().is_some() {
+        found.clear();
+    }
+    found
+}
+
 /// After a non-letter, at a camelCase or digit boundary, or at any Chinese or Japanese letter.
 fn starts_word(before: Option<char>, previous: Option<char>, c: char, next: Option<char>) -> bool {
     if !c.is_alphanumeric() && !is_symbol(c) {

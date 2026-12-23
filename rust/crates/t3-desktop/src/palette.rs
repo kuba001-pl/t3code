@@ -3,6 +3,7 @@
 //! this client can run, recent threads, and with a query also threads, projects and submenu
 //! options.
 
+mod finder;
 mod search;
 
 use std::collections::HashMap;
@@ -70,6 +71,9 @@ enum View {
     /// The repository to clone, then where to (`AddProjectCloneFlow`), as a `Browse` view.
     Repository,
     Browse,
+    /// The open project's files, and what they contain (`finder.rs`).
+    Files,
+    Contents,
 }
 
 /// Where a cloned project comes from.
@@ -125,6 +129,8 @@ enum Act {
     LinkPullRequest(ThreadId),
     /// Opens a tab of the right panel.
     Panel(Surface),
+    /// Opens a file of the project in the right panel.
+    OpenFile(String),
 }
 
 #[derive(Clone)]
@@ -132,6 +138,7 @@ enum ItemIcon {
     Lucide(&'static str),
     /// A source control host's mark.
     Host(String),
+    File(String),
     Project(ProjectId),
     /// Submenu options draw no icon.
     None,
@@ -179,6 +186,13 @@ enum Detail {
     },
     /// A checked option (`titleTrailingContent`: a check at the row's end).
     Checked,
+    /// A file's path after its name, with the letters `searched` for in each.
+    File {
+        name: Vec<std::ops::Range<usize>>,
+        path: String,
+        marks: Vec<std::ops::Range<usize>>,
+        searched: bool,
+    },
 }
 
 /// A row that can be pinned: a machine, or a project on each of its machines.
@@ -229,6 +243,11 @@ pub enum PaletteEvent {
     OpenSettings(&'static str),
     /// Close, then open this tab of the right panel.
     OpenPanel(Surface),
+    /// Close, then open a file in the right panel, at a line when one was picked.
+    OpenFile {
+        path: String,
+        line: Option<usize>,
+    },
     ToggleThemeEditor,
     LinkPullRequest(ThreadId),
 }
@@ -250,6 +269,7 @@ pub struct Palette {
     /// The views under this one and their queries, given back on Back.
     stack: Vec<(View, String)>,
     browse: BrowseState,
+    finder: finder::Finder,
     /// The machine picked for a project to add.
     on: Option<ServerKey>,
     /// What Copy thread copies, as the workspace was when the palette opened.
@@ -308,6 +328,9 @@ impl Palette {
                             this.back(window, cx);
                         }
                         this.ensure_listing(cx);
+                        if this.finding() {
+                            this.finder_typed(cx);
+                        }
                         cx.notify();
                     }
                 }),
@@ -331,6 +354,7 @@ impl Palette {
             view: View::Root,
             stack: Vec::new(),
             browse: BrowseState::default(),
+            finder: finder::Finder::default(),
             on: None,
             creating: false,
             hosts: None,
@@ -395,6 +419,10 @@ impl Palette {
         self.highlight = None;
         self.highlight_cleared = view != View::Root;
         self.scroll.set_offset(point(px(0.), px(0.)));
+        // The field holds the new query from here on.
+        self.input
+            .update(cx, |input, cx| input.set_value(query, window, cx));
+        self.open_finder(cx);
         let repository = self
             .source
             .as_ref()
@@ -406,7 +434,9 @@ impl Palette {
                     repository_hint(kind)
                 ),
             });
+        let finder = self.finder_placeholder();
         let placeholder = match view {
+            View::Files | View::Contents => &finder,
             View::Repository => repository.as_deref().unwrap_or_default(),
             View::Root => "Search commands, projects, and threads...",
             View::NewProject => "Project name",
@@ -414,8 +444,7 @@ impl Palette {
             _ => "Search...",
         };
         self.input.update(cx, |input, cx| {
-            input.set_value(query, window, cx);
-            input.set_placeholder(placeholder, window, cx);
+            input.set_placeholder(placeholder.to_owned(), window, cx);
         });
         self.ensure_listing(cx);
         cx.notify();
@@ -1268,6 +1297,40 @@ impl Palette {
             ));
         }
         items.extend(self.thread_action_items(session, cx));
+        items.push(Item {
+            shortcut: crate::keybindings::shortcut("filePicker.toggle", "mod+p", cx),
+            ..plain_item(
+                "action:open-file-picker",
+                "file-search",
+                "Go to file",
+                &[
+                    "go to file",
+                    "open file",
+                    "file picker",
+                    "find file",
+                    "quick open",
+                ],
+                None,
+                Act::Open(View::Files),
+            )
+        });
+        items.push(Item {
+            shortcut: crate::keybindings::shortcut("projectSearch.toggle", "mod+shift+f", cx),
+            ..plain_item(
+                "action:search-project-contents",
+                "text-search",
+                "Search project contents",
+                &[
+                    "search project",
+                    "find in files",
+                    "grep",
+                    "content search",
+                    "text search",
+                ],
+                None,
+                Act::Open(View::Contents),
+            )
+        });
         let makes_projects = |machine: &&Machine| machine.new_projects_root.is_some();
         if session.connected_machines().iter().any(makes_projects) {
             items.push(plain_item(
@@ -1668,6 +1731,8 @@ impl Palette {
             return (groups, false);
         }
         match self.view {
+            View::Files => return (self.file_group().into_iter().collect(), false),
+            View::Contents => return (Vec::new(), false),
             View::NewProject => {
                 let machines = self.machine_items(session, "new-project");
                 let several = (machines.len() > 1).then_some(Group {
@@ -1774,7 +1839,9 @@ impl Palette {
                 label: "Sources",
                 items: self.source_items(session),
             }],
-            View::NewProject | View::Browse | View::Repository => Vec::new(),
+            View::NewProject | View::Browse | View::Repository | View::Files | View::Contents => {
+                Vec::new()
+            }
         };
         let Some(query) = query else {
             return (view_groups, actions_only);
@@ -2007,6 +2074,10 @@ impl Palette {
                 cx.emit(PaletteEvent::LinkPullRequest(thread));
                 return;
             }
+            Act::OpenFile(path) => {
+                cx.emit(PaletteEvent::OpenFile { path, line: None });
+                return;
+            }
             Act::Panel(surface) => {
                 cx.emit(PaletteEvent::OpenPanel(surface));
                 return;
@@ -2074,6 +2145,18 @@ impl Palette {
 
     /// Runs a key on the palette; false when the search field keeps it.
     pub fn key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.finding() {
+            match key {
+                "escape" => {
+                    self.back(window, cx);
+                    return true;
+                }
+                "enter" if self.view == View::Files && self.finder_waits() => return true,
+                "backspace" => return false,
+                _ if self.view == View::Contents => return self.contents_key(key, cx),
+                _ => {}
+            }
+        }
         let items = self.items(cx);
         match key {
             "up" | "down" => {
@@ -2162,6 +2245,10 @@ impl Palette {
 
     /// `scrollCommandPaletteRowIntoView`: the first item scrolls to the top.
     fn scroll_to(&self, item_index: usize, cx: &App) {
+        if self.view == View::Files {
+            self.reveal_file(item_index);
+            return;
+        }
         if item_index == 0 {
             self.scroll.set_offset(point(px(0.), px(0.)));
             return;
@@ -2202,7 +2289,9 @@ impl Palette {
         if modifiers.control || modifiers.alt || modifiers.platform || modifiers.shift {
             return;
         }
-        if self.key(&event.keystroke.key, window, cx) {
+        // Held Escape repeats; only a fresh press steps back.
+        let repeated = event.is_held && event.keystroke.key == "escape" && self.finding();
+        if repeated || self.key(&event.keystroke.key, window, cx) {
             cx.stop_propagation();
         }
     }
@@ -2722,6 +2811,7 @@ impl Palette {
                     .find(|project| &project.id == id);
                 project_icon(project, &item.title, px(16.), theme)
             }
+            ItemIcon::File(path) => crate::file_icons::entry_icon(path, px(16.), theme),
             ItemIcon::Host(kind) => crate::ui::host_mark(kind, px(16.), theme.muted_foreground),
             ItemIcon::None => div().into_any_element(),
         };
@@ -2735,6 +2825,23 @@ impl Palette {
             Detail::Inline(text) if !item.disabled => Some(text.clone()),
             _ => None,
         };
+        // `HighlightedFuzzyText`.
+        let marked = |text: SharedString, marks: &[std::ops::Range<usize>]| {
+            let mark = HighlightStyle {
+                color: Some(theme.foreground),
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..Default::default()
+            };
+            StyledText::new(text)
+                .with_highlights(marks.iter().map(|range| (range.clone(), mark)))
+                .into_any_element()
+        };
+        let inline = inline.map(IntoElement::into_any_element);
+        let inline = match &item.detail {
+            Detail::File { path, marks, .. } => Some(marked(path.clone().into(), marks)),
+            _ => inline,
+        };
+        let searched = matches!(item.detail, Detail::File { searched: true, .. });
         let inline = inline.map(|text| {
             div()
                 .flex_none()
@@ -2742,11 +2849,16 @@ impl Palette {
                 .min_w_0()
                 .truncate()
                 .text_xs()
-                .text_color(meta)
+                .text_color(if searched {
+                    theme.muted_foreground
+                } else {
+                    meta
+                })
                 .child(text)
         });
-        let title: AnyElement = match &item.bold {
-            Some(range) => StyledText::new(item.title.clone())
+        let title: AnyElement = match (&item.detail, &item.bold) {
+            (Detail::File { name, .. }, _) => marked(item.title.clone(), name),
+            (_, Some(range)) => StyledText::new(item.title.clone())
                 .with_highlights(vec![(
                     range.clone(),
                     HighlightStyle {
@@ -2755,7 +2867,7 @@ impl Palette {
                     },
                 )])
                 .into_any_element(),
-            None => item.title.clone().into_any_element(),
+            (_, None) => item.title.clone().into_any_element(),
         };
         let place = match &item.detail {
             Detail::Location { server, .. } => location(self.session.read(cx), *server),
@@ -2899,7 +3011,11 @@ impl Palette {
                                     .gap(px(6.))
                                     .h(px(20.))
                                     .text_sm()
-                                    .text_color(theme.foreground)
+                                    .text_color(if searched {
+                                        theme.muted_foreground
+                                    } else {
+                                        theme.foreground
+                                    })
                                     .children(leading)
                                     .child(div().min_w_0().truncate().child(title))
                                     .children(inline)
@@ -3076,10 +3192,13 @@ impl Palette {
                     .when_some(action, |row, action| {
                         row.child(hint(vec![text_key("Enter")], action))
                     })
-                    .when(self.view != View::Root, |row| {
+                    .when(self.view != View::Root && !self.finding(), |row| {
                         row.child(hint(vec![text_key("Backspace")], "Back"))
                     })
-                    .child(hint(vec![text_key("Esc")], "Close")),
+                    .child(hint(
+                        vec![text_key("Esc")],
+                        if self.finding() { "Back" } else { "Close" },
+                    )),
             )
     }
 }
@@ -3149,19 +3268,35 @@ impl Render for Palette {
                             .line_height(px(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child(group.label),
+                            .child(self.group_name(group)),
                     )
                     .into_any_element(),
             );
-            for item in &group.items {
-                rows.push(self.row(item, index, active == Some(index), &theme, cx));
+            let count = group.items.len();
+            let shown = if self.view == View::Files {
+                self.files_on_screen(count)
+            } else {
+                0..count
+            };
+            if shown.start > 0 {
+                rows.push(Self::file_spacer(shown.start));
+            }
+            for item in &group.items[shown.clone()] {
+                let at = index + shown.start;
+                rows.push(self.row(item, at, active == Some(at), &theme, cx));
                 index += 1;
+            }
+            if shown.end < count {
+                rows.push(Self::file_spacer(count - shown.end));
             }
         }
         let browsing = self.browsing(cx);
         let will_create = browsing && self.will_create(&items, cx);
         let browse_highlighted = browsing && self.browse_item_highlighted(&items);
-        let empty = if self.found.is_some() {
+        let files_message = self.files_message(cx);
+        let empty: &str = if self.view == View::Files {
+            &files_message
+        } else if self.found.is_some() {
             "Choose a destination path and press Enter to clone."
         } else if self.view == View::Repository {
             match &self.source {
@@ -3191,7 +3326,7 @@ impl Render for Palette {
             None
         };
         let show_empty = rows.is_empty() && !(browsing && browse_status.is_some());
-        let search_icon = if self.view != View::Root {
+        let search_icon = if self.view != View::Root && !self.finding() {
             div()
                 .id("palette-back")
                 .cursor_pointer()
@@ -3367,7 +3502,11 @@ impl Render for Palette {
             let row = row(glyph, found.title.clone(), found.address.clone());
             Some(div().flex_none().p_2().pb_0().child(heading).child(row))
         });
-        let footer_action = if self.view == View::NewProject {
+        let options = (self.view == View::Contents).then(|| self.search_options(&theme, cx));
+        let contents = (self.view == View::Contents).then(|| self.contents(&theme, cx));
+        let footer_action = if self.finding() {
+            Some("Open file")
+        } else if self.view == View::NewProject {
             Some(if active.is_none() { "Create" } else { "Select" })
         } else if browsing && !browse_highlighted {
             None
@@ -3404,6 +3543,7 @@ impl Render for Palette {
                     .w_full()
                     .max_w(px(576.))
                     .max_h(px(DIALOG_MAX_HEIGHT))
+                    .when(contents.is_some(), |popup| popup.h(px(DIALOG_MAX_HEIGHT)))
                     .rounded(RADIUS_2XL)
                     .border_1()
                     .border_color(border)
@@ -3434,6 +3574,7 @@ impl Render for Palette {
                                         128.
                                     }))
                                 })
+                                .when(options.is_some(), |row| row.pr(px(120.)))
                                 .child(
                                     div()
                                         .absolute()
@@ -3444,11 +3585,13 @@ impl Render for Palette {
                                 .child(
                                     Input::new(&self.input)
                                         .appearance(false)
+                                        .disabled(self.finding() && !self.has_target())
                                         .px_0()
                                         .h(px(36.))
                                         .text_sm(),
                                 )
-                                .children(accessory),
+                                .children(accessory)
+                                .children(options),
                         ),
                     )
                     .children(summary)
@@ -3462,7 +3605,9 @@ impl Render for Palette {
                             .text_color(theme.muted_foreground)
                             .child(status)
                     }))
-                    .child(if rows.is_empty() && !show_empty {
+                    .child(if let Some(contents) = contents {
+                        contents
+                    } else if rows.is_empty() && !show_empty {
                         div().into_any_element()
                     } else if rows.is_empty() {
                         div()
@@ -3472,7 +3617,7 @@ impl Render for Palette {
                             .text_sm()
                             .line_height(px(20.))
                             .text_color(theme.muted_foreground)
-                            .child(empty)
+                            .child(empty.to_owned())
                             .into_any_element()
                     } else {
                         // `CommandPanel`'s scroll area: the bar starts 8px down (`mt-2`).
@@ -3490,7 +3635,11 @@ impl Render for Palette {
                                     .flex_col()
                                     .flex_initial()
                                     .min_h_0()
-                                    .max_h(px(448.).min(viewport * 0.7))
+                                    .max_h(if self.view == View::Files {
+                                        px(544.).min(viewport * 0.76)
+                                    } else {
+                                        px(448.).min(viewport * 0.7)
+                                    })
                                     .overflow_y_scroll()
                                     .track_scroll(&self.scroll)
                                     .px_2()

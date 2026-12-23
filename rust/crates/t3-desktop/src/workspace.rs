@@ -1238,8 +1238,11 @@ impl Workspace {
 
     /// `commandPalette.toggle`.
     pub fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.is_some() {
-            self.close_palette(false, window, cx);
+        if let Some(palette) = self.palette.clone() {
+            // From a file search the shortcut goes to the commands.
+            if !palette.update(cx, |palette, cx| palette.leave_finder(window, cx)) {
+                self.close_palette(false, window, cx);
+            }
             return;
         }
         if self.session.read(cx).machines.is_empty() {
@@ -1267,6 +1270,15 @@ impl Workspace {
                     this.right_panel
                         .update(cx, |panel, cx| panel.open(surface.clone(), cx));
                 }
+                PaletteEvent::OpenFile { path, line } => {
+                    this.close_palette(false, window, cx);
+                    this.right_panel.update(cx, |panel, cx| {
+                        panel.open_file(path, true, cx);
+                        panel.files.update(cx, |files, cx| {
+                            files.reveal_line(path.clone(), *line, cx);
+                        });
+                    });
+                }
                 PaletteEvent::ToggleThemeEditor => {
                     this.close_palette(false, window, cx);
                     this.toggle_theme_editor(window, cx);
@@ -1278,6 +1290,18 @@ impl Workspace {
         ));
         self.palette = Some(palette);
         cx.notify();
+    }
+
+    /// `filePicker.toggle` and `projectSearch.toggle`.
+    fn toggle_finder(&mut self, contents: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_none() {
+            self.toggle_palette(window, cx);
+        }
+        if let Some(palette) = self.palette.clone() {
+            palette.update(cx, |palette, cx| {
+                palette.toggle_finder(contents, window, cx)
+            });
+        }
     }
 
     pub fn close_palette(
@@ -2092,6 +2116,16 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
                 this.toggle_palette(window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::ToggleFilePicker, window, cx| {
+                    this.toggle_finder(false, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::ToggleProjectSearch, window, cx| {
+                    this.toggle_finder(true, window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings("/settings/general", window, cx);
             }))

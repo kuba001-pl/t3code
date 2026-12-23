@@ -109,6 +109,9 @@ actions!(
         ToggleDiff,
         ToggleThreadDetails,
         TogglePalette,
+        /// `filePicker.toggle` and `projectSearch.toggle`.
+        ToggleFilePicker,
+        ToggleProjectSearch,
         NewThread,
         NewLocalThread,
         NewScratchThread,
@@ -199,6 +202,12 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
         (
             pick("cmd-k", "ctrl-k"),
             "commandPalette.toggle",
+            not_terminal,
+        ),
+        (pick("cmd-p", "ctrl-p"), "filePicker.toggle", not_terminal),
+        (
+            pick("cmd-shift-f", "ctrl-shift-f"),
+            "projectSearch.toggle",
             not_terminal,
         ),
         (

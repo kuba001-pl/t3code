@@ -216,12 +216,12 @@ pub(crate) fn wrap_action(
 }
 
 /// A file's lines with their numbers and colours: long ones wrapped, or with `scroll_x` shifted
-/// sideways. `active` is the caret line, 0 for none.
+/// sideways. `active` are the caret's line and the one a search opened, 0 for none.
 pub(crate) fn source_preview(
     text: Arc<Text>,
     state: gpui_kit::ListState,
     scroll_x: Option<f32>,
-    active: usize,
+    active: [usize; 2],
     on_line: impl Fn(usize, &mut App) + 'static,
     on_scroll_x: impl Fn(f32, &mut App) + 'static,
     theme: &Theme,
@@ -250,7 +250,7 @@ pub(crate) fn source_preview(
                 let names = text.names.get(index).map_or(&[][..], Vec::as_slice);
                 let content =
                     crate::diff::view::highlighted(line, names, &[], colors.bg, palette.as_ref());
-                let is_active = index + 1 == active;
+                let is_active = active.contains(&(index + 1));
                 let (on_line, on_scroll_x) = (on_line.clone(), on_scroll_x.clone());
                 div()
                     .id(("code-line", index))
@@ -701,7 +701,7 @@ impl FilesPanel {
         let previewing = !is_folder;
         let wrap = self.word_wrap(cx);
         let mode = Rendered::of(name_of(&path), None).filter(|_| text.is_some());
-        let rendered = mode.is_some_and(|mode| mode.preferred(cx));
+        let rendered = self.rendered(mode, cx).is_some();
         // `showsRawText`: word wrap only applies to the source view.
         let raw = text.is_some() && !rendered;
         let copyable = text
@@ -738,7 +738,10 @@ impl FilesPanel {
             })
             .children(mode.map(|mode| {
                 mode.toggle("files-render", rendered, theme)
-                    .on_click(cx.listener(move |_, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(revealed) = &mut this.revealed {
+                            revealed.source = false;
+                        }
                         crate::settings::store::set_client(
                             vec![(mode.setting().into(), serde_json::Value::from(!rendered))],
                             cx,
@@ -1039,7 +1042,7 @@ impl FilesPanel {
         &mut self,
         text: &Arc<Text>,
         theme: &Theme,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let wrap = self.word_wrap(cx);
@@ -1049,6 +1052,7 @@ impl FilesPanel {
         } else {
             0
         };
+        let revealed = self.revealed_line(text, window, cx);
         let line_panel = cx.entity().downgrade();
         let scroll_panel = line_panel.clone();
         div()
@@ -1064,7 +1068,7 @@ impl FilesPanel {
                 text.clone(),
                 self.code.clone(),
                 (!wrap).then_some(self.scroll_x),
-                active,
+                [active, revealed],
                 move |line, cx| {
                     let _ = line_panel.update(cx, |this, cx| {
                         this.active_line = line;
@@ -1239,6 +1243,44 @@ impl FilesPanel {
             .min((height - 32.).max(1.) / picture.height.max(1) as f32)
     }
 
+    /// How the file shows when not as source; a line to show needs its source.
+    fn rendered(&self, mode: Option<Rendered>, cx: &mut App) -> Option<Rendered> {
+        let revealing = self.revealed.as_ref().is_some_and(|revealed| {
+            revealed.source && Some(&revealed.path) == self.target.path.as_ref()
+        });
+        mode.filter(|mode| !revealing && mode.preferred(cx))
+    }
+
+    /// The line a search opened this file at, 0 for none; the first time, it is scrolled to the
+    /// middle, which takes a frame for the lines around it to be measured.
+    fn revealed_line(&mut self, text: &Text, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let Some(revealed) = self
+            .revealed
+            .as_mut()
+            .filter(|revealed| Some(&revealed.path) == self.target.path.as_ref())
+        else {
+            return 0;
+        };
+        let line = revealed.line.clamp(1, text.lines.len().max(1));
+        if !std::mem::replace(&mut revealed.scrolled, true) {
+            let half = f32::from(self.code.viewport_bounds().size.height) / 2.;
+            self.code.scroll_to(gpui_kit::ListOffset {
+                item_ix: (line - 1).saturating_sub((half / LINE_HEIGHT) as usize),
+                offset_in_item: px(0.),
+            });
+            cx.on_next_frame(window, move |this, _, cx| {
+                let shown = this.code.viewport_bounds();
+                if let Some(row) = this.code.bounds_for_item(line - 1) {
+                    this.code.scroll_by(row.center().y - shown.center().y);
+                } else {
+                    this.code.scroll_to_reveal_item(line - 1);
+                }
+                cx.notify();
+            });
+        }
+        line
+    }
+
     fn file_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx).clone();
         let state = self.file.as_ref().map(|file| match &file.state {
@@ -1255,8 +1297,8 @@ impl FilesPanel {
             .target
             .path
             .as_deref()
-            .and_then(|path| Rendered::of(name_of(path), None))
-            .filter(|mode| mode.preferred(cx));
+            .and_then(|path| Rendered::of(name_of(path), None));
+        let mode = self.rendered(mode, cx);
         match state {
             Some(Body::Text(text)) if mode == Some(Rendered::Markdown) => {
                 rendered_markdown(&text, 6., &theme)

@@ -818,6 +818,25 @@ impl Session {
             .filter(|path| !path.is_empty())
     }
 
+    /// The folder the open thread or draft works in, with its project's title.
+    pub fn workspace(&self) -> Option<(String, String)> {
+        let (worktree, project) = match &self.selection {
+            Selection::Thread(id) => {
+                let thread = self.shell.threads.get(id)?;
+                (thread.worktree_path.clone(), thread.project_id.clone())
+            }
+            Selection::Draft { project, .. } => (None, project.clone()),
+            Selection::None => return None,
+        };
+        let projects = &self.shell.projects;
+        let title = projects.iter().find(|p| p.id == project)?.title.clone();
+        let cwd = worktree
+            .filter(|path| !path.is_empty())
+            .or_else(|| self.project_root(&project))
+            .filter(|path| !path.is_empty())?;
+        Some((cwd, title))
+    }
+
     pub fn project_root(&self, project_id: &str) -> Option<String> {
         self.shell
             .projects
