@@ -2,9 +2,9 @@
 //! (`buildBoundedThreadProjection`) and older pages from its cursor (`getThreadHistoryPage` with no
 //! work mode), computed over the thread's full visible timeline.
 //!
-//! Node reads the opening snapshot through a SQL window (`getThreadSnapshotWindow`, 600 rows and
-//! 20 user turns) before bounding it; `snapshot_window` keeps the same records of the whole
-//! projection.
+//! Node reads the opening snapshot through a SQL window (`getThreadSnapshotWindow`) before
+//! bounding it; `snapshot_window` keeps the same records of the whole projection. The owner's
+//! subscription and its HTTP routes page with the same code.
 
 use std::collections::{HashMap, HashSet};
 
@@ -13,12 +13,39 @@ use serde_json::{Map, Value, json};
 
 use crate::host::assets::signer::BASE64URL;
 use crate::orchestration::str_field;
+use crate::orchestration::thread::sort_messages;
 
 const MAX_RAW_TURNS: usize = 150;
 const CURSOR_MAX_LENGTH: usize = 4_096;
-/// `SNAPSHOT_ROW_LIMIT` and `SNAPSHOT_USER_TURN_LIMIT` of the guest stream.
-const SNAPSHOT_ROW_LIMIT: usize = 600;
-const SNAPSHOT_USER_TURN_LIMIT: usize = 20;
+/// The rows of a window whose newest turn fits a page (`THREAD_HISTORY_TURN_SNAPSHOT_ROW_LIMIT`).
+const TURN_SNAPSHOT_ROWS: usize = 502;
+
+/// How much of a thread `snapshot_window` keeps.
+#[derive(Clone, Copy)]
+pub struct Window {
+    /// Rows kept when the newest turn does not fit a page.
+    rows: usize,
+    user_turns: usize,
+    /// `pruneOffWindowMessages`: messages no kept record needs are left out.
+    pub prune_messages: bool,
+}
+
+impl Window {
+    /// A guest's or a linked server's stream.
+    pub const SHARED: Self = Self {
+        rows: 600,
+        user_turns: 20,
+        prune_messages: false,
+    };
+    /// The owner's subscription and bounded snapshot.
+    pub const fn owner(prune_messages: bool) -> Self {
+        Self {
+            rows: 77,
+            user_turns: 10,
+            prune_messages,
+        }
+    }
+}
 
 /// `ThreadHistoryPagePolicy`.
 #[derive(Clone, Copy)]
@@ -50,6 +77,23 @@ const OLDER_POLICY: Policy = Policy {
     max_encoded_bytes: 2.0 * 1_048_576.0,
     trim_unmatched_turn: false,
 };
+
+/// `THREAD_HISTORY_JUMP_PAGE_POLICY`: bounded by size alone, as the client shows none of the
+/// rows on the way to an entry until it arrives.
+const JUMP_POLICY: Policy = Policy {
+    max_user_turns: None,
+    max_items: 4_000,
+    max_turn_items: None,
+    max_raw_turns: Some(usize::MAX),
+    max_encoded_bytes: 8.0 * 1_048_576.0,
+    trim_unmatched_turn: false,
+};
+
+const DETACH_MIN_ROWS: usize = 1_000;
+const DETACHED_LEAD_ROWS: usize = 350;
+const DETACHED_TRAILING_ROWS: usize = 30;
+const DETACHED_USER_TURNS: usize = 20;
+const DETACHED_LEAD_TURNS: usize = DETACHED_USER_TURNS - 3;
 
 /// `ThreadHistoryPrefix`.
 #[derive(Default)]
@@ -163,7 +207,7 @@ fn encode_cursor(sequence: i64, oldest: &Value) -> String {
 }
 
 /// `ThreadHistoryCursorPayload`.
-struct Cursor {
+pub struct Cursor {
     st: String,
     si: String,
     p: i64,
@@ -179,7 +223,7 @@ fn non_negative_int(value: &Value) -> Option<i64> {
 }
 
 /// `decodeThreadHistoryCursor`: `None` for a cursor Node calls invalid.
-fn decode_cursor(cursor: &str) -> Option<Cursor> {
+pub fn decode_cursor(cursor: &str) -> Option<Cursor> {
     if cursor.is_empty() || cursor.len() > CURSOR_MAX_LENGTH {
         return None;
     }
@@ -425,54 +469,109 @@ fn field_in(record: &Value, key: &str, ids: &HashSet<String>) -> bool {
     str_field(record, key).is_some_and(|id| ids.contains(id))
 }
 
-/// `getThreadSnapshotWindow(threadId, {rowLimit: 600, userTurnLimit: 20})`: the records the
-/// newest turns' items refer to, and whatever is still live. `presented_run` is the run the
-/// shell shows as the thread's latest.
-pub fn snapshot_window(projection: &mut Value, presented_run: Option<&str>) {
+/// The rows of `getThreadSnapshotWindow`: the newest turns' items, the requests their interrupt
+/// results answer, and the thread's newest item whatever its state.
+fn window_items(projection: &Value, window: Window) -> Vec<Value> {
+    let run_statuses: HashMap<&str, &Value> = array(projection, "runs")
+        .iter()
+        .filter_map(|run| Some((str_field(run, "id")?, run)))
+        .collect();
+    let run_of = |item: &Value| run_id(item).and_then(|run| run_statuses.get(run).copied());
+    let visible: HashSet<String> = array(projection, "visibleTurnItems")
+        .iter()
+        .filter_map(|row| str_field(row, "sourceItemId").map(str::to_owned))
+        .collect();
+    let items = array(projection, "turnItems");
+    let eligible: Vec<&Value> = items
+        .iter()
+        .filter(|item| field_in(item, "id", &visible))
+        .collect();
+    let ordinal = |item: &Value| item["ordinal"].as_i64().unwrap_or(0);
+    let mut starts: Vec<(i64, bool)> = eligible
+        .iter()
+        .filter(|item| is_turn_start(item))
+        .map(|item| (ordinal(item), is_user_turn(item)))
+        .collect();
+    let mut started: HashSet<&str> = HashSet::new();
+    for item in &eligible {
+        if matches!(
+            str_field(item, "type"),
+            Some("user_message" | "notification")
+        ) && let Some(run) = run_id(item)
+            && started.insert(run)
+            && item["type"] == "notification"
+            && run_of(item).is_some()
+        {
+            starts.push((ordinal(item), false));
+        }
+    }
+    starts.sort_unstable_by(|a, b| b.cmp(a));
+    starts.truncate(MAX_RAW_TURNS + 2);
+    let user_turns: Vec<i64> = starts
+        .iter()
+        .filter(|(_, user)| *user)
+        .map(|(ordinal, _)| *ordinal)
+        .take(window.user_turns + 2)
+        .collect();
+    let boundary = if user_turns.len() == window.user_turns + 2 {
+        user_turns.last().copied()
+    } else if starts.len() == MAX_RAW_TURNS + 2 {
+        starts.last().map(|(ordinal, _)| *ordinal)
+    } else {
+        None
+    }
+    .unwrap_or(0);
+    let newest_turn = user_turns.first().map_or(0, |start| {
+        eligible
+            .iter()
+            .filter(|item| ordinal(item) >= *start)
+            .count()
+    });
+    let limit = if (1..=PAGE_POLICY.max_turn_items.unwrap_or(0)).contains(&newest_turn) {
+        TURN_SNAPSHOT_ROWS
+    } else {
+        window.rows
+    };
+    let recent: Vec<&Value> = eligible
+        .into_iter()
+        .filter(|item| ordinal(item) >= boundary)
+        .collect();
+    let mut kept: HashSet<String> = HashSet::new();
+    let mut answered: HashSet<&str> = HashSet::new();
+    for item in &recent[recent.len().saturating_sub(limit)..] {
+        kept.extend(str_field(item, "id").map(str::to_owned));
+        if item["type"] == "run_interrupt_result" {
+            answered.extend(run_id(item));
+        }
+    }
+    kept.extend(
+        items
+            .last()
+            .and_then(|item| str_field(item, "id"))
+            .map(str::to_owned),
+    );
+    items
+        .iter()
+        .filter(|item| {
+            field_in(item, "id", &kept)
+                || (item["type"] == "run_interrupt_request"
+                    && item["status"] != "cancelled"
+                    && run_id(item).is_some_and(|run| answered.contains(run)))
+        })
+        .cloned()
+        .collect()
+}
+
+/// `getThreadSnapshotWindow`: the records the newest turns' items refer to, and whatever is still
+/// live. `presented_run` is the run the shell shows as the thread's latest.
+pub fn snapshot_window(projection: &mut Value, presented_run: Option<&str>, window: Window) {
     let ids = |rows: &[Value], key: &str| -> HashSet<String> {
         rows.iter()
             .filter_map(|row| str_field(row, key).map(str::to_owned))
             .collect()
     };
-    let unstarted: HashSet<String> = array(projection, "runs")
-        .iter()
-        .filter(|run| {
-            run["status"] == "queued"
-                || (run["status"] == "cancelled" && run["startedAt"].is_null())
-        })
-        .filter_map(|run| str_field(run, "id").map(str::to_owned))
-        .collect();
-    let rolled_back: HashSet<String> = array(projection, "runs")
-        .iter()
-        .filter(|run| run["status"] == "rolled_back")
-        .filter_map(|run| str_field(run, "id").map(str::to_owned))
-        .collect();
-    let eligible: Vec<&Value> = array(projection, "turnItems")
-        .iter()
-        .filter(|item| {
-            !field_in(item, "runId", &rolled_back)
-                && !(item["inputIntent"] == "queued_turn" && field_in(item, "runId", &unstarted))
-        })
-        .collect();
     let ordinal = |item: &Value| item["ordinal"].as_i64().unwrap_or(0);
-    let mut user_turns: Vec<i64> = eligible
-        .iter()
-        .filter(|item| is_user_turn(item))
-        .map(|item| ordinal(item))
-        .collect();
-    user_turns.sort_unstable_by(|a, b| b.cmp(a));
-    let boundary = user_turns
-        .get(SNAPSHOT_USER_TURN_LIMIT + 1)
-        .copied()
-        .unwrap_or(0);
-    let recent: Vec<&Value> = eligible
-        .into_iter()
-        .filter(|item| ordinal(item) >= boundary)
-        .collect();
-    let cohort: Vec<Value> = recent[recent.len().saturating_sub(SNAPSHOT_ROW_LIMIT)..]
-        .iter()
-        .map(|item| (*item).clone())
-        .collect();
+    let cohort = window_items(projection, window);
 
     let active_runs: HashSet<String> = array(projection, "runs")
         .iter()
@@ -608,8 +707,23 @@ pub fn snapshot_window(projection: &mut Value, presented_run: Option<&str>) {
     let list_id = latest_list.as_ref().map(|(plan, _)| plan.as_str());
 
     // Rows below the window go, and the kept ones count positions from its start. A fork keeps
-    // its inherited rows.
+    // its inherited rows, and an open request its card.
     let shown = ids(&cohort, "id");
+    let open_requests: HashSet<(String, String)> = array(projection, "runtimeRequests")
+        .iter()
+        .filter(|request| request["status"] == "pending")
+        .map(|request| (id_text(&request["id"]), id_text(&request["nodeId"])))
+        .collect();
+    let is_open_card = |item: &Value| {
+        matches!(
+            str_field(item, "type"),
+            Some("approval_request" | "user_input_request")
+        ) && open_requests.contains(&(id_text(&item["requestId"]), id_text(&item["nodeId"])))
+    };
+    let user_messages: HashMap<String, String> = array(projection, "runs")
+        .iter()
+        .map(|run| (id_text(&run["id"]), id_text(&run["userMessageId"])))
+        .collect();
     if let Some(rows) = projection["visibleTurnItems"].as_array_mut() {
         let mut kept = std::mem::take(rows);
         kept.retain(|row| !is_local(&thread, row) || field_in(row, "sourceItemId", &shown));
@@ -656,9 +770,11 @@ pub fn snapshot_window(projection: &mut Value, presented_run: Option<&str>) {
             || field_in(request, "nodeId", &nodes)
             || field_in(request, "providerTurnId", &provider_turns)
     });
-    retain("messages", &|message| {
-        field_in(message, "id", &messages) || field_in(message, "runId", &active_runs)
-    });
+    if !window.prune_messages {
+        retain("messages", &|message| {
+            field_in(message, "id", &messages) || field_in(message, "runId", &active_runs)
+        });
+    }
     retain("plans", &|plan| {
         (plan["status"] == "active" && !of_settled_run(plan))
             || is(plan, list_id)
@@ -687,10 +803,154 @@ pub fn snapshot_window(projection: &mut Value, presented_run: Option<&str>) {
             || field_in(transfer, "targetRunId", &run_ids)
             || field_in(transfer, "contextHandoffId", &handoffs)
     });
+    retain("turnItems", &|item| {
+        field_in(item, "id", &shown) || is_open_card(item)
+    });
+    if window.prune_messages {
+        let kept = needed_messages(projection, &cohort, messages, &user_messages, false);
+        retain_messages(projection, &kept, &active_runs);
+    }
+    // A message whose item fell outside the window goes last.
+    let mut messages = projection["messages"].take();
+    if let Some(messages) = messages.as_array_mut() {
+        sort_messages(messages, array(projection, "turnItems"));
+    }
+    projection["messages"] = messages;
 }
 
-/// `messagesForBoundedProjection` with `pruneOffWindowMessages` off.
-fn bounded_messages(projection: &Value, turn_items: &[Value]) -> Vec<Value> {
+fn is_active(run: &Value) -> bool {
+    status_in(run, &ACTIVE_RUN)
+}
+
+fn latest_run(projection: &Value) -> Option<&Value> {
+    array(projection, "runs")
+        .iter()
+        .max_by_key(|run| run["ordinal"].as_i64())
+}
+
+/// `isProviderNativeSubagentThread`.
+fn is_native_child(thread: &Value) -> bool {
+    thread["lineage"]["relationshipToParent"] == "subagent"
+        && thread["creationSource"] == "provider"
+}
+
+/// The messages a pruned window needs besides those in `ids`: what its runs, handoffs and
+/// checkpoints name, the newest user message, and the last finished reply of each run a client
+/// still shows. `user_messages` are the prompts by run; with `own_runs`, a finished run's prompt
+/// is needed only while an item or checkpoint of the window belongs to it.
+fn needed_messages(
+    projection: &Value,
+    turn_items: &[Value],
+    mut ids: HashSet<String>,
+    user_messages: &HashMap<String, String>,
+    own_runs: bool,
+) -> HashSet<String> {
+    let mut reply_runs: HashSet<String> = array(projection, "runs")
+        .iter()
+        .filter(|run| is_active(run))
+        .chain(latest_run(projection))
+        .map(|run| id_text(&run["id"]))
+        .collect();
+    for thread in array(projection, "providerThreads") {
+        let tasks = array(thread, "pendingBackgroundTasks");
+        reply_runs.extend(
+            tasks
+                .iter()
+                .filter_map(|task| run_id(task))
+                .map(str::to_owned),
+        );
+    }
+    let checkpoints = array(projection, "checkpoints");
+    reply_runs.extend(checkpoints.iter().filter_map(run_id).map(str::to_owned));
+    for handoff in array(projection, "contextHandoffs") {
+        ids.extend(str_field(handoff, "summaryMessageId").map(str::to_owned));
+    }
+    let item_runs: HashSet<&str> = turn_items.iter().filter_map(run_id).collect();
+    for run in array(projection, "runs") {
+        let delivery = &run["delegatedCompletion"]["delivery"];
+        ids.extend(str_field(delivery, "messageId").map(str::to_owned));
+        let id = id_text(&run["id"]);
+        if !own_runs || reply_runs.contains(&id) || item_runs.contains(id.as_str()) {
+            ids.insert(id_text(&run["userMessageId"]));
+        }
+    }
+    if !own_runs {
+        ids.extend(
+            reply_runs
+                .iter()
+                .filter_map(|run| user_messages.get(run).cloned()),
+        );
+    }
+    let messages = array(projection, "messages");
+    let at = |message: &Value, key: &str| {
+        (
+            str_field(message, key).and_then(crate::time::parse_iso),
+            id_text(&message["id"]),
+        )
+    };
+    let users = || messages.iter().filter(|message| message["role"] == "user");
+    ids.extend(
+        users()
+            .map(|message| at(message, "updatedAt"))
+            .max()
+            .map(|(_, id)| id),
+    );
+    if is_native_child(&projection["thread"]) {
+        ids.extend(
+            users()
+                .map(|message| at(message, "createdAt"))
+                .min()
+                .map(|(_, id)| id),
+        );
+    }
+    let mut replies: HashMap<&str, (Option<i64>, String)> = HashMap::new();
+    for message in messages {
+        let Some(run) = run_id(message).filter(|run| reply_runs.contains(*run)) else {
+            continue;
+        };
+        if message["role"] == "assistant" && message["streaming"] != true {
+            let candidate = at(message, "createdAt");
+            let newest = replies.entry(run).or_insert_with(|| candidate.clone());
+            if candidate > *newest {
+                *newest = candidate;
+            }
+        } else if own_runs && message["role"] == "user" {
+            ids.insert(id_text(&message["id"]));
+        }
+    }
+    ids.extend(replies.into_values().map(|(_, id)| id));
+    ids
+}
+
+/// Keeps `ids` and what the live runs were asked or are saying.
+fn retain_messages(projection: &mut Value, ids: &HashSet<String>, live_runs: &HashSet<String>) {
+    if let Some(messages) = projection["messages"].as_array_mut() {
+        messages.retain(|message| {
+            field_in(message, "id", ids)
+                || (field_in(message, "runId", live_runs)
+                    && (message["role"] == "user" || message["streaming"] == true))
+        });
+    }
+}
+
+/// `messagesForBoundedProjection`.
+fn bounded_messages(projection: &Value, turn_items: &[Value], prune: bool) -> Vec<Value> {
+    if prune {
+        let ids = turn_items
+            .iter()
+            .filter_map(|item| item.get("messageId").map(id_text))
+            .collect();
+        let ids = needed_messages(projection, turn_items, ids, &HashMap::new(), true);
+        return array(projection, "messages")
+            .iter()
+            .filter(|message| {
+                field_in(message, "id", &ids)
+                    || message["streaming"] == true
+                    || message["workflowScript"] == true
+            })
+            .cloned()
+            .collect();
+    }
     let mut message_ids: HashSet<String> = turn_items
         .iter()
         .filter_map(|item| item.get("messageId").map(id_text))
@@ -739,7 +999,7 @@ pub struct Bounded {
 }
 
 /// `buildBoundedThreadProjection` over a wire-projected projection.
-pub fn bounded_projection(projection: &Value, sequence: i64) -> Bounded {
+pub fn bounded_projection(projection: &Value, sequence: i64, prune_messages: bool) -> Bounded {
     let policy = PAGE_POLICY;
     let thread_id = projection["thread"]["id"].clone();
     let run_ordinals: HashMap<String, f64> = array(projection, "runs")
@@ -859,8 +1119,8 @@ pub fn bounded_projection(projection: &Value, sequence: i64) -> Bounded {
             let mut detail = plan.clone();
             if plan["kind"] == "proposed_plan" {
                 detail["markdown"] = json!("");
-            } else if let Some(object) = detail.as_object_mut() {
-                object.remove("explanation");
+            } else {
+                detail["explanation"] = Value::Null;
             }
             detail["detailInTurnItem"] = json!(true);
             detail
@@ -882,7 +1142,7 @@ pub fn bounded_projection(projection: &Value, sequence: i64) -> Bounded {
             detail
         })
         .collect();
-    let messages = bounded_messages(&control, &turn_items);
+    let messages = bounded_messages(&control, &turn_items, prune_messages);
     let mut bounded = control;
     bounded["plans"] = Value::Array(plans);
     bounded["contextHandoffs"] = Value::Array(handoffs);
@@ -897,18 +1157,165 @@ pub fn bounded_projection(projection: &Value, sequence: i64) -> Bounded {
     }
 }
 
-/// `getThreadHistoryPage(threadId, cursor)` over the full visible timeline (`rows`, wire-projected
-/// and numbered from 0): `None` for a cursor Node cannot decode.
-pub fn history_page(
-    rows: &[Value],
-    thread_id: &str,
-    subagents: &[Value],
-    cursor: &str,
-    sequence: i64,
+/// `isConversationHistoryItem`.
+fn is_conversation(row: &Value) -> bool {
+    !matches!(
+        str_field(&row["item"], "type"),
+        Some("command_execution" | "reasoning" | "file_change" | "dynamic_tool")
+    )
+}
+
+fn is_entry(item: &Value, entry: &str) -> bool {
+    str_field(item, "messageId").or_else(|| str_field(item, "id")) == Some(entry)
+}
+
+/// `olderHistoryPagePolicy`: a page on the way to an older entry stops at the turn holding it.
+fn older_policy(rows: &[Value], end: usize, through: Option<&str>) -> Policy {
+    let target = through.and_then(|entry| {
+        rows[..end]
+            .iter()
+            .position(|row| is_entry(&row["item"], entry))
+    });
+    let Some(target) = target else {
+        return OLDER_POLICY;
+    };
+    let turns = rows[target..end]
+        .iter()
+        .filter(|row| is_user_turn(&row["item"]))
+        .count();
+    Policy {
+        max_user_turns: Some(turns + usize::from(!is_user_turn(&rows[target]["item"]))),
+        ..JUMP_POLICY
+    }
+}
+
+/// The parts of a thread's wire projection a history page is cut from.
+#[derive(Clone, Copy)]
+pub struct Timeline<'a> {
+    pub thread_id: &'a str,
+    pub sequence: i64,
+    /// The visible timeline, numbered from 0.
+    pub rows: &'a [Value],
+    pub items: &'a [Value],
+    pub subagents: &'a [Value],
+}
+
+/// What a history request asks for beyond its cursor.
+#[derive(Default)]
+pub struct PageRequest {
+    /// Load back to this entry (`throughEntryId`).
+    pub through: Option<String>,
+    /// The client can hold a page with a gap before its cursor (`detach`).
+    pub detach: bool,
+    /// Messages without the work between them (`view=conversation`).
+    pub conversation: bool,
+}
+
+/// `getThreadHistoryPage`.
+pub fn history_page(timeline: Timeline, cursor: &Cursor, request: &PageRequest) -> Value {
+    if let (true, Some(entry)) = (request.detach, &request.through)
+        && let Some(page) = detached_page(timeline, cursor, entry, request.conversation)
+    {
+        return page;
+    }
+    let end = cursor_end_index(timeline.rows, cursor);
+    let policy = older_policy(timeline.rows, end, request.through.as_deref());
+    page_before(timeline, end, policy, request.conversation)
+}
+
+/// `readDetachedHistoryPage`: the page around an entry far behind the cursor. `None` when the
+/// entry is near, absent, or out of the page's reach.
+fn detached_page(
+    timeline: Timeline,
+    cursor: &Cursor,
+    entry: &str,
+    conversation: bool,
 ) -> Option<Value> {
-    let decoded = decode_cursor(cursor)?;
-    let policy = OLDER_POLICY;
-    let end = cursor_end_index(rows, &decoded);
+    // A fork shows rows of other threads, which a client cannot place beside a gap.
+    let forked = timeline
+        .rows
+        .iter()
+        .any(|row| id_text(&row["sourceThreadId"]) != timeline.thread_id);
+    if cursor.st != timeline.thread_id || forked {
+        return None;
+    }
+    let items = timeline.items;
+    let ordinal = |item: &Value| item["ordinal"].as_i64();
+    let by_id = |id: &str| items.iter().find(|item| str_field(item, "id") == Some(id));
+    let from = by_id(&cursor.si).and_then(ordinal).or(cursor.o)?;
+    let target = items
+        .iter()
+        .find(|item| {
+            matches!(
+                str_field(item, "type"),
+                Some("user_message" | "assistant_message")
+            ) && str_field(item, "messageId") == Some(entry)
+        })
+        .or_else(|| by_id(entry))
+        .and_then(ordinal)?;
+    let between: Vec<&Value> = items
+        .iter()
+        .filter(|item| ordinal(item).is_some_and(|ordinal| ordinal > target && ordinal < from))
+        .collect();
+    if between.len() <= DETACH_MIN_ROWS {
+        return None;
+    }
+    let lead = between.get(DETACHED_LEAD_ROWS).copied();
+    let near = between.get(DETACHED_TRAILING_ROWS).copied();
+    // Ending where a turn starts keeps the gap between turns.
+    let turns: Vec<usize> = between[..=DETACHED_LEAD_ROWS]
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| is_user_turn(item))
+        .map(|(index, _)| index)
+        .take(DETACHED_LEAD_TURNS)
+        .collect();
+    let primary = turns
+        .last()
+        .filter(|reach| turns.len() == DETACHED_LEAD_TURNS || **reach * 2 >= DETACHED_LEAD_ROWS)
+        .map(|index| between[*index])
+        .or(lead);
+    let policy = Policy {
+        max_user_turns: Some(DETACHED_USER_TURNS),
+        max_items: 500,
+        trim_unmatched_turn: false,
+        ..PAGE_POLICY
+    };
+    // The byte limit can end a page before it reaches the entry; then it ends closer to it.
+    for end in [primary, near].into_iter().flatten() {
+        let at = Cursor {
+            st: timeline.thread_id.to_owned(),
+            si: id_text(&end["id"]),
+            p: 0,
+            o: ordinal(end),
+            inclusive: false,
+        };
+        let end = cursor_end_index(timeline.rows, &at);
+        let mut page = page_before(timeline, end, policy, conversation);
+        let reached = array(&page, "items").iter().any(|row| {
+            str_field(&row["item"], "id") == Some(entry)
+                || str_field(&row["item"], "messageId") == Some(entry)
+        });
+        if reached {
+            if let Some(page) = page.as_object_mut() {
+                page.shift_remove("hasEarlierUserMessage");
+                page.insert("detached".into(), json!(true));
+            }
+            return Some(page);
+        }
+    }
+    None
+}
+
+/// The page of history that ends before `end`.
+fn page_before(timeline: Timeline, end: usize, policy: Policy, conversation: bool) -> Value {
+    let Timeline {
+        thread_id,
+        sequence,
+        rows,
+        subagents,
+        ..
+    } = timeline;
     let page = select_older(rows, end, sequence, policy, &|_| 0.0, None);
     // The page's rows again, bounded by their wire bytes, newest first (`materializeBounded`).
     let mut loaded: Vec<Value> = Vec::new();
@@ -918,7 +1325,19 @@ pub fn history_page(
         .iter()
         .map(|subagent| (id_text(&subagent["id"]), bytes_of(subagent)))
         .collect();
+    let page_end = page
+        .items
+        .last()
+        .and_then(|last| rows.iter().position(|row| same_source(row, last)))
+        .map_or(0, |index| index + 1);
+    let conversation_only = conversation
+        && rows[..page_end]
+            .iter()
+            .any(|row| is_user_turn(&row["item"]));
     for row in page.items.iter().rev() {
+        if conversation_only && !is_conversation(row) {
+            continue;
+        }
         let mut bytes = bytes_of(row);
         if row["item"]["type"] == "subagent" && id_text(&row["sourceThreadId"]) == thread_id {
             let id = id_text(&row["item"]["subagentId"]);
@@ -983,12 +1402,13 @@ pub fn history_page(
     } else {
         Vec::new()
     };
-    let items = renumber(
+    let mut items = renumber(
         requests
             .into_iter()
             .chain(bounded.items.iter().cloned())
             .collect(),
     );
+    items.retain(|row| !conversation || is_conversation(row));
     let subagent_ids: HashSet<String> = items
         .iter()
         .filter(|row| {
@@ -1032,7 +1452,7 @@ pub fn history_page(
     if !page_subagents.is_empty() {
         out.insert("subagents".into(), Value::Array(page_subagents));
     }
-    Some(Value::Object(out))
+    Value::Object(out)
 }
 
 #[cfg(test)]

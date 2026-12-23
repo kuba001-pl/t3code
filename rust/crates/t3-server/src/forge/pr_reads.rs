@@ -158,29 +158,87 @@ pub fn github_failure(operation: &str, provider_operation: &str, error: &GitHubE
     ProviderError::github(provider_operation, error).to_pull_request_error(operation)
 }
 
-/// `GitHubPullRequestApi.getRoutingIdentity`: the account behind the host's credential.
-pub async fn routing_identity_of(settings: &Value, host: &str) -> Result<(String, String), Value> {
-    let user = github::rest_get(settings, host, "getRoutingIdentity", "user", true)
-        .await
-        .map_err(|error| github_failure("routeIdentity", "routeIdentity", &error))?;
-    let id = user["id"].as_u64().filter(|id| *id > 0);
-    let login = user["login"]
-        .as_str()
-        .map(str::trim)
-        .filter(|l| !l.is_empty());
-    match (id, login) {
+/// Whose credential it is: the account's ID and login.
+pub struct Verified {
+    pub credential: github::Credential,
+    pub account_id: String,
+}
+
+/// `captureVerifiedCredential`: the credential that reaches `repository`, or the host's, and the
+/// account it belongs to, verified once per ten minutes.
+pub async fn verified_credential(
+    settings: &Value,
+    host: &str,
+    repository: Option<&str>,
+) -> Result<Verified, GitHubError> {
+    type Known = HashMap<String, (i64, String, String)>;
+    static KNOWN: OnceLock<tokio::sync::Mutex<Known>> = OnceLock::new();
+    const KNOWN_MS: i64 = 10 * 60_000;
+    // A pinned credential is never handed on to another, so pick one that reaches the repository.
+    let mut credential = match repository {
+        None => github::credential(settings, host).await?,
+        Some(repository) => github::app::credential_for(settings, host, repository).await?,
+    };
+    let mut known = KNOWN.get_or_init(Default::default).lock().await;
+    let now = crate::time::now_ms();
+    known.retain(|_, (at, _, _)| now - *at < KNOWN_MS);
+    let (account_id, viewer) = match known.get(&credential.fingerprint) {
+        Some((_, id, login)) => (id.clone(), login.clone()),
+        None => {
+            let (id, login) =
+                github::pinned(Some(credential.clone()), read_identity(settings, host)).await?;
+            let entry = (now, id.clone(), login.clone());
+            known.insert(credential.fingerprint.clone(), entry);
+            (id, login)
+        }
+    };
+    // Verified, so a not-found under this credential can name the account exactly.
+    credential.account = Some(viewer);
+    Ok(Verified {
+        credential,
+        account_id,
+    })
+}
+
+async fn read_identity(settings: &Value, host: &str) -> Result<(String, String), GitHubError> {
+    let read = github::rest_get(settings, host, "getRoutingIdentity", "user", true).await;
+    let (id, login) = match read {
+        Ok(user) => (user["id"].clone(), user["login"].clone()),
+        // A workflow's own token may not read `user`, but GraphQL names its account.
+        Err(GitHubError::Response { status: 403, .. }) => {
+            let query = "query RoutingIdentityViewer { viewer { databaseId login } }";
+            let data =
+                github::graphql(settings, host, "getRoutingIdentity", query, json!({}), true)
+                    .await
+                    .map_err(|_| unverified())?;
+            let viewer = &data["viewer"];
+            (viewer["databaseId"].clone(), viewer["login"].clone())
+        }
+        Err(error) => return Err(error),
+    };
+    let login = login.as_str().map(str::trim).filter(|l| !l.is_empty());
+    match (id.as_u64().filter(|id| *id > 0), login) {
         (Some(id), Some(login)) => Ok((id.to_string(), login.to_owned())),
-        _ => Err(operation_error(
-            "routeIdentity",
-            "The signed-in account could not be verified.",
-        )),
+        _ => Err(unverified()),
     }
 }
 
-/// `withRoutingCredential`: a reference naming an account reads only as that account.
-pub async fn verify_account(state: &SharedState, reference: &Ref) -> Result<(), Value> {
+fn unverified() -> GitHubError {
+    GitHubError::Other {
+        tag: "GitHubViewerLoginUnavailableError",
+        message: "The signed-in account could not be verified.".into(),
+        cause: None,
+    }
+}
+
+/// `withRoutingCredential`: a reference naming an account reads only as that account, whose
+/// credential the caller pins.
+pub async fn verify_account(
+    state: &SharedState,
+    reference: &Ref,
+) -> Result<Option<github::Credential>, Value> {
     let Some(expected) = &reference.expected_account_id else {
-        return Ok(());
+        return Ok(None);
     };
     let rejected = || {
         operation_error(
@@ -200,8 +258,8 @@ pub async fn verify_account(state: &SharedState, reference: &Ref) -> Result<(), 
         return Err(rejected());
     }
     let settings = crate::forge::settings(state);
-    match routing_identity_of(&settings, &project.host).await {
-        Ok((account, _)) if account == *expected => Ok(()),
+    match verified_credential(&settings, &project.host, Some(&project.repository)).await {
+        Ok(verified) if verified.account_id == *expected => Ok(Some(verified.credential)),
         _ => Err(rejected()),
     }
 }
@@ -213,12 +271,14 @@ pub async fn routing(state: &SharedState, reference: &Ref) -> Result<Value, Valu
         return Err(unavailable("provider-unsupported"));
     }
     let settings = crate::forge::settings(state);
-    let (account_id, viewer) = routing_identity_of(&settings, &project.host).await?;
+    let verified = verified_credential(&settings, &project.host, None)
+        .await
+        .map_err(|error| github_failure("routeIdentity", "routeIdentity", &error))?;
     Ok(json!({
         "host": project.host,
         "provider": project.kind,
-        "accountId": account_id,
-        "viewer": viewer,
+        "accountId": verified.account_id,
+        "viewer": verified.credential.account,
         "projectTitle": project.title,
         "workspaceRoot": project.workspace_root,
     }))

@@ -84,7 +84,11 @@ pub async fn read_configured(cwd: &str) -> Result<Vec<ConfiguredHook>, String> {
         "--get-regexp",
         r"^hook\..+\.(command|event|enabled)$",
     ];
-    let listed = driver::exec("GitVcsDriver.configuredHooks", cwd, &args, Opts::lenient())
+    let hooks_on = Opts {
+        hooks_decided: true,
+        ..Opts::lenient()
+    };
+    let listed = driver::exec("GitVcsDriver.configuredHooks", cwd, &args, hooks_on)
         .await
         .map_err(|e| e.detail)?;
     if listed.exit_code == 1 && listed.stdout.is_empty() {
@@ -182,7 +186,10 @@ pub async fn read(cwd: &str) -> Result<ReadHooks, String> {
         "GitVcsDriver.pushHooks",
         cwd,
         &["rev-parse", "--git-path", "hooks"],
-        Opts::lenient(),
+        Opts {
+            hooks_decided: true,
+            ..Opts::lenient()
+        },
     )
     .await
     .map_err(|e| e.detail)?;

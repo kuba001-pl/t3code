@@ -7,12 +7,14 @@ use t3_protocol::rpc::{CauseReason, Exit};
 
 use crate::SharedState;
 use crate::auth::{Session, legacy_parent};
+use crate::mcp::tools::project_write;
 use crate::orchestration::engine::CommitError;
 use crate::orchestration::provider_gate;
-use crate::orchestration::thread::{
-    ThreadReadError, read_thread_projection_slice, read_thread_snapshot,
-};
+use crate::orchestration::runtime::ProjectFailure;
+use crate::orchestration::thread::{ThreadReadError, read_thread_projection_slice};
+use crate::orchestration::thread_stream::{self, read_opening};
 use crate::orchestration::{live, shell, shell_trim};
+use crate::schema::{Field, Presence::*, literal, object, positive, trimmed};
 use crate::server_config;
 use crate::workspace::wire::non_blank;
 
@@ -74,15 +76,23 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         | "orchestration.getFullThreadDiff"
         | "orchestration.getThreadProjection"
         | "orchestration.getTurnItem"
-        | "orchestration.searchThreads" => (READ, Kind::Unary),
+        | "orchestration.getWorkflowScript"
+        | "orchestration.getNativeChildWork"
+        | "orchestration.searchThread"
+        | "orchestration.searchThreads"
+        | "mcpApps.toolInfo"
+        | "mcpApps.readResource" => (READ, Kind::Unary),
         "orchestration.subscribeShell"
         | "orchestration.subscribeThread"
         | "orchestration.subscribePromptSuggestion"
+        | "orchestration.searchThreadStream"
         | "orchestration.subscribeCommandOutput" => (READ, Kind::Stream),
         "orchestration.dispatchCommand"
         | "orchestration.launchThread"
         | "orchestration.forceStopThread"
         | "orchestration.stopWorkflow"
+        | "mcpApps.callTool"
+        | "mcpApps.updateModelContext"
         | "projects.mutate" => ("orchestration:operate", Kind::Unary),
         "server.updateProvider" => ("providers:manage", Kind::Unary),
         "server.searchAcpRegistry"
@@ -159,6 +169,55 @@ fn payload_scopes(tag: &str, payload: &Value) -> &'static [&'static str] {
         return &["settings:write"];
     }
     &[]
+}
+
+/// `projects.mutate`.
+async fn mutate_project(state: &SharedState, payload: Value) -> Reply {
+    let Value::Object(mut input) = payload else {
+        return Reply::Exit(die("Expected ProjectMutation"));
+    };
+    for key in ["title", "workspaceRoot"] {
+        if let Some(Value::String(text)) = input.get_mut(key) {
+            *text = text.trim().to_owned();
+        }
+    }
+    // Not in the contract: only the server's own workspace recovery asks for this check.
+    input.remove("expectedMissingWorkspaceRoot");
+    let text = |key: &str| {
+        let value = input.get(key).and_then(Value::as_str);
+        value.unwrap_or_default().to_owned()
+    };
+    let (project_id, command_id) = (text("projectId"), text("commandId"));
+    let outcome = match text("type").as_str() {
+        _ if project_id.is_empty() || command_id.is_empty() => Err(ProjectFailure::Failed),
+        "project.create" => project_write::create_project(state, &input).await,
+        "project.update" => project_write::update_project(state, &input).await,
+        "project.delete" => {
+            let force = input.get("force") == Some(&Value::Bool(true));
+            project_write::delete_project(state, &project_id, &command_id, force).await
+        }
+        _ => Err(ProjectFailure::Failed),
+    };
+    match outcome {
+        Ok(project) => {
+            if input["type"] == "project.delete" {
+                // A deleted project's clone record and unfinished checkout go with it.
+                crate::forge::project_clone::discard(&project_id).await;
+            }
+            success(project)
+        }
+        Err(failure) => {
+            let mut error = json!({
+                "_tag": "ProjectMutationError",
+                "commandId": command_id,
+                "message": failure.message(),
+            });
+            if let Some(cause) = failure.cause(&project_id) {
+                error["cause"] = cause;
+            }
+            Reply::Exit(fail(error))
+        }
+    }
 }
 
 fn authorization_error(scope: &str) -> Value {
@@ -355,6 +414,7 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         "orchestration.subscribeShell" => {
             // Subscribed before the snapshot read, so no commit falls between them.
             let published = state.orchestrator.engine.subscribe();
+            let identities = crate::forge::enrichment::subscribe();
             let trims = shell_trim::Trims {
                 idle_subagents: payload["omitIdleSubagents"] == true,
                 older_settled: payload["omitOlderSettled"] == true,
@@ -366,12 +426,15 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
                 Ok(snapshot) => {
                     let after = snapshot["snapshotSequence"].as_i64().unwrap_or_default();
                     let chains = shell_trim::Chains::of(&snapshot);
-                    let mut values = vec![json!({"kind": "snapshot", "snapshot": snapshot})];
+                    let mut values = live::initial_shell(snapshot);
                     if payload.get("requestCompletionMarker") == Some(&json!(true)) {
                         values.push(json!({"kind": "synchronized"}));
                     }
                     let engine = state.orchestrator.engine.clone();
-                    Reply::Live(values, live::shell(engine, published, after, trims, chains))
+                    Reply::Live(
+                        values,
+                        live::shell(engine, published, identities, after, trims, chains),
+                    )
                 }
                 Err(error) => Reply::Exit(fail(snapshot_error(format!(
                     "Failed to load the orchestration shell: {error}"
@@ -382,63 +445,13 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
         "orchestration.launchThread" => launch_thread(state, payload).await,
         "orchestration.forceStopThread" => force_stop_thread(state, &payload).await,
         "orchestration.stopWorkflow" => stop_workflow(state, &payload).await,
-        "projects.mutate" => {
-            let command_id = payload.get("commandId").cloned().unwrap_or(Value::Null);
-            let deleted = (payload["type"] == "project.delete")
-                .then(|| payload["projectId"].as_str().map(str::to_owned))
-                .flatten();
-            let threads_gone = match (&deleted, command_id.as_str()) {
-                (Some(project_id), Some(command_id)) => {
-                    crate::mcp::tools::project_write::delete_project_threads(
-                        state,
-                        project_id,
-                        command_id,
-                        payload["force"] == true,
-                    )
-                    .await
-                    .map_err(|failure| (failure.message(), failure.cause(project_id)))
-                }
-                _ => Ok(false),
-            };
-            let outcome = match threads_gone {
-                Ok(first_delete) => state
-                    .orchestrator
-                    .mutate_project_with_cause(payload)
-                    .await
-                    .map(|project| (project, first_delete)),
-                Err(failure) => Err(failure),
-            };
-            match outcome {
-                Ok((project, first_delete)) => {
-                    // A deleted project's clone record and unfinished checkout go with it.
-                    if let Some(project_id) = deleted {
-                        if first_delete {
-                            crate::mcp::tools::project_write::clear_project_settings_overrides(
-                                state,
-                                &project_id,
-                            )
-                            .await;
-                        }
-                        crate::forge::project_clone::discard(&project_id).await;
-                    }
-                    success(project)
-                }
-                Err((message, cause)) => {
-                    let mut error = json!({
-                        "_tag": "ProjectMutationError",
-                        "commandId": command_id,
-                        "message": message,
-                    });
-                    if let Some(cause) = cause {
-                        error["cause"] = cause;
-                    }
-                    Reply::Exit(fail(error))
-                }
-            }
-        }
+        "projects.mutate" => mutate_project(state, payload).await,
         "orchestration.getArchivedShellSnapshot" => {
             match state.read(shell::read_archived_shell_snapshot).await {
-                Ok(snapshot) => success(snapshot),
+                Ok(mut snapshot) => {
+                    crate::forge::enrichment::enrich(&mut snapshot["projects"]);
+                    success(snapshot)
+                }
                 Err(error) => Reply::Exit(fail(snapshot_error(error))),
             }
         }
@@ -553,6 +566,20 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             turn_diff(state, tag, &payload).await
         }
         "orchestration.searchThreads" => search_threads(state, payload).await,
+        "orchestration.searchThread" => {
+            crate::orchestration::find::search(state, &payload, false).await
+        }
+        "orchestration.searchThreadStream" => {
+            crate::orchestration::find::search(state, &payload, true).await
+        }
+        "orchestration.getWorkflowScript" => workflow_script(&payload).await,
+        "orchestration.getNativeChildWork" => native_child_work(state, &payload).await,
+        "mcpApps.callTool"
+        | "mcpApps.toolInfo"
+        | "mcpApps.readResource"
+        | "mcpApps.updateModelContext" => {
+            crate::orchestration::mcp_apps::call(state, tag, &payload).await
+        }
         _ => Reply::Exit(die(format!("Unknown request tag: {tag}"))),
     }
 }
@@ -657,6 +684,68 @@ fn decode_search_request(payload: &Value) -> Result<SearchRequest, String> {
         environment_label,
         titles_only,
     })
+}
+
+/// `orchestration.getWorkflowScript` (`workflowScriptQuery.ts`).
+async fn workflow_script(payload: &Value) -> Reply {
+    let id = trimmed(usize::MAX);
+    let input = object(
+        payload,
+        "object",
+        &[("threadId", Required, &id), ("scriptPath", Required, &id)],
+    );
+    let path = match input {
+        Ok(input) => input["scriptPath"].as_str().unwrap_or_default().to_owned(),
+        Err(message) => return Reply::Exit(die(message)),
+    };
+    let read = move || crate::orchestration::workflow_script::read(&path);
+    match tokio::task::spawn_blocking(read).await {
+        Ok(Ok(value)) => success(value),
+        Ok(Err(error)) => Reply::Exit(fail(error)),
+        Err(error) => Reply::Exit(die(error.to_string())),
+    }
+}
+
+/// `orchestration.getNativeChildWork` (`NativeChildWorkQuery.ts`).
+async fn native_child_work(state: &SharedState, payload: &Value) -> Reply {
+    use crate::orchestration::native_child_work::{ReadError, read};
+    let input = object(
+        payload,
+        "object",
+        &[("threadId", Required, &trimmed(usize::MAX))],
+    );
+    let thread_id = match input {
+        Ok(input) => input["threadId"].as_str().unwrap_or_default().to_owned(),
+        Err(message) => return Reply::Exit(die(message)),
+    };
+    let state_dir = state.config.state_dir.clone();
+    let id = thread_id.clone();
+    let result = state
+        .read(move |connection| Ok(read(connection, &state_dir, &id)))
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
+    match result {
+        Ok(value) => success(value),
+        Err(error) => {
+            let (name, message) = match error {
+                ReadError::NotFound => (
+                    "ProjectionStoreThreadNotFoundError",
+                    format!("No orchestration projection exists for thread {thread_id}."),
+                ),
+                ReadError::Database(message) => ("ProjectionStoreReadError", message),
+            };
+            let cause = json!({
+                "name": "OrchestratorProjectionError",
+                "message": format!("Failed to load orchestration projection for thread {thread_id}."),
+                "cause": {"name": name, "message": message},
+            });
+            Reply::Exit(fail(json!({
+                "_tag": "OrchestrationV2GetNativeChildWorkError",
+                "threadId": thread_id,
+                "cause": cause,
+            })))
+        }
+    }
 }
 
 /// `orchestration.searchThreads` (`searchThreadsWithOlderSettledRows`).
@@ -880,38 +969,40 @@ async fn subscribe_thread(state: &SharedState, payload: Value) -> Reply {
             "Expected { readonly threadId: ThreadId, ... }, got a payload without a threadId",
         ));
     };
+    let options = thread_stream::Options::of(&payload);
     let read_id = thread_id.clone();
     let published = state.orchestrator.engine.subscribe();
     let result = state
-        .read(move |connection| Ok(read_thread_snapshot(connection, &read_id)))
+        .read(move |connection| Ok(read_opening(connection, &read_id, options)))
         .await
         .map_err(ThreadReadError::from)
         .and_then(|inner| inner);
     match result {
-        Ok(snapshot) => {
-            let after = snapshot.snapshot_sequence;
-            let mut values = vec![json!({
-                "kind": "snapshot",
-                "snapshotSequence": snapshot.snapshot_sequence,
-                "projection": snapshot.projection,
-            })];
-            if payload.get("requestCompletionMarker") == Some(&json!(true)) {
-                values.push(json!({"kind": "synchronized"}));
-            }
-            let live = live::thread(published, thread_id.clone(), after);
-            if payload.get("acceptTextDeltas") == Some(&json!(true)) {
-                let (values, live) = crate::orchestration::text_deltas::encode_stream(values, live);
-                return Reply::Live(values, live);
-            }
+        Ok(opening) => {
+            let (values, live) = thread_stream::stream(opening, published, thread_id, options);
             Reply::Live(values, live)
         }
-        Err(error) => Reply::Exit(fail(json!({
-            "_tag": "OrchestrationV2GetThreadProjectionError",
-            "threadId": thread_id,
-            "message": format!("Failed to load orchestration V2 thread {thread_id}"),
-            "cause": {"name": "OrchestratorProjectionError", "message": error.to_string()},
-        }))),
+        Err(error) => thread_read_failure(&thread_id, &error),
     }
+}
+
+fn thread_read_failure(thread_id: &str, error: &ThreadReadError) -> Reply {
+    let cause = match error {
+        ThreadReadError::NotFound(_) => json!({
+            "name": "OrchestratorProjectionError",
+            "message": format!("Failed to load orchestration projection for thread {thread_id}."),
+            "cause": {"name": "ProjectionStoreThreadNotFoundError", "message": error.to_string()},
+        }),
+        ThreadReadError::Sqlite(_) => {
+            json!({"name": "OrchestratorProjectionError", "message": error.to_string()})
+        }
+    };
+    Reply::Exit(fail(json!({
+        "_tag": "OrchestrationV2GetThreadProjectionError",
+        "threadId": thread_id,
+        "message": format!("Failed to load orchestration V2 thread {thread_id}"),
+        "cause": cause,
+    })))
 }
 
 /// `orchestration.getThreadProjection`, failing like T3 for a missing or deleted thread.
@@ -932,23 +1023,9 @@ async fn get_thread_projection(state: &SharedState, payload: Value) -> Reply {
         .await
         .map_err(ThreadReadError::from)
         .and_then(|inner| inner);
-    let cause = match &result {
-        Ok(_) => Value::Null,
-        Err(error @ ThreadReadError::NotFound(_)) => json!({
-            "name": "OrchestratorProjectionError",
-            "message": format!("Failed to load orchestration projection for thread {thread_id}."),
-            "cause": {"name": "ProjectionStoreThreadNotFoundError", "message": error.to_string()},
-        }),
-        Err(error) => json!({"name": "OrchestratorProjectionError", "message": error.to_string()}),
-    };
     match result {
         Ok(projection) => success(projection),
-        Err(_) => Reply::Exit(fail(json!({
-            "_tag": "OrchestrationV2GetThreadProjectionError",
-            "threadId": thread_id,
-            "message": format!("Failed to load orchestration V2 thread {thread_id}"),
-            "cause": cause,
-        }))),
+        Err(error) => thread_read_failure(&thread_id, &error),
     }
 }
 
@@ -1031,6 +1108,10 @@ fn dispatch_error(command: &Value, error: &CommitError) -> Value {
             "message": refusal.0,
         });
     } else if let CommitError::Refused(refusal) = error
+        && crate::orchestration::thread_move::is_moved_refusal(&refusal.0)
+    {
+        wire["cause"] = json!({"name": "OrchestratorThreadMovedError", "message": refusal.0});
+    } else if let CommitError::Refused(refusal) = error
         && let Some(thread_id) = refusal
             .0
             .strip_prefix("No orchestration projection exists for thread ")
@@ -1111,7 +1192,37 @@ fn with_creation_provenance(payload: &mut Value) {
     command.insert("creationSource".to_owned(), source);
 }
 
-async fn dispatch_command(state: &SharedState, mut payload: Value) -> Reply {
+/// The two commands clients send from a pull request's address, decoded whole: a number or name
+/// that is not one would otherwise be stored on the thread.
+fn decode_link_command(payload: Value) -> Result<Value, String> {
+    let kind = match payload["type"].as_str() {
+        Some("thread.pull-request.link") => literal(&["thread.pull-request.link"]),
+        Some("thread.pull-request.unlink") => literal(&["thread.pull-request.unlink"]),
+        _ => return Ok(payload),
+    };
+    let source = literal(&["manual", "created", "agent", "stack", "stack-dismissed"]);
+    let name = trimmed(usize::MAX);
+    let mut fields: Vec<Field<'_>> = vec![
+        ("type", Required, &kind),
+        ("commandId", Required, &name),
+        ("threadId", Required, &name),
+        ("host", Required, &name),
+        ("repository", Required, &name),
+        ("number", Required, &positive),
+    ];
+    if payload["type"] == "thread.pull-request.link" {
+        fields.push(("url", Required, &name));
+        fields.push(("source", Required, &source));
+        fields.push(("repositoryWebUrl", Optional, &name));
+    }
+    object(&payload, "OrchestrationV2Command", &fields)
+}
+
+async fn dispatch_command(state: &SharedState, payload: Value) -> Reply {
+    let mut payload = match decode_link_command(payload) {
+        Ok(payload) => payload,
+        Err(issue) => return Reply::Exit(die(issue)),
+    };
     with_creation_provenance(&mut payload);
     let claimed = match crate::host::assets::claim::prepare_command(state, &mut payload).await {
         Ok(claimed) => claimed,
@@ -1136,9 +1247,7 @@ async fn dispatch_command(state: &SharedState, mut payload: Value) -> Reply {
             }
             success(json!({"sequence": sequence}))
         }
-        Err(CommitError::Invalid(error)) => Reply::Exit(die(format!(
-            "Expected OrchestrationV2Command, got an undecodable payload: {error}"
-        ))),
+        Err(CommitError::Invalid(issue)) => Reply::Exit(die(issue)),
         Err(error) => Reply::Exit(fail(dispatch_error(&payload, &error))),
     }
 }

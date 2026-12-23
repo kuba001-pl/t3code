@@ -1412,13 +1412,12 @@ pub(crate) fn thread_pull_requests(thread: &Value) -> Value {
     match thread.get("linkedPullRequest").filter(|l| !l.is_null()) {
         None => json!([]),
         Some(linked) => {
-            let url = str_field(linked, "url").unwrap_or_default();
-            let (host, repository) = legacy_pull_request_key(linked, url);
+            let key = crate::mcp::tools::pull_requests::legacy_key(linked);
             json!([{
-                "host": host,
-                "repository": repository,
-                "number": or_null(linked, "number"),
-                "url": url,
+                "host": key.host,
+                "repository": key.repository,
+                "number": key.number,
+                "url": or_null(linked, "url"),
                 "source": "manual",
                 "linkedAt": "1970-01-01T00:00:00.000Z",
                 "snapshot": null,
@@ -1426,32 +1425,6 @@ pub(crate) fn thread_pull_requests(thread: &Value) -> Value {
             }])
         }
     }
-}
-
-/// `legacyThreadPullRequestKey`'s common path: the URL's host name and the stored repository,
-/// both lowercased. (The TS code also canonicalizes Azure DevOps and custom-port GitLab URLs.)
-pub(crate) fn legacy_pull_request_key(linked: &Value, url: &str) -> (String, String) {
-    let host = url
-        .split_once("://")
-        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
-        .map(|authority| {
-            let authority = authority.rsplit('@').next().unwrap_or(authority);
-            authority
-                .split(':')
-                .next()
-                .unwrap_or(authority)
-                .trim()
-                .to_lowercase()
-        })
-        .filter(|host| !host.is_empty())
-        .unwrap_or_else(|| "unknown".to_owned());
-    (
-        host,
-        str_field(linked, "repository")
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase(),
-    )
 }
 
 #[allow(clippy::type_complexity)]

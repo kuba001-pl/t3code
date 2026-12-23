@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 use super::paths;
 use crate::SharedState;
+use crate::mcp::tools::project_write;
 use crate::vcs::driver::{self, Opts};
 use crate::vcs::writer::fold_latin_diacritics;
 
@@ -16,6 +17,8 @@ const ICON_BACKGROUNDS: [&str; 15] = [
 ];
 const MAX_NAMED_FOLDER_ATTEMPTS: usize = 100;
 const PROJECT_TRACKED_FOLDERS_MAX: usize = 128;
+/// UTF-16 units, as JavaScript counts them.
+const FOLDER_NAME_MAX: usize = 128;
 
 /// `newProjectFolderName`.
 pub fn new_project_folder_name(name: &str) -> String {
@@ -295,26 +298,39 @@ pub async fn ensure_scratch(state: &SharedState) -> Result<Value, Value> {
         return Ok(json!({"projectId": existing}));
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let created = state
-        .orchestrator
-        .mutate_project(json!({"type": "project.create", "commandId": format!("scratch-project:{id}"), "projectId": id, "title": "No project", "workspaceRoot": workspace_root}))
-        .await;
+    let created = project_write::create_project(
+        state,
+        &object(json!({"commandId": format!("scratch-project:{id}"), "projectId": id, "title": "No project", "workspaceRoot": workspace_root})),
+    )
+    .await;
     match created {
         Ok(project) => {
             let project_id = project["id"].as_str().unwrap_or(&id).to_owned();
-            let _ = state
-                .orchestrator
-                .mutate_project(json!({"type": "project.update", "commandId": format!("scratch-project-icon:{id}"), "projectId": project_id, "projectIcon": {"kind": "lucide", "name": "message-square-dashed", "color": "gray"}}))
-                .await;
+            let _ = project_write::update_project(
+                state,
+                &object(json!({"commandId": format!("scratch-project-icon:{id}"), "projectId": project_id, "projectIcon": {"kind": "lucide", "name": "message-square-dashed", "color": "gray"}})),
+            )
+            .await;
             Ok(json!({"projectId": project_id}))
         }
-        Err(message) => match project_by_root(state, &workspace_root).await {
+        Err(failure) => match project_by_root(state, &workspace_root).await {
             Some(winner) => Ok(json!({"projectId": winner})),
             None => {
                 let text = "Failed to create the project for threads without a project.";
-                Err(dispatch_error(text, "ScratchProjectError", &message))
+                Err(dispatch_error(
+                    text,
+                    "ScratchProjectError",
+                    &failure.message(),
+                ))
             }
         },
+    }
+}
+
+fn object(value: Value) -> serde_json::Map<String, Value> {
+    match value {
+        Value::Object(fields) => fields,
+        _ => serde_json::Map::new(),
     }
 }
 
@@ -427,10 +443,11 @@ pub async fn create_new(state: &SharedState, name: &str) -> Result<Value, Value>
         }
     };
     let id = uuid::Uuid::new_v4().to_string();
-    let created = state
-        .orchestrator
-        .mutate_project(json!({"type": "project.create", "commandId": format!("named-project:{id}"), "projectId": id, "title": name, "workspaceRoot": workspace_root}))
-        .await;
+    let created = project_write::create_project(
+        state,
+        &object(json!({"commandId": format!("named-project:{id}"), "projectId": id, "title": name, "workspaceRoot": workspace_root})),
+    )
+    .await;
     match created {
         Ok(project) => {
             let mut result = json!({"projectId": project["id"].as_str().unwrap_or(&id), "workspaceRoot": workspace_root});
@@ -439,14 +456,14 @@ pub async fn create_new(state: &SharedState, name: &str) -> Result<Value, Value>
             }
             Ok(result)
         }
-        Err(message) => {
+        Err(failure) => {
             if project_by_root(state, &workspace_root).await.is_none() {
                 remove();
             }
             Err(dispatch_error(
                 "Failed to create the project.",
                 "NamedProjectCreateError",
-                &message,
+                &failure.message(),
             ))
         }
     }
@@ -462,25 +479,80 @@ fn task_folder_error(operation: &str, detail: String) -> Value {
 
 fn owns_history(folder: &str) -> bool {
     let git = paths::join(&[folder, ".git"]);
-    std::fs::metadata(&git)
-        .is_ok_and(|m| m.is_dir() && std::path::Path::new(&paths::join(&[&git, "HEAD"])).exists())
+    std::fs::metadata(&git).is_ok_and(|m| m.is_dir())
 }
 
 fn classify(folder: &str) -> &'static str {
-    match std::fs::metadata(folder) {
-        Ok(m) if m.is_dir() => {
-            if std::fs::symlink_metadata(paths::join(&[folder, ".git"])).is_ok() {
-                "git"
-            } else {
-                "plain"
-            }
-        }
-        _ => "missing",
+    let exists = |path: &str| std::path::Path::new(path).exists();
+    if exists(&paths::join(&[folder, ".git"])) {
+        "git"
+    } else if exists(folder) {
+        "plain"
+    } else {
+        "missing"
     }
 }
 
+/// A folder's name within `ProjectTrackedFolder.name`, cut between grapheme clusters.
 fn bounded_name(name: &str) -> String {
-    name.chars().take(128).collect()
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let name = name.trim();
+    let mut length = 0;
+    let end = name
+        .grapheme_indices(true)
+        .find(|(_, cluster)| {
+            length += driver::js_len(cluster);
+            length > FOLDER_NAME_MAX
+        })
+        .map_or(name.len(), |(start, _)| start);
+    name[..end].trim_end().to_owned()
+}
+
+/// Only a regular file is read: a FIFO with no writer would block the read forever.
+fn read_regular_file(path: &str) -> Option<String> {
+    std::fs::metadata(path)
+        .is_ok_and(|info| info.is_file())
+        .then(|| std::fs::read_to_string(path).ok())
+        .flatten()
+}
+
+/// The folders a `.code-workspace` file lists; `None` when it does not read as one.
+fn code_workspace_folders(root: &str, file: &str) -> Option<Vec<(String, String)>> {
+    let text = read_regular_file(&paths::join(&[root, file]))?;
+    let parsed = crate::host::settings_file::parse_lenient(&text).ok()?;
+    let mut listed = Vec::new();
+    for folder in parsed["folders"].as_array()? {
+        let folder = folder.as_object()?;
+        let text = |key: &str| match folder.get(key) {
+            None => Some(""),
+            Some(value) => value.as_str(),
+        };
+        let (path, name) = (text("path")?, text("name")?);
+        let resolved = paths::resolve(&[root, path]);
+        if path.is_empty() || resolved != resolved.trim() {
+            continue;
+        }
+        let name = match bounded_name(name) {
+            name if name.is_empty() => bounded_name(&paths::basename(&resolved)),
+            name => name,
+        };
+        listed.push((resolved, name));
+    }
+    Some(listed)
+}
+
+/// `isSubmodule`: the repository that pins a submodule owns its checkout.
+pub fn is_submodule(folder: &str, is_repository: impl Fn(&str) -> bool) -> bool {
+    let mut owner = paths::dirname(folder);
+    while paths::dirname(&owner) != owner {
+        if is_repository(&owner) {
+            let declared =
+                std::fs::read_to_string(paths::join(&[&owner, ".gitmodules"])).unwrap_or_default();
+            return super::gitmodules::paths(&declared).contains(&paths::relative(&owner, folder));
+        }
+        owner = paths::dirname(&owner);
+    }
+    false
 }
 
 /// `workspace.scanFolders`.
@@ -495,25 +567,14 @@ pub fn scan_folders(workspace_root: &str, limit: usize) -> Result<Value, Value> 
     let mut code_workspace_file = None;
     let mut listed: Vec<(String, String, &'static str)> = Vec::new();
     for name in names.iter().filter(|n| n.ends_with(".code-workspace")) {
-        let Ok(text) = std::fs::read_to_string(paths::join(&[&root, name])) else {
+        let Some(folders) = code_workspace_folders(&root, name) else {
             continue;
         };
-        let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        let Some(folders) = parsed["folders"].as_array() else {
-            continue;
-        };
-        for folder in folders {
-            if let Some(p) = folder["path"].as_str() {
-                let path = paths::resolve(&[&root, p]);
-                let name = folder["name"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| paths::basename(&path));
-                listed.push((path, bounded_name(&name), "code-workspace"));
-            }
-        }
+        listed.extend(
+            folders
+                .into_iter()
+                .map(|(path, name)| (path, name, "code-workspace")),
+        );
         code_workspace_file = Some(paths::join(&[&root, name]));
         break;
     }
@@ -527,16 +588,15 @@ pub fn scan_folders(workspace_root: &str, limit: usize) -> Result<Value, Value> 
             listed.push((folder, bounded_name(name), "child"));
             continue;
         }
-        if std::fs::symlink_metadata(paths::join(&[&folder, ".git"])).is_ok()
-            || !std::path::Path::new(&folder).is_dir()
-        {
+        if std::path::Path::new(&paths::join(&[&folder, ".git"])).exists() {
             continue;
         }
         let mut nested: Vec<String> = std::fs::read_dir(&folder)
             .map(|it| {
                 it.filter_map(Result::ok)
-                    .filter(|e| e.path().is_dir())
-                    .map(|e| e.path().to_string_lossy().into_owned())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|name| !name.starts_with('.') && name != "node_modules")
+                    .map(|name| paths::join(&[&folder, &name]))
                     .collect()
             })
             .unwrap_or_default();
@@ -546,15 +606,9 @@ pub fn scan_folders(workspace_root: &str, limit: usize) -> Result<Value, Value> 
             listed.push((child, bounded_name(&child_name), "child"));
         }
     }
-    let submodules: Vec<String> = std::fs::read_to_string(paths::join(&[&root, ".gitmodules"]))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| {
-            l.trim()
-                .strip_prefix("path")
-                .map(|r| r.trim_start().trim_start_matches('=').trim().to_owned())
-        })
-        .collect();
+    let submodules = super::gitmodules::paths(
+        &read_regular_file(&paths::join(&[&root, ".gitmodules"])).unwrap_or_default(),
+    );
     let real_root = std::fs::canonicalize(&root)
         .map_or_else(|_| root.clone(), |p| p.to_string_lossy().into_owned());
     let mut seen = std::collections::HashSet::new();
@@ -586,7 +640,119 @@ pub fn scan_folders(workspace_root: &str, limit: usize) -> Result<Value, Value> 
 
 fn t3_project_file(root: &str) -> Option<Value> {
     let text = std::fs::read_to_string(paths::join(&[root, "t3.json"])).ok()?;
-    serde_json::from_str(&text).ok()
+    crate::host::settings_file::parse_lenient(&text).ok()
+}
+
+pub struct WorktreeLayout {
+    pub create: String,
+    pub remove: Option<String>,
+}
+
+/// The commands a project lays its own thread folders out with (`worktreeLayout` in `t3.json`).
+pub fn worktree_layout(root: &str) -> Option<WorktreeLayout> {
+    const COMMAND_MAX_LENGTH: usize = 4096;
+    let layout = t3_project_file(root)?["worktreeLayout"].take();
+    // A command the schema refuses voids the file.
+    let command = |kind: &str| {
+        let text = layout[kind].as_str()?.trim();
+        (!text.is_empty() && driver::js_len(text) <= COMMAND_MAX_LENGTH).then(|| text.to_owned())
+    };
+    let remove = command("remove");
+    if remove.is_none() && !layout["remove"].is_null() {
+        return None;
+    }
+    Some(WorktreeLayout {
+        create: command("create")?,
+        remove,
+    })
+}
+
+/// Whether someone approved exactly this text: one changed character asks again.
+pub fn layout_command_approved(
+    connection: &rusqlite::Connection,
+    project_id: &str,
+    kind: &str,
+    command: &str,
+) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let stored: Option<String> = connection
+        .query_row(
+            "SELECT command_hash FROM layout_command_approvals WHERE project_id = ?1 AND kind = ?2",
+            [project_id, kind],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored.is_some_and(|hash| hash == command_hash(command)))
+}
+
+/// The folders a project's `t3.json` leaves out.
+pub fn ignored_repositories(root: &str) -> Vec<String> {
+    t3_project_file(root)
+        .and_then(|file| file["ignoreRepositories"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|entry| paths::resolve(&[root, entry]))
+        .collect()
+}
+
+/// `discoverFolders`: the repositories inside a project folder now, less those its `t3.json`
+/// leaves out. A link to one elsewhere is not inside it, whatever its name says.
+fn discover_folders(workspace_root: &str) -> Vec<Value> {
+    let root = paths::resolve(&[&paths::expand_home(workspace_root.trim())]);
+    let ignored = ignored_repositories(&root);
+    let left_out = |path: &str| {
+        ignored
+            .iter()
+            .any(|entry| path == entry || paths::is_within_root(path, entry))
+    };
+    // Everything the scan could find would be dropped, so skip the walk.
+    if left_out(&root) {
+        return Vec::new();
+    }
+    let Ok(scan) = scan_folders(workspace_root, usize::MAX) else {
+        return Vec::new();
+    };
+    let real = |path: &str| {
+        std::fs::canonicalize(path)
+            .map_or_else(|_| path.to_owned(), |p| p.to_string_lossy().into_owned())
+    };
+    let real_root = real(&root);
+    let inside = |folder: &&Value| {
+        let path = folder["path"].as_str().unwrap_or_default();
+        let real = real(path);
+        folder["isGitRepository"] == true
+            && !left_out(path)
+            && owns_history(path)
+            && real != real_root
+            && paths::is_within_root(&real, &real_root)
+    };
+    scan["folders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(inside)
+        .map(|folder| json!({"path": folder["path"], "name": folder["name"], "discovered": true}))
+        .collect()
+}
+
+/// `projectFolders`: every folder a project works in besides its own. Someone chose the added
+/// ones, so the found ones give way when both do not fit.
+pub fn project_folders(project: &Value) -> Vec<Value> {
+    let mut folders = discover_folders(project["workspaceRoot"].as_str().unwrap_or_default());
+    let added: Vec<Value> = project["trackedFolders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|tracked| {
+            tracked["discovered"] != true && !folders.iter().any(|f| f["path"] == tracked["path"])
+        })
+        .take(PROJECT_TRACKED_FOLDERS_MAX)
+        .cloned()
+        .collect();
+    folders.truncate(PROJECT_TRACKED_FOLDERS_MAX - added.len());
+    folders.extend(added);
+    folders
 }
 
 /// `workspace.listFolders`.
@@ -594,43 +760,23 @@ pub async fn list_folders(state: &SharedState, project_id: &str) -> Result<Value
     let project = project_row(state, project_id)
         .await
         .ok_or_else(|| folders_error("list", format!("Project {project_id} was not found.")))?;
-    let root = project["workspaceRoot"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    let ignored: Vec<String> = t3_project_file(&root)
-        .and_then(|f| f["ignoreRepositories"].as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(Value::as_str)
-        .map(|e| paths::resolve(&[&root, e]))
-        .collect();
-    let mut folders: Vec<Value> = Vec::new();
-    if !ignored.iter().any(|e| paths::is_within_root(&root, e))
-        && let Ok(scan) = scan_folders(&root, usize::MAX)
-    {
-        for folder in scan["folders"].as_array().into_iter().flatten() {
-            let path = folder["path"].as_str().unwrap_or_default();
-            if folder["source"] != "child"
-                || !paths::is_within_root(path, &root)
-                || ignored.iter().any(|i| paths::is_within_root(path, i))
-            {
-                continue;
+    let mut folders = tokio::task::spawn_blocking(move || {
+        let mut folders = Vec::new();
+        for folder in project_folders(&project) {
+            let mut listed = json!({
+                "name": folder["name"],
+                "path": folder["path"],
+                "state": classify(folder["path"].as_str().unwrap_or_default()),
+            });
+            if folder["discovered"] == true {
+                listed["discovered"] = json!(true);
             }
-            folders.push(json!({"name": folder["name"], "path": path, "state": if folder["isGitRepository"] == true { "git" } else { "plain" }, "discovered": true}));
+            folders.push(listed);
         }
-    }
-    folders.truncate(PROJECT_TRACKED_FOLDERS_MAX);
-    for tracked in project["trackedFolders"].as_array().into_iter().flatten() {
-        if tracked["discovered"] == true {
-            continue;
-        }
-        let path = tracked["path"].as_str().unwrap_or_default();
-        if folders.iter().any(|f| f["path"] == path) {
-            continue;
-        }
-        folders.push(json!({"name": tracked["name"], "path": path, "state": classify(path)}));
-    }
+        folders
+    })
+    .await
+    .map_err(|_| folders_error("list", "The folders could not be read.".into()))?;
     for folder in &mut folders {
         if folder["state"] == "git" {
             let path = folder["path"].as_str().unwrap_or_default().to_owned();
@@ -678,9 +824,9 @@ pub fn find_task_folder(
         out
     };
     let mut candidates = ancestors(&named);
-    if let Ok(real) = std::fs::canonicalize(&named) {
-        candidates.extend(ancestors(&real.to_string_lossy()));
-    }
+    candidates.extend(ancestors(&paths::real_location(&named)));
+    // The deepest folder first, whichever spelling found it.
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.len()));
     let mut statement = connection.prepare(
                 "SELECT root, project_id, project_root, anchor, project_path, project_is_worktree, repositories_json FROM task_folders WHERE root = ?1 OR real_root = ?1",
             )?;
@@ -714,30 +860,22 @@ pub async fn layout_commands(state: &SharedState, project_id: &str) -> Result<Va
         .await
         .ok_or_else(|| task_folder_error("read", format!("Project {project_id} was not found.")))?;
     let root = paths::resolve(&[project["workspaceRoot"].as_str().unwrap_or_default()]);
-    let layout = t3_project_file(&root)
-        .map(|f| f["worktreeLayout"].clone())
-        .unwrap_or(Value::Null);
+    let layout = worktree_layout(&root);
+    let declared =
+        layout.map(|layout| [("create", Some(layout.create)), ("remove", layout.remove)]);
     let mut commands = Vec::new();
-    for kind in ["create", "remove"] {
-        let Some(command) = layout[kind]
-            .as_str()
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        let (id, kind_owned) = (project_id.to_owned(), kind.to_owned());
-        let stored = state
-            .read(move |connection| {
-                connection
-                    .query_row("SELECT command_hash FROM layout_command_approvals WHERE project_id = ?1 AND kind = ?2", [id, kind_owned], |row| row.get::<_, String>(0))
-                    .map(Some)
-                    .or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(e) })
-            })
+    for (kind, command) in declared.into_iter().flatten() {
+        let Some(command) = command else { continue };
+        let (id, wanted) = (project_id.to_owned(), command.clone());
+        let approved = state
+            .read(move |connection| layout_command_approved(connection, &id, kind, &wanted))
             .await
-            .map_err(|_| task_folder_error("approve", "Could not read the worktree layout command approvals.".into()))?;
-        let approved = stored.is_some_and(|h| h == command_hash(&command));
+            .map_err(|_| {
+                task_folder_error(
+                    "approve",
+                    "Could not read the worktree layout command approvals.".into(),
+                )
+            })?;
         commands.push(json!({"kind": kind, "command": command, "approved": approved}));
     }
     Ok(json!({"commands": commands}))
@@ -768,46 +906,6 @@ pub async fn approve_layout_commands(
             .map_err(|_| task_folder_error("approve", "Could not read the worktree layout command approvals.".into()))?;
     }
     layout_commands(state, project_id).await
-}
-
-/// `workspace.addTaskFolderRepository`: the checks that come before any worktree is made.
-pub async fn add_task_folder_repository(
-    state: &SharedState,
-    thread_id: &str,
-    repository_path: &str,
-) -> Result<Value, Value> {
-    let id = thread_id.to_owned();
-    let thread = state
-        .read(move |connection| {
-            connection
-                .query_row(
-                    "SELECT json_extract(payload_json, '$.worktreePath'), json_extract(payload_json, '$.branch') FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
-                    [id],
-                    |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
-                )
-                .map(Some)
-                .or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(e) })
-        })
-        .await
-        .map_err(|_| task_folder_error("add-repository", "Could not read the thread".into()))?;
-    let Some((Some(worktree), Some(_branch))) = thread else {
-        return Err(task_folder_error(
-            "add-repository",
-            "This thread does not work in a worktree.".into(),
-        ));
-    };
-    let found = task_folder(state, &worktree).await?;
-    if found["taskFolder"].is_null() {
-        return Err(task_folder_error(
-            "add-repository",
-            "This thread's worktree is not a task folder.".into(),
-        ));
-    }
-    let _ = repository_path;
-    Err(task_folder_error(
-        "add-repository",
-        "Adding a repository to a task folder is not available on this server yet.".into(),
-    ))
 }
 
 #[cfg(test)]

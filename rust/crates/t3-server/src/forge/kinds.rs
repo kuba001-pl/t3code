@@ -24,6 +24,20 @@ const GITCAFE_HOSTS: &[&str] = &["git.cafe", "staging.git.cafe"];
 const TANSTACK_SOURCE_HOST: &str = "source.tanstack.com";
 const CURSOR_ORIGIN_GIT_HOST: &str = "origin.cursor.com";
 
+/// The registry's `findByPublicHost`.
+pub fn is_public_host(hostname: &str) -> bool {
+    matches!(
+        hostname.to_lowercase().as_str(),
+        "github.com"
+            | "gitlab.com"
+            | "bitbucket.org"
+            | "codeberg.org"
+            | "git.cafe"
+            | TANSTACK_SOURCE_HOST
+            | CURSOR_ORIGIN_GIT_HOST
+    )
+}
+
 fn labels(hostname: &str) -> impl Iterator<Item = &str> {
     hostname.split('.')
 }

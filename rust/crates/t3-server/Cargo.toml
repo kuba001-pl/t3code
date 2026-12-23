@@ -22,6 +22,7 @@ hmac = "0.12"
 # Thread open picks fold queries like the palette (NFKD, marks, NFC).
 icu_normalizer = "2"
 icu_properties = "2"
+indexmap = "2"
 # Device frames: decode PNG stills, encode JPEG for viewers.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 # HEAD watches for VCS status (inotify on Linux).

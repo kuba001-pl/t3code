@@ -99,6 +99,8 @@ struct Walk {
     /// The checkout and its registered submodules, with their Git folders.
     repositories: HashSet<PathBuf>,
     module_stores: Vec<PathBuf>,
+    /// Checkouts inspected and measured on their own; the walk skips them.
+    nested: HashSet<PathBuf>,
     deadline: Option<Instant>,
 }
 
@@ -263,7 +265,10 @@ impl Walk {
                     if name.to_str().is_none() {
                         return Ok(Some(UNKNOWN));
                     }
-                    pending.push(seen.target.join(name));
+                    let child = seen.target.join(name);
+                    if !self.nested.contains(&child) {
+                        pending.push(child);
+                    }
                 }
             }
         }
@@ -309,10 +314,16 @@ pub async fn submodule_paths(
     ))
 }
 
-async fn walk(path: &str, kind: Repositories, deadline: Option<Instant>) -> Option<Measured> {
+async fn walk(
+    path: &str,
+    kind: Repositories,
+    nested: &[String],
+    deadline: Option<Instant>,
+) -> Option<Measured> {
     let Ok(root) = std::fs::canonicalize(path) else {
         return Some(UNKNOWN);
     };
+    let nested = nested.iter().map(|path| root.join(path)).collect();
     let mut repositories = HashSet::new();
     let mut module_stores = Vec::new();
     if kind == Repositories::Checkout {
@@ -343,6 +354,7 @@ async fn walk(path: &str, kind: Repositories, deadline: Option<Instant>) -> Opti
             inspect: kind != Repositories::Ignore,
             repositories,
             module_stores,
+            nested,
             deadline,
         };
         walk.run().unwrap_or(Some(UNKNOWN))
@@ -354,21 +366,26 @@ async fn walk(path: &str, kind: Repositories, deadline: Option<Instant>) -> Opti
 /// Without a time limit: the entry cap bounds the walk, and a removal that timed out would repeat
 /// the whole walk on every sweep without ever deleting the worktree.
 pub async fn measure(path: &str, kind: Repositories) -> Measured {
-    walk(path, kind, None).await.unwrap_or(UNKNOWN)
+    walk(path, kind, &[], None).await.unwrap_or(UNKNOWN)
 }
 
-/// `None` when it takes longer than `limit`.
-pub async fn measure_within(path: &str, kind: Repositories, limit: Duration) -> Option<Measured> {
+/// `None` when it takes longer than `limit`. `nested`: paths below it to leave out.
+pub async fn measure_within(
+    path: &str,
+    kind: Repositories,
+    nested: &[String],
+    limit: Duration,
+) -> Option<Measured> {
     let deadline = Instant::now() + limit;
-    tokio::time::timeout(limit, walk(path, kind, Some(deadline)))
+    tokio::time::timeout(limit, walk(path, kind, nested, Some(deadline)))
         .await
         .ok()
         .flatten()
 }
 
 /// `measureWorktreeBounded`: for walks under a workspace lease, which provider startup waits on.
-pub async fn measure_bounded(path: &str, kind: Repositories) -> Measured {
-    measure_within(path, kind, Duration::from_secs(30))
+pub async fn measure_bounded(path: &str, kind: Repositories, nested: &[String]) -> Measured {
+    measure_within(path, kind, nested, Duration::from_secs(30))
         .await
         .unwrap_or(UNKNOWN)
 }

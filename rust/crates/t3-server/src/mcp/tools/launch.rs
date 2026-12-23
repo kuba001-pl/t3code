@@ -103,7 +103,10 @@ async fn default_worktree_strategy(workspace_root: &str) -> Result<Option<Value>
 }
 
 /// `projectWorktreePath`: one of the project's git worktrees, as Git registered it.
-async fn project_worktree_path(workspace_root: &str, worktree_path: &str) -> Result<String, Value> {
+pub(super) async fn project_worktree_path(
+    workspace_root: &str,
+    worktree_path: &str,
+) -> Result<String, Value> {
     let registered = crate::vcs::git::list_worktree_paths(workspace_root)
         .await
         .unwrap_or_default();
@@ -123,6 +126,13 @@ async fn project_worktree_path(workspace_root: &str, worktree_path: &str) -> Res
 /// `worktreeCheckHint`.
 fn worktree_check_hint(name: &str, branch: Option<&str>, start_from_origin: bool) -> String {
     match name {
+        "TaskFolderError" => {
+            "Pass `repositories` paths from the project's tracked Git folders.".into()
+        }
+        "ThreadLaunchRepositoryUnusableError" => {
+            r#"Fix the repository's Git configuration, or use workspaceStrategy: {type: "root"}."#
+                .into()
+        }
         "ThreadLaunchNotRepositoryError" => {
             r#"Use workspaceStrategy: {type: "root"}, or pass the projectId of a Git repository."#
                 .into()

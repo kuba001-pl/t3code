@@ -408,33 +408,20 @@ pub(crate) fn bounded_snapshot(
     sent: impl FnOnce(&[Value]),
 ) -> Value {
     let flag = |name: &str| param(query, name).as_deref() == Some("1");
-    let bounded = super::paging::bounded_projection(projection, sequence);
+    let bounded = super::paging::bounded_projection(projection, sequence, false);
     sent(
         bounded.projection["visibleTurnItems"]
             .as_array()
             .map_or(&[][..], Vec::as_slice),
     );
-    let mut projection = bounded.projection;
-    if flag("dedupeBodies") {
-        super::compact::dedupe_bodies(&mut projection);
-    }
-    let omitted = flag("compactTurnItems") && super::compact::omit_local_visible(&mut projection);
-    let mut snapshot = json!({
-        "kind": "snapshot",
-        "snapshotSequence": sequence,
-        "projection": projection,
-        "historyCursor": bounded.history_cursor,
-        "hasMoreHistory": bounded.has_more_history,
-        "latestLocalTurnOrdinal": bounded.latest_local_turn_ordinal,
-    });
-    if omitted {
-        snapshot["turnItemsOmitLocalVisible"] = json!(true);
-    }
-    if flag("compactIds") {
-        snapshot["idTable"] = json!(true);
-        snapshot = super::compact::encode_id_table(snapshot, Some("projection"));
-    }
-    snapshot
+    let compactions = super::compact::Compactions {
+        bodies: false,
+        dedupe: flag("dedupeBodies"),
+        turn_items: flag("compactTurnItems"),
+        ids: flag("compactIds"),
+    };
+    let snapshot = super::compact::bounded_snapshot(bounded, sequence, compactions);
+    super::compact::encode_id_table(snapshot, Some("projection"))
 }
 
 /// Sends one live thread item as guest frames: the item, then the share's view when it changed.
@@ -492,7 +479,11 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
                 crate::orchestration::thread::read_thread_snapshot(connection, &read_id).ok();
             if let Some(snapshot) = &mut snapshot {
                 let presented = crate::orchestration::shell::presented_run(connection, &read_id)?;
-                super::paging::snapshot_window(&mut snapshot.projection, presented.as_deref());
+                super::paging::snapshot_window(
+                    &mut snapshot.projection,
+                    presented.as_deref(),
+                    super::paging::Window::SHARED,
+                );
             }
             Ok(snapshot)
         })

@@ -22,10 +22,10 @@ use self::transcript::{Source, Thread};
 use crate::SharedState;
 use crate::orchestration::engine::CommitError;
 use crate::orchestration::ids;
-use crate::orchestration::mutations::{DELETED_THREAD_TITLE, purge_deleted_thread};
+use crate::orchestration::imported_history::{self, event, history_item};
+use crate::orchestration::maintenance::{DELETED_THREAD_TITLE, purge_deleted_thread};
 use crate::orchestration::sink::Event;
 use crate::rpc::Reply;
-use crate::time::now_iso;
 use crate::workspace::wire::{die, fail, non_blank, success, tagged_defect};
 
 const PREFIX: &str = "agent-session-import:v2";
@@ -304,74 +304,19 @@ impl Session<'_> {
         Some(event(id, &self.thread_id, "turn-item.updated", at, item))
     }
 
-    /// The run-less events of one message (`importedMessageEvents`).
-    fn message(&self, index: usize) -> [Event; 2] {
+    fn message(&self, index: usize) -> Vec<Event> {
         let message = &self.thread.messages[index];
-        let (thread_id, at) = (&self.thread_id, message.created_at.as_str());
-        let suffix = format!("{index:06}");
-        let message_id = format!("{thread_id}:{suffix}");
-        let item_id = format!("{PREFIX}:turn-item:{thread_id}:{suffix}");
-        let user = message.role == transcript::Role::User;
-        let mut item = history_item(&item_id, thread_id, index + 1, at);
-        if user {
-            item["createdBy"] = json!("user");
-            item["creationSource"] = json!("server");
-            item["type"] = json!("user_message");
-            item["messageId"] = json!(message_id);
-            item["inputIntent"] = json!("turn_start");
-            item["text"] = json!(message.text);
-            item["attachments"] = json!([]);
-        } else {
-            item["type"] = json!("assistant_message");
-            item["messageId"] = json!(message_id);
-            item["text"] = json!(message.text);
-            item["streaming"] = json!(false);
-        }
-        let row = json!({
-            "createdBy": if user { "user" } else { "agent" },
-            "creationSource": "server",
-            "id": message_id,
-            "threadId": thread_id,
-            "runId": null,
-            "nodeId": null,
-            "role": message.role.name(),
-            "text": message.text,
-            "attachments": [],
-            "streaming": false,
-            "createdAt": at,
-            "updatedAt": at,
-        });
-        let row_id = format!("{PREFIX}:message:{thread_id}:{suffix}");
-        [
-            event(row_id, thread_id, "message.updated", at, row),
-            event(item_id, thread_id, "turn-item.updated", at, item),
-        ]
+        imported_history::message_events(
+            PREFIX,
+            &self.thread_id,
+            index,
+            &imported_history::Message {
+                role: message.role.name(),
+                text: &message.text,
+                at: message.created_at.as_str(),
+            },
+        )
     }
-}
-
-fn event(id: String, thread_id: &str, kind: &'static str, at: &str, payload: Value) -> Event {
-    let mut event = Event::new(thread_id, kind, at, payload);
-    event.id = id;
-    event
-}
-
-fn history_item(id: &str, thread_id: &str, ordinal: usize, at: &str) -> Value {
-    json!({
-        "id": id,
-        "threadId": thread_id,
-        "runId": null,
-        "nodeId": null,
-        "providerThreadId": null,
-        "providerTurnId": null,
-        "nativeItemRef": null,
-        "parentItemId": null,
-        "ordinal": ordinal,
-        "status": "completed",
-        "title": null,
-        "startedAt": at,
-        "completedAt": at,
-        "updatedAt": at,
-    })
 }
 
 /// Import event ids name a message slot; a later revision of the slot needs its own.
@@ -440,11 +385,7 @@ impl Importer<'_> {
         }
         // A deleted thread comes back as its transcript alone: its purge ends first, then the
         // thread is created again in the tombstone.
-        let id = thread_id.clone();
-        self.handle.block_on(engine.write_raw(move |connection| {
-            purge_deleted_thread(connection, &id, &now_iso())?;
-            Ok(((), None))
-        }))?;
+        purge_deleted_thread(&engine.db, &thread_id)?;
         let id = thread_id;
         let kept = self.read(move |connection| thread_row(connection, &id))?;
         // The purge leaves a thread that a live fork still shows or that teardown still reads.

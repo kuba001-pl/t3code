@@ -132,8 +132,8 @@ pub fn decide_record(connection: &Connection, command: &Value, now: &str) -> Res
     })
 }
 
-/// `requestCards`: the thread's open move requests, which a newer request replaces.
-pub fn pending_requests(connection: &Connection, thread_id: &str) -> rusqlite::Result<Vec<Value>> {
+/// `requestCards`: every move request made in the thread.
+pub fn cards(connection: &Connection, thread_id: &str) -> rusqlite::Result<Vec<Value>> {
     let mut statement = connection.prepare(
         "SELECT payload_json FROM orchestration_v2_projection_turn_items
          WHERE thread_id = ?1 AND type = 'handoff_request'
@@ -143,12 +143,16 @@ pub fn pending_requests(connection: &Connection, thread_id: &str) -> rusqlite::R
     let mut out = Vec::new();
     for text in rows {
         let item = super::parse_payload(&text?)?;
-        if item["handoffStatus"] == "pending"
-            && !item["runId"].is_null()
-            && !item["nodeId"].is_null()
-        {
+        if !item["runId"].is_null() && !item["nodeId"].is_null() {
             out.push(item);
         }
     }
     Ok(out)
+}
+
+/// The requests still open, which a newer one replaces.
+pub fn pending_requests(connection: &Connection, thread_id: &str) -> rusqlite::Result<Vec<Value>> {
+    let mut open = cards(connection, thread_id)?;
+    open.retain(|item| item["handoffStatus"] == "pending");
+    Ok(open)
 }

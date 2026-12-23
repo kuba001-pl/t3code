@@ -29,6 +29,7 @@ pub mod provider;
 pub mod review;
 pub mod rpc;
 pub mod scheduled_tasks;
+pub mod schema;
 pub mod secrets;
 pub mod server;
 pub mod server_config;
@@ -78,6 +79,8 @@ pub struct AppState {
     pub mcp: mcp::McpState,
     pub mcp_oauth: mcp_oauth::McpOAuth,
     pub workflows: workflow_worker::Engine,
+    pub finder: orchestration::find::Finder,
+    pub settle_scripts: orchestration::settle_scripts::SettleScripts,
 }
 
 pub type SharedState = Arc<AppState>;

@@ -1,13 +1,13 @@
-//! A new worktree's setup script (`ProjectSetupScriptRunner.runForThread`): the project script
-//! marked `runOnWorktreeCreate` runs in the thread's `setup-<id>` terminal, its command wrapped
-//! so the shell prints a completion sentinel with the exit code.
+//! A thread's project scripts (`ProjectSetupScriptRunner.runForThread`): the one marked
+//! `runOnWorktreeCreate` in its `setup-<id>` terminal, the one marked `runOnSettle` in a terminal
+//! of its own. An observed command is wrapped so the shell prints a sentinel with its exit code.
 
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::workspace::worktree_setup::Setup;
 
@@ -19,6 +19,8 @@ const POSIX_APPEND: &str = "__t3_command=\"$__t3_command\"";
 const BRACKETED_PASTE_ON: &str = "\x1b[?2004h";
 const BRACKETED_PASTE_OFF: &str = "\x1b[?2004l";
 const SHELL_QUIET_FALLBACK: Duration = Duration::from_secs(3);
+/// A shell with an empty prompt never prints one.
+const PROMPT_WAIT: Duration = Duration::from_secs(1);
 
 /// Whether a link below full access started the thread. A project's own commands never run for
 /// such work, and an unreadable origin counts as an error rather than as nobody's.
@@ -83,6 +85,14 @@ pub fn setup_script(scripts: &[Value]) -> Option<Value> {
     scripts
         .iter()
         .find(|script| script["runOnWorktreeCreate"] == json!(true))
+        .cloned()
+}
+
+/// `settleProjectScript`.
+pub fn settle_script(scripts: &[Value]) -> Option<Value> {
+    scripts
+        .iter()
+        .find(|script| script["runOnSettle"] == json!(true))
         .cloned()
 }
 
@@ -241,16 +251,158 @@ fn line_editor_reading(text: &str, previous: bool) -> bool {
     }
 }
 
-/// A started setup script: its terminal and, when observed, how it ends.
+/// What a script's terminal has shown: its output lines, its exit, and whether its shell reads.
+struct Output {
+    lines: Option<mpsc::UnboundedSender<String>>,
+    sentinel: String,
+    exit_code: Regex,
+    /// The shell echoes typed input; lines ending with these are the wrapper, not output.
+    echoed: Vec<String>,
+    buffer: String,
+    carry: String,
+    reading: bool,
+    line_editor: bool,
+    busy: bool,
+    exited: bool,
+    /// Set once the script ended, with the exit code if it reported one.
+    ended: Option<Option<i64>>,
+    /// Closing before the prompt is redrawn would take the redraw for activity.
+    prompt_returned: bool,
+}
+
+impl Output {
+    fn event(&mut self, event: &Value) {
+        match event["type"].as_str() {
+            Some("activity") => self.busy = event["hasRunningSubprocess"] == true,
+            Some("exited" | "closed") => {
+                self.exited = true;
+                self.prompt_returned = true;
+                self.ended.get_or_insert(None);
+            }
+            // The first event, and later in place of output the listener fell too far behind for.
+            Some("snapshot") => {
+                let history = event["snapshot"]["history"].as_str().unwrap_or_default();
+                if let Some(found) = self.exit_code.captures(history) {
+                    self.ended.get_or_insert(found[1].parse().ok());
+                }
+            }
+            Some("output") => self.output(event["data"].as_str().unwrap_or_default()),
+            _ => {}
+        }
+    }
+
+    fn output(&mut self, data: &str) {
+        let text = format!("{}{data}", self.carry);
+        self.reading = line_editor_reading(&text, self.reading);
+        let kept = text
+            .chars()
+            .count()
+            .saturating_sub(BRACKETED_PASTE_ON.len() - 1);
+        self.carry = text.chars().skip(kept).collect();
+        self.buffer.push_str(data);
+        // A bare CR redraws progress in place; each redraw is a line.
+        let normalized = self.buffer.replace("\r\n", "\n").replace('\r', "\n");
+        let mut lines: Vec<&str> = normalized.split('\n').collect();
+        self.buffer = lines.pop().unwrap_or_default().to_owned();
+        for line in lines {
+            self.line(line);
+        }
+        if self.buffer.len() > PARTIAL_LINE_MAX {
+            let start = self
+                .buffer
+                .ceil_char_boundary(self.buffer.len() - PARTIAL_LINE_MAX);
+            self.buffer.drain(..start);
+        }
+        if self.ended.is_some()
+            && (self.reading || !self.line_editor)
+            && !strip_control(&self.buffer).is_empty()
+        {
+            self.prompt_returned = true;
+        }
+    }
+
+    fn line(&mut self, line: &str) {
+        if let Some(found) = self.exit_code.captures(line) {
+            self.ended.get_or_insert(found[1].parse().ok());
+            return;
+        }
+        let Some(lines) = &self.lines else { return };
+        let cleaned = strip_control(line).trim_end().to_owned();
+        let wrapper = cleaned.contains(&self.sentinel)
+            || self.echoed.iter().any(|echoed| cleaned.ends_with(echoed));
+        if !cleaned.is_empty() && !wrapper {
+            let _ = lines.send(cut(&cleaned, OUTPUT_LINE_MAX));
+        }
+    }
+
+    /// Waits until the shell's line editor reads, which makes it `Some(true)`, or an idle shell
+    /// goes quiet. `None` means the shell is gone. A startup prompt runs as a child process, so
+    /// a busy shell keeps waiting for the user.
+    async fn shell_ready(&mut self, events: &mut mpsc::Receiver<Vec<Value>>) -> Option<bool> {
+        loop {
+            match tokio::time::timeout(SHELL_QUIET_FALLBACK, events.recv()).await {
+                Err(_) if self.busy => {
+                    let partial = std::mem::take(&mut self.buffer);
+                    self.line(&partial);
+                }
+                Err(_) => return Some(false),
+                Ok(None) => return None,
+                Ok(Some(batch)) => {
+                    for event in &batch {
+                        self.event(event);
+                        if self.exited {
+                            return None;
+                        }
+                        if self.reading {
+                            self.line_editor = true;
+                        }
+                    }
+                    if self.line_editor {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn follow(
+        &mut self,
+        events: &mut mpsc::Receiver<Vec<Value>>,
+        until: impl Fn(&Self) -> bool,
+    ) {
+        while !until(self) {
+            let Some(batch) = events.recv().await else {
+                return;
+            };
+            for event in &batch {
+                self.event(event);
+            }
+        }
+    }
+}
+
+/// A started script: its terminal and, when observed, how it ends.
 pub struct Started {
     pub name: String,
     pub command: String,
     pub terminal_id: String,
     pub run_async: bool,
+    written: Option<oneshot::Receiver<bool>>,
     completion: Option<tokio::task::JoinHandle<Option<i64>>>,
 }
 
 impl Started {
+    /// Whether the command reaches the shell, which can follow a startup prompt.
+    pub fn command_written(&mut self) -> impl Future<Output = bool> + Send + 'static {
+        let written = self.written.take();
+        async move {
+            match written {
+                Some(written) => written.await.unwrap_or(false),
+                None => false,
+            }
+        }
+    }
+
     /// How an observed script ends: its exit code, `Some(None)` without one, `None` unobserved.
     pub async fn exit_code(&mut self) -> Option<Option<i64>> {
         let completion = self.completion.take()?;
@@ -287,6 +439,17 @@ impl Started {
     }
 }
 
+struct Worktree<'a> {
+    project_root: &'a str,
+    path: &'a str,
+}
+
+enum Mode {
+    /// Lines go to the sender; without one the script runs unobserved.
+    Setup(Option<mpsc::UnboundedSender<String>>),
+    Settle,
+}
+
 /// Starts the setup script in its terminal; `observe` gets each output line and asks for a
 /// completion (`observeCompletion`).
 pub async fn start(
@@ -296,32 +459,62 @@ pub async fn start(
     script: &Value,
     observe: Option<mpsc::UnboundedSender<String>>,
 ) -> Result<Started, String> {
-    let manager = crate::terminal::manager::get();
-    let script_id = script["id"].as_str().unwrap_or_default();
-    let command = script["command"].as_str().unwrap_or_default().to_owned();
-    let terminal_id = format!("setup-{script_id}");
+    let terminal_id = format!("setup-{}", script["id"].as_str().unwrap_or_default());
     // A surviving setup shell may still hold a deleted worktree directory.
-    manager
+    crate::terminal::manager::get()
         .close(&json!({"threadId": thread_id, "terminalId": terminal_id}))
         .await;
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let completion_shell = completion_shell(&shell);
-    let token = uuid::Uuid::new_v4().simple().to_string();
-    let sentinel = format!("{SENTINEL_PREFIX}_{token}:");
-    let observed = observe.is_some() && completion_shell.is_some();
-    let command_line = match (observed, completion_shell) {
-        (true, Some(shell)) => wrap(&command, shell, &sentinel),
-        _ => command.clone(),
+    let worktree = Worktree {
+        project_root,
+        path: worktree_path,
     };
+    run(
+        thread_id,
+        worktree,
+        script,
+        terminal_id,
+        Mode::Setup(observe),
+    )
+    .await
+}
+
+/// Starts the settle script and watches for its end. An earlier settle shell may still run a
+/// program, so each run gets a terminal of its own.
+pub async fn start_settle(
+    thread_id: &str,
+    project_root: &str,
+    worktree_path: &str,
+    script: &Value,
+) -> Result<Started, String> {
+    let terminal_id = format!(
+        "settle-{}-{}",
+        script["id"].as_str().unwrap_or_default(),
+        &uuid::Uuid::new_v4().to_string()[..8]
+    );
+    let worktree = Worktree {
+        project_root,
+        path: worktree_path,
+    };
+    run(thread_id, worktree, script, terminal_id, Mode::Settle).await
+}
+
+async fn run(
+    thread_id: &str,
+    worktree: Worktree<'_>,
+    script: &Value,
+    terminal_id: String,
+    mode: Mode,
+) -> Result<Started, String> {
+    let manager = crate::terminal::manager::get();
     let input = json!({
         "threadId": thread_id,
         "terminalId": terminal_id,
-        "cwd": worktree_path,
-        "worktreePath": worktree_path,
+        "cwd": worktree.path,
+        "worktreePath": worktree.path,
         "stopOnSettle": script["stopOnSettle"] == json!(true),
         "env": {
-            "T3CODE_PROJECT_ROOT": project_root,
-            "T3CODE_WORKTREE_PATH": worktree_path,
+            "T3CODE_PROJECT_ROOT": worktree.project_root,
+            "T3CODE_WORKTREE_PATH": worktree.path,
             "COLORTERM": "",
             "T3CODE_TERMINAL_SHELL": "",
             "NO_COLOR": "1",
@@ -334,120 +527,91 @@ pub async fn start(
             .unwrap_or("Could not open the setup terminal.")
             .to_owned()
     })?;
-    let echoed: Vec<String> = command_line
-        .split('\r')
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let write_input = {
-        let thread_id = thread_id.to_owned();
-        let terminal_id = terminal_id.clone();
-        move |ready: bool| {
-            let data = if ready && completion_shell == Some(CompletionShell::Posix) {
-                format!("\x1b[200~ {}\x1b[201~\r", command_line.replace('\r', "\n"))
-            } else {
-                format!(" {command_line}\r")
-            };
-            json!({"threadId": thread_id, "terminalId": terminal_id, "data": data})
-        }
+    let shell = manager.shell(thread_id, &terminal_id);
+    let completion_shell = shell
+        .as_ref()
+        .and_then(|(shell, _)| completion_shell(shell));
+    let settles = matches!(mode, Mode::Settle);
+    let (observed, lines) = match mode {
+        Mode::Setup(lines) => (lines.is_some(), lines),
+        Mode::Settle => (true, None),
     };
-    let sentinel_pattern =
-        Regex::new(&format!("{SENTINEL_PREFIX}_{token}:(-?\\d+)")).map_err(|e| e.to_string())?;
+    let observed = observed && completion_shell.is_some();
+    let command = script["command"].as_str().unwrap_or_default().to_owned();
+    // A random token per run keeps the script's own output from posing as its completion.
+    let sentinel = format!("{SENTINEL_PREFIX}_{}:", uuid::Uuid::new_v4().simple());
+    let command_line = match completion_shell {
+        Some(shell) if observed => wrap(&command, shell, &sentinel),
+        _ => command.clone(),
+    };
+    let mut output = Output {
+        lines,
+        exit_code: Regex::new(&format!("{sentinel}(-?\\d+)")).map_err(|e| e.to_string())?,
+        sentinel,
+        echoed: command_line
+            .split('\r')
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        buffer: String::new(),
+        carry: String::new(),
+        reading: false,
+        line_editor: false,
+        busy: false,
+        exited: false,
+        ended: None,
+        prompt_returned: false,
+    };
+    let (report_written, written) = oneshot::channel();
+    let (thread, terminal) = (thread_id.to_owned(), terminal_id.clone());
     let completion = tokio::spawn(async move {
-        // Wait until the line editor reads (bracketed paste on) or the shell goes quiet.
-        let mut reading = false;
-        let mut carry = String::new();
-        let mut ready = false;
         // PowerShell and cmd have no line-editor signal.
-        let signals_reading = !matches!(completion_shell, None | Some(CompletionShell::PowerShell));
-        loop {
-            if !signals_reading {
-                ready = true;
-                break;
-            }
-            match tokio::time::timeout(SHELL_QUIET_FALLBACK, events.recv()).await {
-                Err(_) => break,
-                Ok(None) => return None,
-                Ok(Some(batch)) => {
-                    let mut exited = false;
-                    for event in batch {
-                        if matches!(event["type"].as_str(), Some("exited" | "closed")) {
-                            exited = true;
-                        }
-                        if event["type"] == "output" {
-                            let text =
-                                format!("{carry}{}", event["data"].as_str().unwrap_or_default());
-                            let keep = text
-                                .chars()
-                                .rev()
-                                .take(BRACKETED_PASTE_ON.len() - 1)
-                                .collect::<Vec<_>>();
-                            carry = keep.into_iter().rev().collect();
-                            reading = line_editor_reading(&text, reading);
-                        }
-                    }
-                    if exited {
-                        return None;
-                    }
-                    if reading {
-                        ready = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if manager.write(&write_input(ready)).is_err() {
+        let ready = match completion_shell {
+            None | Some(CompletionShell::PowerShell) => true,
+            Some(_) => output.shell_ready(&mut events).await?,
+        };
+        let data = if ready && completion_shell == Some(CompletionShell::Posix) {
+            format!("\x1b[200~ {}\x1b[201~\r", command_line.replace('\r', "\n"))
+        } else {
+            format!(" {command_line}\r")
+        };
+        let mut write = json!({"threadId": thread, "terminalId": terminal, "data": data});
+        // A shell that exited before this write would otherwise drop it without an error.
+        write["expectedPid"] = json!(shell?.1);
+        if let Err(error) = manager.write(&write) {
+            eprintln!(
+                "project script command was not written: {thread} {terminal}: {}",
+                error.to_wire()
+            );
             return None;
         }
+        let _ = report_written.send(true);
         if !observed {
             return None;
         }
-        let mut buffer = String::new();
-        while let Some(batch) = events.recv().await {
-            for event in batch {
-                match event["type"].as_str() {
-                    Some("exited" | "closed") => return None,
-                    Some("output") => {
-                        buffer.push_str(event["data"].as_str().unwrap_or_default());
-                        let normalized = buffer.replace("\r\n", "\n").replace('\r', "\n");
-                        let mut lines: Vec<&str> = normalized.split('\n').collect();
-                        let rest = lines.pop().unwrap_or_default().to_owned();
-                        for line in lines {
-                            if let Some(found) = sentinel_pattern.captures(line) {
-                                return found[1].parse::<i64>().ok();
-                            }
-                            let cleaned = strip_control(line).trim_end().to_owned();
-                            if cleaned.is_empty()
-                                || cleaned.contains(&format!("{SENTINEL_PREFIX}_{token}:"))
-                                || echoed.iter().any(|e| cleaned.ends_with(e.as_str()))
-                            {
-                                continue;
-                            }
-                            if let Some(observe) = &observe {
-                                let _ = observe.send(cut(&cleaned, OUTPUT_LINE_MAX));
-                            }
-                        }
-                        buffer = rest;
-                        if buffer.len() > PARTIAL_LINE_MAX {
-                            let start = buffer
-                                .char_indices()
-                                .map(|(i, _)| i)
-                                .find(|i| *i >= buffer.len() - PARTIAL_LINE_MAX)
-                                .unwrap_or(0);
-                            buffer = buffer[start..].to_owned();
-                        }
-                    }
-                    _ => {}
-                }
+        output.follow(&mut events, |o| o.ended.is_some()).await;
+        let prompt = output.follow(&mut events, |o| o.prompt_returned);
+        let _ = tokio::time::timeout(PROMPT_WAIT, prompt).await;
+        let exit = output.ended.flatten();
+        if exit == Some(0) {
+            if settles {
+                // Nothing closes a settle shell later, so a prompt hook still running must not
+                // leave it holding the settled worktree.
+                manager
+                    .close(&json!({"threadId": thread, "terminalId": terminal}))
+                    .await;
+            } else {
+                manager.close_idle(&thread, Some(&terminal)).await;
             }
         }
-        None
+        exit
     });
     Ok(Started {
         name: script["name"].as_str().unwrap_or_default().to_owned(),
         command,
         terminal_id,
         run_async: script["async"] != json!(false),
+        written: Some(written),
         completion: observed.then_some(completion),
     })
 }

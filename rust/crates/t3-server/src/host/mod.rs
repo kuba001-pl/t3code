@@ -23,10 +23,13 @@ pub mod mcp_client_oauth;
 pub mod mcp_gateway;
 pub mod mcp_relay;
 pub mod pressure;
+pub mod preview;
 pub mod preview_tunnel;
 pub mod relay_client;
 pub mod server_icons;
 pub mod settings;
+pub mod settings_file;
+mod settings_migration;
 pub mod settings_patch;
 mod settings_schema;
 pub mod settings_secrets;
@@ -63,12 +66,16 @@ pub struct HostState {
     preview_themes: Mutex<HashMap<String, Vec<(u64, Value)>>>,
     next_theme: std::sync::atomic::AtomicU64,
     pub cleanup: cleanup::Cleanup,
+    pub database_storage: storage::DatabaseStorage,
     /// `{keybindings, issues}` after each keybindings write (`Keybindings.streamChanges`).
     keybinding_changes: tokio::sync::broadcast::Sender<Value>,
     /// Usage limits from hubs and quota servers.
     pub usage_sources: usage_sources::Sources,
     /// The agent sessions the last scan found.
     agent_sessions: agent_sessions::Cache,
+    /// Browser tabs the clients show.
+    pub previews: preview::Previews,
+    pub browser_profiles: preview::Profiles,
 }
 
 impl HostState {
@@ -82,9 +89,12 @@ impl HostState {
             preview_themes: Mutex::new(HashMap::new()),
             next_theme: std::sync::atomic::AtomicU64::new(0),
             cleanup: cleanup::Cleanup::default(),
+            database_storage: Default::default(),
             keybinding_changes: tokio::sync::broadcast::channel(8).0,
             usage_sources: usage_sources::Sources::default(),
             agent_sessions: agent_sessions::Cache::default(),
+            previews: preview::Previews::default(),
+            browser_profiles: preview::Profiles::new(&config.state_dir),
         }
     }
 
@@ -265,6 +275,9 @@ pub async fn dispatch(
     if let Some(reply) = local_servers::dispatch(state, session, tag, payload).await {
         return Some(reply);
     }
+    if let Some(reply) = preview::dispatch(state, session, tag, payload).await {
+        return Some(reply);
+    }
     let required = scopes(tag, payload)?;
     if let Some(denied) = require(session, &required) {
         return Some(denied);
@@ -287,19 +300,15 @@ async fn handle(
             session.settings_client,
         )),
         "server.updateSettings" => {
-            let Some(patch) = payload.get("patch").and_then(Value::as_object) else {
-                return Err(die("Missing key\n  at [\"patch\"]"));
-            };
-            let mut patch = patch.clone();
-            settings_patch::decode_mcp_server_names(&mut patch).map_err(die)?;
-            settings_patch::check_usage_limit_sources(&mut patch).map_err(die)?;
-            settings_patch::decode_environment_name(&mut patch).map_err(die)?;
-            let mutation = payload.get("providerInstanceMutation");
+            let input = settings_schema::decode_update(payload)
+                .map_err(|issues| die(issues.to_string()))?;
+            let patch = input["patch"].as_object().cloned().unwrap_or_default();
+            let mutation = input.get("providerInstanceMutation");
             match host.settings.update(&patch, mutation).await {
                 Ok(next) => success(settings::update_result(
                     &next,
                     session.settings_client,
-                    payload,
+                    &input,
                 )),
                 Err(error) => fail(error.to_wire(&host.settings.path())),
             }
@@ -700,97 +709,56 @@ fn subscribe_server_config(state: &SharedState, session: &Session, payload: &Val
     Reply::Feed(rx)
 }
 
-fn handoff_error(reason: &str, message: &str) -> Reply {
-    fail(json!({"_tag": "ThreadHandoffError", "reason": reason, "message": message}))
+fn handoff_input(tag: &str, payload: &Value) -> Result<Value, String> {
+    use crate::schema::{Field, Presence::*, object, trimmed};
+    let id = trimmed(usize::MAX);
+    let mut fields: Vec<Field<'_>> = vec![("threadId", Required, &id)];
+    match tag {
+        "threadHandoff.start" => {
+            fields.push(("environmentId", Required, &id));
+            fields.push(("projectId", Optional, &id));
+            fields.push(("turnItemId", Optional, &id));
+        }
+        "threadHandoff.cancel" => {
+            fields.push(("turnItemId", Optional, &id));
+            fields.push(("handoffId", Optional, &id));
+        }
+        _ => {}
+    }
+    object(payload, "object", &fields)
 }
 
-/// `ThreadHandoff.options` / `start` / `cancel` / `adopt`. This server links no environments, so
-/// nothing is offered, a move cannot start, and no thread arrives moved; a request card an agent
-/// made (`t3_thread_handoff`) can still be declined.
+/// `ThreadHandoff.options` / `start` / `cancel` / `adopt`.
 async fn thread_handoff(state: &SharedState, tag: &str, payload: &Value) -> Reply {
-    let thread_id = payload["threadId"].as_str().unwrap_or_default().to_owned();
-    let id = thread_id.clone();
-    let loaded = state
-        .read(move |connection| {
-            let thread = crate::orchestration::sink::read_payload(
-                connection,
-                "orchestration_v2_projection_threads",
-                "thread_id",
-                &id,
-            )?;
-            let cards = crate::orchestration::handoff_request::pending_requests(connection, &id)?;
-            Ok(thread.map(|thread| (thread, cards)))
-        })
-        .await;
-    let Ok(Some((thread, cards))) = loaded else {
-        if tag != "threadHandoff.options" {
-            return handoff_error("not_found", "The thread was not found.");
-        }
-        // `options` keeps the projection failure as its cause.
-        return fail(json!({
-            "_tag": "ThreadHandoffError",
-            "reason": "not_found",
-            "message": "The thread was not found.",
-            "cause": {
-                "name": "OrchestratorProjectionError",
-                "message": format!("Failed to load orchestration projection for thread {thread_id}."),
-                "cause": {
-                    "name": "ProjectionStoreThreadNotFoundError",
-                    "message": format!("No orchestration projection exists for thread {thread_id}."),
-                },
-            },
-        }));
+    use crate::peer::handoff;
+    let input = match handoff_input(tag, payload) {
+        Ok(input) => input,
+        Err(message) => return die(message),
     };
-    let refused = |message: &str| handoff_error("refused", message);
-    let current = thread["handoff"]["state"].as_str();
-    match tag {
-        "threadHandoff.options" => success(json!({"options": []})),
-        "threadHandoff.adopt" => {
-            refused("This thread was not moved here from a linked environment.")
-        }
+    let text = |key: &str| input[key].as_str();
+    let thread_id = text("threadId").unwrap_or_default();
+    let done = |()| json!({});
+    let answer = match tag {
+        "threadHandoff.options" => handoff::options(state, thread_id)
+            .await
+            .map(|options| json!({"options": options})),
+        "threadHandoff.adopt" => handoff::adopt(state, thread_id).await.map(done),
         "threadHandoff.start" => {
-            if !thread["archivedAt"].is_null() {
-                return refused("Unarchive the thread to move it.");
-            }
-            if let Some(current) = current
-                && matches!(current, "pending" | "departing" | "departed")
-            {
-                return refused(&format!("This thread's move is already {current}."));
-            }
-            if let Some(item) = payload["turnItemId"].as_str()
-                && !cards.iter().any(|card| card["id"] == item)
-            {
-                return refused("This request to move the thread was already answered.");
-            }
-            refused("That environment is not linked.")
-        }
-        _ => {
-            // A move only starts over a link, which this server never has.
-            let Some(item) = payload["turnItemId"].as_str() else {
-                return refused("This thread has no move to cancel.");
+            let input = handoff::Start {
+                thread_id: thread_id.to_owned(),
+                environment_id: text("environmentId").unwrap_or_default().to_owned(),
+                project_id: text("projectId").map(str::to_owned),
+                turn_item_id: text("turnItemId").map(str::to_owned),
             };
-            let Some(card) = cards.iter().find(|card| card["id"] == item) else {
-                return refused("This request to move the thread was already answered.");
-            };
-            let mut command = json!({
-                "type": "handoff_request.record",
-                "commandId": format!("handoff-request:{item}:declined"),
-                "threadId": thread_id,
-                "runId": card["runId"],
-                "nodeId": card["nodeId"],
-                "turnItemId": item,
-            });
-            for key in ["environmentId", "label", "projectId", "continuationPrompt"] {
-                if let Some(value) = card.get(key) {
-                    command[key] = value.clone();
-                }
-            }
-            command["handoffStatus"] = json!("declined");
-            match Box::pin(state.orchestrator.dispatch_server_json(command)).await {
-                Ok(_) => success(json!({})),
-                Err(error) => refused(&error.to_string()),
-            }
+            handoff::start(state, input).await
         }
+        _ => handoff::cancel(state, thread_id, text("turnItemId"), text("handoffId"))
+            .await
+            .map(done),
+    };
+    match answer {
+        Ok(answer) => success(answer),
+        Err(error) => fail(error.to_json()),
     }
 }
 

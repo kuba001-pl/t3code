@@ -10,7 +10,12 @@ use crate::SharedState;
 use crate::mcp::{Caller, ToolResult};
 use crate::orchestration::runtime::ProjectFailure;
 use crate::orchestration::str_field;
+use crate::vcs::driver::{self, Opts};
 use crate::workspace::paths;
+use crate::workspace::worktree_restore::gitfile_target;
+
+/// Projects are decided and committed one at a time, so a folder check holds for its commit.
+static LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// `PROJECT_TRACKED_FOLDERS_MAX`.
 const TRACKED_FOLDERS_MAX: usize = 128;
@@ -22,7 +27,9 @@ fn invalid(message: &str) -> Value {
 /// `projectFailure`.
 fn project_failure(error: ProjectFailure) -> Value {
     let message = match error {
-        ProjectFailure::Failed | ProjectFailure::Root(_) => return access::unavailable(),
+        ProjectFailure::Failed | ProjectFailure::Reused(_) | ProjectFailure::Root(_) => {
+            return access::unavailable();
+        }
         ProjectFailure::Invalid(detail) => detail,
         ProjectFailure::NotFound => "The project was not found.".into(),
         ProjectFailure::Conflict { .. } => {
@@ -39,6 +46,76 @@ fn project_failure(error: ProjectFailure) -> Value {
 fn normalize_root(root: &str, create_if_missing: bool) -> Result<String, ProjectFailure> {
     paths::normalize_workspace_root(root.trim(), create_if_missing)
         .map_err(|error| ProjectFailure::Root(error.defect()))
+}
+
+/// `rejectWorktreeContainer`.
+async fn reject_worktree_container(root: &str) -> Result<(), ProjectFailure> {
+    if !is_worktree_container(root).await {
+        return Ok(());
+    }
+    Err(ProjectFailure::Invalid(format!(
+        "{root} holds a repository's worktrees but is not a checkout itself. Add one of its worktrees as the project instead."
+    )))
+}
+
+/// `makeIsWorktreeContainer`: a folder whose `.git` file points at metadata inside it, with a
+/// linked worktree inside, and either bare or with commits but no index. Anything this cannot
+/// establish answers false.
+async fn is_worktree_container(root: &str) -> bool {
+    let Ok(pointer) = std::fs::read_to_string(paths::join(&[root, ".git"])) else {
+        return false;
+    };
+    let Some(target) = gitfile_target(&pointer) else {
+        return false;
+    };
+    let (Ok(real_root), Ok(git_dir)) = (
+        std::fs::canonicalize(root),
+        std::fs::canonicalize(paths::resolve(&[root, target])),
+    ) else {
+        return false;
+    };
+    let inside = |path: &std::path::Path| path != real_root && path.starts_with(&real_root);
+    if !inside(&git_dir) {
+        return false;
+    }
+    let git = async |args: &[&str]| {
+        driver::exec(
+            "ProjectService.isWorktreeContainer",
+            root,
+            args,
+            Opts::lenient(),
+        )
+        .await
+        .ok()
+        .filter(|output| output.exit_code == 0)
+        .map(|output| output.stdout)
+    };
+    let Some(bare) = git(&["rev-parse", "--is-bare-repository"]).await else {
+        return false;
+    };
+    if bare.trim() != "true"
+        && (git(&["rev-parse", "--quiet", "--verify", "HEAD^{commit}"])
+            .await
+            .is_none()
+            || git_dir.join("index").exists())
+    {
+        return false;
+    }
+    let listed = match git(&["worktree", "list", "--porcelain", "-z"]).await {
+        Some(listed) => Some(listed),
+        // Git before 2.36 has no `-z` here.
+        None => git(&["worktree", "list", "--porcelain"])
+            .await
+            .map(|lines| lines.replace('\n', "\0")),
+    };
+    listed.is_some_and(|listed| {
+        listed
+            .split('\0')
+            .filter_map(|field| field.strip_prefix("worktree "))
+            // The first is the main worktree, the metadata folder here.
+            .skip(1)
+            .any(|path| std::fs::canonicalize(path).is_ok_and(|real| inside(&real)))
+    })
 }
 
 fn real_path(path: &str) -> String {
@@ -98,7 +175,7 @@ fn normalize_tracked_folders(
         }
         let folder_path = paths::resolve(&[raw]);
         let real = real_path(&folder_path);
-        if paths::is_within_root(&folder_path, root) || paths::is_within_root(&real, &real_root) {
+        if paths::is_within_root(root, &folder_path) || paths::is_within_root(&real_root, &real) {
             return invalid(if folder_path == root || real == real_root {
                 "The project's own folder is always part of it; track other folders.".into()
             } else {
@@ -192,8 +269,10 @@ async fn read_committed(
         .ok_or(ProjectFailure::Failed)?;
     let stored_favicon = row["faviconPath"].clone();
     let mut project = hydrate(row).await;
+    if let Some(root) = str_field(&project, "workspaceRoot") {
+        project["repositoryIdentity"] = crate::forge::enrichment::available(root).0;
+    }
     if invalidated {
-        project["repositoryIdentity"] = Value::Null;
         project["faviconPath"] = stored_favicon;
     }
     Ok(project)
@@ -211,12 +290,14 @@ pub(crate) async fn create_project(
         input["workspaceRoot"].as_str().unwrap_or_default(),
         input.get("createWorkspaceRootIfMissing") == Some(&json!(true)),
     )?;
+    reject_worktree_container(&root).await?;
     let tracked: Vec<Value> = input
         .get("trackedFolders")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
     let tracked = normalize_tracked_folders(&root, &tracked, &[])?;
+    let _lane = LANE.lock().await;
     let mut command = json!({
         "type": "project.create",
         "commandId": input["commandId"],
@@ -230,14 +311,13 @@ pub(crate) async fn create_project(
             command[key] = value.clone();
         }
     }
-    state.orchestrator.commit_project_mutation(&command).await?;
     let mut saved = Map::new();
     for key in ["scripts", "defaultModelSelection"] {
         if let Some(value) = input.get(key) {
             saved.insert(key.into(), value.clone());
         }
     }
-    save_project_settings(state, &project_id, &saved).await?;
+    commit(state, &command, &project_id, &saved).await?;
     read_committed(state, &project_id, true).await
 }
 
@@ -322,6 +402,64 @@ pub async fn create(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
     ok(with_settings(state, created))
 }
 
+/// The folders an update leaves tracked; none when it changes neither them nor the root. Moving
+/// the project's folder re-checks the folders it keeps.
+fn tracked_folders(
+    input: &Map<String, Value>,
+    root: &str,
+    current: &Value,
+) -> Result<Option<Vec<Value>>, ProjectFailure> {
+    let listed = |key: &str| input.get(key).and_then(Value::as_array);
+    let resolved = |folder: &Value| paths::resolve(&[folder.as_str().unwrap_or_default()]);
+    let untracked: Vec<String> = listed("untrackFolders")
+        .into_iter()
+        .flatten()
+        .map(resolved)
+        .collect();
+    let tracking = listed("trackFolders").map_or(&[][..], Vec::as_slice);
+    if listed("trackedFolders").is_none()
+        && untracked.is_empty()
+        && tracking.is_empty()
+        && current["workspaceRoot"] == *root
+    {
+        return Ok(None);
+    }
+    let held = current["trackedFolders"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut kept: Vec<Value> = listed("trackedFolders")
+        .map_or(held, Vec::as_slice)
+        .iter()
+        .filter(|f| f["discovered"] != true && !untracked.contains(&resolved(&f["path"])))
+        .cloned()
+        .collect();
+    let added: Vec<Value> = tracking
+        .iter()
+        .filter(|f| {
+            !kept
+                .iter()
+                .any(|entry| resolved(&entry["path"]) == resolved(&f["path"]))
+        })
+        .cloned()
+        .collect();
+    kept.extend(added);
+    normalize_tracked_folders(root, &kept, held).map(Some)
+}
+
+/// `ProjectService.commit` with `saveProjectSettings` before it: a failed settings write commits
+/// nothing, and a retry of a committed command leaves the settings alone. Runs under [`LANE`].
+async fn commit(
+    state: &SharedState,
+    command: &Value,
+    project_id: &str,
+    settings: &Map<String, Value>,
+) -> Result<(), ProjectFailure> {
+    if state.orchestrator.project_command_commits(command).await {
+        save_project_settings(state, project_id, settings).await?;
+    }
+    state.orchestrator.commit_project_mutation(command).await
+}
+
 /// `ProjectService.update`.
 pub(crate) async fn update_project(
     state: &SharedState,
@@ -343,17 +481,35 @@ pub(crate) async fn update_project(
         None => previous_root.clone(),
         Some(root) => normalize_root(root, false)?,
     };
-    if let Some(expected) = input.get("expectedMissingWorkspaceRoot") {
-        let present = match std::fs::metadata(&previous_root) {
+    if root != previous_root {
+        reject_worktree_container(&root).await?;
+    }
+    let _lane = LANE.lock().await;
+    // Read again under the lane: an update that ran meanwhile may have changed what it tracks.
+    let id = project_id.clone();
+    let current = state
+        .read(move |connection| crate::orchestration::runtime::read_project_row(connection, &id))
+        .await
+        .map_err(|_| ProjectFailure::Failed)?
+        .filter(|row| row["deletedAt"].is_null());
+    let held_root = current
+        .as_ref()
+        .and_then(|row| str_field(row, "workspaceRoot"))
+        .unwrap_or_default();
+    if let Some(expected) = input
+        .get("expectedMissingWorkspaceRoot")
+        .filter(|_| current.is_some())
+    {
+        let present = match std::fs::metadata(held_root) {
             Ok(found) => found.is_dir(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(_) => {
                 return Err(ProjectFailure::Invalid(format!(
-                    "Could not check the project directory: {previous_root}"
+                    "Could not check the project directory: {held_root}"
                 )));
             }
         };
-        if present || *expected != existing["workspaceRoot"] {
+        if present || expected != held_root {
             return Err(ProjectFailure::Invalid(
                 "The project directory is available. Reopen the thread and try again.".into(),
             ));
@@ -383,29 +539,17 @@ pub(crate) async fn update_project(
             command.insert(key.into(), value.clone());
         }
     }
-    // Moving the project's folder re-checks the folders it keeps tracking.
-    if input.contains_key("trackedFolders") || root != previous_root {
-        let current: Vec<Value> = existing["trackedFolders"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let listed = input
-            .get("trackedFolders")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_else(|| current.clone());
-        let kept: Vec<Value> = listed
-            .into_iter()
-            .filter(|f| f["discovered"] != true)
-            .collect();
-        let tracked = normalize_tracked_folders(&root, &kept, &current)?;
-        command.insert("trackedFolders".into(), json!(tracked));
+    if let Some(current) = &current {
+        let root = if root == previous_root {
+            held_root
+        } else {
+            &root
+        };
+        if let Some(tracked) = tracked_folders(input, root, current)? {
+            command.insert("trackedFolders".into(), json!(tracked));
+        }
     }
-    state
-        .orchestrator
-        .commit_project_mutation(&Value::Object(command))
-        .await?;
-    save_project_settings(state, &project_id, input).await?;
+    commit(state, &Value::Object(command), &project_id, input).await?;
     let invalidated = root != previous_root || input.contains_key("faviconPath");
     read_committed(state, &project_id, invalidated).await
 }
@@ -435,7 +579,7 @@ pub(crate) async fn is_scratch_project(state: &SharedState, project_id: &str) ->
 
 /// `ProjectService.delete` up to the project itself: its threads go first (with `force`). Says
 /// whether this is the project's first delete.
-pub(crate) async fn delete_project_threads(
+async fn delete_project_threads(
     state: &SharedState,
     project_id: &str,
     command_id: &str,
@@ -482,7 +626,8 @@ pub(crate) async fn delete_project_threads(
     Ok(first_delete)
 }
 
-async fn delete_project(
+/// `ProjectService.delete`.
+pub(crate) async fn delete_project(
     state: &SharedState,
     project_id: &str,
     command_id: &str,
@@ -504,7 +649,7 @@ async fn delete_project(
 }
 
 /// `clearProjectSettingsOverrides` (`deletedProjectOverridePatch`), best effort.
-pub(crate) async fn clear_project_settings_overrides(state: &SharedState, project_id: &str) {
+async fn clear_project_settings_overrides(state: &SharedState, project_id: &str) {
     let settings = state.host.settings.get();
     let entry = settings
         .get("projectSettingsOverrides")

@@ -121,6 +121,10 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
                 db: db.clone(),
             }),
         });
+    crate::forge::identity::use_settings(crate::host::settings::SettingsStore::new(
+        config.settings_path(),
+        config.secrets_dir(),
+    ));
     orchestrator.start().await?;
     crate::workspace::projects::probe_scratch_root(&config.base_dir).await;
     let state = Arc::new(AppState {
@@ -142,7 +146,10 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         mcp: Default::default(),
         mcp_oauth,
         workflows: Default::default(),
+        finder: Default::default(),
+        settle_scripts: Default::default(),
     });
+    orchestrator.attach(&state);
     if let Some(policy) = managed_policy::current() {
         let remote = managed_policy::allows_remote_clients(&policy.document);
         let connect = managed_policy::allows_connect(&policy.document);
@@ -157,10 +164,13 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     crate::host::telemetry::start(&state);
     crate::dpop::start_marker_sweep(config.secrets_dir());
     crate::host::cleanup::start(&state);
+    crate::host::storage::start(&state);
     crate::host::usage_sources::start(&state);
+    crate::forge::github::app::start(&state);
     crate::forge::pr_linked::start(&state);
     crate::scheduled_tasks::start(&state);
     crate::peer::delegation::start(&state);
+    crate::peer::handoff::start_following(&state);
     crate::workflows::start(&state);
     crate::host::mcp_relay::watch_policy(&state);
     crate::device::follow_x86sim_setting(&state);

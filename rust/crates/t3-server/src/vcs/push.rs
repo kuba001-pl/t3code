@@ -454,6 +454,23 @@ async fn hook_limits(
     }
 }
 
+/// `hookLimits` for every other command: where hooks are limited, it runs none.
+pub(super) async fn without_hooks(
+    operation: &str,
+    cwd: &str,
+    env: &mut Vec<(String, String)>,
+) -> Result<Vec<String>, GitCommandError> {
+    if HOOKS.try_with(|_| ()).is_err() {
+        return Ok(Vec::new());
+    }
+    let configured = super::push_hooks::read_configured(cwd)
+        .await
+        .map_err(|detail| GitCommandError::new(operation, "git", cwd, detail))?;
+    let off: Vec<String> = configured.into_iter().map(|hook| hook.name).collect();
+    super::push_hooks::hooks_off_env(&off, env);
+    Ok(vec!["-c".into(), "core.hooksPath=/dev/null".into()])
+}
+
 async fn push_git(operation: &str, cwd: &str, args: &[&str]) -> Result<(), GitCommandError> {
     let mut env = vec![("LANGUAGE".to_owned(), "C".to_owned())];
     let mut spawn_args: Vec<String> = Vec::new();
@@ -471,6 +488,7 @@ async fn push_git(operation: &str, cwd: &str, args: &[&str]) -> Result<(), GitCo
         Opts {
             timeout_ms: Some(u64::MAX / 4),
             env,
+            hooks_decided: true,
             ..Opts::default()
         },
     )

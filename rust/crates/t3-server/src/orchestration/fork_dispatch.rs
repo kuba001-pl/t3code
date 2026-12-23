@@ -780,6 +780,7 @@ pub fn decide_fork_dispatch(
             item.payload["modelSwitch"] = json!({"from": from, "to": selection});
         }
     }
+    super::commands::stamp_user_message(&mut message_events, &command.extra, false);
     events.extend(message_events);
     if let Some(handoff) = portable_context {
         events.push(updated_transfer(

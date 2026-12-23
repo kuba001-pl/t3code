@@ -16,12 +16,15 @@ use super::{ids, mutations, parse_payload, str_field, worker};
 use crate::config::ServerConfig;
 use crate::persistence::Db;
 use crate::provider::Providers;
+use crate::schema::under;
 use crate::server_config::read_settings;
 use crate::time::now_iso;
 
 pub struct Orchestrator {
     pub engine: Arc<Engine>,
     pub providers: Arc<Providers>,
+    /// The server around it, once started.
+    host: tokio::sync::SetOnce<std::sync::Weak<crate::AppState>>,
 }
 
 pub struct Launched {
@@ -36,7 +39,21 @@ impl Orchestrator {
         let engine = Arc::new(Engine::new(db, config));
         let providers = Arc::new(Providers::new(engine.clone()));
         crate::provider::auth::warm(&providers);
-        Arc::new(Self { providers, engine })
+        Arc::new(Self {
+            providers,
+            engine,
+            host: tokio::sync::SetOnce::new(),
+        })
+    }
+
+    pub fn attach(&self, state: &crate::SharedState) {
+        // Only `serve` attaches, once.
+        let _ = self.host.set(Arc::downgrade(state));
+    }
+
+    /// The server's state, waiting for it to start; none while it shuts down.
+    pub async fn host(&self) -> Option<crate::SharedState> {
+        self.host.wait().await.upgrade()
     }
 
     /// Retires work the previous process left mid-flight, then starts the effect worker.
@@ -370,8 +387,11 @@ impl Orchestrator {
             kind.as_str(),
             "message.dispatch" | "runtime-request.respond" | "run.interrupt"
         ) {
-            let command = serde_json::from_value::<Command>(payload)
-                .map_err(|error| CommitError::Invalid(error.to_string()))?;
+            let command = serde_json::from_value::<Command>(payload).map_err(|error| {
+                CommitError::Invalid(format!(
+                    "Expected OrchestrationV2Command, got an undecodable payload: {error}"
+                ))
+            })?;
             if let Command::MessageDispatch(message) = &command {
                 // The run-end start can lag behind a new send; start the queue first.
                 self.start_next_queued_run(&message.thread_id).await;
@@ -448,6 +468,9 @@ impl Orchestrator {
         let selected_run = (kind == "queued-run.start")
             .then(|| str_field(&payload, "runId").map(str::to_owned))
             .flatten();
+        let releases_queue = kind == "thread.handoff.update"
+            && payload["expected"] == "pending"
+            && (payload["handoff"].is_null() || payload["handoff"]["state"] == "failed");
         let offers_after_acknowledgement = kind == "delegated_task.completion-delivery.acknowledge"
             && payload["observedByRunId"].is_null();
         let sequence = self
@@ -529,6 +552,15 @@ impl Orchestrator {
                     "handoff_request.record" => {
                         super::handoff_request::decide_record(connection, cmd.value, &now)
                     }
+                    "thread.handoff.update" => super::thread_move::decide_update(
+                        connection,
+                        cmd.value,
+                        cmd.thread_id,
+                        &now,
+                    ),
+                    "thread.link-origin.adopt" => {
+                        super::thread_move::decide_adopt(connection, cmd.thread_id, &now)
+                    }
                     "link_request.record" => super::link_request::decide_record(
                         connection, cmd.value, &now, &live, &settings,
                     ),
@@ -601,6 +633,7 @@ impl Orchestrator {
         drop(cascade_guards);
         if kind == "queue.resume"
             || kind == "queued-run.start"
+            || releases_queue
             || (kind == "thread.runtime-mode.set"
                 && crate::host::managed_policy::runtime_mode_ceiling().is_some())
         {
@@ -1226,64 +1259,13 @@ impl Orchestrator {
         }
     }
 
-    /// `projects.mutate` (`ProjectService.create/update/delete` → `ProjectCommands`).
-    pub async fn mutate_project(&self, mutation: Value) -> Result<Value, String> {
-        self.mutate_project_with_cause(mutation)
+    /// Whether a project command would commit now: not a retry, and not refused.
+    pub async fn project_command_commits(&self, mutation: &Value) -> bool {
+        let decided = mutation.clone();
+        self.engine
+            .read(move |connection| plan_project(connection, &decided, &now_iso()))
             .await
-            .map_err(|(message, _)| message)
-    }
-
-    /// [`Self::mutate_project`], with the cause the RPC error carries when there is one.
-    pub async fn mutate_project_with_cause(
-        &self,
-        mutation: Value,
-    ) -> Result<Value, (String, Option<Value>)> {
-        let plain = |message: &str| (message.to_owned(), None);
-        let kind = str_field(&mutation, "type").unwrap_or_default().to_owned();
-        let project_id = str_field(&mutation, "projectId")
-            .ok_or_else(|| plain("projectId is required"))?
-            .to_owned();
-        let command_id = str_field(&mutation, "commandId")
-            .ok_or_else(|| plain("commandId is required"))?
-            .to_owned();
-        // `ProjectOperationError` for `normalize-workspace`, around the root's own failure.
-        let root_failure = |error: crate::workspace::paths::RootError| {
-            let failure = ProjectFailure::Root(error.defect());
-            (failure.message(), failure.cause(&project_id))
-        };
-        let mut mutation = mutation;
-        if kind == "project.create" {
-            let root = str_field(&mutation, "workspaceRoot")
-                .unwrap_or_default()
-                .trim()
-                .to_owned();
-            if root.is_empty() {
-                return Err(plain("The workspace root is required."));
-            }
-            // `WorkspacePaths.normalizeWorkspaceRoot`: `~/` expands to the home folder.
-            let normalized = crate::workspace::paths::normalize_workspace_root(
-                &root,
-                mutation["createWorkspaceRootIfMissing"] == json!(true),
-            )
-            .map_err(root_failure)?;
-            mutation["workspaceRoot"] = json!(normalized);
-        } else if kind == "project.update"
-            && let Some(root) = str_field(&mutation, "workspaceRoot").map(str::to_owned)
-        {
-            let normalized = crate::workspace::paths::normalize_workspace_root(root.trim(), false)
-                .map_err(root_failure)?;
-            mutation["workspaceRoot"] = json!(normalized);
-        }
-        let _ = (kind, command_id);
-        self.commit_project_mutation(&mutation)
-            .await
-            .map_err(|failure| (failure.message(), failure.cause(&project_id)))?;
-        let project = self
-            .engine
-            .read(move |connection| read_project(connection, &project_id))
-            .await
-            .map_err(|error| plain(&error.to_string()))?;
-        project.ok_or_else(|| plain("The accepted project command did not produce a project row."))
+            .is_ok_and(|plan| matches!(plan, ProjectPlan::Commit { .. }))
     }
 
     /// Commits one decided project command (`ProjectService.commit`), its workspace root already
@@ -1297,12 +1279,20 @@ impl Orchestrator {
             return Err(ProjectFailure::Failed);
         };
         let decided = mutation.clone();
-        self.engine
+        let row_id = project_id.clone();
+        let root = move |connection: &Connection| {
+            let row = read_project_row(connection, &row_id)?;
+            Ok(row.and_then(|row| str_field(&row, "workspaceRoot").map(str::to_owned)))
+        };
+        let previous = self.engine.read(root.clone()).await.ok().flatten();
+        let moved_from = previous.clone();
+        let refreshes = kind != "project.update" || mutation.get("faviconPath").is_some();
+        let outcome = self
+            .engine
             .write_raw(move |connection| {
-                let outcome =
-                    commit_project(connection, &kind, &command_id, &project_id, &decided)?;
+                let outcome = commit_project(connection, &command_id, &project_id, &decided)?;
                 let published = match &outcome {
-                    Ok((Some(sequence), _)) => Some(Published::Project {
+                    Ok(Some(sequence)) => Some(Published::Project {
                         sequence: *sequence,
                         project_id: project_id.clone(),
                     }),
@@ -1311,7 +1301,14 @@ impl Orchestrator {
                 Ok((outcome.map(|_| ()), published))
             })
             .await
-            .map_err(|_| ProjectFailure::Failed)?
+            .map_err(|_| ProjectFailure::Failed)?;
+        let current = self.engine.read(root).await.ok().flatten();
+        if refreshes || current != previous {
+            for root in [moved_from, current].into_iter().flatten() {
+                crate::forge::enrichment::invalidate(&root);
+            }
+        }
+        outcome
     }
 }
 
@@ -1414,6 +1411,8 @@ const CLIENT_COMMANDS: &[&str] = &[
 const SERVER_COMMANDS: &[&str] = &[
     "feedback_request.record",
     "handoff_request.record",
+    "thread.handoff.update",
+    "thread.link-origin.adopt",
     "link_request.record",
     "delegated_task.remote.request",
     "delegated_task.remote.start",
@@ -1442,7 +1441,7 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
     let kind = str_field(payload, "type").unwrap_or_default();
     if !CLIENT_COMMANDS.contains(&kind) {
         return Err(CommitError::Invalid(format!(
-            "unknown command type {kind:?}"
+            "Expected OrchestrationV2Command, got the unknown type {kind:?}"
         )));
     }
     let strings: &[&str] = match kind {
@@ -1498,11 +1497,15 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
         _ => &["commandId", "threadId"],
     };
     for key in strings {
-        if !payload.get(*key).is_some_and(Value::is_string) {
-            return Err(CommitError::Invalid(format!(
-                "{kind}: {key} is missing or not a string"
-            )));
-        }
+        let issue = match payload.get(*key) {
+            Some(Value::String(_)) => continue,
+            Some(_) => "Expected string",
+            None => "Missing key",
+        };
+        return Err(CommitError::Invalid(under(
+            &format!("[\"{key}\"]"),
+            issue.into(),
+        )));
     }
     let present: &[&str] = match kind {
         "thread.auto-settle.set" => &["enabled"],
@@ -1521,23 +1524,15 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
     };
     for key in present {
         if payload.get(*key).is_none() {
-            return Err(CommitError::Invalid(format!("{kind}: {key} is missing")));
+            let step = format!("[\"{key}\"]");
+            return Err(CommitError::Invalid(under(&step, "Missing key".into())));
         }
-    }
-    if kind == "thread.pull-request.link"
-        && !str_field(payload, "source").is_some_and(|source| {
-            ["manual", "created", "agent", "stack", "stack-dismissed"].contains(&source)
-        })
-    {
-        return Err(CommitError::Invalid(
-            "thread.pull-request.link: source is not a link source".into(),
-        ));
     }
     if kind == "thread.visit"
         && str_field(payload, "searchQuery").is_some_and(|q| q.encode_utf16().count() > 200)
     {
         return Err(CommitError::Invalid(
-            "thread.visit: searchQuery is longer than 200 characters".into(),
+            "Expected a value with a length of at most 200\n  at [\"searchQuery\"]".into(),
         ));
     }
     Ok(())
@@ -1562,6 +1557,8 @@ pub enum ProjectFailure {
     NotEmpty(String),
     /// `ProjectOperationError` for `normalize-workspace`, with the root's own failure.
     Root(Value),
+    /// `ProjectOperationError` for a command ID another command used, saying which.
+    Reused(String),
     /// `ProjectOperationError`.
     Failed,
 }
@@ -1596,6 +1593,13 @@ impl ProjectFailure {
                 return Some(json!({
                     "name": "ProjectOperationError",
                     "message": format!("Project operation 'normalize-workspace' failed for {project_id}."),
+                    "cause": cause,
+                }));
+            }
+            Self::Reused(cause) => {
+                return Some(json!({
+                    "name": "ProjectOperationError",
+                    "message": format!("Project operation 'dispatch-project-command' failed for {project_id}."),
                     "cause": cause,
                 }));
             }
@@ -1689,7 +1693,29 @@ fn stored_rejection(error: Option<&str>) -> ProjectFailure {
     }
 }
 
-type ProjectCommit = Result<(Option<i64>, ()), ProjectFailure>;
+/// The committed event's sequence; none when an earlier receipt answers.
+type ProjectCommit = Result<Option<i64>, ProjectFailure>;
+
+/// What a project command comes to on the current rows (`planProjectCommand`).
+enum ProjectPlan {
+    /// Answered by an earlier receipt, or refused without one.
+    Settled(ProjectCommit),
+    Refuse(Rejection),
+    Commit {
+        event_type: &'static str,
+        payload: Value,
+        row: Option<Value>,
+    },
+}
+
+fn project_command_type(mutation: &Value) -> Option<&'static str> {
+    match str_field(mutation, "type")? {
+        "project.create" => Some("project.create"),
+        "project.update" => Some("project.meta.update"),
+        "project.delete" => Some("project.delete"),
+        _ => None,
+    }
+}
 
 /// Records a refused project command (`commitRejectedProjectCommand`).
 fn reject_project(
@@ -1734,20 +1760,17 @@ fn workspace_owner(
     Ok(owner.filter(|owner| owner != project_id))
 }
 
-/// Plans and commits one project command; `Ok(None)` replays an earlier receipt. A refusal is
-/// recorded as a rejected receipt, so a retry reports it again.
-fn commit_project(
+fn plan_project(
     connection: &Connection,
-    kind: &str,
-    command_id: &str,
-    project_id: &str,
     mutation: &Value,
-) -> rusqlite::Result<ProjectCommit> {
-    let command_type = match kind {
-        "project.create" => "project.create",
-        "project.update" => "project.meta.update",
-        "project.delete" => "project.delete",
-        _ => return Ok(Err(ProjectFailure::Failed)),
+    now: &str,
+) -> rusqlite::Result<ProjectPlan> {
+    let (Some(command_type), Some(project_id), Some(command_id)) = (
+        project_command_type(mutation),
+        str_field(mutation, "projectId"),
+        str_field(mutation, "commandId"),
+    ) else {
+        return Ok(ProjectPlan::Settled(Err(ProjectFailure::Failed)));
     };
     type Receipt = (String, String, String, String, Option<String>);
     let existing: Option<Receipt> = connection
@@ -1769,27 +1792,19 @@ fn commit_project(
     if let Some((aggregate_kind, aggregate_id, stored_type, status, error)) = existing {
         if aggregate_kind != "project" || aggregate_id != project_id || stored_type != command_type
         {
-            return Ok(Err(ProjectFailure::Failed));
+            return Ok(ProjectPlan::Settled(Err(ProjectFailure::Reused(format!(
+                "Command {command_id} was already used by {stored_type} for {aggregate_id}."
+            )))));
         }
-        return Ok(if status == "accepted" {
-            Ok((None, ()))
+        return Ok(ProjectPlan::Settled(if status == "accepted" {
+            Ok(None)
         } else {
             Err(stored_rejection(error.as_deref()))
-        });
+        }));
     }
     let row = read_project_row(connection, project_id)?;
     let active = row.as_ref().filter(|row| row["deletedAt"].is_null());
-    let now = now_iso();
-    let reject = |rejection| {
-        reject_project(
-            connection,
-            command_id,
-            project_id,
-            command_type,
-            &now,
-            rejection,
-        )
-    };
+    let reject = |rejection| Ok(ProjectPlan::Refuse(rejection));
     let (event_type, payload) = match command_type {
         "project.create" => {
             if row.is_some() {
@@ -1882,7 +1897,7 @@ fn commit_project(
             }
             if let Some(pinned) = mutation["pinned"].as_bool() {
                 let at = if pinned {
-                    active["pinnedAt"].as_str().unwrap_or(&now).to_owned()
+                    active["pinnedAt"].as_str().unwrap_or(now).to_owned()
                 } else {
                     String::new()
                 };
@@ -1892,7 +1907,7 @@ fn commit_project(
                 );
             }
             if let Some(archived) = mutation["archived"].as_bool() {
-                let at = active["archivedAt"].as_str().unwrap_or(&now).to_owned();
+                let at = active["archivedAt"].as_str().unwrap_or(now).to_owned();
                 payload.insert(
                     "archivedAt".into(),
                     if archived { json!(at) } else { Value::Null },
@@ -1913,13 +1928,50 @@ fn commit_project(
             )?;
             if threads > 0 {
                 // `ProjectNotEmptyError`: `delete_project_threads` runs before this command.
-                return Ok(Err(ProjectFailure::NotEmpty(project_id.to_owned())));
+                return Ok(ProjectPlan::Settled(Err(ProjectFailure::NotEmpty(
+                    project_id.to_owned(),
+                ))));
             }
             (
                 "project.deleted",
                 json!({"projectId": project_id, "deletedAt": now}),
             )
         }
+    };
+    Ok(ProjectPlan::Commit {
+        event_type,
+        payload,
+        row,
+    })
+}
+
+/// Commits one project command. A refusal is recorded as a rejected receipt, so a retry reports
+/// it again.
+fn commit_project(
+    connection: &Connection,
+    command_id: &str,
+    project_id: &str,
+    mutation: &Value,
+) -> rusqlite::Result<ProjectCommit> {
+    let now = now_iso();
+    let command_type = project_command_type(mutation).unwrap_or_default();
+    let (event_type, payload, row) = match plan_project(connection, mutation, &now)? {
+        ProjectPlan::Settled(outcome) => return Ok(outcome),
+        ProjectPlan::Refuse(rejection) => {
+            return reject_project(
+                connection,
+                command_id,
+                project_id,
+                command_type,
+                &now,
+                rejection,
+            );
+        }
+        ProjectPlan::Commit {
+            event_type,
+            payload,
+            row,
+        } => (event_type, payload, row),
     };
     connection.execute(
         "INSERT INTO orchestration_command_receipts (command_id, aggregate_kind, aggregate_id,
@@ -1952,7 +2004,7 @@ fn commit_project(
         "UPDATE orchestration_command_receipts SET result_sequence = ?2 WHERE command_id = ?1",
         params![command_id, sequence],
     )?;
-    Ok(Ok((Some(sequence), ())))
+    Ok(Ok(Some(sequence)))
 }
 
 /// `ProjectStore.apply`.
@@ -2088,30 +2140,6 @@ pub(crate) fn read_project_row(
             },
         )
         .optional()
-}
-
-/// `ProjectService.hydrate`: the `Project` a mutation answers with.
-fn read_project(connection: &Connection, project_id: &str) -> rusqlite::Result<Option<Value>> {
-    Ok(read_project_row(connection, project_id)?.map(|row| {
-        json!({
-            "id": project_id,
-            "title": row["title"],
-            "workspaceRoot": row["workspaceRoot"],
-            "repositoryIdentity": null,
-            "faviconPath": row["faviconPath"],
-            "projectIcon": row["projectIcon"],
-            "defaultModelSelection": row["defaultModelSelection"],
-            "defaultThreadEnvMode": row["defaultThreadEnvMode"],
-            "autoPull": row["autoPull"],
-            "scripts": row["scripts"],
-            "trackedFolders": row["trackedFolders"],
-            "pinnedAt": row["pinnedAt"],
-            "archivedAt": row["archivedAt"],
-            "createdAt": row["createdAt"],
-            "updatedAt": row["updatedAt"],
-            "deletedAt": row["deletedAt"],
-        })
-    }))
 }
 
 /// `metadataUpdateContinuation`: the message a workspace handoff queues behind the active turn,

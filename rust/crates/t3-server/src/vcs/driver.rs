@@ -237,6 +237,8 @@ pub struct Opts {
     pub lines: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     /// Like `lines`, for stdout alone.
     pub stdout_lines: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// The caller has decided this command's hooks; otherwise none run where hooks are limited.
+    pub hooks_decided: bool,
 }
 
 impl Opts {
@@ -256,13 +258,21 @@ pub async fn exec(
     args: &[&str],
     opts: Opts,
 ) -> Result<process::Output, GitCommandError> {
+    let mut env = opts.env.clone();
+    let mut spawn_args = if opts.hooks_decided {
+        Vec::new()
+    } else {
+        Box::pin(super::push::without_hooks(operation, cwd, &mut env)).await?
+    };
+    spawn_args.extend(args.iter().map(|a| (*a).to_owned()));
     let run = Run {
+        unset_env: &[],
         operation,
         command: "git",
-        args: args.iter().map(|a| (*a).to_owned()).collect(),
+        args: spawn_args,
         cwd,
         stdin: opts.stdin.clone(),
-        env: opts.env.clone(),
+        env,
         allow_non_zero_exit: true,
         timeout_ms: opts.timeout_ms,
         max_output_bytes: opts.max_output_bytes,

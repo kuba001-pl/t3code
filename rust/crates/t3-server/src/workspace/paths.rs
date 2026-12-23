@@ -145,6 +145,20 @@ pub fn is_within_root(candidate: &str, root: &str) -> bool {
     rel.is_empty() || (rel != ".." && !rel.starts_with("../") && !is_absolute(&rel))
 }
 
+/// The nearest real ancestor of a path plus its missing components, as Git follows links.
+pub fn real_location(target: &str) -> String {
+    match std::fs::canonicalize(target) {
+        Ok(real) => real.to_string_lossy().into_owned(),
+        Err(_) => {
+            let parent = dirname(target);
+            if parent == target {
+                return target.to_owned();
+            }
+            join(&[&real_location(&parent), &basename(target)])
+        }
+    }
+}
+
 pub fn home_dir() -> String {
     std::env::var("HOME").unwrap_or_else(|_| "/".into())
 }

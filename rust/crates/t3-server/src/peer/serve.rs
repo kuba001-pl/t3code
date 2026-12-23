@@ -101,7 +101,11 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
                 return Ok(None);
             };
             let presented = crate::orchestration::shell::presented_run(connection, &read_id)?;
-            crate::guest::paging::snapshot_window(&mut snapshot.projection, presented.as_deref());
+            crate::guest::paging::snapshot_window(
+                &mut snapshot.projection,
+                presented.as_deref(),
+                crate::guest::paging::Window::SHARED,
+            );
             Ok(Some(snapshot))
         })
         .await;

@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use super::mcp_apps::read_reference;
 use super::mcp_tools::resolve_t3_tool;
 use super::str_field;
 
@@ -18,7 +19,7 @@ const MAX_ON_DEMAND_BYTES: usize = 256 * 1024;
 const MAX_DYNAMIC_VALUE_BYTES: usize = 16_384;
 const TRUNCATION_MARKER: &str = "\n… output truncated for transport";
 
-fn utf16_len(text: &str) -> usize {
+pub(super) fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
@@ -66,22 +67,24 @@ fn cap_checkpoint_files(value: &Value) -> Value {
     if files.len() <= MAX_WIRE_CHECKPOINT_FILES || value.get("filesTotal").is_some() {
         return value.clone();
     }
+    let mut capped = value.as_object().cloned().unwrap_or_default();
+    capped.insert(
+        "files".into(),
+        Value::from(files[..MAX_WIRE_CHECKPOINT_FILES].to_vec()),
+    );
+    capped.insert("filesTotal".into(), checkpoint_files_total(files));
+    Value::Object(capped)
+}
+
+/// `computeCheckpointFilesTotal`.
+pub(super) fn checkpoint_files_total(files: &[Value]) -> Value {
     let sum = |key: &str| -> i64 {
         files
             .iter()
             .filter_map(|file| file.get(key).and_then(Value::as_i64))
             .sum()
     };
-    let mut capped = value.as_object().cloned().unwrap_or_default();
-    capped.insert(
-        "files".into(),
-        Value::from(files[..MAX_WIRE_CHECKPOINT_FILES].to_vec()),
-    );
-    capped.insert(
-        "filesTotal".into(),
-        json!({"count": files.len(), "additions": sum("additions"), "deletions": sum("deletions")}),
-    );
-    Value::Object(capped)
+    json!({"count": files.len(), "additions": sum("additions"), "deletions": sum("deletions")})
 }
 
 /// Checkpoint records: capped files; an intermediate baseline reads as conversation-only.
@@ -181,7 +184,7 @@ fn has_dynamic_value(value: Option<&Value>) -> bool {
     }
 }
 
-fn is_js_space(unit: u16) -> bool {
+pub(super) fn is_js_space(unit: u16) -> bool {
     matches!(
         unit,
         0x09..=0x0d
@@ -198,7 +201,7 @@ fn is_js_space(unit: u16) -> bool {
     )
 }
 
-fn js_trim(text: &str) -> &str {
+pub(super) fn js_trim(text: &str) -> &str {
     text.trim_matches(|c: char| {
         let mut buffer = [0u16; 2];
         c.encode_utf16(&mut buffer).len() == 1 && is_js_space(buffer[0])
@@ -442,40 +445,6 @@ fn read_html_render(value: Option<&Value>) -> Option<Value> {
     Some(Value::Object(reference))
 }
 
-/// `readMcpAppReference`, keeping `csp`/`permissions` as given (the TS reader also bounds them).
-fn read_mcp_app(value: Option<&Value>) -> Option<Value> {
-    let object = value?.as_object()?;
-    let bounded = |key: &str| {
-        object
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty() && utf16_len(text) <= 256)
-    };
-    let (attachment_id, server, tool) = (
-        bounded("attachmentId")?,
-        bounded("server")?,
-        bounded("tool")?,
-    );
-    let resource_uri = object
-        .get("resourceUri")
-        .and_then(Value::as_str)
-        .filter(|uri| utf16_len(uri) <= 4096 && uri.starts_with("ui://"))?;
-    let mut reference = Map::new();
-    reference.insert("attachmentId".into(), json!(attachment_id));
-    reference.insert("server".into(), json!(server));
-    reference.insert("tool".into(), json!(tool));
-    reference.insert("resourceUri".into(), json!(resource_uri));
-    for key in ["csp", "permissions"] {
-        if let Some(value) = object.get(key).filter(|v| v.is_object()) {
-            reference.insert(key.into(), value.clone());
-        }
-    }
-    if let Some(prefers) = object.get("prefersBorder").filter(|v| v.is_boolean()) {
-        reference.insert("prefersBorder".into(), prefers.clone());
-    }
-    Some(Value::Object(reference))
-}
-
 /// `compactDynamicToolOutput`: the few result fields clients render inline.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn compact_dynamic_tool_output(
@@ -555,7 +524,7 @@ pub(crate) fn compact_dynamic_tool_output(
         if let Some(html) = read_html_render(data.get("htmlRender")) {
             output.insert("htmlRender".into(), html);
         }
-        if let Some(app) = read_mcp_app(data.get("t3McpApp")) {
+        if let Some(app) = data.get("t3McpApp").and_then(read_reference) {
             output.insert("t3McpApp".into(), app);
         }
         let thread = data.get("thread").filter(|t| t.is_object());
@@ -764,7 +733,10 @@ fn bound_tool_result(output: &Value) -> Value {
 /// `boundToolOutput`: an MCP app receives its result with its image data unless that is too large
 /// to send.
 fn bound_tool_output(output: &Value) -> Value {
-    match (output.get("result"), read_mcp_app(output.get("t3McpApp"))) {
+    match (
+        output.get("result"),
+        output.get("t3McpApp").and_then(read_reference),
+    ) {
         (Some(result), Some(app)) => {
             let fits = bound_dynamic_value(result) == *result;
             json!({

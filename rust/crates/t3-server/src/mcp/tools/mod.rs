@@ -26,6 +26,7 @@ pub mod pr_create;
 pub mod pr_forge;
 pub mod pr_guides;
 pub mod pr_watch;
+mod preview_tabs;
 pub mod project;
 pub mod project_clone;
 pub mod project_write;
@@ -37,6 +38,7 @@ pub mod secret;
 pub mod send;
 pub mod theme;
 pub mod thread_handoff;
+pub mod thread_import;
 pub mod threads;
 pub mod transfer;
 pub mod worktree;
@@ -97,6 +99,8 @@ fn call<'a>(
             "t3_feedback" => feedback::submit(state, caller, &args).await,
             "request_secret" => secret::request(state, caller, &args).await,
             "t3_thread_handoff" => thread_handoff::propose(state, caller, &args).await,
+            "t3_preview_list" => preview_tabs::list(state, caller, &args).await,
+            "t3_preview_close" => preview_tabs::close(state, caller, &args).await,
             "html_preview" => html::preview(state, caller, &args).await,
             "html_render" => html::render(state, caller, &args).await,
             "t3_thread_organize" => organize::organize(state, caller, &args).await,
@@ -180,6 +184,7 @@ async fn environment_tools(
         "t3_project_clone" => project_clone::clone(state, caller, args).await,
         "t3_thread_transfer" => transfer::transfer(state, caller, args).await,
         "t3_worktree_handoff" => handoff::handoff(state, caller, args).await,
+        "t3_thread_import" => thread_import::import(state, caller, args).await,
         _ => return None,
     })
 }

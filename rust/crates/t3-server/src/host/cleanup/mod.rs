@@ -1,9 +1,6 @@
 //! `StorageCleanup` (`storageCleanup.ts`): the sweep that deletes worktrees and files the cleanup
 //! rules allow, and reports what it kept and why. It runs at startup, hourly, when its settings
 //! change, after a thread is deleted, and on request.
-//!
-//! Task folders (one folder with a checkout of each of a project's repositories) are always kept:
-//! this server can neither remove nor recreate them.
 
 // As in `vcs`: `GitCommandError` mirrors Node's fields and only travels on failures.
 #![allow(clippy::result_large_err)]

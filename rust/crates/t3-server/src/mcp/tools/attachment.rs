@@ -26,11 +26,27 @@ fn owners() -> std::sync::MutexGuard<'static, HashMap<String, (String, i64)>> {
 }
 
 /// `pendingUploadOwner`: the calling thread, else the client's request namespace.
-fn upload_owner(caller: &Caller) -> String {
+pub fn upload_owner(caller: &Caller) -> String {
     caller
         .thread
         .as_ref()
         .map_or_else(|| caller.request_namespace(), |t| t.thread_id.clone())
+}
+
+pub fn owns_upload(attachment_id: &str, owner: &str) -> bool {
+    owners()
+        .get(attachment_id)
+        .is_some_and(|(prepared_by, _)| prepared_by == owner)
+}
+
+/// Deletes a pending upload and forgets who prepared it.
+pub async fn drop_upload(state: &SharedState, attachment_id: &str) {
+    let (state, id) = (state.clone(), attachment_id.to_owned());
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::host::assets::upload::delete_pending(&state, &id);
+        owners().remove(&id);
+    })
+    .await;
 }
 
 pub async fn prepare_upload(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
@@ -64,25 +80,14 @@ pub async fn prepare_upload(state: &SharedState, caller: &Caller, args: &Value) 
 
 pub async fn discard(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     writes::orchestrating_caller(state, caller).await?;
-    let id = str_field(args, "attachmentId")
-        .unwrap_or_default()
-        .to_owned();
-    let owner = upload_owner(caller);
-    if owners().get(&id).map(|(o, _)| o) != Some(&owner) {
+    let id = str_field(args, "attachmentId").unwrap_or_default();
+    if !owns_upload(id, &upload_owner(caller)) {
         return Err(failure(
             "invalid_request",
             "Only the caller that prepared a pending upload can discard it.",
         ));
     }
-    {
-        let state = state.clone();
-        let id = id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::host::assets::upload::delete_pending(&state, &id);
-        })
-        .await;
-    }
-    owners().remove(&id);
+    drop_upload(state, id).await;
     ok(json!({}))
 }
 

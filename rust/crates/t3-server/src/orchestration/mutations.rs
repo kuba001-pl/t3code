@@ -8,9 +8,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
 use super::engine::{Plan, Refusal};
+use super::pr_watch::{
+    self, dismissed, fold_duplicates, new_link, replace_legacy_link, with_watch,
+};
 use super::shell::decode_app_thread;
 use super::sink::{Effect, Event, read_payload};
 use super::{date_ms, ids, or_null, parse_payload, str_field};
+use crate::mcp::tools::pull_requests::{legacy_key, link_key};
 use crate::time::{format_iso, normalize_iso, parse_iso};
 
 /// `OrchestrationV2AppThread` field order: the encoded form keeps it and drops unknown keys.
@@ -557,15 +561,7 @@ fn check_workspace_move(
     cmd: &Cmd<'_>,
     thread: &Value,
 ) -> Result<bool, Refusal> {
-    let handoff = &thread["handoff"];
-    let label = str_field(handoff, "label").unwrap_or_default();
-    match str_field(handoff, "state") {
-        Some("departed") => {
-            return refuse(format!("This thread moved to {label}. Continue it there."));
-        }
-        Some("departing") => return refuse(format!("This thread is moving to {label}.")),
-        _ => {}
-    }
+    super::thread_move::refuse_moved(thread)?;
     let worktree = or_null(thread, "worktreePath");
     if thread["projectId"] != or_null(cmd.value, "expectedProjectId")
         || worktree != or_null(cmd.value, "expectedWorktreePath")
@@ -575,7 +571,7 @@ fn check_workspace_move(
     if !is_null(thread, "archivedAt") || thread["lineage"]["relationshipToParent"] == "subagent" {
         return refuse("Only active threads outside a subagent session can change workspace.");
     }
-    if str_field(handoff, "state") == Some("pending") {
+    if str_field(&thread["handoff"], "state") == Some("pending") {
         return refuse("Cancel the current machine move before changing workspace.");
     }
     if let Some(blocker) = workspace_move_blocker(connection, cmd.thread_id)? {
@@ -690,129 +686,95 @@ fn group_equal(left: Option<&Value>, right: Option<&Value>) -> bool {
     id(left) == id(right) && name(left) == name(right)
 }
 
-/// Normalized pull request identity: forges compare host and repository case-insensitively.
-fn pr_key(link: &Value) -> (String, String, i64) {
-    (
-        str_field(link, "host")
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase(),
-        str_field(link, "repository")
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase(),
-        link["number"].as_i64().unwrap_or_default(),
-    )
-}
-
-#[allow(clippy::too_many_lines)]
-fn pull_request_links(cmd: &Cmd<'_>, thread: &Value, now: &str) -> Result<Option<Value>, Refusal> {
-    if !is_null(thread, "linkedPullRequest") || !is_null(thread, "branchPullRequest") {
-        return refuse(format!(
-            "{} on a thread with a branch pull request is not supported by this server yet.",
-            cmd.kind
-        ));
-    }
-    let key = pr_key(cmd.value);
-    let links: Vec<Value> = thread
-        .get("pullRequests")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let existing = links.iter().position(|link| pr_key(link) == key);
+/// `thread.pull-request.link` and `.unlink`; `None` leaves the thread as it was.
+fn pull_request_links(cmd: &Cmd<'_>, thread: &Value, now: &str) -> Option<Value> {
+    let key = link_key(cmd.value);
+    let links = pr_watch::links_of(thread);
+    let existing = links.iter().position(|link| link_key(link) == key);
+    let branch = thread.get("branchPullRequest").filter(|b| !b.is_null());
+    let branch_key = branch.map(legacy_key);
     let pull_requests = if cmd.kind == "thread.pull-request.link" {
         let source = cmd.str("source").unwrap_or_default();
-        let undismisses = existing.is_some_and(|i| {
-            str_field(&links[i], "source") == Some("stack-dismissed")
-                && source != "stack"
-                && source != "stack-dismissed"
-        });
-        if existing.is_some() && !undismisses {
-            return Ok(None);
+        let undismisses = !matches!(source, "stack" | "stack-dismissed");
+        if existing.is_some_and(|i| !(dismissed(&links[i]) && undismisses)) {
+            return None;
         }
+        // A synced link carries the host's URL, whose path can give another key for the same
+        // pull request (a forge served under a subpath).
         let url = cmd.str("url").unwrap_or_default();
         if existing.is_none()
-            && links.iter().any(|link| {
-                str_field(link, "source") != Some("stack-dismissed")
-                    && str_field(link, "url") == Some(url)
-            })
+            && links
+                .iter()
+                .any(|link| !dismissed(link) && str_field(link, "url") == Some(url))
         {
-            return Ok(None);
+            return None;
         }
-        let link = match existing {
-            Some(index) => {
-                let mut link = links[index].clone();
-                link["source"] = json!(source);
-                link["url"] = json!(url);
-                if let Some(web) = cmd.get("repositoryWebUrl") {
-                    link["repositoryWebUrl"] = web.clone();
-                }
-                link
-            }
-            None => {
-                let mut link = json!({
-                    "host": key.0,
-                    "repository": key.1,
-                    "number": key.2,
-                    "url": url,
-                });
-                if let Some(web) = cmd.get("repositoryWebUrl") {
-                    link["repositoryWebUrl"] = web.clone();
-                }
-                link["source"] = json!(source);
-                link["linkedAt"] = json!(now);
-                link["snapshot"] = Value::Null;
-                link["stack"] = Value::Null;
-                link
-            }
+        let mut link = match existing {
+            Some(index) => links[index].clone(),
+            None => new_link(&key, &json!(url), source, now),
         };
-        let mut next: Vec<Value> = links
-            .iter()
-            .filter(|entry| pr_key(entry) != key)
-            .cloned()
-            .collect();
+        link["source"] = json!(source);
+        link["url"] = json!(url);
+        if let Some(web) = cmd.get("repositoryWebUrl") {
+            link["repositoryWebUrl"] = web.clone();
+        }
+        let mut next = Vec::new();
+        // A link hides the branch pull request, so the first one keeps it: always when the user
+        // links, and for one opened here when it is in another repository.
+        if let (Some(branch), Some(branch_key)) = (branch, &branch_key)
+            && (source == "manual"
+                || (source == "created"
+                    && (branch_key.host != key.host || branch_key.repository != key.repository)))
+            && links.iter().all(dismissed)
+            && *branch_key != key
+            && !links.iter().any(|link| link_key(link) == *branch_key)
+        {
+            next.push(new_link(branch_key, &branch["url"], "manual", now));
+        }
+        next.extend(links.into_iter().filter(|link| link_key(link) != key));
         next.push(link);
         next
     } else {
-        let Some(index) = existing else {
-            return Ok(None);
-        };
-        let link = &links[index];
-        let keeps_tombstone = str_field(link, "source") == Some("stack")
+        let link = &links[existing?];
+        // Clients show the branch's pull request when nothing is linked, so unlinking it leaves a
+        // tombstone too, or it would come straight back.
+        let keeps_tombstone = branch_key.as_ref() == Some(&key)
+            || str_field(link, "source") == Some("stack")
             || !is_null(link, "stack")
+            || links
+                .iter()
+                .any(|other| dismissed(other) && link_key(other) == key)
             || links.iter().any(|other| {
-                str_field(other, "source") == Some("stack-dismissed") && pr_key(other) == key
-            })
-            || links.iter().any(|other| {
-                let other_key = pr_key(other);
-                other_key.0 == key.0
-                    && other_key.1 == key.1
+                let other_key = link_key(other);
+                other_key.host == key.host
+                    && other_key.repository == key.repository
                     && other["stack"]["layers"]
                         .as_array()
-                        .is_some_and(|layers| layers.iter().any(|l| l["number"] == json!(key.2)))
+                        .is_some_and(|layers| layers.iter().any(|l| l["number"] == key.number))
             });
-        links
-            .iter()
-            .enumerate()
-            .filter(|(i, other)| *i == index || pr_key(other) != key)
-            .flat_map(|(i, other)| {
-                if i != index {
-                    vec![other.clone()]
-                } else if keeps_tombstone {
-                    let mut tombstone = without_watch(other);
-                    tombstone["source"] = json!("stack-dismissed");
-                    vec![tombstone]
-                } else {
-                    Vec::new()
-                }
-            })
-            .collect()
+        let (mut folded, index) = fold_duplicates(&links, existing?);
+        if keeps_tombstone {
+            folded[index] = with_watch(&folded[index], None);
+            folded[index]["source"] = json!("stack-dismissed");
+        } else {
+            folded.remove(index);
+        }
+        folded
     };
     let mut next = thread.clone();
+    let linked = thread
+        .get("linkedPullRequest")
+        .filter(|linked| !linked.is_null())
+        .filter(|linked| {
+            let linked_key = legacy_key(linked);
+            pull_requests
+                .iter()
+                .any(|link| !dismissed(link) && link_key(link) == linked_key)
+        });
+    next["linkedPullRequest"] = linked.cloned().unwrap_or(Value::Null);
     next["pullRequests"] = Value::Array(pull_requests);
-    next["linkedPullRequest"] = Value::Null;
     next["updatedAt"] = json!(now);
-    Ok(Some(next))
+    Some(next)
 }
 
 fn issue_key(link: &Value) -> String {
@@ -1047,12 +1009,10 @@ pub fn decide_thread_mutation_with(
         }
     }
     if cmd.kind == "thread.metadata.update" {
-        for unsupported in ["limitRecovery", "linkedPullRequest"] {
-            if cmd.get(unsupported).is_some() {
-                return refuse(format!(
-                    "thread.metadata.update with {unsupported} is not supported by this server yet."
-                ));
-            }
+        if cmd.get("limitRecovery").is_some() {
+            return refuse(
+                "thread.metadata.update with limitRecovery is not supported by this server yet.",
+            );
         }
         if let Some(expected) = cmd.get("expectedWorktreePath")
             && *expected != or_null(&thread, "worktreePath")
@@ -1537,6 +1497,10 @@ pub fn decide_thread_mutation_with(
             if let Some(branch) = cmd.get("branch") {
                 t["branch"] = branch.clone();
             }
+            if let Some(replacement) = cmd.get("linkedPullRequest") {
+                t["pullRequests"] = Value::Array(replace_legacy_link(&thread, replacement, now));
+                t["linkedPullRequest"] = replacement.clone();
+            }
             if let Some(path) = cmd.get("worktreePath") {
                 t["worktreePath"] = path.clone();
             }
@@ -1580,7 +1544,7 @@ pub fn decide_thread_mutation_with(
             "thread.metadata-updated"
         }
         "thread.pull-request.link" | "thread.pull-request.unlink" => {
-            if let Some(next) = pull_request_links(cmd, &thread, now)? {
+            if let Some(next) = pull_request_links(cmd, &thread, now) {
                 *t = next;
             }
             "thread.pull-request-synced"
@@ -2055,143 +2019,6 @@ pub fn cancel_unsettled(
                 .map_err(sql)?;
         }
     }
-    Ok(())
-}
-
-/// Titles default to the first message, so a tombstone cannot keep the real one.
-pub const DELETED_THREAD_TITLE: &str = "Deleted thread";
-
-/// Thread tables that hold conversation text (`DELETED_THREAD_CONTENT_TABLES`).
-const DELETED_THREAD_CONTENT_TABLES: &[&str] = &[
-    "orchestration_v2_turn_item_positions",
-    "orchestration_v2_projection_turn_items",
-    "orchestration_v2_projection_messages",
-    "orchestration_v2_projection_nodes",
-    "orchestration_v2_projection_runs",
-    "orchestration_v2_projection_subagents",
-    "orchestration_v2_projection_context_handoffs",
-    "orchestration_v2_projection_runtime_requests",
-    "orchestration_v2_projection_plans",
-    "mcp_app_model_context",
-    "projection_thread_messages",
-];
-
-/// The `thread-content.purge` effect (`ProjectionMaintenance.purgeDeletedThread`): a deleted
-/// thread nothing live still shows keeps only its tombstone row, its created/deleted events and
-/// the metadata storage cleanup reads.
-pub fn purge_deleted_thread(
-    connection: &Connection,
-    thread_id: &str,
-    now: &str,
-) -> rusqlite::Result<()> {
-    let purgeable: bool = connection.query_row(
-        "WITH RECURSIVE shown(thread_id) AS (
-           SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
-           UNION
-           SELECT transfer.source_thread_id
-           FROM orchestration_v2_projection_context_transfers AS transfer
-           JOIN orchestration_v2_projection_threads AS target
-             ON target.thread_id = transfer.target_thread_id
-           WHERE transfer.type = 'merge_back' AND transfer.status = 'pending'
-             AND target.deleted_at IS NULL
-           UNION
-           SELECT json_extract(fork.payload_json, '$.forkedFrom.threadId')
-           FROM shown
-           JOIN orchestration_v2_projection_threads AS fork ON fork.thread_id = shown.thread_id
-           WHERE json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
-         )
-         SELECT EXISTS (
-           SELECT 1 FROM orchestration_v2_projection_threads AS thread
-           WHERE thread.thread_id = ?1 AND thread.deleted_at IS NOT NULL
-             AND thread.thread_id NOT IN (SELECT thread_id FROM shown WHERE thread_id IS NOT NULL)
-             AND NOT EXISTS (
-               SELECT 1 FROM orchestration_v2_effect_outbox AS effect
-               WHERE effect.thread_id = thread.thread_id
-                 AND effect.status IN ('pending', 'running')
-                 AND effect.effect_type NOT IN ('thread-content.purge', 'thread-title.generate'))
-             AND NOT EXISTS (
-               SELECT 1 FROM orchestration_v2_projection_subagents AS task
-               JOIN orchestration_v2_projection_threads AS parent
-                 ON parent.thread_id = task.thread_id
-               WHERE task.child_thread_id = thread.thread_id
-                 AND task.status IN ('idle', 'pending', 'running', 'waiting')
-                 AND parent.deleted_at IS NULL))",
-        [thread_id],
-        |row| row.get(0),
-    )?;
-    if !purgeable {
-        return Ok(());
-    }
-    let tombstone = "(SELECT json_remove(json_set(payload_json, '$.title', ?2), '$.guestShare')
-                      FROM orchestration_v2_projection_threads WHERE thread_id = ?1)";
-    connection.execute(
-        "UPDATE orchestration_events
-         SET payload_json = json_remove(json_set(payload_json, '$.title', ?2), '$.guestShare')
-         WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?1
-           AND event_type IN ('thread.created', 'thread.deleted')",
-        params![thread_id, DELETED_THREAD_TITLE],
-    )?;
-    connection.execute(
-        &format!(
-            "UPDATE orchestration_events
-             SET event_type = 'thread.deleted', payload_json = {tombstone}, metadata_json = '{{}}'
-             WHERE sequence = (SELECT MAX(sequence) FROM orchestration_events
-                               WHERE application_event_version = 2 AND aggregate_kind = 'thread'
-                                 AND stream_id = ?1)
-               AND event_type NOT IN ('thread.created', 'thread.deleted')
-               AND NOT (event_type = 'run.updated'
-                        AND json_extract(payload_json, '$.status') = 'running')"
-        ),
-        params![thread_id, DELETED_THREAD_TITLE],
-    )?;
-    for table in DELETED_THREAD_CONTENT_TABLES {
-        connection.execute(
-            &format!("DELETE FROM {table} WHERE thread_id = ?1"),
-            [thread_id],
-        )?;
-    }
-    connection.execute(
-        "DELETE FROM orchestration_events
-         WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?1
-           AND event_type NOT IN ('thread.created', 'thread.deleted')
-           AND NOT (event_type = 'run.updated'
-                    AND json_extract(payload_json, '$.status') = 'running')
-           AND sequence < (SELECT MAX(sequence) FROM orchestration_events
-                           WHERE application_event_version = 2 AND aggregate_kind = 'thread'
-                             AND stream_id = ?1)",
-        [thread_id],
-    )?;
-    connection.execute(
-        "DELETE FROM orchestration_v2_effect_outbox
-         WHERE thread_id = ?1 AND status IN ('succeeded', 'cancelled')",
-        [thread_id],
-    )?;
-    connection.execute(
-        "UPDATE orchestration_v2_effect_outbox
-         SET payload_json = CASE
-               WHEN json_type(payload_json, '$.title') = 'text'
-                 THEN json_set(payload_json, '$.title', ?2)
-               ELSE json_remove(payload_json, '$.feedback', '$.answers') END,
-             last_error = NULL
-         WHERE thread_id = ?1 AND status = 'failed'",
-        params![thread_id, DELETED_THREAD_TITLE],
-    )?;
-    connection.execute(
-        "UPDATE orchestration_v2_legacy_imports SET transcript_imported_at = ?2
-         WHERE thread_id = ?1 AND transcript_imported_at IS NULL",
-        params![thread_id, now],
-    )?;
-    connection.execute(
-        "UPDATE projection_threads SET title = ?2 WHERE thread_id = ?1",
-        params![thread_id, DELETED_THREAD_TITLE],
-    )?;
-    connection.execute(
-        &format!(
-            "UPDATE orchestration_v2_projection_threads SET title = ?2, payload_json = {tombstone}
-             WHERE thread_id = ?1 AND deleted_at IS NOT NULL"
-        ),
-        params![thread_id, DELETED_THREAD_TITLE],
-    )?;
     Ok(())
 }
 

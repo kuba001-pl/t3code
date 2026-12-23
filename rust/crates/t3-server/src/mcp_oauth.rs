@@ -350,7 +350,7 @@ fn utf16_len(text: &str) -> usize {
 }
 
 /// `slice(0, n)` in UTF-16 units; a pair it would split is left out whole.
-fn utf16_prefix(text: &str, units: usize) -> &str {
+pub(crate) fn utf16_prefix(text: &str, units: usize) -> &str {
     let mut used = 0;
     for (index, c) in text.char_indices() {
         used += c.len_utf16();

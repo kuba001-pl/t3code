@@ -2,8 +2,8 @@
 //! defaults under the sparse `settings.json`), updates that persist credentials to the secret
 //! store and write the sparse file atomically, and a change feed for `subscribeServerConfig`.
 //!
-//! Not ported: load-time migrations of legacy provider settings, and the file watcher (edits by
-//! another process show on next read).
+//! `settings_file.rs` reads the file; `settings_migration.rs` moves what older versions kept
+//! elsewhere.
 
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -13,7 +13,10 @@ use tokio::sync::{Mutex, broadcast};
 
 use super::managed_policy;
 use super::managed_providers::Refused;
+use super::settings_file::{self, SettingsFile};
+use super::settings_migration as migration;
 use super::settings_patch;
+use super::settings_schema;
 use super::settings_secrets::{self, Change};
 use crate::secrets::SecretStore;
 use crate::settings_redaction::{self, SettingsClient};
@@ -28,20 +31,17 @@ pub fn defaults() -> &'static Map<String, Value> {
     DEFAULTS_FIXTURE["defaults"].as_object().expect("defaults")
 }
 
-/// Rebuilds decoded settings in `ServerSettings` field order, as Schema decoding does; unknown
-/// keys follow.
-fn in_schema_order(settings: Map<String, Value>) -> Map<String, Value> {
-    let mut rest = settings;
-    let mut ordered = Map::new();
-    for key in DEFAULTS_FIXTURE["order"].as_array().into_iter().flatten() {
-        if let Some(key) = key.as_str()
-            && let Some(value) = rest.shift_remove(key)
-        {
-            ordered.insert(key.to_owned(), value);
-        }
-    }
-    ordered.extend(rest);
-    ordered
+/// `normalizeServerSettings`.
+fn normalize(settings: Map<String, Value>) -> Result<Map<String, Value>, SettingsError> {
+    let mut settings =
+        settings_schema::decode_file(&Value::Object(settings)).map_err(|issues| SettingsError {
+            cause: Some(Box::new(Cause::schema(issues.to_string()))),
+            ..SettingsError::new("normalize")
+        })?;
+    settings_patch::normalize_provider_instances(&mut settings);
+    settings_patch::normalize_idle_compaction(&mut settings);
+    settings_patch::derive_legacy_project_overrides(&mut settings);
+    Ok(settings)
 }
 
 /// `SERVER_SETTINGS_DEFAULTS_DIGEST`: sparse wire forms apply only when the client's matches.
@@ -84,7 +84,7 @@ fn same(left: &Value, right: &Value) -> bool {
 }
 
 /// `stripDefaultServerSettings` (the file form): nested objects strip per key, except atomic keys.
-fn strip_for_file(current: &Value, default: Option<&Value>, top: bool) -> Option<Value> {
+pub(super) fn strip_for_file(current: &Value, default: Option<&Value>, top: bool) -> Option<Value> {
     match (current, default) {
         (Value::Array(_), _) | (_, Some(Value::Array(_))) => {
             (Some(current) != default).then(|| current.clone())
@@ -264,33 +264,33 @@ pub fn resolve_text_generation(settings: &mut Map<String, Value>) {
     }
 }
 
-/// `migrateProviderDisplayNames`: older builds named these providers "Cursor" and "Grok"; the
-/// flag is saved with the next write so the rename happens once.
-fn migrate_provider_display_names(settings: &mut Map<String, Value>) {
-    if settings.get("providerDisplayNamesMigrated") == Some(&Value::Bool(true)) {
-        return;
-    }
-    if let Some(Value::Object(instances)) = settings.get_mut("providerInstances") {
-        for instance in instances.values_mut() {
-            let renamed = match (
-                instance["driver"].as_str(),
-                instance["displayName"].as_str(),
-            ) {
-                (Some("cursor"), Some("Cursor")) => "Grok Build",
-                (Some("grok"), Some("Grok")) => "Grok Build (legacy ACP)",
-                _ => continue,
-            };
-            instance["displayName"] = json!(renamed);
+#[derive(Debug)]
+pub struct Cause {
+    name: &'static str,
+    message: String,
+}
+
+impl Cause {
+    fn error(message: String) -> Self {
+        Self {
+            name: "Error",
+            message,
         }
     }
-    settings.insert("providerDisplayNamesMigrated".into(), json!(true));
+
+    fn schema(message: String) -> Self {
+        Self {
+            name: "SchemaError",
+            message,
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct SettingsError {
     pub operation: &'static str,
     pub provider_instance_id: Option<String>,
-    pub cause: Option<Box<str>>,
+    pub cause: Option<Box<Cause>>,
     /// The policy's refusal: the locked setting, or the provider's label, and who manages it.
     pub managed_setting: Option<String>,
     pub provider_label: Option<String>,
@@ -339,7 +339,7 @@ impl SettingsError {
             error["providerInstanceId"] = json!(id);
         }
         if let Some(cause) = &self.cause {
-            error["cause"] = json!({"name": "Error", "message": cause});
+            error["cause"] = json!({"name": cause.name, "message": cause.message});
         }
         for (key, value) in [
             ("managedSetting", self.managed_setting.as_deref()),
@@ -368,38 +368,6 @@ pub struct SettingsStore {
     published: std::sync::Mutex<Option<Map<String, Value>>>,
 }
 
-/// A `projection_projects` row's legacy per-project settings (`LegacyProjectSettingsRow`).
-struct LegacyProjectRow {
-    project_id: String,
-    default_model_selection: Option<String>,
-    default_thread_env_mode: Option<String>,
-    auto_pull: i64,
-    scripts: String,
-}
-
-fn read_legacy_project_rows(database: &std::path::Path) -> rusqlite::Result<Vec<LegacyProjectRow>> {
-    let connection = rusqlite::Connection::open_with_flags(
-        database,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    let mut statement = connection.prepare(
-        "SELECT project_id, default_model_selection_json, default_thread_env_mode, auto_pull,
-           scripts_json
-         FROM projection_projects WHERE deleted_at IS NULL",
-    )?;
-    statement
-        .query_map([], |row| {
-            Ok(LegacyProjectRow {
-                project_id: row.get(0)?,
-                default_model_selection: row.get(1)?,
-                default_thread_env_mode: row.get(2)?,
-                auto_pull: row.get(3)?,
-                scripts: row.get(4)?,
-            })
-        })?
-        .collect()
-}
-
 /// Every project row, deleted or not, with its `deleted_at`.
 fn read_project_deletions(
     database: &std::path::Path,
@@ -413,125 +381,6 @@ fn read_project_deletions(
     statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect()
-}
-
-/// `ModelSelection` decoding of a stored JSON selection (`provider` names the instance on old rows).
-fn decode_model_selection(text: &str) -> Option<Value> {
-    let raw: Map<String, Value> = serde_json::from_str(text).ok()?;
-    let instance_id = match raw.get("instanceId") {
-        Some(Value::String(id)) => id.clone(),
-        Some(_) => return None,
-        None => raw.get("provider")?.as_str()?.to_owned(),
-    };
-    let model = raw.get("model")?.as_str()?;
-    if instance_id.trim().is_empty() || model.trim().is_empty() {
-        return None;
-    }
-    let mut selection = json!({"instanceId": instance_id, "model": model});
-    match raw.get("options") {
-        None | Some(Value::Null) => {}
-        Some(options @ Value::Array(_)) => selection["options"] = options.clone(),
-        Some(_) => return None,
-    }
-    Some(selection)
-}
-
-/// `Schema.Array(ProjectScript)` decoding of a stored scripts list, reduced to its shape.
-fn decode_project_scripts(text: &str) -> Option<Vec<Value>> {
-    let scripts: Vec<Value> = serde_json::from_str(text).ok()?;
-    scripts.iter().all(Value::is_object).then_some(scripts)
-}
-
-/// `foldLegacyProjectSettings`: per-project choices kept in the legacy maps and project rows move
-/// into `projectSettingsOverrides` once; `projectSettingsFolded` keeps a restart from undoing
-/// later UI resets. Returns whether anything changed.
-fn fold_legacy_project_settings(
-    settings: &mut Map<String, Value>,
-    stored: &Map<String, Value>,
-    rows: &[LegacyProjectRow],
-) -> bool {
-    if settings.get("projectSettingsFolded") == Some(&Value::Bool(true)) {
-        return false;
-    }
-    // The legacy maps as the file holds them; decoding derives them from the canonical entries.
-    let empty = |key: &str| {
-        stored
-            .get(key)
-            .and_then(Value::as_object)
-            .is_none_or(Map::is_empty)
-    };
-    if rows.is_empty()
-        && empty("projectAgentBrowserAccessOverrides")
-        && empty("projectAutoPullOverrides")
-        && empty("projectScriptOverrides")
-    {
-        return false;
-    }
-    let mut entries = settings
-        .get("projectSettingsOverrides")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let mut set = |project_id: &str, key: &str, value: Value| {
-        let entry = entries
-            .entry(project_id.to_owned())
-            .or_insert_with(|| json!({}));
-        if let Some(entry) = entry.as_object_mut()
-            && !entry.contains_key(key)
-        {
-            entry.insert(key.to_owned(), value);
-        }
-    };
-    let legacy = |key: &str| {
-        stored
-            .get(key)
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default()
-    };
-    for (project_id, value) in legacy("projectAgentBrowserAccessOverrides") {
-        set(&project_id, "enableAgentBrowserAccess", value);
-    }
-    for (project_id, value) in legacy("projectAutoPullOverrides") {
-        set(&project_id, "defaultAutoPull", value);
-    }
-    // A stored null resets to machine defaults, so the project's aggregate scripts must not resurface.
-    let mut reset_scripts = std::collections::HashSet::new();
-    for (project_id, value) in legacy("projectScriptOverrides") {
-        if value.is_null() {
-            reset_scripts.insert(project_id);
-        } else {
-            set(&project_id, "defaultProjectScripts", value);
-        }
-    }
-    for row in rows {
-        if let Some(model) =
-            decode_model_selection(row.default_model_selection.as_deref().unwrap_or("null"))
-        {
-            set(&row.project_id, "defaultModelSelection", model);
-        }
-        if let Some(mode @ ("local" | "worktree")) = row.default_thread_env_mode.as_deref() {
-            set(&row.project_id, "defaultThreadEnvMode", json!(mode));
-        }
-        if row.auto_pull == 1 {
-            set(&row.project_id, "defaultAutoPull", json!(true));
-        }
-        if let Some(scripts) = decode_project_scripts(&row.scripts)
-            && !scripts.is_empty()
-            && !reset_scripts.contains(&row.project_id)
-        {
-            set(
-                &row.project_id,
-                "defaultProjectScripts",
-                Value::Array(scripts),
-            );
-        }
-    }
-    entries.retain(|_, entry| entry.as_object().is_some_and(|e| !e.is_empty()));
-    settings.insert("projectSettingsOverrides".into(), Value::Object(entries));
-    settings.insert("projectSettingsFolded".into(), json!(true));
-    settings_patch::derive_legacy_project_overrides(settings);
-    true
 }
 
 impl SettingsStore {
@@ -556,24 +405,79 @@ impl SettingsStore {
         self.path.display().to_string()
     }
 
-    /// `loadSettingsFromDisk`'s fold: a trusted file that has not folded its legacy per-project
-    /// settings yet folds them and is rewritten. A file that fails to parse stays as it is.
-    fn load_folded(&self) -> Result<Map<String, Value>, SettingsError> {
-        let stored = self.read_file()?;
-        let mut settings = Self::decode(&stored);
-        let Some(database) = &self.database else {
-            return Ok(settings);
-        };
-        if settings.get("projectSettingsFolded") == Some(&Value::Bool(true)) {
+    fn read_file(&self) -> Result<std::sync::Arc<SettingsFile>, SettingsError> {
+        settings_file::load(&self.path).map_err(|error| SettingsError {
+            cause: Some(Box::new(Cause::error(error.to_string()))),
+            ..SettingsError::new("read-file")
+        })
+    }
+
+    /// `loadSettingsFromDisk`: what older versions kept elsewhere moves in, and the file is
+    /// written again when anything did. A file the schema refuses stays as it is.
+    fn load_migrated(&self) -> Result<Map<String, Value>, SettingsError> {
+        let file = self.read_file()?;
+        let mut settings = self.with_legacy_providers(&file)?;
+        if file.failure.is_some() {
             return Ok(settings);
         }
-        let rows = read_legacy_project_rows(database).map_err(|error| SettingsError {
-            cause: Some(error.to_string().into()),
-            ..SettingsError::new("read-project-settings")
-        })?;
-        if fold_legacy_project_settings(&mut settings, &stored, &rows) {
+        let mut changed = file.legacy.providers.is_some();
+        if let Some(database) = &self.database
+            && settings["projectSettingsFolded"] != true
+        {
+            let rows = migration::read_project_rows(database).map_err(|error| SettingsError {
+                cause: Some(Box::new(Cause::error(error.to_string()))),
+                ..SettingsError::new("read-project-settings")
+            })?;
+            changed |= migration::fold_project_settings(&mut settings, &rows);
+        }
+        let moves = migration::source_control_moves(&settings, &file.legacy);
+        let has_hosts = file.legacy.bitbucket.is_some() || file.legacy.github.is_some();
+        let copied = moves.iter().all(|(from, to)| match self.secrets.get(from) {
+            Ok(None) => true,
+            Ok(Some(secret)) => self.secrets.set(to, &secret).is_ok(),
+            Err(_) => false,
+        });
+        // The old keys and names go only once every secret has its new one; else on the next load.
+        let hosts_moved = has_hosts && copied;
+        if hosts_moved {
+            migration::move_source_control(&mut settings, &file.legacy);
+        }
+        changed |= hosts_moved;
+        changed |= settings_secrets::move_inline(&mut settings, &self.secrets);
+        if changed {
+            settings = normalize(settings)?;
             self.write_file(&settings)?;
+            if hosts_moved {
+                for (from, _) in &moves {
+                    let _ = self.secrets.remove(from);
+                }
+            }
         }
+        Ok(settings)
+    }
+
+    /// The file's settings with the provider settings of older versions as instances.
+    fn with_legacy_providers(
+        &self,
+        file: &SettingsFile,
+    ) -> Result<Map<String, Value>, SettingsError> {
+        let mut settings = file.settings.clone();
+        settings_patch::normalize_idle_compaction(&mut settings);
+        settings_patch::normalize_provider_instances(&mut settings);
+        if let Some(providers) = &file.legacy.providers {
+            let history = self
+                .database
+                .as_deref()
+                .map(migration::read_provider_history)
+                .transpose()
+                .map_err(|error| SettingsError {
+                    cause: Some(Box::new(Cause::error(error.to_string()))),
+                    ..SettingsError::new("read-provider-history")
+                })?
+                .unwrap_or_default();
+            migration::move_providers(&mut settings, providers, &history);
+        }
+        migration::rename_providers(&mut settings);
         Ok(settings)
     }
 
@@ -631,7 +535,7 @@ impl SettingsStore {
     /// The startup load (`ServerSettings.start`), which folds and persists legacy settings.
     pub async fn start(&self) {
         let _guard = self.lock.lock().await;
-        if let Err(error) = self.load_folded() {
+        if let Err(error) = self.load_migrated() {
             eprintln!(
                 "settings: startup load failed ({}): {:?}",
                 error.operation, error.cause
@@ -650,7 +554,8 @@ impl SettingsStore {
         .unwrap_or_else(|| json!({}));
         if let Some(managed) = managed {
             managed.keep_stored(&mut stripped, settings, || {
-                self.read_file().ok().map(Value::Object)
+                let text = std::fs::read_to_string(&self.path).ok()?;
+                settings_file::parse_lenient(&text).ok()
             });
         }
         let text = format!(
@@ -658,68 +563,39 @@ impl SettingsStore {
             serde_json::to_string_pretty(&stripped).expect("settings encode")
         );
         write_atomically(&self.path, &text).map_err(|error| SettingsError {
-            cause: Some(error.to_string().into()),
+            cause: Some(Box::new(Cause::error(error.to_string()))),
             ..SettingsError::new("write-file")
         })
     }
 
-    fn read_file(&self) -> Result<Map<String, Value>, SettingsError> {
-        match std::fs::read_to_string(&self.path) {
-            Ok(text) if text.trim().is_empty() => Ok(Map::new()),
-            Ok(text) => match serde_json::from_str::<Value>(&text) {
-                Ok(Value::Object(map)) => Ok(map),
-                Ok(_) => Ok(Map::new()),
-                Err(error) => Err(SettingsError {
-                    cause: Some(error.to_string().into()),
-                    ..SettingsError::new("read-file")
-                }),
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
-            Err(error) => Err(SettingsError {
-                cause: Some(error.to_string().into()),
-                ..SettingsError::new("read-file")
-            }),
-        }
-    }
-
-    /// Stored settings with defaults under them, normalized (no fallback resolution).
-    fn decode(stored: &Map<String, Value>) -> Map<String, Value> {
-        let mut stored = stored.clone();
-        if let Some(policy) = managed_policy::current() {
-            policy.settings.with_defaults(&mut stored);
-        }
-        let mut merged = settings_patch::deep_merge(
-            &Value::Object(defaults().clone()),
-            &Value::Object(stored.clone()),
-        )
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-        // A stored ModelSelection decodes whole: its optional `options` never come from the
-        // default selection.
-        if let Some(selection @ Value::Object(_)) = stored.get("textGenerationModelSelection") {
-            merged.insert("textGenerationModelSelection".into(), selection.clone());
-        }
-        let mut settings = in_schema_order(merged);
-        settings_patch::order_provider_instances(&mut settings, None);
-        settings_patch::normalize_provider_instances(&mut settings);
-        migrate_provider_display_names(&mut settings);
-        settings_patch::normalize(&mut settings);
-        settings
-    }
-
     /// The effective full settings (`getSettings`), credentials still as stored markers.
     pub fn get(&self) -> Map<String, Value> {
-        let mut settings = Self::decode(&self.read_file().unwrap_or_default());
-        managed_policy::apply_to(&mut settings);
-        resolve_text_generation(&mut settings);
+        let mut settings = self
+            .read_file()
+            .and_then(|file| self.with_legacy_providers(&file))
+            .unwrap_or_else(|_| defaults().clone());
+        self.make_effective(&mut settings);
         settings
+    }
+
+    fn make_effective(&self, settings: &mut Map<String, Value>) {
+        settings_secrets::clear_missing(settings, &|name| self.secrets.has(name));
+        managed_policy::apply_to(settings);
+        resolve_text_generation(settings);
     }
 
     /// The effective settings with saved credentials read back from the secret store, for the
     /// server's own use (text generators, checks); never for the wire.
     pub fn get_hydrated(&self) -> Map<String, Value> {
-        let mut settings = self.get();
+        self.hydrated(self.get())
+    }
+
+    /// `get_hydrated` with the settings the user saved only, without the defaults.
+    pub fn saved_hydrated(&self) -> Map<String, Value> {
+        self.hydrated(crate::server_config::read_settings(&self.path))
+    }
+
+    fn hydrated(&self, mut settings: Map<String, Value>) -> Map<String, Value> {
         settings_secrets::hydrate(&mut settings, &|name| {
             self.secrets
                 .get(name)
@@ -741,7 +617,13 @@ impl SettingsStore {
         mutation: Option<&Value>,
     ) -> Result<Map<String, Value>, SettingsError> {
         let _guard = self.lock.lock().await;
-        let current = self.load_folded()?;
+        let current = self.load_migrated()?;
+        if let Some(failure) = &self.read_file()?.failure {
+            return Err(SettingsError {
+                cause: Some(Box::new(Cause::schema(failure.clone()))),
+                ..SettingsError::new("read-file")
+            });
+        }
         for (id, entry) in patch
             .get("secretProviders")
             .and_then(Value::as_object)
@@ -763,7 +645,7 @@ impl SettingsStore {
                 continue;
             };
             return Err(SettingsError {
-                cause: Some(problem.into()),
+                cause: Some(Box::new(Cause::error(problem))),
                 ..SettingsError::new("write-secret-provider")
             });
         }
@@ -783,20 +665,9 @@ impl SettingsStore {
             }
             settings_patch::apply_provider_instance_mutation(&mut updated, mutation);
         }
-        // Instances that arrive on the wire decode in schema field order.
-        let mut touched: Vec<String> = patch
-            .get("providerInstances")
-            .and_then(Value::as_object)
-            .map(|instances| instances.keys().cloned().collect())
-            .unwrap_or_default();
-        if let Some(id) = mutation.and_then(|m| m["instanceId"].as_str()) {
-            touched.push(id.to_owned());
-        }
-        settings_patch::order_provider_instances(&mut updated, Some(&touched));
         echo_observability_urls(&current, &mut updated);
         settings_secrets::with_echoed_references(&current, &mut updated);
-        updated = in_schema_order(updated);
-        settings_patch::normalize(&mut updated);
+        updated = normalize(updated)?;
         // Vetted before secrets: a variable the policy hides from clients is not one they removed.
         if let Some(policy) = managed_policy::current() {
             updated = policy
@@ -806,16 +677,15 @@ impl SettingsStore {
                 .and_then(|updated| policy.providers.vet_write(&current, updated))
                 .map_err(|refusal| SettingsError::refused(refusal, policy.organization()))?;
         }
-        let (mut next, changes) = settings_secrets::plan(&current, &updated);
-        settings_patch::normalize(&mut next);
+        let (next, changes) = settings_secrets::plan(&current, &updated);
+        let next = normalize(next)?;
         let rollback = self.apply_secret_changes(&changes)?;
         if let Err(error) = self.write_file(&next) {
             self.rollback(rollback);
             return Err(error);
         }
         let mut effective = next;
-        managed_policy::apply_to(&mut effective);
-        resolve_text_generation(&mut effective);
+        self.make_effective(&mut effective);
         self.publish(&effective);
         Ok(effective)
     }
@@ -830,26 +700,21 @@ impl SettingsStore {
     }
 
     /// Tells subscribers about edits other programs make to the settings file. Checks its times
-    /// each second rather than watching the folder, where the database writes all the time. A
-    /// file that is unreadable, or half written, changes nothing until it parses again.
+    /// each second rather than watching the folder, where the database writes all the time.
     pub async fn watch_file(&self) {
-        let stamp = || {
-            let file = std::fs::metadata(&self.path).ok()?;
-            Some((file.modified().ok()?, file.len()))
-        };
-        let mut seen = stamp();
+        let mut seen = settings_file::stamp(&self.path);
         self.published
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_or_insert_with(|| self.get());
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            let now = stamp();
+            let now = settings_file::stamp(&self.path);
             if now == seen {
                 continue;
             }
             let _guard = self.lock.lock().await;
-            if self.read_file().is_err() {
+            if self.load_migrated().is_err() {
                 continue;
             }
             seen = now;
@@ -888,7 +753,7 @@ impl SettingsStore {
             if let Err(error) = outcome {
                 self.rollback(applied);
                 return Err(SettingsError {
-                    cause: Some(error.to_string().into()),
+                    cause: Some(Box::new(Cause::error(error.to_string()))),
                     ..SettingsError::new(if result.is_some() {
                         "write-secret"
                     } else {
@@ -976,7 +841,8 @@ mod tests {
 
     #[test]
     fn defaults_strip_to_an_empty_file() {
-        let decoded = SettingsStore::decode(&Map::new());
+        let nowhere = std::env::temp_dir().join(format!("t3-settings-{}", uuid::Uuid::new_v4()));
+        let decoded = SettingsStore::new(nowhere.join("settings.json"), nowhere).get();
         let stripped = strip_for_file(
             &Value::Object(decoded.clone()),
             Some(&Value::Object(defaults().clone())),
@@ -994,7 +860,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("t3-settings-{}", uuid::Uuid::new_v4()));
         let store = SettingsStore::new(dir.join("settings.json"), dir.join("secrets"));
         let patch = json!({"defaultAutoPull": true, "textGenerators": {"g": {
-            "kind": "openai-compatible", "apiKey": "sk-x", "baseUrl": "https://x"}}});
+            "kind": "openaiCompatible", "apiKey": "sk-x", "baseUrl": "https://x"}}});
         let settings = store
             .update(patch.as_object().unwrap(), None)
             .await

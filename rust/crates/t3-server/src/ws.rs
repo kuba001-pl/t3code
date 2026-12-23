@@ -379,6 +379,10 @@ async fn connection(
         task.abort.abort();
     }
     crate::host::background::get().remove_rpc_client(&session.session_id, session.rpc_client_id);
+    state
+        .host
+        .browser_profiles
+        .disconnect(session.rpc_client_id);
     drop(tx);
     let _ = writer.await;
 }

@@ -1,11 +1,12 @@
-//! The GitHub forge (`packages/source-control-github/src/server`): credentials from `GH_TOKEN`,
-//! a token saved in settings, or `gh auth token`; REST and GraphQL over HTTPS with T3's headers;
-//! a host-wide pause after a rate limit; and the checkout's repository from its git remotes.
+//! The GitHub forge (`packages/source-control-github/src/server`): credentials from a token saved
+//! in settings, the GitHub app sign-in, `GH_TOKEN` or `gh auth token`; REST and GraphQL over HTTPS
+//! with T3's headers; a host-wide pause after a rate limit; and the checkout's repository from its
+//! git remotes.
 //!
-//! Gaps: the GitHub App sign-in credential and secret-provider token references are not read
-//! (a saved literal token, the environment and `gh` are), and quota reserves are not tracked.
+//! Gaps: secret-provider token references are not read, and quota reserves are not tracked.
 
 pub mod aliased;
+pub mod app;
 pub mod documents;
 pub mod listing;
 pub mod pulls;
@@ -32,6 +33,7 @@ const MISSING_TTL: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Settings,
+    App,
     Env,
     Gh,
 }
@@ -40,6 +42,7 @@ impl Source {
     pub fn as_str(self) -> &'static str {
         match self {
             Source::Settings => "settings",
+            Source::App => "app",
             Source::Env => "env",
             Source::Gh => "gh",
         }
@@ -55,6 +58,31 @@ pub struct Credential {
     pub fingerprint: String,
 }
 
+impl Credential {
+    fn new(host: &str, token: String, source: Source) -> Credential {
+        Credential {
+            host: host.to_owned(),
+            fingerprint: fingerprint(host, &token),
+            token,
+            source,
+            account: None,
+        }
+    }
+}
+
+tokio::task_local! {
+    /// `PinnedGitHubCredential`: the one credential every request of an operation uses.
+    static PINNED: Credential;
+}
+
+/// Runs `work` with every GitHub request under `credential`, when there is one.
+pub async fn pinned<T>(credential: Option<Credential>, work: impl Future<Output = T>) -> T {
+    match credential {
+        Some(credential) => PINNED.scope(credential, work).await,
+        None => work.await,
+    }
+}
+
 /// Every way a GitHub call fails (`GitHubApiError` and the credential errors).
 #[derive(Debug, Clone)]
 pub enum GitHubError {
@@ -64,6 +92,14 @@ pub enum GitHubError {
     NotSignedIn {
         host: String,
         account: Option<String>,
+    },
+    HostDisabled {
+        host: String,
+    },
+    /// The app sign-in could not be refreshed (`GitHubAppSessionError`).
+    AppSession {
+        host: String,
+        cause: Value,
     },
     CliTimeout {
         host: String,
@@ -145,6 +181,13 @@ impl GitHubError {
             } => format!(
                 "No GitHub credential for {account} on {host}: run `gh auth login --hostname {host}` for that account or pick another in Settings → Source control & issues."
             ),
+            GitHubError::HostDisabled { host } => {
+                format!("GitHub host {host} is turned off in Settings → Source control & issues.")
+            }
+            GitHubError::AppSession { host, .. } => format!(
+                "Could not refresh the {} sign-in for {host}. Check the server's connection to GitHub, or sign in again in Settings → Source control & issues.",
+                app::NAME
+            ),
             GitHubError::CliTimeout { host } => format!(
                 "The GitHub CLI did not hand over a credential for {host} within 10 seconds. The server may be overloaded; try again."
             ),
@@ -190,6 +233,8 @@ impl GitHubError {
         match self {
             GitHubError::CliMissing { .. } => "GitHubCliMissingError",
             GitHubError::NotSignedIn { .. } => "GitHubNotSignedInError",
+            GitHubError::HostDisabled { .. } => "GitHubHostDisabledError",
+            GitHubError::AppSession { .. } => "GitHubAppSessionError",
             GitHubError::CliTimeout { .. } => "GitHubCliTimeoutError",
             GitHubError::CliFailed { .. } => "GitHubCliFailedError",
             GitHubError::Request { .. } => "GitHubApiRequestError",
@@ -209,6 +254,9 @@ impl GitHubError {
             cause: Some(cause), ..
         } = self
         {
+            defect["cause"] = cause.clone();
+        }
+        if let GitHubError::AppSession { cause, .. } = self {
             defect["cause"] = cause.clone();
         }
         defect
@@ -242,6 +290,10 @@ impl GitHubError {
             Some(Source::Settings) => format!(
                 "T3 Code used the token saved in Settings for {host}{as_account}. If another account can see it, replace the token in {settings}."
             ),
+            Some(Source::App) => format!(
+                "T3 Code used its {} sign-in for {host}{as_account}, which reaches only repositories where the app is installed. Change how T3 Code signs in under {settings}.",
+                app::NAME
+            ),
             Some(Source::Env) => format!(
                 "T3 Code used the server's environment token for {host}{as_account}, which outranks the account picked in {settings}. If another account can see it, change or unset that token."
             ),
@@ -263,9 +315,9 @@ impl GitHubError {
     pub fn reason(&self) -> &'static str {
         match self {
             GitHubError::CliMissing { .. } => "missing-tool",
-            GitHubError::NotSignedIn { .. } | GitHubError::Authentication { .. } => {
-                "unauthenticated"
-            }
+            GitHubError::NotSignedIn { .. }
+            | GitHubError::HostDisabled { .. }
+            | GitHubError::Authentication { .. } => "unauthenticated",
             GitHubError::RateLimit { .. } | GitHubError::Paused { .. } => "rate-limited",
             GitHubError::NotFound { .. } => "not-found",
             GitHubError::Response {
@@ -321,11 +373,14 @@ pub fn api_urls(host: &str) -> (String, String) {
     )
 }
 
+/// The enterprise tokens go to `GH_HOST` alone, so a remote URL cannot name who receives them.
 fn environment_token(host: &str) -> Option<String> {
     let names: &[&str] = if host == "github.com" || host.ends_with(".ghe.com") {
         &["GH_TOKEN", "GITHUB_TOKEN"]
-    } else {
+    } else if std::env::var("GH_HOST").is_ok_and(|v| v.trim().to_lowercase() == host) {
         &["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+    } else {
+        &[]
     };
     names
         .iter()
@@ -467,25 +522,77 @@ fn host_settings(settings: &Value, host: &str) -> (Option<String>, Option<String
     (token, account, enabled)
 }
 
-/// `GitHubCredentials.get`, preceded by a token saved in settings.
+/// `isGitHubHost`: API URLs are built from the host, so only a bare hostname may name one.
+pub fn is_host_name(host: &str) -> bool {
+    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    PATTERN
+        .get_or_init(|| {
+            let label = "[a-z0-9](?:[a-z0-9-]*[a-z0-9])?";
+            regex::Regex::new(&format!(r"^{label}(?:\.{label})*(?::[0-9]{{1,5}})?$")).expect("host")
+        })
+        .is_match(host)
+}
+
+/// GitHub's `refineUnknownRemote`: whether this server signs in to `raw_host` or has it switched
+/// off.
+pub async fn knows_host(settings: &Value, raw_host: &str) -> bool {
+    let (_, _, enabled) = host_settings(settings, &normalize_host(raw_host));
+    !enabled || credential(settings, raw_host).await.is_ok()
+}
+
+/// `GitHubCredentials.saved`: the token saved in settings, or the account chosen for the host.
+fn saved(settings: &Value, host: &str) -> Result<Result<Credential, Option<String>>, GitHubError> {
+    let (token, account, enabled) = host_settings(settings, host);
+    if !is_host_name(host) {
+        return Err(GitHubError::NotSignedIn {
+            host: host.to_owned(),
+            account: None,
+        });
+    }
+    if !enabled {
+        return Err(GitHubError::HostDisabled {
+            host: host.to_owned(),
+        });
+    }
+    Ok(token
+        .map(|token| Credential::new(host, token, Source::Settings))
+        .ok_or(account))
+}
+
+/// The credential requests to `raw_host` use: the operation's own, a token saved in settings, the
+/// app sign-in, else `GH_TOKEN` or `gh`.
 pub async fn credential(settings: &Value, raw_host: &str) -> Result<Credential, GitHubError> {
     let host = normalize_host(raw_host);
-    let (saved, account, enabled) = host_settings(settings, &host);
-    if !crate::forge::remote::is_github_host(&host) || !enabled {
-        return Err(GitHubError::NotSignedIn {
-            host,
-            account: None,
-        });
+    if let Ok(pinned) = PINNED.try_with(Clone::clone) {
+        return if pinned.host == host {
+            Ok(pinned)
+        } else {
+            Err(GitHubError::Authentication {
+                host,
+                operation: "credential".into(),
+            })
+        };
     }
-    if let Some(token) = saved {
-        return Ok(Credential {
-            fingerprint: fingerprint(&host, &token),
-            host,
-            token,
-            source: Source::Settings,
-            account: None,
-        });
+    if let Ok(saved) = saved(settings, &host)? {
+        return Ok(saved);
     }
+    match app::token(&host).await {
+        Ok(Some(token)) => Ok(Credential::new(&host, token, Source::App)),
+        Ok(None) => personal_credential(settings, &host).await,
+        // A session that cannot refresh right now steps aside for the user's own credential.
+        Err(error) => personal_credential(settings, &host)
+            .await
+            .map_err(|_| error),
+    }
+}
+
+/// `GitHubCredentials.get`: the user's own credential, whatever the app reaches.
+async fn personal_credential(settings: &Value, raw_host: &str) -> Result<Credential, GitHubError> {
+    let host = normalize_host(raw_host);
+    let account = match saved(settings, &host)? {
+        Ok(saved) => return Ok(saved),
+        Err(account) => account,
+    };
     let key = match &account {
         Some(account) => format!("{host}\u{0}{account}"),
         None => host.clone(),
@@ -523,11 +630,8 @@ async fn lookup(host: &str, choice: Option<&str>) -> Result<Credential, GitHubEr
         (token, account, Source::Gh)
     };
     Ok(Credential {
-        host: host.to_owned(),
-        fingerprint: fingerprint(host, &token),
-        token,
-        source,
         account,
+        ..Credential::new(host, token, source)
     })
 }
 
@@ -640,10 +744,64 @@ pub struct Answer {
     pub account: Option<String>,
 }
 
-/// `GitHubRequestPolicy.request` over one send.
+/// How one send went; the last two are what the app sign-in may be missing an installation for.
+enum Attempt {
+    Answered(Answer),
+    /// GitHub left part of the answer out for this credential.
+    Withheld(Answer),
+    Refused(GitHubError),
+}
+
+impl Attempt {
+    fn settle(self) -> Result<Answer, GitHubError> {
+        match self {
+            Attempt::Answered(answer) | Attempt::Withheld(answer) => Ok(answer),
+            Attempt::Refused(error) => Err(error),
+        }
+    }
+}
+
+/// `GitHubRequestPolicy.request`. The app reaches only repositories where it is installed, so what
+/// GitHub refused it is asked once more with the user's own credential.
 pub async fn send(settings: &Value, request: Request<'_>) -> Result<Answer, GitHubError> {
-    let host = normalize_host(request.host);
-    let held = credential(settings, &host).await?;
+    let held = credential(settings, request.host).await?;
+    let handed_on = held.source == Source::App && PINNED.try_with(|_| ()).is_err();
+    let first = attempt(&held, &request).await?;
+    if handed_on
+        && !matches!(first, Attempt::Answered(_))
+        && let Ok(personal) = personal_credential(settings, request.host).await
+    {
+        return attempt(&personal, &request).await?.settle();
+    }
+    first.settle()
+}
+
+/// Whether a GraphQL answer left something out for this credential. A pull request or issue missing
+/// in a repository it read is missing for every credential.
+fn withheld(errors: &[Value]) -> bool {
+    let missing_in_repository = |error: &Value| {
+        error["type"] == "NOT_FOUND"
+            && error["path"].as_array().is_some_and(|path| {
+                path.len() == 2
+                    && path[0].as_str().is_some_and(|alias| {
+                        alias == "repository"
+                            || alias
+                                .strip_prefix('_')
+                                .and_then(|rest| rest.strip_suffix("_repository"))
+                                .is_some_and(|index| {
+                                    !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
+                                })
+                    })
+            })
+    };
+    !errors.iter().all(missing_in_repository)
+        && errors
+            .iter()
+            .any(|error| error["type"] == "NOT_FOUND" || error["type"] == "FORBIDDEN")
+}
+
+async fn attempt(held: &Credential, request: &Request<'_>) -> Result<Attempt, GitHubError> {
+    let host = held.host.clone();
     let pause_key = format!("{host}\u{0}{}", held.fingerprint);
     let now = crate::time::now_ms();
     if !request.interactive
@@ -731,39 +889,55 @@ pub async fn send(settings: &Value, request: Request<'_>) -> Result<Answer, GitH
     }
     pauses().lock().expect("pauses").remove(&pause_key);
     if status == 401 {
+        app::invalidate(&host, &held.token);
         invalidate_credential(&host).await;
         return Err(GitHubError::Authentication { host, operation });
     }
     if status == 404 {
-        return Err(GitHubError::NotFound {
+        return Ok(Attempt::Refused(GitHubError::NotFound {
             host,
             operation,
             github_errors: Vec::new(),
             credential: Some(held.source),
-            account: held.account,
+            account: held.account.clone(),
             repository_visible: false,
-        });
+        }));
     }
     if !(200..300).contains(&status) {
         let messages = match (&graphql_errors, request.graphql) {
             (_, false) => rest_error_messages(&body),
             (Some(errors), true) => Some(error_messages(errors)),
-            (None, true) => body["message"].as_str().map(|m| vec![m.to_owned()]),
+            (None, true) => None,
         };
-        return Err(GitHubError::Response {
+        let not_installed = status == 403
+            && messages.iter().flatten().any(|message| {
+                message
+                    .to_lowercase()
+                    .contains("not accessible by integration")
+            });
+        let error = GitHubError::Response {
             host,
             operation,
             status,
             messages,
-        });
+        };
+        return if not_installed {
+            Ok(Attempt::Refused(error))
+        } else {
+            Err(error)
+        };
     }
-    Ok(Answer {
+    let answer = Answer {
         status,
         text,
         headers,
         body,
         credential: held.source,
-        account: held.account,
+        account: held.account.clone(),
+    };
+    Ok(match graphql_errors {
+        Some(errors) if request.graphql && withheld(&errors) => Attempt::Withheld(answer),
+        _ => Attempt::Answered(answer),
     })
 }
 

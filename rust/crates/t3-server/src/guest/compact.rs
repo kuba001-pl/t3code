@@ -26,20 +26,18 @@ fn records<'a>(projection: &'a Value, key: &str) -> HashMap<String, &'a Value> {
         .collect()
 }
 
-/// `dedupeTurnItemBodies` against the snapshot's own records.
-fn dedupe_item(
+/// `dedupeTurnItemBodies`: `record` finds what the client holds in `messages`, `checkpoints` or
+/// `subagents` under an id.
+pub fn dedupe_item<'a>(
     item: &Value,
-    messages: &HashMap<String, &Value>,
-    checkpoints: &HashMap<String, &Value>,
-    subagents: &HashMap<String, &Value>,
+    record: &impl Fn(&'static str, &str) -> Option<&'a Value>,
 ) -> Value {
     let mut out = item.clone();
     match item["type"].as_str() {
         Some("user_message" | "assistant_message") => {
             let text = item["text"].as_str().unwrap_or_default();
             if !text.is_empty()
-                && messages
-                    .get(&id_text(&item["messageId"]))
+                && record("messages", &id_text(&item["messageId"]))
                     .is_some_and(|message| message["text"].as_str() == Some(text))
             {
                 out["text"] = json!("");
@@ -49,8 +47,7 @@ fn dedupe_item(
         Some("checkpoint") => {
             let files = &item["files"];
             if files.as_array().is_some_and(|files| !files.is_empty())
-                && checkpoints
-                    .get(&id_text(&item["checkpointId"]))
+                && record("checkpoints", &id_text(&item["checkpointId"]))
                     .is_some_and(|checkpoint| &checkpoint["files"] == files)
             {
                 out["files"] = json!([]);
@@ -58,23 +55,27 @@ fn dedupe_item(
             }
         }
         Some("subagent") => {
-            let previous = subagents.get(&id_text(&item["subagentId"]));
-            let prompt = item["prompt"].as_str().is_some_and(|p| !p.is_empty())
-                && previous.is_some_and(|p| p["prompt"] == item["prompt"]);
-            let result = item.get("result") != Some(&Value::Null)
-                && previous.is_some_and(|p| p.get("result") == item.get("result"));
-            if prompt {
-                out["prompt"] = json!("");
-                out["promptOmitted"] = json!(true);
-            }
-            if result {
-                out["result"] = Value::Null;
-                out["resultOmitted"] = json!(true);
+            if let Some(previous) = record("subagents", &id_text(&item["subagentId"])) {
+                dedupe_subagent(&mut out, previous);
             }
         }
         _ => {}
     }
     out
+}
+
+/// `dedupeSubagentBodies`, for a subagent's turn item or a repeat of its record.
+pub fn dedupe_subagent(value: &mut Value, previous: &Value) {
+    if value["prompt"].as_str().is_some_and(|p| !p.is_empty())
+        && previous["prompt"] == value["prompt"]
+    {
+        value["prompt"] = json!("");
+        value["promptOmitted"] = json!(true);
+    }
+    if !value["result"].is_null() && previous["result"] == value["result"] {
+        value["result"] = Value::Null;
+        value["resultOmitted"] = json!(true);
+    }
 }
 
 /// `dedupeSnapshotBodies`: local items only, an item shared by both lists mapped once.
@@ -84,7 +85,16 @@ pub fn dedupe_bodies(projection: &mut Value) {
         records(projection, "checkpoints"),
         records(projection, "subagents"),
     );
-    let dedupe = |item: &Value| dedupe_item(item, &messages, &checkpoints, &subagents);
+    let dedupe = |item: &Value| {
+        dedupe_item(item, &|list, id| {
+            let records = match list {
+                "messages" => &messages,
+                "checkpoints" => &checkpoints,
+                _ => &subagents,
+            };
+            records.get(id).copied()
+        })
+    };
     let visible: Vec<Value> = projection["visibleTurnItems"]
         .as_array()
         .into_iter()
@@ -206,6 +216,68 @@ pub fn intern_ids(container: &Value) -> (Value, Vec<Value>) {
         out.insert(key.clone(), mapped);
     }
     (Value::Object(out), ids)
+}
+
+/// What the reader of a bounded snapshot opted into.
+#[derive(Clone, Copy)]
+pub struct Compactions {
+    pub bodies: bool,
+    pub dedupe: bool,
+    pub turn_items: bool,
+    pub ids: bool,
+}
+
+/// `boundedSnapshotResponseFields` as a stream's snapshot item, its ids not yet interned.
+pub fn bounded_snapshot(
+    bounded: super::paging::Bounded,
+    sequence: i64,
+    compactions: Compactions,
+) -> Value {
+    let mut projection = bounded.projection;
+    if compactions.bodies {
+        crate::orchestration::wire_compact::compact_projection(&mut projection);
+    }
+    if compactions.dedupe {
+        dedupe_bodies(&mut projection);
+    }
+    let omitted = compactions.turn_items && omit_local_visible(&mut projection);
+    let mut snapshot = json!({
+        "kind": "snapshot",
+        "snapshotSequence": sequence,
+        "projection": projection,
+        "historyCursor": bounded.history_cursor,
+        "hasMoreHistory": bounded.has_more_history,
+        "latestLocalTurnOrdinal": bounded.latest_local_turn_ordinal,
+    });
+    if omitted {
+        snapshot["turnItemsOmitLocalVisible"] = json!(true);
+    }
+    if compactions.ids {
+        snapshot["idTable"] = json!(true);
+    }
+    snapshot
+}
+
+/// `dedupeHistoryPageBodies`: a page carries no messages here, so only subagent items repeat one.
+pub fn dedupe_history_page(page: &mut Value) {
+    let subagents = records(page, "subagents");
+    let dedupe = |row: &Value| {
+        let mut row = row.clone();
+        row["item"] = dedupe_item(&row["item"], &|list, id| {
+            (list == "subagents")
+                .then(|| subagents.get(id).copied())
+                .flatten()
+        });
+        row
+    };
+    let items: Vec<Value> = page["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(dedupe)
+        .collect();
+    drop(subagents);
+    page["items"] = Value::Array(items);
 }
 
 /// The `withRecordIdTable` encoder for a value whose records sit under `key` (or at the top when

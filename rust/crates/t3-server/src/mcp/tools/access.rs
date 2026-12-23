@@ -274,6 +274,25 @@ pub fn full_access_message(
     }
 }
 
+/// `missingCapability`: the caller's credential does not carry `capability`.
+pub fn missing_capability(state: &SharedState, caller: &Caller, capability: &str) -> Value {
+    let mut error = json!({
+        "_tag": if capability == "preview" {
+            "PreviewAutomationUnavailableError"
+        } else {
+            "McpCapabilityUnavailableError"
+        },
+        "capability": capability,
+        "environmentId": state.environment_id,
+    });
+    if let Some(thread) = &caller.thread {
+        error["threadId"] = json!(thread.thread_id);
+        error["providerSessionId"] = json!(thread.provider_session_id);
+        error["providerInstanceId"] = json!(thread.provider_instance_id);
+    }
+    error
+}
+
 /// `writesWithCapability`: a live writing caller whose work is not a fenced link's.
 pub async fn capability_writer(state: &SharedState, caller: &Caller) -> Result<Context, Value> {
     let context = writing_caller(state, caller).await?;
@@ -431,6 +450,13 @@ fn refused_by_link_access(client: Option<&ClientCaller>, runtime: &str) -> bool 
             && narrowed_to(Some(client))
                 .is_none_or(|(asked, _)| runtime_mode_above(asked, &client.access))
     })
+}
+
+/// `exceededDispatchModeLimit`, turned round.
+pub fn modes_within(target: &Value, limits: &Limits) -> bool {
+    let mode = |key: &str| target[key].as_str().unwrap_or_default();
+    !runtime_mode_above(mode("runtimeMode"), &limits.runtime_mode)
+        && interaction_rank(mode("interactionMode")) <= interaction_rank(&limits.interaction_mode)
 }
 
 /// `assertTargetWithinLimits`.

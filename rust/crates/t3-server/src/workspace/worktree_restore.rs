@@ -1,7 +1,5 @@
 //! `restoreMissingWorktree.ts`: a thread whose worktree or scratch folder was removed, by storage
 //! cleanup or by hand, gets it back before its next turn, terminal or message.
-//!
-//! Task folders are left alone: this server cannot recreate them, and its cleanup never removes one.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -11,7 +9,7 @@ use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{known, lease, paths};
+use super::{known, lease, paths, task_folders};
 use crate::orchestration::engine::Engine;
 use crate::orchestration::setup_script;
 use crate::vcs::driver::{self, GitCommandError, Opts};
@@ -29,6 +27,8 @@ pub struct Thread {
     pub project_id: String,
     pub worktree_path: Option<String>,
     pub branch: Option<String>,
+    /// Started through a link below full access, which never runs a project's own commands.
+    fenced: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +61,7 @@ pub async fn read_thread(engine: &Engine, thread_id: &str) -> Option<Thread> {
         project_id: text("projectId")?,
         worktree_path: text("worktreePath"),
         branch: text("branch"),
+        fenced: crate::mcp::tools::access::is_fenced(&payload["linkOrigin"]),
     })
 }
 
@@ -82,30 +83,16 @@ async fn project_root(engine: &Engine, project_id: &str) -> Option<String> {
         .flatten()
 }
 
-/// The nearest real ancestor of a path plus its missing components, as Git follows links.
-fn real_location(target: &str) -> String {
-    match std::fs::canonicalize(target) {
-        Ok(real) => real.to_string_lossy().into_owned(),
-        Err(_) => {
-            let parent = paths::dirname(target);
-            if parent == target {
-                return target.to_owned();
-            }
-            paths::join(&[&real_location(&parent), &paths::basename(target)])
-        }
-    }
-}
-
 /// `isManagedWorktreePath`: client paths are untrusted, so only `<managed folder>/<repo>/<branch>`
 /// is ever recreated.
 fn is_managed_worktree_path(engine: &Engine, worktree_path: &str) -> bool {
     if !paths::is_absolute(worktree_path) || paths::resolve(&[worktree_path]) != worktree_path {
         return false;
     }
-    let candidate = real_location(worktree_path);
+    let candidate = paths::real_location(worktree_path);
     known::managed_directories(&engine.config)
         .iter()
-        .map(|root| real_location(root))
+        .map(|root| paths::real_location(root))
         .filter(|root| paths::dirname(root) != *root)
         .any(|root| {
             let relative = paths::relative(&root, &candidate);
@@ -289,6 +276,21 @@ impl From<std::io::Error> for Failure {
     }
 }
 
+fn recreate_failed(worktree_path: &str, branch: &str) -> String {
+    format!("Could not recreate the worktree for branch '{branch}' at {worktree_path}.")
+}
+
+impl Failure {
+    fn message(&self, worktree_path: &str, branch: &str) -> String {
+        match self {
+            Self::NoBase => format!(
+                "Could not recreate branch '{branch}' at {worktree_path}: the project workspace has no commit to start it from."
+            ),
+            Self::Other => recreate_failed(worktree_path, branch),
+        }
+    }
+}
+
 /// `resolveRecreateBase`: the ref to start from and the base to record for the branch.
 async fn recreate_base(
     cwd: &str,
@@ -382,6 +384,45 @@ async fn recreate(
     }
 }
 
+async fn clear_and_recreate(
+    engine: &Engine,
+    cwd: &str,
+    worktree_path: &str,
+    branch: &str,
+) -> Result<(), Failure> {
+    if is_leftover_folder(worktree_path) {
+        clear_leftovers(worktree_path)?;
+    }
+    recreate(engine, cwd, worktree_path, branch).await
+}
+
+/// One checkout of a task folder, or why it cannot come back.
+pub async fn recreate_checkout(
+    engine: &Engine,
+    cwd: &str,
+    worktree_path: &str,
+    branch: &str,
+) -> Result<(), String> {
+    eprintln!("recreating missing worktree {worktree_path} on {branch}");
+    clear_and_recreate(engine, cwd, worktree_path, branch)
+        .await
+        .map_err(|failure| failure.message(worktree_path, branch))
+}
+
+pub async fn finish_pending_submodules(
+    engine: &Engine,
+    cwd: &str,
+    worktree_path: &str,
+) -> std::io::Result<()> {
+    let Some(mark) = pending_submodules(worktree_path) else {
+        return Ok(());
+    };
+    eprintln!("finishing an interrupted worktree checkout at {worktree_path}");
+    let submodules = crate::vcs::project_submodules(engine, cwd).await;
+    worktree_create::update_submodules(worktree_path, submodules.as_deref(), None).await;
+    remove_if_present(&mark)
+}
+
 fn remove_if_present(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
@@ -409,27 +450,19 @@ async fn restore_checkout(engine: &Engine, thread: &Thread) -> Result<Option<Rec
         recreate_scratch_folder(engine, thread, worktree_path).await;
         return Ok(None);
     };
-    let path = worktree_path.to_owned();
-    let in_task_folder = engine
-        .read(move |connection| super::projects::find_task_folder(connection, &path))
-        .await
-        .ok()
-        .flatten()
-        .is_some();
-    if in_task_folder {
-        return Ok(None);
+    let failed = || recreate_failed(worktree_path, branch);
+    // A task folder can miss one repository's worktree while the thread's own folder is there.
+    if let Ok(Some(folder)) = task_folders::find(engine, worktree_path).await {
+        let asker = task_folders::Asker::linked(thread.fenced);
+        return task_folders::restore(engine, &folder, branch, &asker, &failed())
+            .await
+            .map(|()| None);
     }
-    let failed =
-        || format!("Could not recreate the worktree for branch '{branch}' at {worktree_path}.");
     let exists = Path::new(worktree_path).exists();
     let leftover = exists && is_leftover_folder(worktree_path);
-    let pending = if exists && !leftover {
-        pending_submodules(worktree_path)
-    } else {
-        None
-    };
+    let pending = exists && !leftover && pending_submodules(worktree_path).is_some();
     let setup_owed = exists && !leftover && awaiting_setup().contains(worktree_path);
-    if (exists && !leftover && pending.is_none() && !setup_owed)
+    if (exists && !leftover && !pending && !setup_owed)
         || !is_managed_worktree_path(engine, worktree_path)
     {
         return Ok(None);
@@ -437,33 +470,20 @@ async fn restore_checkout(engine: &Engine, thread: &Thread) -> Result<Option<Rec
     let Some(root) = project_root(engine, &thread.project_id).await else {
         return Ok(None);
     };
-    if let Some(mark) = pending {
-        eprintln!("finishing an interrupted worktree checkout at {worktree_path}");
-        let submodules = crate::vcs::project_submodules(engine, &root).await;
-        worktree_create::update_submodules(worktree_path, submodules.as_deref(), None).await;
-        remove_if_present(&mark).map_err(|_| failed())?;
+    if pending {
+        finish_pending_submodules(engine, &root, worktree_path)
+            .await
+            .map_err(|_| failed())?;
     } else if !setup_owed {
         eprintln!(
             "recreating missing worktree {worktree_path} on {branch} of thread {}",
             thread.id
         );
-        let recreated = async {
-            if leftover {
-                clear_leftovers(worktree_path)?;
-            }
-            recreate(engine, &root, worktree_path, branch).await
-        }
-        .await;
-        if let Err(failure) = recreated {
+        if let Err(failure) = clear_and_recreate(engine, &root, worktree_path, branch).await {
             if Path::new(worktree_path).join(".git").exists() {
                 awaiting_setup().insert(worktree_path.to_owned());
             }
-            return Err(match failure {
-                Failure::NoBase => format!(
-                    "Could not recreate branch '{branch}' at {worktree_path}: the project workspace has no commit to start it from."
-                ),
-                Failure::Other => failed(),
-            });
+            return Err(failure.message(worktree_path, branch));
         }
     }
     awaiting_setup().remove(worktree_path);

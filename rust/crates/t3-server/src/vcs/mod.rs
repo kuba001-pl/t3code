@@ -29,6 +29,8 @@ use serde_json::{Value, json};
 use crate::SharedState;
 use crate::auth::Session;
 use crate::rpc::Reply;
+use crate::workspace::task_folder_create::{self, RemoveError};
+use crate::workspace::task_folders::Asker;
 use crate::workspace::wire::{die, fail, non_blank, require, success};
 
 const READ: &str = "orchestration:read";
@@ -74,7 +76,7 @@ pub async fn dispatch(
     }
     let broadcaster = broadcaster::get();
     broadcaster.set_settings_path(state.config.settings_path());
-    Some(match handle(state, tag, payload).await {
+    Some(match handle(state, session, tag, payload).await {
         Ok(reply) | Err(reply) => reply,
     })
 }
@@ -83,7 +85,21 @@ fn git_error(error: &driver::GitCommandError) -> Reply {
     fail(error.to_wire())
 }
 
-async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply, Reply> {
+/// A project's layout command is its owner's code: only a session that may already run commands on
+/// the host has it run from a worktree request.
+fn asker(session: &Session) -> Asker {
+    let runs_commands = ["orchestration:operate", "terminal:operate"]
+        .iter()
+        .any(|scope| require(session, &[scope]).is_none());
+    Asker::linked(!runs_commands)
+}
+
+async fn handle(
+    state: &SharedState,
+    session: &Session,
+    tag: &str,
+    payload: &Value,
+) -> Result<Reply, Reply> {
     let broadcaster = broadcaster::get();
     let cwd = non_blank(payload, "cwd")?;
     Ok(match tag {
@@ -193,6 +209,25 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
             if !payload.get("path").is_some_and(Value::is_null) {
                 return Err(die("Expected null, got a path\n  at [\"path\"]"));
             }
+            // A project that tracks repositories gets a task folder, as its new worktree threads do.
+            let engine = &state.orchestrator.engine;
+            match task_folder_create::create_for_project_folder(engine, payload, &asker(session))
+                .await
+            {
+                Ok(None) => {}
+                Ok(Some(result)) => {
+                    broadcaster.refresh_in_background(cwd);
+                    return Ok(success(result));
+                }
+                Err(error) => {
+                    return Ok(git_error(&driver::GitCommandError::new(
+                        "TaskFolders.create",
+                        "git worktree add",
+                        cwd,
+                        error.detail,
+                    )));
+                }
+            }
             let directory = crate::workspace::known::worktrees_directory(state);
             let submodules = worktree_submodules(state, cwd).await;
             match refs::create_worktree_with(payload, &directory, None, submodules.as_deref()).await
@@ -207,7 +242,10 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
         "vcs.removeWorktree" => {
             let path = non_blank(payload, "path")?;
             let force = payload["force"].as_bool() == Some(true);
-            match refs::remove_worktree(cwd, path, force).await {
+            let engine = &state.orchestrator.engine;
+            match task_folder_create::remove_worktree(engine, cwd, path, force, &asker(session))
+                .await
+            {
                 Ok(()) => {
                     let removed = path.to_owned();
                     let broadcaster = broadcaster.clone();
@@ -216,7 +254,13 @@ async fn handle(state: &SharedState, tag: &str, payload: &Value) -> Result<Reply
                     });
                     success(Value::Null)
                 }
-                Err(error) => git_error(&error),
+                Err(RemoveError::Git(error)) => git_error(&error),
+                Err(RemoveError::Folder(error)) => git_error(&driver::GitCommandError::new(
+                    "TaskFolders.remove",
+                    "git worktree remove",
+                    cwd,
+                    error.detail,
+                )),
             }
         }
         _ => die(format!("Unknown request tag: {tag}")),

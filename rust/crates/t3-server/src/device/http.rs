@@ -21,6 +21,10 @@
 //! - `GET vendor/serve-sim/helper/<device>/ax`, `GET vendor/serve-emu/api/accessibility?device=`:
 //!   the elements the panel's accessibility frames outline.
 //! - `GET|POST vendor/serve-emu/api/fold?device=`: an Android foldable's posture.
+//! - `GET vendor/serve-sim/helper/<device>/{config,health,foreground}`: the screen config, `ok`
+//!   while the simulator exists, and the app in front.
+//! - `GET vendor/serve-sim/appstate?device=`, `GET vendor/serve-sim/api/event-log[/events]`: the
+//!   app in front and what was done through the input socket, as server-sent events.
 //!
 //! The iPhone Duo's hinge and panel feeds are not served: serve-sim reads and moves the hinge
 //! through Xcode's private frameworks. The panel shows those controls only when the screen config
@@ -46,6 +50,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use t3_devices::Button;
 
+use super::events::Recorder;
 use super::input::{Gesture, Phase};
 use super::{DeviceError, HOST_ID, HUB_BASE_PATH, video};
 use crate::SharedState;
@@ -56,12 +61,17 @@ const OPERATE: &str = "orchestration:operate";
 const KEEPALIVE: Duration = Duration::from_secs(5);
 /// How often an input socket looks for a live view to follow rotations by, while none runs.
 const RELOOK: Duration = Duration::from_secs(2);
+const EVENT_KEEPALIVE: Duration = Duration::from_secs(15);
+/// How long an app takes to come to the front after a touch.
+const FOREGROUND_SETTLES: Duration = Duration::from_secs(1);
+/// How often the app in front is read when nothing was done here; an agent may have opened one.
+const FOREGROUND_REREAD: Duration = Duration::from_secs(15);
 
 const TAG_SEED: u8 = 4;
-const TAG_TOUCH: u8 = 0x03;
-const TAG_BUTTON: u8 = 0x04;
-const TAG_KEY: u8 = 0x06;
-const TAG_ORIENTATION: u8 = 0x07;
+pub(super) const TAG_TOUCH: u8 = 0x03;
+pub(super) const TAG_BUTTON: u8 = 0x04;
+pub(super) const TAG_KEY: u8 = 0x06;
+pub(super) const TAG_ORIENTATION: u8 = 0x07;
 const TAG_SCREEN_CONFIG: u8 = 0x82;
 const TAG_INPUT_ADMITTED: u8 = 0x83;
 
@@ -83,6 +93,27 @@ pub fn routes() -> Router<SharedState> {
         .route(
             &format!("{base}/vendor/serve-sim/helper/{{device}}/ax"),
             get(apple_accessibility),
+        )
+        .route(
+            &format!("{base}/vendor/serve-sim/helper/{{device}}/config"),
+            get(apple_config),
+        )
+        .route(
+            &format!("{base}/vendor/serve-sim/helper/{{device}}/health"),
+            get(apple_health),
+        )
+        .route(
+            &format!("{base}/vendor/serve-sim/helper/{{device}}/foreground"),
+            get(apple_foreground),
+        )
+        .route(&format!("{base}/vendor/serve-sim/appstate"), get(app_state))
+        .route(
+            &format!("{base}/vendor/serve-sim/api/event-log"),
+            get(event_log),
+        )
+        .route(
+            &format!("{base}/vendor/serve-sim/api/event-log/events"),
+            get(event_feed),
         )
         .route(
             &format!("{base}/vendor/serve-emu/api/accessibility"),
@@ -157,7 +188,7 @@ async fn avcc_stream(
     };
     let hub = match state.devices.watch(&device).await {
         Ok(hub) => hub,
-        Err(error) => return device_error(&error),
+        Err(error) => return helper_error(&error),
     };
     let size = |key: &str| {
         query
@@ -259,7 +290,7 @@ async fn mjpeg_stream(
     };
     let hub = match state.devices.watch(&device).await {
         Ok(hub) => hub,
-        Err(error) => return device_error(&error),
+        Err(error) => return helper_error(&error),
     };
     let mut frames = hub.state();
     let body = async_stream(closing(&state, session), move |tx| async move {
@@ -560,21 +591,24 @@ async fn screenshot(
     }
 }
 
-/// A hub answer: data for this origin's own pages only, never a page itself.
+/// Marks a hub answer: data for this origin's own pages only, never a page itself.
+fn as_hub_answer(headers: &mut HeaderMap) {
+    for (name, value) in [
+        (header::CACHE_CONTROL, "no-store, no-transform"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        ),
+    ] {
+        headers.insert(name, header::HeaderValue::from_static(value));
+    }
+}
+
 fn hub_json(status: StatusCode, body: Value) -> Response {
-    (
-        status,
-        [
-            (header::CACHE_CONTROL, "no-store, no-transform"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; sandbox",
-            ),
-        ],
-        axum::Json(body),
-    )
-        .into_response()
+    let mut response = (status, axum::Json(body)).into_response();
+    as_hub_answer(response.headers_mut());
+    response
 }
 
 async fn apple_accessibility(
@@ -588,7 +622,7 @@ async fn apple_accessibility(
     }
     let (device, backend) = match state.devices.locate(&device).await {
         Ok(found) => found,
-        Err(error) => return device_error(&error),
+        Err(error) => return helper_error(&error),
     };
     match backend
         .accessibility(&device.id, &crate::time::now_iso())
@@ -600,6 +634,221 @@ async fn apple_accessibility(
             json!({"error": "ax_unavailable", "message": error.to_string()}),
         ),
     }
+}
+
+/// The simulator `device` names, or serve-sim's answer without one.
+async fn simulator(
+    state: &SharedState,
+    device: Option<&str>,
+) -> Result<(String, Arc<dyn t3_devices::DeviceBackend>), Response> {
+    let found = match device {
+        Some(device) => state.devices.locate(device).await.ok(),
+        None => None,
+    };
+    found
+        .filter(|(device, _)| device.platform == t3_devices::Platform::Ios)
+        .map(|(device, backend)| (device.id, backend))
+        .ok_or_else(no_simulator)
+}
+
+fn no_simulator() -> Response {
+    let mut answer = (StatusCode::NOT_FOUND, "No serve-sim device").into_response();
+    as_hub_answer(answer.headers_mut());
+    answer
+}
+
+/// The answer of a `helper/<device>` route that could not reach its device.
+fn helper_error(error: &DeviceError) -> Response {
+    match error {
+        DeviceError::NotFound(_) => no_simulator(),
+        _ => device_error(error),
+    }
+}
+
+async fn apple_config(
+    State(state): State<SharedState>,
+    Path(device): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = admit(&state, &headers, &query, READ).await {
+        return response;
+    }
+    let (device, backend) = match simulator(&state, Some(&device)).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let (width, height) = backend.display_size(&device).await.unwrap_or((0, 0));
+    let turned = state.devices.turned(&device);
+    let unavailable = state
+        .devices
+        .input_unavailable(t3_devices::Platform::Ios)
+        .is_some();
+    let config = screen_config(width, height, turned.as_deref(), unavailable);
+    hub_json(StatusCode::OK, config)
+}
+
+async fn apple_health(
+    State(state): State<SharedState>,
+    Path(device): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = admit(&state, &headers, &query, READ).await {
+        return response;
+    }
+    match simulator(&state, Some(&device)).await {
+        Ok(_) => hub_json(StatusCode::OK, json!({"status": "ok"})),
+        Err(response) => response,
+    }
+}
+
+async fn apple_foreground(
+    State(state): State<SharedState>,
+    Path(device): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = admit(&state, &headers, &query, READ).await {
+        return response;
+    }
+    let (device, backend) = match simulator(&state, Some(&device)).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    match backend.snapshot(&device).await {
+        Ok(snapshot) => hub_json(StatusCode::OK, json!({"bundleId": snapshot.app})),
+        Err(error) => hub_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "foreground_unavailable", "message": error.to_string()}),
+        ),
+    }
+}
+
+/// Server-sent events, begun with the comment serve-sim sends first.
+fn event_stream(body: Body) -> Response {
+    let mut response = (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        body,
+    )
+        .into_response();
+    as_hub_answer(response.headers_mut());
+    response
+}
+
+fn event_data(value: &Value) -> Bytes {
+    Bytes::from(format!("data: {value}\n\n"))
+}
+
+const EVENT_COMMENT: Bytes = Bytes::from_static(b":\n\n");
+
+/// The app in front of a simulator, read again after something was done to it.
+async fn app_state(
+    State(state): State<SharedState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let session = match admit(&state, &headers, &query, READ).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let device = query.get("device").map(String::as_str);
+    let (device, backend) = match simulator(&state, device).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let mut touched = state.devices.events.subscribe();
+    event_stream(async_stream(closing(&state, session), |tx| async move {
+        if tx.send(EVENT_COMMENT).await.is_err() {
+            return;
+        }
+        let mut shown = None;
+        loop {
+            let app = backend.snapshot(&device).await.ok().and_then(|s| s.app);
+            if app.is_some() && app != shown {
+                if tx
+                    .send(event_data(&json!({"bundleId": app})))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                shown = app;
+            }
+            let was_touched = async {
+                loop {
+                    match touched.recv().await {
+                        Ok(event) if event["device"] != device.as_str() => {}
+                        _ => return,
+                    }
+                }
+            };
+            tokio::select! {
+                () = was_touched => tokio::time::sleep(FOREGROUND_SETTLES).await,
+                () = tokio::time::sleep(FOREGROUND_REREAD) => {}
+                () = tx.closed() => return,
+            }
+        }
+    }))
+}
+
+fn listed_events(state: &SharedState, query: &HashMap<String, String>) -> Value {
+    let number = |key: &str| query.get(key).and_then(|value| value.trim().parse().ok());
+    let device = query.get("device").map(String::as_str);
+    let events = &state.devices.events;
+    json!({"events": events.list(device, number("since"), number("limit"))})
+}
+
+async fn event_log(
+    State(state): State<SharedState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = admit(&state, &headers, &query, READ).await {
+        return response;
+    }
+    hub_json(StatusCode::OK, listed_events(&state, &query))
+}
+
+async fn event_feed(
+    State(state): State<SharedState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let session = match admit(&state, &headers, &query, READ).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let mut added = state.devices.events.subscribe();
+    let known = listed_events(&state, &query);
+    let device = query.get("device").cloned();
+    event_stream(async_stream(closing(&state, session), |tx| async move {
+        if tx.send(EVENT_COMMENT).await.is_err() || tx.send(event_data(&known)).await.is_err() {
+            return;
+        }
+        loop {
+            let sent = tokio::select! {
+                event = added.recv() => match event {
+                    Ok(event) => {
+                        if device.as_deref().is_some_and(|device| event["device"] != device) {
+                            continue;
+                        }
+                        event_data(&json!({"event": event}))
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                },
+                () = tokio::time::sleep(EVENT_KEEPALIVE) => EVENT_COMMENT,
+                () = tx.closed() => return,
+            };
+            if tx.send(sent).await.is_err() {
+                return;
+            }
+        }
+    }))
 }
 
 /// serve-emu's answer: the value, or its error with a 400.
@@ -780,6 +1029,8 @@ async fn input_connection(
         .send(Message::Binary(vec![TAG_INPUT_ADMITTED].into()))
         .await;
     let mut landscape = (width > 0 && height > 0).then_some(width > height);
+    let mut recorder = Recorder::new(&state.devices.events, &device);
+    recorder.screen = (width, height);
     let mut frames = state.devices.watching(&device);
     let mut look = tokio::time::interval(RELOOK);
     loop {
@@ -800,6 +1051,7 @@ async fn input_connection(
                     landscape = now;
                     queue.resized();
                     if let Ok((width, height)) = backend.display_size(&device).await {
+                        recorder.screen = (width, height);
                         let turned = state.devices.turned(&device);
                         let config =
                             screen_config(width, height, turned.as_deref(), unavailable.is_some());
@@ -825,6 +1077,7 @@ async fn input_connection(
         if unavailable.is_some() {
             continue;
         }
+        recorder.record(&bytes);
         if let Some(orientation) = parse_orientation(&bytes) {
             if let Err(error) = backend.orient(&device, &orientation).await {
                 eprintln!("t3-server: rotate {device}: {error}");
@@ -833,6 +1086,7 @@ async fn input_connection(
             state.devices.set_turned(&device, orientation.clone());
             queue.resized();
             if let Ok((width, height)) = backend.display_size(&device).await {
+                recorder.screen = (width, height);
                 let config = screen_config(width, height, Some(&orientation), false);
                 if sink.send(tagged(TAG_SCREEN_CONFIG, &config)).await.is_err() {
                     return;

@@ -2,8 +2,9 @@
 //! work is done and its parent holds the result; any other thread settles after the configured
 //! days without activity, or when a linked pull request it waited on merged or closed. A full
 //! sweep runs at start and every minute; events that can end a thread's work sweep that thread.
+//! A settled thread's terminals close and its project's settle script runs.
 //! Not ported: host and branch pull request lookups (a thread with no stored link snapshot never
-//! settles from a pull request), settle scripts and closing terminals on settle.
+//! settles from a pull request).
 
 use std::collections::BTreeSet;
 
@@ -11,7 +12,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::str_field;
+use super::{settle_scripts, str_field};
 use crate::SharedState;
 use crate::time::{format_iso, now_ms, parse_iso};
 
@@ -446,7 +447,10 @@ async fn dispatch_settle(state: &SharedState, thread: &Value, settled_at: Option
     let Some(thread_id) = str_field(thread, "id") else {
         return;
     };
-    if crate::terminal::manager::get().has_active_subprocess(thread_id) {
+    if crate::terminal::manager::get()
+        .has_active_subprocess(thread_id)
+        .await
+    {
         return;
     }
     let mut command = json!({
@@ -590,6 +594,18 @@ pub fn start(state: &SharedState) {
             }
         }
     });
+    let (settled, mut to_clean) = mpsc::unbounded_channel::<Option<String>>();
+    let cleaned = state.clone();
+    tokio::spawn(async move {
+        // Settlements whose script had not started before the last stop.
+        settle_scripts::run_queued(&cleaned).await;
+        while let Some(thread) = to_clean.recv().await {
+            match thread {
+                Some(thread) => settle_scripts::clean_up(&cleaned, &thread).await,
+                None => settle_scripts::run_queued(&cleaned).await,
+            }
+        }
+    });
     let mut published = state.orchestrator.engine.subscribe();
     tokio::spawn(async move {
         loop {
@@ -600,6 +616,9 @@ pub fn start(state: &SharedState) {
                         let mut full = false;
                         let mut one = false;
                         for stored in events {
+                            if stored.event.kind == "thread.settled" {
+                                let _ = settled.send(Some(thread_id.clone()));
+                            }
                             match sweep_for(stored.event.kind, &stored.event.payload) {
                                 Some(true) => full = true,
                                 Some(false) => one = true,
@@ -619,6 +638,7 @@ pub fn start(state: &SharedState) {
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let _ = settled.send(None);
                     if sender.send(None).is_err() {
                         return;
                     }

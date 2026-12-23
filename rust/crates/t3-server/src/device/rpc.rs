@@ -6,12 +6,13 @@ use serde_json::{Map, Value, json};
 use t3_protocol::rpc::{CauseReason, Exit};
 use tokio::sync::mpsc;
 
-use t3_devices::{DeviceBackend, Platform, Setting};
+use t3_devices::{Action, ActionError, DeviceBackend};
 
 use super::{Configure, DeviceError, HOST_ID};
 use crate::SharedState;
 use crate::auth::{Session, legacy_parent};
 use crate::rpc::Reply;
+use crate::schema::{Field, Presence::*, flag, literal, object, trimmed};
 
 const READ: &str = "orchestration:read";
 const OPERATE: &str = "orchestration:operate";
@@ -49,12 +50,6 @@ fn str_field<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn missing(field: &str) -> Reply {
-    Reply::Exit(crate::rpc::die(format!(
-        "Expected {{ readonly {field}: string, ... }}, got a payload without one"
-    )))
-}
-
 fn other_host(host: Option<&str>) -> Option<Reply> {
     host.filter(|h| *h != HOST_ID).map(|host| {
         fail(json!({
@@ -63,18 +58,42 @@ fn other_host(host: Option<&str>) -> Option<Reply> {
     })
 }
 
-/// `DeviceConfigureInput`; a null field counts as left out.
-fn configure_input(payload: &Value) -> Result<Configure, String> {
-    let field = |key: &str| match payload.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(value)) => Ok(Some(*value)),
-        Some(_) => Err(format!("Expected boolean | null\n  at [\"{key}\"]")),
+/// The request `tag` takes, as its schema in `packages/contracts/src/device.ts` reads it.
+fn request(tag: &str, payload: &Value) -> Result<Value, String> {
+    let (host, device) = (trimmed(128), trimmed(256));
+    let thread = trimmed(usize::MAX);
+    let (platform, tool) = (literal(&["ios", "android"]), literal(&["hub", "agent"]));
+    let host_id: Field<'_> = ("hostId", Optional, &host);
+    let device_id: Field<'_> = ("deviceId", Required, &device);
+    let fields: Vec<Field<'_>> = match tag {
+        "device.list" => vec![
+            ("updateTool", Optional, &tool),
+            ("inspectOnly", Optional, &flag),
+            ("retryHostId", Optional, &host),
+        ],
+        "device.configure" => vec![
+            ("enabled", Optional, &flag),
+            ("agentAccessEnabled", Optional, &flag),
+            ("onboardingCompleted", Optional, &flag),
+        ],
+        "device.open" => vec![
+            ("threadId", Required, &thread),
+            host_id,
+            device_id,
+            ("platform", Required, &platform),
+            ("boot", Optional, &flag),
+        ],
+        "device.close" => vec![
+            host_id,
+            ("threadId", Required, &thread),
+            ("deviceId", Optional, &device),
+            ("shutdown", Optional, &flag),
+        ],
+        "device.shutdown" => vec![host_id, device_id, ("platform", Required, &platform)],
+        "device.detail" => vec![host_id, device_id],
+        _ => return Ok(payload.clone()),
     };
-    Ok(Configure {
-        enabled: field("enabled")?,
-        agent_access: field("agentAccessEnabled")?,
-        onboarded: field("onboardingCompleted")?,
-    })
+    object(payload, "object", &fields)
 }
 
 /// Handles `tag` if it is a device method.
@@ -93,6 +112,16 @@ pub async fn dispatch(
             "requiredPermission": scope,
         })));
     }
+    let payload = &match request(tag, payload) {
+        Ok(payload) => payload,
+        Err(message) => return Some(Reply::Exit(crate::rpc::die(message))),
+    };
+    if let Some(reply) = other_host(str_field(payload, "hostId")) {
+        // Nothing is open on a host that is gone.
+        let closed = tag == "device.close";
+        return Some(if closed { success(Value::Null) } else { reply });
+    }
+    let text = |key: &str| payload[key].as_str().unwrap_or_default();
     let devices = &state.devices;
     let device_error = |error: DeviceError| fail(error.wire());
     Some(match tag {
@@ -118,7 +147,7 @@ pub async fn dispatch(
             Reply::Feed(rx)
         }
         "device.list" => {
-            if payload.get("updateTool").is_some_and(|v| !v.is_null()) {
+            if payload["updateTool"].is_string() {
                 return Some(fail(json!({
                     "_tag": "DeviceOperationError",
                     "operation": "update device tool",
@@ -141,9 +170,10 @@ pub async fn dispatch(
             success(devices.state_json())
         }
         "device.configure" => {
-            let input = match configure_input(payload) {
-                Ok(input) => input,
-                Err(message) => return Some(Reply::Exit(crate::rpc::die(message))),
+            let input = Configure {
+                enabled: payload["enabled"].as_bool(),
+                agent_access: payload["agentAccessEnabled"].as_bool(),
+                onboarded: payload["onboardingCompleted"].as_bool(),
             };
             let save = async |patch: Map<String, Value>| {
                 let saved = state.host.settings.update(&patch, None).await;
@@ -165,61 +195,34 @@ pub async fn dispatch(
             }
         }
         "device.open" => {
-            if let Some(reply) = other_host(str_field(payload, "hostId")) {
-                return Some(reply);
-            }
-            let (Some(thread), Some(device)) = (
-                str_field(payload, "threadId"),
-                str_field(payload, "deviceId"),
-            ) else {
-                return Some(missing("threadId, deviceId"));
-            };
-            let boot = payload.get("boot") != Some(&json!(false));
-            let platform = payload
-                .get("platform")
-                .and_then(|p| serde_json::from_value(p.clone()).ok());
-            match devices.open(thread, device, platform, boot).await {
+            let boot = payload["boot"] != false;
+            let platform = serde_json::from_value(payload["platform"].clone()).ok();
+            match devices
+                .open(text("threadId"), text("deviceId"), platform, boot)
+                .await
+            {
                 Ok(session) => success(json!(session)),
                 Err(error) => device_error(error),
             }
         }
         "device.close" => {
-            if let Some(reply) = other_host(str_field(payload, "hostId")) {
-                return Some(reply);
-            }
-            let Some(thread) = str_field(payload, "threadId") else {
-                return Some(missing("threadId"));
-            };
-            let shutdown = payload.get("shutdown") == Some(&json!(true));
+            let shutdown = payload["shutdown"] == true;
             match devices
-                .close(thread, str_field(payload, "deviceId"), shutdown)
+                .close(text("threadId"), str_field(payload, "deviceId"), shutdown)
                 .await
             {
                 Ok(()) => success(Value::Null),
                 Err(error) => device_error(error),
             }
         }
-        "device.shutdown" => {
-            if let Some(reply) = other_host(str_field(payload, "hostId")) {
-                return Some(reply);
-            }
-            let Some(device) = str_field(payload, "deviceId") else {
-                return Some(missing("deviceId"));
-            };
-            match devices.shutdown(device).await {
-                Ok(()) => success(Value::Null),
-                Err(error) => device_error(error),
-            }
-        }
-        "device.detail" => {
-            let Some(device) = str_field(payload, "deviceId") else {
-                return Some(missing("deviceId"));
-            };
-            match devices.locate(device).await {
-                Ok((device, backend)) => success(detail(&device.id, backend.as_ref()).await),
-                Err(error) => device_error(error),
-            }
-        }
+        "device.shutdown" => match devices.shutdown(text("deviceId")).await {
+            Ok(()) => success(Value::Null),
+            Err(error) => device_error(error),
+        },
+        "device.detail" => match devices.locate(text("deviceId")).await {
+            Ok((device, backend)) => success(detail(&device.id, backend.as_ref()).await),
+            Err(error) => device_error(error),
+        },
         "device.action" => action(state, payload).await,
         // Remote device hosts are not served by this server; these are the answers Node's service
         // gives without them.
@@ -240,87 +243,155 @@ pub async fn dispatch(
     })
 }
 
-/// `DeviceDetail`: the settings the panel's rail shows. A setting that cannot be read is left
-/// out, and the panel disables its control (`readIos` / `readAndroid` in `DeviceActions.ts`).
+/// `DeviceService.detail`. A setting that cannot be read is left out, and the panel disables its
+/// control.
 async fn detail(device_id: &str, backend: &dyn DeviceBackend) -> Value {
-    let settings = backend.read_settings(device_id).await.unwrap_or_default();
-    let mut read = json!({});
-    if let Some(appearance) = settings.appearance {
-        read["appearance"] = json!(appearance);
-    }
-    if let Some(size) = settings.text_size {
-        read["textSize"] = json!(size);
-    }
+    let settings = backend.read_settings(device_id).await;
     json!({
         "hostId": HOST_ID,
         "deviceId": device_id,
-        "settings": read,
-        "foregroundApp": null,
+        "settings": settings,
+        "foregroundApp": settings.foreground_app.as_ref().map(|id| json!({"id": id})),
         "readAt": crate::time::now_iso(),
     })
 }
 
-/// `runDeviceAction` for the actions this server's backends carry out; the rest answer
-/// `DeviceActionUnavailableError` like an unsupported action on the TS server.
-async fn action(state: &SharedState, payload: &Value) -> Reply {
-    let Some(device_id) = str_field(payload, "deviceId") else {
-        return missing("deviceId");
+/// `DeviceActionInput`.
+fn action_input(payload: &Value) -> Result<(String, Option<String>, Action), String> {
+    const TYPES: [&str; 14] = [
+        "setAppearance",
+        "setTextSize",
+        "setToggle",
+        "setLiquidGlass",
+        "setColorFilter",
+        "setOrientation",
+        "setLocation",
+        "clearLocation",
+        "setPermission",
+        "openUrl",
+        "launchApp",
+        "terminateApp",
+        "shake",
+        "sendPush",
+    ];
+    let any = trimmed(usize::MAX);
+    let (host, device) = (trimmed(128), trimmed(256));
+    let between = |limit: f64| {
+        move |value: &Value| match value.as_f64() {
+            // JSON has no such numbers, so Node's schema reads them from their names.
+            None => Err(match value.as_str() {
+                Some("Infinity" | "-Infinity" | "NaN") => {
+                    format!("Expected a value between -{limit} and {limit}")
+                }
+                Some(_) => r#"Expected "Infinity" | "-Infinity" | "NaN""#.to_owned(),
+                None => r#"Expected number | "Infinity" | "-Infinity" | "NaN""#.to_owned(),
+            }),
+            Some(number) if number.abs() > limit => {
+                Err(format!("Expected a value between -{limit} and {limit}"))
+            }
+            Some(_) => Ok(value.clone()),
+        }
     };
-    let (device, backend) = match state.devices.locate(device_id).await {
+    let (latitude, longitude) = (between(90.0), between(180.0));
+    let appearance = literal(&["light", "dark"]);
+    let text_size = literal(&["small", "default", "large", "extra-large"]);
+    let toggle = literal(&[
+        "reduceMotion",
+        "increaseContrast",
+        "reduceTransparency",
+        "showBorders",
+        "voiceOver",
+        "networkEnabled",
+    ]);
+    let glass = literal(&["clear", "tinted"]);
+    let filter = literal(&["none", "grayscale", "red-green", "green-red", "blue-yellow"]);
+    let orientation = literal(&[
+        "portrait",
+        "landscape_left",
+        "portrait_upside_down",
+        "landscape_right",
+    ]);
+    let permission = literal(&[
+        "camera",
+        "microphone",
+        "photos",
+        "contacts",
+        "calendar",
+        "reminders",
+        "location",
+        "notifications",
+        "motion",
+        "media-library",
+        "faceid",
+    ]);
+    let decision = literal(&["grant", "revoke", "reset"]);
+    let push = |value: &Value| match value {
+        Value::String(_) | Value::Object(_) => Ok(value.clone()),
+        _ => Err("Expected string | object".to_owned()),
+    };
+    let own: Vec<Field<'_>> = match payload["type"].as_str().unwrap_or_default() {
+        "setAppearance" => vec![("value", Required, &appearance)],
+        "setTextSize" => vec![("value", Required, &text_size)],
+        "setToggle" => vec![("setting", Required, &toggle), ("value", Required, &flag)],
+        "setLiquidGlass" => vec![("value", Required, &glass)],
+        "setColorFilter" => vec![("value", Required, &filter)],
+        "setOrientation" => vec![("value", Required, &orientation)],
+        "setLocation" => vec![
+            ("latitude", Required, &latitude),
+            ("longitude", Required, &longitude),
+        ],
+        "clearLocation" | "shake" => Vec::new(),
+        "setPermission" => vec![
+            ("appId", Required, &any),
+            ("permission", Required, &permission),
+            ("decision", Required, &decision),
+        ],
+        "openUrl" => vec![("url", Required, &any)],
+        "launchApp" | "terminateApp" => vec![("appId", Required, &any)],
+        "sendPush" => vec![("appId", Required, &any), ("payload", Required, &push)],
+        _ => {
+            let members = TYPES.map(|name| format!("{{ readonly \"type\": {name:?}, ... }}"));
+            return Err(format!("Expected {}", members.join(" | ")));
+        }
+    };
+    let mut fields: Vec<Field<'_>> =
+        vec![("hostId", Optional, &host), ("deviceId", Required, &device)];
+    fields.extend(own);
+    let mut input = object(payload, "object", &fields)?;
+    input["type"] = payload["type"].clone();
+    let text = |key: &str| input[key].as_str().map(str::to_owned);
+    let (device, host) = (text("deviceId").unwrap_or_default(), text("hostId"));
+    let action = serde_json::from_value(input).map_err(|error| error.to_string())?;
+    Ok((device, host, action))
+}
+
+/// `DeviceService.action`.
+async fn action(state: &SharedState, payload: &Value) -> Reply {
+    let (device_id, host, action) = match action_input(payload) {
+        Ok(input) => input,
+        Err(message) => return Reply::Exit(crate::rpc::die(message)),
+    };
+    if let Some(reply) = other_host(host.as_deref()) {
+        return reply;
+    }
+    let (device, backend) = match state.devices.locate(&device_id).await {
         Ok(found) => found,
         Err(error) => return fail(error.wire()),
     };
-    let kind = str_field(payload, "type").unwrap_or_default();
-    let value = str_field(payload, "value");
-    let android = device.platform == Platform::Android;
-    let (operation, result) = match (kind, value) {
-        ("setAppearance", Some(value @ ("light" | "dark"))) => (
-            "appearance",
-            backend
-                .settings(
-                    &device.id,
-                    &Setting::Appearance {
-                        dark: value == "dark",
-                    },
-                )
-                .await,
-        ),
-        ("setTextSize", Some(value @ ("small" | "default" | "large" | "extra-large"))) => (
-            "text size",
-            backend
-                .settings(&device.id, &Setting::TextSize(value.to_owned()))
-                .await,
-        ),
-        ("setOrientation", Some(value)) if android => {
-            ("orientation", backend.orient(&device.id, value).await)
-        }
-        ("openUrl", _) if str_field(payload, "url").is_some() => (
-            "open url",
-            backend
-                .open_url(
-                    &device.id,
-                    str_field(payload, "url").unwrap_or_default(),
-                    None,
-                )
-                .await,
-        ),
-        ("launchApp", _) if str_field(payload, "appId").is_some() => (
-            "launch",
-            backend
-                .launch(&device.id, str_field(payload, "appId").unwrap_or_default())
-                .await,
-        ),
-        _ => {
-            return fail(json!({
-                "_tag": "DeviceActionUnavailableError",
-                "operation": kind,
-                "platform": device.platform,
-                "reason": "unsupported",
-            }));
-        }
-    };
-    match result {
+    match backend.perform(&device.id, &action).await {
         Ok(()) => success(detail(&device.id, backend.as_ref()).await),
-        Err(error) => fail(DeviceError::Operation { operation, error }.wire()),
+        Err(ActionError::Unavailable { operation, reason }) => fail(json!({
+            "_tag": "DeviceActionUnavailableError",
+            "operation": operation,
+            "platform": device.platform,
+            "reason": reason,
+        })),
+        Err(ActionError::Failed { operation, ran }) => fail(json!({
+            "_tag": "DeviceOperationError",
+            "operation": operation,
+            "reason": "command_failed",
+            "exitCode": ran.code,
+            "cause": ran,
+        })),
     }
 }

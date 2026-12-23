@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use super::repository::{self, CloneOptions};
 use crate::SharedState;
+use crate::mcp::tools::project_write;
 use crate::time::now_iso;
 
 const DONE_RETENTION: Duration = Duration::from_secs(30);
@@ -191,15 +192,26 @@ async fn finish_clone(state: &SharedState, project_id: &str, input: &Input) {
         }
         _ => input.destination.clone(),
     };
-    let update = json!({
-        "type": "project.update",
-        "commandId": format!("project-clone-done:{project_id}"),
-        "projectId": project_id,
-        "workspaceRoot": workspace_root,
-    });
-    if let Err(error) = state.orchestrator.mutate_project(update).await {
-        eprintln!("[project-clone] finishing cloned project {project_id} failed: {error}");
+    super::enrichment::refresh(&workspace_root).await;
+    let update = Map::from_iter([
+        (
+            "commandId".to_owned(),
+            json!(format!("project-clone-done:{project_id}")),
+        ),
+        ("projectId".to_owned(), json!(project_id)),
+        ("workspaceRoot".to_owned(), json!(workspace_root)),
+    ]);
+    if let Err(failure) = project_write::update_project(state, &update).await {
+        eprintln!(
+            "[project-clone] finishing cloned project {project_id} failed: {}",
+            failure.message()
+        );
+        return;
     }
+    // The folder was empty when the project was created, so what is held says "no repository"
+    // and clients cannot group it yet.
+    super::enrichment::invalidate(&workspace_root);
+    super::enrichment::available(&workspace_root);
 }
 
 /// `runClone`: git (abortable), then the settling that a late Cancel waits for.
@@ -386,17 +398,19 @@ pub async fn start(state: &SharedState, input: &Value) -> Result<Value, Value> {
         guard.clear_retention(&project_id);
     }
     // Registered before creation so racing thread.create and project.delete see the clone.
-    let create = json!({
-        "type": "project.create",
-        "commandId": format!("project-clone-create:{project_id}"),
-        "projectId": project_id,
-        "title": input["title"],
-        "workspaceRoot": prepared.destination,
-        "createWorkspaceRootIfMissing": true,
-    });
-    let owner = match state.orchestrator.mutate_project_with_cause(create).await {
+    let create = Map::from_iter([
+        (
+            "commandId".to_owned(),
+            json!(format!("project-clone-create:{project_id}")),
+        ),
+        ("projectId".to_owned(), json!(project_id)),
+        ("title".to_owned(), input["title"].clone()),
+        ("workspaceRoot".to_owned(), json!(prepared.destination)),
+        ("createWorkspaceRootIfMissing".to_owned(), json!(true)),
+    ]);
+    let owner = match project_write::create_project(state, &create).await {
         Ok(_) => project_id.clone(),
-        Err((message, cause)) => {
+        Err(failure) => {
             // A failed clone's project still owns its empty folder after a restart forgets the
             // clone; clone for that project instead.
             match workspace_owner(state, &project_id, &prepared.destination).await {
@@ -411,8 +425,8 @@ pub async fn start(state: &SharedState, input: &Value) -> Result<Value, Value> {
                         "_tag": "OrchestrationDispatchCommandError",
                         "message": "Failed to create clone project.",
                     });
-                    error["cause"] = cause.unwrap_or_else(
-                        || json!({"name": "ProjectOperationError", "message": message}),
+                    error["cause"] = failure.cause(&project_id).unwrap_or_else(
+                        || json!({"name": "ProjectOperationError", "message": failure.message()}),
                     );
                     return Err(error);
                 }

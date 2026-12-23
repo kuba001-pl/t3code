@@ -8,8 +8,9 @@ use tokio::process::Command;
 use crate::ax::{AxNode, Rect, Snapshot, non_empty};
 use crate::process::{self, command, output, stdout};
 use crate::{
-    Button, Check, Device, DeviceBackend, Error, Frame, Input, Level, LiveFrames, Platform,
-    Readiness, Result, Setting, Settings, Swipe, Target, TouchPhase, live, text_size_from_android,
+    Action, ActionError, Button, Check, Device, DeviceBackend, Error, Frame, Input, Level,
+    LiveFrames, Platform, Ran, Readiness, Result, Setting, Settings, Swipe, Target, TouchPhase,
+    live, panel,
 };
 
 const SHORT: Duration = Duration::from_secs(30);
@@ -77,6 +78,31 @@ impl AndroidBackend {
             .adb_out(Some(serial), &["shell", script], SHORT)
             .await?;
         Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    async fn panel_adb(
+        &self,
+        serial: &str,
+        operation: &'static str,
+        words: &[&str],
+    ) -> Result<String, ActionError> {
+        let mut adb = self
+            .adb()
+            .map_err(|error| could_not_start(operation, &error))?;
+        adb.args(["-s", serial]).args(words);
+        panel::succeeded(operation, panel::run(adb, None).await)
+    }
+
+    async fn panel_shell(
+        &self,
+        serial: &str,
+        operation: &'static str,
+        words: &[&str],
+    ) -> Result<String, ActionError> {
+        let words: Vec<String> = words.iter().map(|word| panel::android_word(word)).collect();
+        let mut arguments = vec!["shell"];
+        arguments.extend(words.iter().map(String::as_str));
+        self.panel_adb(serial, operation, &arguments).await
     }
 
     async fn serials(&self) -> Result<Vec<String>> {
@@ -702,15 +728,132 @@ impl DeviceBackend for AndroidBackend {
         Ok(())
     }
 
-    async fn read_settings(&self, id: &str) -> Result<Settings> {
-        let serial = self.serial(id).await?;
-        let out = self
-            .shell(
-                &serial,
-                "cmd uimode night; echo '|'; settings get system font_scale",
-            )
-            .await?;
-        Ok(parse_android_settings(&out))
+    async fn read_settings(&self, id: &str) -> Settings {
+        let Ok(serial) = self.serial(id).await else {
+            return Settings::default();
+        };
+        let read = |words: &'static [&'static str]| {
+            let serial = &serial;
+            async move { self.panel_shell(serial, "read", words).await.ok() }
+        };
+        let (night, font_scale, animator_scale, wifi, window) = tokio::join!(
+            read(&["cmd", "uimode", "night"]),
+            read(&["settings", "get", "system", "font_scale"]),
+            read(&["settings", "get", "global", "animator_duration_scale"]),
+            read(&["settings", "get", "global", "wifi_on"]),
+            // API 36 dropped the focus from `dumpsys window windows`.
+            read(&["dumpsys", "window"]),
+        );
+        panel::AndroidReadings {
+            night,
+            font_scale,
+            animator_scale,
+            wifi,
+            window,
+        }
+        .settings()
+    }
+
+    /// `runAndroid`.
+    async fn perform(&self, id: &str, action: &Action) -> Result<(), ActionError> {
+        action.require_support(Platform::Android)?;
+        let serial = &self
+            .serial(id)
+            .await
+            .map_err(|error| could_not_start("device", &error))?;
+        let shell = |operation, words: &[&str]| {
+            let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+            async move {
+                let words: Vec<&str> = words.iter().map(String::as_str).collect();
+                self.panel_shell(serial, operation, &words).await.map(drop)
+            }
+        };
+        match action {
+            Action::SetAppearance { value } => {
+                let night = if value == "dark" { "yes" } else { "no" };
+                shell("appearance", &["cmd", "uimode", "night", night]).await
+            }
+            Action::SetTextSize { value } => {
+                let scale = match value.as_str() {
+                    "small" => "0.85",
+                    "large" => "1.15",
+                    "extra-large" => "1.3",
+                    _ => "1.0",
+                };
+                let words = ["settings", "put", "system", "font_scale", scale];
+                shell("text size", &words).await
+            }
+            Action::SetToggle { setting, value } if setting == "networkEnabled" => {
+                let state = if *value { "enable" } else { "disable" };
+                shell("network", &["svc", "wifi", state]).await?;
+                shell("network", &["svc", "data", state]).await
+            }
+            Action::SetToggle { value, .. } => {
+                let scale = if *value { "0" } else { "1" };
+                for key in [
+                    "animator_duration_scale",
+                    "transition_animation_scale",
+                    "window_animation_scale",
+                ] {
+                    let words = ["settings", "put", "global", key, scale];
+                    shell("reduce motion", &words).await?;
+                }
+                Ok(())
+            }
+            Action::SetOrientation { value } => self
+                .orient(serial, value)
+                .await
+                .map_err(|error| could_not_start("orientation", &error)),
+            Action::SetLocation {
+                latitude,
+                longitude,
+            } => {
+                let (longitude, latitude) = (longitude.to_string(), latitude.to_string());
+                let words = ["emu", "geo", "fix", &longitude, &latitude];
+                self.panel_adb(serial, "location", &words).await.map(drop)
+            }
+            Action::SetPermission {
+                app_id,
+                permission,
+                decision,
+            } => {
+                let Some(permissions) = panel::android_permissions(permission) else {
+                    return Err(ActionError::Unavailable {
+                        operation: "permission",
+                        reason: "unsupported",
+                    });
+                };
+                let verb = if decision == "grant" {
+                    "grant"
+                } else {
+                    "revoke"
+                };
+                // `pm` rejects a permission the app or the system does not declare, and some
+                // are listed for several Android versions: fail only when none applied.
+                let mut failure = None;
+                let mut applied = false;
+                for permission in permissions {
+                    match shell("permission", &["pm", verb, app_id, permission]).await {
+                        Ok(()) => applied = true,
+                        Err(error) => failure = failure.or(Some(error)),
+                    }
+                }
+                failure.filter(|_| !applied).map_or(Ok(()), Err)
+            }
+            Action::OpenUrl { url } => {
+                let view = "android.intent.action.VIEW";
+                shell("open url", &["am", "start", "-a", view, "-d", url]).await
+            }
+            Action::LaunchApp { app_id } => {
+                let launcher = "android.intent.category.LAUNCHER";
+                shell("launch", &["monkey", "-p", app_id, "-c", launcher, "1"]).await
+            }
+            Action::TerminateApp { app_id } => {
+                shell("terminate", &["am", "force-stop", app_id]).await
+            }
+            // The emulator cannot clear a location; reading the settings again is all there is.
+            _ => Ok(()),
+        }
     }
 
     async fn accessibility(&self, id: &str, captured_at: &str) -> Result<serde_json::Value> {
@@ -1032,24 +1175,22 @@ impl Drop for RemoteRecording {
     }
 }
 
-/// `font_scale` for a text size name, or a number as given.
-/// `cmd uimode night` and `settings get system font_scale`, split by a `|` line.
-fn parse_android_settings(out: &str) -> Settings {
-    let (night, scale) = out.split_once('|').unwrap_or((out, ""));
-    Settings {
-        appearance: if night.contains("yes") {
-            Some("dark")
-        } else if night.contains("no") {
-            Some("light")
-        } else {
-            None
+/// A panel action's failure before any command of its own ran.
+fn could_not_start(operation: &'static str, error: &Error) -> ActionError {
+    let code = match error {
+        Error::Command {
+            code: Some(code), ..
+        } => *code,
+        Error::Timeout(_) => 124,
+        _ => 127,
+    };
+    ActionError::Failed {
+        operation,
+        ran: Ran {
+            stdout: String::new(),
+            stderr: error.to_string(),
+            code,
         },
-        text_size: scale
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|s| s.is_finite())
-            .map(text_size_from_android),
     }
 }
 
@@ -1086,6 +1227,7 @@ fn android_orientation(orientation: &str, landscape_native: bool) -> Result<(&'s
     Ok((GRAVITY[index], index as u8))
 }
 
+/// `font_scale` for a text size name, or a number as given.
 fn font_scale(size: &str) -> Result<f64> {
     Ok(match size {
         "extra-small" | "xs" | "small" => 0.85,
@@ -1368,20 +1510,6 @@ mod tests {
         assert_eq!(font_scale("large").unwrap(), 1.15);
         assert_eq!(font_scale("1.3").unwrap(), 1.3);
         assert!(font_scale("huge").is_err());
-        assert_eq!(
-            parse_android_settings("Night mode: yes\n|\n1.15\n"),
-            Settings {
-                appearance: Some("dark"),
-                text_size: Some("large"),
-            }
-        );
-        assert_eq!(
-            parse_android_settings("Night mode: no\n|\nnull\n"),
-            Settings {
-                appearance: Some("light"),
-                text_size: None,
-            }
-        );
     }
 
     #[test]

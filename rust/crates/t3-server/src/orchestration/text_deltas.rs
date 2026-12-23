@@ -4,26 +4,23 @@
 //! behind it as one. Offsets count UTF-16 code units, as the client's strings do.
 
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
-
-use super::live::Chunks;
 
 /// `LIVE_TEXT_DELTA_MEMORY`: streaming records remembered per kind.
 const MEMORY: usize = 32;
 
 /// Records in insertion order; the oldest is forgotten past [`MEMORY`] (`rememberBounded`).
 #[derive(Default)]
-struct Bounded(Vec<(String, Value)>);
+pub(super) struct Bounded(Vec<(String, Value)>);
 
 impl Bounded {
-    fn get(&self, id: &str) -> Option<&Value> {
+    pub(super) fn get(&self, id: &str) -> Option<&Value> {
         self.0
             .iter()
             .find(|(key, _)| key == id)
             .map(|(_, value)| value)
     }
 
-    fn remember(&mut self, id: &str, value: Value) {
+    pub(super) fn remember(&mut self, id: &str, value: Value) {
         self.forget(id);
         self.0.push((id.to_owned(), value));
         if self.0.len() > MEMORY {
@@ -31,7 +28,7 @@ impl Bounded {
         }
     }
 
-    fn forget(&mut self, id: &str) {
+    pub(super) fn forget(&mut self, id: &str) {
         self.0.retain(|(key, _)| key != id);
     }
 }
@@ -324,14 +321,41 @@ impl Encoder {
                 self.plans.remember(text(&plan, "id"), plan.clone());
             }
         }
-        for item in rows("turnItems") {
-            if is_streamable_text_item(&item)
-                && item["streaming"] == true
-                && item["status"] == "running"
-                && item["textOmitted"] != true
+        let mut items = rows("turnItems");
+        // The snapshot can leave these rows out of `turnItems`; the client puts them back.
+        if snapshot["turnItemsOmitLocalVisible"] == true {
+            let local = |row: &Value| {
+                row["visibility"] == "local" || row["sourceThreadId"] == projection["thread"]["id"]
+            };
+            items.extend(
+                rows("visibleTurnItems")
+                    .iter()
+                    .filter(|row| local(row))
+                    .map(|row| row["item"].clone()),
+            );
+        }
+        for mut item in items {
+            if !is_streamable_text_item(&item)
+                || item["streaming"] != true
+                || item["status"] != "running"
             {
-                self.turn_items.remember(text(&item, "id"), item.clone());
+                continue;
             }
+            // A blanked mirror counts from the message text the client restores.
+            if item["type"] == "assistant_message" && item["textOmitted"] == true {
+                let messages = projection["messages"].as_array().into_iter().flatten();
+                let Some(message) = messages
+                    .into_iter()
+                    .find(|message| message["id"] == item["messageId"])
+                else {
+                    continue;
+                };
+                item["text"] = message["text"].clone();
+                if let Some(object) = item.as_object_mut() {
+                    object.shift_remove("textOmitted");
+                }
+            }
+            self.turn_items.remember(text(&item, "id"), item.clone());
         }
     }
 
@@ -477,21 +501,6 @@ impl Encoder {
         }
         out
     }
-}
-
-/// A subscription's first chunk and live tail, encoded by one encoder.
-pub fn encode_stream(values: Vec<Value>, mut live: Chunks) -> (Vec<Value>, Chunks) {
-    let mut encoder = Encoder::default();
-    let values = encoder.encode(values);
-    let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        while let Some(chunk) = live.recv().await {
-            if tx.send(encoder.encode(chunk)).is_err() {
-                break;
-            }
-        }
-    });
-    (values, rx)
 }
 
 #[cfg(test)]
