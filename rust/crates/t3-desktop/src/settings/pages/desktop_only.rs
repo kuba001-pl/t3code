@@ -155,7 +155,7 @@ pub fn browser(
     let appearance = match view.str("browserDefaultAppearance", cx).as_str() {
         "light" => t("Light"),
         "dark" => t("Dark"),
-        _ => t("System"),
+        _ => crate::i18n::meaning(0x8001_5361_e96c_9fa9, "System"),
     };
     let advanced = vec![unavailable(
         t(DESKTOP_ONLY),

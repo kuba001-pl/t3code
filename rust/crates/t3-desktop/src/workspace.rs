@@ -181,7 +181,7 @@ impl Workspace {
                 open
             });
             let stops = !found
-                && (!within(t("Input"))
+                && (!within(crate::i18n::meaning(0x853f_8ef3_cf7e_ddc8, "Input"))
                     || self
                         .composer
                         .update(cx, |composer, cx| composer.is_empty_and_focused(window, cx)))
@@ -654,14 +654,15 @@ impl Workspace {
             window,
             |this, _, event: &ConfirmRemoveImage, window, cx| {
                 let (composer, id) = (event.composer.clone(), event.id.clone());
+                let (title, text) = crate::i18n::question(&tr!(
+                    "Remove {name} from the message?\nIt is referenced in your text; removing it also removes every reference.",
+                    name = event.name
+                ));
                 this.ask(
                     PendingConfirmArgs {
                         dialog: crate::dialog::Confirm {
-                            title: format!("Remove {} from the message?", event.name).into(),
-                            description: Some(
-                                "It is referenced in your text; removing it also removes every reference."
-                                    .into(),
-                            ),
+                            title: title.into(),
+                            description: Some(text.into()),
                             ..Default::default()
                         },
                         on_confirm: Box::new(move |_, window, cx| {
@@ -1073,9 +1074,14 @@ impl Workspace {
             Request::Merge(merge) => {
                 let method = merge.method.as_deref().unwrap_or("merge");
                 let dialog = crate::dialog::Confirm {
-                    title: format!("Merge {}?", merge.terms.long).into(),
+                    title: tr!("Merge pull request?", term = merge.terms.term).into(),
                     description: Some(
-                        format!("This merges #{} using {method}.", merge.reference.number).into(),
+                        tr!(
+                            "This merges #{number} using merge.",
+                            number = merge.reference.number,
+                            method
+                        )
+                        .into(),
                     ),
                     action: Some(crate::dialog::Action {
                         label: t("Merge"),
@@ -2050,8 +2056,7 @@ impl Workspace {
                 standalone::note(&theme)
                     .mt_6()
                     .child(
-                        "This environment accepts one-time pairing tokens. Pairing links fill in \
-                         the server URL, or you can paste the token here.",
+                        t("This environment accepts one-time pairing tokens. Pairing links can open this page directly, or you can paste the token here."),
                     )
                     .into_any_element(),
             ],
@@ -2078,7 +2083,7 @@ impl Workspace {
                 div()
                     .text_base()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Can't reach the server"),
+                    .child(t("Could not reach the server")),
             )
             .child(
                 div()

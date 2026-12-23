@@ -397,9 +397,12 @@ impl WorkflowsView {
     /// Goes to `place`; an unsaved draft asks first.
     pub fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         if self.dirty(cx) {
+            let (title, description) = crate::i18n::question(t(
+                "Leave without saving? Your changes to this file are lost.",
+            ));
             cx.emit(WorkflowsEvent::Confirm {
-                title: "Leave without saving?".into(),
-                description: "Your changes to this file are lost.".into(),
+                title: title.into(),
+                description: description.into(),
                 action: Pending::Leave(place),
             });
             return;
@@ -810,11 +813,13 @@ impl WorkflowsView {
                             .px(px(10.))
                             .on_click(cx.listener(
                                 move |_, _, _, cx| {
-                                    cx.emit(WorkflowsEvent::Confirm {
-                                        title: format!("Delete {name}?").into(),
-                                        description:
-                                            "The workflows it defines can no longer be started."
-                                                .into(),
+                                        let (title, description) = crate::i18n::question(&tr!(
+                                            "Delete {file}? The workflows it defines can no longer be started.",
+                                            file = name
+                                        ));
+                                        cx.emit(WorkflowsEvent::Confirm {
+                                            title: title.into(),
+                                            description: description.into(),
                                         action: Pending::Delete(name.clone()),
                                     });
                                 },

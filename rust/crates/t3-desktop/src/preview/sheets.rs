@@ -116,8 +116,8 @@ impl Render for SheetsView {
         let table = self.tables.get(self.sheet).cloned().flatten();
         let rows = table.as_ref().map_or(0, |table| table.read(cx).rows());
         let status = format!(
-            "Sheet {} of {count} · {} · {} · {}",
-            self.sheet + 1,
+            "{} · {} · {} · {}",
+            tr!("Sheet {page} of {count}", page = self.sheet + 1, count),
             plural(rows, "row", "rows"),
             plural(sheet.columns, "column", "columns"),
             size_label(self.size)

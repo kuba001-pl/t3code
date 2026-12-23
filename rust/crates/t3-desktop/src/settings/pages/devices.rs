@@ -340,11 +340,11 @@ fn platform_icons(state: &Value, theme: &Theme) -> Option<AnyElement> {
 /// `easSessionLimits`.
 pub fn eas_limits(host: &Value) -> String {
     let sessions = host["maxConcurrentSessions"].as_i64().unwrap_or(0);
-    format!(
-        "Up to {sessions} {} at once, each stopped after {} min or {} idle min",
-        if sessions == 1 { "session" } else { "sessions" },
-        host["maxSessionMinutes"].as_i64().unwrap_or(0),
-        host["idleMinutes"].as_i64().unwrap_or(0),
+    tr!(
+        "Up to {sessions} sessions at once, each stopped after {maxMinutes} min or {idleMinutes} idle min",
+        sessions,
+        maxMinutes = host["maxSessionMinutes"].as_i64().unwrap_or(0),
+        idleMinutes = host["idleMinutes"].as_i64().unwrap_or(0),
     )
 }
 
@@ -697,7 +697,7 @@ fn row_actions(
             widgets::outline_button(
                 SharedString::from(format!("device-row-edit-{key}")),
                 None,
-                t("Edit"),
+                crate::i18n::meaning(0xb0d6_a54d_a63a_a886, "Edit"),
                 false,
                 theme,
             )

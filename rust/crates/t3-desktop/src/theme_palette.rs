@@ -12,6 +12,13 @@ use crate::theme::{Appearance, THEMES};
 pub type Colors = Map<String, Value>;
 
 const STORE_KEY: &str = "customThemes";
+fn css_too_long() -> String {
+    tr!(
+        "Theme CSS must be text of {max} characters or fewer.",
+        max = 100_000
+    )
+}
+
 pub const RESERVED: [&str; 13] = [
     "system",
     "light",
@@ -1021,7 +1028,7 @@ pub fn build(draft: Draft) -> Result<Value, String> {
         return Err(tr!("The theme id \"{id}\" is reserved.", id));
     }
     if draft.css.encode_utf16().count() > 100_000 {
-        return Err("Theme CSS must be text of 100000 characters or fewer.".into());
+        return Err(css_too_long());
     }
     let mut theme = json!({"id": id, "label": label, "appearance": mode_key(draft.base)});
     let mut variants = Map::new();
@@ -1173,7 +1180,10 @@ pub fn parse_file(value: &Value) -> Result<Value, String> {
         return Err(t("Theme files must contain a JSON object.").into());
     }
     if value["version"].as_f64() != Some(1.) {
-        return Err("This theme file uses an unsupported version. Expected 1.".into());
+        return Err(tr!(
+            "This theme file uses an unsupported version. Expected {version}.",
+            version = 1
+        ));
     }
     let label =
         label_from(&value["name"]).ok_or(t("Theme files need a name (48 characters or fewer)."))?;
@@ -1214,7 +1224,7 @@ pub fn parse_file(value: &Value) -> Result<Value, String> {
         Some(css) => css
             .as_str()
             .filter(|css| css.encode_utf16().count() <= 100_000)
-            .ok_or("Theme CSS must be text of 100000 characters or fewer.")?,
+            .ok_or_else(css_too_long)?,
     };
     let seed = |name: &str| match value.get(name) {
         None => Ok(None),

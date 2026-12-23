@@ -250,7 +250,7 @@ pub fn indicator_style(
             theme.warning_foreground,
         ),
         ThreadIndicator::Input => (
-            t("Input"),
+            crate::i18n::meaning(0x853f_8ef3_cf7e_ddc8, "Input"),
             "message-circle-question",
             theme.question_foreground,
         ),

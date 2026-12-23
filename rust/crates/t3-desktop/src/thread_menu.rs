@@ -101,7 +101,7 @@ pub fn run(
             command(
                 "thread.metadata.update",
                 json!({"regenerateTitle": true}),
-                "Failed to regenerate title",
+                t("Failed to regenerate thread title"),
             ),
         ),
         ThreadAct::MarkUnread => session.update(
@@ -545,7 +545,10 @@ pub fn sidebar_items(
         Item::new(act("pin", Entry::Act(ThreadAct::Pin(true))), t("Pin")).detail(pin)
     }];
     items.push(if crate::snooze::effective(thread, crate::time::now_ms()) {
-        Item::new(act("unsnooze", Entry::Act(ThreadAct::Wake)), t("Wake"))
+        Item::new(
+            act("unsnooze", Entry::Act(ThreadAct::Wake)),
+            crate::i18n::meaning(0x7e90_2de2_e09b_5afc, "Wake"),
+        )
     } else {
         let children = snooze_items(session, |id, snooze| snoozes.push((id, snooze.into())));
         Item::new("snooze", t("Snooze"))
@@ -617,7 +620,11 @@ pub fn sidebar_items(
             .disabled(busy),
         );
     }
-    items.extend(submenu_or_single("organize", t("Organize"), organize));
+    items.extend(submenu_or_single(
+        "organize",
+        crate::i18n::meaning(0xfcde_c250_6ba5_2c87, "Organize"),
+        organize,
+    ));
     let copy: Vec<Item> = copy_items(session, thread)
         .into_iter()
         .map(|(item, act)| {

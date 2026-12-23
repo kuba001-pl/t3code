@@ -146,15 +146,19 @@ pub(super) fn note(machine: &Machine, thread: &ThreadId) -> Option<String> {
         .iter()
         .find(|agent| agent["threadId"].as_str() == Some(thread.as_str()))?;
     let by_cpu = by_cpu(pressure);
-    let state = if by_cpu {
-        "overloaded"
+
+    let usage = usage(agent, by_cpu);
+    Some(if by_cpu {
+        tr!(
+            "Using {usage} while this machine is overloaded. Stopping it helps the rest.",
+            usage
+        )
     } else {
-        "low on memory"
-    };
-    Some(format!(
-        "Using {} while this machine is {state}. Stopping it helps the rest.",
-        usage(agent, by_cpu)
-    ))
+        tr!(
+            "Using {usage} while this machine is low on memory. Stopping it helps the rest.",
+            usage
+        )
+    })
 }
 
 /// Overload covers both CPU and storage stalls, which share one title.
@@ -180,17 +184,14 @@ fn explanation(kind: &str, pressure: Option<&Value>) -> String {
                      responding. Stopping the largest agent helps the rest.",
         )
         .into(),
-        "disk" => {
-            let rest = "Remove worktrees you no longer need.";
-            match pressure.and_then(|pressure| pressure["diskFreeBytes"].as_f64()) {
-                None => format!("Agents fail once the disk is full. {rest}"),
-                Some(free) => format!(
-                    "{} left where T3 Code keeps its data and worktrees. Agents fail once it is \
-                     full. {rest}",
-                    bytes(free)
-                ),
-            }
-        }
+        "disk" => match pressure.and_then(|pressure| pressure["diskFreeBytes"].as_f64()) {
+            None => t("Agents fail once the disk is full. Remove worktrees you no longer need.")
+                .to_owned(),
+            Some(free) => tr!(
+                "{free} left where T3 Code keeps its data and worktrees. Agents fail once it is full. Remove worktrees you no longer need.",
+                free = bytes(free)
+            ),
+        },
         "cpu" => {
             t("Work waits for a free CPU most of the time, so agents and builds run slowly.").into()
         }

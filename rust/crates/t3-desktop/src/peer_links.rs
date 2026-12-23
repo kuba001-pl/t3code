@@ -147,7 +147,7 @@ impl Health {
     /// `healthLabel`.
     pub fn label(&self) -> String {
         match self {
-            Self::Expired => t("Expired").into(),
+            Self::Expired => crate::i18n::meaning(0xb3f7_5956_c038_3b83, "Expired").into(),
             Self::Failing(_) => t("Failing").into(),
             Self::Unreachable(_) => t("Not answering").into(),
             Self::Reachable {

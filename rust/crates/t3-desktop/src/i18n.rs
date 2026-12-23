@@ -65,7 +65,7 @@ fn read(text: &'static str) -> Catalog {
 }
 
 fn catalog() -> &'static Catalog {
-    let language = usize::from(LANGUAGE.load(Ordering::Relaxed));
+    let language = usize::from(current());
     CATALOGS[language].get_or_init(|| {
         let Some(packed) = language.checked_sub(1).map(|at| PACKED[at]) else {
             return read(include_str!(concat!(env!("OUT_DIR"), "/en.catalog")));
@@ -77,9 +77,23 @@ fn catalog() -> &'static Catalog {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The language of one test, which must not reach the tests beside it.
+    static HERE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// The place of the language on screen: 0 is English.
+fn current() -> u8 {
+    #[cfg(test)]
+    return HERE.get();
+    #[cfg(not(test))]
+    LANGUAGE.load(Ordering::Relaxed)
+}
+
 /// The tag of the language on screen: "en", "pt-BR".
 pub fn language() -> &'static str {
-    match LANGUAGE.load(Ordering::Relaxed) {
+    match current() {
         0 => "en",
         at => LANGUAGES[usize::from(at) - 1],
     }
@@ -137,7 +151,7 @@ pub fn select(setting: &str) -> bool {
 }
 
 fn is_english() -> bool {
-    LANGUAGE.load(Ordering::Relaxed) == 0
+    current() == 0
 }
 
 /// A text without values. A message that only chooses between words ("pull request" or "merge
@@ -335,16 +349,26 @@ impl Writer<'_> {
     }
 }
 
-/// A message with values, in pieces for a renderer that draws its marked parts differently.
-pub fn pieces(english: &str, values: &[(&str, String)]) -> Vec<Piece> {
+/// The message `english` names with these values, where the files have it.
+fn find(english: &str, values: &[(&str, String)]) -> Option<&'static str> {
     let mut names: Vec<&str> = values.iter().map(|(name, _)| *name).collect();
     names.sort_unstable();
     let named = key(&format!("{english}{FIELD}{}", names.join(",")));
     let catalog = catalog();
-    let found = catalog
+    catalog
         .get(&named)
         .or_else(|| catalog.get(&key(english)))
-        .copied();
+        .copied()
+}
+
+/// A message of choices whose English the app puts together itself, if the files have it.
+pub fn chosen(english: &str, values: &[(&str, String)]) -> Option<String> {
+    Some(written(find(english, values)?, values))
+}
+
+/// A message with values, in pieces for a renderer that draws its marked parts differently.
+pub fn pieces(english: &str, values: &[(&str, String)]) -> Vec<Piece> {
+    let found = find(english, values);
     let mut writer = Writer {
         values,
         pieces: Vec::new(),

@@ -411,7 +411,12 @@ impl End<'_> {
             actions.push("·".into_any_element());
         }
         if can_clear {
-            let clear = send("goal-clear", t("Clear"), true, "/goal clear");
+            let clear = send(
+                "goal-clear",
+                crate::i18n::meaning(0x4263_54e3_2729_bb5a, "Clear"),
+                true,
+                "/goal clear",
+            );
             actions.push(clear.into_any_element());
         }
         let objective = goal["objective"].as_str().unwrap_or_default().to_owned();
@@ -718,7 +723,10 @@ impl End<'_> {
         let tip = if asked {
             t("Answer the question to edit queued messages")
         } else if index + 1 == queue.runs.len() {
-            "Edit in the composer (Alt+Up)"
+            crate::i18n::once(tr!(
+                "Edit in the composer ({shortcut})",
+                shortcut = "Alt+Up"
+            ))
         } else {
             t("Edit in the composer")
         };
@@ -1103,7 +1111,7 @@ impl WorkDialog {
                             .child(if holds(task) {
                                 t("Waiting")
                             } else {
-                                t("Running")
+                                crate::i18n::meaning(0xd328_7679_a619_3a80, "Running")
                             }),
                     ),
             )

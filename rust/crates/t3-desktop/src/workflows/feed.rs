@@ -133,9 +133,15 @@ pub(super) fn reference_card(reference: &Subject, theme: &Theme) -> AnyElement {
         )
         .children(reference.url.clone().map(|url| {
             div().flex().child(
-                outline_button("workflow-reference-open", None, t("Open"), false, theme)
-                    .child(icon("external-link", px(16.), muted).mx(px(-2.)))
-                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                outline_button(
+                    "workflow-reference-open",
+                    None,
+                    crate::i18n::meaning(0x115c_69de_3202_f664, "Open"),
+                    false,
+                    theme,
+                )
+                .child(icon("external-link", px(16.), muted).mx(px(-2.)))
+                .on_click(move |_, _, cx| cx.open_url(&url)),
             )
         }))
         .into_any_element()
@@ -822,7 +828,10 @@ impl WorkflowsView {
                     let names: Vec<&str> = steps.iter().map(|step| step.name.as_str()).collect();
                     let name = match names.as_slice() {
                         [first, second, rest @ ..] if !rest.is_empty() => {
-                            format!("{first} · {second} and {} more", rest.len())
+                            format!(
+                                "{first} · {second} {}",
+                                tr!("and {count} more", count = rest.len())
+                            )
                         }
                         few => few.join(" · "),
                     };
@@ -1109,7 +1118,7 @@ impl WorkflowsView {
             "ask" => {
                 let Some(answer) = model::answer(&beat.result) else {
                     return match model::withdrawal(&beat.result) {
-                        None => note(format!("nobody answered · {length}"), None),
+                        None => note(format!("{} · {length}", t("nobody answered")), None),
                         Some((by, reason)) => {
                             let line = match reason {
                                 None => tr!("Withdrawn by {by}.", by),
@@ -1388,9 +1397,9 @@ impl WorkflowsView {
                     .any(|question| question.name == beat.name)
         };
         let end_word = match run.status.as_str() {
-            "completed" => t("Finished"),
-            "stopped" => t("Stopped"),
-            "skipped" => t("Skipped"),
+            "completed" => crate::i18n::meaning(0x96e2_61ec_462a_e465, "Finished"),
+            "stopped" => crate::i18n::meaning(0x68bb_d009_a6d1_b2d9, "Stopped"),
+            "skipped" => crate::i18n::meaning(0x942c_f857_5f9f_220f, "Skipped"),
             _ => t("Cancelled"),
         };
         let mut extra: Vec<Line> = node

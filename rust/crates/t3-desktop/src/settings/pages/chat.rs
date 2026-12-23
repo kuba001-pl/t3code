@@ -85,7 +85,13 @@ pub fn render(
         "follow-up-behavior",
         &follow_up_description,
         "followUpBehavior",
-        choices(&[("queue", t("Queue")), ("steer", t("Steer"))]),
+        choices(&[
+            ("queue", t("Queue")),
+            (
+                "steer",
+                crate::i18n::meaning(0xc711_b55b_c150_0f08, "Steer"),
+            ),
+        ]),
         160.,
         theme,
         cx,

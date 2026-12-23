@@ -550,7 +550,7 @@ impl ThemeAdd {
                 Ok(Ok(None)) | Err(_) => return,
                 Ok(Err(error)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.error = Some(format!("Could not open the file picker: {error}"));
+                        this.error = Some(format!("Couldn't open the file picker: {error}"));
                         cx.notify();
                     });
                     return;
@@ -765,11 +765,13 @@ fn announce(themes: &[Value], updated: bool, cx: &mut App) {
     if updated {
         crate::set_appearance_mode(crate::appearance_mode(cx), cx);
     }
-    let done = if updated { "updated" } else { "added" };
+
     let names: Vec<&str> = themes.iter().map(label).collect();
-    let title = match names[..] {
-        [name] => format!("{name} {done}"),
-        _ => format!("{} themes {done}", names.len()),
+    let (count, label) = (names.len(), names.first().copied().unwrap_or_default());
+    let title = if updated {
+        tr!("{count} themes updated", count, label)
+    } else {
+        tr!("{count} themes added", count, label)
     };
     crate::toast::show(
         Toast::new(Kind::Success, title).description(names.join(", ")),

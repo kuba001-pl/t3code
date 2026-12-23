@@ -24,13 +24,17 @@ fn shown(key: &str, value: &Value) -> String {
         Value::Null => word(match key {
             "pullRequestMergeMethod" => t("Last selected"),
             "sidebarAutoSettleAfterDays" => t("Never"),
-            "defaultModelSelection" => t("Automatic"),
+            "defaultModelSelection" => crate::i18n::meaning(0x7649_181b_d217_3f19, "Automatic"),
             "sourceControlWriterModelSelection" => t("Text generation model"),
             "reviewGuideModelSelection" => t("Source control writer model"),
             "defaultThreadEnvMode" | "worktreeSubmodules" => t("Inherit"),
             _ => t("Not set"),
         }),
-        Value::Bool(on) => word(if *on { t("On") } else { t("Off") }),
+        Value::Bool(on) => word(if *on {
+            t("On")
+        } else {
+            crate::i18n::meaning(0x3b24_0ec4_e6df_5717, "Off")
+        }),
         Value::Number(count) if key == "sidebarAutoSettleAfterDays" => match count.as_u64() {
             Some(1) => word("1 day"),
             _ => tr!("{count} days", count),
@@ -65,10 +69,14 @@ fn shown(key: &str, value: &Value) -> String {
                 }),
                 (_, _, Some(model), _) => word(model),
                 (_, _, _, Some(mode)) => word(match (key, mode) {
-                    ("worktreeCleanup" | "agentFeedback", "off") => t("Off"),
-                    ("worktreeCleanup", _) => t("Custom"),
+                    ("worktreeCleanup" | "agentFeedback", "off") => {
+                        crate::i18n::meaning(0x3b24_0ec4_e6df_5717, "Off")
+                    }
+                    ("worktreeCleanup", _) => crate::i18n::meaning(0xd750_09ff_8e9d_41d5, "Custom"),
                     ("agentFeedback", "on-request") => t("When I ask"),
-                    ("agentFeedback", "auto") => t("Automatic"),
+                    ("agentFeedback", "auto") => {
+                        crate::i18n::meaning(0x7649_181b_d217_3f19, "Automatic")
+                    }
                     ("sourceControlWritingStyle", "repo_conventions") => {
                         t("Repository conventions")
                     }
@@ -78,7 +86,7 @@ fn shown(key: &str, value: &Value) -> String {
                     ("sourceControlWritingStyle", "custom") => t("Custom instructions"),
                     (_, other) => other,
                 }),
-                _ => word(t("Custom")),
+                _ => word(crate::i18n::meaning(0xd750_09ff_8e9d_41d5, "Custom")),
             }
         }
     }
@@ -220,7 +228,13 @@ impl SettingsView {
                     };
                     div()
                         .child(layer(t("Environment"), own, set, set, theme))
-                        .child(layer(t("Default"), shown(key, &default), !set, true, theme))
+                        .child(layer(
+                            crate::i18n::meaning(0x32cf_7644_d9c2_ba41, "Default"),
+                            shown(key, &default),
+                            !set,
+                            true,
+                            theme,
+                        ))
                 };
                 let section = div().px_3().py(px(10.)).when(index > 0, |section| {
                     section.border_t_1().border_color(divider)
@@ -282,7 +296,11 @@ impl SettingsView {
                                     .text_xs()
                                     .line_height(px(16.))
                                     .text_color(muted)
-                                    .child(if set { t("Environment") } else { t("Default") }),
+                                    .child(if set {
+                                        t("Environment")
+                                    } else {
+                                        crate::i18n::meaning(0x32cf_7644_d9c2_ba41, "Default")
+                                    }),
                             )
                             .child(icon(
                                 if unfolded {

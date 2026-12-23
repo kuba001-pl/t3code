@@ -22,7 +22,7 @@ pub fn render(
         let field = view.text_field(
             "worktrees-directory",
             &directory,
-            t("Default"),
+            crate::i18n::meaning(0x32cf_7644_d9c2_ba41, "Default"),
             Some(288.),
             window,
             cx,

@@ -367,16 +367,25 @@ fn disk_gauge(sample: &Value, pressure: &Value) -> Option<Gauge> {
     let same = |disk: &Disk| from_disks || (disk.total == shown.total && disk.free == shown.free);
     let mut lines = Vec::new();
     let tone = Tone::of_pressure(&pressure["disk"]);
-    let left = warned.map_or(String::new(), |free| format!(" · {} free", bytes(free)));
+
     match tone {
         Tone::Error => {
-            lines.push(format!("Almost out of disk space{left}"));
+            lines.push(match warned {
+                Some(free) => tr!("Almost out of disk space · {free} free", free = bytes(free)),
+                None => t("Almost out of disk space").to_owned(),
+            });
             lines.push(
                 t("Agents fail once the disk is full. Free space or remove unused worktrees.")
                     .into(),
             );
         }
-        Tone::Warning => lines.push(format!("Running low on disk space{left}")),
+        Tone::Warning => lines.push(match warned {
+            Some(free) => tr!(
+                "Running low on disk space · {free} free",
+                free = bytes(free)
+            ),
+            None => t("Running low on disk space").to_owned(),
+        }),
         Tone::Plain => {}
     }
     let used = percent(all.used(), all.total);
@@ -558,14 +567,14 @@ impl ContextUsage {
             ));
         }
         if let Some(input) = self.input {
-            let cached = self
-                .cached
-                .map(|cached| format!(", {} cached", grouped(cached)));
-            details.push(format!(
-                "Input: {}{}",
-                grouped(input),
-                cached.unwrap_or_default()
-            ));
+            details.push(match self.cached {
+                Some(cached) => tr!(
+                    "Input: {tokens}, {cached} cached",
+                    tokens = grouped(input),
+                    cached = grouped(cached)
+                ),
+                None => tr!("Input: {tokens}", tokens = grouped(input)),
+            });
         }
         details.extend(
             self.output

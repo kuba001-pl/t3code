@@ -347,7 +347,7 @@ fn text_generators(
                 .flex()
                 .flex_col()
                 .min_w(px(128.))
-                .child(item("edit", t("Edit"), false, false).on_click(cx.listener(
+                .child(item("edit", crate::i18n::meaning(0xb0d6_a54d_a63a_a886, "Edit"), false, false).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.open_menu = None;
                         this.scratch

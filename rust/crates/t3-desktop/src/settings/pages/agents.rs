@@ -94,8 +94,14 @@ pub fn projects(
             Row::new(t("Import projects and their threads"))
                 .description(environment)
                 .control(
-                    widgets::outline_button("projects-import", None, t("Open"), false, theme)
-                        .opacity(0.64),
+                    widgets::outline_button(
+                        "projects-import",
+                        None,
+                        crate::i18n::meaning(0x115c_69de_3202_f664, "Open"),
+                        false,
+                        theme,
+                    )
+                    .opacity(0.64),
                 )
                 .render(theme),
         ],
@@ -279,7 +285,7 @@ fn project_page(
                 .control(name)
                 .render(theme),
             Row::new(t("Project icon"))
-                .description(t("Automatic"))
+                .description(crate::i18n::meaning(0x7649_181b_d217_3f19, "Automatic"))
                 .control(
                     div()
                         .flex()
@@ -525,7 +531,7 @@ pub fn tools(
                     .text_color(widgets::fade(theme.muted_foreground, 0.75))
                     .child(div().w(px(200.)).child(t("Server")))
                     .child(div().w(px(352.)).child(t("Address or command")))
-                    .child(div().child(t("From")))
+                    .child(div().child(crate::i18n::meaning(0xe9f4_c03a_60bb_16e0, "From")))
                     .into_any_element(),
             ];
             rows.extend(servers.iter().map(|server| {

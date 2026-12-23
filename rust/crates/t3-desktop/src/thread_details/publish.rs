@@ -796,7 +796,7 @@ impl Render for PublishDialog {
                 !self.ready(cx)
             };
             let forward_label = match (first, publishing) {
-                (true, _) => t("Next"),
+                (true, _) => crate::i18n::meaning(0x77b5_f98f_1f9a_4ca7, "Next"),
                 (_, true) => t("Publishing..."),
                 _ => t("Publish"),
             };

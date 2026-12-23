@@ -66,16 +66,13 @@ pub fn checks_summary(checks: &[Value]) -> String {
     if failed > 0 {
         tr!("{failed} of {total} failing", failed, total)
     } else if workflows > 0 && others > 0 {
-        format!(
-            "{} and {} awaiting action",
-            plural(workflows, "workflow", "workflows"),
-            plural(others, "check", "checks")
+        tr!(
+            "{workflows} workflows and {checks} checks awaiting action",
+            workflows,
+            checks = others
         )
     } else if workflows > 0 {
-        format!(
-            "{} awaiting approval",
-            plural(workflows, "workflow", "workflows")
-        )
+        tr!("{count} workflows awaiting approval", count = workflows)
     } else if others > 0 {
         tr!(
             "{count} awaiting action",
@@ -99,7 +96,7 @@ pub fn check_label(check: &Value) -> &'static str {
         "pending" => t("Running"),
         "action-required" => t("Awaiting action"),
         "success" => t("Passed"),
-        "failure" => t("Failed"),
+        "failure" => crate::i18n::meaning(0x3453_c4f7_72b5_e8e7, "Failed"),
         "cancelled" => t("Cancelled"),
         "skipped" => t("Skipped"),
         _ => t("Neutral"),

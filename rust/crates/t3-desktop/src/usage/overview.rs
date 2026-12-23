@@ -148,7 +148,11 @@ fn speed_bar(usage: &Usage, theme: &Theme) -> Option<Div> {
         .text_xs()
         .line_height(px(16.))
         .text_color(theme.muted_foreground)
-        .child("Premium")
+        .child(
+            crate::i18n::around(tr_pieces!("Premium {}", _ = ""))[0]
+                .trim_end()
+                .to_owned(),
+        )
         .child(
             tabular(div())
                 .text_color(theme.foreground)
@@ -407,7 +411,11 @@ impl UsageView {
             })
             .collect();
         let wide = f32::from(window.viewport_size().width) >= 640.;
-        let heads = [t("Cost"), t("Share"), t("Tokens")];
+        let heads = [
+            t("Cost"),
+            crate::i18n::meaning(0xfc41_173b_cd74_95a4, "Share"),
+            t("Tokens"),
+        ];
         let widths: [f32; 3] = std::array::from_fn(|at| {
             let head = f32::from(text_width(heads[at], px(12.), window)).ceil();
             let end = if at == 2 { 8. } else { 0. };
@@ -628,14 +636,13 @@ impl UsageView {
             label.to_owned()
         } else {
             let share = format::percent(shown.usage.share(model.sum, true));
-            format!("{label} · {share} of cost")
+            format!("{label} · {}", tr!("{share} of cost", share))
         };
         let footer = (model.unpriced_tokens > 0.).then(|| {
-            let one = model.unpriced_tokens.round() == 1.;
-            let note = format!(
-                "{} {} no known price",
-                format::tokens(model.unpriced_tokens),
-                if one { "token has" } else { "tokens have" }
+            let note = tr!(
+                "{tokens} tokens have no known price",
+                n = model.unpriced_tokens.round(),
+                tokens = format::tokens(model.unpriced_tokens)
             );
             let name = open.name.clone();
             dialog::bare_footer()
@@ -731,11 +738,11 @@ fn figures(usage: &Usage, active: &[String], loading: &Loading, cost: bool, them
         let awaits = dim && sum.tokens <= 0. && sum.cost <= 0.;
         let share = format::percent(usage.share(sum, cost));
         let line = if cost {
-            let one = sum.tokens.round() == 1.;
-            format!(
-                "{share} of cost · {} token{}",
-                format::tokens(sum.tokens),
-                if one { "" } else { "s" }
+            tr!(
+                "{share} of cost · {tokens} tokens",
+                share,
+                n = sum.tokens.round(),
+                tokens = format::tokens(sum.tokens)
             )
         } else {
             tr!(

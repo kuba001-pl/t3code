@@ -95,7 +95,10 @@ fn name_error(name: &str, views: &[View], editing: Option<&str>) -> Option<&'sta
         return Some(t("Enter a name for this view."));
     }
     if trimmed.chars().count() > NAME_MAX {
-        return Some("Use 80 characters or fewer.");
+        return Some(crate::i18n::once(tr!(
+            "Use {max} characters or fewer.",
+            max = NAME_MAX
+        )));
     }
     views
         .iter()

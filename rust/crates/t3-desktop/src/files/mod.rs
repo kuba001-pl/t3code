@@ -1209,7 +1209,10 @@ impl FilesPanel {
             .collect();
         let mut items = Vec::new();
         if here && choice.available.contains(&"file-manager") {
-            items.push(Item::new("open", t("Open")).icon("pencil"));
+            items.push(
+                Item::new("open", crate::i18n::meaning(0x115c_69de_3202_f664, "Open"))
+                    .icon("pencil"),
+            );
             if session.reveals_files() {
                 let label = reveal_label(config);
                 items.push(Item::new("reveal-in-folder", label).icon("folder-tree"));

@@ -203,11 +203,11 @@ fn sampling_status(interval: f64) -> String {
     } else {
         let seconds = interval / 1_000.;
         let text = short_number(round_to(seconds, 1), 1);
-        if seconds == 1. {
-            format!("Sampling every {text} second")
-        } else {
-            format!("Sampling every {text} seconds")
-        }
+        tr!(
+            "Sampling every {seconds} seconds",
+            count = seconds,
+            seconds = text
+        )
     }
 }
 
@@ -1074,8 +1074,11 @@ fn resource_telemetry(
                                     .flex_1(),
                             )
                             .child(
-                                pair(t("Write"), rate(number(group, "ioWriteBytesPerSecond")))
-                                    .flex_1(),
+                                pair(
+                                    crate::i18n::meaning(0x5a79_186d_58d2_f394, "Write"),
+                                    rate(number(group, "ioWriteBytesPerSecond")),
+                                )
+                                .flex_1(),
                             ),
                     ),
             )
@@ -1673,7 +1676,11 @@ fn resource_telemetry(
                         col(t("Peak CPU"), 0.10, true),
                         col(t("Peak Mem"), 0.11, true),
                         col(t("Read"), 0.11, true),
-                        col(t("Write"), 0.11, true),
+                        col(
+                            crate::i18n::meaning(0x5a79_186d_58d2_f394, "Write"),
+                            0.11,
+                            true,
+                        ),
                         col(t("Samples"), 0.07, true),
                         col(t("PID"), 0.05, true),
                     ],
@@ -1818,16 +1825,24 @@ fn resource_telemetry(
             ]
         })
         .collect();
-    let tree_action = has.then(|| {
-        div()
-            .flex()
-            .text_size(px(10.))
-            .line_height(px(14.))
-            .text_color(muted(theme, 0.55))
-            .child("Identity:\u{a0}")
-            .child(div().font_family(mono_font()).child("PID + start time"))
-            .into_any_element()
-    });
+    let tree_action =
+        has.then(|| {
+            div()
+                .flex()
+                .text_size(px(10.))
+                .line_height(px(14.))
+                .text_color(muted(theme, 0.55))
+                .child(
+                    crate::i18n::around(tr_pieces!("Identity: PID + start time"))[0]
+                        .trim_end()
+                        .to_owned()
+                        + "\u{a0}",
+                )
+                .child(div().font_family(mono_font()).child(
+                    crate::i18n::around(tr_pieces!("Identity: PID + start time"))[1].clone(),
+                ))
+                .into_any_element()
+        });
     let tree_body = div()
         .border_t_1()
         .border_color(hairline(theme, 0.6))
@@ -2493,7 +2508,11 @@ fn resource_history(
                     &[
                         col(t("Process"), 0.24, false),
                         col(t("CPU Time"), 0.10, true),
-                        col(t("Current"), 0.10, true),
+                        col(
+                            crate::i18n::meaning(0x4842_a70a_611c_de2a, "Current"),
+                            0.10,
+                            true,
+                        ),
                         col(t("Average"), 0.10, true),
                         col(t("Peak"), 0.10, true),
                         col(t("Max Mem"), 0.10, true),
@@ -3093,7 +3112,10 @@ fn telemetry_export(
         // `endpointStatus`.
         let status: Option<(String, Hsla)> = can_check.then(|| {
             if url.is_empty() {
-                return (t("Off").to_owned(), gray);
+                return (
+                    crate::i18n::meaning(0x3b24_0ec4_e6df_5717, "Off").to_owned(),
+                    gray,
+                );
             }
             let Some(check) = check.as_ref().filter(|check| check["url"] == json!(url)) else {
                 return (t("Not checked").to_owned(), gray);
@@ -3137,7 +3159,7 @@ fn telemetry_export(
             widgets::outline_button(
                 SharedString::from(format!("otlp-test-{key}")),
                 None,
-                t("Test"),
+                crate::i18n::meaning(0xf7c3_ae7a_79ed_e728, "Test"),
                 false,
                 theme,
             )

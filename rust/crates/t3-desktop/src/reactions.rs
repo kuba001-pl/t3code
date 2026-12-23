@@ -29,14 +29,14 @@ pub const ORDER: [&str; 8] = [
 /// `pullRequestReactionName`.
 fn name(content: &str) -> &'static str {
     match content {
-        "thumbs-up" => "Thumbs up",
-        "thumbs-down" => "Thumbs down",
-        "laugh" => "Laugh",
-        "hooray" => "Hooray",
-        "confused" => "Confused",
-        "heart" => "Heart",
-        "rocket" => t("Rocket"),
-        _ => "Eyes",
+        "thumbs-up" => t("thumbs up"),
+        "thumbs-down" => t("thumbs down"),
+        "laugh" => t("laugh"),
+        "hooray" => t("hooray"),
+        "confused" => t("confused"),
+        "heart" => t("heart"),
+        "rocket" => t("rocket"),
+        _ => t("eyes"),
     }
 }
 

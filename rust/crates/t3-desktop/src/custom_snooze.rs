@@ -349,7 +349,10 @@ impl CustomSnooze {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .child(Self::label(t("Time"), theme))
+                    .child(Self::label(
+                        crate::i18n::meaning(0x4e84_7f9c_1811_718f, "Time"),
+                        theme,
+                    ))
                     .child(
                         Self::frame(theme, time_focused)
                             .pl(px(12.))

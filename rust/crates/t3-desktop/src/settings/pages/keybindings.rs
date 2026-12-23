@@ -150,7 +150,7 @@ fn rows(resolved: &[Value]) -> Vec<KbRow> {
         } else if is_default {
             "Default"
         } else {
-            t("Custom")
+            crate::i18n::meaning(0xe0d1_04c2_adfd_66b8, "Custom")
         };
         let default = META
             .defaults
@@ -358,7 +358,8 @@ fn conflict_warning(id: &str, labels: &[String], theme: &Theme) -> Option<AnyEle
             .hover(|style| style.bg(theme.warning.opacity(0.1)))
             .child(icon("triangle-alert", px(14.), theme.warning))
             .tip(format!(
-                "{description} The most recent matching binding wins when both conditions can apply."
+                "{description} {}",
+                t("The most recent matching binding wins when both conditions can apply.")
             ))
             .into_any_element(),
     )
@@ -1017,7 +1018,7 @@ fn keybinding_row(
                     .child(if row.source == "Project" {
                         t("Project")
                     } else {
-                        t("Custom")
+                        crate::i18n::meaning(0xe0d1_04c2_adfd_66b8, "Custom")
                     }),
             )
         });

@@ -83,7 +83,7 @@ impl ScriptEditor {
         let id = from["id"].as_str().map(str::to_owned);
         let name = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(t("Test"))
+                .placeholder(crate::i18n::meaning(0xbeb8_7ea1_e0d7_28a0, "Test"))
                 .default_value(text("name"))
         });
         let preview = cx.new(|cx| {

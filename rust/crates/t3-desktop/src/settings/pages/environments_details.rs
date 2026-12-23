@@ -94,16 +94,14 @@ fn summary(graph: &Graph, theme: &Theme) -> Div {
             matches!(&edge.kind, EdgeKind::Link { health, .. } if health.needs_attention())
         })
         .count();
-    let machines = count(machines, "machine", "machines");
     let title = match links {
-        Some(0) => format!("{machines}, {}", t("no links")),
-        Some(links) => format!("{machines}, {}", count(links, "link", "links")),
-        None => machines,
+        Some(links) => tr!("{machines} machines, {links} links", machines, links),
+        None => count(machines, "machine", "machines"),
     };
     let detail = if loading {
         Some(t("Loading links…").to_owned())
     } else {
-        (trouble > 0).then(|| count(trouble, "needs attention", "need attention"))
+        (trouble > 0).then(|| tr!("{count} need attention", count = trouble))
     };
     section().child(heading(title, detail, theme))
 }
@@ -209,24 +207,15 @@ fn node_details(
             };
             let out = link_rows(graph, theme, cx, |edge| edge.0 == node, |edge| edge.1);
             let incoming = link_rows(graph, theme, cx, |edge| edge.1 == node, |edge| edge.0);
-            let title = matches!(outgoing, Outgoing::Loaded(_)).then(|| match out.len() {
-                0 => "Links to no one".to_owned(),
-                many => crate::i18n::counted(many, "Links to {n} machine", "Links to {n} machines"),
-            });
+            let title = matches!(outgoing, Outgoing::Loaded(_))
+                .then(|| tr!("Links to {count} machines", count = out.len()));
             let source = item.id.clone();
             let add = (*linking == Linking::Ready).then(|| {
                 links::link_button("environments-map-link", theme).on_click(
                     cx.listener(move |this, _, _, cx| request_link(this, &source, None, cx)),
                 )
             });
-            let from = match incoming.len() {
-                0 => "No known machine links here".to_owned(),
-                many => crate::i18n::counted(
-                    many,
-                    "Linked from {n} machine",
-                    "Linked from {n} machines",
-                ),
-            };
+            let from = tr!("Linked from {count} machines", count = incoming.len());
             let list =
                 |title: Option<String>, action: Option<AnyElement>, rows: Vec<AnyElement>| {
                     div()
@@ -518,7 +507,10 @@ fn facts(link: &PeerLink, health: &Health, theme: &Theme) -> Div {
         .flex_col()
         .gap(px(6.))
         .child(fact(t("Access"), access))
-        .child(fact(t("Status"), status))
+        .child(fact(
+            crate::i18n::meaning(0xcc77_db78_ab83_646f, "Status"),
+            status,
+        ))
         .child(fact(t("Expires"), date(&link.expires_at)))
         .child(fact(t("Addresses"), addresses))
         .child(fact(t("Linked"), date(&link.linked_at)))

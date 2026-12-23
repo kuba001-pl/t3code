@@ -406,16 +406,28 @@ pub fn run_state(node: &Node) -> (&'static str, Tone) {
     let detail = node.run.detail.as_deref().unwrap_or_default();
     match node.run.status.as_str() {
         "paused" => (t("Paused"), Tone::Failed),
-        "completed" => (t("Done"), Tone::Done),
-        "stopped" => (t("Stopped"), Tone::Quiet),
-        "skipped" => (t("Skipped"), Tone::Quiet),
+        "completed" => (
+            crate::i18n::meaning(0xec64_197f_38b8_217c, "Done"),
+            Tone::Done,
+        ),
+        "stopped" => (
+            crate::i18n::meaning(0x68bb_d009_a6d1_b2d9, "Stopped"),
+            Tone::Quiet,
+        ),
+        "skipped" => (
+            crate::i18n::meaning(0x942c_f857_5f9f_220f, "Skipped"),
+            Tone::Quiet,
+        ),
         "cancelled" => (t("Cancelled"), Tone::Quiet),
         _ if node.children.iter().any(Node::needs_person) => (t("Needs you"), Tone::Input),
         "running" => (t("Working"), Tone::Working),
         _ if detail.starts_with("agent ") => (t("Working"), Tone::Working),
         _ if detail.starts_with("sleep ") => (t("Sleeping"), Tone::Quiet),
         _ if detail.starts_with("queue ") => (t("Queued"), Tone::Quiet),
-        _ => (t("Waiting"), Tone::Quiet),
+        _ => (
+            crate::i18n::meaning(0x5502_3ba0_bf45_e03e, "Waiting"),
+            Tone::Quiet,
+        ),
     }
 }
 
@@ -467,14 +479,16 @@ pub fn run_now(node: &Node) -> String {
                 .filter(|child| child.run.ended_at.is_none())
                 .collect();
             match open.as_slice() {
-                [] if detail.is_empty() => t("Waiting").into(),
+                [] if detail.is_empty() => {
+                    crate::i18n::meaning(0x5502_3ba0_bf45_e03e, "Waiting").into()
+                }
                 [] => tr!("Waiting for {step}", step = detail),
                 [only] => tr!("Runs {run}", run = only.run.title),
                 many => tr!("{count} runs under way", count = many.len()),
             }
         }
         "completed" => match result_lines(&run.result).first() {
-            None => t("Finished").into(),
+            None => crate::i18n::meaning(0x96e2_61ec_462a_e465, "Finished").into(),
             Some(line) => first_line(&line.text()),
         },
         _ if detail.is_empty() => t("Ended early").into(),
@@ -1011,13 +1025,7 @@ pub fn duration(ms: i64) -> String {
 
 /// `nthTry`.
 pub fn nth_try(count: u64) -> String {
-    let suffix = match (count % 10, count % 100) {
-        (1, rest) if rest != 11 => "st",
-        (2, rest) if rest != 12 => "nd",
-        (3, rest) if rest != 13 => "rd",
-        _ => "th",
-    };
-    format!("{count}{suffix} try")
+    tr!("{count}th try", count)
 }
 
 /// `workflowChip`: two letters and one of five colours, the same every time.

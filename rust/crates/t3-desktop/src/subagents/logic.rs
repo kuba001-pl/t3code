@@ -137,8 +137,8 @@ pub fn is_terminal(status: &str) -> bool {
 /// `threadRelationshipStatusLabel`.
 pub fn status_label(status: &str) -> &'static str {
     match status {
-        "running" => t("Running"),
-        "pending" => t("Queued"),
+        "running" => crate::i18n::meaning(0x9d59_19ee_0862_8e3e, "Running"),
+        "pending" => crate::i18n::meaning(0x61ec_59d3_11a6_d89f, "Queued"),
         "waiting" => t("Waiting"),
         "completed" => t("Done"),
         "failed" => t("Failed"),

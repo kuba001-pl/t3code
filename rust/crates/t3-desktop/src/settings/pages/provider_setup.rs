@@ -595,9 +595,9 @@ fn authentication(
                 t("Retry sign-in")
             }
         } else if credentials {
-            t("Connect")
+            crate::i18n::meaning(0x5469_6ff0_d5fe_1b8e, "Connect")
         } else {
-            t("Sign in")
+            crate::i18n::meaning(0xd2c6_0c72_dce5_6502, "Sign in")
         };
         let blocked = disabled || !live.enabled || !live.installed || auth.is_null();
         let id = id.to_owned();

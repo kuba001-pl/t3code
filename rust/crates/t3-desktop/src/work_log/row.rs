@@ -233,10 +233,9 @@ impl Entry {
             let limit = failure["class"] == "usage_limit";
             if limit {
                 label = match failure["resetAt"].as_str() {
-                    Some(at) => format!(
-                        "Usage limit reached. Retry after {} ({}).",
-                        time::upcoming(at),
-                        time::zone()
+                    Some(at) => tr!(
+                        "Usage limit reached. Retry after {resetTime}.",
+                        resetTime = format!("{} ({})", time::upcoming(at), time::zone())
                     ),
                     None => t("Usage limit reached.").into(),
                 };

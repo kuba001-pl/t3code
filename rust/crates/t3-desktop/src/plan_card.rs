@@ -356,9 +356,13 @@ pub fn render(
                         .items_center()
                         .gap_2()
                         .child(
-                            badge(t("Plan"), theme.foreground, theme.muted)
-                                .h(px(18.))
-                                .px(px(4.)),
+                            badge(
+                                crate::i18n::meaning(0xaa77_7039_f667_dfd0, "Plan"),
+                                theme.foreground,
+                                theme.muted,
+                            )
+                            .h(px(18.))
+                            .px(px(4.)),
                         )
                         .child(
                             div()

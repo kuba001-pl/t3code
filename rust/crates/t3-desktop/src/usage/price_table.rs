@@ -147,7 +147,7 @@ impl Cell {
 
     /// Whether an edit has brought the saved value back.
     pub fn is_saved(&self, value: &str) -> bool {
-        self.placeholder != t("Mixed")
+        self.placeholder != crate::i18n::meaning(0xbb45_f1f3_e73b_1a88, "Mixed")
             && self.placeholder != t("Unavailable")
             && self.value == value
     }
@@ -166,11 +166,11 @@ pub fn alias_cell(targets: &[Target], model: &str) -> Cell {
         .map(|target| target.alias(model).unwrap_or_default())
         .collect();
     if differ(&values) {
-        return Cell::none(t("Mixed"));
+        return Cell::none(crate::i18n::meaning(0xbb45_f1f3_e73b_1a88, "Mixed"));
     }
     Cell {
         value: values.first().copied().unwrap_or_default().to_owned(),
-        placeholder: t("None"),
+        placeholder: crate::i18n::meaning(0xba30_0074_2703_0d21, "None"),
     }
 }
 
@@ -184,10 +184,10 @@ pub fn price_cell(targets: &[Target], model: &str, field: usize) -> Cell {
         .map(|target| Some(number(&target.price(model)?[name])))
         .collect();
     if differ(&values) {
-        return Cell::none(t("Mixed"));
+        return Cell::none(crate::i18n::meaning(0xbb45_f1f3_e73b_1a88, "Mixed"));
     }
     match values.into_iter().next().flatten() {
-        None => Cell::none(t("Automatic")),
+        None => Cell::none(crate::i18n::meaning(0x7649_181b_d217_3f19, "Automatic")),
         Some(value) => Cell {
             value,
             placeholder: if optional { t("Input rate") } else { "0.00" },

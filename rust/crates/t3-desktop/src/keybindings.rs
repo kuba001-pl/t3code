@@ -231,7 +231,9 @@ fn when(node: &Value) -> Result<When, ()> {
         Some("identifier") => match node["name"].as_str() {
             Some("terminalFocus") => When::Context(t("Terminal").to_owned()),
             // Text fields (gpui-kit's inputs and the composer) carry the `Input` context.
-            Some("editableFocus") => When::Context(t("Input").to_owned()),
+            Some("editableFocus") => {
+                When::Context(crate::i18n::meaning(0x853f_8ef3_cf7e_ddc8, "Input").to_owned())
+            }
             Some("usagePageOpen") => When::Context(crate::usage::CONTEXT.to_owned()),
             // There is no browser panel to focus here.
             Some("previewFocus") => When::Never,

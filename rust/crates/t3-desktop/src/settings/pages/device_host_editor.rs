@@ -482,7 +482,9 @@ pub fn ssh(
         Some(
             div()
                 .child(format!(
-                    "Connect from {environment}. Hosts on the same machine are skipped."
+                    "{} {}",
+                    tr!("Connect from {environment}.", environment),
+                    t("Hosts on the same machine are skipped.")
                 ))
                 .into_any_element(),
         ),

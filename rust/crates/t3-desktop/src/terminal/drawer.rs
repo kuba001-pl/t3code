@@ -1681,12 +1681,8 @@ impl TerminalDrawer {
     ) -> Vec<AnyElement> {
         let theme = theme(cx).clone();
         let suffix = |base: &str, keys: &str| format!("{base} ({})", shortcut_label(keys));
-        let split_label = |base: &str, keys: &str| {
-            if at_limit {
-                format!("{base} (max {MAX_PER_GROUP} per group)")
-            } else {
-                suffix(base, keys)
-            }
+        let split_label = |base: &str, full: String, keys: &str| {
+            if at_limit { full } else { suffix(base, keys) }
         };
         let scope = match owner {
             Owner::Drawer => "drawer".to_owned(),
@@ -1699,7 +1695,14 @@ impl TerminalDrawer {
             self.action_button(
                 id("terminal-split"),
                 "square-split-horizontal",
-                split_label(t("Split Terminal Horizontally"), "Mod+D"),
+                split_label(
+                    t("Split Terminal Horizontally"),
+                    tr!(
+                        "Split Terminal Horizontally (max {max} per group)",
+                        max = MAX_PER_GROUP
+                    ),
+                    "Mod+D",
+                ),
                 at_limit || read_only,
                 sidebar,
                 cx,
@@ -1708,7 +1711,14 @@ impl TerminalDrawer {
             self.action_button(
                 id("terminal-split-vertical"),
                 "square-split-vertical",
-                split_label(t("Split Terminal Vertically"), "Mod+Shift+D"),
+                split_label(
+                    t("Split Terminal Vertically"),
+                    tr!(
+                        "Split Terminal Vertically (max {max} per group)",
+                        max = MAX_PER_GROUP
+                    ),
+                    "Mod+Shift+D",
+                ),
                 at_limit || read_only,
                 sidebar,
                 cx,

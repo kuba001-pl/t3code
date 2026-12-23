@@ -232,7 +232,10 @@ fn rows(view: &mut SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) 
 /// `savedBackendStatus`: the word after the address, and whether it is an error.
 pub(super) fn status(machine: &Machine) -> (String, bool) {
     if !machine.saved.enabled {
-        return (t("Off").into(), false);
+        return (
+            crate::i18n::meaning(0x61f6_d6b3_d547_0ca7, "Off").into(),
+            false,
+        );
     }
     match &machine.status {
         ConnectionStatus::Connected { .. } => (t("Connected").into(), false),
@@ -256,7 +259,7 @@ pub(super) fn status(machine: &Machine) -> (String, bool) {
 /// `connectionStatusText`, the status's tooltip.
 pub(super) fn status_hint(machine: &Machine) -> String {
     if !machine.saved.enabled {
-        return t("Switched off").into();
+        return crate::i18n::meaning(0x5e0d_a5ab_b10c_02b6, "Switched off").into();
     }
     match &machine.status {
         ConnectionStatus::Connected { .. } => t("Connected").into(),
@@ -746,11 +749,16 @@ fn copy_mcp_url(view: &mut SettingsView, key: ServerKey, cx: &mut Context<Settin
 
 fn confirm_remove(view: &mut SettingsView, key: ServerKey, cx: &mut Context<SettingsView>) {
     let label = view.host.read(cx).machine(key).saved.label.clone();
+    let (title, text) = crate::i18n::question(&tr!(
+        "Remove {environment} from this device?\nThis forgets its pairing, credentials, and cached threads here. Switch it off instead to keep it saved.",
+        environment = label
+    ));
     view.confirm(
-        tr!("Remove {} from this device?", _ = label),
-        "This forgets its pairing, credentials, and cached threads here. Switch it off instead to keep it saved.",
+        title,
+        text,
         move |this, cx| {
-            this.host.update(cx, |host, cx| host.remove_machine(key, cx));
+            this.host
+                .update(cx, |host, cx| host.remove_machine(key, cx));
         },
         cx,
     );

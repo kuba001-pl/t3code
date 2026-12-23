@@ -2653,7 +2653,13 @@ fn webhook_fields(
     let signature_enabled = flag(view, SIG_ENABLED);
     let signature = signature_enabled.then(|| {
         let header = input(view, SIG_HEADER, "", window, cx);
-        let prefix = input(view, SIG_PREFIX, t("None"), window, cx);
+        let prefix = input(
+            view,
+            SIG_PREFIX,
+            crate::i18n::meaning(0xba30_0074_2703_0d21, "None"),
+            window,
+            cx,
+        );
         let encoding = text(view, SIG_ENCODING);
         let encoding_select = select(
             view,

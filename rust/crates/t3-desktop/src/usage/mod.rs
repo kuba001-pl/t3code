@@ -893,7 +893,9 @@ impl Report {
                 [only] => tr!("Updating {provider}…", provider = provider(only).0),
                 several => tr!("Updating {count} providers…", count = several.len()),
             },
-            Phase::Inactive | Phase::Ready => t("Ready").into(),
+            Phase::Inactive | Phase::Ready => {
+                crate::i18n::meaning(0x9e0c_de6b_a449_c59f, "Ready").into()
+            }
         }
     }
 }
@@ -985,13 +987,18 @@ impl UsageView {
             return self.access.clone().into_any_element();
         }
         if counted().next().is_none() {
-            let verb = if reports.is_empty() {
-                t("Connect")
-            } else {
-                t("Select")
-            };
-            let what = if limits { "limits" } else { "usage" };
-            return note(format!("{verb} an environment to see {what}.")).into_any_element();
+            let selecting = !reports.is_empty();
+
+            return note(
+                match (selecting, limits) {
+                    (false, true) => t("Connect an environment to see limits."),
+                    (false, false) => t("Connect an environment to see usage."),
+                    (true, true) => t("Select an environment to see limits."),
+                    (true, false) => t("Select an environment to see usage."),
+                }
+                .to_owned(),
+            )
+            .into_any_element();
         }
         if limits {
             return self.limits_section(width, theme, window, cx);

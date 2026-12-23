@@ -1629,7 +1629,7 @@ fn compaction_divider(item: &TurnItem, theme: &Theme) -> gpui_kit::Div {
                     ink,
                 ))
                 .child(div().flex_none().child(match &counts {
-                    Some((before, _)) if !failed => format!("Context compacted {before}"),
+                    Some((before, _)) if !failed => format!("{} {before}", t("Context compacted")),
                     _ => label.to_owned(),
                 }))
                 .when_some(counts.filter(|_| !failed), |line, (_, after)| {
@@ -1704,7 +1704,7 @@ fn status_line(
     } else if crate::thread_list::is_settled(thread) {
         let label = match &thread.settled_at {
             Some(at) => tr!("Settled {time}", time = time::relative_ago(at, now / 1000)),
-            None => t("Settled").to_owned(),
+            None => crate::i18n::meaning(0x8a93_e58d_6891_b837, "Settled").to_owned(),
         };
         ("circle-check", label, t("Un-settle"))
     } else {

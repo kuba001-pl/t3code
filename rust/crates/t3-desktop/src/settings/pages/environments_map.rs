@@ -196,7 +196,7 @@ fn route_label(url: &str) -> String {
 /// `environmentStatusText`: a state short enough for a card.
 fn status_text(machine: &Machine, outgoing: &Outgoing) -> String {
     match phase(machine) {
-        Phase::Off => t("Off").into(),
+        Phase::Off => crate::i18n::meaning(0x61f6_d6b3_d547_0ca7, "Off").into(),
         Phase::Refused => t("Sign-in refused").into(),
         Phase::Connecting => t("Connecting…").into(),
         Phase::Reconnecting => t("Reconnecting…").into(),
@@ -208,10 +208,7 @@ fn status_text(machine: &Machine, outgoing: &Outgoing) -> String {
             Outgoing::Failed(_) => t("Links could not be loaded").into(),
             Outgoing::Off => t("Linked environments is off").into(),
             Outgoing::Unknown => t("Links not readable from here").into(),
-            Outgoing::Loaded(links) => match links.len() {
-                0 => "No links out".into(),
-                count => crate::i18n::counted(count, "{n} link out", "{n} links out"),
-            },
+            Outgoing::Loaded(links) => tr!("{count} links out", count = links.len()),
         },
     }
 }
@@ -637,7 +634,7 @@ fn toolbar(
                             widgets::ghost_button(
                                 "environments-map-clear",
                                 None,
-                                Some(t("Clear").into()),
+                                Some(crate::i18n::meaning(0x9e50_76c1_053a_b874, "Clear").into()),
                                 24.,
                                 theme,
                             )
@@ -845,13 +842,7 @@ fn dropped_notice(
 }
 
 fn needs_code(count: usize) -> String {
-    match count {
-        count => crate::i18n::counted(
-            count,
-            "{n} machine needs a pairing code",
-            "{n} machines each need a pairing code",
-        ),
-    }
+    tr!("{count} machines each need a pairing code", count)
 }
 
 /// `actionText`: what dropping on a machine would do.
@@ -868,17 +859,14 @@ fn action_text(graph: &Graph, source: usize, target: usize, action: Option<LinkA
             let Some(offer) = graph.offer(source, target) else {
                 return t("Cannot link to this").into();
             };
-            let verb = if offer.renews {
-                "Renew link"
-            } else {
-                t("Link")
-            };
-            let code = if offer.path == OfferPath::PairingCode {
-                " with a pairing code"
-            } else {
-                ""
-            };
-            format!("{verb} to {}{code}", graph.nodes[target].label)
+
+            let target = &graph.nodes[target].label;
+            match (offer.renews, offer.path == OfferPath::PairingCode) {
+                (true, true) => tr!("Renew link to {target} with a pairing code", target),
+                (true, false) => tr!("Renew link to {target}", target),
+                (false, true) => tr!("Link to {target} with a pairing code", target),
+                (false, false) => tr!("Link to {target}", target),
+            }
         }
     }
 }
@@ -2049,7 +2037,10 @@ fn footer(
                 .child(entry(line(RouteState::InUse), t("In use")))
                 .child(entry(line(RouteState::Standby), t("Standby")))
                 .child(entry(line(RouteState::Down), t("Offline")))
-                .child(entry(shape("icons/legend-link.svg", 6.), t("Link")))
+                .child(entry(
+                    shape("icons/legend-link.svg", 6.),
+                    crate::i18n::meaning(0xc642_04c2_0545_e11c, "Link"),
+                ))
                 .children(two_way),
         )
         .child(

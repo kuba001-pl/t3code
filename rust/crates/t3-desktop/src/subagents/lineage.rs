@@ -268,7 +268,10 @@ impl Subagents {
             title: who.title.clone(),
             status: row.status,
             trailing: match remote {
-                Some(remote) => tr!("on {environment} · {status}", environment = remote, status),
+                Some(remote) => format!(
+                    "{} · {status}",
+                    tr!("on {environment}", environment = remote)
+                ),
                 None => status,
             },
             card: self.card_of(row, &who, cx),

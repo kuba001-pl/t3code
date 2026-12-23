@@ -971,10 +971,15 @@ pub fn credits(credits: &Value, input: &Value, now: i64) -> Vec<Credit> {
         let choice = |option: &Value| {
             let count = option["availableCount"].as_u64().unwrap_or_default();
             let label = option["label"].as_str().unwrap_or_default();
-            let mut summary = tr!("{label} · {count} left", label, count);
-            if let Some(expires) = expires(&option["expiresAt"]) {
-                summary.push_str(&format!(" · expires in {expires}"));
-            }
+            let summary = match expires(&option["expiresAt"]) {
+                Some(expires) => tr!(
+                    "{label} · {count} left · expires in {expires}",
+                    label,
+                    count,
+                    expires
+                ),
+                None => tr!("{label} · {count} left", label, count),
+            };
             let mut input = input.clone();
             input["creditId"] = option["creditId"].clone();
             let about = option["description"].as_str().unwrap_or_default();

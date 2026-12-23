@@ -1053,11 +1053,14 @@ pub fn render(
                     ("artwork", t("Dev artwork")),
                     ("nightly-artwork", t("Nightly artwork")),
                     ("pill", t("Version pill")),
-                    ("none", t("None")),
+                    ("none", crate::i18n::meaning(0xba30_0074_2703_0d21, "None")),
                 ])
             } else {
                 choices(&[
-                    ("artwork", t("None")),
+                    (
+                        "artwork",
+                        crate::i18n::meaning(0xba30_0074_2703_0d21, "None"),
+                    ),
                     ("nightly-artwork", t("Nightly artwork")),
                     ("dev-artwork", t("Dev artwork")),
                 ])

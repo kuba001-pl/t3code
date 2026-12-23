@@ -328,7 +328,7 @@ impl ThreadDetails {
         }
         let text = |key: &str| result["toast"][key].as_str().map(str::to_owned);
         if result["pr"]["status"] == "created" {
-            self.succeed(folder, tr!("Created {name}", name = terms.short), None, cx);
+            self.succeed(folder, tr!("Created PR", term = terms.term), None, cx);
         } else {
             let title = text("title").unwrap_or_default();
             self.succeed(folder, title, text("description"), cx);
@@ -755,9 +755,10 @@ impl ThreadDetails {
             );
         }
         body.when(detached, |body| {
-            let long = status.map_or(t("pull request"), |status| status.terms().long);
-            let text = format!(
-                "Detached HEAD: create and check out a branch to enable push and {long} actions."
+            let term = status.map_or("pr", |status| status.terms().term);
+            let text = tr!(
+                "Detached HEAD: create and check out a branch to enable push and pull request actions.",
+                term
             );
             body.child(notice(text, theme))
         })

@@ -54,6 +54,8 @@ impl Status {
 pub struct Terms {
     pub short: &'static str,
     pub long: &'static str,
+    /// `changeRequestTermKind`, which the web's messages choose their words by.
+    pub term: &'static str,
 }
 
 impl Terms {
@@ -62,14 +64,17 @@ impl Terms {
             Some("gitlab") => Self {
                 short: "MR",
                 long: "merge request",
+                term: "mr",
             },
             Some("unknown") => Self {
                 short: "change request",
                 long: "change request",
+                term: "cr",
             },
             _ => Self {
-                short: t("PR"),
-                long: t("pull request"),
+                short: "PR",
+                long: "pull request",
+                term: "pr",
             },
         }
     }
@@ -138,16 +143,25 @@ impl QuickAction {
 /// `resolveQuickAction`.
 pub fn quick_action(status: Option<&Status>, busy: bool) -> QuickAction {
     if busy {
-        return QuickAction::hint(t("Commit"), t("Git action in progress."));
+        return QuickAction::hint(
+            crate::i18n::meaning(0xe970_81b5_4486_4b59, "Commit"),
+            t("Git action in progress."),
+        );
     }
     let Some(s) = status else {
-        return QuickAction::hint(t("Commit"), t("Git status is unavailable."));
+        return QuickAction::hint(
+            crate::i18n::meaning(0xe970_81b5_4486_4b59, "Commit"),
+            t("Git status is unavailable."),
+        );
     };
-    let Terms { short, long } = s.terms();
+    let Terms { term, .. } = s.terms();
     if s.branch.is_none() {
         return QuickAction::hint(
-            t("Commit"),
-            format!("Create and checkout a ref before pushing or opening a {long}."),
+            crate::i18n::meaning(0xe970_81b5_4486_4b59, "Commit"),
+            tr!(
+                "Create and checkout a ref before pushing or opening a pull request.",
+                term
+            ),
         );
     }
     let ahead = s.ahead > 0;
@@ -155,26 +169,27 @@ pub fn quick_action(status: Option<&Status>, busy: bool) -> QuickAction {
     let push_only = s.open_pr || s.default_ref;
     if s.changes {
         if behind || (!s.upstream && !s.primary_remote) {
-            return QuickAction::run(t("Commit"), Action::Commit);
+            return QuickAction::run(
+                crate::i18n::meaning(0xe970_81b5_4486_4b59, "Commit"),
+                Action::Commit,
+            );
         }
         if push_only {
             return QuickAction::run(t("Commit & push"), Action::CommitPush);
         }
-        return QuickAction::run(
-            tr!("Commit, push & {shortLabel}", shortLabel = short),
-            Action::CommitPushPr,
-        );
+        return QuickAction::run(tr!("Commit, push & PR", term), Action::CommitPushPr);
     }
-    let up_to_date =
-        || QuickAction::hint(t("Commit"), t("Branch is up to date. No action needed."));
+    let up_to_date = || {
+        QuickAction::hint(
+            crate::i18n::meaning(0xe970_81b5_4486_4b59, "Commit"),
+            t("Branch is up to date. No action needed."),
+        )
+    };
     let push = || {
         if push_only {
             QuickAction::run(t("Push"), Action::Push)
         } else {
-            QuickAction::run(
-                tr!("Push & create {shortLabel}", shortLabel = short),
-                Action::CreatePr,
-            )
+            QuickAction::run(tr!("Push & create PR", term), Action::CreatePr)
         }
     };
     if !s.upstream {
@@ -203,10 +218,7 @@ pub fn quick_action(status: Option<&Status>, busy: bool) -> QuickAction {
         },
         (true, false) => push(),
         (false, false) if !s.open_pr && s.ahead_of_default > 0 && !s.default_ref => {
-            QuickAction::run(
-                tr!("Create {shortLabel}", shortLabel = short),
-                Action::CreatePr,
-            )
+            QuickAction::run(tr!("Create PR", term), Action::CreatePr)
         }
         (false, false) => up_to_date(),
     }
@@ -225,7 +237,7 @@ pub fn menu_items(status: Option<&Status>, busy: bool) -> Vec<MenuItem> {
     let Some(s) = status else {
         return Vec::new();
     };
-    let Terms { short, long } = s.terms();
+    let Terms { term, .. } = s.terms();
     let reason = |ready: bool, why: &dyn Fn() -> String| {
         (busy || !ready).then(|| {
             if busy {
@@ -236,7 +248,7 @@ pub fn menu_items(status: Option<&Status>, busy: bool) -> Vec<MenuItem> {
         })
     };
     let mut items = vec![MenuItem {
-        label: t("Commit").into(),
+        label: crate::i18n::meaning(0xe970_81b5_4486_4b59, "Commit").into(),
         action: Action::Commit,
         disabled: reason(s.changes, &|| {
             t("Worktree is clean. Make changes before committing.").into()
@@ -261,17 +273,17 @@ pub fn menu_items(status: Option<&Status>, busy: bool) -> Vec<MenuItem> {
     });
     if !s.open_pr {
         items.push(MenuItem {
-            label: tr!("Create {shortLabel}", shortLabel = short),
+            label: tr!("Create PR", term),
             action: Action::CreatePr,
             disabled: reason(
                 on_branch && s.ahead_of_default > 0 && s.behind == 0,
                 &|| {
                     if !on_branch {
-                        format!("Detached HEAD: check out a branch before creating a {long}.")
+                        tr!("Detached HEAD: check out a branch before creating a pull request.", term)
                     } else if s.ahead_of_default == 0 {
-                        format!("No local commits to include in a {long}.")
+                        tr!("No local commits to include in a pull request.", term)
                     } else {
-                        format!("Branch is behind upstream. Pull/rebase before creating a {long}.")
+                        tr!("Branch is behind upstream. Pull/rebase before creating a pull request.", term)
                     }
                 },
             ),
@@ -292,37 +304,48 @@ pub fn default_branch_copy(
     action: Action,
     branch: &str,
     commits: bool,
-    Terms { short, long }: Terms,
+    Terms { term, .. }: Terms,
 ) -> DefaultBranchCopy {
-    let tail = format!(
-        "on \"{branch}\". You can continue on this ref or create a feature ref and run the same action there."
-    );
     let pushes_only = matches!(action, Action::Push | Action::CommitPush);
-    let (title, does, proceed) = match (pushes_only, commits) {
+    let (title, description, proceed) = match (pushes_only, commits) {
         (true, true) => (
             t("Commit & push to default ref?").to_owned(),
-            "commit and push changes".to_owned(),
+            tr!(
+                "This action will commit and push changes on \"{branch}\". You can continue on this ref or create a feature ref and run the same action there.",
+                branch
+            ),
             tr!("Commit & push to {branch}", branch),
         ),
         (true, false) => (
             t("Push to default ref?").to_owned(),
-            "push local commits".to_owned(),
+            tr!(
+                "This action will push local commits on \"{branch}\". You can continue on this ref or create a feature ref and run the same action there.",
+                branch
+            ),
             tr!("Push to {branch}", branch),
         ),
         (false, true) => (
-            format!("Commit, push & create {short} from default ref?"),
-            format!("commit, push, and create a {long}"),
-            tr!("Commit, push & create {shortLabel}", shortLabel = short),
+            tr!("Commit, push & create PR from default ref?", term),
+            tr!(
+                "This action will commit, push, and create a pull request on \"{branch}\". You can continue on this ref or create a feature ref and run the same action there.",
+                branch,
+                term
+            ),
+            tr!("Commit, push & create PR", term),
         ),
         (false, false) => (
-            format!("Push & create {short} from default ref?"),
-            format!("push local commits and create a {long}"),
-            tr!("Push & create {shortLabel}", shortLabel = short),
+            tr!("Push & create PR from default ref?", term),
+            tr!(
+                "This action will push local commits and create a pull request on \"{branch}\". You can continue on this ref or create a feature ref and run the same action there.",
+                branch,
+                term
+            ),
+            tr!("Push & create PR", term),
         ),
     };
     DefaultBranchCopy {
         title,
-        description: format!("This action will {does} {tail}"),
+        description,
         proceed,
     }
 }
@@ -330,16 +353,19 @@ pub fn default_branch_copy(
 /// `resolveFeatureBranchUnavailableReason`: the server names a feature branch from the commit it
 /// makes, so the action must commit something.
 pub fn no_feature_branch(action: Action, branch: &str, changes: bool) -> Option<String> {
-    let why = if !changes {
-        "There are no changes to commit"
+    if !changes {
+        Some(tr!(
+            "There are no changes to commit, so a feature branch can't be named. Create a branch yourself or continue on {branch}.",
+            branch
+        ))
     } else if !action.can_commit() {
-        "This action doesn't commit your changes"
+        Some(tr!(
+            "This action doesn't commit your changes, so a feature branch can't be named. Create a branch yourself or continue on {branch}.",
+            branch
+        ))
     } else {
-        return None;
-    };
-    Some(format!(
-        "{why}, so a feature branch can't be named. Create a branch yourself or continue on {branch}."
-    ))
+        None
+    }
 }
 
 /// `formatGitActionElapsed`.

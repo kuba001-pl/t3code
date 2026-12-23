@@ -1047,7 +1047,10 @@ impl Render for PriceDialog {
         } else {
             let mut help = t("Blank cache rates use the input price. Enter 0 for free tokens. A mapped model’s usage counts as the model it maps to.").to_owned();
             if sheet.selected.len() > 1 {
-                help.push_str(" Mixed cells keep each environment’s rate until you edit them.");
+                help.push(' ');
+                help.push_str(t(
+                    "Mixed cells keep each environment’s rate until you edit them.",
+                ));
             }
             vec![
                 self.table(&sheet, width, window, cx),

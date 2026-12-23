@@ -1094,7 +1094,7 @@ fn machine_select(
 ) -> Div {
     let choices = resolved.targets.iter().map(|target| {
         let state = if target.linked {
-            Some(t("Linked"))
+            Some(crate::i18n::meaning(0x8461_2fad_bee5_4841, "Linked"))
         } else {
             (!target.connected).then_some(t("Not connected"))
         };
@@ -1586,9 +1586,15 @@ fn submit_one(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                         toast(
                             Toast::new(
                                 Kind::Error,
-                                tr!("{via} could not get a pairing code from {target}", via, target = label),
+                                tr!(
+                                    "{via} could not get a pairing code from {target}",
+                                    via,
+                                    target = label
+                                ),
                             )
-                            .description(t("Enter its address and a pairing code from it instead.")),
+                            .description(t(
+                                "Enter its address and a pairing code from it instead.",
+                            )),
                             cx,
                         );
                         settle(this, cx);
@@ -1605,9 +1611,8 @@ fn submit_one(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                 None => {
                     let _ = this.update(cx, |this, cx| {
                         toast(
-                            Toast::new(Kind::Error, t("Could not link the environment")).description(
-                                "Could not get a pairing code from there. Paste a code from there instead.",
-                            ),
+                            Toast::new(Kind::Error, t("Could not link the environment"))
+                                .description(t("Could not get a pairing code there")),
                             cx,
                         );
                         settle(this, cx);
@@ -1651,13 +1656,21 @@ fn submit_one(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
             wizard::close(this, cx);
             let target = linked["label"].as_str().unwrap_or_default();
             let title = if matches!(returned, Some(Ok(_))) {
-                tr!("Linked {source} and {target} both ways", source = source_label, target)
+                tr!(
+                    "Linked {source} and {target} both ways",
+                    source = source_label,
+                    target
+                )
             } else {
                 tr!("Linked {target}", target)
             };
             toast(Toast::new(Kind::Success, title), cx);
             if let Some(Err(failed)) = returned {
-                let title = tr!("Could not link {target} back to {source}", target, source = source_label);
+                let title = tr!(
+                    "Could not link {target} back to {source}",
+                    target,
+                    source = source_label
+                );
                 let detail = failed.detail.unwrap_or_else(|| failed.label.into());
                 toast(Toast::new(Kind::Error, title).description(detail), cx);
             }
@@ -1838,14 +1851,10 @@ fn several_dialog(
         );
     }
     if form.unlisted > 0 {
-        let text = if form.unlisted == 1 {
-            "1 machine needs a pairing code, so it is not listed.".to_owned()
-        } else {
-            format!(
-                "{} machines need a pairing code, so they are not listed.",
-                form.unlisted
-            )
-        };
+        let text = tr!(
+            "{count} machines need a pairing code, so they are not listed.",
+            count = form.unlisted
+        );
         fields.push(hint(text, theme).into_any_element());
     }
     if let Some(text) = summary(form).filter(|_| !busy) {
@@ -1950,7 +1959,7 @@ fn machine_row(
     let status = match outcome {
         Some(Outcome::Linking) => Some(t("Linking…")),
         Some(Outcome::Linked { back }) => Some(match back {
-            None => t("Linked"),
+            None => crate::i18n::meaning(0x8461_2fad_bee5_4841, "Linked"),
             Some(Ok(())) => t("Linked both ways"),
             Some(Err(failure)) => {
                 failed = true;

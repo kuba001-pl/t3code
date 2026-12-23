@@ -1117,13 +1117,13 @@ impl Sidebar {
         let (id, label, count, open) = match section {
             Section::Working => (
                 "working-shelf",
-                t("Working"),
+                crate::i18n::meaning(0xabfc_a572_4188_e907, "Working"),
                 shelves.working.len(),
                 self.working_open,
             ),
             Section::Snoozed => (
                 "snoozed-shelf",
-                t("Snoozed"),
+                crate::i18n::meaning(0x738a_c747_9292_dfc6, "Snoozed"),
                 shelves.snoozed.len(),
                 self.snoozed_open,
             ),

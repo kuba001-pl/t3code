@@ -394,9 +394,12 @@ impl Render for BookView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let details = format!(
-            "Chapter {} of {} · {}",
-            self.chapter + 1,
-            self.book.chapters.len(),
+            "{} · {}",
+            tr!(
+                "Chapter {page} of {count}",
+                page = self.chapter + 1,
+                count = self.book.chapters.len()
+            ),
             size_label(self.size)
         );
         let many = self.places.len() > 1;

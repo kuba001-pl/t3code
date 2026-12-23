@@ -370,8 +370,10 @@ pub fn access(
             let mut summary = tr!("{count} clients", count);
             match links {
                 0 => {}
-                1 => summary.push_str(" · 1 pairing link"),
-                n => summary.push_str(&format!(" · {n} pairing links")),
+                count => {
+                    summary.push_str(" · ");
+                    summary.push_str(&tr!("{count} pairing links", count));
+                }
             }
             summary
         }
@@ -1114,7 +1116,7 @@ fn access_rows(
                         this,
                         "/api/auth/clients/revoke",
                         json!({ "sessionId": revoke_id }),
-                        "Could not revoke the client",
+                        t("Could not revoke client access"),
                         revoke_id.clone(),
                         cx,
                     );

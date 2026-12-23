@@ -85,7 +85,7 @@ pub fn progress(clone: &Value) -> String {
         "receiving" => t("Receiving objects"),
         "resolving" => t("Resolving deltas"),
         "checkout" => t("Checking out files"),
-        _ => t("Connecting"),
+        _ => crate::i18n::meaning(0x85d9_7723_49b6_9d25, "Connecting"),
     };
     let percent = clone["percent"].as_i64().map(|at| format!("{at}%"));
     let detail = if clone["stalled"] == true {

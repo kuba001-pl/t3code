@@ -175,10 +175,6 @@ pub fn about(
                 .tip(t("Copy version"))
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(version.to_owned()));
-                    crate::toast::show(
-                        crate::toast::Toast::new(crate::toast::Kind::Success, t("Version copied")),
-                        cx,
-                    );
                 }),
         );
     let open_url = |url: &'static str| {
@@ -222,7 +218,14 @@ pub fn about(
                 "See your agents, import projects, and set up your phone.",
             ))
             .control(
-                widgets::outline_button("welcome-open", None, t("Open"), false, theme).on_click(
+                widgets::outline_button(
+                    "welcome-open",
+                    None,
+                    crate::i18n::meaning(0x115c_69de_3202_f664, "Open"),
+                    false,
+                    theme,
+                )
+                .on_click(
                     cx.listener(|_, _, _, cx| cx.emit(super::super::SettingsEvent::OpenWelcome)),
                 ),
             )
@@ -365,7 +368,7 @@ pub fn archived(
     match view.loaded("archived").cloned() {
         None | Some(Load::Loading) => vec![page_section(
             "archive",
-            t("Archive"),
+            crate::i18n::meaning(0x3da7_3251_e71a_30f9, "Archive"),
             vec![
                 Row::new(t("Loading archived threads"))
                     .description(t("Checking connected environments."))
@@ -375,7 +378,7 @@ pub fn archived(
         )],
         Some(Load::Failed(error)) => vec![page_section(
             "archive",
-            t("Archive"),
+            crate::i18n::meaning(0x3da7_3251_e71a_30f9, "Archive"),
             vec![
                 Row::new(t("Could not load archived threads"))
                     .description(error)
@@ -549,7 +552,7 @@ fn license_bundles(entry: &Value) -> String {
         "desktop" => t("Desktop").to_owned(),
         "device-tools" => t("Device tools").to_owned(),
         "ios" => "iOS".to_owned(),
-        "mobile" => t("Mobile").to_owned(),
+        "mobile" => crate::i18n::meaning(0xe7de_4d22_21b8_10ec, "Mobile").to_owned(),
         "server" => t("Server").to_owned(),
         "web" => t("Web").to_owned(),
         other => other.to_owned(),

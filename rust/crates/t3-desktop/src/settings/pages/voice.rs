@@ -283,8 +283,16 @@ pub fn render(
     );
     let shortcut_modes = [
         ("auto", t("Auto"), t("Tap to toggle, hold to talk")),
-        ("hold", t("Hold"), t("Record while held")),
-        ("toggle", t("Toggle"), t("Tap to start, tap to stop")),
+        (
+            "hold",
+            crate::i18n::meaning(0xcd68_c586_80f1_bf16, "Hold"),
+            t("Record while held"),
+        ),
+        (
+            "toggle",
+            crate::i18n::meaning(0x7189_1fc6_045c_cfaf, "Toggle"),
+            t("Tap to start, tap to stop"),
+        ),
     ];
     let mode = view.value("voiceShortcutMode", cx);
     let hint = shortcut_modes

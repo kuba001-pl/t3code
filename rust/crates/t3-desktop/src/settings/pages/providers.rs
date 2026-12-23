@@ -1033,10 +1033,13 @@ fn editor(
                     let id = driver.clone();
                     this.confirm(
                         tr!("Reset the {provider} provider to its defaults?", provider = instance_name(&instance)),
-                        format!(
-                            "Its saved settings, including any custom binary path, will be removed.{}",
-                            if turns_off { " It will also be turned off." } else { "" }
-                        ),
+                        [
+                    t("Its saved settings, including any custom binary path, will be removed."),
+                    if turns_off { t("It will also be turned off.") } else { "" },
+                ]
+                .join(" ")
+                .trim_end()
+                .to_owned(),
                         move |this, cx| {
                             mutate_instance(
                                 this,

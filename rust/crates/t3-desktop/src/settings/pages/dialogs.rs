@@ -622,7 +622,7 @@ fn generator_wizard(
         )),
         Some(wizard::steps(
             "text-generator",
-            &[t("Connect"), t("Use it")],
+            &[crate::i18n::meaning(0x5469_6ff0_d5fe_1b8e, "Connect"), t("Use it")],
             step,
             Some(on_step),
             theme,
@@ -688,7 +688,7 @@ fn generator_wizard(
                     })
                     .child(mark)
                     .child(if candidate.0 == "custom" {
-                        t("Custom").to_owned()
+                        crate::i18n::meaning(0x7d8f_fe28_5915_5d11, "Custom").to_owned()
                     } else {
                         candidate.1.to_owned()
                     })
@@ -793,10 +793,11 @@ fn generator_wizard(
                     .text_sm()
                     .line_height(px(20.))
                     .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "{name} is connected and lists {count} {}. Switch any of these to it, or keep what they use now.",
-                        if count == 1 { "model" } else { "models" }
-                    )),
+                    .child(tr!(
+                "{name} is connected and lists {count} models. Switch any of these to it, or keep what they use now.",
+                name,
+                count
+            )),
             )
             .child(rows)
             .into_any_element()
@@ -902,7 +903,7 @@ fn generator_wizard(
                 } else if existing_config.is_some() {
                     t("Save and continue")
                 } else {
-                    t("Connect")
+                    crate::i18n::meaning(0x5469_6ff0_d5fe_1b8e, "Connect")
                 },
                 true,
                 !enabled,
@@ -1001,7 +1002,11 @@ fn task_picker(
         widgets::outline_button(
             SharedString::from(format!("dialog-task-{key}-test")),
             None,
-            if testing { "" } else { t("Test") },
+            if testing {
+                ""
+            } else {
+                crate::i18n::meaning(0xf7c3_ae7a_79ed_e728, "Test")
+            },
             true,
             theme,
         )
@@ -1090,10 +1095,9 @@ fn generator_models(
         _ => (None, None),
     };
     let description_text = match (&models, &error) {
-        (Some(models), _) => format!(
-            "{} {} available. Pick one in a text generation model picker.",
-            models.len(),
-            if models.len() == 1 { "model" } else { "models" }
+        (Some(models), _) => tr!(
+            "{count} models available. Pick one in a text generation model picker.",
+            count = models.len()
         ),
         (None, Some(_)) => t("The model list couldn't load.").to_owned(),
         (None, None) => t("Loading the model list.").to_owned(),

@@ -58,16 +58,16 @@ fn name(script: &Value) -> &str {
 
 /// `projectScriptMenuLabel`.
 fn menu_label(script: &Value) -> String {
-    let when = match (
+    let name = name(script);
+    match (
         flag(script, "runOnWorktreeCreate"),
         flag(script, "runOnSettle"),
     ) {
-        (true, true) => " (setup, on settle)",
-        (true, false) => " (setup)",
-        (false, true) => " (on settle)",
-        (false, false) => "",
-    };
-    format!("{}{when}", name(script))
+        (true, true) => tr!("{name} (setup, on settle)", name),
+        (true, false) => tr!("{name} (setup)", name),
+        (false, true) => tr!("{name} (on settle)", name),
+        (false, false) => name.to_owned(),
+    }
 }
 
 /// `resolveProjectScripts`: the project's own list, else the environment's defaults.
@@ -294,7 +294,10 @@ impl ThreadDetails {
             None => (
                 rows::primary("details-run-script", theme)
                     .child(icon("wrench", px(16.), ink))
-                    .child(rows::label(t("Actions")))
+                    .child(rows::label(crate::i18n::meaning(
+                        0xb611_78c8_78fa_19de,
+                        "Actions",
+                    )))
                     .on_hover(
                         cx.listener(|this, hovered: &bool, _, _| this.over_trigger = *hovered),
                     )
@@ -387,7 +390,7 @@ impl ThreadDetails {
                 .when(!scripts.is_empty(), |body| {
                     body.child(menu::separator(theme))
                 })
-                .child(menu::group_label("From t3.json", theme));
+                .child(menu::group_label(t("Import from t3.json"), theme));
             for (index, script) in imports.iter().enumerate() {
                 let script = script.clone();
                 body = body.child(

@@ -1113,10 +1113,16 @@ impl Sidebar {
                     Marker::PinnedLabel if labels => {
                         boundary(t("Pinned"), to == Section::Pinned, theme)
                     }
-                    Marker::ActiveLabel if labels => {
-                        boundary(t("Active"), to == Section::Active, theme)
-                    }
-                    Marker::ActiveHint if height > 0. => hint(t("Active"), false, theme),
+                    Marker::ActiveLabel if labels => boundary(
+                        crate::i18n::meaning(0x3b92_53ca_a570_fffe, "Active"),
+                        to == Section::Active,
+                        theme,
+                    ),
+                    Marker::ActiveHint if height > 0. => hint(
+                        crate::i18n::meaning(0x3b92_53ca_a570_fffe, "Active"),
+                        false,
+                        theme,
+                    ),
                     Marker::SettledHint if height > 0. => {
                         hint(t("Settled"), to == Section::Settled && from != to, theme)
                     }

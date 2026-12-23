@@ -575,8 +575,15 @@ impl TerminalPane {
             vec![
                 Item::new("add-to-chat", t("Add to chat")).disabled(!selected),
                 Item::new("copy", t("Copy")).disabled(!selected),
-                Item::new("paste", t("Paste")).disabled(!self.running()),
-                Item::new("select-all", t("Select all")),
+                Item::new(
+                    "paste",
+                    crate::i18n::meaning(0xe210_444d_674a_40d1, "Paste"),
+                )
+                .disabled(!self.running()),
+                Item::new(
+                    "select-all",
+                    crate::i18n::meaning(0xc84c_b9c7_47bf_311d, "Select all"),
+                ),
                 Item::new("scroll-to-bottom", t("Jump to latest")),
             ],
             position,

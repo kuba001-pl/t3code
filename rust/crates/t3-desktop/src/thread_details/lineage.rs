@@ -343,7 +343,7 @@ impl ThreadDetails {
             let actions = self.lineage_actions(subagents, detach, theme, cx);
             let name = match running {
                 0 => t("Lineage").to_owned(),
-                running => format!("Lineage \u{b7} {running} running"),
+                running => tr!("Lineage · {runningCount} running", runningCount = running),
             };
             block = block.child(heading(name, actions, theme));
             block = block
@@ -425,7 +425,10 @@ impl ThreadDetails {
                 .count();
             let name = match running {
                 0 => t("Side chats").to_owned(),
-                running => format!("Side chats \u{b7} {running} running"),
+                running => tr!(
+                    "Side chats · {runningSideChats} running",
+                    runningSideChats = running
+                ),
             };
             let rows: Vec<AnyElement> = side_chats
                 .iter()

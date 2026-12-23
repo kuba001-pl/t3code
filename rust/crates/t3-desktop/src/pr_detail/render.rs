@@ -559,7 +559,7 @@ impl PrDetail {
                     .child(if primary == Primary::Merged {
                         t("Merged")
                     } else {
-                        t("Closed")
+                        crate::i18n::meaning(0xbcdb_d67c_1aa3_3eca, "Closed")
                     })
                     .into_any_element()
             }
@@ -1463,7 +1463,11 @@ impl PrDetail {
                     .items_center()
                     .gap(px(6.))
                     .when(reviewers.is_empty(), |row| {
-                        row.child(div().text_color(theme.muted_foreground).child(t("None")))
+                        row.child(
+                            div()
+                                .text_color(theme.muted_foreground)
+                                .child(crate::i18n::meaning(0xeba7_9691_ca07_4ef8, "None")),
+                        )
                     })
                     .when(!reviewers.is_empty(), |row| row.child(reviewer_avatars))
                     .child(
@@ -1488,7 +1492,11 @@ impl PrDetail {
                             .items_center()
                             .gap_1()
                             .when(labels.is_empty(), |row| {
-                                row.child(div().text_color(theme.muted_foreground).child(t("None")))
+                                row.child(
+                                    div()
+                                        .text_color(theme.muted_foreground)
+                                        .child(crate::i18n::meaning(0xeba7_9691_ca07_4ef8, "None")),
+                                )
                             })
                             .children(
                                 labels
@@ -1524,7 +1532,7 @@ impl PrDetail {
                         .text_sm()
                         .italic()
                         .text_color(theme.foreground.opacity(0.9))
-                        .child("No description provided.")
+                        .child(t("_No description provided._").trim_matches('_'))
                         .into_any_element()
                 } else {
                     markdown("pr-body", &body, theme)
@@ -1639,7 +1647,7 @@ impl PrDetail {
                     Some(if hidden > 0 {
                         tr!("{hidden} hidden", hidden).into()
                     } else {
-                        t("Filter").into()
+                        crate::i18n::meaning(0x9ba4_36da_b2b1_d109, "Filter").into()
                     }),
                     Kind::GhostMuted,
                     theme,
@@ -2345,7 +2353,7 @@ impl PrDetail {
                 .bg(crate::diff::header::segmented_track(theme))
                 .child(toggle(
                     "pr-composer-comment",
-                    t("Comment"),
+                    crate::i18n::meaning(0x29fb_3b6d_f867_952f, "Comment"),
                     ComposerMode::Comment,
                 ))
                 .child(toggle(
@@ -2512,7 +2520,7 @@ impl PrDetail {
                             if sending {
                                 t("Posting...")
                             } else {
-                                t("Comment")
+                                crate::i18n::meaning(0xe014_8ba1_3fb4_142d, "Comment")
                             }
                             .into(),
                         ),

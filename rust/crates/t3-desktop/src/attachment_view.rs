@@ -172,11 +172,8 @@ pub fn save(item: &Item, cx: &mut App) {
         if !saved {
             cx.update(|cx| {
                 crate::toast::show(
-                    crate::toast::Toast::new(
-                        crate::toast::Kind::Error,
-                        "Could not save attachment",
-                    )
-                    .description(t("Please try again.")),
+                    crate::toast::Toast::new(crate::toast::Kind::Error, t("Could not save file"))
+                        .description(t("Please try again.")),
                     cx,
                 );
             });
@@ -853,7 +850,7 @@ impl FilePreview {
                             .px(px(2.))
                             .text_color(theme.muted_foreground)
                             .child(if draft.is_some() {
-                                t("Draft")
+                                crate::i18n::meaning(0xb253_66e1_da67_a99e, "Draft")
                             } else {
                                 t("Attachment")
                             }),

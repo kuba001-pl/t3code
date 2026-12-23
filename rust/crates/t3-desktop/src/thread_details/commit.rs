@@ -401,7 +401,14 @@ impl Render for CommitDialog {
                     widgets::ghost_button(
                         "commit-edit",
                         None,
-                        Some(if self.editing { t("Done") } else { t("Edit") }.into()),
+                        Some(
+                            if self.editing {
+                                t("Done")
+                            } else {
+                                crate::i18n::meaning(0xb0d6_a54d_a63a_a886, "Edit")
+                            }
+                            .into(),
+                        ),
                         24.,
                         &theme,
                     )
@@ -559,10 +566,16 @@ impl Render for CommitDialog {
                 }),
             )
             .child(
-                dialog::submit_button(true, t("Commit"), none, &self.stops[2], &theme)
-                    .when(!none, |button| {
-                        button.on_click(cx.listener(|this, _, _, cx| this.submit(false, cx)))
-                    }),
+                dialog::submit_button(
+                    true,
+                    crate::i18n::meaning(0xe970_81b5_4486_4b59, "Commit"),
+                    none,
+                    &self.stops[2],
+                    &theme,
+                )
+                .when(!none, |button| {
+                    button.on_click(cx.listener(|this, _, _, cx| this.submit(false, cx)))
+                }),
             );
         let close = cx.entity().downgrade();
         dialog::Frame {

@@ -1,5 +1,5 @@
-//! Months, weekdays, dates and lists in the app's languages, as the browser's ICU writes them
-//! (`Intl.DateTimeFormat`, `Intl.ListFormat`; the table was made with Node's).
+//! Months, weekdays and dates in the app's languages, as the browser's ICU writes them
+//! (`Intl.DateTimeFormat`; the table was made with Node's).
 
 struct Words {
     language: &'static str,
@@ -16,8 +16,6 @@ struct Words {
     medium: &'static str,
     /// Between a medium date and its time.
     before_time: &'static str,
-    /// Between the first items, before the last one, and between two.
-    list: [&'static str; 3],
 }
 
 fn words(language: &str) -> &'static Words {
@@ -113,23 +111,6 @@ pub fn calendar_weekday(day: usize) -> &'static str {
     }
 }
 
-/// "a, b, and c".
-pub fn list<S: AsRef<str>>(items: &[S]) -> String {
-    let [between, last, pair] = here().list;
-    let mut out = String::new();
-    for (index, item) in items.iter().enumerate() {
-        if index > 0 {
-            out.push_str(match items.len() {
-                2 => pair,
-                count if index + 1 == count => last,
-                _ => between,
-            });
-        }
-        out.push_str(item.as_ref());
-    }
-    out
-}
-
 const WORDS: &[Words] = &[
     Words {
         language: "en",
@@ -179,7 +160,6 @@ const WORDS: &[Words] = &[
         month_day: "{m} {d}",
         medium: "{m} {d}, {y}",
         before_time: ", ",
-        list: [", ", ", and ", " and "],
     },
     Words {
         language: "de",
@@ -230,7 +210,6 @@ const WORDS: &[Words] = &[
         month_day: "{d}. {m}",
         medium: "{dd}.{MM}.{y}",
         before_time: ", ",
-        list: [", ", " und ", " und "],
     },
     Words {
         language: "es",
@@ -280,7 +259,6 @@ const WORDS: &[Words] = &[
         month_day: "{d} {m}",
         medium: "{d} {m} {y}",
         before_time: ", ",
-        list: [", ", " y ", " y "],
     },
     Words {
         language: "fr",
@@ -325,7 +303,6 @@ const WORDS: &[Words] = &[
         month_day: "{d} {m}",
         medium: "{d} {m} {y}",
         before_time: ", ",
-        list: [", ", " et ", " et "],
     },
     Words {
         language: "ja",
@@ -353,7 +330,6 @@ const WORDS: &[Words] = &[
         month_day: "{m}月{d}日",
         medium: "{y}/{MM}/{dd}",
         before_time: " ",
-        list: ["、", "、", "、"],
     },
     Words {
         language: "ko",
@@ -381,7 +357,6 @@ const WORDS: &[Words] = &[
         month_day: "{m} {d}일",
         medium: "{y}. {M}. {d}.",
         before_time: " ",
-        list: [", ", " 및 ", " 및 "],
     },
     Words {
         language: "pl",
@@ -431,7 +406,6 @@ const WORDS: &[Words] = &[
         month_day: "{d} {m}",
         medium: "{d} {m} {y}",
         before_time: ", ",
-        list: [", ", " i ", " i "],
     },
     Words {
         language: "pt-BR",
@@ -482,7 +456,6 @@ const WORDS: &[Words] = &[
         month_day: "{d} de {m}",
         medium: "{d} de {m} de {y}",
         before_time: ", ",
-        list: [", ", " e ", " e "],
     },
     Words {
         language: "ru",
@@ -543,7 +516,6 @@ const WORDS: &[Words] = &[
         month_day: "{d} {m}",
         medium: "{d} {m} {y} г.",
         before_time: ", ",
-        list: [", ", " и ", " и "],
     },
     Words {
         language: "sv",
@@ -588,7 +560,6 @@ const WORDS: &[Words] = &[
         month_day: "{d} {m}",
         medium: "{d} {m} {y}",
         before_time: " ",
-        list: [", ", " och ", " och "],
     },
     Words {
         language: "zh",
@@ -616,6 +587,5 @@ const WORDS: &[Words] = &[
         month_day: "{m}月{d}日",
         medium: "{y}年{M}月{d}日",
         before_time: " ",
-        list: ["、", "和", "和"],
     },
 ];

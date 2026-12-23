@@ -346,7 +346,13 @@ impl WelcomeView {
                 cx.emit(WelcomeEvent::OpenSettings("/settings/providers"));
             }))
             .into_any_element(),
-            AgentState::SignIn => self.settings_action(provider, t("Sign in"), false, theme, cx),
+            AgentState::SignIn => self.settings_action(
+                provider,
+                crate::i18n::meaning(0xd2c6_0c72_dce5_6502, "Sign in"),
+                false,
+                theme,
+                cx,
+            ),
             AgentState::Attention => self.settings_action(provider, t("Details"), false, theme, cx),
             _ => self.settings_action(provider, t("Set up"), false, theme, cx),
         }
@@ -714,7 +720,7 @@ impl Render for WelcomeView {
                                         cx.listener(|_, _, _, cx| cx.emit(WelcomeEvent::Done)),
                                     )
                             })
-                            .child(t("Start"))
+                            .child(crate::i18n::meaning(0xac91_67d5_a510_730a, "Start"))
                     }),
             );
 

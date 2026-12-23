@@ -49,7 +49,10 @@ const DIALOG_MAX_HEIGHT: f32 = 420.;
 /// has no icon.
 fn location(session: &Session, server: ServerKey) -> (Option<&'static str>, String) {
     if server == session.primary().key {
-        return (None, t("Local").into());
+        return (
+            None,
+            crate::i18n::meaning(0x2808_4be4_401e_b99b, "Local").into(),
+        );
     }
     let machine = session.machine(server);
     (Some(machine.icon()), machine.saved.label.clone())

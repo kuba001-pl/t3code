@@ -533,7 +533,11 @@ impl AddToMachineDialog {
             .text_color(theme.foreground)
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
-            .child(if whole { t("None") } else { t("All") })
+            .child(if whole {
+                crate::i18n::meaning(0x9af8_c46d_1137_0074, "None")
+            } else {
+                t("All")
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 for (path, size) in &every {
                     if whole {
@@ -625,15 +629,17 @@ impl AddToMachineDialog {
                 .into_any_element()
         };
         let cut = shown.filter(|listing| listing.truncated).map(|listing| {
-            let more = if self.searches {
-                " Search to find the rest."
+            note(if self.searches {
+                tr!(
+                    "Showing the first {count} files. Search to find the rest.",
+                    count = listing.files.len()
+                )
             } else {
-                ""
-            };
-            note(format!(
-                "Showing the first {} files.{more}",
-                listing.files.len()
-            ))
+                tr!(
+                    "Showing the first {count} files.",
+                    count = listing.files.len()
+                )
+            })
         });
         stack()
             .child(head)

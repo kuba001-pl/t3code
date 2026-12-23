@@ -680,7 +680,13 @@ impl UsageView {
                             .text_color(theme.foreground)
                             .child(format!("↻ +{}%", refill.restores)),
                     )
-                    .child(format!("\u{a0}in {}", limits::duration(refill.at - now)))
+                    .child(format!(
+                        "\u{a0}{}",
+                        tr!(
+                            "in {duration}",
+                            duration = limits::duration(refill.at - now)
+                        )
+                    ))
             });
         let id = format!("{}/{}", agent.driver, pool.id);
         let label = (!pool.label.is_empty()).then(|| heading(pool.label.clone()));
@@ -1093,7 +1099,11 @@ impl UsageView {
         let place = if places.is_empty() {
             (account.source.clone()).map(|source| detail(t("Via"), source, theme))
         } else {
-            Some(detail(t("Signed in"), places.join(", "), theme))
+            Some(detail(
+                crate::i18n::meaning(0x2c5a_d323_3c36_87d6, "Signed in"),
+                places.join(", "),
+                theme,
+            ))
         };
         let resets = limit.resets.as_ref().map(|at| {
             let mut text = time::upcoming(at);
@@ -1104,8 +1114,12 @@ impl UsageView {
             detail(t("Resets"), text, theme)
         });
         let pace = limit.time_left(now).map(|left| {
-            let word = if show_used { "used" } else { "left" };
-            let text = format!("{}% {word} by now", displayed(left, show_used));
+            let share = displayed(left, show_used);
+            let text = if show_used {
+                tr!("{elapsed}% used by now", elapsed = share)
+            } else {
+                tr!("{timeLeft}% left by now", timeLeft = share)
+            };
             detail(t("Even pace"), text, theme)
         });
         let restores = refill.map(|refill| {

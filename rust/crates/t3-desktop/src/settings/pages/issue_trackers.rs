@@ -299,7 +299,7 @@ fn details(
     let connected = tracker["connected"] == true;
     let mut rows = credential_rows(view, id, tracker, &tracker["fields"], theme, window, cx);
     let credential = &tracker["credential"];
-    let mut help = vec![Piece::Text("Stored on the server. ".into())];
+    let mut help = vec![Piece::Text(format!("{} ", t("Stored on the server.")))];
     if let Some(url) = credential["helpUrl"].as_str() {
         help.push(Piece::Link(t("Create one"), url.to_owned()));
     }

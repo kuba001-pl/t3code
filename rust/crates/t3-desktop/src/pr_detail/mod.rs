@@ -124,7 +124,7 @@ pub enum Tab {
 impl Tab {
     fn label(self) -> &'static str {
         match self {
-            Tab::Summary => t("Summary"),
+            Tab::Summary => crate::i18n::meaning(0x3cd3_193f_5c54_5013, "Summary"),
             Tab::Guide => t("Guide"),
             Tab::Timeline => t("Timeline"),
             Tab::Code => t("Code"),

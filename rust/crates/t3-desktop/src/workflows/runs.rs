@@ -322,7 +322,11 @@ fn run_phase(node: &Node, now_ms: i64) -> (String, Tone, String) {
     let at = |iso: &str| time::parse_iso_ms(iso).unwrap_or(0);
     let changed = at(&run.updated_at).max(step.map_or(0, |step| at(&step.started_at)));
     if working && now_ms - changed > QUIET_MS {
-        return (format!("{text} · may be stalled"), Tone::Input, since);
+        return (
+            format!("{text} · {}", t("may be stalled")),
+            Tone::Input,
+            since,
+        );
     }
     (text, tone, since)
 }
@@ -1314,9 +1318,9 @@ impl WorkflowsView {
             line.push_str(&tr!("{count} answered in this session. ", count = answered));
         }
         if hidden > 0 {
-            line.push_str(&format!(
-                "{hidden} more {} outside this filter.",
-                if hidden == 1 { "waits" } else { "wait" }
+            line.push_str(&tr!(
+                "{count} more wait outside this filter.",
+                count = hidden
             ));
         }
         div()
@@ -1640,7 +1644,8 @@ impl WorkflowsView {
             )
         };
         if answered > 0 {
-            count.push_str(&format!(" · {answered} answered"));
+            count.push_str(" · ");
+            count.push_str(&tr!("{count} answered", count = answered));
         }
         let skipped = (!self.queue && shown.skipped > 0).then(|| {
             let label = if self.runs.show_skipped {
@@ -2360,9 +2365,13 @@ impl WorkflowsView {
     }
 
     pub(super) fn stop_run(&mut self, run_id: &str, title: &str, cx: &mut Context<Self>) {
+        let (title, description) = crate::i18n::question(&tr!(
+            "Cancel {title}? Its agents stop and the run cannot be resumed.",
+            title
+        ));
         cx.emit(WorkflowsEvent::Confirm {
-            title: format!("Cancel {title}?").into(),
-            description: "Its agents stop and the run cannot be resumed.".into(),
+            title: title.into(),
+            description: description.into(),
             action: super::Pending::Cancel(run_id.to_owned()),
         });
     }

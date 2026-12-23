@@ -574,7 +574,6 @@ impl Palette {
         let found = &finder.found;
         let searching = !self.query(cx).trim().is_empty();
         let muted = theme.muted_foreground;
-        let plural = |count: usize| if count == 1 { "" } else { "s" };
         let status = (searching && self.has_target()).then(|| {
             let (text, color) = if finder.pending {
                 ("Searching\u{2026}".to_owned(), muted)
@@ -584,12 +583,23 @@ impl Palette {
                 (t("Invalid regular expression").into(), theme.destructive)
             } else {
                 let (lines, files) = (found.lines.len(), found.files.len());
-                let lines = if found.truncated {
-                    tr!("{results}+ results", results = lines)
+                let text = if found.truncated {
+                    tr!(
+                        "{results}+ results in {files} files",
+                        results = lines,
+                        files,
+                        fileCount = files
+                    )
                 } else {
-                    crate::i18n::counted(lines, "{n} result", "{n} results")
+                    tr!(
+                        "{results} results in {files} files",
+                        results = lines,
+                        resultCount = lines,
+                        files,
+                        fileCount = files
+                    )
                 };
-                (format!("{lines} in {files} file{}", plural(files)), muted)
+                (text, muted)
             };
             div()
                 .flex()

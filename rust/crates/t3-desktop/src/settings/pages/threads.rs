@@ -777,8 +777,13 @@ impl SettingsView {
         let open = self.open_menu.as_ref() == Some(&menu_id);
         let label = match current {
             Some(at) => entries[at].1.clone(),
-            None if shown.is_null() => t("None").to_owned(),
-            None => shown["model"].as_str().unwrap_or(t("None")).to_owned(),
+            None if shown.is_null() => {
+                crate::i18n::meaning(0x3677_31ba_52fe_87d8, "None").to_owned()
+            }
+            None => shown["model"]
+                .as_str()
+                .unwrap_or(crate::i18n::meaning(0x3677_31ba_52fe_87d8, "None"))
+                .to_owned(),
         };
         let lead = current.map(|at| {
             let (value, _, _) = &entries[at];
@@ -812,7 +817,11 @@ impl SettingsView {
         if open {
             let mut options: Vec<(Value, String, Option<AnyElement>)> = Vec::new();
             if none {
-                options.push((Value::Null, t("None").into(), None));
+                options.push((
+                    Value::Null,
+                    crate::i18n::meaning(0x3677_31ba_52fe_87d8, "None").into(),
+                    None,
+                ));
             }
             for (value, label, mark) in entries {
                 options.push((value, label, Some(mark)));

@@ -2156,9 +2156,12 @@ impl PullRequestsView {
                 unavailable: unavailable.clone(),
             }
         });
-        std::iter::once(menu::PickRow::all(t("All"), "plug-2"))
-            .chain(choices)
-            .collect()
+        std::iter::once(menu::PickRow::all(
+            crate::i18n::meaning(0x904b_a7dd_648e_09c0, "All"),
+            "plug-2",
+        ))
+        .chain(choices)
+        .collect()
     }
 
     fn host_label(&self) -> SharedString {
@@ -2167,7 +2170,7 @@ impl PullRequestsView {
         match (picked, &self.host) {
             (Some(choice), _) => choice.label,
             (None, Some(host)) => host.clone().into(),
-            (None, None) => t("All").into(),
+            (None, None) => crate::i18n::meaning(0x904b_a7dd_648e_09c0, "All").into(),
         }
     }
 

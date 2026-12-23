@@ -236,9 +236,14 @@ pub fn render(
         );
     } else if step < 2 {
         buttons.push(
-            wizard::primary_button("add-provider-next", t("Next"), false, theme)
-                .on_click(cx.listener(move |this, _, _, cx| navigate(this, step + 1, cx)))
-                .into_any_element(),
+            wizard::primary_button(
+                "add-provider-next",
+                crate::i18n::meaning(0x77b5_f98f_1f9a_4ca7, "Next"),
+                false,
+                theme,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| navigate(this, step + 1, cx)))
+            .into_any_element(),
         );
     } else {
         buttons.push(

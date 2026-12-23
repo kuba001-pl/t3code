@@ -1437,9 +1437,9 @@ impl DevicePanel {
                     device.version,
                     if device.physical { "· Physical " } else { "" },
                     if device.booted {
-                        t("Running")
+                        crate::i18n::meaning(0xa61d_c7b7_3109_0016, "Running")
                     } else {
-                        t("Stopped")
+                        crate::i18n::meaning(0xdea7_9f0b_74ad_af77, "Stopped")
                     }
                 );
                 let open_id = device.id.clone();
@@ -1512,7 +1512,11 @@ impl DevicePanel {
                     .child(
                         button(
                             SharedString::from(format!("open-{}", device.id)),
-                            if device.booted { t("Open") } else { t("Start") },
+                            if device.booted {
+                                crate::i18n::meaning(0x115c_69de_3202_f664, "Open")
+                            } else {
+                                t("Start")
+                            },
                             ButtonKind::Outline,
                             theme,
                         )

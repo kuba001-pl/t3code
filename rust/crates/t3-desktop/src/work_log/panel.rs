@@ -109,9 +109,10 @@ impl Panel {
 fn status(fetched: Option<&Fetched>) -> Option<Part> {
     Some(match fetched? {
         Fetched::Loading => Part::Status(t("Loading output…")),
-        Fetched::Gone => {
-            Part::Failed("Couldn't load output: Output is no longer available.".into())
-        }
+        Fetched::Gone => Part::Failed(tr!(
+            "Couldn't load output: {}",
+            _ = t("Output is no longer available.")
+        )),
         Fetched::Failed(error) => Part::Failed(tr!("Couldn't load output: {}", _ = error)),
         Fetched::Item(_) | Fetched::Output(_) => return None,
     })

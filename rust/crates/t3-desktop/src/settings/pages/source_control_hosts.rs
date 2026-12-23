@@ -769,14 +769,16 @@ fn accounts(
             );
         }
         block = block.children(group.broken.iter().map(|(account, error)| {
-            let reason = error
-                .clone()
-                .unwrap_or_else(|| tr!("{tool} reports this login as invalid.", tool = host.cli));
-            prose().text_color(widgets::fade(muted, 0.7)).child(tr!(
-                "{} can't be used: {}",
-                _ = shown(account),
-                _ = reason
-            ))
+            prose()
+                .text_color(widgets::fade(muted, 0.7))
+                .child(match error {
+                    Some(reason) => tr!("{} can't be used: {}", _ = shown(account), _ = reason),
+                    None => tr!(
+                        "{} can't be used: {} reports this login as invalid.",
+                        _ = shown(account),
+                        _ = host.cli
+                    ),
+                })
         }));
         block = block.children(group.variable.as_ref().map(|variable| {
             prose().text_color(theme.warning).child(tr!("{} is set on the server, so it overrides the account chosen here until it is unset.", _ = variable))

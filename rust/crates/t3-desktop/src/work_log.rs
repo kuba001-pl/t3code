@@ -335,13 +335,6 @@ fn t3_label(tool: &Tool, item: &TurnItem, phase: Phase) -> String {
     } else {
         phase
     };
-    let verb = match phase {
-        Phase::Completed => tool.completed.to_owned(),
-        Phase::Failed => format!("Failed to {}", tool.action.to_lowercase()),
-        Phase::Declined => format!("Declined to {}", tool.action.to_lowercase()),
-        Phase::Stopped => tr!("Stopped {program}", program = tool.running.to_lowercase()),
-        Phase::Running | Phase::Idle => tool.running.to_owned(),
-    };
     let number = matches!(
         tool.summary,
         "link-pr" | "unlink-pr" | "watch-pr" | "unwatch-pr"
@@ -349,14 +342,45 @@ fn t3_label(tool: &Tool, item: &TurnItem, phase: Phase) -> String {
     .then(|| dynamic(item))
     .flatten()
     .and_then(|(_, input)| change_request(input));
+    t3_sentence(tool, phase, number)
+}
+
+/// One message per tool with a branch per state (`t3ToolSentences.ts`); the web words the tools
+/// that have none in English.
+fn t3_sentence(tool: &Tool, phase: Phase, number: Option<(&str, u64)>) -> String {
+    let status = match phase {
+        Phase::Completed => "completed",
+        Phase::Failed => "failed",
+        Phase::Declined => "declined",
+        Phase::Stopped => "stopped",
+        Phase::Running | Phase::Idle => "inProgress",
+    };
+    let mut values = vec![("status", status.to_owned())];
+    let mut english = format!("{} {}", tool.running, tool.detail);
+    if let Some((change_request, number)) = number {
+        english = format!("{} {{changeRequest}} #{{number}}", tool.running);
+        values.push(("changeRequest", change_request.to_owned()));
+        values.push(("number", number.to_string()));
+    }
+    crate::i18n::chosen(&english, &values).unwrap_or_else(|| t3_english(tool, phase, number))
+}
+
+fn t3_english(tool: &Tool, phase: Phase, number: Option<(&str, u64)>) -> String {
+    let verb = match phase {
+        Phase::Completed => tool.completed.to_owned(),
+        Phase::Failed => format!("Failed to {}", tool.action.to_lowercase()),
+        Phase::Declined => format!("Declined to {}", tool.action.to_lowercase()),
+        Phase::Stopped => format!("Stopped {}", tool.running.to_lowercase()),
+        Phase::Running | Phase::Idle => tool.running.to_owned(),
+    };
     match number {
-        Some(number) => format!("{verb} {number}"),
+        Some((change_request, number)) => format!("{verb} {change_request} #{number}"),
         None => format!("{verb} {}", tool.detail),
     }
 }
 
 /// "PR #12" or "MR #12" from a call's `url` or `number`.
-fn change_request(input: &Value) -> Option<String> {
+fn change_request(input: &Value) -> Option<(&'static str, u64)> {
     let url = input.get("url").and_then(Value::as_str);
     let of = |url: &str, part: &str| -> Option<u64> {
         let (_, rest) = url.split_once(part)?;
@@ -366,12 +390,12 @@ fn change_request(input: &Value) -> Option<String> {
         rest[..end].parse().ok()
     };
     if let Some(number) = url.and_then(|url| of(url, "/merge_requests/")) {
-        return Some(format!("MR #{number}"));
+        return Some(("MR", number));
     }
     url.and_then(|url| of(url, "/pull/"))
         .or_else(|| input.get("number").and_then(Value::as_u64))
         .filter(|number| *number > 0)
-        .map(|number| format!("PR #{number}"))
+        .map(|number| ("PR", number))
 }
 
 /// `toolNameToken` of a plain tool name, for `classifyToolActivity`.
@@ -392,8 +416,7 @@ pub fn action(item: &TurnItem) -> Action {
         "command_execution" => Action::Command,
         "file_change" => Action::Edit,
         "file_search" => {
-            let glob =
-                text(item, "pattern").map(|pattern| tr!("Searched files {glob}", glob = pattern));
+            let glob = text(item, "pattern").map(|pattern| format!("Searched files {pattern}"));
             match (title(item), glob) {
                 (Some(title), Some(glob))
                     if title == glob || title.starts_with(&format!("{glob} in ")) =>
@@ -660,9 +683,17 @@ fn error_label(item: &TurnItem) -> String {
     };
     match (item.base.status, limit) {
         (ItemStatus::Running, _) => tr!("Retrying provider ({progress})", progress),
-        (ItemStatus::Completed, _) => format!("Provider recovered ({progress} retries)"),
-        (ItemStatus::Failed, true) => format!("Usage limit reached after {progress} retries"),
-        (ItemStatus::Failed, false) => format!("Provider error after {progress} retries"),
+        (ItemStatus::Completed, _) => {
+            tr!("Provider recovered ({progress} retries)", attempt, progress)
+        }
+        (ItemStatus::Failed, true) => tr!(
+            "Usage limit reached after {progress} retries",
+            attempt,
+            progress
+        ),
+        (ItemStatus::Failed, false) => {
+            tr!("Provider error after {progress} retries", attempt, progress)
+        }
         _ => tr!("Provider retry stopped ({progress})", progress),
     }
 }
@@ -696,7 +727,7 @@ fn heading(text: &str) -> String {
                 .then(|| trimmed[..at].trim_end())
         })
         .unwrap_or(trimmed);
-    let mut chars = bare.chars();
+    let mut chars = crate::i18n::known(bare).unwrap_or(bare).chars();
     chars
         .next()
         .map(|first| first.to_uppercase().chain(chars).collect())
@@ -704,15 +735,24 @@ fn heading(text: &str) -> String {
 }
 
 /// `genericCommandStatusLabel` and the live row's "Running {program}".
-fn command_status(phase: Phase, what: &str) -> String {
-    let verb = match phase {
-        Phase::Running => t("Running"),
-        Phase::Failed => t("Failed"),
-        Phase::Declined => t("Declined"),
-        Phase::Stopped => t("Stopped"),
-        Phase::Completed | Phase::Idle => t("Ran"),
+fn command_status(phase: Phase, program: Option<&str>) -> String {
+    let Some(program) = program else {
+        return match phase {
+            Phase::Running => t("Running command"),
+            Phase::Failed => t("Failed command"),
+            Phase::Declined => t("Declined command"),
+            Phase::Stopped => t("Stopped command"),
+            Phase::Completed | Phase::Idle => t("Ran command"),
+        }
+        .to_owned();
     };
-    format!("{verb} {what}")
+    match phase {
+        Phase::Running => tr!("Running {program}", program),
+        Phase::Failed => tr!("Failed {program}", program),
+        Phase::Declined => tr!("Declined {program}", program),
+        Phase::Stopped => tr!("Stopped {program}", program),
+        Phase::Completed | Phase::Idle => tr!("Ran {program}", program),
+    }
 }
 
 /// `workEntryDisplayLabel`: what an entry says inside an opened group, and alone unless
@@ -739,7 +779,7 @@ pub fn label(item: &TurnItem, root: &str) -> String {
                     {
                         title
                     }
-                    _ => command_status(phase(item), "command"),
+                    _ => command_status(phase(item), None),
                 }
             } else {
                 command::display(input)
@@ -856,7 +896,7 @@ pub fn live_label(item: &TurnItem, root: &str, active: bool) -> String {
         }
         TurnItemBody::CommandExecution { input, .. } => {
             let program = command::program(input);
-            command_status(phase, program.as_deref().unwrap_or("command"))
+            command_status(phase, program.as_deref())
         }
         _ => label(item, root),
     }
@@ -1079,8 +1119,7 @@ pub fn summarize(items: &[&TurnItem]) -> String {
         let count = names.len();
         let names = join(&names);
         clauses.push(if sources.iter().all(|(.., integration)| *integration) {
-            let s = if count == 1 { "" } else { "s" };
-            format!("Used {names} integration{s}")
+            tr!("Used {names} integrations", count, names)
         } else {
             tr!("Used {names}", names)
         });
@@ -1100,12 +1139,34 @@ pub fn summarize(items: &[&TurnItem]) -> String {
         ));
     }
     for clause in clauses.iter_mut().skip(1) {
+        // German writes nouns with a capital inside a sentence too.
+        if crate::i18n::language() == "de" && !starts_without_noun(clause) {
+            continue;
+        }
         let mut chars = clause.chars();
         if let Some(first) = chars.next() {
             *clause = first.to_lowercase().chain(chars).collect();
         }
     }
     join(&clauses)
+}
+
+/// `lowercaseGermanLead`: the first words of German clauses that are no nouns.
+fn starts_without_noun(clause: &str) -> bool {
+    const LEADS: &[&str] = &[
+        "An",
+        "Auf",
+        "Nach",
+        "Beobachtet",
+        "Eingereihte",
+        "Geplante",
+        "Offene",
+        "Verknüpft",
+        "Verknüpfte",
+        "Versucht",
+        "Set",
+    ];
+    LEADS.contains(&clause.split_whitespace().next().unwrap_or_default())
 }
 
 fn join(items: &[String]) -> String {
@@ -1278,6 +1339,25 @@ mod tests {
         assert_eq!(summarize(&[&thought, &thought]), "Thought (×2)");
         assert_eq!(summary_icon(&[&ls, &thought]), "terminal");
         assert_eq!(summary_icon(&[&ls, &read]), "hammer");
+    }
+
+    /// The translated messages are found by one state's English, so the others must agree too.
+    #[test]
+    fn each_tool_finds_its_own_sentence() {
+        for tool in tables::TOOLS {
+            for phase in [
+                Phase::Running,
+                Phase::Completed,
+                Phase::Failed,
+                Phase::Declined,
+                Phase::Stopped,
+            ] {
+                assert_eq!(
+                    t3_sentence(tool, phase, None),
+                    t3_english(tool, phase, None)
+                );
+            }
+        }
     }
 
     #[test]

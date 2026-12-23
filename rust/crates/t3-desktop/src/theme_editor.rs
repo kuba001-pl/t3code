@@ -430,18 +430,26 @@ impl ThemeEditor {
 
     /// Why an appearance cannot be edited (`appearanceLockReason`).
     fn lock_reason(&self, appearance: Appearance, target: Option<&Value>) -> Option<String> {
-        let side = palette::mode_key(appearance);
         if let Some(editing) = &self.editing {
             return (!palette::modes(editing).contains(&appearance)).then(|| {
-                format!(
-                    "“{}” has no {side} palette. Create a theme with the same name to add one.",
-                    label_of(editing)
-                )
+                let label = label_of(editing);
+                if appearance == Appearance::Dark {
+                    tr!("“{label}” has no dark palette. Create a theme with the same name to add one.", label)
+                } else {
+                    tr!("“{label}” has no light palette. Create a theme with the same name to add one.", label)
+                }
             });
         }
         target
             .filter(|target| palette::modes(target).contains(&appearance))
-            .map(|target| format!("“{}” already has a {side} palette.", label_of(target)))
+            .map(|target| {
+                let label = label_of(target);
+                if appearance == Appearance::Dark {
+                    tr!("“{label}” already has a dark palette.", label)
+                } else {
+                    tr!("“{label}” already has a light palette.", label)
+                }
+            })
     }
 
     /// `applyThemeColorPreview`: the app wears the draft while the editor is open.
@@ -583,11 +591,18 @@ impl ThemeEditor {
             let taken = palette::modes(target);
             if let Some(mode) = edited.iter().find(|mode| taken.contains(mode)) {
                 return Err(if self.editing.is_some() {
-                    format!(
-                        "“{}” already has a {} palette. Pick another name.",
-                        label_of(target),
-                        palette::mode_key(*mode)
-                    )
+                    let label = label_of(target);
+                    if *mode == Appearance::Dark {
+                        tr!(
+                            "“{label}” already has a dark palette. Pick another name.",
+                            label
+                        )
+                    } else {
+                        tr!(
+                            "“{label}” already has a light palette. Pick another name.",
+                            label
+                        )
+                    }
                 } else {
                     tr!(
                         "“{label}” already has light and dark palettes. Pick another name.",
@@ -1561,13 +1576,20 @@ impl ThemeEditor {
 
     fn footer(&self, target: Option<&Value>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let named = !self.typed_name(cx).trim().is_empty();
-        let side = palette::mode_key(self.appearance);
         let (glyph, label) = match (&self.editing, target) {
             (Some(_), Some(target)) => {
                 (None, tr!("Merge into “{label}”", label = label_of(target)))
             }
             (Some(_), None) => (None, t("Save changes").to_owned()),
-            (None, Some(_)) => (Some("plus"), format!("Add {side} palette")),
+            (None, Some(_)) => (
+                Some("plus"),
+                if self.appearance == Appearance::Dark {
+                    t("Add dark palette")
+                } else {
+                    t("Add light palette")
+                }
+                .to_owned(),
+            ),
             (None, None) => (Some("paintbrush"), t("Create theme").to_owned()),
         };
         div()

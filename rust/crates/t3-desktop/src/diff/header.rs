@@ -777,7 +777,7 @@ fn base_picker(
                 .cursor_pointer()
                 .when(selected.is_none(), |row| row.bg(theme.accent))
                 .hover(move |style| style.bg(hover))
-                .child(t("Automatic"))
+                .child(crate::i18n::meaning(0x7dab_178e_a684_3399, "Automatic"))
                 .on_click(cx.listener(|this, _, _, cx| this.select_base(None, cx)))
                 .into_any_element(),
         );
@@ -956,7 +956,7 @@ pub fn render(
         .source()
         .and_then(|source| source.base_ref.clone())
         .or_else(|| selected_base.clone())
-        .unwrap_or_else(|| t("Automatic").into())
+        .unwrap_or_else(|| crate::i18n::meaning(0x7dab_178e_a684_3399, "Automatic").into())
         .into();
     let menu = panel.menu;
     if panel.focus_menu && matches!(menu, Some(Menu::Scope | Menu::Turns | Menu::Commits)) {

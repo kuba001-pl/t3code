@@ -1271,7 +1271,8 @@ impl Session {
         // Same action in a row groups ("Settled 2,"); another action starts over.
         let mut actions = match self.undo.take() {
             Some(notice)
-                if notice.actions.first().map(UndoAction::label) == Some(action.label()) =>
+                if notice.actions.first().map(std::mem::discriminant)
+                    == Some(std::mem::discriminant(&action)) =>
             {
                 notice.actions
             }
@@ -2990,18 +2991,6 @@ pub enum UndoAction {
     },
 }
 
-impl UndoAction {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Settled { .. } => t("Settled"),
-            Self::Snoozed { .. } => t("Snoozed"),
-            Self::Archived { .. } => t("Archived"),
-            Self::Unpinned { .. } => "Unpinned",
-            Self::Discarded { .. } => "Discarded",
-        }
-    }
-}
-
 pub struct UndoNotice {
     pub actions: Vec<UndoAction>,
     _expiry: Task<()>,
@@ -3010,10 +2999,14 @@ pub struct UndoNotice {
 impl UndoNotice {
     /// `SHORT_SUMMARY`: "Settled," or "Settled 2,".
     pub fn summary(&self) -> String {
-        let label = self.actions.first().map_or("", UndoAction::label);
-        match self.actions.len() {
-            1 => format!("{label},"),
-            count => format!("{label} {count},"),
+        let count = self.actions.len();
+        match self.actions.first() {
+            Some(UndoAction::Settled { .. }) => tr!("Settled {count},", count),
+            Some(UndoAction::Snoozed { .. }) => tr!("Snoozed {count},", count),
+            Some(UndoAction::Archived { .. }) => tr!("Archived {count},", count),
+            Some(UndoAction::Unpinned { .. }) => tr!("Unpinned {count},", count),
+            Some(UndoAction::Discarded { .. }) => tr!("Discarded {count},", count),
+            None => String::new(),
         }
     }
 }

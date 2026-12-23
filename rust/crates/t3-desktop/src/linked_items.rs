@@ -487,7 +487,8 @@ impl LinkedItems {
             && (watching || self.shell(cx).is_some_and(can_start_watch));
         let mut items = vec![
             Item::new("copy", t("Copy link")).icon("link"),
-            Item::new("open", t("Open")).icon("arrow-up-right"),
+            Item::new("open", crate::i18n::meaning(0x115c_69de_3202_f664, "Open"))
+                .icon("arrow-up-right"),
         ];
         if watchable {
             items.push(if watching {
@@ -958,7 +959,7 @@ impl LinkedItems {
                 widgets::ghost_button(
                     "link-pull-request",
                     Some("plus"),
-                    Some(t("Link pull request").into()),
+                    Some(crate::i18n::meaning(0x7d16_0729_d1af_cd58, "Link pull request").into()),
                     24.,
                     theme,
                 )
@@ -1106,7 +1107,7 @@ impl Render for LinkedItems {
                     widgets::outline_button(
                         "link-pull-request",
                         Some("plus"),
-                        t("Link pull request"),
+                        crate::i18n::meaning(0x7d16_0729_d1af_cd58, "Link pull request"),
                         false,
                         &theme,
                     )
@@ -1174,9 +1175,11 @@ fn resolve(
     Some(
         match url.and_then(|url| Some((PrRef::from_url(project, &url)?, url))) {
             Some(found) => Ok(found),
-            None => {
-                Err("Paste a full URL; this project's host has no known pull request URL.".into())
-            }
+            None => Err(tr!(
+                "Paste a full URL; this project's host has no known {changeRequest} URL.",
+                changeRequest = t("pull request")
+            )
+            .into()),
         },
     )
 }
@@ -1349,7 +1352,7 @@ impl Render for LinkDialog {
                     if self.pending {
                         t("Linking...")
                     } else {
-                        t("Link")
+                        crate::i18n::meaning(0x3e42_814d_5a07_cf27, "Link")
                     },
                     blocked,
                     link,
@@ -1363,7 +1366,7 @@ impl Render for LinkDialog {
         dialog::Frame {
             id: "link-pull-request-dialog",
             width: 576.,
-            title: t("Link pull request").into(),
+            title: crate::i18n::meaning(0x7d16_0729_d1af_cd58, "Link pull request").into(),
             description: Some(
                 t("Attach a pull request to this thread by its URL, or by its number for this thread's repository.")
                     .into(),

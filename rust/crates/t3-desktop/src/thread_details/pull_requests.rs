@@ -98,14 +98,16 @@ fn checks_count(checks: &[Value]) -> Option<String> {
         let status = |check: &&Value| states.contains(&text(check, "status"));
         checks.iter().filter(status).count()
     };
-    [
-        (count(&["failure", "cancelled"]), "failed"),
-        (count(&["action-required"]), "awaiting action"),
-        (count(&["pending"]), "running"),
-    ]
-    .into_iter()
-    .find(|(count, _)| *count > 0)
-    .map(|(count, what)| format!("{count} {what}"))
+    let failed = count(&["failure", "cancelled"]);
+    let waiting = count(&["action-required"]);
+    let running = count(&["pending"]);
+    if failed > 0 {
+        Some(tr!("{count} failed", count = failed))
+    } else if waiting > 0 {
+        Some(tr!("{count} awaiting action", count = waiting))
+    } else {
+        (running > 0).then(|| tr!("{count} running", count = running))
+    }
 }
 
 /// `boundedField`: one line of the host's text, kept short.
@@ -146,7 +148,7 @@ fn resolve_prompt(detail: &Value, here: bool) -> String {
 
 /// `buildFixFindingsHandoff` for the failing checks.
 fn fix_prompt(detail: &Value, here: bool) -> String {
-    let Terms { short, long } = Terms::of(host_of_url(text(detail, "url")));
+    let Terms { short, long, .. } = Terms::of(host_of_url(text(detail, "url")));
     let checkout = if here {
         "Work on its branch, switching to it or checking it out first if this workspace is not on it"
     } else {
@@ -844,8 +846,15 @@ impl ThreadDetails {
                 },
             ),
             Action::Ready => (
-                if acting { t("Marking...") } else { t("Ready") },
-                format!("Mark this {} as ready for review", terms.long),
+                if acting {
+                    t("Marking...")
+                } else {
+                    crate::i18n::meaning(0xf483_7d40_caf9_1ef1, "Ready")
+                },
+                tr!(
+                    "Mark this pull request as ready for review",
+                    term = terms.term
+                ),
             ),
             Action::Fix => (
                 t("Fix"),
@@ -857,10 +866,10 @@ impl ThreadDetails {
             ),
             Action::Merge => (
                 if acting { t("Merging...") } else { t("Merge") },
-                format!(
-                    "Merge this {} ({})",
-                    terms.long,
-                    method.as_deref().unwrap_or("merge")
+                tr!(
+                    "Merge this pull request (merge)",
+                    term = terms.term,
+                    method = method.as_deref().unwrap_or("merge")
                 ),
             ),
         };
@@ -1009,16 +1018,19 @@ impl ThreadDetails {
             return;
         };
         let project = project.to_owned();
-        let long = Terms::of(host_of_url(&url)).long;
+        let term = Terms::of(host_of_url(&url)).term;
         let cwd = detail["workspaceRoot"].as_str().map(str::to_owned);
         let cwd = cwd.or_else(|| self.session.read(cx).project_root(&project));
         self.pulls.handoff = Some((key, action));
         cx.notify();
         let toast = format!("handoff-{url}");
         crate::toast::show(
-            Toast::new(Kind::Info, format!("Preparing the {long} checkout..."))
-                .id(toast.clone())
-                .timeout(Duration::from_secs(3600)),
+            Toast::new(
+                Kind::Info,
+                tr!("Preparing the pull request checkout...", term),
+            )
+            .id(toast.clone())
+            .timeout(Duration::from_secs(3600)),
             cx,
         );
         let (draft, thread) = self.session.update(cx, |session, cx| {
@@ -1062,13 +1074,14 @@ impl ThreadDetails {
                             ))
                         } else {
                             let title = t("Checked out, but not confirmed on the latest commit");
-                            Toast::new(Kind::Warning, title).description(format!(
-                            "This checkout could not be confirmed at the {long}'s latest commit, so its code may differ. Local commits or uncommitted work keep a checkout where it is."
+                            Toast::new(Kind::Warning, title).description(tr!(
+                            "This checkout could not be confirmed at the pull request's latest commit, so its code may differ. Local commits or uncommitted work keep a checkout where it is.",
+                            term
                         ))
                         }
                     }
                     Err(error) => {
-                        let title = format!("Could not prepare the {long} checkout");
+                        let title = tr!("Could not prepare the pull request checkout", term);
                         Toast::new(Kind::Error, title).description(error)
                     }
                 };
@@ -1246,8 +1259,8 @@ impl gpui_kit::Render for PrTip {
         let label = match state {
             "draft" => t("Draft"),
             "merged" => t("Merged"),
-            "closed" => t("Closed"),
-            _ => t("Open"),
+            "closed" => crate::i18n::meaning(0xbcdb_d67c_1aa3_3eca, "Closed"),
+            _ => crate::i18n::meaning(0xc25a_f012_d8b6_0677, "Open"),
         };
         let line = |glyph: &'static str, tone, content: AnyElement| {
             div()

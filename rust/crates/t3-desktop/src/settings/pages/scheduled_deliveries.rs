@@ -104,7 +104,7 @@ fn outcome_label(delivery: &Value) -> String {
         "accepted" if pending => t("Opened window").into(),
         "accepted" => t("Ran").into(),
         "dispatch_failed" => t("Run failed").into(),
-        "duplicate" => t("Duplicate").into(),
+        "duplicate" => crate::i18n::meaning(0xa24c_fa94_1c85_17d5, "Duplicate").into(),
         "coalesced" => t("Coalesced").into(),
         "filtered" => t("Filtered").into(),
         "rejected_signature" => t("Bad signature").into(),

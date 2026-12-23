@@ -636,7 +636,7 @@ fn task_row(
     let state = if let Some(policy) = task["blockedByPolicy"].as_str() {
         policy.to_owned()
     } else if !enabled {
-        t("Paused").into()
+        crate::i18n::meaning(0x93ef_e2d3_1392_f93f, "Paused").into()
     } else if webhook {
         t("Listening").into()
     } else if let Some(next) = task["nextRunAt"].as_str() {
@@ -650,7 +650,7 @@ fn task_row(
     let tint = if theme.is_dark() { 0.16 } else { 0.08 };
     let status_badge = match last {
         "failed" => Some((
-            t("Failed"),
+            crate::i18n::meaning(0x3151_fa57_7f0a_6433, "Failed"),
             theme.error_foreground,
             theme.destructive.opacity(tint),
         )),
@@ -659,7 +659,11 @@ fn task_row(
             theme.success_foreground,
             success.opacity(tint),
         )),
-        "running" => Some((t("Running"), theme.info_foreground, info.opacity(tint))),
+        "running" => Some((
+            crate::i18n::meaning(0xfc52_382a_95ac_165d, "Running"),
+            theme.info_foreground,
+            info.opacity(tint),
+        )),
         _ => None,
     };
     let status = div()
@@ -703,13 +707,20 @@ fn task_row(
                     .id(SharedString::from(format!("scheduled-popup-{id}")))
                     .min_w(px(160.))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
-                    .child(item("edit", "pencil", t("Edit")).on_click(cx.listener({
-                        let task = task.clone();
-                        move |this, _, _, cx| {
-                            this.open_menu = None;
-                            super::scheduled_editor::open(this, Some(task.clone()), None, cx);
-                        }
-                    })))
+                    .child(
+                        item(
+                            "edit",
+                            "pencil",
+                            crate::i18n::meaning(0xb0d6_a54d_a63a_a886, "Edit"),
+                        )
+                        .on_click(cx.listener({
+                            let task = task.clone();
+                            move |this, _, _, cx| {
+                                this.open_menu = None;
+                                super::scheduled_editor::open(this, Some(task.clone()), None, cx);
+                            }
+                        })),
+                    )
                     .when(!webhook, |menu| {
                         menu.child(item("run", "play", t("Run now")).on_click(cx.listener(
                             move |this, _, _, cx| {

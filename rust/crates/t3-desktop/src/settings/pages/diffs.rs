@@ -72,7 +72,7 @@ pub fn render(
             "diff-layout",
             t("Show diffs stacked or side by side. The toggle in the diff toolbar changes this too."),
             "diffLayout",
-            choices(&[("stacked", t("Stacked")), ("split", t("Split"))]),
+            choices(&[("stacked", crate::i18n::meaning(0xb20f_155f_055c_7bce, "Stacked")), ("split", t("Split"))]),
             160.,
             theme,
             cx,

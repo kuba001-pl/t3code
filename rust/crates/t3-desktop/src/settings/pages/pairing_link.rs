@@ -323,7 +323,11 @@ pub fn render(
                         .flex()
                         .gap_1()
                         .child(preset("pairing-read-only", t("Read only"), &READ_ONLY))
-                        .child(preset("pairing-standard", t("Standard"), &STANDARD)),
+                        .child(preset(
+                            "pairing-standard",
+                            crate::i18n::meaning(0x3961_6a09_efe9_7827, "Standard"),
+                            &STANDARD,
+                        )),
                 ),
         )
         .child(
