@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 use crate::auth::{
     self, ConsumeFailure, CredentialFailure, Session, SessionMethod, client_metadata, trace_id,
 };
-use crate::orchestration::shell_trim;
+use crate::orchestration::shell_wire::{self, Compact};
+use crate::orchestration::{shell_stream, shell_trim};
 use crate::{SharedState, time};
 
 pub fn router(state: SharedState) -> Router {
@@ -1165,6 +1166,18 @@ pub(crate) async fn orchestration_reader(
     Ok(())
 }
 
+/// `Number(text)`, when it is a cursor.
+fn safe_integer(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let number: f64 = if text.is_empty() {
+        0.0
+    } else {
+        text.parse().ok()?
+    };
+    (number.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&number))
+        .then_some(number as i64)
+}
+
 async fn orchestration_shell(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -1173,12 +1186,27 @@ async fn orchestration_shell(
     if let Err(refusal) = orchestration_reader(&state, &headers).await {
         return refusal;
     }
-    // `resumeFrom` is ignored: the answer is always a full snapshot, never `{resumable: true}`.
     let asked = |key: &str| query.get(key).is_some_and(|value| value == "1");
     let trims = shell_trim::Trims {
         idle_subagents: asked("omitIdleSubagents"),
         older_settled: asked("omitOlderSettled"),
     };
+    let compact = Compact {
+        shell: asked("compactShell"),
+        ids: asked("compactIds"),
+    };
+    // A client that holds rows names their cursor; a small answer tells it to keep them.
+    if let Some(after) = query.get("resumeFrom").and_then(|text| safe_integer(text)) {
+        let engine = state.orchestrator.engine.clone();
+        match state
+            .read(move |connection| shell_stream::is_resumable(connection, &engine, after))
+            .await
+        {
+            Ok(true) => return json_response(StatusCode::OK, json!({"resumable": true})),
+            Ok(false) => {}
+            Err(error) => return internal_error("shell_snapshot_failed", error),
+        }
+    }
     match state
         .read(move |connection| shell_trim::read_subscriber_snapshot(connection, trims))
         .await
@@ -1187,6 +1215,11 @@ async fn orchestration_shell(
             crate::forge::enrichment::enrich(&mut snapshot["projects"]);
             snapshot["projectIdentities"] =
                 json!(crate::forge::enrichment::digest(&snapshot["projects"]));
+            let snapshot = shell_wire::encode_container(
+                snapshot,
+                compact,
+                &["projects", "threads", "archivedThreads"],
+            );
             json_response(StatusCode::OK, snapshot)
         }
         Err(error) => internal_error("shell_snapshot_failed", error),

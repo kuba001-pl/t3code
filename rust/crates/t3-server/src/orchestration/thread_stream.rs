@@ -130,7 +130,7 @@ pub fn read_window(
 
 /// Compaction stores a repeated prompt as the sequence of the event that still has it
 /// (`restoredPayloadJson`).
-const RESTORED_PAYLOAD: &str = "CASE
+pub(super) const RESTORED_PAYLOAD: &str = "CASE
     WHEN event.event_type IN ('subagent.updated', 'turn-item.updated')
       AND json_type(event.payload_json, '$.promptSequence') = 'integer'
     THEN json_set(json_remove(event.payload_json, '$.promptSequence'), '$.prompt',
@@ -246,7 +246,7 @@ fn replaced_updates(items: Vec<Value>) -> Vec<Value> {
 }
 
 /// `isKnownOrchestrationV2EventType`: a downgrade can leave rows this version cannot read.
-fn is_known_event(kind: &str) -> bool {
+pub(super) fn is_known_event(kind: &str) -> bool {
     matches!(
         kind,
         "thread.created"
