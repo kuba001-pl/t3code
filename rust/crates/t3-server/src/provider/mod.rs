@@ -391,10 +391,35 @@ impl Session {
             )
             .await;
         }
+        self.end().await;
+    }
+
+    async fn end(&self) {
         self.client.kill().await;
         if let Some(terminals) = &self.terminals {
             terminals.dispose_all().await;
         }
+    }
+
+    /// Stop on an ACP v2 agent: only a closed session confirms that its own subagents stopped too.
+    async fn confirm_close(&self) -> Result<(), ProviderError> {
+        let close = self
+            .client
+            .request("session/close", json!({"sessionId": self.native_id()}));
+        match tokio::time::timeout(STOP_CONFIRM_TIMEOUT, close).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err(failed(
+                "The agent refused to close its session; background work may still run",
+            )),
+            Err(_) => Err(self.unresponsive()),
+        }
+    }
+
+    fn unresponsive(&self) -> ProviderError {
+        ProviderError::Unresponsive(format!(
+            "The agent did not stop within {} s.",
+            STOP_CONFIRM_TIMEOUT.as_secs()
+        ))
     }
 
     /// `compactViaAdvertisedCommand`: registry agents take `/compact` when they list it.
@@ -626,7 +651,7 @@ const INTERRUPT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 struct ActiveTurn {
     provider_turn_id: String,
     inbound: mpsc::UnboundedSender<Inbound>,
-    interrupt: mpsc::UnboundedSender<()>,
+    interrupt: mpsc::UnboundedSender<StopAnswer>,
     /// Prompts that join the running one (`steersWithPrompt`).
     steer: mpsc::UnboundedSender<PromptSteer>,
     progress: tokio::sync::watch::Sender<acp_kiro::Progress>,
@@ -638,6 +663,9 @@ struct ActiveTurn {
     /// The turn wrote what it reports before a force stop settles the run.
     exit_reported: tokio::sync::watch::Sender<bool>,
 }
+
+/// Hears whether an ACP v2 agent closed its session; dropped when the turn is only cancelled.
+type StopAnswer = tokio::sync::oneshot::Sender<Result<(), ProviderError>>;
 
 struct PromptSteer {
     blocks: Vec<Value>,
@@ -2730,16 +2758,31 @@ impl Providers {
         let Some(session) = self.sessions.lock().await.get(provider_session_id).cloned() else {
             return Ok(());
         };
-        if let Some(active) = lock(&session.active).clone() {
-            if active.provider_turn_id == provider_turn_id {
-                let _ = active.interrupt.send(());
+        let active = lock(&session.active).clone();
+        if let Some(active) = active {
+            if active.provider_turn_id != provider_turn_id {
+                return Ok(());
             }
-            return Ok(());
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            let _ = active.interrupt.send(answer);
+            return match tokio::time::timeout(STOP_CONFIRM_TIMEOUT, answered).await {
+                Ok(Ok(stopped)) => stopped,
+                Ok(Err(_)) => Ok(()),
+                Err(_) => Err(session.unresponsive()),
+            };
+        }
+        let follows_state = lock(&session.wake).ends == Some(acp_wake::EndOfWork::State);
+        if follows_state {
+            session.confirm_close().await?;
         }
         // Work that outlived its turn runs in the agent, so Stop retires it; the next turn
         // launches a new one.
         self.retire(provider_session_id, &session).await;
-        session.close().await;
+        if follows_state {
+            session.end().await;
+        } else {
+            session.close().await;
+        }
         Ok(())
     }
 
@@ -2968,7 +3011,7 @@ impl Providers {
             return Ok(());
         }
         let mut ended = active.ended.subscribe();
-        let _ = active.interrupt.send(());
+        let _ = active.interrupt.send(tokio::sync::oneshot::channel().0);
         let _ = ended.wait_for(|ended| *ended).await;
         Ok(())
     }
@@ -4408,7 +4451,7 @@ async fn run_turn(
     session: Arc<Session>,
     active: Arc<ActiveTurn>,
     mut inbound: mpsc::UnboundedReceiver<Inbound>,
-    mut interrupts: mpsc::UnboundedReceiver<()>,
+    mut interrupts: mpsc::UnboundedReceiver<StopAnswer>,
     mut steers: mpsc::UnboundedReceiver<PromptSteer>,
     mut start: TurnStart,
     prompt_parts: Option<AcpPrompt>,
@@ -4579,14 +4622,16 @@ async fn run_turn(
                 cancel_at = None;
                 let _ = client.notify("session/cancel", json!({"sessionId": native_id})).await;
             }
-            Some(()) = interrupts.recv() => {
+            Some(answer) = interrupts.recv() => {
                 // Cancelling leaves an ACP v2 agent's own subagents alive; closing its session
                 // confirms that all of it stopped. A refused close leaves the turn running.
                 let closes = ends == Some(acp_wake::EndOfWork::State)
                     && !superseded(&engine, &start.started).await;
                 if closes {
-                    let close = client.request("session/close", json!({"sessionId": native_id}));
-                    if !matches!(tokio::time::timeout(STOP_CONFIRM_TIMEOUT, close).await, Ok(Ok(_))) {
+                    let closed = session.confirm_close().await;
+                    let refused = closed.is_err();
+                    let _ = answer.send(closed);
+                    if refused {
                         continue;
                     }
                     while let Ok(message) = inbound.try_recv() {
@@ -4636,7 +4681,7 @@ async fn run_turn(
             () = due(quiet_at) => break Ok(json!({"stopReason": "end_turn"})),
             () = &mut stopped, if !settled_by_stop => {
                 settled_by_stop = true;
-                let _ = active.interrupt.send(());
+                let _ = active.interrupt.send(tokio::sync::oneshot::channel().0);
             }
             () = due(flush_at) => {
                 flush_at = None;

@@ -722,6 +722,12 @@ async fn execute_interrupt(orchestrator: &Orchestrator, effect: &Claimed) -> Res
             .map_err(|error| error.to_string());
     }
     let interrupted = interrupted.map_err(|error| error.to_string());
+    // The agent refused to stop, so what it runs is still open; the effect tries again.
+    if let Err(error) = &interrupted
+        && !non_retryable(&effect.effect_type, error)
+    {
+        return interrupted;
+    }
     let live = orchestrator
         .providers
         .live_session_ids()

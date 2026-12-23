@@ -778,8 +778,16 @@ impl ClaudeSession {
         };
         turn.subagents = std::mem::take(&mut *registry);
         let status = if interrupted { "cancelled" } else { "failed" };
-        let events = turn.end_subagents(status, stash.make_contiguous());
+        let mut events = turn.end_subagents(status, stash.make_contiguous());
         *registry = std::mem::take(&mut turn.subagents);
+        // `thread.background-work.settle` finds them open and has the last word on a Stop.
+        for event in &mut events {
+            let ends = event.kind == "subagent.updated"
+                || (event.kind == "node.updated" && event.payload["kind"] == "subagent");
+            if ends && event.payload["status"] == "cancelled" {
+                event.payload["status"] = json!("interrupted");
+            }
+        }
         events
     }
 
