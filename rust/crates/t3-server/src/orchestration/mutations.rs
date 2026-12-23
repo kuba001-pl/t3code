@@ -170,7 +170,7 @@ fn is_null(value: &Value, key: &str) -> bool {
     value.get(key).is_none_or(Value::is_null)
 }
 
-fn thread_event(thread_id: &str, kind: &'static str, now: &str, thread: Value) -> Event {
+pub(super) fn thread_event(thread_id: &str, kind: &'static str, now: &str, thread: Value) -> Event {
     let instance = str_field(&thread, "providerInstanceId").map(str::to_owned);
     Event::new(thread_id, kind, now, canonical_thread(thread)).instance(instance.as_deref())
 }
@@ -1009,10 +1009,8 @@ pub fn decide_thread_mutation_with(
         }
     }
     if cmd.kind == "thread.metadata.update" {
-        if cmd.get("limitRecovery").is_some() {
-            return refuse(
-                "thread.metadata.update with limitRecovery is not supported by this server yet.",
-            );
+        if let Some(update) = cmd.get("limitRecovery") {
+            super::limit_recovery::check_update(connection, &thread, update, now_ms)?;
         }
         if let Some(expected) = cmd.get("expectedWorktreePath")
             && *expected != or_null(&thread, "worktreePath")
@@ -1501,6 +1499,7 @@ pub fn decide_thread_mutation_with(
                 t["title"] = title.clone();
                 t["titleRenamed"] = json!(true);
             }
+            super::limit_recovery::apply_update(t, cmd, now);
             if let Some(branch) = cmd.get("branch") {
                 t["branch"] = branch.clone();
             }
@@ -1738,6 +1737,9 @@ pub fn decide_auto_settle(
     }
     if !pending_requests(connection, tid)?.is_empty() {
         return refuse("The thread is waiting for a runtime request.");
+    }
+    if super::limit_recovery::awaits_resume(connection, &thread, settings, now)? {
+        return refuse("The delegated thread is waiting for usage-limit recovery.");
     }
     let mut settle = json!({"type": "thread.settle", "commandId": cmd.id, "threadId": tid});
     if let Some(at) = cmd.get("settledAt") {
@@ -2825,14 +2827,17 @@ pub fn queued_in_delivery_order(
 
 /// `holdStoppedThread` for Stop: queued runs wait for the user, pull request watches end, and no
 /// delegated result wakes the thread.
-/// (Usage-limit recovery and buffered provider notifications have no source on this server.)
 pub fn hold_stopped_thread(
     connection: &Connection,
     thread_id: &str,
+    command_id: &str,
     completion_run_id: Option<&str>,
     now: &str,
     events: &mut Vec<Event>,
 ) -> Result<(), Refusal> {
+    let disarmed = super::limit_recovery::disarm(connection, thread_id, command_id, now)?;
+    let recovered = disarmed.as_ref().map(|event| event.payload.clone());
+    events.extend(disarmed);
     for run in runs(connection, thread_id)? {
         if run_status(&run) != "queued" || run.get("queueHeld") == Some(&json!(true)) {
             continue;
@@ -2845,7 +2850,10 @@ pub fn hold_stopped_thread(
                 .instance(str_field(&run, "providerInstanceId")),
         );
     }
-    let mut thread = load_thread(connection, thread_id)?;
+    let mut thread = match recovered {
+        Some(thread) => thread,
+        None => load_thread(connection, thread_id)?,
+    };
     let watched = thread
         .get("pullRequests")
         .and_then(Value::as_array)

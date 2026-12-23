@@ -1462,6 +1462,32 @@ pub fn decide_message_dispatch(
             });
         }
     }
+    let extra = |key: &str| command.extra.get(key).and_then(Value::as_str);
+    if let Some(source) = extra("manualContinuationOfRunId") {
+        super::limit_recovery::check_manual(
+            connection,
+            thread_id,
+            source,
+            matches!(
+                command.dispatch_mode,
+                t3_protocol::commands::DispatchMode::StartImmediately
+            ),
+        )?;
+    }
+    if let Some(source) = extra("usageLimitContinuationOfRunId")
+        && let Some(event) = super::limit_recovery::stale_resume(
+            connection,
+            thread_id,
+            &command.command_id,
+            source,
+            extra("usageLimitRecoveryRequestId"),
+        )?
+    {
+        return Ok(Plan {
+            events: vec![event],
+            effects: Vec::new(),
+        });
+    }
     let thread = thread(connection, thread_id)?;
     super::pr_watch::refuse_native_subagent(&thread)?;
     if let Some(run) = active_or_capturing_run(connection, thread_id)? {
@@ -3122,7 +3148,14 @@ pub fn decide_interrupt(
             str_field(&run, "userMessageId").unwrap_or_default(),
         )?;
         let owner = super::cohort::wake_owner(message.as_ref()).map_or(run_id.clone(), |o| o.0);
-        super::mutations::hold_stopped_thread(connection, thread_id, Some(&owner), &now, events)
+        super::mutations::hold_stopped_thread(
+            connection,
+            thread_id,
+            command_id,
+            Some(&owner),
+            &now,
+            events,
+        )
     };
     let stop_tasks = Effect {
         id: format!("effect:{command_id}:delegated-tasks.stop"),
@@ -3544,7 +3577,14 @@ pub fn decide_thread_stop(
     if target.is_none() {
         super::force_stop::end_stale_subagents(connection, thread_id, &mut events, &now)?;
     }
-    super::mutations::hold_stopped_thread(connection, thread_id, None, &now, &mut events)?;
+    super::mutations::hold_stopped_thread(
+        connection,
+        thread_id,
+        command_id,
+        None,
+        &now,
+        &mut events,
+    )?;
     super::stop_tasks::cancel_idle_orphans(connection, thread_id, &now, &mut events)?;
     Ok(Plan {
         events,

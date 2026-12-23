@@ -155,7 +155,7 @@ impl Records {
 
     /// `getRuntimeRecoveryProjection` keeps only live provider turns, pending requests and open
     /// work items; rewind first, since it reads ended turns.
-    fn restrict_to_recovery(&mut self) {
+    pub(super) fn restrict_to_recovery(&mut self) {
         self.provider_turns.retain(|turn| {
             matches!(
                 str_field(turn, "status"),
@@ -166,6 +166,16 @@ impl Records {
             .retain(|request| request["status"] == "pending");
         self.turn_items
             .retain(|item| is_active_work(str_field(item, "status")));
+    }
+
+    /// `sessionsLiveAtStart`: a shared session stops with the first thread recovered, and the
+    /// threads after it still see it as it was.
+    pub(super) fn sessions_live_at_start(&mut self, stopped_this_pass: &HashMap<String, Value>) {
+        for session in &mut self.provider_sessions {
+            if let Some(live) = str_field(session, "id").and_then(|id| stopped_this_pass.get(id)) {
+                *session = live.clone();
+            }
+        }
     }
 }
 
@@ -181,7 +191,7 @@ fn latest_turn_for_attempt<'a>(turns: &'a [Value], attempt: Option<&str>) -> Opt
         })
 }
 
-fn is_active_work(status: Option<&str>) -> bool {
+pub(super) fn is_active_work(status: Option<&str>) -> bool {
     matches!(status, Some("pending" | "running" | "waiting"))
 }
 
@@ -244,7 +254,7 @@ fn cancelled_before_start(run: &Value) -> bool {
 
 /// `restartContinuationBlocked`: the thread is put away, the cut turn already ended, or it waits
 /// on a person.
-fn blocked(records: &Records, source: &Value, now_ms: i64, settled: bool) -> bool {
+pub(super) fn blocked(records: &Records, source: &Value, now_ms: i64, settled: bool) -> bool {
     let thread = &records.thread;
     if !thread["archivedAt"].is_null()
         || !thread["deletedAt"].is_null()
@@ -424,21 +434,13 @@ fn effect(command_id: &str, thread_id: &str, run_id: &str, process_loss_count: i
 /// continuation adds the loss count its own continuation effect recorded.
 pub fn continuation_effect(
     connection: &Connection,
-    thread_id: &str,
+    records: &Records,
     command_id: &str,
-    settings: &Map<String, Value>,
 ) -> rusqlite::Result<Option<Effect>> {
-    let Some(mut records) = Records::load(connection, thread_id)? else {
+    let Some(run) = continuation_run(records, crate::time::now_ms()) else {
         return Ok(None);
     };
-    if !continue_enabled(settings, str_field(&records.thread, "projectId")) {
-        return Ok(None);
-    }
-    records.rewind_unaccepted_runs();
-    records.restrict_to_recovery();
-    let Some(run) = continuation_run(&records, crate::time::now_ms()) else {
-        return Ok(None);
-    };
+    let thread_id = str_field(&records.thread, "id").unwrap_or_default();
     let mut process_loss_count = 1;
     if let Some(previous) = str_field(&run, "restartContinuationOfRunId")
         && !matches!(str_field(&run, "status"), Some("completed" | "waiting"))
@@ -614,7 +616,7 @@ pub(super) fn continuation_note(
 
 /// `restartStopRequested`: a Stop from the user, or from the parent that delegated the task,
 /// that the restart cut short.
-fn stop_requested(
+pub(super) fn stop_requested(
     connection: &Connection,
     records: &Records,
     source: &Value,

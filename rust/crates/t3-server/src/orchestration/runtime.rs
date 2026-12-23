@@ -1,7 +1,7 @@
 //! The orchestration service the RPC layer calls: launch a thread, dispatch a command, mutate
 //! projects. Commands on one thread are serialized; their effects run on the worker.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -14,7 +14,7 @@ use super::queue_hold::Trigger;
 use super::queued_start::QueueStep;
 use super::sink::Effect;
 use super::thread::read_thread_snapshot;
-use super::{ids, mutations, parse_payload, str_field, worker};
+use super::{ids, mutations, parse_payload, recovery, str_field, worker};
 use crate::config::ServerConfig;
 use crate::persistence::Db;
 use crate::provider::Providers;
@@ -60,14 +60,12 @@ impl Orchestrator {
 
     /// Retires work the previous process left mid-flight, then starts the effect worker.
     pub async fn start(self: &Arc<Self>) -> rusqlite::Result<()> {
-        self.engine
-            .write_raw(|connection| Ok((worker::recover(connection)?, None)))
-            .await?;
-        self.reconcile(worker::Trigger::Startup).await;
+        self.reconcile(recovery::Trigger::Startup).await?;
         self.recover_delegated_tasks().await;
         self.recover_unread_steers().await;
         tokio::spawn(worker::run(self.clone()));
         tokio::spawn(self.clone().react_to_delegation());
+        tokio::spawn(self.clone().recover_limited_threads());
         if let Some(mut requests) = self.providers.continuations.take_receiver() {
             let orchestrator = self.clone();
             tokio::spawn(async move {
@@ -122,40 +120,71 @@ impl Orchestrator {
             Ok(_) => {}
             Err(error) => eprintln!("shutdown: failed to read provider sessions: {error}"),
         }
-        self.reconcile(worker::Trigger::Shutdown).await;
+        if let Err(error) = self.reconcile(recovery::Trigger::Shutdown).await {
+            eprintln!("shutdown: failed to settle open effects: {error}");
+        }
     }
 
-    async fn reconcile(&self, trigger: worker::Trigger) {
-        let settings = self.effective_settings();
-        let pending = match self
-            .engine
-            .read(move |connection| worker::reconcile(connection, trigger, &settings))
-            .await
-        {
-            Ok(pending) => pending,
-            Err(error) => {
-                eprintln!("runtime reconcile ({trigger:?}) failed to read: {error}");
-                return;
-            }
-        };
-        for thread in pending {
-            let command = OwnedCommand {
-                command_id: thread.command_id,
-                command_type: "provider-runtime.reconcile".into(),
-                thread_id: thread.thread_id.clone(),
-            };
-            let (events, effects) = (thread.events, thread.effects);
-            if let Err(error) = self
+    /// `ProviderRuntimeRecoveryService.reconcile`: one thread after another, each decided after
+    /// the one before is stored, then the effects of the ended process.
+    async fn reconcile(&self, trigger: recovery::Trigger) -> rusqlite::Result<()> {
+        let settings = Arc::new(self.effective_settings());
+        let mut stopped = HashMap::new();
+        let mut resends = Vec::new();
+        for thread_id in self.engine.read(recovery::threads).await? {
+            let (id, thread_settings, sessions) =
+                (thread_id.clone(), settings.clone(), stopped.clone());
+            let decided = self
                 .engine
-                .command(command, move |_| Ok(Plan { events, effects }))
-                .await
-            {
-                eprintln!(
-                    "runtime reconcile ({trigger:?}) of thread {} failed: {error}",
-                    thread.thread_id
-                );
+                .read(move |connection| {
+                    recovery::reconcile(connection, &id, trigger, &thread_settings, &sessions)
+                })
+                .await;
+            let decided = match decided {
+                Ok(decided) => decided,
+                Err(error) => {
+                    eprintln!(
+                        "runtime reconcile ({trigger:?}) of thread {thread_id} failed to read: {error}"
+                    );
+                    continue;
+                }
+            };
+            if !decided.events.is_empty() {
+                let command = OwnedCommand {
+                    command_id: decided.command_id,
+                    command_type: "provider-runtime.reconcile".into(),
+                    thread_id: thread_id.clone(),
+                };
+                let (events, effects) = (decided.events, decided.effects);
+                if let Err(error) = self
+                    .engine
+                    .command(command, move |_| Ok(Plan { events, effects }))
+                    .await
+                {
+                    eprintln!(
+                        "runtime reconcile ({trigger:?}) of thread {thread_id} failed: {error}"
+                    );
+                    continue;
+                }
+            }
+            resends.extend(decided.resends);
+            for session in decided.live_sessions {
+                if let Some(id) = str_field(&session, "id").map(str::to_owned) {
+                    stopped.entry(id).or_insert(session);
+                }
             }
         }
+        self.engine
+            .write_raw(|connection| Ok((worker::recover(connection)?, None)))
+            .await?;
+        // After the starts of the old process are retired. A crash before this write leaves the
+        // run unstarted, so the next recovery sends it again.
+        if !resends.is_empty()
+            && let Err(error) = self.engine.write(Vec::new(), resends).await
+        {
+            eprintln!("runtime reconcile ({trigger:?}) failed to send prompts again: {error}");
+        }
+        Ok(())
     }
 
     /// The decoded settings, defaults included, as `ServerSettingsService.getSettings` serves them.
@@ -1672,6 +1701,23 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
         if payload.get(*key).is_none() {
             let step = format!("[\"{key}\"]");
             return Err(CommitError::Invalid(under(&step, "Missing key".into())));
+        }
+    }
+    if let Some(update) = payload.get("limitRecovery").filter(|u| !u.is_null()) {
+        let at = |step: &str, issue: &str| Err(CommitError::Invalid(under(step, issue.into())));
+        for key in ["runId", "resetAt"] {
+            let issue = match update.get(key) {
+                Some(Value::String(_)) => continue,
+                Some(_) => "Expected string",
+                None => "Missing key",
+            };
+            return at(&format!("[\"limitRecovery\"][\"{key}\"]"), issue);
+        }
+        if update.get("autoResume").is_none() && update.get("snooze").is_none() {
+            return at(
+                "[\"limitRecovery\"]",
+                "A recovery update must include autoResume or snooze.",
+            );
         }
     }
     if kind == "thread.visit"
