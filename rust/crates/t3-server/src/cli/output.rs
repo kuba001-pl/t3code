@@ -106,25 +106,19 @@ impl CliError {
 #[derive(Debug, Clone, Copy)]
 pub struct Terminal {
     pub color: bool,
-    /// Whether questions can be asked.
-    pub prompt: bool,
 }
 
 impl Terminal {
     pub fn detect() -> Self {
         let set = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
         if set("TERM").as_deref() == Some("dumb") {
-            return Self {
-                color: false,
-                prompt: false,
-            };
+            return Self { color: false };
         }
         let stdout = std::io::stdout().is_terminal();
         let forced = set("FORCE_COLOR")
             .is_some_and(|value| value != "0" && !value.eq_ignore_ascii_case("false"));
         Self {
             color: set("NO_COLOR").is_none() && (forced || stdout),
-            prompt: stdout && std::io::stdin().is_terminal(),
         }
     }
 

@@ -1,7 +1,7 @@
 //! `t3`, `t3 start` and `t3 serve` (`cli/server.ts`), and the processes a server starts itself.
 
 use crate::config::{Mode, ServeFlags, ServerConfig, StartupPresentation, normalize_cwd_argument};
-use crate::ownership::{EXIT_CODE_STATE_DIR_OWNED, OwnershipError};
+use crate::ownership::OwnershipError;
 use crate::server::ServeError;
 
 use super::output::CliError;
@@ -93,11 +93,6 @@ fn run(config: ServerConfig) -> Outcome {
     // Open WebSocket subscriptions may still hold runtime tasks; do not wait for them.
     runtime.shutdown_background();
     result.map_err(|error| {
-        let code = match &error {
-            ServeError::Ownership(OwnershipError::AlreadyRunning(_)) => EXIT_CODE_STATE_DIR_OWNED,
-            ServeError::ManagedPolicy(_) => crate::host::managed_policy::EXIT_CODE,
-            _ => 1,
-        };
         let tag = match &error {
             ServeError::Ownership(OwnershipError::AlreadyRunning(_)) => "ServerAlreadyRunningError",
             ServeError::Ownership(OwnershipError::Failed { .. }) => "ServerOwnershipError",
@@ -106,8 +101,7 @@ fn run(config: ServerConfig) -> Outcome {
             ServeError::Db(_) | ServeError::Pairing(_) => "SqlError",
             ServeError::Io { .. } => "ServeError",
         };
-        eprintln!("{}", super::log("ERROR", &format!("{tag}: {error}")));
-        Failure::Exit(code)
+        Failure::error(tag, error)
     })
 }
 

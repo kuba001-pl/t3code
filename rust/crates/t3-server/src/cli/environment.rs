@@ -193,7 +193,7 @@ fn read_batch(from: &str) -> Result<String, Failure> {
 }
 
 fn state(args: &Args) -> Result<SharedState, Failure> {
-    Home::open(home::config(args, true)?)?.offline_state()
+    Home::open(home::config(args)?)?.offline_state()
 }
 
 async fn link(args: &Args) -> Outcome {

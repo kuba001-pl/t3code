@@ -85,7 +85,7 @@ fn describe(policy: Option<&Policy>) -> String {
 fn show(args: &Args) -> Outcome {
     let policy = load(&managed_policy::path())?;
     println!("{}", describe(policy.as_ref()));
-    let config = home::config(args, true)?;
+    let config = home::config(args)?;
     println!("{}", describe_running(&config.state_dir, policy.as_ref()));
     Ok(())
 }

@@ -87,7 +87,7 @@ async fn ask(args: &Args, request: Value, fields: &[&str]) -> Result<Value, Fail
 }
 
 pub async fn run(path: &[&str], args: &Args) -> Outcome {
-    let json = args.flag("json");
+    let json = args.declares("json") && args.flag("json");
     match path {
         ["start"] => {
             let input = parse_json(args.text("input").unwrap_or("{}"), "--input")?;
@@ -265,7 +265,7 @@ async fn signal(args: &Args) -> Outcome {
 }
 
 async fn store(command: &str, args: &Args) -> Outcome {
-    let key = args.text("key").unwrap_or_default();
+    let key = || args.text("key").unwrap_or_default();
     match command {
         "list" => {
             let mut request = json!({"action": "store"});
@@ -283,14 +283,14 @@ async fn store(command: &str, args: &Args) -> Outcome {
         }
         "set" => {
             let value = parse_json(args.text("value").unwrap_or_default(), "The value")?;
-            let request = json!({"action": "store_set", "key": key, "value": value});
+            let request = json!({"action": "store_set", "key": key(), "value": value});
             ask(args, request, &["entries"]).await?;
-            println!("Set {key}.");
+            println!("Set {}.", key());
         }
         _ => {
-            let request = json!({"action": "store_delete", "key": key});
+            let request = json!({"action": "store_delete", "key": key()});
             ask(args, request, &["entries"]).await?;
-            println!("Deleted {key}.");
+            println!("Deleted {}.", key());
         }
     }
     Ok(())

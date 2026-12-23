@@ -13,19 +13,19 @@ use super::service::{base_dir_option, with_service};
 use super::{Failure, Outcome, has_connect};
 
 /// How other devices reach this machine now.
-struct Setup {
-    service: Status,
+pub(super) struct Setup {
+    pub service: Status,
     /// `None` in builds without T3 Connect. Off when T3 Connect revoked the link.
-    connect: Option<bool>,
+    pub connect: Option<bool>,
     /// T3 Connect revoked the link; `t3 connect` links again.
     connect_revoked: bool,
-    lan: bool,
+    pub lan: bool,
     /// A service from before `t3 up` keeps the local network open without saying so.
     lan_from_old_default: bool,
-    host: Option<String>,
+    pub host: Option<String>,
 }
 
-fn read(service: &Service, config: &ServerConfig) -> Result<Setup, Failure> {
+pub(super) fn read(service: &Service, config: &ServerConfig) -> Result<Setup, Failure> {
     let failed = |error: std::io::Error| Failure::error("SecretStoreReadError", error);
     let service = service.status();
     let env = ServiceEnv::read(&config.base_dir)?;
@@ -67,7 +67,7 @@ fn row(label: &str, value: &str) -> String {
     format!("  {label:<15}{value}")
 }
 
-fn format(setup: &Setup, base_dir: Option<&str>) -> String {
+pub(super) fn format(setup: &Setup, base_dir: Option<&str>) -> String {
     let service = &setup.service;
     // This home's access settings reach no service, so only the service is shown.
     if let Some(other) = &service.other_base_dir {

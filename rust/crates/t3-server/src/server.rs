@@ -95,7 +95,7 @@ pub fn offline_state(
     db: Arc<Db>,
     auth: Auth,
 ) -> std::io::Result<SharedState> {
-    let mcp_oauth = crate::mcp_oauth::McpOAuth::load(&SecretStore::new(config.secrets_dir()))?;
+    let mcp_oauth = crate::mcp_oauth::McpOAuth::unsaved()?;
     let environment_id = environment::load_or_create_environment_id(&config.state_dir)?;
     let orchestrator = Orchestrator::new(db.clone(), config.clone());
     let state = assemble(

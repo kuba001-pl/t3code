@@ -491,6 +491,10 @@ impl Args {
         values?.1.first()
     }
 
+    pub fn declares(&self, name: &str) -> bool {
+        self.0.keys().any(|(_, known)| *known == name)
+    }
+
     pub fn text(&self, name: &str) -> Option<&str> {
         match self.first(name)? {
             Value::Text(text) => Some(text),

@@ -16,6 +16,8 @@ use super::parser::Args;
 use super::{Failure, Outcome, prompt};
 
 const MEMORY_CONTROLLER_DISABLED: &str = "the kernel's memory cgroup controller is disabled. Add `cgroup_enable=memory` to the kernel command line and reboot.";
+/// The service runs a Node release under a launcher of its own, which this build does not have.
+pub const CANNOT_INSTALL: &str = "This build of T3 Code cannot install the background service.";
 const UNSUPPORTED: &str = "Service protection needs Linux with systemd.";
 
 /// `formatBootServiceBaseDirOption`.
@@ -203,8 +205,16 @@ fn uninstall(args: &Args, host: &Host) -> Outcome {
     })
 }
 
-/// Everything an install checks before it downloads a runtime. The runtime itself is a Node
-/// release with a launcher of its own, which this build does not have.
+/// `BootServiceOtherBaseDirError`.
+pub fn serves_other_home(other: &str, config: &ServerConfig) -> Failure {
+    let option = base_dir_option(other);
+    Failure::User(format!(
+        "The T3 Code service on this machine serves {other}, not {}. Pass {option} to manage it, or run `t3 service uninstall {option}` first to move it; both data directories are kept.",
+        config.base_dir.display()
+    ))
+}
+
+/// Everything an install checks before it downloads a runtime.
 fn install(args: &Args, host: &Host, deprecated: bool) -> Outcome {
     with_service(args.owned("base-dir"), host, |service, config| {
         if deprecated {
@@ -215,11 +225,7 @@ fn install(args: &Args, host: &Host, deprecated: bool) -> Outcome {
         let status = service.status();
         let version = crate::server_version();
         if let Some(other) = &status.other_base_dir {
-            let option = base_dir_option(other);
-            return Err(Failure::User(format!(
-                "The T3 Code service on this machine serves {other}, not {}. Pass {option} to manage it, or run `t3 service uninstall {option}` first to move it; both data directories are kept.",
-                config.base_dir.display()
-            )));
+            return Err(serves_other_home(other, config));
         }
         if status.current {
             let state = if deprecated {
@@ -245,10 +251,9 @@ fn install(args: &Args, host: &Host, deprecated: bool) -> Outcome {
             ));
         }
         service.require_supported()?;
-        Err(Failure::User(
-            "This build of T3 Code cannot install the background service. Nothing was changed."
-                .into(),
-        ))
+        Err(Failure::User(format!(
+            "{CANNOT_INSTALL} Nothing was changed."
+        )))
     })
 }
 

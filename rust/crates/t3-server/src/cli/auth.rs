@@ -77,7 +77,7 @@ pub async fn run(path: &[&str], args: &Args) -> Outcome {
     if path.len() < 2 {
         return Err(Failure::Help(Vec::new()));
     }
-    let home = Home::open(home::config(args, true)?)?;
+    let home = Home::open(home::config(args)?)?;
     match path {
         ["pairing", "create"] => create_link(&home, args),
         ["pairing", "list"] => list_links(&home, args),
@@ -300,9 +300,12 @@ fn list_sessions(home: &Home, args: &Args) -> Outcome {
             "expiresAt",
             "lastConnectedAt",
         ];
-        let shown = sessions
-            .iter()
-            .map(|session| Value::Object(pick(session, &SHOWN)));
+        let shown = sessions.iter().map(|session| {
+            let mut shown = pick(session, &SHOWN);
+            // What the wire calls scopes is the part old clients know.
+            shown.insert("scopes".into(), session["permissions"].clone());
+            Value::Object(shown)
+        });
         print_json(&shown.collect());
         return Ok(());
     }
@@ -318,7 +321,7 @@ fn list_sessions(home: &Home, args: &Args) -> Outcome {
                 "{}\n  scopes: {}\n  method: {}\n  subject: {}\n  client: {}\n  issued: {}\n  \
                  last connected: {}\n  expires: {}",
                 field("sessionId"),
-                joined(&session["scopes"]),
+                joined(&session["permissions"]),
                 field("method"),
                 field("subject"),
                 describe_client(&session["client"]),

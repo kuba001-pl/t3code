@@ -167,7 +167,7 @@ pub async fn with_tools<T>(
     label: &str,
     run: impl AsyncFnOnce(&Tools) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    let home = Home::open(home::config(args, true)?)?;
+    let home = Home::open(home::config(args)?)?;
     let Some(running) = live_runtime_state(&home.config.state_dir) else {
         return Err(line(format!(
             "No running T3 Code server uses {}. Start T3 Code, then retry.",

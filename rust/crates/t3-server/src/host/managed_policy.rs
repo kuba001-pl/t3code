@@ -212,6 +212,17 @@ fn boolean(value: &Value, path: &[String]) -> Result<Value, String> {
 fn decode(raw: &Value) -> Result<Value, String> {
     let root: Vec<String> = Vec::new();
     let map = object(raw, &root)?;
+    no_excess(
+        map,
+        &[
+            "schemaVersion",
+            "organization",
+            "supportUrl",
+            "settings",
+            "limits",
+        ],
+        &root,
+    )?;
     let mut out = Map::new();
     match map.get("schemaVersion") {
         None => return Err(located("Missing key", &child(&root, "schemaVersion"))),
@@ -245,17 +256,6 @@ fn decode(raw: &Value) -> Result<Value, String> {
             decode_limits(limits, &child(&root, "limits"))?,
         );
     }
-    no_excess(
-        map,
-        &[
-            "schemaVersion",
-            "organization",
-            "supportUrl",
-            "settings",
-            "limits",
-        ],
-        &root,
-    )?;
     Ok(Value::Object(out))
 }
 
@@ -265,6 +265,7 @@ fn decode_settings(value: &Value, path: &[String]) -> Result<Value, String> {
     for (name, setting) in map {
         let here = child(path, name);
         let entry = object(setting, &here)?;
+        no_excess(entry, &["value", "locked"], &here)?;
         let value = entry
             .get("value")
             .ok_or_else(|| located("Missing key", &child(&here, "value")))?;
@@ -272,7 +273,6 @@ fn decode_settings(value: &Value, path: &[String]) -> Result<Value, String> {
             .get("locked")
             .ok_or_else(|| located("Missing key", &child(&here, "locked")))?;
         let locked = boolean(locked, &child(&here, "locked"))?;
-        no_excess(entry, &["value", "locked"], &here)?;
         out.insert(name.clone(), json!({"value": value, "locked": locked}));
     }
     Ok(Value::Object(out))
@@ -280,6 +280,23 @@ fn decode_settings(value: &Value, path: &[String]) -> Result<Value, String> {
 
 fn decode_limits(value: &Value, path: &[String]) -> Result<Value, String> {
     let map = object(value, path)?;
+    no_excess(
+        map,
+        &[
+            "maxRuntimeMode",
+            "clients",
+            "connect",
+            "webhookTasks",
+            "telemetry",
+            "browserCookieImport",
+            "previewTunnel",
+            "worktreeLayoutCommands",
+            "linkedEnvironments",
+            "providers",
+            "updates",
+        ],
+        path,
+    )?;
     let mut out = Map::new();
     if let Some(mode) = map.get("maxRuntimeMode") {
         out.insert(
@@ -319,23 +336,6 @@ fn decode_limits(value: &Value, path: &[String]) -> Result<Value, String> {
             decode_updates(updates, &child(path, "updates"))?,
         );
     }
-    no_excess(
-        map,
-        &[
-            "maxRuntimeMode",
-            "clients",
-            "connect",
-            "webhookTasks",
-            "telemetry",
-            "browserCookieImport",
-            "previewTunnel",
-            "worktreeLayoutCommands",
-            "linkedEnvironments",
-            "providers",
-            "updates",
-        ],
-        path,
-    )?;
     Ok(Value::Object(out))
 }
 
@@ -385,6 +385,7 @@ fn driver_kind(value: &Value, path: &[String]) -> Result<String, String> {
 /// `ManagedProviderLimits`.
 fn decode_providers(value: &Value, path: &[String]) -> Result<Value, String> {
     let map = object(value, path)?;
+    no_excess(map, &["allowedDrivers", "instances"], path)?;
     let mut out = Map::new();
     if let Some(drivers) = map.get("allowedDrivers") {
         let here = child(path, "allowedDrivers");
@@ -411,13 +412,17 @@ fn decode_providers(value: &Value, path: &[String]) -> Result<Value, String> {
         }
         out.insert("instances".into(), Value::Object(decoded));
     }
-    no_excess(map, &["allowedDrivers", "instances"], path)?;
     Ok(Value::Object(out))
 }
 
 /// `ManagedProviderInstance`.
 fn decode_pin(value: &Value, path: &[String]) -> Result<Value, String> {
     let map = object(value, path)?;
+    no_excess(
+        map,
+        &["locked", "environment", "binaryPath", "launchArgs"],
+        path,
+    )?;
     let mut out = Map::new();
     let locked = map
         .get("locked")
@@ -451,16 +456,12 @@ fn decode_pin(value: &Value, path: &[String]) -> Result<Value, String> {
         }
         out.insert("launchArgs".into(), json!(text));
     }
-    no_excess(
-        map,
-        &["locked", "environment", "binaryPath", "launchArgs"],
-        path,
-    )?;
     Ok(Value::Object(out))
 }
 
 fn decode_pinned_variable(value: &Value, path: &[String]) -> Result<Value, String> {
     let map = object(value, path)?;
+    no_excess(map, &["name", "value"], path)?;
     let name = map
         .get("name")
         .ok_or_else(|| located("Missing key", &child(path, "name")))?;
@@ -479,7 +480,6 @@ fn decode_pinned_variable(value: &Value, path: &[String]) -> Result<Value, Strin
     let value = value
         .as_str()
         .ok_or_else(|| located("Expected string", &here))?;
-    no_excess(map, &["name", "value"], path)?;
     Ok(json!({"name": name, "value": value}))
 }
 
@@ -498,6 +498,7 @@ fn trim_unescaped_edges(raw: &str) -> &str {
 
 fn decode_updates(value: &Value, path: &[String]) -> Result<Value, String> {
     let map = object(value, path)?;
+    no_excess(map, &["mode", "feedUrl", "allowNightly"], path)?;
     let mut out = Map::new();
     let mode = map
         .get("mode")
@@ -524,7 +525,6 @@ fn decode_updates(value: &Value, path: &[String]) -> Result<Value, String> {
             boolean(nightly, &child(path, "allowNightly"))?,
         );
     }
-    no_excess(map, &["mode", "feedUrl", "allowNightly"], path)?;
     Ok(Value::Object(out))
 }
 

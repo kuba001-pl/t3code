@@ -12,10 +12,13 @@ use super::Failure;
 use super::parser::Args;
 
 /// `resolveCliAuthConfig` from `--base-dir` and, where a command has it, `--dev-url`.
-pub fn config(args: &Args, dev_url: bool) -> Result<ServerConfig, Failure> {
+pub fn config(args: &Args) -> Result<ServerConfig, Failure> {
     Ok(ServerConfig::resolve(ServeFlags {
         base_dir: args.owned("base-dir"),
-        dev_url: dev_url.then(|| args.owned("dev-url")).flatten(),
+        dev_url: args
+            .declares("dev-url")
+            .then(|| args.owned("dev-url"))
+            .flatten(),
         ..ServeFlags::default()
     })?)
 }

@@ -411,7 +411,7 @@ pub async fn run(command: &str, args: &Args) -> Outcome {
             ));
         }
     }
-    let home = Home::open(home::config(args, true)?)?;
+    let home = Home::open(home::config(args)?)?;
     let scopes = crate::auth::STANDARD_SCOPES;
     let via_server =
         async |client: &ServerClient<'_>| change(command, Projects::Server(client), args).await;

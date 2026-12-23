@@ -94,10 +94,13 @@ fn reports(db: &std::path::Path) -> rusqlite::Result<Vec<Value>> {
 }
 
 pub fn list(args: &Args) -> Outcome {
-    let config = home::config(args, true)?;
+    let config = home::config(args)?;
     // Settings first, from the file alone, so Off never opens the database.
     let settings = crate::server_config::read_settings(&config.settings_path());
-    if settings["agentFeedback"]["mode"] == "off" {
+    let mode = settings
+        .get("agentFeedback")
+        .and_then(|feedback| feedback["mode"].as_str());
+    if mode.is_none_or(|mode| mode == "off") {
         return Err(line(Refused::Off.message()));
     }
     let db = config.db_path();

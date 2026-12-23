@@ -32,6 +32,8 @@ mod tools;
 mod trace;
 mod triage;
 mod uninstall;
+mod up;
+mod update;
 pub mod values;
 mod workflow;
 
@@ -97,6 +99,15 @@ pub(crate) fn warn(message: &str) {
     println!("{}", log("WARN", message));
 }
 
+/// A supervisor tells these apart from a crash.
+fn exit_code(tag: &str) -> i32 {
+    match tag {
+        "ServerAlreadyRunningError" => crate::ownership::EXIT_CODE_STATE_DIR_OWNED,
+        "ManagedPolicyFileError" => crate::host::managed_policy::EXIT_CODE,
+        _ => 1,
+    }
+}
+
 /// Runs the command line and returns the exit code.
 pub fn run(args: &[String]) -> i32 {
     let terminal = Terminal::detect();
@@ -128,6 +139,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         Failure::Error { tag, message } => {
             eprintln!("{}", log("ERROR", &format!("{tag}: {message}")));
+            return exit_code(&tag);
         }
         Failure::Line { message, code } => {
             eprintln!("{message}");
@@ -175,11 +187,17 @@ fn dispatch(parsed: &parser::Parsed, terminal: Terminal) -> Outcome {
     if !parsed.errors.is_empty() {
         return Err(Failure::Help(parsed.errors.clone()));
     }
+    let command = parsed.command();
+    let path = &parsed.names()[1..];
+    if !command.subcommands.is_empty() && command.params.is_empty() {
+        // A group of commands does nothing itself.
+        return Err(Failure::Help(Vec::new()));
+    }
     let args = parsed.values().map_err(help)?;
     if let Some(Err(error)) = log_level {
         return Err(help(error));
     }
-    run_command(&parsed.names()[1..], &args)
+    run_command(path, &args)
 }
 
 /// Runs `command` on a runtime of its own; commands do one thing at a time.
@@ -214,6 +232,8 @@ fn run_command(path: &[&str], args: &Args) -> Outcome {
         ["policy", command] => policy::run(command, args),
         ["feedback"] => wait(feedback::submit(args)),
         ["feedback", "list"] => feedback::list(args),
+        ["up"] => up::run(args),
+        ["update"] => update::run(args),
         ["status"] => setup::status(args),
         ["service", command] => service::run(command, args),
         ["install"] => install::run(),
@@ -223,6 +243,12 @@ fn run_command(path: &[&str], args: &Args) -> Outcome {
         ["environment", command] => wait(environment::run(command, args)),
         ["thread", command] => wait(thread::run(command, args)),
         ["project", command] => wait(project::run(command, args)),
-        _ => Err(Failure::Help(Vec::new())),
+        ["connect", ..] if !has_connect() => Err(Failure::Help(vec![CliError::user(
+            "T3 Connect commands are unavailable: this build is missing T3 Connect public configuration.",
+        )])),
+        _ => Err(Failure::User(format!(
+            "`t3 {}` is not part of this build.",
+            path.join(" ")
+        ))),
     }
 }

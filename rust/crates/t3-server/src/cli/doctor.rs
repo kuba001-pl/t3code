@@ -203,7 +203,7 @@ fn reclaim(config: &ServerConfig, status: &Status) -> Outcome {
 
 pub fn run(args: &Args) -> Outcome {
     let (fix, dry_run) = (args.flag("fix"), args.flag("dry-run"));
-    let config = home::config(args, true)?;
+    let config = home::config(args)?;
     let policy = managed_policy::load(&managed_policy::path())
         .map_err(|message| Failure::error("ManagedPolicyFileError", message))?;
     managed_policy::install(policy);

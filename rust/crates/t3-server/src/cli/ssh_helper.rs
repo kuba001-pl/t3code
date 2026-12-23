@@ -21,10 +21,10 @@ fn print(text: &str) -> Outcome {
     Ok(())
 }
 
-fn bad_port(port: i64) -> Failure {
+fn bad_port(name: &str, port: i64) -> Failure {
     Failure::error(
-        "RangeError [ERR_SOCKET_BAD_PORT]",
-        format!("Port should be >= 0 and < 65536. Received type number ({port})."),
+        "RangeError",
+        format!("{name} should be >= 0 and < 65536. Received type number ({port})."),
     )
 }
 
@@ -61,7 +61,7 @@ fn pick_port(args: &Args) -> Outcome {
     let saved = std::fs::read_to_string(text(args, "port-file")).unwrap_or_default();
     let start = leading_int(&saved).unwrap_or_else(|| int(args, "default-port"));
     for port in start..start.saturating_add(int(args, "scan-window")) {
-        let checked = u16::try_from(port).map_err(|_| bad_port(port))?;
+        let checked = u16::try_from(port).map_err(|_| bad_port("options.port", port))?;
         if is_free(checked) {
             return print(&checked.to_string());
         }
@@ -99,7 +99,7 @@ async fn probe(http: &reqwest::Client, url: &str) -> Probe {
 
 async fn wait_ready(args: &Args) -> Outcome {
     let port = int(args, "port");
-    let port = u16::try_from(port).map_err(|_| bad_port(port))?;
+    let port = u16::try_from(port).map_err(|_| bad_port("Port", port))?;
     let host = match args.text("host") {
         Some("::1") => "[::1]",
         _ => "127.0.0.1",
