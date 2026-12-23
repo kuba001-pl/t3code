@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, Weak};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::browser::{Browser, Context, DownloadHandle};
+use super::chromium::{Browser, Context, DownloadHandle};
 use super::connection::{Session, lock};
 use super::dom::Element;
 use super::error::{Error, Kind, Result};

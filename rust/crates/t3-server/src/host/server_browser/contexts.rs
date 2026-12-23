@@ -38,10 +38,11 @@ pub struct Options {
 }
 
 type Key = (String, Option<String>);
+type Opening = Turn<Result<Arc<Context>>>;
 
 #[derive(Default)]
 struct State {
-    contexts: HashMap<Key, (u64, Turn<Result<Arc<Context>>>)>,
+    contexts: HashMap<Key, (u64, Opening)>,
     clearing: HashMap<Key, (u64, Turn<Result<()>>)>,
     browser: Option<(u64, Turn<Result<Arc<Browser>>>)>,
     closing: Option<Turn>,

@@ -1682,12 +1682,12 @@ fn work_page(timeline: Timeline, cursor: &Cursor, through: &str) -> Option<Value
         && anchor.facts.run_status.as_deref() == Some("rolled_back"))
     .then(|| {
         let mut facts = timeline.facts.clone();
-        facts.restore_run(rows.iter().filter_map(|row| {
-            (row["visibility"] == "inherited"
+        let mine = rows.iter().filter(|row| {
+            row["visibility"] == "inherited"
                 && str_field(row, "sourceThreadId") == Some(anchor.thread)
-                && run_id(&row["item"]) == run)
-                .then(|| id_text(&row["sourceItemId"]))
-        }));
+                && run_id(&row["item"]) == run
+        });
+        facts.restore_run(mine.map(|row| id_text(&row["sourceItemId"])));
         facts
     });
     let facts = restored.as_ref().unwrap_or(timeline.facts);

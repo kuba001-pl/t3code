@@ -2,7 +2,7 @@
 //! `playwright-core` gives the Node server: waits before actions, selectors, dialogs, downloads
 //! and navigation. What runs inside pages is Playwright's own script.
 
-mod browser;
+mod chromium;
 mod connection;
 mod dom;
 mod error;
@@ -14,7 +14,7 @@ mod live;
 mod navigation;
 mod page;
 
-pub use browser::{Browser, Context, ContextOptions, DownloadHandle};
+pub use chromium::{Browser, Context, ContextOptions, DownloadHandle};
 pub use connection::{Connection, Session};
 pub use dom::{FilePayload, Point, Rect};
 pub use error::{Error, Kind, Result};

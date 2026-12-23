@@ -252,8 +252,11 @@ impl Tab {
         self.with_capture(async move {
             tab.state().capturing += 1;
             let recording = tab.state().recording.clone();
-            let mut pausing: Vec<Turn> =
-                tab.viewers().iter().map(|viewer| viewer.pause()).collect();
+            let mut pausing: Vec<Turn> = tab
+                .viewers()
+                .iter()
+                .map(super::viewer::Viewer::pause)
+                .collect();
             pausing.extend(
                 recording
                     .as_ref()
@@ -262,8 +265,11 @@ impl Tab {
             settle(pausing).await;
             let result = work.await;
             tab.state().capturing -= 1;
-            let mut resuming: Vec<Turn> =
-                tab.viewers().iter().map(|viewer| viewer.resume()).collect();
+            let mut resuming: Vec<Turn> = tab
+                .viewers()
+                .iter()
+                .map(super::viewer::Viewer::resume)
+                .collect();
             resuming.extend(
                 recording
                     .as_ref()

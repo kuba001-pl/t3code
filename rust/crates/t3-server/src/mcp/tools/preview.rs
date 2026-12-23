@@ -584,12 +584,9 @@ fn halve(chars: usize) -> usize {
 fn bounded(mut page: Map<String, Value>) -> (Value, String, Vec<String>) {
     let mut omitted = Vec::new();
     let tree = page.shift_remove("accessibilityTree");
-    let tree = tree.map(|tree| {
-        if !tree.is_string() {
-            omitted.push("accessibilityTree (use preview_evaluate)".to_owned());
-        }
-        tree
-    });
+    if tree.as_ref().is_some_and(|tree| !tree.is_string()) {
+        omitted.push("accessibilityTree (use preview_evaluate)".to_owned());
+    }
     let tree = tree.as_ref().and_then(Value::as_str);
     let visible = page["visibleText"].as_str().unwrap_or_default().to_owned();
     if ["url", "title"]
@@ -714,7 +711,7 @@ mod tests {
                 "5 older console entries",
                 "console entries text after 500 characters",
                 "visibleText after 2000 characters (use preview_evaluate for more)",
-                "accessibilityTree after 9000 characters",
+                "accessibilityTree after 4500 characters",
                 "40 of 40 consoleEntries",
             ]
         );

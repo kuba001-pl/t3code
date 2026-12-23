@@ -361,7 +361,9 @@ impl Element {
                 .flatten()
                 .map(|quad| {
                     numbers(quad)
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|p| Point {
                             x: p[0] + offset.x,
                             y: p[1] + offset.y,

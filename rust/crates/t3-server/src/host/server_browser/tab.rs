@@ -457,9 +457,10 @@ impl Tab {
             }
             PageEvent::FileChooser(chooser) => {
                 let tab = self.clone();
-                let _ = self
-                    .choosers
-                    .push(async move { tab.offer_chooser(chooser).await });
+                drop(
+                    self.choosers
+                        .push(async move { tab.offer_chooser(chooser).await }),
+                );
             }
             PageEvent::Popup(popup) => {
                 let tab = self.clone();

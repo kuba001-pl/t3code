@@ -488,8 +488,8 @@ mod tests {
                 },
             )
         };
-        let _ = scroll(1);
-        let _ = scroll(2);
+        drop(scroll(1));
+        drop(scroll(2));
         let note_click = note.clone();
         let click = control.human("viewer", async move {
             note_click("click");

@@ -1412,7 +1412,7 @@ pub async fn assert_checkout_idle(
     state: &SharedState,
     operation: &str,
     cwd: &str,
-) -> Result<(), Value> {
+) -> Result<(), GitCommandError> {
     let root = driver::repository_root(cwd).await;
     let mut checkout_paths = vec![cwd.to_owned()];
     if let Some(root) = &root
@@ -1531,8 +1531,7 @@ pub async fn assert_checkout_idle(
         format!(
             "{names} {verb} still working in this checkout. Wait for {pronoun} to finish, or use a worktree for a separate branch."
         ),
-    )
-    .to_wire())
+    ))
 }
 
 #[cfg(test)]

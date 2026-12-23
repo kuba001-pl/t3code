@@ -196,7 +196,7 @@ async fn prepare_pull_request_thread(
         )
         .await
     {
-        return fail(error);
+        return fail(error.to_wire());
     }
     if driver::repository_root(cwd).await.is_none() {
         return fail(unresolved_driver(
