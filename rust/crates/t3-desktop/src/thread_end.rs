@@ -334,12 +334,14 @@ impl End<'_> {
         };
         let open = |id: SharedString, label: &str, muted: bool, thread: &ThreadShell| {
             let (session, thread) = (self.session.clone(), thread.id.clone());
-            link(id, label, muted, self.theme).on_click(move |event: &ClickEvent, _, cx| {
-                let intent = Intent::of(event, cx);
-                session.update(cx, |session, cx| {
-                    session.open_beside(thread.clone(), intent, cx);
-                });
-            })
+            link(id, label, muted, self.theme).on_click(
+                move |event: &ClickEvent, _, cx: &mut App| {
+                    let intent = Intent::of(event, cx);
+                    session.update(cx, |session, cx| {
+                        session.open_beside(thread.clone(), intent, cx);
+                    });
+                },
+            )
         };
         let names = children.iter().enumerate().map(|(index, child)| {
             let comma = (index + 1 < children.len()).then_some(",");
@@ -588,9 +590,9 @@ impl End<'_> {
         &self,
         run: &str,
         command: impl Fn(&mut Session, &str, Done, &mut Context<Session>) + 'static,
-    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + use<> {
+    ) -> Box<dyn Fn(&ClickEvent, &mut Window, &mut App)> {
         let (session, model, run) = (self.session.clone(), self.model.clone(), run.to_owned());
-        move |_, _, cx| {
+        Box::new(move |_, _, cx| {
             if model.read(cx).end.busy.is_some() {
                 return;
             }
@@ -600,7 +602,7 @@ impl End<'_> {
             });
             let done = Done(model.clone());
             session.update(cx, |session, cx| command(session, &run, done, cx));
-        }
+        })
     }
 
     /// `queuedRunMoves`, as buttons.
@@ -1055,7 +1057,7 @@ impl WorkDialog {
                     .border_color(theme.border)
                     .bg(theme.muted.opacity(0.2))
                     .p_3()
-                    .font_family(crate::assets::MONO_FONT)
+                    .font_family(crate::prefs::mono_font())
                     .text_xs()
                     .line_height(px(16.))
                     .child(ran)

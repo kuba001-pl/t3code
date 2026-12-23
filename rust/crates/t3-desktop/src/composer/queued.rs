@@ -254,6 +254,7 @@ impl Composer {
         let (thread, run) = (editing.thread.clone(), editing.run.clone());
         let composer = cx.entity().downgrade();
         let window = window.window_handle();
+        let held: Vec<String> = uploaded(&message.attachments).collect();
         self.session.update(cx, |session, cx| {
             session.edit_queued(&thread, &run, &message, cx, move |session, error, cx| {
                 let saved = error.is_none();
@@ -267,7 +268,7 @@ impl Composer {
                                 editing.saving = false;
                                 if saved {
                                     // What it holds now belongs to the queue.
-                                    editing.kept.extend(uploaded(&message.attachments));
+                                    editing.kept.extend(held);
                                 }
                             }
                             if saved {

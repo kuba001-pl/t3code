@@ -18,7 +18,7 @@ use gpui_kit::{
     px, rgb,
 };
 
-use crate::assets::MONO_FONT;
+use crate::prefs::mono_font;
 use crate::theme::{RADIUS, Theme};
 use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
@@ -124,7 +124,7 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
     let title = if file_icon == "pierre-default" {
         // No specific icon: the language itself, in mono `text-2xs`.
         div()
-            .font_family(MONO_FONT)
+            .font_family(mono_font())
             .text_size(px(11.))
             .truncate()
             .child(data.lang.clone())
@@ -266,7 +266,7 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
         .py(px(12.8))
         .text_size(px(13.))
         .line_height(px(17.875))
-        .font_family(MONO_FONT);
+        .font_family(mono_font());
     code_style.border_widths.top = Some(px(0.).into());
     code_style.border_widths.bottom = Some(px(0.).into());
     code_style.border_widths.left = Some(px(0.).into());

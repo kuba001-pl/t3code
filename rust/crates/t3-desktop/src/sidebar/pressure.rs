@@ -4,9 +4,8 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, Context, Div, Entity, FontWeight, Global, InteractiveElement,
-    IntoElement, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    anchored, deferred, div, point, px,
+    Anchor, AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, StatefulInteractiveElement, Styled, anchored, deferred, div, point, px,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,11 +14,10 @@ use t3_client::t3_protocol::shell::ServerKey;
 
 use super::Sidebar;
 use crate::force_stop::{force_stop, is_stopping};
-use crate::session::{Machine, Session};
+use crate::session::Machine;
 use crate::settings::pages::diagnostics::bytes;
 use crate::theme::Theme;
 use crate::time;
-use crate::toast::{self, Toast};
 use crate::ui::{Tipped as _, icon, link, popup};
 
 /// `HOST_PRESSURE_KINDS`: what ends turns first, what slows them after it.

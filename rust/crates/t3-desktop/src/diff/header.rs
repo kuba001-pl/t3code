@@ -12,8 +12,8 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use super::{Choice, DiffPanel, GitKind, Menu, Resolved};
-use crate::assets::MONO_FONT;
 use crate::bridge;
+use crate::prefs::mono_font;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon, popup};
 
@@ -667,7 +667,7 @@ fn scope_menu(
                         div()
                             .flex_none()
                             .px_2()
-                            .font_family(MONO_FONT)
+                            .font_family(mono_font())
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(sha.chars().take(7).collect::<String>()),
@@ -1031,7 +1031,7 @@ pub fn render(
         left = left.child(
             div()
                 .flex_none()
-                .font_family(MONO_FONT)
+                .font_family(mono_font())
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(sha.chars().take(7).collect::<String>()),
@@ -1144,7 +1144,7 @@ pub fn render(
                 .items_center()
                 .gap_1()
                 .mr_1()
-                .font_family(MONO_FONT)
+                .font_family(mono_font())
                 .text_size(px(11.))
                 .child(
                     div()

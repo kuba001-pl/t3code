@@ -472,7 +472,7 @@ fn key_field(
         .id(SharedString::from(format!("kb-key-{eid}")))
         .child(
             widgets::field(theme, Some(176.))
-                .font_family(crate::assets::MONO_FONT)
+                .font_family(crate::prefs::mono_font())
                 .when(recording, |field| {
                     field.border_color(theme.primary).child(
                         div()

@@ -8,13 +8,13 @@ use gpui_kit::{
     Window, div, px,
 };
 
-use crate::assets::UI_FONT;
 use crate::attachment_view::{
     self, AttachFile, Closed, FilePreview, Lightbox, OpenAttachments, Origin, PreviewEvent,
 };
 use crate::composer::{Composer, ConfirmRemoveImage};
 use crate::device_float::{DeviceFloat, InsetsChanged};
 use crate::palette::{Palette, PaletteEvent};
+use crate::prefs::ui_font;
 use crate::right_panel::RightPanel;
 use crate::session::{RequestThreadExit, Selection, Session, ThreadExit};
 use crate::sidebar::Sidebar;
@@ -117,6 +117,96 @@ struct PendingConfirm {
 }
 
 impl Workspace {
+    /// A layer over the chat that keeps its keys.
+    fn is_covered(&self) -> bool {
+        self.palette.is_some()
+            || self.settings.is_some()
+            || self.usage.is_some()
+            || self.lightbox.is_some()
+            || self.thread_dialog.is_some()
+            || self.custom_snooze.is_some()
+            || self.guest_share.is_some()
+            || self.theme_editor.is_some()
+            || self.theme_add.is_some()
+            || self.device_setup.is_some()
+            || self.attachment_preview.is_some()
+            || self.confirm.is_some()
+    }
+
+    /// The shortcuts of the composer and of the strip under a draft's composer.
+    fn run_composer_command(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_covered() || self.session.read(cx).page != crate::session::Page::Chat {
+            return;
+        }
+        let answered = self
+            .composer
+            .update(cx, |composer, cx| composer.run_command(command, window, cx));
+        if answered || !self.composer.read(cx).shows_strip(cx) {
+            return;
+        }
+        self.branch_toolbar.update(cx, |strip, cx| match command {
+            "composer.host" => strip.toggle_run_on(window, cx),
+            "composer.mode" => strip.toggle_permissions(window, cx),
+            "composer.workspace" if strip.offers_workspaces(cx) => strip.toggle_menu(window, cx),
+            "composer.branch" if strip.offers_branches(cx) => {
+                strip.toggle_picker(false, window, cx);
+            }
+            _ => {}
+        });
+    }
+
+    /// A key nothing else took: Escape closes the find bar, then stops the turn; text starts the
+    /// prompt when the focus is on nothing that takes it.
+    fn unclaimed_key(
+        &mut self,
+        event: &gpui_kit::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stack = window.context_stack();
+        let within = |name: &str| stack.iter().any(|context| context.contains(name));
+        let chat = self.session.read(cx).page == crate::session::Page::Chat;
+        if self.is_covered() || within("Terminal") || !chat {
+            return;
+        }
+        let keys = &event.keystroke;
+        if keys.key == "escape" && !keys.modifiers.modified() {
+            let find = self.thread_view_entity.read(cx).find.clone();
+            let found = find.update(cx, |find, cx| {
+                let open = find.is_open();
+                if open {
+                    find.close(cx);
+                }
+                open
+            });
+            let stops = !found
+                && (!within("Input")
+                    || self
+                        .composer
+                        .update(cx, |composer, cx| composer.is_empty_and_focused(window, cx)))
+                && crate::keybindings::is_bound("thread.stop", "escape", cx);
+            if stops {
+                self.session.update(cx, |session, cx| session.interrupt(cx));
+            }
+            if found || stops {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let idle = self.focus.is_focused(window)
+            || stack
+                .last()
+                .is_some_and(|context| context.contains("TextView"));
+        let taken = idle
+            && !event.is_held
+            && self
+                .composer
+                .update(cx, |composer, cx| composer.take_key(event, window, cx));
+        if taken {
+            cx.stop_propagation();
+        }
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session = cx.new(Session::new);
         cx.set_global(crate::session::SessionHandle(session.clone()));
@@ -2098,7 +2188,7 @@ impl Render for Workspace {
             .relative()
             .size_full()
             .bg(theme.background)
-            .font_family(UI_FONT)
+            .font_family(ui_font())
             // `pointermove`, `keydown`, `wheel`: the activity report's recent-interaction signal.
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
             .on_mouse_move(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
@@ -2126,24 +2216,12 @@ impl Render for Workspace {
             }))
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                    let keys = &event.keystroke;
-                    if keys.key != "escape"
-                        || keys.modifiers.modified()
-                        || this.palette.is_some()
-                        || window
-                            .context_stack()
-                            .iter()
-                            .any(|context| context.contains("Terminal"))
-                    {
-                        return;
-                    }
-                    let find = this.thread_view_entity.read(cx).find.clone();
-                    find.update(cx, |find, cx| {
-                        if find.is_open() {
-                            find.close(cx);
-                            cx.stop_propagation();
-                        }
-                    });
+                    this.unclaimed_key(event, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, run: &crate::composer::keys::Run, window, cx| {
+                    this.run_composer_command(&run.0, window, cx);
                 }),
             )
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {

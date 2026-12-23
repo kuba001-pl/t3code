@@ -35,7 +35,7 @@ use crate::theme::{TOPBAR_HEIGHT, Theme};
 use crate::thread_list::Shelves;
 use crate::thread_menu::Entry;
 use crate::thread_rename::Rename;
-use crate::ui::{Tipped, icon, indicator_style, popup, provider_icon, theme};
+use crate::ui::{Tipped, icon, indicator_style, provider_icon, theme};
 use crate::{ToggleSidebar, snooze, time};
 
 /// `rounded-md`.
@@ -50,7 +50,7 @@ pub struct Sidebar {
     /// The listed threads by shelf, sorted; rebuilt when the shell, the settings or the search
     /// change, or a snooze wakes.
     shelves: Shelves,
-    shelves_for: Option<(u64, u64, String, Grouping)>,
+    shelves_for: Option<(u64, u64, String, Grouping, bool)>,
     /// `project_groups::shared_names`, rebuilt with the shelves.
     project_names: HashMap<ProjectId, String>,
     /// Rebuilds the shelves at the next snooze wake.
@@ -1058,7 +1058,6 @@ impl Sidebar {
             let session = self.session.read(cx);
             snooze::presets(session.snooze_presets.as_ref(), time::now_ms())
         };
-        let hover = theme.accent;
         let has_presets = !presets.is_empty();
         let custom_thread = thread.id.clone();
         let custom = crate::menu::item("snooze-custom", "Custom…", theme).on_click(cx.listener(
@@ -1315,6 +1314,11 @@ impl Sidebar {
                 )
                 .child(notice.summary())
         });
+        let hidden = crate::settings::store::client_read("hiddenNavigationEntries", cx);
+        let hides = |entry: &str| {
+            let entries = hidden.as_array();
+            entries.is_some_and(|entries| entries.iter().any(|hidden| hidden == entry))
+        };
         if session.page != crate::session::Page::Chat {
             // `isSidebarUtilityPage`: one Back button in place of the utility icons.
             let session = self.session.clone();
@@ -1364,16 +1368,18 @@ impl Sidebar {
                     });
                 }
             }))
-            .child({
+            .when(!hides("pullRequests"), |row| {
                 let session = self.session.clone();
-                item("git-pull-request-arrow", "Pull requests").on_click(move |_, _, cx| {
-                    session.update(cx, |session, cx| {
-                        session.open_page(crate::session::Page::PullRequests, cx);
-                    });
-                })
+                row.child(item("git-pull-request-arrow", "Pull requests").on_click(
+                    move |_, _, cx| {
+                        session.update(cx, |session, cx| {
+                            session.open_page(crate::session::Page::PullRequests, cx);
+                        });
+                    },
+                ))
             })
             // Issues only when the server advertises them (`useIssuesSupported`).
-            .when(issues, |row| {
+            .when(issues && !hides("issues"), |row| {
                 let session = self.session.clone();
                 row.child(item("circle-dot", "Issues").on_click(move |_, _, cx| {
                     session.update(cx, |session, cx| {
@@ -1381,11 +1387,13 @@ impl Sidebar {
                     });
                 }))
             })
-            .child({
+            .when(!hides("usage"), |row| {
                 let session = self.session.clone();
-                item("chart-no-axes-column", "Usage").on_click(move |_, _, cx| {
-                    session.update(cx, |_, cx| cx.emit(crate::session::OpenUsage));
-                })
+                row.child(
+                    item("chart-no-axes-column", "Usage").on_click(move |_, _, cx| {
+                        session.update(cx, |_, cx| cx.emit(crate::session::OpenUsage));
+                    }),
+                )
             })
             .children(undo)
     }
@@ -1398,12 +1406,13 @@ impl Sidebar {
             session.config_version,
             query,
             Grouping::current(cx),
+            crate::prefs::working_shelf(),
         );
         if self.shelves_for.as_ref() == Some(&key) {
             return;
         }
         let grouped = session.lists_groups();
-        self.shelves = Shelves::of(&session.shell, &key.2, time::now_ms(), grouped);
+        self.shelves = Shelves::of(&session.shell, &key.2, time::now_ms(), grouped, key.4);
         self.project_names = crate::project_groups::shared_names(session, cx);
         self.shelves_for = Some(key);
         let Some(wake) = self.shelves.next_wake_ms else {

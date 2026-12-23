@@ -20,9 +20,9 @@ use super::body::{self, Arguments, Changes, Excerpt};
 use super::detail::Fetched;
 use super::row::{Place, bare_code, chained, fetched_item, ring};
 use super::{Action, action, answers, fields, kind, text, trimmed};
-use crate::assets::MONO_FONT;
 use crate::diff::OpenToolDiff;
 use crate::highlight;
+use crate::prefs::mono_font;
 use crate::settings::widgets::outline_button;
 use crate::theme::Theme;
 use crate::timeline::display_path;
@@ -626,7 +626,7 @@ fn read(
         .text_color(theme.foreground.opacity(0.9))
         .children(rows);
     framed(theme)
-        .font_family(MONO_FONT)
+        .font_family(mono_font())
         .text_size(CODE)
         .line_height(LINE)
         .child(
@@ -694,7 +694,7 @@ fn matches(
     let theme = &place.theme;
     let text = |element: gpui_kit::Stateful<Div>| {
         element
-            .font_family(MONO_FONT)
+            .font_family(mono_font())
             .text_size(CODE)
             .line_height(LINE)
     };
@@ -829,7 +829,7 @@ impl Panel {
                     _ => panel.mt(px(2.)).mb(px(6.)).pb_2(),
                 })
                 .when(count == 0, Styled::hidden)
-                .font_family(MONO_FONT)
+                .font_family(mono_font())
                 .text_size(CODE)
                 .line_height(LINE)
                 .children(parts)
@@ -963,7 +963,7 @@ impl Part {
                     .children(counts.map(|(added, removed)| {
                         div()
                             .flex()
-                            .font_family(crate::assets::UI_FONT)
+                            .font_family(crate::prefs::ui_font())
                             .text_xs()
                             .child(div().text_color(success()).child(format!("+{added} ")))
                             .child(
@@ -980,7 +980,7 @@ impl Part {
                             true,
                             theme,
                         )
-                        .font_family(crate::assets::UI_FONT)
+                        .font_family(crate::prefs::ui_font())
                         .tab_index(0)
                         .focus_visible(move |style| style.shadow(vec![ring]))
                         .on_click(move |_, _, cx| {
@@ -1054,7 +1054,7 @@ fn links_of(
         .flex()
         .flex_col()
         .gap(px(6.))
-        .font_family(crate::assets::UI_FONT)
+        .font_family(crate::prefs::ui_font())
         .text_xs()
         .line_height(px(16.))
         .children(links.into_iter().enumerate().map(one))

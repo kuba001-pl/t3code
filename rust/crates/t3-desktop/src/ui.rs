@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, Hsla, InteractiveElement, ParentElement, Pixels, SharedString, Styled, Svg,
-    div, px, svg,
+    App, Div, ElementId, FontWeight, Hsla, InteractiveElement, ParentElement, Pixels, SharedString,
+    Stateful, Styled, Svg, div, px, svg,
 };
 use t3_client::store::ThreadIndicator;
 
@@ -78,7 +78,7 @@ pub fn button(
     label: impl Into<SharedString>,
     kind: ButtonKind,
     theme: &Theme,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+) -> Stateful<Div> {
     icon_button(id, None, label, kind, theme)
 }
 
@@ -87,12 +87,12 @@ pub fn inline_button(
     id: &'static str,
     label: impl Into<SharedString>,
     theme: &Theme,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
         .cursor_pointer()
-        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .hover(Styled::underline)
         .child(label.into())
@@ -121,7 +121,7 @@ pub fn icon_button(
     label: impl Into<SharedString>,
     kind: ButtonKind,
     theme: &Theme,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+) -> Stateful<Div> {
     let ink = match kind {
         ButtonKind::Primary | ButtonKind::PrimaryDisabled => theme.primary_foreground,
         ButtonKind::Outline => theme.muted_foreground,
@@ -137,7 +137,7 @@ pub fn icon_button(
         .px(px(if kind == ButtonKind::Outline { 9. } else { 10. }))
         .rounded(RADIUS)
         .text_sm()
-        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .children(glyph.map(|glyph| icon(glyph, px(16.), ink)))
         .child(label.into());
@@ -183,7 +183,7 @@ pub fn pin_button(
     active: bool,
     theme: &Theme,
     cx: &App,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+) -> Stateful<Div> {
     let verb = if pinned { "Unpin" } else { "Pin" };
     let shortcut = crate::keybindings::shortcut("thread.pin", "mod+shift+p", cx)
         .map(|spec| format!(" ({})", crate::keybindings::label(&spec)));
@@ -434,9 +434,9 @@ pub fn outline(theme: &Theme) -> gpui_kit::BoxShadow {
 }
 
 /// The tooltip surface, for popovers placed by their owner (`side="bottom"` and the like).
-pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
+pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
-        .font_family(crate::assets::UI_FONT)
+        .font_family(crate::prefs::ui_font())
         .px_2()
         .py_1()
         .rounded(px(6.))
@@ -451,11 +451,7 @@ pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
 }
 
 /// `ThreadHoverCard`: a thread's title over a few lines about it.
-pub fn thread_card(
-    title: String,
-    lines: Vec<gpui_kit::AnyElement>,
-    theme: &Theme,
-) -> gpui_kit::Div {
+pub fn thread_card(title: String, lines: Vec<gpui_kit::AnyElement>, theme: &Theme) -> Div {
     popup(theme)
         .max_w(px(320.))
         .p_3()
@@ -469,7 +465,7 @@ pub fn thread_card(
                 .min_w_0()
                 .truncate()
                 .line_height(px(15.))
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(title),
         )
@@ -484,10 +480,7 @@ pub fn thread_card(
         )
 }
 
-pub fn thread_card_line(
-    mark: impl gpui_kit::IntoElement,
-    text: impl gpui_kit::IntoElement,
-) -> gpui_kit::Div {
+pub fn thread_card_line(mark: impl gpui_kit::IntoElement, text: impl gpui_kit::IntoElement) -> Div {
     div()
         .flex()
         .min_w_0()
@@ -547,7 +540,7 @@ fn with_tip<E: gpui_kit::StatefulInteractiveElement + ParentElement>(
 
 /// `topbar-scroll-fade`: what scrolls away under a header fades out over its last 24px. The
 /// CSS mask's curve, as two straight pieces.
-pub fn top_fade(background: Hsla) -> gpui_kit::Div {
+pub fn top_fade(background: Hsla) -> Div {
     let piece = |from: f32, to: f32, height: f32| {
         div().h(px(height)).bg(gpui_kit::linear_gradient(
             180.,
@@ -581,7 +574,7 @@ pub fn css_blur<E: Styled>(mut element: E) -> E {
 }
 
 /// A menu or picker surface (`dropdown-glass`, `rounded-lg`, the menu shadow).
-pub fn popup(theme: &Theme) -> gpui_kit::Div {
+pub fn popup(theme: &Theme) -> Div {
     let (border, shadow) = if theme.is_dark() {
         (
             gpui_kit::white().opacity(0.1),
@@ -656,11 +649,7 @@ pub fn edge_fades(
 /// for a `relative` parent of the scrolled element. The thumb is painted from the scroll handle at
 /// paint time, so scrolling moves it without a re-render, and nothing animates or keeps a timer
 /// (gpui-base's scrollbar kept the window repainting after each scroll).
-pub fn scrollbar(
-    handle: &gpui_kit::ScrollHandle,
-    group: &'static str,
-    theme: &Theme,
-) -> gpui_kit::Div {
+pub fn scrollbar(handle: &gpui_kit::ScrollHandle, group: &'static str, theme: &Theme) -> Div {
     let thumb: Hsla = if theme.is_dark() {
         gpui_kit::white().opacity(0.36)
     } else {
@@ -760,15 +749,15 @@ pub fn split_for_middle_truncate(value: &str) -> Option<(String, String)> {
 
 /// The width of one line of Inter at `size`.
 pub fn text_width(text: &str, size: Pixels, window: &gpui_kit::Window) -> Pixels {
-    font_width(text, crate::assets::UI_FONT, size, window)
+    font_width(text, crate::prefs::ui_font(), size, window)
 }
 
 /// The width of one line of the code font at `size`.
 pub fn mono_width(text: &str, size: Pixels, window: &gpui_kit::Window) -> Pixels {
-    font_width(text, crate::assets::MONO_FONT, size, window)
+    font_width(text, crate::prefs::mono_font(), size, window)
 }
 
-fn font_width(text: &str, font: &'static str, size: Pixels, window: &gpui_kit::Window) -> Pixels {
+fn font_width(text: &str, font: SharedString, size: Pixels, window: &gpui_kit::Window) -> Pixels {
     if text.is_empty() {
         return px(0.);
     }
@@ -824,7 +813,7 @@ pub fn fit_middle(
 
 /// `MiddleTruncate`: the head truncates with "…" against the whole tail, so a long branch
 /// keeps its last segment. Fills (and never exceeds) its container's width.
-pub fn middle_truncate(value: impl Into<SharedString>) -> gpui_kit::Div {
+pub fn middle_truncate(value: impl Into<SharedString>) -> Div {
     let value: SharedString = value.into();
     let row = div()
         .flex()
@@ -881,7 +870,7 @@ const GRIP: Pixels = px(15.);
 
 /// The web's `Textarea` placeholder: half the ink, over an empty field (the input component's own
 /// placeholder color is app-wide). Goes in a `relative` parent, `left`/`top` inside its border.
-pub fn textarea_hint(text: &'static str, left: f32, top: f32, theme: &Theme) -> gpui_kit::Div {
+pub fn textarea_hint(text: &'static str, left: f32, top: f32, theme: &Theme) -> Div {
     div()
         .absolute()
         .left(px(left))
@@ -1009,7 +998,7 @@ impl gpui_kit::RenderOnce for Resizable {
 }
 
 /// `EmptyMedia variant="icon"`: a 36px card with the glyph over two smaller tilted copies.
-pub fn empty_media(glyph: &str, theme: &Theme) -> gpui_kit::Div {
+pub fn empty_media(glyph: &str, theme: &Theme) -> Div {
     const SIZE: f32 = 36.;
     const CORNER: f32 = 6.;
     let (fill, line) = (theme.card, theme.border);

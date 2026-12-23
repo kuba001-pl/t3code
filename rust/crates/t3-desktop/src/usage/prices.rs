@@ -512,7 +512,7 @@ impl PriceDialog {
                 field.border_color(theme.destructive.opacity(0.36))
             })
             .when(mono, |field| {
-                tabular(field).font_family(crate::assets::MONO_FONT)
+                tabular(field).font_family(crate::prefs::mono_font())
             })
             .when(locked, |field| field.opacity(0.64))
             .child(

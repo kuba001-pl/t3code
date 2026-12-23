@@ -892,7 +892,7 @@ pub(super) fn bare_code(ink: Hsla) -> StyleRefinement {
         .text_size(super::panel::CODE)
         .line_height(super::panel::LINE)
         .text_color(ink)
-        .font_family(crate::assets::MONO_FONT);
+        .font_family(crate::prefs::mono_font());
     style.border_widths.top = Some(px(0.).into());
     style.border_widths.bottom = Some(px(0.).into());
     style.border_widths.left = Some(px(0.).into());

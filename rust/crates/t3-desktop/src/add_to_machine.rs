@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ProjectId;
 use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 
-use crate::assets::MONO_FONT;
 use crate::clone_url::{self, Protocol};
 use crate::dialog::{self, Dismissed};
+use crate::prefs::mono_font;
 use crate::project_groups;
 use crate::session::Session;
 use crate::settings::bytes_text;
@@ -332,7 +332,7 @@ impl AddToMachineDialog {
             div()
                 .flex()
                 .min_w_0()
-                .font_family(MONO_FONT)
+                .font_family(mono_font())
                 .text_xs()
                 .line_height(px(16.))
                 .text_color(muted)
@@ -597,7 +597,7 @@ impl AddToMachineDialog {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_family(MONO_FONT)
+                            .font_family(mono_font())
                             .text_xs()
                             .line_height(px(16.))
                             .text_color(theme.foreground)
@@ -697,7 +697,7 @@ impl Render for AddToMachineDialog {
                     .child(
                         div()
                             .truncate()
-                            .font_family(MONO_FONT)
+                            .font_family(mono_font())
                             .text_xs()
                             .line_height(px(16.))
                             .text_color(theme.muted_foreground)

@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 
 /// How long typed letters count as one word (`TYPEAHEAD_RESET_MS`).
-const TYPING: Duration = Duration::from_millis(500);
+pub const TYPING: Duration = Duration::from_millis(500);
 /// More rows than any menu has.
 const MOST: usize = 1000;
 
@@ -283,7 +283,7 @@ fn show(row: &Bounds<Pixels>, scroll: &ScrollHandle) {
 }
 
 /// The row that starts with what was typed. One letter, also when repeated, goes on to the next.
-fn typed_row(names: &[String], typed: &str, at: Option<usize>) -> Option<usize> {
+pub fn typed_row(names: &[String], typed: &str, at: Option<usize>) -> Option<usize> {
     let mut letters = typed.chars();
     let first = letters.next()?;
     let repeated = letters.all(|letter| letter == first);

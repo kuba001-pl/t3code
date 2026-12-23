@@ -21,8 +21,8 @@ use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
 use self::logic::{Member, Overview, Row, Stop, Timing, is_active, text};
-use crate::assets::MONO_FONT;
 use crate::context_menu::{self, Item, KeyOutcome, MenuState};
+use crate::prefs::mono_font;
 use crate::session::{Session, request};
 use crate::settings::widgets::ghost_button;
 use crate::theme::Theme;
@@ -796,7 +796,7 @@ impl Subagents {
                     .items_center()
                     .gap(px(2.))
                     .max_w(px(112.))
-                    .font_family(MONO_FONT)
+                    .font_family(mono_font())
                     .child(icon("git-branch", px(10.), theme.muted_foreground))
                     .child(middle_truncate(branch))
                     .into_any_element(),

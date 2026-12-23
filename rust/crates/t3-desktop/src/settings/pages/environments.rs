@@ -802,7 +802,7 @@ fn diagnosis_panel(
     let (labels, values): (Vec<_>, Vec<_>) = diagnosis.facts.iter().cloned().unzip();
     let facts =
         div()
-            .font_family(crate::assets::MONO_FONT)
+            .font_family(crate::prefs::mono_font())
             .children(labels.into_iter().zip(values).map(|(label, value)| {
                 div()
                     .flex()
@@ -883,7 +883,7 @@ impl Render for DraggedRoute {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = crate::ui::theme(cx);
         div()
-            .font_family(crate::assets::UI_FONT)
+            .font_family(crate::prefs::ui_font())
             .px_2()
             .py_2()
             .rounded(px(6.))

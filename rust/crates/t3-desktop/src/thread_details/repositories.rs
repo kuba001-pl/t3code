@@ -463,7 +463,7 @@ impl ThreadDetails {
             .filter(|_| is_repo)
             .map(|number| {
                 div()
-                    .font_family(crate::assets::UI_FONT)
+                    .font_family(crate::prefs::ui_font())
                     .font_weight(FontWeight::NORMAL)
                     .text_color(muted)
                     .child(format!("#{number}"))
@@ -508,7 +508,7 @@ impl ThreadDetails {
                                 .ml_auto()
                                 .pl_2()
                                 .gap_2()
-                                .font_family(crate::assets::MONO_FONT)
+                                .font_family(crate::prefs::mono_font())
                                 .children(number)
                                 .children(changes),
                         ),

@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use t3_client::t3_protocol::thread::{ItemStatus, TurnItem, TurnItemBody};
 
-use crate::assets::MONO_FONT;
+use crate::prefs::mono_font;
 use crate::reply::ReplyRequested;
 use crate::session::Session;
 use crate::session::rewind::Target;
@@ -104,6 +104,18 @@ pub fn prompt_link(prompt: &str, context: &[(&str, String)]) -> Option<String> {
         .append_pair("prompt", prompt)
         .extend_pairs(context);
     Some(link.into())
+}
+
+/// The footer with a link before its time, which shows with it.
+pub fn led_by(link: Option<AnyElement>, footer: gpui_kit::Div) -> gpui_kit::Div {
+    let link = link.map(|link| {
+        div()
+            .opacity(0.)
+            .group_hover(GROUP, |style| style.opacity(1.))
+            .child(link)
+    });
+    let line = div().flex().items_center().gap_2();
+    line.children(link).child(footer)
 }
 
 /// `rewind` goes back to before the message, where the thread can.
@@ -238,7 +250,7 @@ fn status_badge(item: &TurnItem, theme: &Theme) -> gpui_kit::Div {
         .border_color(theme.border.opacity(0.7))
         .px(px(6.))
         .py(px(2.))
-        .font_family(MONO_FONT)
+        .font_family(mono_font())
         .text_size(px(10.))
         .line_height(px(14.))
         .text_color(theme.muted_foreground)

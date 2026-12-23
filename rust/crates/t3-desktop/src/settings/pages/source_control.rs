@@ -250,7 +250,7 @@ fn discovery_row(
                         .children(version.filter(|_| available).map(|version| {
                             div()
                                 .text_xs()
-                                .font_family(crate::assets::MONO_FONT)
+                                .font_family(crate::prefs::mono_font())
                                 .text_color(theme.muted_foreground)
                                 .child(version)
                         })),

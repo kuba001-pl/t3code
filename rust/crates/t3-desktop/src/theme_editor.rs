@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
-use crate::assets::MONO_FONT;
+use crate::prefs::mono_font;
 use crate::settings::widgets::{fade, field, focus_ring, ghost_button, shadow_xs, switch};
 use crate::settings::{hex_to_hsv, hsv_to_hex};
 use crate::theme::{Appearance, RADIUS, RADIUS_XL, Theme};
@@ -887,7 +887,7 @@ impl ThemeEditor {
             )
             .child(
                 field(theme, Some(112.))
-                    .font_family(MONO_FONT)
+                    .font_family(mono_font())
                     .text_xs()
                     .px(px(9.))
                     .when(focused, |field| focus_ring(field, theme))
@@ -1060,7 +1060,7 @@ impl ThemeEditor {
                             field.child(div().flex_none().size(px(14.)).rounded_full().bg(current))
                         })
                         .child(
-                            div().flex_1().min_w_0().font_family(MONO_FONT).child(
+                            div().flex_1().min_w_0().font_family(mono_font()).child(
                                 Input::new(input)
                                     .appearance(false)
                                     .px_0()
@@ -1243,7 +1243,7 @@ impl ThemeEditor {
                             .border_1()
                             .border_color(theme.input)
                             .bg(theme.code_background)
-                            .font_family(MONO_FONT)
+                            .font_family(mono_font())
                             .child(
                                 div().text_xs().line_height(px(20.)).child(
                                     Textarea::new(&self.css)

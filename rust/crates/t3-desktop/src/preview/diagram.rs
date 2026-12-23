@@ -18,8 +18,8 @@ use t3_preview::protocol::{Failure, Kind, Reply, Request};
 
 use super::texture;
 use super::worker::{Answered, OPEN_TIME, REQUEST_TIME, Stopped, Worker};
-use crate::assets::MONO_FONT;
 use crate::attachment_view::{Item, OpenAttachments};
+use crate::prefs::mono_font;
 use crate::theme::{RADIUS, Theme};
 use crate::ui::theme;
 
@@ -304,7 +304,7 @@ impl Render for DiagramView {
                 .py(px(12.8))
                 .text_size(px(13.))
                 .line_height(px(17.875))
-                .font_family(MONO_FONT)
+                .font_family(mono_font())
                 .child(self.source.clone())
                 .into_any_element(),
             Some(Err(message)) => failure(message, &self.source, &theme).into_any_element(),
@@ -364,7 +364,7 @@ fn failure(message: &SharedString, source: &SharedString, theme: &Theme) -> gpui
                 .border_1()
                 .border_color(theme.code_block_border)
                 .bg(theme.code_block)
-                .font_family(MONO_FONT)
+                .font_family(mono_font())
                 .child(source.clone()),
         )
 }

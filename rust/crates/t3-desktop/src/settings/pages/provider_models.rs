@@ -1027,7 +1027,7 @@ fn model_row(
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .font_family(crate::assets::MONO_FONT)
+                            .font_family(crate::prefs::mono_font())
                             .text_size(px(11.))
                             .text_color(widgets::fade(theme.muted_foreground, 0.7))
                             .child(model.slug.clone()),

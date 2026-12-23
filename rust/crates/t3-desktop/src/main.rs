@@ -53,6 +53,7 @@ mod peer_links;
 mod permissions;
 mod plan_card;
 mod pr_detail;
+mod prefs;
 mod preview;
 mod project_groups;
 mod project_icon;
@@ -63,6 +64,7 @@ mod reply;
 mod right_panel;
 mod saved_views;
 mod sent_attachments;
+mod sent_message;
 mod session;
 mod settings;
 mod side_chat;
@@ -285,6 +287,36 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
         (pick("cmd-shift-2", "ctrl-@"), "usage.period.week", usage),
         (pick("cmd-shift-3", "ctrl-#"), "usage.period.month", usage),
         (pick("cmd-shift-4", "ctrl-$"), "usage.period.quarter", usage),
+        (
+            pick("cmd-shift-m", "ctrl-shift-m"),
+            "modelPicker.toggle",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-h", "ctrl-shift-h"),
+            "composer.host",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-e", "ctrl-shift-e"),
+            "composer.effort",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-a", "ctrl-shift-a"),
+            "composer.mode",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-x", "ctrl-shift-x"),
+            "composer.workspace",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-g", "ctrl-shift-g"),
+            "composer.branch",
+            not_terminal,
+        ),
     ]
 }
 
@@ -330,6 +362,7 @@ fn main() -> std::process::ExitCode {
             gpui_kit::init(cx);
             assets::load_fonts(cx);
             dialog::init(cx);
+            prefs::apply(cx);
             set_appearance_mode(
                 match std::env::var("T3_DESKTOP_THEME").as_deref() {
                     Ok("light") => AppearanceMode::Light,

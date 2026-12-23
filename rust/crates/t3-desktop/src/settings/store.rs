@@ -126,4 +126,5 @@ pub fn set_client(entries: Vec<(String, Value)>, cx: &mut App) {
         settings.values.insert(key, value);
     }
     settings.save();
+    crate::prefs::apply(cx);
 }

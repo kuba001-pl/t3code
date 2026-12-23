@@ -18,7 +18,7 @@ use gpui_kit::{
 use super::model::{Row, breadcrumbs, name_of};
 use super::table::{TablePreview, delimiter};
 use super::{FileState, FilesPanel, Text};
-use crate::assets::MONO_FONT;
+use crate::prefs::mono_font;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon, popup, theme};
 
@@ -91,7 +91,7 @@ impl CodeGutter {
         let text = SharedString::from((line + 1).to_string());
         let run = TextRun {
             len: text.len(),
-            font: gpui_kit::font(MONO_FONT),
+            font: gpui_kit::font(mono_font()),
             color: if active { self.active } else { self.number },
             background_color: None,
             underline: None,
@@ -243,7 +243,7 @@ pub(crate) fn source_preview(
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .font_family(MONO_FONT)
+        .font_family(mono_font())
         .text_size(px(CODE_SIZE))
         .line_height(px(LINE_HEIGHT))
         .child(
@@ -861,7 +861,7 @@ impl FilesPanel {
                     .hover(move |style| style.bg(hover))
                     .child(icon("chevron-down", px(16.), theme.muted_foreground))
                     .when(!menu_open, |button| button.tip("Choose editor"))
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.editor_menu = !this.editor_menu;
                         cx.notify();
                     })),
@@ -1186,7 +1186,7 @@ impl FilesPanel {
                                     .child("Attempted path")
                                     .child(
                                         div()
-                                            .font_family(MONO_FONT)
+                                            .font_family(mono_font())
                                             .text_color(theme.foreground)
                                             .child(break_all(&attempted)),
                                     )
@@ -1426,7 +1426,7 @@ fn break_all(text: &str) -> String {
 fn workspace_note(cwd: &str, color: Hsla) -> StyledText {
     let (lead, path) = ("Workspace folder: ", break_all(cwd));
     let tail = ". Check the link's path or locate the file in Files.";
-    let run = |len, family: &'static str| TextRun {
+    let run = |len, family: SharedString| TextRun {
         len,
         font: gpui_kit::font(family),
         color,
@@ -1435,9 +1435,9 @@ fn workspace_note(cwd: &str, color: Hsla) -> StyledText {
         strikethrough: None,
     };
     let runs = vec![
-        run(lead.len(), crate::assets::UI_FONT),
-        run(path.len(), MONO_FONT),
-        run(tail.len(), crate::assets::UI_FONT),
+        run(lead.len(), crate::prefs::ui_font()),
+        run(path.len(), mono_font()),
+        run(tail.len(), crate::prefs::ui_font()),
     ];
     StyledText::new(format!("{lead}{path}{tail}")).with_runs(runs)
 }

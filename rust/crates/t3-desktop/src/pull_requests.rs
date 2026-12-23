@@ -12,10 +12,9 @@ use std::time::Duration;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Div, ElementId, Entity, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window,
-    deferred, div, px,
+    AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, deferred, div, px,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ProjectId;
@@ -24,18 +23,18 @@ use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 
 use gpui_kit::Focusable as _;
 
-use crate::assets::MONO_FONT;
 use crate::diff::view::{addition_foreground, compact_count};
 use crate::issues::{avatar, label_chip, page_button};
 use crate::list_states;
 use crate::menu;
 use crate::pr_detail::render::{amber, emerald};
+use crate::prefs::mono_font;
 use crate::project_groups;
 use crate::saved_views::SavedViewsHost as _;
 use crate::session::{CallFailure, Machine, OpenAddProject, Page, Session};
 use crate::settings::widgets::{field_bg, outline_button};
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
-use crate::ui::{ButtonKind, Tipped, icon, icon_button, popup, theme};
+use crate::ui::{ButtonKind, Tipped, icon, icon_button, theme};
 
 const PAGE_SIZE: u64 = 99;
 /// `PULL_REQUEST_LIST_PROJECT_LIMIT`: more projects than this take another request.
@@ -621,7 +620,7 @@ impl PullRequestsView {
                     "host" => Menu::Host,
                     _ => Menu::Filters,
                 };
-                self.toggle_menu(menu, window, cx);
+                self.toggle_menu(menu, cx);
             }
             "search" => self.search.update(cx, |search, cx| {
                 search.set_value(rest.to_owned(), window, cx);
@@ -804,7 +803,7 @@ impl PullRequestsView {
         (total / 2.).min(available - px(360.)).max(px(280.))
     }
 
-    fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.menu = (self.menu != Some(menu)).then_some(menu);
         self.submenus.close();
         cx.notify();
@@ -906,8 +905,8 @@ impl PullRequestsView {
                             this.over_trigger = *hovered;
                             cx.notify();
                         }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.toggle_menu(menu, window, cx);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_menu(menu, cx);
                         })),
                 )
                 .children(open.then(|| {
@@ -1146,7 +1145,7 @@ pub fn row_lines(lines: RowLines, theme: &Theme) -> Div {
                 .child(
                     div()
                         .flex_none()
-                        .font_family(MONO_FONT)
+                        .font_family(mono_font())
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(lines.number),
@@ -1263,7 +1262,7 @@ pub fn diff_stat(additions: u64, deletions: u64, theme: &Theme) -> Option<AnyEle
             .flex()
             .flex_none()
             .gap_1()
-            .font_family(MONO_FONT)
+            .font_family(mono_font())
             .child(
                 div()
                     .text_color(addition_foreground(theme))
@@ -1414,7 +1413,7 @@ impl Render for PullRequestsView {
             .min_w_0()
             .h_full()
             .bg(theme.background)
-            .font_family(crate::assets::UI_FONT)
+            .font_family(crate::prefs::ui_font())
             .child(
                 div()
                     .flex()

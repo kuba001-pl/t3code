@@ -14,12 +14,10 @@ use gpui_kit::{
 };
 
 use super::emulator::Emulator;
-use crate::assets::MONO_FONT;
+use crate::prefs::terminal_size;
 
 /// `CONTENT_PADDING` (surface.ts): the inset around the rows.
 pub const PADDING: Pixels = px(4.);
-/// `fontSizeCode`'s default; the terminal uses it unless advanced typography is on.
-pub const FONT_SIZE: Pixels = px(13.);
 
 /// The web's VS Code palettes and cursor/selection colours (`ThreadTerminalDrawer.tsx`).
 pub struct TerminalColors {
@@ -132,7 +130,7 @@ pub struct Metrics {
 }
 
 pub fn terminal_font(weight: FontWeight, italic: bool) -> Font {
-    let mut font = font(MONO_FONT);
+    let mut font = font(crate::prefs::terminal_font());
     font.weight = weight;
     font.style = if italic {
         FontStyle::Italic
@@ -154,10 +152,11 @@ pub fn metrics(window: &Window) -> Metrics {
     let text = window.text_system();
     let font_id = text.resolve_font(&terminal_font(FontWeight::NORMAL, false));
     let cell_width = text
-        .advance(font_id, FONT_SIZE, 'M')
+        .advance(font_id, terminal_size(), 'M')
         .map_or(px(7.8), |advance| advance.width);
-    let glyph_height = text.ascent(font_id, FONT_SIZE) + text.descent(font_id, FONT_SIZE).abs();
-    let cell_height = px((f32::from(FONT_SIZE) * 1.35)
+    let glyph_height =
+        text.ascent(font_id, terminal_size()) + text.descent(font_id, terminal_size()).abs();
+    let cell_height = px((f32::from(terminal_size()) * 1.35)
         .round()
         .max(f32::from(glyph_height).ceil())
         .max(1.));
@@ -282,7 +281,7 @@ pub fn paint(
             let width = cell_w * text.chars().count() as f32;
             let shaped = window.text_system().shape_line(
                 SharedString::from(text.to_owned()),
-                FONT_SIZE,
+                terminal_size(),
                 &[run],
                 None,
             );
@@ -462,9 +461,10 @@ pub fn paint(
                     underline: None,
                     strikethrough: None,
                 };
-                let shaped = window
-                    .text_system()
-                    .shape_line(text.into(), FONT_SIZE, &[run], None);
+                let shaped =
+                    window
+                        .text_system()
+                        .shape_line(text.into(), terminal_size(), &[run], None);
                 let _ = shaped.paint(origin, cell_h, TextAlign::Left, None, window, cx);
             }
         }

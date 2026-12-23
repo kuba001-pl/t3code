@@ -15,8 +15,7 @@ mod timeline;
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{
-    App, AppContext, Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Subscription, Task,
-    Window,
+    App, AppContext, Context, Entity, EventEmitter, ScrollHandle, Subscription, Task, Window,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ThreadShell;
@@ -850,7 +849,7 @@ impl PrDetail {
         cx.notify();
     }
 
-    fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.menu = (self.menu != Some(menu)).then_some(menu);
         self.armed = None;
         cx.notify();
@@ -896,7 +895,7 @@ impl PrDetail {
                     "verdict" => Menu::Verdict,
                     _ => Menu::Actions,
                 };
-                self.toggle_menu(menu, window, cx);
+                self.toggle_menu(menu, cx);
             }
             "checks" => {
                 self.checks_open = !self.checks_open;

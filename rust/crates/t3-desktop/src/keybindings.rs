@@ -34,6 +34,8 @@ struct ServerBindings {
     bound: Vec<Bound>,
     /// `(command, spec)` for every resolved rule, bound here or not: shortcut labels.
     labels: Vec<(String, String)>,
+    /// The same with the rules whose condition is not known here.
+    listed: Vec<(String, String)>,
 }
 
 impl Global for ServerBindings {}
@@ -70,6 +72,7 @@ fn action_name(command: &str) -> Option<&'static str> {
         "terminal.close" => "terminal::CloseTerminal",
         "terminal.previous" => "terminal::PreviousTerminal",
         "terminal.next" => "terminal::NextTerminal",
+        _ if is_composer(command) => "composer::Run",
         _ => script_id(command).map(|_| "t3::RunScript")?,
     })
 }
@@ -82,6 +85,10 @@ fn script_id(command: &str) -> Option<&str> {
 /// A metric or period of the Usage page.
 fn is_usage(command: &str) -> bool {
     crate::usage::commands().any(|(known, _)| known == command)
+}
+
+fn is_composer(command: &str) -> bool {
+    crate::composer::keys::COMMANDS.contains(&command)
 }
 
 fn action(command: &str) -> Option<Box<dyn Action>> {
@@ -103,6 +110,7 @@ fn action(command: &str) -> Option<Box<dyn Action>> {
         "appearance.cycle" => Box::new(CycleAppearance),
         "usage.open" => Box::new(crate::OpenUsage),
         _ if is_usage(command) => Box::new(crate::usage::Show(command.to_owned())),
+        _ if is_composer(command) => Box::new(crate::composer::keys::Run(command.to_owned())),
         "thread.settle" => Box::new(SettleThread),
         "thread.pin" => Box::new(PinThread),
         "thread.copyReference" => Box::new(crate::CopyReference),
@@ -255,6 +263,13 @@ fn when(node: &Value) -> Result<When, ()> {
 
 /// Replaces this client's bindings with the server's resolved rules for its commands.
 pub fn apply(resolved: &[Value], cx: &mut App) {
+    cx.default_global::<ServerBindings>().listed = resolved
+        .iter()
+        .filter_map(|rule| {
+            let (_, spec) = keystroke(&rule["shortcut"])?;
+            Some((rule["command"].as_str()?.to_owned(), spec))
+        })
+        .collect();
     cx.default_global::<ServerBindings>().labels = resolved
         .iter()
         .filter_map(|rule| {
@@ -346,6 +361,17 @@ pub fn shortcut(command: &str, default: &'static str, cx: &App) -> Option<String
     match cx.try_global::<ServerBindings>() {
         Some(state) if !state.labels.is_empty() => shortcut_of(command, cx),
         _ => Some(default.to_owned()),
+    }
+}
+
+/// Whether `spec` runs `command`, as it does until the server's list says otherwise.
+pub fn is_bound(command: &str, spec: &str, cx: &App) -> bool {
+    match cx.try_global::<ServerBindings>() {
+        Some(state) if !state.listed.is_empty() => {
+            let mut listed = state.listed.iter();
+            listed.any(|(name, keys)| name == command && keys == spec)
+        }
+        _ => true,
     }
 }
 

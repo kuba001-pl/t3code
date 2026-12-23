@@ -856,7 +856,7 @@ impl SettingsView {
                     .rounded(px(6.))
                     .bg(theme.muted)
                     .text_center()
-                    .font_family(crate::assets::MONO_FONT)
+                    .font_family(crate::prefs::mono_font())
                     .text_xs()
                     .line_height(px(16.))
                     .font_weight(FontWeight::MEDIUM)

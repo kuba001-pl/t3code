@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
-use crate::assets::MONO_FONT;
+use crate::prefs::mono_font;
 use crate::settings::widgets;
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
@@ -473,7 +473,7 @@ fn stats_grid(cells: Vec<(&str, String, bool, Option<Hsla>)>, theme: &Theme) -> 
                                 .mt_1()
                                 .text_lg()
                                 .line_height(px(28.))
-                                .font_family(MONO_FONT)
+                                .font_family(mono_font())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(tone.unwrap_or(theme.foreground))
                                 .child(value),
@@ -634,7 +634,7 @@ fn table(
 
 fn mono(text: String, color: Hsla) -> AnyElement {
     div()
-        .font_family(MONO_FONT)
+        .font_family(mono_font())
         .text_color(color)
         .whitespace_nowrap()
         .child(text)
@@ -944,7 +944,7 @@ fn resource_telemetry(
                     .mt(px(10.))
                     .text_size(px(24.))
                     .line_height(px(32.))
-                    .font_family(MONO_FONT)
+                    .font_family(mono_font())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(tone.unwrap_or(theme.foreground))
                     .child(tracked(&value, -1.2)),
@@ -976,7 +976,7 @@ fn resource_telemetry(
                 .child(
                     div()
                         .truncate()
-                        .font_family(MONO_FONT)
+                        .font_family(mono_font())
                         .text_xs()
                         .line_height(px(16.))
                         .font_weight(FontWeight::MEDIUM)
@@ -1016,7 +1016,7 @@ fn resource_telemetry(
                             .py(px(2.))
                             .rounded(px(6.))
                             .bg(widgets::fade(theme.muted, 0.55))
-                            .font_family(MONO_FONT)
+                            .font_family(mono_font())
                             .text_size(px(10.))
                             .line_height(px(14.))
                             .text_color(muted(theme, 0.7))
@@ -1202,7 +1202,7 @@ fn resource_telemetry(
                 div()
                     .min_w_0()
                     .truncate()
-                    .font_family(MONO_FONT)
+                    .font_family(mono_font())
                     .text_size(px(11.))
                     .line_height(px(16.))
                     .text_color(color.unwrap_or(theme.foreground.opacity(0.85)))
@@ -1795,7 +1795,7 @@ fn resource_telemetry(
             .line_height(px(14.))
             .text_color(muted(theme, 0.55))
             .child("Identity:\u{a0}")
-            .child(div().font_family(MONO_FONT).child("PID + start time"))
+            .child(div().font_family(mono_font()).child("PID + start time"))
             .into_any_element()
     });
     let tree_body = div()
@@ -2631,7 +2631,7 @@ fn trace_sections(
         };
         div()
             .truncate()
-            .font_family(MONO_FONT)
+            .font_family(mono_font())
             .text_color(theme.muted_foreground)
             .child(short)
             .into_any_element()
@@ -2783,7 +2783,7 @@ fn trace_sections(
                             .py(px(2.))
                             .rounded(px(4.))
                             .bg(theme.muted)
-                            .font_family(MONO_FONT)
+                            .font_family(mono_font())
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground.opacity(0.8))

@@ -20,17 +20,17 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
-    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, deferred, div, px,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window,
+    deferred, div, px,
 };
 use serde_json::{Value, json};
 
-use crate::assets::MONO_FONT;
 use crate::bridge;
 use crate::list_states;
 use crate::menu;
+use crate::prefs::mono_font;
 use crate::project_groups;
 use crate::saved_views::{self, SavedViewsHost as _};
 use crate::session::{CallFailure, Machine, Page, Selection, Session};
@@ -1118,7 +1118,7 @@ impl IssuesView {
         cx.notify();
     }
 
-    fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.menu = (self.menu != Some(menu)).then_some(menu);
         self.submenus.close();
         // The pickers' choices are read when the menu opens, not with every listing.
@@ -1151,7 +1151,7 @@ impl IssuesView {
                     "host" => Menu::Host,
                     _ => Menu::State,
                 };
-                self.toggle_menu(menu, window, cx);
+                self.toggle_menu(menu, cx);
             }
             "search" => self.search.update(cx, |search, cx| {
                 search.set_value(rest.to_owned(), window, cx);
@@ -1818,8 +1818,8 @@ impl IssuesView {
                             )
                         })
                         .on_hover(cx.listener(move |this, hovered, _, cx| track(this, hovered, cx)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.toggle_menu(menu, window, cx);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_menu(menu, cx);
                         })),
                 )
                 .children(open.then(|| {
@@ -2380,7 +2380,7 @@ impl IssuesView {
                             .child(
                                 div()
                                     .flex_none()
-                                    .font_family(MONO_FONT)
+                                    .font_family(mono_font())
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(key),
@@ -2572,8 +2572,8 @@ impl IssuesView {
                                 this.over_trigger = *hovered;
                                 cx.notify();
                             }))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_menu(Menu::State, window, cx);
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_menu(Menu::State, cx);
                             }))
                     })
                     .child(icon(glyph, px(14.), ink).mx(px(-2.)))
@@ -4627,7 +4627,7 @@ impl Render for IssuesView {
             .relative()
             .flex()
             .size_full()
-            .font_family(crate::assets::UI_FONT)
+            .font_family(crate::prefs::ui_font())
             .child(list)
             .when(panel, |page| {
                 page.child(self.panel(width, &theme, now, window, cx))

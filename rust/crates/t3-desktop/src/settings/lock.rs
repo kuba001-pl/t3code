@@ -2,8 +2,7 @@
 //! control that says so (`SettingsInertControl`).
 
 use gpui_kit::{
-    AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div, px,
 };
 use serde_json::Value;
 

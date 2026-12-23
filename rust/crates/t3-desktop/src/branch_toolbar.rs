@@ -850,6 +850,11 @@ impl BranchToolbar {
         self.folder().is_some() && self.offers_workspaces(cx)
     }
 
+    /// The strip stands under a thread instead of a draft ("Keep composer context visible").
+    fn started(&self, cx: &App) -> bool {
+        matches!(self.session.read(cx).selection, Selection::Thread(_))
+    }
+
     /// "New worktree" is picked and none exists yet.
     pub fn is_new_worktree(&self) -> bool {
         self.new_worktree
@@ -1178,7 +1183,7 @@ impl BranchToolbar {
         let tip = (self.tip == Some(kind)).then(|| {
             let card = popup(theme)
                 .id("branch-badge-list")
-                .font_family(crate::assets::UI_FONT)
+                .font_family(crate::prefs::ui_font())
                 .w(px(320.))
                 .px_1()
                 .py_1()
@@ -1823,7 +1828,18 @@ impl Render for BranchToolbar {
             .compatible_runtime_mode(self.provider(cx).as_deref(), cx);
         let (mode_label, mode_icon) = crate::ui::runtime_mode_label(mode);
         let permissions_open = self.permissions.read(cx).open;
+        let started = self.started(cx);
         let (workspace_icon, workspace_label) = self.workspace();
+        let folder = self
+            .worktree_path
+            .as_deref()
+            .and_then(|path| path.split(['/', '\\']).rfind(|part| !part.is_empty()));
+        // `resolveLockedWorkspaceLabel`.
+        let locked_label = match folder {
+            Some(folder) => folder.to_owned(),
+            None if self.new_worktree => workspace_label.to_owned(),
+            None => "Local checkout".to_owned(),
+        };
         // `ComposerContextLabel` caps it at 240px; `MiddleTruncate` keeps the last segment.
         let branch_label = crate::ui::fit_middle(&self.trigger_label(), px(240.), px(12.), window);
         let track_trigger = |this: &mut Self, hovered: &bool, cx: &mut Context<Self>| {
@@ -1840,12 +1856,18 @@ impl Render for BranchToolbar {
             needed.push(label_width(&label));
         }
         if offers_workspaces {
-            needed.push(label_width(workspace_label));
+            needed.push(label_width(if started {
+                &locked_label
+            } else {
+                workspace_label
+            }));
         }
         if offers_branches {
             needed.push(label_width(&branch_label));
         }
-        needed.push(label_width(mode_label));
+        if !started {
+            needed.push(label_width(mode_label));
+        }
         let needed = needed
             .iter()
             .map(|label| CONTROL_CHROME + label.min(240.))
@@ -1974,13 +1996,27 @@ impl Render for BranchToolbar {
             )
             .children(run_on)
             .children(divider)
-            .when(offers_workspaces, |strip| strip.child(workspace))
+            .when(offers_workspaces, |strip| {
+                strip.child(if started {
+                    let path = self.worktree_path.clone().map(Into::into);
+                    run_on::resting(
+                        "workspace",
+                        workspace_icon,
+                        locked_label.into(),
+                        path,
+                        compact,
+                        &theme,
+                    )
+                } else {
+                    workspace.into_any_element()
+                })
+            })
             .when(wide, |strip| strip.child(div().flex_1()))
             .children(pr_badge)
             .children(issue_badge)
             .when(offers_branches, |strip| strip.child(branch))
             .when(!wide, |strip| strip.child(div().flex_1()))
-            .child(permissions)
+            .when(!started, |strip| strip.child(permissions))
     }
 }
 

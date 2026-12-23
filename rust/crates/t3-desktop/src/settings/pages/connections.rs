@@ -952,7 +952,7 @@ fn pairing_link_row(
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .font_family(crate::assets::MONO_FONT)
+                                .font_family(crate::prefs::mono_font())
                                 .text_size(px(11.))
                                 .line_height(px(16.))
                                 .text_color(theme.muted_foreground)

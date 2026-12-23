@@ -524,7 +524,7 @@ pub fn render(
                         .child("Checked\u{a0}")
                         .child(
                             div()
-                                .font_family(crate::assets::MONO_FONT)
+                                .font_family(crate::prefs::mono_font())
                                 .child(value.to_owned()),
                         )
                         .child("\u{a0}ago")
@@ -804,7 +804,7 @@ fn list_row(
                                         .whitespace_nowrap()
                                         .text_ellipsis()
                                         .text_xs()
-                                        .font_family(crate::assets::MONO_FONT)
+                                        .font_family(crate::prefs::mono_font())
                                         .text_color(theme.muted_foreground)
                                         .child(version)
                                 })),
@@ -998,7 +998,7 @@ fn editor(
         actions = actions.child(
             div()
                 .text_xs()
-                .font_family(crate::assets::MONO_FONT)
+                .font_family(crate::prefs::mono_font())
                 .text_color(theme.muted_foreground)
                 .child(version),
         );

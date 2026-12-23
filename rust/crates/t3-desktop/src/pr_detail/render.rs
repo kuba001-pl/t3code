@@ -15,8 +15,9 @@ use serde_json::Value;
 
 use super::logic::{self, Outcome, Primary};
 use super::{ComposerMode, Menu, PrDetail, PrDetailEvent, Tab};
-use crate::assets::{MONO_FONT, UI_FONT};
 use crate::issues::{actor, avatar, label_chip, markdown};
+use crate::menu;
+use crate::prefs::{mono_font, ui_font};
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
 use crate::ui::{Tipped, icon, popup, theme};
@@ -582,9 +583,7 @@ impl PrDetail {
                     this.over_trigger = *hovered;
                     cx.notify();
                 }))
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.toggle_menu(Menu::Checkout, window, cx)),
-                ),
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Checkout, cx))),
             )
             .children(checkout_open.then(|| {
                 deferred(
@@ -618,8 +617,8 @@ impl PrDetail {
                         this.over_trigger = *hovered;
                         cx.notify();
                     }))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_menu(Menu::Actions, window, cx);
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_menu(Menu::Actions, cx);
                     }))
                     .child(icon("ellipsis", px(16.), theme.muted_foreground)),
             )
@@ -962,7 +961,7 @@ impl PrDetail {
                 .flex()
                 .flex_none()
                 .gap_1()
-                .font_family(MONO_FONT)
+                .font_family(mono_font())
                 .text_size(px(size))
                 .line_height(px(16.))
                 .when(additions > 0 || deletions > 0, |stat| {
@@ -1006,7 +1005,7 @@ impl PrDetail {
                         .min_w_0()
                         .items_center()
                         .gap(px(6.))
-                        .font_family(MONO_FONT)
+                        .font_family(mono_font())
                         .text_size(px(11.))
                         .text_color(faint)
                         .child(icon("layers", px(12.), faint))
@@ -1080,7 +1079,7 @@ impl PrDetail {
                             .px_1()
                             .py(px(2.))
                             .rounded(px(4.))
-                            .font_family(MONO_FONT)
+                            .font_family(mono_font())
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
                             .tip("Copy checkout command")
@@ -1111,7 +1110,7 @@ impl PrDetail {
                             .min_w_0()
                             .items_center()
                             .gap(px(6.))
-                            .font_family(MONO_FONT)
+                            .font_family(mono_font())
                             .text_color(faint)
                             .child(
                                 div()
@@ -1645,8 +1644,8 @@ impl PrDetail {
                     this.over_trigger = *hovered;
                     cx.notify();
                 }))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_menu(Menu::CommentFilter, window, cx);
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_menu(Menu::CommentFilter, cx);
                 })),
             )
             .children(filter_open.then(|| {
@@ -1911,7 +1910,7 @@ impl PrDetail {
                         div()
                             .min_w_0()
                             .truncate()
-                            .font_family(MONO_FONT)
+                            .font_family(mono_font())
                             .child(path),
                     )
                     .when(outdated, |row| {
@@ -2372,8 +2371,8 @@ impl PrDetail {
                                     cx.notify();
                                 }))
                                 .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.toggle_menu(Menu::Verdict, window, cx);
+                                    |this, _, _, cx| {
+                                        this.toggle_menu(Menu::Verdict, cx);
                                     },
                                 )),
                             )
@@ -2694,7 +2693,7 @@ impl Render for PrDetail {
             .flex_col()
             .size_full()
             .bg(theme.background)
-            .font_family(UI_FONT)
+            .font_family(ui_font())
             .when(!self.embedded, |panel| {
                 panel.child(self.tab_strip(&theme, cx))
             })

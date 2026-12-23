@@ -9,7 +9,7 @@ use gpui_kit::{
     px, rgb,
 };
 
-use crate::assets::{MONO_FONT, UI_FONT};
+use crate::prefs::{mono_font, ui_font};
 use crate::terminal::emulator::{Emulator, GridSize};
 use crate::terminal::paint;
 use crate::theme::Theme;
@@ -22,7 +22,7 @@ fn hex(value: u32) -> Hsla {
 pub fn prompt(theme: &Theme, family: &str, size: f32) -> AnyElement {
     let dark = theme.is_dark();
     let family = if family.trim().is_empty() {
-        UI_FONT.to_owned()
+        ui_font().to_string()
     } else {
         family.trim().to_owned()
     };
@@ -159,7 +159,7 @@ enum Change {
 pub fn code(theme: &Theme, family: &str, size: f32) -> AnyElement {
     let dark = theme.is_dark();
     let family = if family.trim().is_empty() {
-        MONO_FONT.to_owned()
+        mono_font().to_string()
     } else {
         family.trim().to_owned()
     };
@@ -251,7 +251,7 @@ pub fn code(theme: &Theme, family: &str, size: f32) -> AnyElement {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .font_family(UI_FONT)
+                        .font_family(ui_font())
                         .text_color(theme.foreground)
                         .child(crate::ui::icon("diff-change", px(16.), hex(0x00_9f_ff)))
                         .child("src/formatUser.ts"),

@@ -296,7 +296,7 @@ impl Render for MoveDialog {
                             )
                             .children(root.map(|root| {
                                 div()
-                                    .font_family(crate::assets::MONO_FONT)
+                                    .font_family(crate::prefs::mono_font())
                                     .text_xs()
                                     .line_height(px(16.))
                                     .text_color(theme.muted_foreground)
@@ -329,7 +329,7 @@ impl Render for MoveDialog {
                     )
                     .child(
                         div()
-                            .font_family(crate::assets::MONO_FONT)
+                            .font_family(crate::prefs::mono_font())
                             .text_xs()
                             .line_height(px(16.))
                             .text_color(theme.muted_foreground)

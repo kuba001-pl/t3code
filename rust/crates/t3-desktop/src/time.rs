@@ -190,10 +190,14 @@ pub fn zone() -> String {
     named.or_else(linked).unwrap_or_else(|| "UTC".to_owned())
 }
 
-/// Whether the system locale writes times on a 12-hour clock. The desktop web app formats times
-/// with the host's locale (`timestampFormat: "locale"`), so `pl_PL` reads "9:00" and `en_US`
+/// Whether times are on a 12-hour clock: the "Time format" setting, else the system locale. The desktop web app formats times
+/// with the host's locale then, so `pl_PL` reads "9:00" and `en_US`
 /// "9:00 AM". The list is CLDR's locales whose default hour cycle is `h12`.
 pub fn hour12() -> bool {
+    crate::prefs::hour12().unwrap_or_else(locale_hour12)
+}
+
+fn locale_hour12() -> bool {
     static HOUR12: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HOUR12.get_or_init(|| locale_uses_12_hour(&time_locale()))
 }
@@ -244,7 +248,7 @@ pub fn date_time(iso: &str) -> String {
     let (year, month, day) = civil_from_days((at + local_offset()).div_euclid(86_400));
     let month = MONTHS[(month - 1) as usize];
     let time = clock(iso);
-    if hour12() {
+    if locale_hour12() {
         format!("{month} {day}, {year}, {time}")
     } else {
         format!("{day} {month} {year}, {time}")

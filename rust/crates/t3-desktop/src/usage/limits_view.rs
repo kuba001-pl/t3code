@@ -1042,7 +1042,7 @@ impl UsageView {
             div().flex().child(
                 div()
                     .id("usage-popover-email")
-                    .font_family(crate::assets::MONO_FONT)
+                    .font_family(crate::prefs::mono_font())
                     .text_size(px(11.))
                     .line_height(px(16.5))
                     .text_color(theme.muted_foreground)

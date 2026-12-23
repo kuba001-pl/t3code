@@ -44,8 +44,8 @@ mod worktrees;
 use gpui_kit::Focusable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    AnyElement, App, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 use serde_json::Value;
 
@@ -734,6 +734,20 @@ impl SettingsView {
             .on_click(cx.listener({
                 let menu_id = menu_id.clone();
                 move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
+            }))
+            .capture_key_down(cx.listener({
+                let menu_id = menu_id.clone();
+                move |this, event: &KeyDownEvent, _, cx| {
+                    let key = event.keystroke.key.as_str();
+                    // Before the trigger's own Enter and Space, which would open the list again.
+                    if this.open_menu.as_ref() == Some(&menu_id) {
+                        this.select_key(&event.keystroke, cx);
+                    } else if matches!(key, "down" | "up") && !event.keystroke.modifiers.modified()
+                    {
+                        this.toggle_menu(menu_id.clone(), cx);
+                        cx.stop_propagation();
+                    }
+                }
             }));
         let popup = open.then(|| {
             let highlighted = self
@@ -749,7 +763,7 @@ impl SettingsView {
                     let (on_pick, value) = (on_pick.clone(), choice.value.clone());
                     let pick: super::Action =
                         std::rc::Rc::new(move |this, cx| on_pick(this, value.clone(), cx));
-                    (index, pick)
+                    (index, pick, choice.label.to_string())
                 })
                 .collect();
             let rows: Vec<AnyElement> = options
@@ -908,7 +922,7 @@ impl SettingsView {
             .w_full()
             .flex_1()
             .min_w_0()
-            .when(mono, |field| field.font_family(crate::assets::MONO_FONT))
+            .when(mono, |field| field.font_family(crate::prefs::mono_font()))
             .child(div().flex_1().min_w_0().child(input))
             .into_any_element()
     }

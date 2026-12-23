@@ -107,6 +107,36 @@ pub fn plan_key(item: &TurnItem) -> String {
 /// What [`derive`] needs besides the detail.
 pub struct Context<'a> {
     pub expanded: &'a HashSet<String>,
+    pub tool_calls: ToolCalls,
+}
+
+/// The "Tool calls in chat" setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolCalls {
+    #[default]
+    All,
+    /// Failures stay.
+    HideSuccessful,
+    HideAll,
+    /// Only final answers.
+    Zen,
+}
+
+impl ToolCalls {
+    /// `workEntryHiddenByToolCallVisibility`.
+    fn hides(self, item: &TurnItem) -> bool {
+        let tool = matches!(
+            work_log::kind(item),
+            "command_execution" | "file_change" | "file_search" | "web_search" | "dynamic_tool"
+        );
+        match self {
+            Self::All => false,
+            Self::HideSuccessful => tool && work_log::phase(item) == Phase::Completed,
+            Self::HideAll => tool,
+            // `workShownAsFinalAnswerOnly`: errors stay.
+            Self::Zen => work_log::phase(item) != Phase::Failed || tool,
+        }
+    }
 }
 
 /// `turnItemIsWorkspacePreparation`: the "Preparing workspace" step the web app hides unless
@@ -215,6 +245,7 @@ fn derive_segment(
                     .collect(),
                 end,
             }
+            .shown()
             .derive(out);
             start = end;
         }
@@ -244,6 +275,26 @@ struct Fold {
 impl Turn<'_> {
     fn item(&self, at: usize) -> &TurnItem {
         &self.detail.rows[at].item
+    }
+
+    /// Without what the "Tool calls in chat" setting hides.
+    fn shown(mut self) -> Self {
+        let calls = self.context.tool_calls;
+        if calls == ToolCalls::All {
+            return self;
+        }
+        let zen = calls == ToolCalls::Zen;
+        let reply = |&(_, kind): &(usize, Kind)| kind == Kind::Reply;
+        let last = self.kinds.iter().rposition(reply).filter(|_| !self.live);
+        let last = last.map(|at| self.kinds[at].0);
+        let detail = self.detail;
+        self.kinds.retain(|&(at, kind)| match kind {
+            Kind::Work | Kind::Alone => !calls.hides(&detail.rows[at].item),
+            Kind::Reply => !zen || Some(at) == last,
+            Kind::Subagent => !zen,
+            _ => true,
+        });
+        self
     }
 
     fn newest(&self) -> bool {
@@ -552,7 +603,8 @@ impl Turn<'_> {
                 }
             )
         });
-        if self.live || streams || (stopped && latest) {
+        let zen = self.context.tool_calls == ToolCalls::Zen;
+        if zen || self.live || streams || (stopped && latest) {
             return Vec::new();
         }
         let hidden = self.hidden(terminal);
@@ -968,6 +1020,7 @@ mod tests {
             &detail,
             &Context {
                 expanded: &expanded,
+                tool_calls: ToolCalls::All,
             },
         );
         assert!(matches!(rows[0], Row::User(_)));
@@ -990,7 +1043,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let unfolded = derive(&detail, &Context { expanded: &open });
+        let unfolded = derive(
+            &detail,
+            &Context {
+                expanded: &open,
+                tool_calls: ToolCalls::All,
+            },
+        );
         assert!(unfolded.len() > rows.len());
         assert!(
             unfolded
@@ -1088,6 +1147,7 @@ mod tests {
         let expanded = HashSet::new();
         let context = Context {
             expanded: &expanded,
+            tool_calls: ToolCalls::All,
         };
         for runs in [200, 2000] {
             let mut detail = long_thread(runs);
@@ -1128,6 +1188,7 @@ mod tests {
         let expanded = HashSet::new();
         let context = Context {
             expanded: &expanded,
+            tool_calls: ToolCalls::All,
         };
         let mut detail = long_thread(4);
         let mut timeline = Timeline::default();

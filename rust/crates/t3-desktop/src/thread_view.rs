@@ -16,20 +16,21 @@ use gpui_kit::{
     StatefulInteractiveElement, StyleRefinement, Styled, Window, div, list, px,
 };
 use serde_json::Value;
-use t3_client::store::ThreadDetail;
 use t3_client::t3_protocol::shell::ProjectShell;
 use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 
-use crate::assets::MONO_FONT;
 use crate::chat_header::ChatHeader;
 use crate::composer::Composer;
 use crate::find::{Painting, ThreadFind, Within};
+use crate::prefs::chat_width;
+use crate::prefs::mono_font;
+use crate::sent_message::Sender;
 use crate::session::rewind::Target;
 use crate::session::{Selection, Session, ThreadModel};
-use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, RADIUS_XL, TOPBAR_HEIGHT, Theme};
+use crate::theme::{RADIUS, RADIUS_2XL, RADIUS_XL, TOPBAR_HEIGHT, Theme};
 use crate::timeline::{Row, is_live};
 use crate::ui::Tipped as _;
-use crate::ui::{ButtonKind, button, icon, theme};
+use crate::ui::{icon, theme};
 use crate::work_log::{self, row::Place};
 use crate::{ToggleRightPanel, ToggleSidebar, time};
 
@@ -411,7 +412,7 @@ impl ThreadView {
                         }
                         button.child("or run").child(
                             div()
-                                .font_family(MONO_FONT)
+                                .font_family(mono_font())
                                 .text_xs()
                                 .child(crate::session::triage::CLI_COMMAND),
                         )
@@ -461,7 +462,7 @@ impl ThreadView {
             width if width > 0. => px(width),
             _ => viewport - sidebar,
         };
-        let lane = (column - GUTTER * 2.).min(CONTENT_MAX_WIDTH);
+        let lane = (column - GUTTER * 2.).min(chat_width());
         let heading_width = name.as_ref().map(|name| {
             f32::from(crate::ui::text_width(
                 &format!("What should we build in {name}?"),
@@ -592,9 +593,8 @@ impl ThreadView {
         let probe = gpui_kit::canvas(
             move |bounds, window, cx| {
                 let width = f32::from(bounds.size.width);
-                let lane = |column: f32| {
-                    (column - f32::from(GUTTER) * 2.).min(f32::from(CONTENT_MAX_WIDTH))
-                };
+                let lane =
+                    |column: f32| (column - f32::from(GUTTER) * 2.).min(f32::from(chat_width()));
                 let fits = |column: f32| heading_width.is_none_or(|w| w <= lane(column));
                 let before = measured.replace(width);
                 // A notify mid-draw is dropped; the next turn of the loop takes it.
@@ -990,7 +990,7 @@ pub fn content_lane(child: impl IntoElement) -> gpui_kit::Div {
         .w_full()
         .justify_center()
         .px(GUTTER)
-        .child(div().w_full().max_w(CONTENT_MAX_WIDTH).child(child))
+        .child(div().w_full().max_w(chat_width()).child(child))
 }
 
 fn render_row(
@@ -1064,10 +1064,11 @@ fn render_row(
     let (content, bottom): (AnyElement, gpui_kit::Pixels) = match row {
         Row::User(item) => {
             let message = &detail.rows[*item].item;
+            let place = crate::sent_message::place(detail, model.rows(), ix);
             let content = user_message(
                 message,
                 text,
-                crate::session::rewind::turn_count(detail, *item),
+                (crate::session::rewind::turn_count(detail, *item), place),
                 &model_entity,
                 session,
                 &theme,
@@ -1078,7 +1079,7 @@ fn render_row(
                     .children(context_change(message, session, &theme, cx))
                     .child(content)
                     .into_any_element(),
-                px(16.),
+                px(if place.before { 4. } else { 16. }),
             )
         }
         Row::Assistant(item) => {
@@ -1749,8 +1750,8 @@ impl MessageText {
 fn user_message(
     item: &TurnItem,
     markdown: Option<Within>,
-    // The turn "Edit from here" goes back to.
-    rewind: Option<u64>,
+    // The turn "Edit from here" goes back to, and how the prompt joins its neighbours.
+    (rewind, place): (Option<u64>, crate::sent_message::Place),
     model: &Entity<ThreadModel>,
     session: &Entity<Session>,
     theme: &Theme,
@@ -1782,10 +1783,41 @@ fn user_message(
         item: item.base.id.clone(),
         turn_count,
     });
+    let marker = crate::sent_message::steer_marker(item, place, theme);
+    let from = crate::sent_message::sender(item);
+    if matches!(from, Sender::Agent | Sender::Automation) {
+        let (bubble, open, opens) =
+            crate::sent_message::folded(item, sent, markdown, model, session, theme, cx);
+        let footer = crate::message_footer::user(item, sent, rewind, session, theme, cx);
+        return div()
+            .group(crate::message_footer::GROUP)
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap_1()
+            .children(marker)
+            .child(bubble)
+            .when(open, |column| {
+                column.child(crate::message_footer::led_by(opens, footer))
+            })
+            .into_any_element();
+    }
     let attached = crate::sent_attachments::SentAttachments::new(attachments);
     let inside = guest.is_some();
     let above = !inside && (attached.has_media() || attached.has_files());
     let bubble = !above || record.is_some() || !attached.stand_alone(text, extra.get("context"));
+    let footer = crate::message_footer::user(item, sent, rewind, session, theme, cx);
+    let surface = if inside {
+        crate::guest_share::surface(theme)
+    } else {
+        theme.message_surface
+    };
+    // Between prompts there is no line for it: it stands to the left of the bubble.
+    let (beside, under) = if place.before && bubble {
+        (Some(footer), None)
+    } else {
+        (None, Some(footer))
+    };
     let fold = crate::sent_attachments::fold_key(&item.base.id);
     let files_open = model.read(cx).expanded.contains(&fold);
     div()
@@ -1794,9 +1826,13 @@ fn user_message(
         .flex_col()
         .items_end()
         .gap_1()
+        .when(from == Sender::App, |column| {
+            column.child(crate::sent_message::app_line(theme))
+        })
         .children(guest.map(|guest| {
             crate::guest_share::message_name(guest["name"].as_str().unwrap_or("Guest"), theme)
         }))
+        .children(marker)
         .when(above && attached.has_media(), |column| {
             column.child(
                 div()
@@ -1816,14 +1852,21 @@ fn user_message(
         .when(bubble, |column| {
             column.child(
                 div()
+                    .relative()
+                    .children(beside.map(|footer| {
+                        div()
+                            .absolute()
+                            .right(gpui_kit::relative(1.))
+                            .top(gpui_kit::relative(0.5))
+                            .mt(px(-12.))
+                            .mr_2()
+                            .child(footer.flex_none())
+                    }))
                     .max_w(gpui_kit::relative(0.8))
                     .rounded(RADIUS_2XL)
-                    .when(above, |bubble| bubble.rounded_tr(px(6.)))
-                    .bg(if inside {
-                        crate::guest_share::surface(theme)
-                    } else {
-                        theme.message_surface
-                    })
+                    .when(above || place.after, |bubble| bubble.rounded_tr(px(6.)))
+                    .when(place.before, |bubble| bubble.rounded_br(px(6.)))
+                    .bg(surface)
                     .p_3()
                     .text_sm()
                     .line_height(BODY_LINE)
@@ -1838,12 +1881,13 @@ fn user_message(
                             theme,
                         )
                     }))
-                    .children(markdown),
+                    .children(markdown.map(|markdown| {
+                        let surface = theme.background.blend(surface);
+                        crate::sent_message::body(item, text, markdown, surface, model, theme, cx)
+                    })),
             )
         })
-        .child(crate::message_footer::user(
-            item, sent, rewind, session, theme, cx,
-        ))
+        .children(under)
         .into_any_element()
 }
 
@@ -1943,7 +1987,7 @@ pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
         .py(px(12.8))
         .text_size(px(13.))
         .line_height(px(17.875))
-        .font_family(MONO_FONT);
+        .font_family(mono_font());
     let heading_color = theme.foreground;
     let muted = theme.muted_foreground;
     gpui_kit::base::TextViewStyle::default()
@@ -1994,7 +2038,7 @@ pub fn inline_code_style(theme: &Theme) -> StyleRefinement {
         .px(px(4.165))
         .py(px(1.19))
         .text_size(px(11.9))
-        .font_family(MONO_FONT)
+        .font_family(mono_font())
 }
 
 fn assistant_message(

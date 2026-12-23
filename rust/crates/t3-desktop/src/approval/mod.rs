@@ -21,8 +21,8 @@ use t3_client::t3_protocol::thread::{
     ResponseCapability, RuntimeRequest, RuntimeRequestStatus, TurnItem, TurnItemBody,
 };
 
-use crate::assets::MONO_FONT;
 use crate::menu;
+use crate::prefs::mono_font;
 use crate::session::{Selection, Session};
 use crate::theme::{RADIUS, RADIUS_XL, Theme};
 use crate::ui::{ButtonKind, Tipped as _, button, icon, theme};
@@ -177,7 +177,7 @@ fn push_hooks(hooks: &Value, theme: &Theme) -> Div {
                         .gap_2()
                         .text_color(theme.foreground)
                         .children(name.map(|name| div().flex_none().child(name)))
-                        .child(div().min_w_0().font_family(MONO_FONT).child(code)),
+                        .child(div().min_w_0().font_family(mono_font()).child(code)),
                 )
         }))
 }
@@ -257,9 +257,9 @@ fn text_box(
         .line_height(px(20.))
         .text_color(ink)
         .font_family(if sans {
-            crate::assets::UI_FONT
+            crate::prefs::ui_font()
         } else {
-            MONO_FONT
+            mono_font()
         });
     let widths = &mut style.border_widths;
     for side in [
@@ -353,6 +353,7 @@ impl RenderOnce for Actions {
         let (first, more): (Vec<_>, Vec<_>) =
             (approval.options().into_iter()).partition(|choice| is_first(choice.decision));
         let ring = crate::work_log::ring(theme);
+        let buttons_ring = ring.clone();
         let buttons = first.into_iter().map(|choice| {
             let approves = choice.decision == ApprovalDecision::Accept;
             let kind = match (approves, disabled) {
@@ -368,7 +369,7 @@ impl RenderOnce for Actions {
             let warned = choice.warning.is_some();
             let label = if warned { "" } else { &*choice.label }.to_owned();
             let respond = respond.clone();
-            let ring = ring.clone();
+            let ring = buttons_ring.clone();
             button(
                 named(if approves { "approve" } else { "decline" }),
                 label,

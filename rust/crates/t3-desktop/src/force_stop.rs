@@ -1,7 +1,7 @@
 //! Force stop, from the end of a thread and from the sidebar's notice about a strained machine
 //! (`useForceStopThread.ts`).
 
-use gpui_kit::{App, BorrowAppContext as _, Entity, Global};
+use gpui_kit::{App, Entity, Global};
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ServerKey;

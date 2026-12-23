@@ -510,7 +510,9 @@ pub struct SettingsView {
     pub open_menu: Option<SharedString>,
     /// The highlighted row of the open select, and what its rows do, for the keyboard.
     pub menu_at: Cell<Option<usize>>,
-    pub menu_rows: RefCell<Vec<(usize, Action)>>,
+    pub menu_rows: RefCell<Vec<(usize, Action, String)>>,
+    /// The letters typed into the open select, and when.
+    menu_typed: (String, Option<std::time::Instant>),
     pub submenus: crate::menu::Submenus,
     /// Text fields by id, made on first render.
     pub inputs: HashMap<String, Entity<InputState>>,
@@ -571,6 +573,12 @@ impl SettingsView {
                 this.follow_scope(cx);
                 cx.notify();
             }),
+            // A focused control that leaves the page must not take the keys with it.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if !this.leaving {
+                    window.focus(&this.focus, cx);
+                }
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() && this.page == Page::Connections {
                     pages::links::window_shown(this, cx);
@@ -590,6 +598,7 @@ impl SettingsView {
             open_menu: None,
             menu_at: Default::default(),
             menu_rows: Default::default(),
+            menu_typed: Default::default(),
             submenus: crate::menu::Submenus::default(),
             inputs: HashMap::new(),
             unfolded: HashSet::new(),
@@ -1009,7 +1018,8 @@ impl SettingsView {
     }
 
     /// A key for the open select, wherever the focus is: it moves the highlight or picks.
-    pub fn select_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+    pub fn select_key(&mut self, keys: &gpui_kit::Keystroke, cx: &mut Context<Self>) -> bool {
+        let key = keys.key.as_str();
         let rows = self.menu_rows.get_mut();
         if self.open_menu.is_none() || rows.is_empty() {
             return false;
@@ -1030,7 +1040,27 @@ impl SettingsView {
                     pick(self, cx);
                 }
             }
-            _ => return false,
+            _ => {
+                let letter = keys.key_char.as_deref().filter(|_| {
+                    !keys.modifiers.control && !keys.modifiers.alt && !keys.modifiers.platform
+                });
+                let Some(letter) = letter.filter(|letter| !letter.chars().any(char::is_control))
+                else {
+                    return false;
+                };
+                let now = std::time::Instant::now();
+                let (typed, last) = &mut self.menu_typed;
+                if last.is_none_or(|last| now - last > crate::menu::TYPING) {
+                    typed.clear();
+                }
+                typed.push_str(&letter.to_lowercase());
+                *last = Some(now);
+                let rows: Vec<(usize, String)> =
+                    rows.iter().map(|row| (row.0, row.2.clone())).collect();
+                if let Some(row) = widgets::select_typed(&rows, at, typed) {
+                    self.menu_at.set(Some(row));
+                }
+            }
         }
         cx.stop_propagation();
         cx.notify();
@@ -1042,7 +1072,7 @@ impl SettingsView {
             cx.stop_propagation();
             return;
         }
-        if self.select_key(&event.keystroke.key, cx) {
+        if self.select_key(&event.keystroke, cx) {
             return;
         }
         let keys = &event.keystroke;

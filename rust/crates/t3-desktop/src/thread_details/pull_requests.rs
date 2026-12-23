@@ -1293,7 +1293,7 @@ impl gpui_kit::Render for PrTip {
                     )),
             );
         popup(theme)
-            .font_family(crate::assets::UI_FONT)
+            .font_family(crate::prefs::ui_font())
             .max_w(px(320.))
             .px(px(12.))
             .py(px(12.))

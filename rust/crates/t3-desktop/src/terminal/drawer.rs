@@ -1852,6 +1852,7 @@ impl TerminalDrawer {
                 let group_name = SharedString::from(format!("tab-group-{terminal_id}"));
                 let activate = terminal_id.clone();
                 let close = terminal_id.clone();
+                let read_only = self.is_read_only(cx);
                 let (activate_owner, close_owner) = (owner.clone(), owner.clone());
                 tabs = tabs.child(
                     div()

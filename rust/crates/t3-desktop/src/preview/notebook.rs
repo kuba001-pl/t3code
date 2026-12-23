@@ -15,10 +15,10 @@ use serde_json::json;
 use t3_preview::protocol::{CellKind, Notebook, NotebookCell, NotebookOutput};
 
 use super::{border, contained, notice, plural, scroll_key};
-use crate::assets::MONO_FONT;
 use crate::attachments::{decode, render_image, size_label};
 use crate::files::Text;
 use crate::files::view::source_preview;
+use crate::prefs::mono_font;
 use crate::settings::widgets::outline_button;
 use crate::theme::Theme;
 use crate::ui::theme;
@@ -141,7 +141,7 @@ impl NotebookView {
         let text = |text: &str| {
             div()
                 .p_4()
-                .font_family(MONO_FONT)
+                .font_family(mono_font())
                 .text_xs()
                 .line_height(px(16.))
                 .child(text.to_owned())
@@ -202,7 +202,7 @@ impl NotebookView {
                 .inline_code_style(
                     StyleRefinement::default()
                         .bg(gpui_kit::transparent_black())
-                        .font_family(crate::assets::UI_FONT)
+                        .font_family(crate::prefs::ui_font())
                         .text_size(px(15.))
                         .px_0(),
                 );

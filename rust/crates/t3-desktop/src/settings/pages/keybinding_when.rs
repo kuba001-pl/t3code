@@ -944,7 +944,7 @@ fn builder(
         .h(px(30.))
         .px(px(9.))
         .gap_1()
-        .font_family(crate::assets::MONO_FONT)
+        .font_family(crate::prefs::mono_font())
         .text_xs()
         .when(parse_error, |field| {
             field.border_color(widgets::fade(theme.destructive, 0.36))
@@ -1128,7 +1128,7 @@ pub fn control(
         .px(px(6.))
         .rounded(px(4.))
         .text_size(px(11.))
-        .font_family(crate::assets::MONO_FONT)
+        .font_family(crate::prefs::mono_font())
         .font_weight(FontWeight::MEDIUM)
         .text_color(if when_now.is_empty() {
             theme.muted_foreground

@@ -5,6 +5,7 @@
 mod attachments;
 mod draft_store;
 mod handoff;
+pub mod keys;
 mod queued;
 pub use attachments::{ConfirmRemoveImage, DraftRow, SavedDraft, SavedDrafts, draft_written};
 
@@ -18,9 +19,9 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, deferred, div, px, relative,
+    AnyElement, App, AppContext, ClickEvent, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Window, deferred, div, px, relative,
 };
 use t3_client::store::{
     DraftAnswer, build_answers, is_option_selected, set_custom_answer, toggle_option,
@@ -35,11 +36,12 @@ use t3_client::{ConnectionStatus, FailureCause};
 
 use crate::mentions::{self, Mentions};
 use crate::permissions::{Closed, PermissionsMenu};
+use crate::prefs::chat_width;
 use crate::session::queue::{Delivery, Queue};
 use crate::session::{DraftRestored, Outgoing, Selection, SelectionChanged, Session};
 use crate::settings::widgets::ghost_button;
 use crate::subagents::bar::{BarStatus, bar, is_provider_subagent};
-use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, Theme, mix};
+use crate::theme::{RADIUS, RADIUS_2XL, Theme, mix};
 use crate::ui::{Tipped, icon, provider_icon, theme};
 
 /// `text-sm leading-relaxed`.
@@ -90,6 +92,7 @@ pub struct Composer {
     terminal_contexts: HashMap<String, serde_json::Value>,
     /// The queued message in the text box, in place of the thread's draft.
     editing: Option<queued::Editing>,
+    recalled: keys::Recalled,
     /// The record of the response the draft replies to (`replyTo`).
     reply: Option<serde_json::Value>,
     /// Threads whose next message starts a fresh provider session (`freshSessionArms`).
@@ -122,7 +125,7 @@ impl Composer {
                         InputEvent::PressEnter {
                             shift: false,
                             secondary,
-                        } => this.submit_as(*secondary, window, cx),
+                        } => this.pressed_enter(*secondary, window, cx),
                         InputEvent::Change => {
                             this.cancel_hold(cx);
                             this.typed_answer(cx);
@@ -237,6 +240,7 @@ impl Composer {
             stashed_prompt: None,
             terminal_contexts: HashMap::new(),
             editing: None,
+            recalled: keys::Recalled::default(),
             reply: None,
             fresh: HashSet::new(),
             dismissed_handoffs: HashSet::new(),
@@ -307,8 +311,9 @@ impl Composer {
                         let description = skill["shortDescription"]
                             .as_str()
                             .or(skill["description"].as_str())
-                            .unwrap_or("Run provider skill")
-                            .to_owned();
+                            .map(str::to_owned)
+                            .or_else(|| Some(format!("{} skill", skill["scope"].as_str()?)))
+                            .unwrap_or_default();
                         Some((name, description))
                     })
                     .collect()
@@ -355,7 +360,11 @@ impl Composer {
                                 id: format!("skill:{name}"),
                                 label: name.clone(),
                                 kind: mentions::ItemKind::Skill { name, slash: false },
-                                description,
+                                description: if description.is_empty() {
+                                    "Run provider skill".into()
+                                } else {
+                                    description
+                                },
                             },
                         ))
                     })
@@ -551,11 +560,20 @@ impl Composer {
                 .iter()
                 .find(|provider| provider.instance_id == model.instance_id)
         });
+        let in_menu = crate::settings::store::client_read("showSkillsInSlashMenu", cx)
+            != serde_json::Value::Bool(false);
+        let mut skills = self.provider_skills(cx);
+        // Claude Code lists each skill as a native command too; the command then stands for it.
+        let shadows = in_menu && provider.is_some_and(|entry| entry.driver == "claudeAgent");
+        let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
         if let Some(provider) = provider
             && trigger.start == 0
         {
             items.extend(provider.slash_commands.iter().filter_map(|command| {
                 let name = command["name"].as_str()?.to_owned();
+                if !shadows && skills.iter().any(|(skill, _)| same(skill, &name)) {
+                    return None;
+                }
                 // T3's own `/clear` replaces the provider's; `/compact` needs the server's say.
                 if (name == "clear" && fresh) || name == "compact" {
                     return None;
@@ -572,6 +590,26 @@ impl Composer {
                     description,
                 })
             }));
+        }
+        if in_menu {
+            let mut seen: HashSet<String> = items
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    mentions::ItemKind::ProviderCommand(name) => Some(name.trim().to_lowercase()),
+                    _ => None,
+                })
+                .collect();
+            skills.retain(|(name, _)| seen.insert(name.trim().to_lowercase()));
+            items.extend(
+                skills
+                    .into_iter()
+                    .map(|(name, description)| mentions::Item {
+                        id: format!("skill:{name}"),
+                        label: format!("/skill:{name}"),
+                        kind: mentions::ItemKind::Skill { name, slash: true },
+                        description,
+                    }),
+            );
         }
         mentions::rank_commands(items, &trigger.query)
     }
@@ -806,6 +844,9 @@ impl Composer {
             }
             "up" if modifiers.alt && !modifiers.control && !modifiers.shift => {
                 self.input.read(cx).cursor() == 0 && self.edit_latest(window, cx)
+            }
+            key @ ("up" | "down") if !modifiers.modified() && !self.mentions.open() => {
+                self.step_history(key == "up", window, cx)
             }
             _ => false,
         };
@@ -1138,6 +1179,19 @@ impl Composer {
     }
 
     /// The question the banner shows, with its request id and the question count.
+    /// `shouldShowComposerContextStrip`.
+    pub fn shows_strip(&self, cx: &App) -> bool {
+        match self.session.read(cx).selection {
+            Selection::Draft { .. } => true,
+            Selection::Thread(_) => {
+                self.provider_subagent(cx).is_none()
+                    && crate::settings::store::client_read("persistComposerContextStrip", cx)
+                        == serde_json::Value::Bool(true)
+            }
+            _ => false,
+        }
+    }
+
     fn active_question(&self, cx: &App) -> Option<(String, Vec<UserInputQuestion>, usize)> {
         let (request_id, questions) = self.pending_question(cx)?;
         let index = self.question_index.min(questions.len().checked_sub(1)?);
@@ -1279,6 +1333,22 @@ impl Composer {
     /// send the prompt. The text stays until the send is on its way, and comes back if it fails.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.submit_as(false, window, cx);
+    }
+
+    /// The "Send shortcut" setting: Enter may only start a new line, always or in a prompt that
+    /// has several (`composerRequiresModifier`).
+    fn pressed_enter(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let needed = match crate::settings::store::client_value("sendShortcut", cx).as_str() {
+            Some("mod-enter") => true,
+            Some("mod-enter-multiline") => self.input.read(cx).value().contains('\n'),
+            _ => false,
+        };
+        if needed && !secondary {
+            self.input
+                .update(cx, |input, cx| input.insert("\n", window, cx));
+            return;
+        }
+        self.submit_as(secondary, window, cx);
     }
 
     /// With `other`, a message for a running turn does the opposite of the "Follow-up behavior"
@@ -2299,6 +2369,89 @@ fn effort_descriptor(model: &ServerProviderModel) -> Option<(String, Vec<EffortO
         })
 }
 
+/// The effort as rising bars (`EffortGlyph`).
+#[derive(Clone, Copy)]
+struct EffortBars {
+    count: usize,
+    filled: usize,
+    named: bool,
+}
+
+/// `resolveEffortGlyph`: one bar per ordinary level, an off level as none filled.
+fn effort_glyph(model: &ServerProviderModel, chosen: Option<String>) -> Option<EffortBars> {
+    let descriptors = model.capabilities.as_ref()?.option_descriptors.as_ref()?;
+    let (options, extra) = descriptors.iter().find_map(|descriptor| match descriptor {
+        ProviderOptionDescriptor::Select {
+            id, options, extra, ..
+        } if id == "reasoningEffort" || id == "effort" => Some((options, extra)),
+        _ => None,
+    })?;
+    let injected = extra.get("promptInjectedValues").and_then(|v| v.as_array());
+    let special = |id: &str| {
+        matches!(id, "ultracode" | "max" | "default" | "ultra")
+            || injected.is_some_and(|ids| ids.iter().any(|value| value.as_str() == Some(id)))
+    };
+    let off = |id: &str| matches!(id, "off" | "none");
+    let current = chosen.or_else(|| {
+        let default = options
+            .iter()
+            .find(|option| option.is_default == Some(true));
+        default.map(|option| option.id.clone())
+    })?;
+    let mut levels: Vec<&str> = options.iter().map(|option| option.id.as_str()).collect();
+    levels.retain(|id| !special(id));
+    if !(2..=7).contains(&levels.len()) {
+        return None;
+    }
+    if levels.last().is_some_and(|id| off(id)) {
+        levels.reverse();
+    }
+    let from_off = off(levels[0]);
+    let count = levels.len() - usize::from(from_off);
+    if special(&current) {
+        return Some(EffortBars {
+            count,
+            filled: count,
+            named: true,
+        });
+    }
+    let index = levels.iter().position(|id| *id == current)?;
+    Some(EffortBars {
+        count,
+        filled: index + usize::from(!from_off),
+        named: false,
+    })
+}
+
+impl EffortBars {
+    const HIGHEST: f32 = 12.;
+
+    fn width(self) -> f32 {
+        4. * self.count as f32 - 2.
+    }
+
+    fn draw(self, color: gpui_kit::Hsla) -> gpui_kit::Div {
+        let step = (Self::HIGHEST / 2. / self.count.saturating_sub(1).max(1) as f32)
+            .round()
+            .max(1.);
+        div()
+            .flex()
+            .flex_none()
+            .items_end()
+            .self_center()
+            .gap(px(2.))
+            .h(px(14.))
+            .pb(px(2.))
+            .children((0..self.count).map(|index| {
+                let below = (self.count - 1 - index) as f32;
+                div()
+                    .w(px(2.))
+                    .h(px(Self::HIGHEST - below * step))
+                    .bg(color.opacity(if index < self.filled { 1. } else { 0.4 }))
+            }))
+    }
+}
+
 fn chosen_effort(selection: &ModelSelection) -> Option<String> {
     selection.options.as_ref()?.iter().find_map(|option| {
         match (&option.value, option.id.as_str()) {
@@ -2597,6 +2750,7 @@ impl Render for Composer {
         }
         let theme = theme(cx).clone();
         let is_draft = matches!(self.session.read(cx).selection, Selection::Draft { .. });
+        let keeps_strip = !is_draft && self.shows_strip(cx);
         self.sync_question(window, cx);
         self.typed_answer(cx);
         let question = self.active_question(cx);
@@ -2771,7 +2925,7 @@ impl Render for Composer {
             });
 
         let hover = theme.accent;
-        let (model_name, effort_label) = match catalog {
+        let (model_name, effort_label, effort_bars) = match catalog {
             Some((provider, model)) => {
                 let name = crate::model_name::trigger_name(
                     &model.name,
@@ -2787,24 +2941,31 @@ impl Render for Composer {
                         })
                         .map(|(_, label, _)| label)
                 });
-                (name, effort)
+                let bars = crate::prefs::effort_bars()
+                    .then(|| effort_glyph(model, selection.as_ref().and_then(chosen_effort)))
+                    .flatten();
+                (name, effort, bars)
             }
             None => (
                 selection
                     .as_ref()
                     .map_or_else(|| "No model".into(), |s| s.model.clone()),
                 None,
+                None,
             ),
         };
         let (bar_model, bar_effort) = (model_name.clone(), effort_label.clone());
+        // Levels off the bar scale keep their word beside the bars.
+        let effort_label = effort_label.filter(|_| effort_bars.is_none_or(|bars| bars.named));
         // `resolveRestingComposerControlsLayout`: the permissions chip drops its label first.
         let labels = {
             // Medium weight runs about 2% wider than what is measured.
             let text = |text: &str| f32::from(crate::ui::text_width(text, px(14.), window)) * 1.02;
-            let effort = effort_label.as_ref().map_or(0., |label| 4. + text(label));
+            let effort = effort_label.as_ref().map_or(0., |label| 4. + text(label))
+                + effort_bars.map_or(0., |bars| 4. + bars.width());
             let model = 40. + text(&model_name).min(224.) + effort;
             let submit = if question.is_some() { 105. } else { 32. };
-            let row = self.width.min(f32::from(CONTENT_MAX_WIDTH)) - 18.;
+            let row = self.width.min(f32::from(chat_width())) - 18.;
             model
                 + 40.
                 + mode_chip.map_or(0., |(label, _)| text(label))
@@ -2843,6 +3004,7 @@ impl Render for Composer {
                         .flex()
                         .gap_1()
                         .child(div().max_w(px(224.)).truncate().child(model_name))
+                        .children(effort_bars.map(|bars| bars.draw(theme.muted_foreground)))
                         .children(effort_label.map(|effort| {
                             div()
                                 .font_weight(FontWeight::NORMAL)
@@ -2992,7 +3154,7 @@ impl Render for Composer {
                     bar_effort.map(Into::into),
                     self.bar_status.clone(),
                     parent,
-                    self.width.min(f32::from(CONTENT_MAX_WIDTH)),
+                    self.width.min(f32::from(chat_width())),
                     &theme,
                 ))
             }
@@ -3033,7 +3195,7 @@ impl Render for Composer {
                     .flex()
                     .flex_col()
                     .w_full()
-                    .max_w(CONTENT_MAX_WIDTH)
+                    .max_w(chat_width())
                     .relative()
                     .when(!is_draft, |column| {
                         column
@@ -3086,6 +3248,9 @@ impl Render for Composer {
                             }))
                             .child(card),
                     )
+                    .when(keeps_strip, |column| {
+                        column.children(self.context_strip.clone())
+                    })
                     .when(is_draft, |column| {
                         // Out of flow, so a notice never moves the centred composer.
                         let notices = div()

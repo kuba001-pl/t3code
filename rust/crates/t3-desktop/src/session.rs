@@ -4,6 +4,7 @@
 //! Two entities, so a streamed token repaints only the timeline: [`Session`] (connection,
 //! config, shell, selection) and [`ThreadModel`] (the open thread's detail and list state).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::rc::Rc;
@@ -358,7 +359,19 @@ impl Session {
     }
 
     fn disconnected(cx: &mut Context<Self>) -> Self {
-        let thread = cx.new(|_| ThreadModel::new());
+        let thread = cx.new(|cx: &mut Context<ThreadModel>| {
+            // "Tool calls in chat" changes which rows there are.
+            let mut shown = crate::prefs::tool_calls();
+            cx.observe_global::<crate::settings::store::ClientSettings>(move |model, cx| {
+                let now = crate::prefs::tool_calls();
+                if std::mem::replace(&mut shown, now) != now {
+                    model.rederive(None, true, cx);
+                    cx.notify();
+                }
+            })
+            .detach();
+            ThreadModel::new()
+        });
         cx.observe(&thread, |this, _, cx| this.follow_rewind(cx))
             .detach();
         Self {
@@ -1347,8 +1360,13 @@ impl Session {
             return;
         }
         let grouped = self.lists_groups();
-        let shelves =
-            crate::thread_list::Shelves::of(&self.shell, "", crate::time::now_ms(), grouped);
+        let shelves = crate::thread_list::Shelves::of(
+            &self.shell,
+            "",
+            crate::time::now_ms(),
+            grouped,
+            crate::prefs::working_shelf(),
+        );
         let toggled = grouped.then(|| crate::thread_groups::toggled(cx));
         let hidden = |id: &ThreadId| {
             toggled.as_ref().is_some_and(|toggled| {
@@ -2485,6 +2503,8 @@ pub struct ThreadModel {
     pub timeline: Timeline,
     /// Expanded folds, work groups and entries, by key.
     pub expanded: HashSet<String>,
+    /// How tall the prompts are in full, by their key in `expanded`.
+    pub sent_heights: Rc<RefCell<HashMap<String, f32>>>,
     /// What the open entries fetched.
     pub details: Details,
     pub workspace_root: String,
@@ -2521,6 +2541,7 @@ impl ThreadModel {
             facts: 0,
             timeline: Timeline::default(),
             expanded: HashSet::new(),
+            sent_heights: Rc::default(),
             details: Details::default(),
             workspace_root: String::new(),
             list: new_list_state(0),
@@ -2752,6 +2773,7 @@ impl ThreadModel {
             detail,
             &timeline::Context {
                 expanded: &self.expanded,
+                tool_calls: crate::prefs::tool_calls(),
             },
             from,
         );
@@ -2812,7 +2834,7 @@ impl ThreadModel {
         let Some(detail) = &self.detail else { return };
         let is_item = |at: &usize| detail.rows[*at].item.base.id == item;
         let row = self.timeline.rows.iter().position(|row| match row {
-            Row::Entry { item, .. } => is_item(item),
+            Row::Entry { item, .. } | Row::User(item) => is_item(item),
             Row::Group { group, .. }
             | Row::Live { group, .. }
             | Row::Thinking {

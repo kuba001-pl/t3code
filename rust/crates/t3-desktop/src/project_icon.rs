@@ -14,7 +14,7 @@ use gpui_kit::{
 use serde_json::Value;
 use t3_client::t3_protocol::shell::ProjectShell;
 
-use crate::assets::MONO_FONT;
+use crate::prefs::mono_font;
 use crate::theme::Theme;
 use crate::ui::icon;
 
@@ -189,7 +189,7 @@ pub fn project_icon_with(
         .rounded(size * 0.25)
         .bg(tile)
         .text_color(color)
-        .font_family(MONO_FONT)
+        .font_family(mono_font())
         .font_weight(FontWeight::BOLD)
         .text_size(size * (8.25 / 16.))
         .line_height(size)

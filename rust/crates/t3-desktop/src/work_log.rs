@@ -3,7 +3,7 @@
 
 mod ansi;
 mod body;
-mod command;
+pub mod command;
 pub mod detail;
 mod panel;
 pub mod replies;

@@ -8,12 +8,12 @@ use std::time::Duration;
 use gpui_kit::component::text::TableData;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, ElementId, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    AnyElement, App, ClipboardItem, ElementId, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 
 use crate::ui::Tipped as _;
-use crate::ui::{icon, popup, theme};
+use crate::ui::{icon, theme};
 
 /// `useCopyToClipboard({ timeout: 1200 })`.
 const COPIED_FOR: Duration = Duration::from_millis(1200);

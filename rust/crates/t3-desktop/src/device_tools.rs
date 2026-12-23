@@ -440,7 +440,7 @@ impl DevicePanel {
             "Foreground",
             div()
                 .truncate()
-                .font_family(crate::assets::MONO_FONT)
+                .font_family(crate::prefs::mono_font())
                 .text_xs()
                 .child(foreground.clone().unwrap_or_else(|| "-".into()))
                 .into_any_element(),
@@ -924,7 +924,7 @@ impl DevicePanel {
                         .border_color(theme.border)
                         .px(px(12.))
                         .py(px(8.))
-                        .font_family(crate::assets::MONO_FONT)
+                        .font_family(crate::prefs::mono_font())
                         .text_size(px(10.))
                         .line_height(px(16.25))
                         .text_color(theme.muted_foreground)
@@ -1006,7 +1006,7 @@ impl DevicePanel {
             .border_color(theme.input)
             .bg(field_bg(theme))
             .shadow(shadow_xs(theme))
-            .font_family(crate::assets::MONO_FONT)
+            .font_family(crate::prefs::mono_font())
             .text_xs()
             .when(disabled, |f| f.opacity(0.64))
             .child(

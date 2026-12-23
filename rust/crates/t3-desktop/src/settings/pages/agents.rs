@@ -571,7 +571,7 @@ pub fn tools(
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_xs()
-                            .font_family(crate::assets::MONO_FONT)
+                            .font_family(crate::prefs::mono_font())
                             .text_color(theme.muted_foreground)
                             .child(summary),
                     )

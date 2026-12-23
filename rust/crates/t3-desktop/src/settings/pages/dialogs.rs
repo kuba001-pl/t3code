@@ -1259,7 +1259,7 @@ fn model_list(
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .whitespace_nowrap()
-                                    .font_family(crate::assets::MONO_FONT)
+                                    .font_family(crate::prefs::mono_font())
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(id),

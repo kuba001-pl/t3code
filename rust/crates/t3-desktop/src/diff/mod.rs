@@ -1801,7 +1801,7 @@ fn recorded_content<'a>(
                 div()
                     .id(*label)
                     .overflow_x_scroll()
-                    .font_family(crate::assets::MONO_FONT)
+                    .font_family(crate::prefs::mono_font())
                     .text_size(px(11.))
                     .line_height(px(16.))
                     .map(|block| {

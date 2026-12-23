@@ -420,6 +420,13 @@ impl ThreadFind {
                 model.toggle(key, cx);
             }
             if is_shown {
+                let rows = model.detail.as_ref().map(|detail| &detail.rows);
+                let sent =
+                    rows.and_then(|rows| rows.iter().find(|row| entry_id(&row.item) == entry));
+                let closed = sent.and_then(|row| crate::sent_message::closed(model, &row.item));
+                if let Some(key) = closed {
+                    model.toggle(key, cx);
+                }
                 return;
             }
             let place = model.detail.as_ref().and_then(|detail| {

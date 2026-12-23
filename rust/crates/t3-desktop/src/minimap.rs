@@ -306,8 +306,7 @@ impl Render for Minimap {
         let active_mark = active.map(|item| mark_index(item, items, marks));
         let viewport = list.viewport_bounds();
         let gutter = ((f32::from(viewport.size.width)
-            - f32::from(crate::theme::CONTENT_MAX_WIDTH)
-                .min(f32::from(viewport.size.width) - 96.))
+            - f32::from(crate::prefs::chat_width()).min(f32::from(viewport.size.width) - 96.))
             / 2.)
             .floor();
         let width = (gutter - 32.).clamp(0., 40.);
