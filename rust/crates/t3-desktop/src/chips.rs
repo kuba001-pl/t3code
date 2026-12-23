@@ -102,11 +102,52 @@ fn accent(kind: &str, dark: bool) -> Hsla {
         ("thread", false) => 0x00_6f_6b,
         ("terminal", true) => 0x08_a1_70,
         ("terminal", false) => 0x00_72_4f,
+        ("doc-pdf", true) => 0xe4_65_61,
+        ("doc-pdf", false) => 0xb3_37_39,
+        ("doc-word", true) => 0x3e_92_da,
+        ("doc-word", false) => 0x00_66_ab,
+        ("doc-spreadsheet", true) => 0x47_9e_58,
+        ("doc-spreadsheet", false) => 0x11_73_2f,
+        ("doc-slides", true) => 0xcd_78_33,
+        ("doc-slides", false) => 0x9b_4f_00,
+        ("doc-epub", true) => 0x93_7c_ea,
+        ("doc-epub", false) => 0x6b_51_bb,
         ("skill", true) => 0xbf_6e_cc,
         (_, false) => 0x92_43_9f,
         _ => 0xbf_6e_cc,
     };
     rgb(hex).into()
+}
+
+/// `DOCUMENT_CHIP_KINDS`.
+fn document_kind(path: &str) -> Option<&'static str> {
+    Some(match crate::file_icons::file_icon(path).0 {
+        "pierre-pdf" => "doc-pdf",
+        "pierre-word" => "doc-word",
+        "pierre-spreadsheet" => "doc-spreadsheet",
+        "pierre-slides" => "doc-slides",
+        "pierre-epub" => "doc-epub",
+        _ => return None,
+    })
+}
+
+/// The ink of the chip of the file at `path`; only a PDF's name keeps the text's colour.
+pub fn ink_of(path: &str, theme: &Theme) -> Hsla {
+    match document_kind(path) {
+        Some("doc-pdf") => theme.foreground,
+        kind => accent(kind.unwrap_or("mention"), theme.is_dark()),
+    }
+}
+
+/// The icon in that chip. Documents take the chip's accent (`--document-icon-stroke`).
+pub fn file_glyph(path: &str, size: gpui_kit::Pixels, theme: &Theme) -> AnyElement {
+    match document_kind(path) {
+        Some(kind) => {
+            let glyph = crate::file_icons::file_icon(path).0;
+            icon(glyph, size, accent(kind, theme.is_dark())).into_any_element()
+        }
+        None => crate::file_icons::entry_icon(path, size, theme),
+    }
 }
 
 /// The ink of a file's chip in a text.
@@ -160,10 +201,7 @@ pub fn render(chip: &Chip, label: &str, session: &Session, theme: &Theme) -> Any
     let dark = theme.is_dark();
     let size = dp(14.);
     let (glyph, ink): (AnyElement, Hsla) = match chip {
-        Chip::File { path } => (
-            crate::file_icons::entry_icon(path, size, theme),
-            accent("mention", dark),
-        ),
+        Chip::File { path } => (file_glyph(path, size, theme), ink_of(path, theme)),
         Chip::Thread { thread_id } => {
             let project = session.shell.threads.get(thread_id).and_then(|thread| {
                 session

@@ -17,6 +17,7 @@ mod status;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -42,6 +43,7 @@ use crate::thread_list::{Arrangement, Shelves};
 use crate::thread_menu::Entry;
 use crate::thread_rename::Rename;
 use crate::ui::{Tipped, icon, provider_icon, theme};
+use crate::workspace::navigation::{Go, History};
 use crate::{ToggleSidebar, snooze, time};
 
 pub use folders::order_in_folders;
@@ -96,6 +98,11 @@ pub struct Sidebar {
     over_pressure: bool,
     /// Draws the notice again on the minute, while there is one.
     pressure_clock: Option<Task<()>>,
+    /// The rows as drawn last, for the keys that open them.
+    drawn: RefCell<Vec<Listed>>,
+    /// The first rows show their keys, while the modifiers of those have been held a moment.
+    hints: bool,
+    hold: Option<Task<()>>,
     /// The session state cards show (shell, providers, selection); other changes don't redraw.
     seen: (u64, u64, Selection, crate::session::Page),
     scroll: gpui_kit::ScrollHandle,
@@ -104,6 +111,52 @@ pub struct Sidebar {
     /// The header's toggle, focused when the mobile sheet opens (the sheet's first tab stop).
     pub toggle_focus: gpui_kit::FocusHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A row of the list that opens something.
+#[derive(Clone)]
+pub enum Listed {
+    Thread(ThreadId),
+    Draft(ThreadId, crate::session::DraftHome),
+}
+
+impl Listed {
+    pub fn id(&self) -> &ThreadId {
+        match self {
+            Self::Thread(id) | Self::Draft(id, _) => id,
+        }
+    }
+}
+
+/// `THREAD_JUMP_KEYBINDING_COMMANDS`, with their default keys.
+const JUMPS: [(&str, &str); 9] = [
+    ("thread.jump.1", "mod+1"),
+    ("thread.jump.2", "mod+2"),
+    ("thread.jump.3", "mod+3"),
+    ("thread.jump.4", "mod+4"),
+    ("thread.jump.5", "mod+5"),
+    ("thread.jump.6", "mod+6"),
+    ("thread.jump.7", "mod+7"),
+    ("thread.jump.8", "mod+8"),
+    ("thread.jump.9", "mod+9"),
+];
+/// `THREAD_JUMP_HINT_SHOW_DELAY_MS`.
+const HINT_DELAY: Duration = Duration::from_millis(200);
+
+/// `JUMP_HINT_SLOT_CLASS_NAME`: the key over a slot's hidden contents, which keep their width.
+fn hinted(slot: gpui_kit::Div, hint: Option<String>, theme: &Theme) -> gpui_kit::Div {
+    let Some(hint) = hint else {
+        return slot;
+    };
+    let cell = || {
+        let cell = div().col_start(1).row_start(1);
+        cell.flex().items_center().justify_end()
+    };
+    div()
+        .grid()
+        .flex_none()
+        .child(cell().invisible().child(slot))
+        .child(cell().child(crate::settings::widgets::kbd(hint, theme)))
 }
 
 type Pick = Box<dyn FnOnce(&mut Sidebar, &mut Window, &mut Context<Sidebar>)>;
@@ -165,6 +218,63 @@ fn toggle(
         .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx))
 }
 
+/// `HistoryNavigationButton`; `backdrop` is the stage art behind it.
+fn history_button(
+    back: bool,
+    backdrop: bool,
+    theme: &Theme,
+    cx: &App,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let (id, glyph, label, command, default) = if back {
+        let label = t("Go back");
+        ("go-back", "arrow-left", label, "navigation.back", "mod+[")
+    } else {
+        let label = t("Go forward");
+        (
+            "go-forward",
+            "arrow-right",
+            label,
+            "navigation.forward",
+            "mod+]",
+        )
+    };
+    let shortcut = crate::keybindings::shortcut(command, default, cx);
+    let label = shortcut.map_or_else(
+        || label.to_owned(),
+        |spec| format!("{label} ({})", crate::keybindings::label(&spec)),
+    );
+    let enabled = History::can_go(back, cx);
+    let hover = theme.accent;
+    let mut ring = crate::dialog::focus_ring(theme);
+    let ink = if backdrop {
+        ring.color = gpui_kit::white();
+        gpui_kit::white()
+    } else {
+        theme.foreground
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(dp(28.))
+        .rounded(dp(6.))
+        .child(icon(glyph, dp(14.), ink))
+        .tip(label)
+        .when(!enabled, |button| button.opacity(0.64))
+        .when(enabled, |button| {
+            button
+                .tab_index(0)
+                .focus_visible(move |style| style.shadow(vec![ring]))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_click(move |_, window, cx| {
+                    window.dispatch_action(Box::new(Go(command.to_owned())), cx);
+                })
+        })
+}
+
 impl Sidebar {
     /// `SidebarControl`: the toggle over the window's corner, whatever page is open.
     pub fn control(&self, open: bool, cx: &mut App) -> impl IntoElement {
@@ -217,6 +327,7 @@ impl Sidebar {
             }),
             cx.observe_global::<crate::settings::store::ClientSettings>(|_, cx| cx.notify()),
             cx.observe_global::<SavedDrafts>(|_, cx| cx.notify()),
+            cx.observe_global::<History>(|_, cx| cx.notify()),
         ];
         let seen = session_key(session.read(cx));
         Self {
@@ -252,12 +363,57 @@ impl Sidebar {
             pressure_focus: cx.focus_handle(),
             over_pressure: false,
             pressure_clock: None,
+            drawn: RefCell::default(),
+            hints: false,
+            hold: None,
             seen,
             scroll: gpui_kit::ScrollHandle::new(),
             gesture: None,
             probes: drag::Probes::default(),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The list's rows from the top, drafts first.
+    pub fn listed(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<Listed> {
+        // Drawing lists them; a closed sidebar was not drawn since they last changed.
+        drop(self.render(window, cx).into_any_element());
+        self.drawn.take()
+    }
+
+    /// Notes a drawn row, and gives the key it shows for now.
+    fn list_row(&self, row: Listed, cx: &App) -> Option<String> {
+        let mut drawn = self.drawn.borrow_mut();
+        drawn.push(row);
+        let (command, default) = JUMPS.get(drawn.len() - 1).filter(|_| self.hints)?;
+        let spec = crate::keybindings::shortcut(command, default, cx)?;
+        Some(crate::keybindings::label(&spec))
+    }
+
+    /// `useThreadJumpHintsVisible`; `taken` where the keys mean something else.
+    pub fn modifiers_held(
+        &mut self,
+        held: gpui_kit::Modifiers,
+        taken: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let jumps = !taken
+            && JUMPS.iter().any(|(command, default)| {
+                crate::keybindings::shortcut(command, default, cx)
+                    .is_some_and(|spec| crate::keybindings::holds_modifiers(&spec, held))
+            });
+        if std::mem::take(&mut self.hints) {
+            cx.notify();
+        }
+        self.hold = jumps.then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(HINT_DELAY).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.hints = true;
+                    cx.notify();
+                });
+            })
+        });
     }
 
     fn header(&self, theme: &Theme, mobile: bool, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -314,7 +470,19 @@ impl Sidebar {
                                 .h(dp(10.))
                                 .text_color(brand),
                         )
-                        .child(div().text_color(brand_muted).child(t("Code"))),
+                        .child(
+                            div()
+                                .font_features(crate::prefs::tight())
+                                .text_color(brand_muted)
+                                .child("Code"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .child(history_button(true, backdrop, theme, cx))
+                                .child(history_button(false, backdrop, theme, cx)),
+                        ),
                 )
             })
             .when_some(
@@ -606,6 +774,7 @@ impl Sidebar {
         theme: &Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let hint = self.list_row(Listed::Thread(thread.id.clone()), cx);
         let look = self.look(session, thread, theme, cx);
         let now_ms = time::now_ms();
         let status = status::of(session, thread, now_ms, theme);
@@ -672,6 +841,7 @@ impl Sidebar {
                     }))
                 })
                 .children(controls);
+        let trailing = hinted(trailing, hint.filter(|_| !menu_open), theme);
         self.row_shell(thread, cx)
             .py(dp(2.))
             .mb(px(1.))
@@ -951,6 +1121,7 @@ impl Sidebar {
         theme: &Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let hint = self.list_row(Listed::Thread(thread.id.clone()), cx);
         let active = is_open(session, thread);
         let hovered = self.hovered.as_ref() == Some(&thread.id);
         let lit = active || hovered;
@@ -1020,7 +1191,7 @@ impl Sidebar {
                             })
                             .child(title),
                     })
-                    .child(
+                    .child(hinted(
                         div()
                             .flex()
                             .flex_none()
@@ -1029,7 +1200,9 @@ impl Sidebar {
                             .items_center()
                             .justify_end()
                             .child(trailing),
-                    ),
+                        hint,
+                        theme,
+                    )),
             )
             .into_any_element()
     }
@@ -1572,7 +1745,7 @@ impl Sidebar {
         let delay = (wake - time::now_ms()).max(0) as u64;
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(delay + 50))
+                .timer(Duration::from_millis(delay + 50))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.shelves_for = None;
@@ -1634,6 +1807,7 @@ enum Section {
 
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawn.borrow_mut().clear();
         self.session.update(cx, Session::fetch_issue_states);
         let theme = theme(cx).clone();
         self.refresh_shelves(cx);

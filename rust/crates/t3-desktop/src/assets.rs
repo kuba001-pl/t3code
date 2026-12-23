@@ -9,11 +9,9 @@ use gpui_kit::{App, AssetSource, Result, SharedString};
 
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 
-pub static INTER: [&[u8]; 5] = [
+pub static INTER: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/Inter-Regular.ttf"),
     include_bytes!("../assets/fonts/Inter-Medium.ttf"),
-    // A preview file tab's title (`italic`, medium).
-    include_bytes!("../assets/fonts/Inter-MediumItalic.ttf"),
     include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
     include_bytes!("../assets/fonts/Inter-Bold.ttf"),
 ];

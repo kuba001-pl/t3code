@@ -409,6 +409,7 @@ impl Render for WelcomeView {
                     .flex_wrap()
                     .gap(dp(6.))
                     .text_size(dp(24.))
+                    .font_features(crate::prefs::tight())
                     .line_height(dp(32.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(div().text_color(theme.foreground).child(bright))

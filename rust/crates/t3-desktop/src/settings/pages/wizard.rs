@@ -29,6 +29,9 @@ pub fn close(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
     view.links.close();
     view.scratch.retain(|key, _| !key.starts_with("dialog"));
     view.inputs.retain(|key, _| !key.starts_with("dialog-"));
+    if view.alone {
+        cx.emit(crate::settings::SettingsEvent::Close);
+    }
     cx.notify();
 }
 
@@ -170,7 +173,7 @@ pub fn header(
         .child(
             div()
                 .text_xl()
-                .line_height(dp(27.5))
+                .line_height(dp(28.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .child(title.to_owned()),
@@ -206,8 +209,9 @@ pub fn steps<T: 'static>(
     div()
         .flex()
         .gap_1()
-        // `ring-1` draws inside the box; the 1px border takes it out of the padding.
-        .p(dp(3.))
+        // `ring-1` lies outside the box.
+        .m(px(-1.))
+        .p_1()
         .rounded(dp(12.))
         .border_1()
         .border_color(ring)
@@ -224,7 +228,8 @@ pub fn steps<T: 'static>(
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(dp(20.))
+                .size(dp(20.) + px(2.))
+                .m(px(-1.))
                 .rounded_full()
                 .border_1()
                 .text_sm()
@@ -310,6 +315,7 @@ pub fn panel(id: &str, content: impl IntoElement, theme: &Theme) -> AnyElement {
         .min_h_0()
         .flex_shrink(1.)
         .overflow_y_scroll()
+        .my(px(-1.))
         .border_t_1()
         .border_b_1()
         .border_color(if dark {

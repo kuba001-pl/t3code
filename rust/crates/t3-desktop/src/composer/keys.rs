@@ -17,12 +17,23 @@ use crate::session::Selection;
 pub struct Run(pub String);
 
 /// The commands [`Run`] runs.
-pub const COMMANDS: [&str; 10] = [
+pub const COMMANDS: [&str; 21] = [
     "composer.stash",
     "composer.increaseEffort",
     "composer.decreaseEffort",
     "composer.previousWorktree",
     "modelPicker.toggle",
+    "modelPicker.previousProvider",
+    "modelPicker.nextProvider",
+    "modelPicker.jump.1",
+    "modelPicker.jump.2",
+    "modelPicker.jump.3",
+    "modelPicker.jump.4",
+    "modelPicker.jump.5",
+    "modelPicker.jump.6",
+    "modelPicker.jump.7",
+    "modelPicker.jump.8",
+    "modelPicker.jump.9",
     "composer.host",
     "composer.effort",
     "composer.mode",
@@ -169,11 +180,10 @@ impl Composer {
         let draft = matches!(self.session.read(cx).selection, Selection::Draft { .. });
         match command {
             "composer.stash" => self.stash_command(window, cx),
-            "composer.increaseEffort" => self.step_effort(true, cx),
-            "composer.decreaseEffort" => self.step_effort(false, cx),
-            "modelPicker.toggle" | "composer.effort" => {
-                self.set_picker_open(!self.picker_open, window, cx);
-            }
+            "composer.increaseEffort" => self.step_effort(true, window, cx),
+            "composer.decreaseEffort" => self.step_effort(false, window, cx),
+            "modelPicker.toggle" => self.set_picker_open(!self.picker_open, window, cx),
+            "composer.effort" => self.show_effort(window, cx),
             "composer.mode" if !draft => {
                 let (mode, default) = self.runtime_modes(cx);
                 let menu = if mode == default {
@@ -186,7 +196,10 @@ impl Composer {
                 };
                 self.toggle_permissions(&menu, window, cx);
             }
-            _ => return false,
+            _ => match command.strip_prefix("modelPicker.") {
+                Some(command) => self.picker_command(command, window, cx),
+                None => return false,
+            },
         }
         cx.notify();
         true

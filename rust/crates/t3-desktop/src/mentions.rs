@@ -589,7 +589,7 @@ pub fn rank_models(candidates: &[ModelCandidate], query: &str) -> Vec<usize> {
 }
 
 /// `scoreModelPickerSearch`.
-fn score_model(model: &ModelCandidate, query: &str) -> Option<i64> {
+pub fn score_model(model: &ModelCandidate, query: &str) -> Option<i64> {
     let norm = |s: &str| s.trim().to_lowercase();
     let tokens: Vec<&str> = query.split_whitespace().collect();
     if tokens.is_empty() {
@@ -984,7 +984,9 @@ pub fn drawer(
                                     .max_h(dp(LIST_MAX))
                                     .overflow_y_scroll()
                                     .track_scroll(list)
-                                    .p_2()
+                                    // The web's edge takes no room: 8px with this border.
+                                    .p(dp(7.))
+                                    .pb_2()
                                     .flex()
                                     .flex_col()
                                     .children(rows),

@@ -10,7 +10,7 @@ use t3_client::t3_protocol::thread::{
     ConversationMessage, ItemStatus, Run, RuntimeRequestStatus, TurnItemBody,
 };
 
-use super::{Outgoing, Session};
+use super::{Outgoing, Selection, Session};
 use crate::composer::Intent;
 use crate::i18n::t;
 
@@ -234,6 +234,21 @@ fn provider_session(detail: &ThreadDetail) -> Option<&Value> {
         None => sessions
             .iter()
             .rfind(|session| session["status"] != "stopped" && session["status"] != "error"),
+    }
+}
+
+impl Session {
+    /// `getStartedThreadModelChangeBlockReason`: the open thread cannot move to `provider`.
+    pub fn keeps_provider(&self, provider: &str, cx: &App) -> bool {
+        let Selection::Thread(_) = self.selection else {
+            return false;
+        };
+        let detail = &self.thread.read(cx).detail;
+        let Some(session) = detail.as_ref().and_then(provider_session) else {
+            return false;
+        };
+        session["providerInstanceId"] != provider
+            && session["capabilities"]["sessions"]["supportsProviderSwitchingViaHandoff"] != true
     }
 }
 

@@ -2902,7 +2902,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 window,
                 cx,
             );
-            measured.push((token.token().clone(), size.width.min(width).max(px(1.))));
+            // T3 patch: a token drawn as nothing takes no visible room (was 1px).
+            measured.push((token.token().clone(), size.width.min(width).max(px(0.01))));
             elements.insert(token.range().start, (element, size));
         }
         self.state.update(cx, |state, cx| {

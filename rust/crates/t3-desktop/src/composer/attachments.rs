@@ -1214,7 +1214,7 @@ impl Composer {
         }
         if plain {
             self.input
-                .update(cx, |input, cx| input.insert(text, window, cx));
+                .update(cx, |input, cx| input.replace(text, window, cx));
             return true;
         }
         self.fold_paste(text, window, cx)

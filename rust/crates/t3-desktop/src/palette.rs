@@ -423,6 +423,13 @@ impl Palette {
         self.show(view, query, window, cx);
     }
 
+    /// `theme.select`: the themes, over whatever the palette shows.
+    pub fn show_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view != View::Theme {
+            self.set_view(View::Theme, window, cx);
+        }
+    }
+
     /// Back to the view under this one (`popView`).
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (view, query) = self.stack.pop().unwrap_or((View::Root, String::new()));
@@ -1445,6 +1452,7 @@ impl Palette {
         ));
         items.push(Item {
             submenu: true,
+            shortcut: crate::keybindings::shortcut("theme.select", "mod+alt+a", cx),
             ..plain_item(
                 "action:change-theme",
                 "palette",
@@ -1480,14 +1488,17 @@ impl Palette {
             whole_name: false,
             act: Act::Open(View::Appearance),
         });
-        items.push(plain_item(
-            "action:theme-editor",
-            "palette",
-            t("Toggle theme editor"),
-            &["theme", "appearance", "colors", "palette", "customize"],
-            None,
-            Act::ToggleThemeEditor,
-        ));
+        items.push(Item {
+            shortcut: crate::keybindings::shortcut("themeEditor.toggle", "mod+alt+shift+t", cx),
+            ..plain_item(
+                "action:theme-editor",
+                "palette",
+                t("Toggle theme editor"),
+                &["theme", "appearance", "colors", "palette", "customize"],
+                None,
+                Act::ToggleThemeEditor,
+            )
+        });
         items.push(plain_item(
             "action:pull-requests",
             "git-pull-request-arrow",

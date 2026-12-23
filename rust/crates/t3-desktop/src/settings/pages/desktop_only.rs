@@ -109,11 +109,17 @@ pub fn browser(
                             .text_color(theme.foreground)
                             .child(t("Default")),
                     )
-                    .child(div().opacity(0.64).child(widgets::badge(
-                        crate::i18n::meaning(0x45c5_8c29_0029_a7fc, "Default"),
-                        theme.primary_foreground,
-                        theme.primary,
-                    )))
+                    .child(
+                        widgets::badge(
+                            crate::i18n::meaning(0x45c5_8c29_0029_a7fc, "Default"),
+                            theme.primary_foreground,
+                            theme.primary,
+                        )
+                        .h(dp(18.))
+                        .text_xs()
+                        .line_height(dp(16.))
+                        .opacity(0.64),
+                    )
                     .child(div().flex_1())
                     .child(
                         crate::ui::icon("ellipsis-vertical", dp(16.), theme.muted_foreground)

@@ -36,6 +36,8 @@ use crate::{
     UndoThreadAction,
 };
 
+pub mod navigation;
+
 pub struct Workspace {
     pub session: Entity<Session>,
     /// Driven by the debug automation hook.
@@ -1220,9 +1222,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(project) = self.session.read(cx).current_project(cx) else {
-            return;
-        };
+        if let Some(project) = self.session.read(cx).current_project(cx) {
+            self.edit_project_script(project, script, window, cx);
+        }
+    }
+
+    fn edit_project_script(
+        &mut self,
+        project: String,
+        script: Option<&serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let editor = self.show_thread_dialog(window, cx, |session, window, cx| {
             ScriptEditor::new(session, project, script, window, cx)
         });
@@ -1352,13 +1363,17 @@ impl Workspace {
         if self.session.read(cx).machines.is_empty() {
             return;
         }
-        let other_app = path == crate::palette::USE_IN_ANOTHER_APP;
+        let dialog = match path {
+            crate::palette::USE_IN_ANOTHER_APP => Some("mcp-in-another-app"),
+            crate::composer::model_picker::ADD_PROVIDER => Some("add-provider"),
+            _ => None,
+        };
         let page = path.split('?').next().and_then(Page::from_path);
         let page = page.unwrap_or(Page::General);
         let arrive = move |settings: &mut SettingsView, cx: &mut Context<SettingsView>| {
             settings.navigate(page, cx);
-            if other_app {
-                crate::settings::pages::wizard::open(settings, "mcp-in-another-app", cx);
+            if let Some(dialog) = dialog {
+                crate::settings::pages::wizard::open(settings, dialog, cx);
             }
         };
         if let Some(settings) = self.settings.clone() {
@@ -1370,8 +1385,12 @@ impl Workspace {
         }
         self.settings_return = window.focused(cx);
         let settings = cx.new(|cx| SettingsView::new(self.session.clone(), page, window, cx));
-        if other_app {
+        if dialog.is_some() {
             settings.update(cx, arrive);
+        }
+        // `ComposerAddProviderDialog`: the dialog opens over the chat.
+        if path == crate::composer::model_picker::ADD_PROVIDER {
+            settings.update(cx, |settings, _| settings.alone = true);
         }
         self._settings_events = Some(cx.subscribe_in(
             &settings,
@@ -1382,6 +1401,9 @@ impl Workspace {
                     this.open_theme_editor(session.clone(), window, cx);
                 }
                 SettingsEvent::AddTheme => this.open_theme_add(window, cx),
+                SettingsEvent::EditScript { project, script } => {
+                    this.edit_project_script(project.clone(), script.as_ref(), window, cx);
+                }
                 SettingsEvent::OpenWelcome => {
                     this.close_settings(window, cx);
                     this.welcome_open = true;
@@ -2249,6 +2271,7 @@ impl Render for Workspace {
         let panel_width = self
             .right_panel
             .update(cx, |panel, cx| panel.width(window, cx));
+        self.note_place(cx);
         let page = self.session.read(cx).page;
         match page {
             crate::session::Page::Issues => {
@@ -2421,6 +2444,30 @@ impl Render for Workspace {
                 this.thread_view_entity
                     .update(cx, |view, cx| view.open_find(window, cx));
             }))
+            .on_action(cx.listener(|this, go: &navigation::Go, window, cx| {
+                this.go(&go.0, window, cx);
+            }))
+            .on_mouse_down(
+                gpui_kit::MouseButton::Navigate(gpui_kit::NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| this.go("navigation.back", window, cx)),
+            )
+            .on_mouse_down(
+                gpui_kit::MouseButton::Navigate(gpui_kit::NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| this.go("navigation.forward", window, cx)),
+            )
+            .on_modifiers_changed(cx.listener(
+                |this, event: &gpui_kit::ModifiersChangedEvent, window, cx| {
+                    let mut stack = window.context_stack().into_iter();
+                    let taken = this.is_covered()
+                        || stack.any(|within| {
+                            within.contains("Terminal")
+                                || within.contains(crate::composer::model_picker::CONTEXT)
+                        });
+                    this.sidebar_entity.update(cx, |sidebar, cx| {
+                        sidebar.modifiers_held(event.modifiers, taken, cx);
+                    });
+                },
+            ))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings("/settings/general", window, cx);
             }))

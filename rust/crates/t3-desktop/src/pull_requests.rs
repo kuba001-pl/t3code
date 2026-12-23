@@ -120,6 +120,10 @@ pub struct PullRequestsView {
 }
 
 impl PullRequestsView {
+    pub fn shown_detail(&self) -> Option<&Entity<crate::pr_detail::PrDetail>> {
+        self.detail.as_ref()
+    }
+
     /// The page focuses its search field when it opens (`PullRequestsPage`).
     pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
         let handle = self.search.read(cx).focus_handle(cx);

@@ -481,12 +481,23 @@ impl ThreadView {
             _ => viewport - sidebar,
         };
         let lane = (column - gutter() * 2.).min(chat_width());
+        // The gap stands in for the space before the name.
+        let sentence = tr!("What should we build in {project}?", project = "\u{0}");
+        let (before, after) = sentence.split_once('\u{0}').unwrap_or((&sentence, ""));
+        let (before, after) = (before.trim().to_owned(), after.trim_end().to_owned());
         let heading_width = name.as_ref().map(|name| {
-            f32::from(crate::ui::text_width(
-                &tr!("What should we build in {project}?", project = name),
-                dp(30.),
-                window,
-            ))
+            let mut font = crate::prefs::font(crate::prefs::ui_font());
+            font.features = crate::prefs::tight();
+            let medium = gpui_kit::Font {
+                weight: FontWeight::MEDIUM,
+                ..font.clone()
+            };
+            let width =
+                |text: &str, font| f32::from(crate::ui::font_width(text, font, dp(30.), window));
+            width(&before, font.clone())
+                + f32::from(dp(8.))
+                + width(name, medium)
+                + width(&after, font)
         });
         let inline =
             viewport >= px(1024.) && heading_width.is_none_or(|width| width <= f32::from(lane));
@@ -503,6 +514,7 @@ impl ThreadView {
             .justify_center()
             .text_size(headline_size)
             .line_height(dp(36.))
+            .font_features(crate::prefs::tight())
             .text_color(theme.foreground);
         let triage = is_scratch && self.seen.triage;
         let headline = if triage {
@@ -513,13 +525,10 @@ impl ThreadView {
             headline
                 .flex_col()
                 .gap_2()
-                // No letter-spacing here (the web's `tracking-tight`), so the line runs ~5% wider:
-                // kept on one line rather than wrapping a few pixels early.
                 .child(
                     div()
                         .w_full()
                         .text_center()
-                        .whitespace_nowrap()
                         .child(t("What should we build?")),
                 )
                 .children(name.map(|name| {
@@ -527,20 +536,19 @@ impl ThreadView {
                         .w_full()
                         .text_center()
                         .text_base()
+                        .font_features(crate::prefs::font_features(&[]))
                         .line_height(dp(24.))
                         .font_weight(FontWeight::MEDIUM)
                         .child(name)
                 }))
         } else {
             headline
-                .child("What should we build")
-                .children(name.map(|name| {
-                    div()
-                        .flex()
-                        .child(div().ml(dp(8.)).child("in"))
-                        .child(div().ml(dp(8.)).font_weight(FontWeight::MEDIUM).child(name))
-                }))
-                .child("?")
+                .whitespace_nowrap()
+                .child(before)
+                .children(
+                    name.map(|name| div().ml(dp(8.)).font_weight(FontWeight::MEDIUM).child(name)),
+                )
+                .child(after)
         };
         let subline = scratch_root.map(|_| {
             let row = div()
@@ -602,7 +610,11 @@ impl ThreadView {
             div()
                 .flex()
                 .flex_col()
-                .pb(dp(if crate::composer::has_stash(cx) { 0. } else { 16. }))
+                .pb(dp(if crate::composer::has_stash(cx) {
+                    0.
+                } else {
+                    16.
+                }))
                 .child(headline)
                 .children(subline)
                 .children(group),

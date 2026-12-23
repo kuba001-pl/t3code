@@ -121,6 +121,18 @@ fn flatten_unclaimed_math(node: &mut Node, source: &str, options: &ParseOptions,
                     reparse_as_prose(&children[ix], source, options)
                 }
             }
+            Node::Math(_) => {
+                let parse_cx = MarkdownParseContext::new(source, cx.offset);
+                if cx
+                    .markdown_extensions
+                    .parse_block(&children[ix], &parse_cx)
+                    .is_some()
+                {
+                    None
+                } else {
+                    reparse_as_blocks(&children[ix], source, options)
+                }
+            }
             _ => None,
         };
         if let Some(prose) = prose {
@@ -132,6 +144,20 @@ fn flatten_unclaimed_math(node: &mut Node, source: &str, options: &ParseOptions,
         flatten_unclaimed_math(&mut children[ix], source, options, cx);
         ix += 1;
     }
+}
+
+/// A `$$` block no plugin claims is what those lines are without math.
+fn reparse_as_blocks(node: &Node, source: &str, options: &ParseOptions) -> Option<Vec<Node>> {
+    let position = node.position()?.clone();
+    let literal = source.get(position.start.offset..position.end.offset)?;
+    let Some(Ok(Node::Root(root))) = to_mdast(literal, options) else {
+        return None;
+    };
+    let mut children = root.children;
+    for child in &mut children {
+        shift_positions(child, &position.start);
+    }
+    Some(children)
 }
 
 fn reparse_as_prose(node: &Node, source: &str, options: &ParseOptions) -> Option<Vec<Node>> {

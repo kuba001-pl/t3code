@@ -71,6 +71,9 @@ fn menu_label(script: &Value) -> String {
     }
 }
 
+/// In place of a project: the actions every project of the environment starts with.
+pub const DEFAULTS: &str = "";
+
 /// `resolveProjectScripts`: the project's own list, else the environment's defaults.
 pub fn resolve(settings: &Value, project: &str, project_scripts: Option<&Value>) -> Vec<Value> {
     let defaults = &settings["defaultProjectScripts"];
@@ -494,7 +497,9 @@ impl Session {
     ) {
         let server = self.machine_of_project(project).key;
         let machine = self.machine(server);
-        let patch = if machine.supports("projectSettingsOverrides") {
+        let patch = if project == DEFAULTS {
+            json!({"defaultProjectScripts": scripts})
+        } else if machine.supports("projectSettingsOverrides") {
             let mut own = machine.server_settings["projectSettingsOverrides"][project].clone();
             if !own.is_object() {
                 own = json!({});

@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use gpui_kit::{App, Context, Global};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use t3_client::t3_protocol::common::{ModelSelection, ProjectId, RuntimeMode, ThreadId};
+use t3_client::t3_protocol::common::{
+    ModelSelection, OptionSelection, ProjectId, RuntimeMode, ThreadId,
+};
 
 use super::{Selection, Session};
 use crate::i18n::t;
@@ -31,6 +33,9 @@ pub struct Picks {
 
 /// `stickyModelSelection`: the model picked last on this device, in any thread.
 const LAST_MODEL: &str = "stickyModelSelection";
+
+/// `stickyOptionsByModelByProvider`: the options last used with each model of each provider.
+const LAST_OPTIONS: &str = "stickyOptionsByModelByProvider";
 
 fn last_model(cx: &mut App) -> Option<ModelSelection> {
     serde_json::from_value(store::client_value(LAST_MODEL, cx)).ok()
@@ -99,7 +104,16 @@ impl Session {
     /// The composer's model pick. A started thread takes it right away, unless it would replace
     /// the live session, which may hold an open question (`useApplyThreadModelPick`).
     pub fn pick_model(&mut self, model: ModelSelection, cx: &mut Context<Self>) {
-        store::set_client(vec![(LAST_MODEL.into(), json!(model))], cx);
+        let mut remembered = store::client_value(LAST_OPTIONS, cx);
+        if !remembered.is_object() {
+            remembered = json!({});
+        }
+        remembered[&model.instance_id][&model.model] = json!(model.options);
+        let changes = vec![
+            (LAST_MODEL.into(), json!(model)),
+            (LAST_OPTIONS.into(), remembered),
+        ];
+        store::set_client(changes, cx);
         self.edit_picks(cx, |picks| {
             picks.model = Some(model.clone());
             picks.explicit = true;
@@ -130,6 +144,32 @@ impl Session {
             });
             cx.notify();
         });
+    }
+
+    /// Another model with the options it was last used with, else those the thread has for it.
+    pub fn with_last_options(&self, provider: &str, model: &str, cx: &mut App) -> ModelSelection {
+        let remembered = store::client_value(LAST_OPTIONS, cx)[provider][model].take();
+        let options: Option<Vec<OptionSelection>> = serde_json::from_value(remembered).ok();
+        let own = || {
+            let Selection::Thread(id) = &self.selection else {
+                return None;
+            };
+            let own = &self.shell.threads.get(id)?.model_selection;
+            (own.instance_id == provider && own.model == model).then(|| own.options.clone())?
+        };
+        let options = options.filter(|options| !options.is_empty()).or_else(own);
+        let mut selection = ModelSelection::new(provider, model);
+        selection.options = options;
+        selection
+    }
+
+    /// Asks the server for newly released models, without probing every provider.
+    pub fn refresh_model_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.supports("modelCatalogRefresh") {
+            let input = json!({"modelCatalogOnly": true});
+            let server = self.current;
+            self.rpc_on(server, "server.refreshProviders", input, cx, |_, _, _| {});
+        }
     }
 
     /// Drops the picks the open thread has taken on.

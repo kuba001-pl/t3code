@@ -1029,7 +1029,7 @@ fn editor(
         actions = actions.child(widgets::badge(
             badge,
             theme.warning_foreground,
-            widgets::fade(theme.warning, 0.08),
+            widgets::fade(theme.warning, if theme.is_dark() { 0.16 } else { 0.08 }),
         ));
     }
     if let Some(version) = version {

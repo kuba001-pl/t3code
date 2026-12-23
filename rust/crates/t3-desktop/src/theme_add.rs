@@ -1585,8 +1585,9 @@ impl Render for ThemeAdd {
                                                             .line_height(dp(16.))
                                                             .text_color(theme.muted_foreground)
                                                             .child(crate::settings::tracked(
-                                                                "OR IMPORT A FILE",
-                                                                0.55,
+                                                                &t("or import a file")
+                                                                    .to_uppercase(),
+                                                                0.05,
                                                             )),
                                                     )
                                                     .child(line()),

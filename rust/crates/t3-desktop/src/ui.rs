@@ -400,6 +400,8 @@ struct TipContent {
     details: Rc<[SharedString]>,
     /// `side="left"`, this far from the control, instead of above it.
     left: Option<f32>,
+    /// `variant="code"`.
+    code: bool,
 }
 
 thread_local! {
@@ -436,7 +438,16 @@ impl gpui_kit::Render for Tip {
             .offset(offset)
             .children(self.content.clone().map(|content| {
                 let theme = theme(cx);
-                tip_box(content.text, theme).max_w(dp(320.)).children(
+                let tip = tip_box(content.text, theme);
+                let tip = if content.code {
+                    tip.max_w(dp(480.))
+                        .font_family(crate::prefs::mono_font())
+                        .text_size(dp(11.))
+                        .line_height(dp(17.875))
+                } else {
+                    tip.max_w(dp(320.))
+                };
+                tip.children(
                     content
                         .details
                         .iter()
@@ -526,6 +537,20 @@ pub trait Tipped: gpui_kit::StatefulInteractiveElement + ParentElement {
                 text: text.into(),
                 details: Rc::default(),
                 left: None,
+                code: false,
+            },
+        )
+    }
+
+    /// `variant="code"`: a tooltip that names a piece of code.
+    fn tip_code(self, text: impl Into<SharedString>) -> Self {
+        with_tip(
+            self,
+            TipContent {
+                text: text.into(),
+                details: Rc::default(),
+                left: None,
+                code: true,
             },
         )
     }
@@ -538,6 +563,7 @@ pub trait Tipped: gpui_kit::StatefulInteractiveElement + ParentElement {
                 text: text.into(),
                 details: details.into_iter().map(Into::into).collect(),
                 left: None,
+                code: false,
             },
         )
     }
@@ -550,6 +576,7 @@ pub trait Tipped: gpui_kit::StatefulInteractiveElement + ParentElement {
                 text: text.into(),
                 details: details.into_iter().map(Into::into).collect(),
                 left: Some(gap),
+                code: false,
             },
         )
     }
@@ -785,21 +812,36 @@ pub fn split_for_middle_truncate(value: &str) -> Option<(String, String)> {
 
 /// The width of one line of Inter at `size`.
 pub fn text_width(text: &str, size: Pixels, window: &gpui_kit::Window) -> Pixels {
-    font_width(text, crate::prefs::ui_font(), size, window)
+    font_width(
+        text,
+        crate::prefs::font(crate::prefs::ui_font()),
+        size,
+        window,
+    )
 }
 
 /// The width of one line of the code font at `size`.
 pub fn mono_width(text: &str, size: Pixels, window: &gpui_kit::Window) -> Pixels {
-    font_width(text, crate::prefs::mono_font(), size, window)
+    font_width(
+        text,
+        crate::prefs::font(crate::prefs::mono_font()),
+        size,
+        window,
+    )
 }
 
-fn font_width(text: &str, font: SharedString, size: Pixels, window: &gpui_kit::Window) -> Pixels {
+pub fn font_width(
+    text: &str,
+    font: gpui_kit::Font,
+    size: Pixels,
+    window: &gpui_kit::Window,
+) -> Pixels {
     if text.is_empty() {
         return px(0.);
     }
     let run = gpui_kit::TextRun {
         len: text.len(),
-        font: crate::prefs::font(font),
+        font,
         color: gpui_kit::black(),
         background_color: None,
         underline: None,

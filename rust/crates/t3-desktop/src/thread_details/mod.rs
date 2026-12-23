@@ -17,7 +17,7 @@ pub mod pull_requests;
 mod repositories;
 pub mod rows;
 pub mod script_editor;
-mod scripts;
+pub mod scripts;
 mod tasks;
 
 use std::cell::Cell;

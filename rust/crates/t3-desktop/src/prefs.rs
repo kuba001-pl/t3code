@@ -75,20 +75,21 @@ pub fn font_features(own: &[(&str, u32)]) -> FontFeatures {
     FontFeatures(Arc::new(own.chain(whole).collect()))
 }
 
+/// `letter-spacing` in ems, as a font feature of the vendored text system.
+pub fn letter_spacing(ems: f32) -> (&'static str, u32) {
+    ("trak", ((ems * 1000.).round() as i32).cast_unsigned())
+}
+
+/// `tracking-tight`.
+pub fn tight() -> FontFeatures {
+    font_features(&[letter_spacing(-0.025)])
+}
+
 /// A font for text the app shapes by itself.
 pub fn font(family: impl Into<SharedString>) -> Font {
     let mut font = gpui_kit::font(family);
     font.features = font_features(&[]);
     font
-}
-
-/// The width of a letter that is `width` wide in its font, such as CSS's `1ch`.
-pub fn advance(width: f32) -> f32 {
-    if WHOLE_PIXELS.load(Ordering::Relaxed) {
-        width.round()
-    } else {
-        width
-    }
 }
 
 pub fn ui_font() -> SharedString {

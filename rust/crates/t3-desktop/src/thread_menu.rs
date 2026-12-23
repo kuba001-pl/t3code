@@ -256,7 +256,7 @@ fn joinable_groups(session: &Session, thread: &ThreadShell) -> Vec<Group> {
     groups
 }
 
-fn regenerating(thread: &ThreadShell) -> bool {
+pub fn regenerating(thread: &ThreadShell) -> bool {
     let state = thread.extra.get("titleRegeneration");
     state.is_some_and(|state| !state.is_null())
 }

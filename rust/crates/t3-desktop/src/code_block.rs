@@ -40,21 +40,24 @@ struct Code {
 /// The chat markdown extensions: fenced code becomes a [`Code`] card. Built once: a new set
 /// carries a new parser revision, which would make every text view parse again.
 pub fn extensions() -> MarkdownExtensions {
-    static SETS: Sets = LazyLock::new(|| [false, true].map(build));
+    static SETS: Sets = LazyLock::new(|| [false, true].map(|math| build(math, true)));
     SETS[usize::from(crate::prefs::math())].clone()
 }
 
 /// [`extensions`] plus the chips a sent message shows for its files, threads, models and skills.
 pub fn message_extensions() -> MarkdownExtensions {
-    static SETS: Sets =
-        LazyLock::new(|| [false, true].map(|math| build(math).plugin(crate::chips::ChipLinks)));
+    static SETS: Sets = LazyLock::new(|| {
+        [false, true].map(|math| build(math, false).plugin(crate::chips::ChipLinks))
+    });
     SETS[usize::from(crate::prefs::math())].clone()
 }
 
 /// Without formulas, and with them.
 type Sets = LazyLock<[MarkdownExtensions; 2]>;
 
-fn build(math: bool) -> MarkdownExtensions {
+/// `links`: a link labelled with its file is a chip, which [`crate::chips::ChipLinks`] sees to in
+/// sent messages.
+fn build(math: bool, links: bool) -> MarkdownExtensions {
     let base = crate::chat_images::extend(crate::callouts::extend(MarkdownExtensions::default()));
     let base = if math {
         crate::math::extend(base)
@@ -82,7 +85,7 @@ fn build(math: bool) -> MarkdownExtensions {
         )
     })
     .block_renderer(NODE, render)
-    .plugin(crate::file_link::FileLinks)
+    .plugin(crate::file_link::FileLinks { links })
 }
 
 /// `syntheticFileNameForLanguageId`, for the header icon.

@@ -797,14 +797,14 @@ impl PrDetail {
                 );
             menu::reachable(row, label, hover)
         };
-        let shortcut = |keys: &'static str| {
+        let shortcut = |keys: &str| {
             div()
                 .ml_auto()
                 .pl_4()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.secondary_label)
-                .child(keys)
+                .child(keys.to_owned())
         };
         let mut rows: Vec<AnyElement> = vec![
             item("pr-menu-link", "link-2", t("Link to thread").into(), None)
@@ -932,13 +932,13 @@ impl PrDetail {
         );
         rows.push(
             item("pr-menu-copy-link", "link-2", t("Copy link").into(), None)
-                .child(shortcut("Ctrl+Shift+C"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.copy(url.clone(), t("PR link copied"), cx)
-                }))
+                .children(
+                    crate::keybindings::shortcut("thread.copyReference", "mod+shift+c", cx)
+                        .map(|spec| shortcut(&crate::keybindings::label(&spec))),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.copy(url.clone(), cx)))
                 .into_any_element(),
         );
-        let number = format!("#{}", self.reference.number);
         rows.push(
             item(
                 "pr-menu-copy-number",
@@ -946,10 +946,11 @@ impl PrDetail {
                 t("Copy PR number").into(),
                 None,
             )
-            .child(shortcut("Ctrl+Shift+K"))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.copy(number.clone(), "PR number copied", cx);
-            }))
+            .children(
+                crate::keybindings::shortcut("pullRequest.copyNumber", "mod+shift+k", cx)
+                    .map(|spec| shortcut(&crate::keybindings::label(&spec))),
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.copy_number(cx)))
             .into_any_element(),
         );
         let state = detail["state"].as_str().unwrap_or("open");
@@ -991,6 +992,49 @@ impl PrDetail {
     }
 
     /// `PullRequestDetailHeaderBody`, or its condensed row.
+    /// `PullRequestCopyableCode`.
+    fn copyable(
+        &self,
+        id: &'static str,
+        code: String,
+        label: &'static str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let copied = (self.copied.as_ref()).is_some_and(|(shown, _)| *shown == id);
+        let (hover, ink) = (theme.accent.opacity(0.45), theme.foreground);
+        div()
+            .id(id)
+            .relative()
+            .px_1()
+            .py(dp(2.))
+            .rounded(dp(4.))
+            .font_family(mono_font())
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover).text_color(ink))
+            .tip_code(format!(
+                "{}: {code}",
+                if copied { t("Copied") } else { label }
+            ))
+            .child(
+                div()
+                    .truncate()
+                    .when(copied, |code| code.opacity(0.))
+                    .child(code.clone()),
+            )
+            .when(copied, |button| {
+                button.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .py(dp(2.))
+                        .text_center()
+                        .child(t("Copied")),
+                )
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.copy_code(id, code.clone(), cx)))
+    }
+
     fn header_body(
         &self,
         detail: &Value,
@@ -1091,7 +1135,6 @@ impl PrDetail {
                 .into_any_element();
         }
         let checkout = format!("gh pr checkout {}", self.reference.number);
-        let hover = theme.accent;
         let faint = theme.muted_foreground.opacity(0.7);
         div()
             .mt_1()
@@ -1130,24 +1173,15 @@ impl PrDetail {
                         theme,
                     ))
                     .child(
-                        div()
-                            .id("pr-checkout-command")
-                            .ml_auto()
-                            .flex_none()
-                            .px_1()
-                            .py(dp(2.))
-                            .rounded(dp(4.))
-                            .font_family(mono_font())
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(hover))
-                            .tip(t("Copy checkout command"))
-                            .on_click(cx.listener({
-                                let checkout = checkout.clone();
-                                move |this, _, _, cx| {
-                                    this.copy(checkout.clone(), t("Checkout command copied"), cx);
-                                }
-                            }))
-                            .child(checkout),
+                        self.copyable(
+                            "pr-checkout-command",
+                            checkout,
+                            t("Copy checkout command"),
+                            theme,
+                            cx,
+                        )
+                        .ml_auto()
+                        .flex_none(),
                     ),
             )
             .child(
@@ -1181,23 +1215,14 @@ impl PrDetail {
                             )
                             .child(icon("arrow-left", dp(14.), faint).opacity(0.6))
                             .child(
-                                div()
-                                    .id("pr-head-branch")
-                                    .min_w_0()
-                                    .px_1()
-                                    .py(dp(2.))
-                                    .rounded(dp(4.))
-                                    .truncate()
-                                    .cursor_pointer()
-                                    .hover(move |style| style.bg(hover))
-                                    .tip(t("Copy pull request branch"))
-                                    .on_click(cx.listener({
-                                        let head = head.clone();
-                                        move |this, _, _, cx| {
-                                            this.copy(head.clone(), t("Branch name copied"), cx);
-                                        }
-                                    }))
-                                    .child(head),
+                                self.copyable(
+                                    "pr-head-branch",
+                                    head,
+                                    t("Copy pull request branch"),
+                                    theme,
+                                    cx,
+                                )
+                                .min_w_0(),
                             ),
                     )
                     .child(

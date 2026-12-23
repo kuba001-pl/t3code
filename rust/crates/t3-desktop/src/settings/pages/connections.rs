@@ -417,9 +417,9 @@ pub fn access(
     let actions = |header: gpui_kit::Stateful<gpui_kit::Div>| {
         header
             .child(
-                widgets::outline_button(
+                widgets::outline_button_with(
                     "access-mcp",
-                    Some("plug"),
+                    Some(icon("plug", dp(12.), theme.muted_foreground).into_any_element()),
                     t("Use in another app (MCP)"),
                     true,
                     theme,
@@ -460,7 +460,7 @@ pub fn access(
                     .id("access-create-link")
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(dp(6.))
                     .h(dp(24.))
                     .px_2()
                     .rounded(dp(8.))
@@ -470,7 +470,9 @@ pub fn access(
                     .text_color(theme.primary_foreground)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .child(icon("plus", dp(12.), theme.primary_foreground))
+                    .child(
+                        icon("plus", dp(12.), theme.primary_foreground).mx(dp(widgets::ICON_INSET)),
+                    )
                     .child(t("Create link"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();

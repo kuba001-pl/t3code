@@ -33,7 +33,7 @@ const ICON_GAP: f32 = 4.4;
 pub const LINE_HEIGHT: f32 = 20.;
 /// `1ch` of the code font.
 fn ch() -> f32 {
-    crate::prefs::advance(f32::from(code_size()) * 0.6)
+    f32::from(code_size()) * 0.6
 }
 
 /// The code view's colours: `--code-background` and Pierre's line numbers and caret line.

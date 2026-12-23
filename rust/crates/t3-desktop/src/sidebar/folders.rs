@@ -366,6 +366,7 @@ impl Sidebar {
     /// A thread under its folder: one line, or the card's machine line under it.
     fn folder_row(&self, thread: &ThreadShell, rows: &Rows, cx: &Context<Self>) -> AnyElement {
         let (session, theme) = (rows.session, rows.theme);
+        let hint = self.list_row(super::Listed::Thread(thread.id.clone()), cx);
         let look = self.look(session, thread, theme, cx);
         let lines = crate::prefs::folder_lines();
         let menu_open = self.snooze_menu.as_ref() == Some(&thread.id);
@@ -416,6 +417,7 @@ impl Sidebar {
             .text_color(theme.secondary_label)
             .when(!hovered || woke.is_some(), |slot| slot.child(label))
             .children(controls);
+        let slot = super::hinted(slot, hint.filter(|_| !menu_open), theme);
         let title = match self.rename_input(thread, theme, cx) {
             Some(input) => input.mx(dp(-4.)),
             None => div()

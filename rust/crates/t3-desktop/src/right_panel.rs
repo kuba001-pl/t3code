@@ -1559,6 +1559,16 @@ impl RightPanel {
 
     /// `resolveActiveReferenceCopyTarget`: the active tab's own link, path or commit, else the
     /// open thread's. `None` while a pull request or issue tab is still loading.
+    pub fn shown_pull_request(&self, cx: &App) -> Option<Entity<PrDetail>> {
+        if !self.is_open(cx) {
+            return None;
+        }
+        let Some(Surface::PullRequest(id)) = self.state(cx)?.active.clone() else {
+            return None;
+        };
+        self.pull_requests.get(&(self.thread_key(cx)?, id)).cloned()
+    }
+
     pub fn copy_target(&self, cx: &App) -> Option<CopyTarget> {
         let session = self.session.read(cx);
         let active = self

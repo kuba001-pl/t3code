@@ -91,7 +91,7 @@ fn header(list: bool, theme: &Theme, cx: &Context<SettingsView>) -> Div {
             .flex()
             .items_center()
             .h(dp(24.))
-            .px(dp(10.))
+            .px(dp(11.))
             .rounded(dp(6.))
             .text_sm()
             .line_height(dp(20.))
@@ -142,14 +142,8 @@ fn header(list: bool, theme: &Theme, cx: &Context<SettingsView>) -> Div {
                 .child(views),
         )
         .child(
-            widgets::ghost_muted_button(
-                "add-environment",
-                Some("plus"),
-                Some(t("Add environment").into()),
-                24.,
-                theme,
-            )
-            .on_click(cx.listener(|this, _, _, cx| open_add(this, None, cx))),
+            widgets::ghost_muted_small("add-environment", "plus", t("Add environment"), theme)
+                .on_click(cx.listener(|this, _, _, cx| open_add(this, None, cx))),
         )
 }
 

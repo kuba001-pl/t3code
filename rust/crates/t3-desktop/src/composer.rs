@@ -9,10 +9,12 @@ mod draft_store;
 mod handoff;
 pub mod keys;
 mod lists;
+pub mod model_picker;
 mod queued;
 mod rich;
 mod stash;
 mod suggestion;
+mod traits;
 pub use attachments::{
     ConfirmRemoveImage, DraftRow, SavedDraft, SavedDrafts, draft_written, has_attachments,
     names_threads,
@@ -24,20 +26,18 @@ use std::time::Duration;
 use gpui_kit::Focusable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{
-    InlineToken, Input, InputContent, InputEvent, InputState, Textarea, TextareaState,
+    InlineToken, InputContent, InputEvent, InputState, Textarea, TextareaState,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Task, Window, deferred, div, px, relative,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, deferred, div, px, relative,
 };
 use t3_client::store::{
     DraftAnswer, build_answers, is_option_selected, set_custom_answer, toggle_option,
 };
-use t3_client::t3_protocol::common::{
-    ModelSelection, OptionSelection, OptionValue, RuntimeMode, ThreadId,
-};
+use t3_client::t3_protocol::common::{ModelSelection, OptionValue, RuntimeMode, ThreadId};
 use t3_client::t3_protocol::config::{
     ProviderOptionDescriptor, ServerProvider, ServerProviderModel,
 };
@@ -129,6 +129,7 @@ pub struct Composer {
     mention_list: gpui_kit::ScrollHandle,
     /// The provider tab the picker shows.
     pub picker_provider: Option<String>,
+    picker: model_picker::Picker,
     /// The pending question's request, its draft answers by question id, and the question the
     /// banner shows. The text box is that question's typed answer.
     question_request: Option<String>,
@@ -222,9 +223,9 @@ impl Composer {
                             .update(cx, |search, cx| search.focus(window, cx));
                     },
                 ),
-                cx.subscribe(&picker_search, |_, _, event: &InputEvent, cx| {
+                cx.subscribe(&picker_search, |this, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
-                        cx.notify();
+                        this.picker_typed(cx);
                     }
                 }),
                 cx.subscribe_in(
@@ -323,6 +324,7 @@ impl Composer {
             mentions: Mentions::default(),
             mention_list: gpui_kit::ScrollHandle::new(),
             picker_provider: None,
+            picker: model_picker::Picker::new(cx),
             question_request: None,
             drafts: HashMap::new(),
             folded_question: None,
@@ -749,7 +751,7 @@ impl Composer {
                 &mark[at - range.start + 1..]
             );
             input.set_selected_range(range, cx);
-            input.insert(next, window, cx);
+            input.replace(next, window, cx);
             input.set_selected_range(selection, cx);
         });
         self.sync_chips(cx);
@@ -781,7 +783,7 @@ impl Composer {
         };
         self.input.update(cx, |input, cx| {
             input.set_selected_range(edit.range, cx);
-            input.insert(edit.text, window, cx);
+            input.replace(edit.text, window, cx);
             input.set_selected_range(edit.caret..edit.caret, cx);
         });
         self.typed_answer(cx);
@@ -1293,46 +1295,6 @@ impl Composer {
         cx.notify();
     }
 
-    fn pick_effort(&mut self, id: &str, cx: &mut Context<Self>) {
-        let session = self.session.read(cx);
-        let Some(mut model) = self.effective_model(cx) else {
-            return;
-        };
-        let descriptor = Self::catalog(session, &model)
-            .and_then(|(_, model)| effort_id(model))
-            .map(str::to_owned);
-        let Some(descriptor) = descriptor else { return };
-        let options = model.options.get_or_insert_default();
-        options.retain(|option| option.id != descriptor);
-        options.push(OptionSelection {
-            id: descriptor,
-            value: OptionValue::String(id.to_owned()),
-        });
-        self.select_model(model, cx);
-    }
-
-    /// `composer.increaseEffort` and `composer.decreaseEffort`, going around at the ends.
-    pub(super) fn step_effort(&mut self, up: bool, cx: &mut Context<Self>) {
-        if self.editing.is_some() || self.pending_question(cx).is_some() {
-            return;
-        }
-        let session = self.session.read(cx);
-        let next = self.effective_model(cx).and_then(|selection| {
-            let (_, model) = Self::catalog(session, &selection)?;
-            let (_, options) = effort_descriptor(model)?;
-            let chosen = chosen_effort(&selection);
-            let at = options.iter().position(|(id, _, is_default)| {
-                chosen.as_deref().map_or(*is_default, |chosen| chosen == id)
-            })?;
-            let count = options.len();
-            let next = (at + if up { 1 } else { count - 1 }) % count;
-            (next != at).then(|| options[next].0.clone())
-        });
-        if let Some(next) = next {
-            self.pick_effort(&next, cx);
-        }
-    }
-
     fn close_permissions(&self, cx: &mut Context<Self>) {
         for menu in [&self.permissions, &self.picker_permissions] {
             menu.update(cx, PermissionsMenu::close);
@@ -1357,37 +1319,6 @@ impl Composer {
             session.compatible_runtime_mode(provider.as_deref(), cx).1,
             session.default_runtime_mode(cx),
         )
-    }
-
-    /// Opening focuses the model search, as the web does; closing gives focus back to the editor.
-    pub fn set_picker_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.picker_open = open;
-        self.close_permissions(cx);
-        if !open {
-            self.focus(window, cx);
-            cx.notify();
-            return;
-        }
-        self.picker_search.update(cx, |search, cx| {
-            search.set_value("", window, cx);
-            search.focus(window, cx);
-        });
-        {
-            // Opens on Favorites when one of them can be picked, like the web.
-            let session = self.session.read(cx);
-            let pickable_favorite = session.favorites.iter().any(|(provider, model)| {
-                session.usable_providers().any(|usable| {
-                    usable.instance_id == *provider
-                        && usable.models.iter().any(|option| option.slug == *model)
-                })
-            });
-            self.picker_provider = if pickable_favorite {
-                Some(FAVORITES_TAB.to_owned())
-            } else {
-                self.effective_model(cx).map(|model| model.instance_id)
-            };
-        }
-        cx.notify();
     }
 
     /// A send failed after the text was cleared: put it back, ahead of anything typed since.
@@ -1643,7 +1574,7 @@ impl Composer {
                 return;
             }
             self.input
-                .update(cx, |input, cx| input.insert("\n", window, cx));
+                .update(cx, |input, cx| input.replace("\n", window, cx));
             return;
         }
         self.submit_as(Intent::Foreground, window, cx);
@@ -1911,7 +1842,7 @@ impl Composer {
             .token(move |token, _, cx| {
                 let label = token.token().label().to_string();
                 if let Some(sign) = rich::Sign::of(token.token()) {
-                    return sign.render(theme(cx));
+                    return sign.render(token.token().text(), theme(cx));
                 }
                 let Some(chip) = crate::chips::Chip::from_id(token.token().id()) else {
                     return div().child(label).into_any_element();
@@ -2387,444 +2318,10 @@ impl Composer {
             })
             .into_any_element()
     }
-
-    fn model_picker(&self, theme: &Theme, window: &Window, cx: &Context<Self>) -> AnyElement {
-        let session = self.session.read(cx);
-        let current = self.effective_model(cx);
-        let tab = self
-            .picker_provider
-            .clone()
-            .or_else(|| current.as_ref().map(|model| model.instance_id.clone()));
-        let query = self.picker_search.read(cx).value().trim().to_lowercase();
-        let search_focused = self
-            .picker_search
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
-        let hover = theme.foreground.opacity(0.09);
-        let rail_hover = theme.foreground.opacity(0.1);
-        let (mode_label, mode_icon) = crate::ui::runtime_mode_label(self.runtime_modes(cx).0);
-        let permissions_open = self.picker_permissions.read(cx).open;
-
-        let mut rail = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_1()
-            .w(dp(45.))
-            .p_1()
-            .bg(theme.muted.opacity(0.3))
-            .border_r_1()
-            .border_color(theme.border.opacity(0.7))
-            .child({
-                let selected = tab.as_deref() == Some(FAVORITES_TAB);
-                div()
-                    .id("rail-favorites")
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(dp(36.))
-                    .rounded(dp(6.))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(rail_hover))
-                    .child(icon("star-filled", dp(20.), theme.foreground))
-                    .when(selected, |item| item.child(rail_indicator(theme)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.picker_provider = Some(FAVORITES_TAB.to_owned());
-                        cx.notify();
-                    }))
-            })
-            .child(div().w_full().h(px(1.)).bg(theme.border.opacity(0.7)));
-        for provider in session.usable_providers() {
-            let selected = tab.as_deref() == Some(provider.instance_id.as_str());
-            let id = provider.instance_id.clone();
-            rail = rail.child(
-                div()
-                    .id(SharedString::from(format!("rail-{id}")))
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(dp(36.))
-                    .rounded(dp(6.))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(rail_hover))
-                    .child(provider_icon(
-                        &provider.instance_id,
-                        session,
-                        dp(20.),
-                        theme,
-                    ))
-                    .when(selected, |item| item.child(rail_indicator(theme)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.picker_provider = Some(id.clone());
-                        cx.notify();
-                    })),
-            );
-        }
-        rail = rail.child(div().flex_1()).child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(dp(36.))
-                .child(icon("plus", dp(18.), theme.muted_foreground)),
-        );
-
-        // `sortProviderModelItems`: Favorites lists every starred model in provider order; a
-        // provider tab puts its starred models first.
-        let mut models: Vec<_> = match tab.as_deref() {
-            Some(FAVORITES_TAB) => session
-                .usable_providers()
-                .flat_map(|provider| provider.models.iter().map(move |model| (provider, model)))
-                .filter(|(provider, model)| session.is_favorite(&provider.instance_id, &model.slug))
-                .collect(),
-            Some(id) => session
-                .providers
-                .iter()
-                .filter(|provider| provider.instance_id == id)
-                .flat_map(|provider| provider.models.iter().map(move |model| (provider, model)))
-                .collect(),
-            None => Vec::new(),
-        };
-        if tab.as_deref() != Some(FAVORITES_TAB) {
-            models.sort_by_key(|(provider, model)| {
-                !session.is_favorite(&provider.instance_id, &model.slug)
-            });
-        }
-        let favorites_tab = tab.as_deref() == Some(FAVORITES_TAB);
-        let mut rows = div()
-            .id("model-list")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px_3()
-            .pt(dp(10.))
-            .pb_1()
-            .gap(dp(2.));
-        {
-            for (provider, model) in models
-                .into_iter()
-                .filter(|(_, model)| query.is_empty() || model.name.to_lowercase().contains(&query))
-            {
-                let favorite = session.is_favorite(&provider.instance_id, &model.slug);
-                let group = SharedString::from(format!(
-                    "model-row-{}-{}",
-                    provider.instance_id, model.slug
-                ));
-                let star_target = (provider.instance_id.clone(), model.slug.clone());
-                let selection = ModelSelection::new(&provider.instance_id, &model.slug);
-                let selected = current.as_ref().is_some_and(|current| {
-                    current.instance_id == selection.instance_id && current.model == selection.model
-                });
-                rows = rows.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "model-{}-{}",
-                            provider.instance_id, model.slug
-                        )))
-                        .group(group.clone())
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .h(dp(32.))
-                        .px_2()
-                        .rounded(dp(4.))
-                        .text_sm()
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_model(selection.clone(), cx);
-                        }))
-                        .child(provider_icon(
-                            &provider.instance_id,
-                            session,
-                            dp(16.),
-                            theme,
-                        ))
-                        .child(div().truncate().child(model.name.clone()))
-                        .children(selected.then(|| icon("check", dp(14.), theme.muted_foreground)))
-                        .child(div().flex_1())
-                        .child(
-                            // `size-3` star in an `icon-xs` ghost button: filled amber when
-                            // starred, otherwise (and always in Favorites) only on row hover.
-                            div()
-                                .id("favorite")
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .justify_center()
-                                .size(dp(24.))
-                                .rounded(dp(6.))
-                                .hover(move |style| style.bg(hover))
-                                .when(!favorite || favorites_tab, |button| {
-                                    button
-                                        .invisible()
-                                        .group_hover(group, gpui_kit::StyleRefinement::visible)
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    let (provider, model) = &star_target;
-                                    this.session.update(cx, |session, cx| {
-                                        session.toggle_favorite(provider, model, cx);
-                                    });
-                                }))
-                                .child(if favorite {
-                                    icon("star-filled", dp(12.), theme.warning)
-                                } else {
-                                    icon("star", dp(12.), theme.muted_foreground)
-                                }),
-                        ),
-                );
-            }
-        }
-        let list = div()
-            .flex()
-            .flex_col()
-            .w(dp(315.))
-            // `ComboboxSearchInput`: an underline that takes the ring colour while focused.
-            .child(
-                div().flex_none().px_3().pt(dp(9.)).child(
-                    div()
-                        .relative()
-                        .pb(dp(6.))
-                        .border_b_1()
-                        .border_color(if search_focused {
-                            theme.primary
-                        } else {
-                            theme.border.opacity(0.7)
-                        })
-                        .child(div().absolute().top(dp(5.)).left_0().child(icon(
-                            "search",
-                            dp(16.),
-                            theme.muted_foreground.opacity(0.55),
-                        )))
-                        .child(
-                            div().flex().items_center().h(dp(26.)).child(
-                                Input::new(&self.picker_search)
-                                    .appearance(false)
-                                    .xsmall()
-                                    .pl(dp(20.))
-                                    .pr_0()
-                                    .text_sm(),
-                            ),
-                        ),
-                ),
-            )
-            .child(rows);
-
-        let effort = current
-            .as_ref()
-            .and_then(|selection| Self::catalog(session, selection))
-            .and_then(|(_, model)| effort_descriptor(model).map(|options| (model, options)));
-        let model_short = current
-            .as_ref()
-            .and_then(|selection| Self::catalog(session, selection))
-            .map(|(provider, model)| {
-                crate::model_name::trigger_name(
-                    &model.name,
-                    model.short_name.as_deref(),
-                    &provider.driver,
-                )
-            })
-            .unwrap_or_default();
-        let mut effort_column = div()
-            .flex()
-            .flex_col()
-            .w(dp(192.))
-            .border_l_1()
-            .border_color(theme.border.opacity(0.7))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_start()
-                    .pt(px(1.))
-                    .h(dp(33.))
-                    .mt(dp(9.))
-                    .mb_px()
-                    .mx_3()
-                    .border_b_1()
-                    .border_color(theme.border.opacity(0.7))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(match &effort {
-                                Some((_, (label, _))) => label.clone(),
-                                None => t("Effort").into(),
-                            }),
-                    )
-                    .child(
-                        div()
-                            .mt(dp(2.))
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(model_short),
-                    ),
-            );
-        match effort {
-            Some((_, (_, options))) => {
-                let chosen = current.as_ref().and_then(chosen_effort);
-                let mut list = div()
-                    .flex()
-                    .flex_col()
-                    .gap(dp(2.))
-                    .px_2()
-                    .pt(dp(10.))
-                    .pb(dp(6.));
-                for (index, (id, label, is_default)) in options.into_iter().enumerate() {
-                    let selected = chosen.as_deref().map_or(is_default, |chosen| chosen == id);
-                    list = list.child(
-                        div()
-                            .id(("effort", index))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .h(dp(32.))
-                            .px_2()
-                            .rounded(dp(4.))
-                            .text_sm()
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(hover))
-                            .on_click(cx.listener(move |this, _, _, cx| this.pick_effort(&id, cx)))
-                            .child(div().flex_1().min_w_0().truncate().child(label))
-                            .children(selected.then(|| icon("check", dp(14.), theme.foreground)))
-                            .children((is_default && !selected).then(|| {
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground.opacity(0.7))
-                                    .child(crate::i18n::meaning(0x32cf_7644_d9c2_ba41, "Default"))
-                            })),
-                    );
-                }
-                effort_column = effort_column.child(list);
-            }
-            None => {
-                // `NoEffortRow`.
-                effort_column = effort_column.child(
-                    div().px_2().pt(dp(10.)).child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .h(dp(32.))
-                            .px_2()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(t("No effort levels")),
-                    ),
-                );
-            }
-        }
-
-        div()
-            .id("model-picker")
-            .flex()
-            .flex_col()
-            .w(dp(554.))
-            .h(dp(393.))
-            .rounded(radius())
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.glass)
-            .overflow_hidden()
-            .shadow_lg()
-            .map(crate::ui::css_blur)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.picker_open = false;
-                cx.notify();
-            }))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.set_picker_open(false, window, cx);
-                }
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(rail)
-                    .child(list)
-                    .child(effort_column),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .justify_end()
-                    .items_center()
-                    .h(dp(45.))
-                    .px_3()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .relative()
-                            .child(
-                                div()
-                                    .id("picker-permissions")
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .h(dp(28.))
-                                    .px_2()
-                                    .rounded(dp(6.))
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .cursor_pointer()
-                                    .when(permissions_open, |button| button.bg(hover))
-                                    .hover(move |style| style.bg(hover))
-                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                        let hovered = *hovered;
-                                        this.picker_permissions
-                                            .update(cx, |menu, _| menu.over_trigger = hovered);
-                                    }))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let menu = this.picker_permissions.clone();
-                                        this.toggle_permissions(&menu, window, cx);
-                                    }))
-                                    .child(icon(mode_icon, dp(14.), theme.muted_foreground))
-                                    .child(mode_label)
-                                    .child(icon("chevron-up", dp(12.), theme.muted_foreground)),
-                            )
-                            .when(permissions_open, |anchor| {
-                                anchor.child(
-                                    deferred(
-                                        div()
-                                            .absolute()
-                                            .bottom(dp(32.))
-                                            .right_0()
-                                            .child(self.picker_permissions.clone()),
-                                    )
-                                    .with_priority(2),
-                                )
-                            }),
-                    ),
-            )
-            .into_any_element()
-    }
 }
 
 /// One effort option: `(id, label, is_default)`.
 type EffortOption = (String, String, bool);
-
-fn effort_id(model: &ServerProviderModel) -> Option<&str> {
-    let descriptors = model.capabilities.as_ref()?.option_descriptors.as_ref()?;
-    descriptors.iter().find_map(|descriptor| match descriptor {
-        ProviderOptionDescriptor::Select { id, .. }
-            if id == "reasoningEffort" || id == "effort" =>
-        {
-            Some(id.as_str())
-        }
-        _ => None,
-    })
-}
 
 /// The model's effort picker: header label and options.
 fn effort_descriptor(model: &ServerProviderModel) -> Option<(String, Vec<EffortOption>)> {
@@ -2852,89 +2349,6 @@ fn effort_descriptor(model: &ServerProviderModel) -> Option<(String, Vec<EffortO
             )),
             _ => None,
         })
-}
-
-/// The effort as rising bars (`EffortGlyph`).
-#[derive(Clone, Copy)]
-struct EffortBars {
-    count: usize,
-    filled: usize,
-    named: bool,
-}
-
-/// `resolveEffortGlyph`: one bar per ordinary level, an off level as none filled.
-fn effort_glyph(model: &ServerProviderModel, chosen: Option<String>) -> Option<EffortBars> {
-    let descriptors = model.capabilities.as_ref()?.option_descriptors.as_ref()?;
-    let (options, extra) = descriptors.iter().find_map(|descriptor| match descriptor {
-        ProviderOptionDescriptor::Select {
-            id, options, extra, ..
-        } if id == "reasoningEffort" || id == "effort" => Some((options, extra)),
-        _ => None,
-    })?;
-    let injected = extra.get("promptInjectedValues").and_then(|v| v.as_array());
-    let special = |id: &str| {
-        matches!(id, "ultracode" | "max" | "default" | "ultra")
-            || injected.is_some_and(|ids| ids.iter().any(|value| value.as_str() == Some(id)))
-    };
-    let off = |id: &str| matches!(id, "off" | "none");
-    let current = chosen.or_else(|| {
-        let default = options
-            .iter()
-            .find(|option| option.is_default == Some(true));
-        default.map(|option| option.id.clone())
-    })?;
-    let mut levels: Vec<&str> = options.iter().map(|option| option.id.as_str()).collect();
-    levels.retain(|id| !special(id));
-    if !(2..=7).contains(&levels.len()) {
-        return None;
-    }
-    if levels.last().is_some_and(|id| off(id)) {
-        levels.reverse();
-    }
-    let from_off = off(levels[0]);
-    let count = levels.len() - usize::from(from_off);
-    if special(&current) {
-        return Some(EffortBars {
-            count,
-            filled: count,
-            named: true,
-        });
-    }
-    let index = levels.iter().position(|id| *id == current)?;
-    Some(EffortBars {
-        count,
-        filled: index + usize::from(!from_off),
-        named: false,
-    })
-}
-
-impl EffortBars {
-    const HIGHEST: f32 = 12.;
-
-    fn width(self) -> f32 {
-        4. * self.count as f32 - 2.
-    }
-
-    fn draw(self, color: gpui_kit::Hsla) -> gpui_kit::Div {
-        let step = (Self::HIGHEST / 2. / self.count.saturating_sub(1).max(1) as f32)
-            .round()
-            .max(1.);
-        div()
-            .flex()
-            .flex_none()
-            .items_end()
-            .self_center()
-            .gap(dp(2.))
-            .h(dp(14.))
-            .pb(dp(2.))
-            .children((0..self.count).map(|index| {
-                let below = (self.count - 1 - index) as f32;
-                div()
-                    .w(dp(2.))
-                    .h(dp(Self::HIGHEST - below * step))
-                    .bg(color.opacity(if index < self.filled { 1. } else { 0.4 }))
-            }))
-    }
 }
 
 fn chosen_effort(selection: &ModelSelection) -> Option<String> {
@@ -3489,44 +2903,38 @@ impl Render for Composer {
             });
 
         let hover = theme.accent;
-        let (model_name, effort_label, effort_bars) = match catalog {
+        let model_name = match catalog {
             Some((provider, model)) => {
-                let name = crate::model_name::trigger_name(
-                    &model.name,
-                    model.short_name.as_deref(),
-                    &provider.driver,
-                );
-                let effort = effort_descriptor(model).and_then(|(_, options)| {
-                    let chosen = selection.as_ref().and_then(chosen_effort);
-                    options
-                        .into_iter()
-                        .find(|(id, _, is_default)| {
-                            chosen.as_deref().map_or(*is_default, |chosen| chosen == id)
-                        })
-                        .map(|(_, label, _)| label)
-                });
-                let bars = crate::prefs::effort_bars()
-                    .then(|| effort_glyph(model, selection.as_ref().and_then(chosen_effort)))
-                    .flatten();
-                (name, effort, bars)
+                let short = model.short_name.as_deref();
+                crate::model_name::trigger_name(&model.name, short, &provider.driver)
             }
-            None => (
-                selection
-                    .as_ref()
-                    .map_or_else(|| "No model".into(), |s| s.model.clone()),
-                None,
-                None,
-            ),
+            None => (selection.as_ref()).map_or_else(|| "No model".into(), |s| s.model.clone()),
         };
-        let (bar_model, bar_effort) = (model_name.clone(), effort_label.clone());
-        // Levels off the bar scale keep their word beside the bars.
-        let effort_label = effort_label.filter(|_| effort_bars.is_none_or(|bars| bars.named));
+        let options = catalog.map_or_else(Vec::new, |(_, model)| {
+            let picked = selection.as_ref().and_then(|s| s.options.as_deref());
+            traits::of(model, picked)
+        });
+        let prompt = traits::Ultrathink::of(&self.input.read(cx).value());
+        let suffix = traits::suffix(&options, prompt, crate::prefs::effort_bars());
+        let unavailable =
+            (selection.as_ref()).is_some_and(|model| model_picker::is_unavailable(session, model));
+        let tip: Vec<String> = [model_name.clone(), suffix.detail.clone()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .chain(
+                crate::keybindings::shortcut("modelPicker.toggle", "mod+shift+m", cx)
+                    .map(|spec| crate::keybindings::label(&spec)),
+            )
+            .collect();
         // `resolveRestingComposerControlsLayout`: the permissions chip drops its label first.
         let labels = {
             // Medium weight runs about 2% wider than what is measured.
             let text = |text: &str| f32::from(crate::ui::text_width(text, dp(14.), window)) * 1.02;
-            let effort = effort_label.as_ref().map_or(0., |label| 4. + text(label))
-                + effort_bars.map_or(0., |bars| 4. + bars.width());
+            let effort = (suffix.word.as_ref()).map_or(0., |label| 4. + text(label).min(96.))
+                + suffix.bars.map_or(0., |bars| 4. + bars.width())
+                + suffix.speed.map_or(0., |_| 18.)
+                + if suffix.ultracode { 18. } else { 0. }
+                + (suffix.context.as_ref()).map_or(0., |label| 6. + text(label).min(96.));
             let model = 40. + text(&model_name).min(224.) + effort;
             let submit = if question.is_some() { 105. } else { 32. };
             let compact = compactable.map_or(0., |_| 110.);
@@ -3544,42 +2952,59 @@ impl Render for Composer {
         let no_provider = self
             .lacks_provider(cx)
             .then(|| self.no_provider(&theme, cx));
-        let picker_trigger =
-            div()
-                .id("model-trigger")
-                .flex()
-                .items_center()
-                .gap(dp(6.))
-                .h(dp(28.))
-                .px_2()
-                .rounded(radius())
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.foreground.opacity(0.8))
-                .cursor_pointer()
-                .when(self.picker_open, |trigger| trigger.bg(hover))
-                .hover(move |style| style.bg(hover))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    let open = !this.picker_open;
-                    this.set_picker_open(open, window, cx);
-                }))
-                .children(selection.as_ref().map(|selection| {
+        let picker_trigger = div()
+            .id("model-trigger")
+            .flex()
+            .items_center()
+            .gap(dp(6.))
+            .h(dp(28.))
+            .px_2()
+            .rounded(radius())
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.foreground.opacity(0.8))
+            .cursor_pointer()
+            .when(self.picker_open, |trigger| trigger.bg(hover))
+            .hover(move |style| style.bg(hover))
+            .on_click(cx.listener(|this, _, window, cx| {
+                let open = !this.picker_open;
+                this.set_picker_open(open, window, cx);
+            }))
+            .children(
+                selection.as_ref().map(|selection| {
                     provider_icon(&selection.instance_id, session, dp(16.), &theme)
-                }))
-                // Name and effort read as one label ("6 Luna Medium"): a word space apart.
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(div().max_w(dp(224.)).truncate().child(model_name))
-                        .children(effort_bars.map(|bars| bars.draw(theme.muted_foreground)))
-                        .children(effort_label.map(|effort| {
-                            div()
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(theme.muted_foreground)
-                                .child(effort)
-                        })),
-                );
+                }),
+            )
+            // Name and effort read as one label ("6 Luna Medium"): a word space apart.
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().max_w(dp(224.)).truncate().child(model_name.clone()))
+                    .children(suffix.shown().then(|| {
+                        let muted = theme.muted_foreground;
+                        let label = |text: String| {
+                            let label = div().font_weight(FontWeight::NORMAL).text_color(muted);
+                            label.max_w(dp(96.)).truncate().child(text)
+                        };
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(dp(6.))
+                            .children(suffix.word.map(label))
+                            .children(suffix.bars.map(|bars| bars.draw(muted)))
+                            .children(suffix.speed.map(|speed| {
+                                let ultra = speed == traits::Speed::Ultrafast;
+                                traits::bolt(ultra, muted, theme.composer)
+                            }))
+                            .children((suffix.ultracode).then(|| icon("workflow", dp(12.), muted)))
+                            .children(suffix.context.map(|text| label(text).text_xs()))
+                    })),
+            )
+            .children(unavailable.then(|| model_picker::unavailable_badge(&theme)))
+            .when(!self.picker_open, |trigger| trigger.tip(tip.join(" · ")));
 
         let suggestion = (self.input.read(cx).value().is_empty())
             .then(|| self.offered_suggestion(cx))
@@ -3736,8 +3161,10 @@ impl Render for Composer {
                 let glyph = provider_icon(&thread.provider_instance_id, session, dp(16.), &theme);
                 card_surface(&theme).child(bar(
                     glyph,
-                    bar_model.into(),
-                    bar_effort.map(Into::into),
+                    model_name.clone().into(),
+                    (traits::layout(&options).effort)
+                        .and_then(traits::Trait::value_label)
+                        .map(Into::into),
                     self.bar_status.clone(),
                     parent,
                     self.width.min(f32::from(chat_width())),

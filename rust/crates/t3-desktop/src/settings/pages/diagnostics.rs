@@ -255,22 +255,15 @@ fn read_at(load: Option<&Load>) -> Option<String> {
 
 // ---- primitives
 
-/// `tracking-*`: GPUI has no letter spacing, so each glyph gets its own box. Layout rounds
-/// each glyph box up, which the spacing gives back.
-pub fn tracked(text: &str, spacing: f32) -> Div {
+/// `tracking-*`, in ems.
+pub fn tracked(text: &str, ems: f32) -> Div {
     div()
-        .flex()
         .flex_none()
-        .children(text.chars().map(move |ch| {
-            div()
-                .flex_none()
-                .mr(px(spacing - 0.85))
-                .child(if ch == ' ' {
-                    "\u{a0}".to_owned()
-                } else {
-                    ch.to_string()
-                })
-        }))
+        .whitespace_nowrap()
+        .font_features(crate::prefs::font_features(&[
+            crate::prefs::letter_spacing(ems),
+        ]))
+        .child(text.to_owned())
 }
 
 /// `text-3xs`/`text-2xs font-semibold uppercase tracking-widest`.
@@ -280,7 +273,7 @@ fn eyebrow(text: &str, size: f32, color: Hsla) -> Div {
         .line_height(dp(if size <= 10. { 14. } else { 16. }))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(color)
-        .child(tracked(&text.to_uppercase(), size * 0.1))
+        .child(tracked(&text.to_uppercase(), 0.1))
 }
 
 fn muted(theme: &Theme, alpha: f32) -> Hsla {
@@ -462,7 +455,7 @@ fn stats_grid(cells: Vec<(&str, String, bool, Option<Hsla>)>, theme: &Theme) -> 
                                 .line_height(dp(16.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(muted(theme, 0.7))
-                                .child(tracked(&label.to_uppercase(), 1.1))
+                                .child(tracked(&label.to_uppercase(), 0.1))
                                 .when(info, |row| {
                                     row.child(
                                         div()
@@ -586,7 +579,7 @@ fn table(
                         .children(column.header.split(' ').map(|word| {
                             div()
                                 .mr(px(header_size * 0.35))
-                                .child(tracked(&word.to_uppercase(), header_size * 0.1))
+                                .child(tracked(&word.to_uppercase(), 0.1))
                         })),
                 )
         }));
@@ -712,7 +705,7 @@ fn status_badge(label: &str, status: &str, neutral: Option<&str>, theme: &Theme)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(fg)
         .child(dot(dot_color, 6.))
-        .child(tracked(text.trim().to_uppercase().as_str(), 1.))
+        .child(tracked(text.trim().to_uppercase().as_str(), 0.1))
         .into_any_element()
 }
 
@@ -969,7 +962,7 @@ fn resource_telemetry(
                     .font_family(mono_font())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(tone.unwrap_or(theme.foreground))
-                    .child(tracked(&value, -1.2)),
+                    .child(tracked(&value, -0.05)),
             )
             .children(detail.map(|detail| {
                 div()

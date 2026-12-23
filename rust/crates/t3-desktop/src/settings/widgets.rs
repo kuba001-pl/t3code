@@ -602,7 +602,8 @@ pub fn ghost_button(
     height: f32,
     theme: &Theme,
 ) -> Stateful<Div> {
-    ghost_colored(id, icon_name, label, height, theme.foreground, theme)
+    let size = ghost_icon(label.is_none(), height);
+    ghost_colored(id, icon_name, size, label, height, theme.foreground, theme)
 }
 
 /// `variant="ghost-muted"`: its text is muted until hovered.
@@ -613,12 +614,44 @@ pub fn ghost_muted_button(
     height: f32,
     theme: &Theme,
 ) -> Stateful<Div> {
-    ghost_colored(id, icon_name, label, height, theme.muted_foreground, theme)
+    let size = ghost_icon(label.is_none(), height);
+    ghost_colored(
+        id,
+        icon_name,
+        size,
+        label,
+        height,
+        theme.muted_foreground,
+        theme,
+    )
+}
+
+/// The one of 24px whose icon has `size-3`.
+pub fn ghost_muted_small(
+    id: impl Into<ElementId>,
+    icon_name: &'static str,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    ghost_colored(
+        id,
+        Some(icon_name),
+        12.,
+        Some(label.into()),
+        24.,
+        theme.muted_foreground,
+        theme,
+    )
+}
+
+fn ghost_icon(square: bool, height: f32) -> f32 {
+    if square && height >= 28. { 16. } else { 14. }
 }
 
 fn ghost_colored(
     id: impl Into<ElementId>,
     icon_name: Option<&'static str>,
+    icon_size: f32,
     label: Option<SharedString>,
     height: f32,
     text: Hsla,
@@ -643,14 +676,10 @@ fn ghost_colored(
         .text_color(text)
         .cursor_pointer()
         .hover(move |style| style.bg(hover).text_color(ink))
-        .children(icon_name.map(|name| {
-            icon(
-                name,
-                dp(if square && height >= 28. { 16. } else { 14. }),
-                theme.muted_foreground,
-            )
-            .mx(dp(ICON_INSET))
-        }))
+        .children(
+            icon_name
+                .map(|name| icon(name, dp(icon_size), theme.muted_foreground).mx(dp(ICON_INSET))),
+        )
         .children(label);
     tabbed(control, theme)
 }
@@ -671,18 +700,18 @@ pub fn reset_button(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
     tabbed(control, theme)
 }
 
-/// `Badge`: a 20px rounded-sm pill, 12px medium text.
+/// `Badge size="sm"`: a 16px pill, 10px medium text.
 pub fn badge(label: impl Into<SharedString>, color: Hsla, bg: Hsla) -> Div {
     div()
         .flex()
         .flex_none()
         .items_center()
-        .h(dp(20.))
-        .px(dp(6.))
+        .h(dp(16.))
+        .px_1()
         .rounded(dp(4.))
         .bg(bg)
-        .text_xs()
-        .line_height(dp(16.))
+        .text_size(dp(10.))
+        .line_height(dp(10.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(color)
         .child(label.into())
@@ -853,7 +882,7 @@ pub fn select_row_fill<E: Styled>(row: E, highlighted: bool, picked: bool, theme
     }
 }
 
-/// The bordered box of `Input size="sm"`: 28px, `px-2.5`, text-sm.
+/// The bordered box of `Input size="sm"`: 28px, `px-2.5` with the border, text-sm.
 pub fn field(theme: &Theme, width: Option<f32>) -> Div {
     div()
         .flex()
@@ -861,7 +890,7 @@ pub fn field(theme: &Theme, width: Option<f32>) -> Div {
         .items_center()
         .when_some(width, |field, width| field.w(dp(width)))
         .h(dp(28.))
-        .px(dp(10.))
+        .px(dp(9.))
         .rounded(radius())
         .border_1()
         .border_color(theme.input)

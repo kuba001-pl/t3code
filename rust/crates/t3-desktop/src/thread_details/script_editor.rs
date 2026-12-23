@@ -168,7 +168,13 @@ impl ScriptEditor {
 
     fn locked(&self, cx: &gpui_kit::App) -> bool {
         let session = self.session.read(cx);
-        session.grants.deny("orchestration:operate")
+        session
+            .grants
+            .deny(if self.project == super::scripts::DEFAULTS {
+                "settings:write"
+            } else {
+                "orchestration:operate"
+            })
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {

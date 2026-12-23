@@ -5,7 +5,6 @@ use gpui_kit::{
     AnyElement, BoxShadow, Div, FontWeight, IntoElement, ParentElement, Styled, div, point, px, svg,
 };
 
-use crate::i18n::t;
 use crate::prefs::dp;
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
 use crate::theme::{Theme, radius, radius_2xl, radius_xl};
@@ -81,7 +80,8 @@ pub fn header(title: impl Into<String>, description: impl Into<String>, theme: &
                         .line_height(dp(28.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .child(t("Code")),
+                        .font_features(crate::prefs::tight())
+                        .child("Code"),
                 ),
         )
         .child(

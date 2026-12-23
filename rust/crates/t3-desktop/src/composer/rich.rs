@@ -35,7 +35,12 @@ pub(super) enum Sign {
     Bullet(usize),
     Task(bool),
     Quote,
+    /// Code between single backticks, on its own background.
+    Code,
 }
+
+/// Longer code is drawn as text, which can wrap.
+const CHIP_CODE: usize = 60;
 
 #[derive(Default)]
 pub(super) struct Rich {
@@ -54,6 +59,7 @@ impl Sign {
             Self::Bullet(depth) => format!("bullet:{depth}"),
             Self::Task(done) => format!("task:{done}"),
             Self::Quote => "quote".to_owned(),
+            Self::Code => "code".to_owned(),
         };
         InlineToken::new(format!("{PREFIX}{id}"), source.to_owned())
     }
@@ -64,11 +70,12 @@ impl Sign {
             Some(("bullet", depth)) => Self::Bullet(depth.parse().ok()?),
             Some(("task", done)) => Self::Task(done == "true"),
             _ if id == "quote" => Self::Quote,
+            _ if id == "code" => Self::Code,
             _ => Self::Nothing,
         })
     }
 
-    pub fn render(self, theme: &Theme) -> AnyElement {
+    pub fn render(self, source: &str, theme: &Theme) -> AnyElement {
         match self {
             Self::Nothing => div().into_any_element(),
             // `ul`: a gutter of 1.25rem with the marker outside the text.
@@ -109,6 +116,23 @@ impl Sign {
                     .child(mark)
                     .into_any_element()
             }
+            Self::Code => div()
+                .flex()
+                .items_center()
+                .h_full()
+                .child(
+                    div()
+                        .px(dp(3.2))
+                        .rounded(dp(3.9))
+                        .bg(theme.muted_foreground.opacity(0.12))
+                        .font_family(crate::prefs::mono_font())
+                        .text_size(dp(12.88))
+                        .line_height(dp(16.3))
+                        .whitespace_nowrap()
+                        .text_color(theme.foreground)
+                        .child(source.trim_matches('`').to_owned()),
+                )
+                .into_any_element(),
             Self::Quote => div()
                 .w(dp(14.8))
                 .h_full()
@@ -445,6 +469,20 @@ pub(super) fn format(
             } else {
                 selection.start < whole.end && whole.start < selection.end
             };
+            let only_code = Marks {
+                code: true,
+                ..Marks::default()
+            };
+            if let [(_, None), (inner, Some(marks)), (_, None)] = &pieces[region..end]
+                && *marks == only_code
+                && !shown
+                && inner.len() <= CHIP_CODE
+                && base == HighlightStyle::default()
+            {
+                rich.signs.push((whole, Sign::Code));
+                region = end;
+                continue;
+            }
             for (range, marks) in &pieces[region..end] {
                 let Some(marks) = marks else {
                     if shown {
@@ -537,6 +575,8 @@ mod tests {
         assert_eq!(signs("a **b** c", 0).len(), 2);
         assert!(signs("a **b** c", 7).is_empty());
         assert_eq!(signs("- [x] a", 7), [(0..6, Sign::Task(true))]);
+        assert_eq!(signs("a `b` c", 0), [(2..5, Sign::Code)]);
+        assert!(signs("a `b` c", 3).is_empty());
         assert_eq!(
             signs("```\n- **a**\n```\n# b", 19),
             [(16..18, Sign::Nothing)]

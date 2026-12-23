@@ -11,13 +11,13 @@ use gpui_kit::component::text::{
 };
 use gpui_kit::{
     App, ClickEvent, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, rgb,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 
 use crate::prefs::dp;
 use crate::session::SessionHandle;
 use crate::ui::Tipped as _;
-use crate::ui::{icon, theme};
+use crate::ui::theme;
 
 const NODE: &str = "t3-file-link";
 
@@ -64,6 +64,11 @@ fn candidate(code: &str) -> Option<FileRef> {
     if code.contains("://") || code.starts_with("~\\$") || !FILE_LINK.is_match(code) {
         return None;
     }
+    Some(reference(code))
+}
+
+/// A path with an optional position, and how its chip names it.
+fn reference(code: &str) -> FileRef {
     let mut at = None;
     let (path, line) = match POSITION.captures(code) {
         Some(found) => {
@@ -95,11 +100,11 @@ fn candidate(code: &str) -> Option<FileRef> {
         Some(line) => format!("{base} · {line}"),
         None => base.to_owned(),
     };
-    Some(FileRef {
+    FileRef {
         path: path.to_owned().into(),
         line: at,
         label: label.into(),
-    })
+    }
 }
 
 /// Shows `path` in the right panel.
@@ -150,7 +155,34 @@ pub fn follow(url: &str, _: &ClickEvent, cx: &mut App) {
     open(path, line, cx);
 }
 
-pub struct FileLinks;
+/// `isMarkdownFileLinkLabel` with the chip it makes: a link whose words are the file it leads to.
+fn labelled(label: &str, url: &str) -> Option<FileRef> {
+    let path = crate::chips::link_file(url).filter(|path| !path.starts_with(['#', '?']))?;
+    let normal = |path: &str| {
+        let path = path.replace('\\', "/");
+        let path = path.strip_prefix("./").unwrap_or(&path);
+        path.trim_end_matches('/').to_owned()
+    };
+    let split = |text: &str| {
+        let at = POSITION.captures(text).and_then(|found| found.get(0));
+        let at = at.map_or(text.len(), |found| found.start());
+        (normal(&text[..at]), text[at..].to_owned())
+    };
+    let ((file, at), (named, said)) = (split(&path), split(label.trim()));
+    let same = named.is_empty() || file == named || file.ends_with(&format!("/{named}"));
+    let lines = said.is_empty() || line_of(&said) == line_of(&at);
+    (same && lines).then(|| reference(&path))
+}
+
+fn line_of(position: &str) -> Option<usize> {
+    let found = POSITION.captures(position)?;
+    let line = found.get(1).or_else(|| found.get(4))?;
+    line.as_str().parse().ok()
+}
+
+pub struct FileLinks {
+    pub links: bool,
+}
 
 impl MarkdownPlugin for FileLinks {
     fn name(&self) -> &str {
@@ -162,23 +194,31 @@ impl MarkdownPlugin for FileLinks {
         node: &markdown_ast::Node,
         _: &MarkdownParseContext<'_>,
     ) -> Option<MarkdownNode> {
-        let markdown_ast::Node::InlineCode(code) = node else {
-            return None;
+        let file = match node {
+            markdown_ast::Node::InlineCode(code) => candidate(&code.value)?,
+            markdown_ast::Node::Link(link) if self.links => {
+                let mut label = String::new();
+                for child in &link.children {
+                    match child {
+                        markdown_ast::Node::Text(text) => label.push_str(&text.value),
+                        markdown_ast::Node::InlineCode(code) => label.push_str(&code.value),
+                        _ => return None,
+                    }
+                }
+                labelled(&label, &link.url)?
+            }
+            _ => return None,
         };
-        let file = candidate(&code.value)?;
         let text = file.label.clone();
         Some(MarkdownNode::new(NODE, file).text(text))
     }
 
     fn render(&self, node: &MarkdownNode, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = theme(cx);
-        let dark = theme.is_dark();
-        // `--context-chip-mention`, contrast-solved per theme by `themePalette.ts`.
-        let ink = rgb(if dark { 0x0d_9a_b4 } else { 0x00_6d_80 });
         let Some(file) = node.data::<FileRef>() else {
             return div().child(node.as_text().to_owned()).into_any_element();
         };
-        let (glyph, light, dark_color) = crate::file_icons::file_icon(&file.path);
+        let ink = crate::chips::ink_of(&file.path, theme);
         let path = file.path.clone();
         div()
             .id(SharedString::from(format!("file-link-{path}")))
@@ -187,11 +227,7 @@ impl MarkdownPlugin for FileLinks {
             .gap(dp(2.8))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(ink)
-            .child(icon(
-                glyph,
-                dp(14.),
-                rgb(if dark { dark_color } else { light }).into(),
-            ))
+            .child(crate::chips::file_glyph(&file.path, dp(14.), theme))
             .child(file.label.clone())
             .cursor_pointer()
             .on_click({

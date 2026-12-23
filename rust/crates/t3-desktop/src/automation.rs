@@ -304,6 +304,24 @@ fn run(
             });
         }
         // `wheel <x> <y> <dy>`: a pixel scroll-wheel event at a window position (inner scrollers).
+        // `mods ctrl`: the modifiers held from now on.
+        "mods" => {
+            let modifiers = gpui_kit::Modifiers {
+                control: rest.contains("ctrl"),
+                shift: rest.contains("shift"),
+                alt: rest.contains("alt"),
+                ..Default::default()
+            };
+            window.defer(cx, move |window, cx| {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::ModifiersChanged(gpui_kit::ModifiersChangedEvent {
+                        modifiers,
+                        capslock: gpui_kit::Capslock::default(),
+                    }),
+                    cx,
+                );
+            });
+        }
         "wheel" => {
             let mut parts = rest.split_whitespace().map(str::parse::<f32>);
             let (Some(Ok(x)), Some(Ok(y)), Some(Ok(dy))) =

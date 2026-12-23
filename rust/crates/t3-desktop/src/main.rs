@@ -232,6 +232,8 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
     let terminal = Some("Terminal");
     let not_terminal = Some("!Terminal");
     let usage = Some(usage::CONTEXT);
+    let picker = Some(composer::model_picker::CONTEXT);
+    let not_picker = Some("!ModelPicker");
     vec![
         (pick("cmd-b", "ctrl-b"), "sidebar.toggle", None),
         (pick("cmd-alt-b", "ctrl-alt-b"), "rightPanel.toggle", None),
@@ -347,6 +349,53 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
             "composer.previousWorktree",
             not_terminal,
         ),
+        (pick("cmd-[", "ctrl-["), "navigation.back", not_terminal),
+        (pick("cmd-]", "ctrl-]"), "navigation.forward", not_terminal),
+        (pick("cmd-shift-[", "ctrl-{"), "thread.previous", None),
+        (pick("cmd-shift-]", "ctrl-}"), "thread.next", None),
+        (
+            pick("cmd-alt-a", "ctrl-alt-a"),
+            "theme.select",
+            not_terminal,
+        ),
+        (
+            pick("cmd-alt-shift-t", "ctrl-alt-shift-t"),
+            "themeEditor.toggle",
+            None,
+        ),
+        (
+            pick("cmd-shift-k", "ctrl-shift-k"),
+            "pullRequest.copyNumber",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-up", "ctrl-shift-up"),
+            "modelPicker.previousProvider",
+            picker,
+        ),
+        (
+            pick("cmd-shift-down", "ctrl-shift-down"),
+            "modelPicker.nextProvider",
+            picker,
+        ),
+        (pick("cmd-1", "ctrl-1"), "thread.jump.1", not_picker),
+        (pick("cmd-1", "ctrl-1"), "modelPicker.jump.1", picker),
+        (pick("cmd-2", "ctrl-2"), "thread.jump.2", not_picker),
+        (pick("cmd-2", "ctrl-2"), "modelPicker.jump.2", picker),
+        (pick("cmd-3", "ctrl-3"), "thread.jump.3", not_picker),
+        (pick("cmd-3", "ctrl-3"), "modelPicker.jump.3", picker),
+        (pick("cmd-4", "ctrl-4"), "thread.jump.4", not_picker),
+        (pick("cmd-4", "ctrl-4"), "modelPicker.jump.4", picker),
+        (pick("cmd-5", "ctrl-5"), "thread.jump.5", not_picker),
+        (pick("cmd-5", "ctrl-5"), "modelPicker.jump.5", picker),
+        (pick("cmd-6", "ctrl-6"), "thread.jump.6", not_picker),
+        (pick("cmd-6", "ctrl-6"), "modelPicker.jump.6", picker),
+        (pick("cmd-7", "ctrl-7"), "thread.jump.7", not_picker),
+        (pick("cmd-7", "ctrl-7"), "modelPicker.jump.7", picker),
+        (pick("cmd-8", "ctrl-8"), "thread.jump.8", not_picker),
+        (pick("cmd-8", "ctrl-8"), "modelPicker.jump.8", picker),
+        (pick("cmd-9", "ctrl-9"), "thread.jump.9", not_picker),
+        (pick("cmd-9", "ctrl-9"), "modelPicker.jump.9", picker),
     ]
 }
 
@@ -430,8 +479,14 @@ fn main() -> std::process::ExitCode {
                 let at = modes.iter().position(|mode| *mode == appearance_mode(cx));
                 let next = modes[at.map_or(0, |at| (at + 1) % modes.len())];
                 set_appearance_mode(next, cx);
+                let branch = match next {
+                    AppearanceMode::System => "system",
+                    AppearanceMode::Light => "light",
+                    AppearanceMode::Dark => "dark",
+                };
+                let said = i18n::choice("Appearance: Dark", branch);
                 toast::show(
-                    toast::Toast::new(toast::Kind::Plain, format!("Appearance: {}", next.label()))
+                    toast::Toast::new(toast::Kind::Plain, said)
                         .id("appearance-cycle")
                         .timeout(std::time::Duration::from_millis(1500)),
                     cx,

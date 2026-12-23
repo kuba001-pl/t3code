@@ -242,20 +242,11 @@ fn row(
                                 .child(workspace.to_owned())
                         }))
                         .when(connected && !usable, |title| {
-                            title.child(
-                                widgets::badge(
-                                    t("Credential rejected"),
-                                    theme.error_foreground,
-                                    theme.destructive.opacity(if theme.is_dark() {
-                                        0.16
-                                    } else {
-                                        0.08
-                                    }),
-                                )
-                                .h(dp(16.))
-                                .px_1()
-                                .text_size(dp(10.)),
-                            )
+                            title.child(widgets::badge(
+                                t("Credential rejected"),
+                                gpui_kit::white(),
+                                theme.destructive,
+                            ))
                         }),
                 )
                 .child(

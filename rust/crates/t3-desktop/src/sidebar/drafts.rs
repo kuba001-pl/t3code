@@ -64,6 +64,7 @@ impl Sidebar {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let project = (session.shell.projects.iter()).find(|p| p.id == row.home.project)?;
+        let hint = self.list_row(super::Listed::Draft(row.id.clone(), row.home.clone()), cx);
         let name = self.project_name(project);
         let group = SharedString::from(format!("draft-row-{}", row.id));
         let ink = theme.foreground;
@@ -114,7 +115,7 @@ impl Sidebar {
                             .text_color(theme.secondary_label)
                             .child(name.to_owned()),
                     )
-                    .child(discard),
+                    .child(super::hinted(div().child(discard), hint, theme)),
             )
             .child(
                 div()

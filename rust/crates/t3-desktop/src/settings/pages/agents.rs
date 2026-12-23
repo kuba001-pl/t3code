@@ -1,17 +1,20 @@
 //! Projects (`ProjectsSettings` with no project chosen), Scheduled tasks
 //! (`ScheduledTasksSettings`) and Tools (`ToolsSettingsPanel`).
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use serde_json::{Value, json};
 
 use crate::i18n::t;
 use crate::prefs::dp;
+use crate::settings::SettingsEvent;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView, page_section};
 use crate::theme::Theme;
+use crate::thread_details::scripts::{DEFAULTS, command_of, glyph};
 use crate::ui::icon;
 
 /// `formatEnvironmentQueryError` for a failed request.
@@ -138,6 +141,7 @@ pub fn projects(
                 )
                 .child(
                     div()
+                        .ml(dp(-4.))
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
@@ -151,24 +155,7 @@ pub fn projects(
                 .into_any_element()
         })
         .collect();
-    let actions = widgets::group(
-        vec![
-            div()
-                .px_4()
-                .py_2()
-                .text_sm()
-                .line_height(dp(20.))
-                .text_color(theme.muted_foreground)
-                .child(t("No actions configured."))
-                .into_any_element(),
-            add_action_row(
-                "projects-add-action",
-                t("Runs in each project's checkout or worktree, with an optional shortcut."),
-                theme,
-            ),
-        ],
-        theme,
-    );
+    let actions = widgets::group(action_rows(view, DEFAULTS, theme, cx), theme);
     // One centred block with its own `gap-4`, where other pages have 32px between sections.
     vec![
         div()
@@ -328,21 +315,7 @@ fn project_page(
             )
             .render(theme),
     ];
-    let actions: Vec<AnyElement> = vec![
-        div()
-            .px_4()
-            .py_2()
-            .text_sm()
-            .line_height(dp(20.))
-            .text_color(theme.muted_foreground)
-            .child(t("No actions configured."))
-            .into_any_element(),
-        add_action_row(
-            "project-add-action",
-            t("Runs in this checkout or its worktree, with an optional shortcut."),
-            theme,
-        ),
-    ];
+    let actions = action_rows(view, &project_id, theme, cx);
     let repositories: Vec<AnyElement> = vec![
             Row::new(environment.clone())
                 .description(root.clone())
@@ -460,20 +433,176 @@ fn project_page(
     ]
 }
 
-/// The "+ Add action" row (`ProjectActionsList`'s add row).
-fn add_action_row(id: &'static str, description: &str, theme: &Theme) -> AnyElement {
-    Row::new(t("Add action"))
-        .title_element(
+/// `ProjectActionsList` and the row that adds an action.
+fn action_rows(
+    view: &SettingsView,
+    project: &str,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> Vec<AnyElement> {
+    let session = view.session.read(cx);
+    let locked = session.grants.deny("settings:write");
+    let scripts = session.project_scripts(project);
+    let edit = |script: Option<Value>| {
+        let project = project.to_owned();
+        move |_: &mut SettingsView,
+              _: &gpui_kit::ClickEvent,
+              _: &mut Window,
+              cx: &mut Context<SettingsView>| {
+            if !locked {
+                cx.emit(SettingsEvent::EditScript {
+                    project: project.clone(),
+                    script: script.clone(),
+                });
+            }
+        }
+    };
+    let none = scripts.is_empty().then(|| {
+        div()
+            .px_4()
+            .py_2()
+            .text_sm()
+            .line_height(dp(20.))
+            .text_color(theme.muted_foreground)
+            .child(t("No actions configured."))
+            .into_any_element()
+    });
+    let mut rows: Vec<AnyElement> = none.into_iter().collect();
+    for script in scripts {
+        let text = |key: &str| script[key].as_str().unwrap_or_default().to_owned();
+        let id = text("id");
+        let marks = [
+            (
+                script["runOnWorktreeCreate"] == true,
+                crate::i18n::meaning(0x1a63_f216_3cf1_22a4, "setup"),
+            ),
+            (script["runOnSettle"] == true, t("on settle")),
+            (!text("previewUrl").is_empty(), t("preview · desktop only")),
+        ];
+        let marks = marks.into_iter().filter(|(on, _)| *on).map(|(_, label)| {
             div()
+                .flex_none()
+                .rounded(dp(4.))
+                .border_1()
+                .border_color(widgets::fade(theme.border, 0.6))
+                .px(dp(6.))
+                .py(px(1.))
+                .text_size(dp(11.))
+                .line_height(dp(16.))
+                .text_color(theme.muted_foreground)
+                .child(label)
+        });
+        let key = crate::keybindings::shortcut_of(&command_of(&id), cx);
+        let group = SharedString::from(format!("action-{id}"));
+        let hover = theme.accent;
+        let gear = div()
+            .id(SharedString::from(format!("edit-{id}")))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(dp(24.))
+            .rounded(dp(6.))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover))
+            .child(icon("settings", dp(14.), theme.muted_foreground))
+            .when(locked, |gear| gear.opacity(0.64))
+            .on_click(cx.listener(edit(Some(script.clone()))));
+        let gear = widgets::tabbed(gear, theme);
+        rows.push(
+            div()
+                .group(group.clone())
                 .flex()
                 .items_center()
-                .gap(dp(8.))
-                .child(icon("plus", dp(14.), theme.muted_foreground))
-                .child(t("Add action")),
-        )
-        .description(description.to_owned())
-        .control(inert(id, Some("plus"), t("Add"), theme))
-        .render(theme)
+                .gap_8()
+                .px_4()
+                .py_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_h(dp(20.))
+                                .child(icon(
+                                    glyph(script["icon"].as_str()),
+                                    dp(16.),
+                                    theme.muted_foreground,
+                                ))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .line_height(dp(20.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child(text("name")),
+                                )
+                                .children(marks),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(crate::prefs::mono_font())
+                                .text_xs()
+                                .line_height(dp(18.))
+                                .text_color(theme.muted_foreground)
+                                .child(text("command")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .children(key.map(|key| {
+                            div()
+                                .text_xs()
+                                .line_height(dp(16.))
+                                .text_color(theme.muted_foreground)
+                                .child(crate::keybindings::label(&key))
+                        }))
+                        .child(
+                            div()
+                                .opacity(0.)
+                                .group_hover(group, |style| style.opacity(1.))
+                                .child(gear),
+                        ),
+                )
+                .into_any_element(),
+        );
+    }
+    let description = if project == DEFAULTS {
+        t("Runs in each project's checkout or worktree, with an optional shortcut.")
+    } else {
+        t("Runs in this checkout or its worktree, with an optional shortcut.")
+    };
+    rows.push(
+        Row::new(t("Add action"))
+            .title_element(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(dp(8.))
+                    .child(icon("plus", dp(14.), theme.muted_foreground))
+                    .child(t("Add action")),
+            )
+            .description(description)
+            .control(
+                widgets::outline_button("project-add-action", Some("plus"), t("Add"), false, theme)
+                    .when(locked, |add| add.opacity(0.64))
+                    .on_click(cx.listener(edit(None))),
+            )
+            .render(theme),
+    );
+    rows
 }
 
 pub fn tools(

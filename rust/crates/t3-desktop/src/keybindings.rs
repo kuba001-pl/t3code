@@ -14,6 +14,7 @@ use crate::terminal::drawer::{
     CloseTerminal, NewTerminal, NextTerminal, PreviousTerminal, SplitTerminal,
     SplitTerminalVertical, ToggleTerminal,
 };
+use crate::workspace::navigation::{COMMANDS as GOES, Go};
 use crate::{
     CycleAppearance, NewLocalThread, NewScratchThread, PinThread, SettleThread, TogglePalette,
     ToggleRightPanel, ToggleSidebar, UndoThreadAction,
@@ -75,6 +76,7 @@ fn action_name(command: &str) -> Option<&'static str> {
         "terminal.previous" => "terminal::PreviousTerminal",
         "terminal.next" => "terminal::NextTerminal",
         _ if is_composer(command) => "composer::Run",
+        _ if GOES.contains(&command) => "t3::Go",
         _ => script_id(command).map(|_| "t3::RunScript")?,
     })
 }
@@ -113,6 +115,7 @@ fn action(command: &str) -> Option<Box<dyn Action>> {
         "usage.open" => Box::new(crate::OpenUsage),
         _ if is_usage(command) => Box::new(crate::usage::Show(command.to_owned())),
         _ if is_composer(command) => Box::new(crate::composer::keys::Run(command.to_owned())),
+        _ if GOES.contains(&command) => Box::new(Go(command.to_owned())),
         "thread.settle" => Box::new(SettleThread),
         "thread.pin" => Box::new(PinThread),
         "thread.copyReference" => Box::new(crate::CopyReference),
@@ -243,6 +246,10 @@ fn when(node: &Value) -> Result<When, ()> {
             Some("terminalFocus") => When::Context("Terminal".to_owned()),
             // Text fields (gpui-kit's inputs and the composer) carry the `Input` context.
             Some("editableFocus") => When::Context("Input".to_owned()),
+            Some("modelPickerOpen") => {
+                When::Context(crate::composer::model_picker::CONTEXT.to_owned())
+            }
+            Some("isDesktop") => When::Always,
             Some("usagePageOpen") => When::Context(crate::usage::CONTEXT.to_owned()),
             // There is no browser panel to focus here.
             Some("previewFocus") => When::Never,
@@ -487,6 +494,25 @@ pub fn shortcut(command: &str, default: &'static str, cx: &App) -> Option<String
         Some(state) if !state.labels.is_empty() => shortcut_of(command, cx),
         _ => Some(default.to_owned()),
     }
+}
+
+/// Whether exactly the modifiers of `spec` are held.
+pub fn holds_modifiers(spec: &str, held: gpui_kit::Modifiers) -> bool {
+    let mac = cfg!(target_os = "macos");
+    let mut wanted = gpui_kit::Modifiers::default();
+    let mut parts: Vec<&str> = spec.split('+').collect();
+    parts.pop();
+    for part in &parts {
+        match *part {
+            "mod" if mac => wanted.platform = true,
+            "mod" | "ctrl" => wanted.control = true,
+            "meta" => wanted.platform = true,
+            "alt" => wanted.alt = true,
+            "shift" => wanted.shift = true,
+            _ => {}
+        }
+    }
+    !parts.is_empty() && wanted == held
 }
 
 /// Whether `spec` runs `command`, as it does until the server's list says otherwise.

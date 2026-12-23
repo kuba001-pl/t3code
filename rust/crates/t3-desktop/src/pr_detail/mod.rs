@@ -193,6 +193,8 @@ pub struct PrDetail {
     over_trigger: bool,
     /// `useInlineActionConfirm`: the action whose second click confirms.
     armed: Option<&'static str>,
+    /// Which code of the header reads "Copied", and what ends that.
+    copied: Option<(&'static str, Task<()>)>,
     pending: Option<&'static str>,
     merge_method: Option<String>,
     composer_open: bool,
@@ -352,6 +354,7 @@ impl PrDetail {
             menu: None,
             over_trigger: false,
             armed: None,
+            copied: None,
             pending: None,
             merge_method: None,
             composer_open: false,
@@ -676,14 +679,31 @@ impl PrDetail {
             .unwrap_or("open")
     }
 
-    fn copy(&mut self, text: String, title: &str, cx: &mut Context<Self>) {
+    fn copy(&mut self, text: String, cx: &mut Context<Self>) {
         self.menu = None;
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
-        crate::toast::show(
-            crate::toast::Toast::new(crate::toast::Kind::Success, title.to_owned()),
-            cx,
-        );
         cx.notify();
+    }
+
+    /// `PullRequestCopyableCode`: the code reads "Copied" for a moment.
+    fn copy_code(&mut self, id: &'static str, code: String, cx: &mut Context<Self>) {
+        self.copy(code, cx);
+        let end = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied = None;
+                cx.notify();
+            });
+        });
+        self.copied = Some((id, end));
+    }
+
+    /// `pullRequest.copyNumber`.
+    pub fn copy_number(&mut self, cx: &mut Context<Self>) {
+        let number = format!("#{}", self.reference.number);
+        self.copy(number, cx);
     }
 
     fn open_url(&mut self, url: &str, cx: &mut Context<Self>) {

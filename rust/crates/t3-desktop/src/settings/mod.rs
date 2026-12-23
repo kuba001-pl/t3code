@@ -446,6 +446,11 @@ pub enum SettingsEvent {
     /// Opens the theme editor over the app.
     EditTheme(crate::theme_editor::Session),
     AddTheme,
+    /// The editor of an action of a project, or of the defaults; none adds one.
+    EditScript {
+        project: String,
+        script: Option<Value>,
+    },
 }
 
 /// The machine a page shows (`useSettingsScope`): the picked one; else this computer's while it is
@@ -585,6 +590,8 @@ pub struct SettingsView {
     pub map: pages::environments_map::State,
     pub links: pages::links::State,
     pub leaving: bool,
+    /// Only the open dialog shows, over the chat, and closing it closes everything.
+    pub alone: bool,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -661,6 +668,7 @@ impl SettingsView {
             map: pages::environments_map::State::default(),
             links: pages::links::State::default(),
             leaving: false,
+            alone: false,
             focus,
             _subscriptions: subscriptions,
         };
@@ -1912,6 +1920,15 @@ fn secret_providers_enabled(settings: &Value) -> bool {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
+        if self.alone {
+            let dialog = pages::wizard::overlay(self, &theme, window, cx);
+            return div()
+                .id("settings-alone")
+                .absolute()
+                .inset_0()
+                .children(dialog)
+                .into_any_element();
+        }
         jump::follow(&self.scroll);
         let backdrop = crate::ui::backdrop(&theme);
         let viewport = window.viewport_size();
@@ -2041,6 +2058,7 @@ impl Render for SettingsView {
                 Animation::new(MOTION).with_easing(crate::toast::cubic_bezier(0., 0., 0.58, 1.)),
                 move |modal, delta| modal.opacity(if leaving { 1. - delta } else { delta }),
             )
+            .into_any_element()
     }
 }
 

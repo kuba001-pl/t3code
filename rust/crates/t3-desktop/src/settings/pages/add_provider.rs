@@ -391,7 +391,7 @@ fn option_grid(
                 widgets::badge(
                     "Early Access",
                     theme.warning_foreground,
-                    widgets::fade(theme.warning, 0.08),
+                    widgets::fade(theme.warning, if theme.is_dark() { 0.16 } else { 0.08 }),
                 )
             });
             let hover = if dark {
@@ -414,14 +414,16 @@ fn option_grid(
                         cell.bg(widgets::fade(theme.primary, if dark { 0.15 } else { 0.08 }))
                             .border_2()
                             .border_color(theme.primary)
-                            .px(dp(11.))
-                            .py(dp(11.))
+                            .px(dp(10.))
+                            .py(dp(10.))
                     } else {
                         cell.bg(if dark {
                             gpui_kit::white().opacity(0.03)
                         } else {
                             theme.card
                         })
+                        // `ring-1` lies outside the box.
+                        .m(px(-1.))
                         .border_1()
                         .border_color(ring)
                         .hover(move |style| style.bg(hover))
@@ -537,7 +539,7 @@ fn provider_step(
         );
     }
     column = column.child(
-        div().flex().pt_2().child(
+        div().flex().child(
             ghost(
                 "add-provider-more",
                 if more { t("Show less") } else { t("Show more") },
