@@ -261,7 +261,8 @@ fn release_session_events(
 ) -> rusqlite::Result<Vec<Event>> {
     let now = now_iso();
     let mut statement = connection.prepare(
-        "SELECT s.provider_session_id, s.payload_json, COALESCE(b.thread_id, s.thread_id), s.status
+        "SELECT s.provider_session_id, s.payload_json, COALESCE(b.thread_id, s.thread_id), s.status,
+           b.thread_id IS NULL
          FROM orchestration_v2_projection_provider_sessions s
          LEFT JOIN orchestration_v2_projection_provider_session_bindings b
            ON b.provider_session_id = s.provider_session_id
@@ -274,12 +275,17 @@ fn release_session_events(
             row.get::<_, String>(1)?,
             row.get::<_, Option<String>>(2)?,
             row.get::<_, String>(3)? == "error",
+            row.get::<_, bool>(4)?,
         ))
     })?;
     let mut events = Vec::new();
     for row in rows {
-        let (session_id, projected, thread, failed) = row?;
+        let (session_id, projected, thread, failed, detached) = row?;
         let Some(thread) = thread else { continue };
+        // The reconcile that follows a shutdown stops a session no thread is attached to.
+        if detached && release == Release::ServerShutdown {
+            continue;
+        }
         if (only.is_some() || failed) && !only.unwrap_or(live).contains(&session_id) {
             continue;
         }

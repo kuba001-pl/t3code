@@ -170,7 +170,7 @@ fn is_null(value: &Value, key: &str) -> bool {
     value.get(key).is_none_or(Value::is_null)
 }
 
-pub(super) fn thread_event(thread_id: &str, kind: &'static str, now: &str, thread: Value) -> Event {
+fn thread_event(thread_id: &str, kind: &'static str, now: &str, thread: Value) -> Event {
     let instance = str_field(&thread, "providerInstanceId").map(str::to_owned);
     Event::new(thread_id, kind, now, canonical_thread(thread)).instance(instance.as_deref())
 }

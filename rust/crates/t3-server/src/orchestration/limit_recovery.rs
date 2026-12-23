@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use super::commands::{latest_executed_run, run_interrupted};
 use super::engine::{Published, Refusal};
-use super::mutations::{Cmd, load_thread, runs, thread_event};
+use super::mutations::{Cmd, canonical_thread, load_thread, runs};
 use super::queue_hold::root_failure;
 use super::runtime::Orchestrator;
 use super::sink::Event;
@@ -438,11 +438,11 @@ pub fn stale_resume(
     {
         thread["limitRecovery"]["requestId"] = json!(command_id);
     }
-    Ok(Some(thread_event(
+    Ok(Some(Event::new(
         thread_id,
         "thread.metadata-updated",
         &now,
-        thread,
+        canonical_thread(thread),
     )))
 }
 
@@ -474,11 +474,11 @@ pub fn disarm(
     recovery["requestId"] = json!(command_id);
     thread["limitRecovery"] = recovery;
     thread["updatedAt"] = json!(now);
-    Ok(Some(thread_event(
+    Ok(Some(Event::new(
         thread_id,
         "thread.metadata-updated",
         now,
-        thread,
+        canonical_thread(thread),
     )))
 }
 
@@ -532,7 +532,7 @@ fn decide_arm(connection: &Connection, arm: &Value) -> Result<Option<Value>, Ref
     // A consumed receipt cannot restore an arm rejected or cleared by earlier settlement.
     if super::provider_gate::has_receipt(connection, command_id).map_err(sql)? {
         arm["commandId"] = json!(format!(
-            "command:usage-limit-recovery:retry-arm:{}",
+            "command:fixture:usage-limit-recovery:retry-arm:{}",
             ids::uuid()
         ));
     }
