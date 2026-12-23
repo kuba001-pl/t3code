@@ -490,11 +490,15 @@ impl DiffPanel {
     pub fn choice(&self, cx: &App) -> Choice {
         self.thread_choice(cx)
             .choice
-            .unwrap_or(match self.default_scope {
-                DefaultScope::Branch => Choice::Branch,
-                DefaultScope::Unstaged => Choice::Unstaged,
-                DefaultScope::LatestTurn => Choice::LatestTurn,
-            })
+            .unwrap_or_else(|| self.default_choice())
+    }
+
+    fn default_choice(&self) -> Choice {
+        match self.default_scope {
+            DefaultScope::Branch => Choice::Branch,
+            DefaultScope::Unstaged => Choice::Unstaged,
+            DefaultScope::LatestTurn => Choice::LatestTurn,
+        }
     }
 
     /// `diffSelection` and `selectedTurn`.
@@ -1139,6 +1143,11 @@ impl DiffPanel {
     }
 
     /// `selectScopeValue`.
+    /// `selectDefaultScope`: the thread shows the scope new threads start with.
+    pub fn select_default_scope(&mut self, cx: &mut Context<Self>) {
+        self.select(self.default_choice(), cx);
+    }
+
     pub fn select(&mut self, choice: Choice, cx: &mut Context<Self>) {
         match &choice {
             Choice::Branch => self.default_scope = DefaultScope::Branch,

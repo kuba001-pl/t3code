@@ -137,7 +137,6 @@ pub struct WorkflowsView {
     naming: Option<Entity<InputState>>,
     refusal: Option<Refusal>,
     /// The threads sidebar shows, so the header needs no button for it.
-    pub sidebar_open: bool,
     feed: Option<Pump>,
     feed_task: Option<Task<()>>,
 }
@@ -189,7 +188,6 @@ impl WorkflowsView {
             draft: None,
             naming: None,
             refusal: None,
-            sidebar_open: true,
             feed: None,
             feed_task: None,
         };
@@ -737,28 +735,10 @@ impl WorkflowsView {
             .items_center()
             .gap_3()
             .h(TOPBAR_HEIGHT)
-            .px(dp(20.))
+            .pl(crate::theme::gutter_start())
+            .pr(dp(20.))
             .border_b_1()
             .border_color(theme.border)
-            .when(!self.sidebar_open, |header| {
-                let hover = theme.accent;
-                header.pl(dp(10.)).child(
-                    div()
-                        .id("workflows-show-sidebar")
-                        .mr(dp(-2.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(dp(28.))
-                        .rounded(dp(6.))
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(hover))
-                        .child(icon("panel-left", dp(16.), theme.muted_foreground))
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(crate::ToggleSidebar), cx);
-                        }),
-                )
-            })
             .child(crumbs)
             .children(self.machine_select(theme, window, cx));
         if let Some(draft) = self.draft.as_ref().filter(|_| editing) {

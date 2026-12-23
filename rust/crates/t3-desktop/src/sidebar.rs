@@ -110,7 +110,77 @@ fn session_key(session: &Session) -> (u64, u64, Selection, crate::session::Page)
     )
 }
 
+/// `SidebarTrigger`; `backdrop` is the stage art behind it.
+fn toggle(
+    open: bool,
+    backdrop: bool,
+    focus: &gpui_kit::FocusHandle,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let hover = theme.accent;
+    let mut ring = crate::dialog::focus_ring(theme);
+    // On the stage art the control is `variant="media-navigation"`: a white ring.
+    let ink = if backdrop {
+        ring.color = gpui_kit::white();
+        gpui_kit::white()
+    } else if open {
+        theme.sidebar_foreground
+    } else {
+        theme.muted_foreground
+    };
+    let glyph = if open {
+        "panel-left-close"
+    } else {
+        "panel-left"
+    };
+    div()
+        .id("toggle-sidebar")
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(dp(28.))
+        .rounded(dp(6.))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .track_focus(focus)
+        .focus_visible(move |style| style.shadow(vec![ring]))
+        .child(icon(glyph, dp(16.), ink))
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx))
+}
+
 impl Sidebar {
+    /// `SidebarControl`: the toggle over the window's corner, whatever page is open.
+    pub fn control(&self, open: bool, cx: &mut App) -> impl IntoElement {
+        let theme = theme(cx).clone();
+        let channel = crate::stage::channel(self.session.read(cx));
+        let mark = crate::stage::mark(channel, theme.appearance, cx);
+        let label = t("Toggle main sidebar");
+        let label = match crate::keybindings::shortcut("sidebar.toggle", "mod+b", cx) {
+            Some(spec) => tr!(
+                "Toggle main sidebar ({shortcut})",
+                shortcut = crate::keybindings::label(&spec)
+            ),
+            None => label.to_owned(),
+        };
+        div()
+            .absolute()
+            .top_0()
+            .left(dp(10.))
+            .h(TOPBAR_HEIGHT)
+            .flex()
+            .items_center()
+            .child(
+                toggle(
+                    open,
+                    open && mark.artwork().is_some(),
+                    &self.toggle_focus,
+                    &theme,
+                )
+                .tip(label),
+            )
+    }
+
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search")));
         let subscriptions = vec![
@@ -167,16 +237,11 @@ impl Sidebar {
         let mark = crate::stage::mark(channel, theme.appearance, cx);
         let art = (mark.artwork()).map(|art| crate::stage::header(art, theme.appearance, cx));
         let backdrop = art.is_some();
-        let hover = theme.accent;
-        let (brand, brand_muted, control) = if backdrop {
+        let (brand, brand_muted) = if backdrop {
             let white: gpui_kit::Hsla = gpui_kit::white();
-            (white, white.opacity(0.7), white)
+            (white, white.opacity(0.7))
         } else {
-            (
-                theme.foreground,
-                theme.muted_foreground,
-                theme.sidebar_foreground,
-            )
+            (theme.foreground, theme.muted_foreground)
         };
         div()
             .relative()
@@ -197,29 +262,13 @@ impl Sidebar {
                     .overflow_hidden()
                     .child(art)
             }))
-            .child(
-                div()
-                    .id("toggle-sidebar")
-                    .ml(dp(10.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(dp(28.))
-                    .rounded(dp(6.))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover))
-                    .track_focus(&self.toggle_focus)
-                    .focus_visible(move |style| {
-                        let mut ring = crate::dialog::focus_ring(theme);
-                        // On the stage art the control is `variant="media-navigation"`: a white ring.
-                        if backdrop {
-                            ring.color = gpui_kit::white();
-                        }
-                        style.shadow(vec![ring])
-                    })
-                    .child(icon("panel-left-close", dp(16.), control))
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx)),
-            )
+            // Beside the page the toggle belongs to the window, which keeps it while the sidebar
+            // is closed; a sheet covers that one.
+            .child(if mobile {
+                toggle(true, backdrop, &self.toggle_focus, theme).ml(dp(10.))
+            } else {
+                div().id("toggle-sidebar-room").ml(dp(10.)).size(dp(28.))
+            })
             // `SidebarBrand` is `hidden md:flex`.
             .when(!mobile, |header| {
                 header.child(

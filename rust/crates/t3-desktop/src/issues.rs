@@ -186,6 +186,7 @@ pub struct IssuesView {
     over_trigger: bool,
     selected: Option<IssueRef>,
     panel_open: bool,
+    slide: crate::motion::Slide<()>,
     detail: Option<Value>,
     runs_about: Entity<crate::workflows::RunsAbout>,
     detail_loading: bool,
@@ -371,6 +372,7 @@ impl IssuesView {
             over_trigger: false,
             selected: None,
             panel_open: false,
+            slide: crate::motion::Slide::default(),
             detail: None,
             detail_loading: false,
             detail_error: None,
@@ -1477,7 +1479,7 @@ impl IssuesView {
 
     fn panel_width(&self, window: &Window) -> gpui_kit::Pixels {
         let total = window.viewport_size().width;
-        let sidebar = crate::theme::sidebar_width(window);
+        let sidebar = crate::theme::sidebar_room(window);
         let available = total - sidebar;
         (total / 2.)
             .min(available - px(LIST_MIN_WIDTH))
@@ -1720,7 +1722,8 @@ impl IssuesView {
             .flex_none()
             .items_center()
             .h(TOPBAR_HEIGHT)
-            .px(dp(20.))
+            .pl(crate::theme::gutter_start())
+            .pr(dp(20.))
             .bg(theme.background)
             .child(
                 div()
@@ -4563,9 +4566,9 @@ impl Render for IssuesView {
         let now = crate::time::now();
         let panel = self.panel_open && self.selected.is_some();
         let width = self.panel_width(window);
-        let list_width = window.viewport_size().width
-            - crate::theme::sidebar_width(window)
-            - if panel { width } else { px(0.) };
+        let share = self.slide.at(panel, (), window, cx);
+        let list_width =
+            window.viewport_size().width - crate::theme::sidebar_room(window) - width * share;
         // `@lg/issue-list`: the search takes its own row below 32rem.
         let narrow = list_width < dp(512. + 60.);
         let preferences = self.view_preferences();
@@ -4642,8 +4645,9 @@ impl Render for IssuesView {
             .size_full()
             .font_family(crate::prefs::ui_font())
             .child(list)
-            .when(panel, |page| {
-                page.child(self.panel(width, &theme, now, window, cx))
+            .when(share > 0. && self.selected.is_some(), |page| {
+                let panel = self.panel(width, &theme, now, window, cx);
+                page.child(crate::motion::sliding(width, share, panel))
             })
             .children(link_picker)
             .children(saved_dialog)

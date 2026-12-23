@@ -52,6 +52,7 @@ mod menu;
 mod message_footer;
 mod minimap;
 mod model_name;
+mod motion;
 mod notify;
 mod open_vsx;
 mod palette;

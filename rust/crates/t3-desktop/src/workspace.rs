@@ -48,6 +48,7 @@ pub struct Workspace {
     pub server_input: Entity<InputState>,
     pub pairing_input: Entity<InputState>,
     pub sidebar_open: bool,
+    sidebar_slide: crate::motion::Slide<(crate::session::Page, bool)>,
     /// A drag of the sidebar rail (`SidebarRail` with `useResizeDrag`).
     sidebar_drag: Option<SidebarDrag>,
     /// The page drawn last, to act on arriving at one.
@@ -238,7 +239,7 @@ impl Workspace {
         let right_panel =
             cx.new(|cx| RightPanel::new(session.clone(), terminal.clone(), window, cx));
         cx.observe(&right_panel, |this, panel, cx| {
-            let open = panel.read(cx).is_open(cx);
+            let open = panel.read(cx).holds_controls(cx);
             this.thread_view_entity.update(cx, |view, cx| {
                 if view.right_panel_open != open {
                     view.right_panel_open = open;
@@ -288,6 +289,12 @@ impl Workspace {
                     .update(cx, |panel, cx| panel.open_issue(&event.0, cx));
             },
         )
+        .detach();
+        cx.observe_in(&branch_toolbar, window, |this, toolbar, window, cx| {
+            let is_repo = toolbar.read(cx).known_repo();
+            this.right_panel
+                .update(cx, |panel, cx| panel.set_is_repo(is_repo, window, cx));
+        })
         .detach();
         let details = cx.new(|cx| ThreadDetails::new(session.clone(), branch_toolbar.clone(), cx));
         let over = details.read(cx).over_toggle.clone();
@@ -748,7 +755,8 @@ impl Workspace {
             thread_view_entity: thread_view,
             server_input,
             pairing_input,
-            sidebar_open: true,
+            sidebar_open: crate::settings::store::client_value(SIDEBAR_OPEN_KEY, cx) != false,
+            sidebar_slide: crate::motion::Slide::default(),
             sidebar_drag: None,
             last_page: crate::session::Page::Chat,
             sidebar_sheet: None,
@@ -1648,6 +1656,7 @@ impl Workspace {
 
     fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.sidebar_open = open;
+        crate::settings::store::set_client(vec![(SIDEBAR_OPEN_KEY.into(), open.into())], cx);
         cx.notify();
     }
 
@@ -2154,7 +2163,9 @@ impl Render for Workspace {
             });
         }
         crate::frames::frame_started();
-        let panel_open = self.right_panel.read(cx).is_open(cx);
+        let panel_share = self
+            .right_panel
+            .update(cx, |panel, cx| panel.share(window, cx));
         let panel_maximized = self.right_panel.read(cx).is_maximized(cx);
         let panel_width = self
             .right_panel
@@ -2196,25 +2207,13 @@ impl Render for Workspace {
         }
         let mobile = crate::theme::is_mobile(window);
         let inline_sidebar = self.sidebar_open && !mobile;
-        if self.thread_view_entity.read(cx).sidebar_open != inline_sidebar {
-            let view = self.thread_view_entity.clone();
-            window.defer(cx, move |_, cx| {
-                view.update(cx, |view, cx| {
-                    view.sidebar_open = inline_sidebar;
-                    cx.notify();
-                });
-            });
-        }
-        if let Some(workflows) = self.workflows.clone()
-            && workflows.read(cx).sidebar_open != inline_sidebar
-        {
-            window.defer(cx, move |_, cx| {
-                workflows.update(cx, |view, cx| {
-                    view.sidebar_open = inline_sidebar;
-                    cx.notify();
-                });
-            });
-        }
+        // A drag past the collapse point shows it collapsed until the pointer lets go.
+        let shows_sidebar =
+            inline_sidebar && !self.sidebar_drag.as_ref().is_some_and(|drag| drag.collapse);
+        let sidebar_share = self
+            .sidebar_slide
+            .at(shows_sidebar, (page, mobile), window, cx);
+        crate::theme::set_sidebar_share(sidebar_share);
         let issues: Option<AnyView> = match page {
             crate::session::Page::Issues => self.issues.clone().map(Into::into),
             crate::session::Page::PullRequests => self.pull_requests.clone().map(Into::into),
@@ -2423,22 +2422,26 @@ impl Render for Workspace {
                         .flex()
                         .size_full()
                         .relative()
-                        // Cached: a streamed token repaints the timeline, not the sidebar. A drag
-                        // past the collapse point shows it collapsed until the pointer lets go.
-                        .when(
-                            inline_sidebar
-                                && !self.sidebar_drag.as_ref().is_some_and(|drag| drag.collapse),
-                            |row| {
-                                row.child(
-                                    self.sidebar.clone().cached(
-                                        StyleRefinement::default()
-                                            .w(crate::theme::sidebar_width(window))
-                                            .h_full()
-                                            .flex_none(),
+                        // Cached: a streamed token repaints the timeline, not the sidebar.
+                        .when(sidebar_share > 0., |row| {
+                            row.child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .justify_end()
+                                    .h_full()
+                                    .w(crate::theme::sidebar_room(window))
+                                    .overflow_hidden()
+                                    .child(
+                                        self.sidebar.clone().cached(
+                                            StyleRefinement::default()
+                                                .w(crate::theme::sidebar_width(window))
+                                                .h_full()
+                                                .flex_none(),
+                                        ),
                                     ),
-                                )
-                            },
-                        )
+                            )
+                        })
                         .when_some(issues.clone(), |row, issues| {
                             row.child(div().flex_1().min_w_0().h_full().child(issues))
                         })
@@ -2452,7 +2455,7 @@ impl Render for Workspace {
                                     .flex_1()
                                     .h_full()
                                     .min_w_0()
-                                    .when(panel_open && panel_maximized, Styled::hidden)
+                                    .when(panel_maximized, Styled::hidden)
                                     .child(
                                         div()
                                             .relative()
@@ -2483,25 +2486,51 @@ impl Render for Workspace {
                                     .child(self.terminal.clone()),
                             )
                         })
-                        .when(panel_open && issues.is_none(), |row| {
+                        // Its content stays at the window's edge, so closing uncovers the chat.
+                        .when(panel_share > 0. && issues.is_none(), |row| {
+                            let controls =
+                                self.right_panel.update(cx, |panel, cx| panel.controls(cx));
                             row.child(
                                 div()
+                                    .flex()
+                                    .justify_end()
                                     .h_full()
                                     .min_w_0()
+                                    // Whole, it lets the resize strip reach over its border.
+                                    .when(panel_share < 1., Styled::overflow_hidden)
                                     .border_l_1()
                                     .border_color(theme.border)
                                     .map(|panel| {
                                         if panel_maximized {
                                             panel.flex_1()
                                         } else {
-                                            panel.flex_none().w(panel_width)
+                                            panel.flex_none().w(panel_width * panel_share)
                                         }
                                     })
-                                    .child(self.right_panel.clone()),
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .min_w_0()
+                                            .map(|content| {
+                                                if panel_maximized {
+                                                    content.flex_1()
+                                                } else {
+                                                    content.flex_none().w(panel_width - px(1.))
+                                                }
+                                            })
+                                            .child(self.right_panel.clone()),
+                                    ),
                             )
+                            .child(controls)
                         })
                         .when(inline_sidebar, |row| {
                             row.child(self.sidebar_rail(window, cx))
+                        })
+                        .when(self.sidebar_sheet.is_none(), |row| {
+                            let sidebar = self.sidebar_entity.clone();
+                            row.child(sidebar.update(cx, |sidebar, cx| {
+                                sidebar.control(inline_sidebar, cx).into_any_element()
+                            }))
                         })
                         .when(mobile && self.sidebar_sheet.is_some(), |row| {
                             row.child(self.sidebar_sheet_layer(window, cx))
@@ -2577,6 +2606,9 @@ struct SidebarDrag {
     collapse: bool,
     moved: bool,
 }
+
+/// The web's own key for it.
+const SIDEBAR_OPEN_KEY: &str = "chat_thread_sidebar_open";
 
 /// `SIDEBAR_COLLAPSE_DRAG_RATIO`.
 const SIDEBAR_COLLAPSE_DRAG_RATIO: f32 = 0.75;

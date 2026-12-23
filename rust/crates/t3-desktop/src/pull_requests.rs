@@ -114,6 +114,7 @@ pub struct PullRequestsView {
     /// The picked pull request's panel, kept while hidden so reopening keeps its place.
     detail: Option<Entity<crate::pr_detail::PrDetail>>,
     panel_open: bool,
+    slide: crate::motion::Slide<()>,
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -204,6 +205,7 @@ impl PullRequestsView {
             selected: None,
             detail: None,
             panel_open: false,
+            slide: crate::motion::Slide::default(),
             scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
@@ -807,7 +809,7 @@ impl PullRequestsView {
 
     fn panel_width(&self, window: &Window) -> gpui_kit::Pixels {
         let total = window.viewport_size().width;
-        let available = total - crate::theme::sidebar_width(window);
+        let available = total - crate::theme::sidebar_room(window);
         (total / 2.).min(available - dp(360.)).max(dp(280.))
     }
 
@@ -1355,16 +1357,17 @@ fn entry_key(entry: &Value) -> String {
 impl Render for PullRequestsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
-        let panel = self.detail.clone().filter(|_| self.panel_open);
+        let open = self.detail.is_some() && self.panel_open;
+        let share = self.slide.at(open, (), window, cx);
+        let panel = self.detail.clone().filter(|_| share > 0.);
         let maximized = panel
             .as_ref()
             .is_some_and(|detail| detail.read(cx).maximized);
         let panel_width = self.panel_width(window);
         // `@lg/pr-list`: the search takes its own row while the column is under 32rem.
-        let narrow = window.viewport_size().width
-            - crate::theme::sidebar_width(window)
-            - if panel.is_some() { panel_width } else { px(0.) }
-            < px(512.);
+        let narrow =
+            window.viewport_size().width - crate::theme::sidebar_room(window) - panel_width * share
+                < px(512.);
         let now = crate::time::now();
         let preferences = self.view_preferences();
         self.saved.sync(&preferences);
@@ -1429,7 +1432,8 @@ impl Render for PullRequestsView {
                     .flex_none()
                     .items_center()
                     .h(TOPBAR_HEIGHT)
-                    .px(dp(20.))
+                    .pl(crate::theme::gutter_start())
+                    .pr(dp(20.))
                     .child(
                         div()
                             .flex_1()
@@ -1501,16 +1505,20 @@ impl Render for PullRequestsView {
             .children(saved_dialog)
             .when(!maximized, |page| page.child(list))
             .when_some(panel, |page, panel| {
-                page.child(
-                    div()
-                        .flex_none()
-                        .h_full()
-                        .when(maximized, Styled::flex_1)
-                        .when(!maximized, |slot| slot.w(panel_width))
-                        .border_l_1()
-                        .border_color(theme.border)
-                        .child(panel),
-                )
+                let panel = div()
+                    .flex_none()
+                    .h_full()
+                    .when(maximized, Styled::flex_1)
+                    .when(!maximized, |slot| slot.w(panel_width))
+                    .border_l_1()
+                    .border_color(theme.border)
+                    .child(panel)
+                    .into_any_element();
+                page.child(if maximized {
+                    panel
+                } else {
+                    crate::motion::sliding(panel_width, share, panel)
+                })
             })
     }
 }

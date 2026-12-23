@@ -98,6 +98,30 @@ pub fn set_sidebar_preferred_width(width: f32) {
     SIDEBAR_PREFERRED.store(width.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The share of the sidebar that shows beside the page: 0 while it is closed or a sheet, and
+/// something between while it slides.
+static SIDEBAR_SHARE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1f32.to_bits());
+
+pub fn set_sidebar_share(share: f32) {
+    SIDEBAR_SHARE.store(share.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn sidebar_share() -> f32 {
+    f32::from_bits(SIDEBAR_SHARE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// What the sidebar takes from the page beside it.
+pub fn sidebar_room(window: &gpui_kit::Window) -> Pixels {
+    sidebar_width(window) * sidebar_share()
+}
+
+/// `--workspace-gutter-start`: a page's title makes room for the sidebar's toggle once the
+/// sidebar is not there to hold it.
+pub fn gutter_start() -> Pixels {
+    dp(20. + 28. * (1. - sidebar_share()))
+}
+
 /// `resolveThreadSidebarMaximumWidth`: the main column keeps 40rem.
 pub fn sidebar_max_width(window: &gpui_kit::Window) -> f32 {
     (f32::from(window.viewport_size().width).floor() - MAIN_CONTENT_MIN_WIDTH)

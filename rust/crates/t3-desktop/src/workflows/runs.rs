@@ -1227,11 +1227,7 @@ impl WorkflowsView {
                 .and_then(|row| row.run.as_ref())
                 .is_some_and(|run| run.ended_at.is_none());
         self.arm_tick(live, cx);
-        let sidebar = if self.sidebar_open {
-            crate::theme::sidebar_width(window)
-        } else {
-            px(0.)
-        };
+        let sidebar = crate::theme::sidebar_room(window);
         let page = window.viewport_size().width - sidebar;
         let list_width = (page * 0.42).clamp(dp(340.), dp(620.));
         let missing = self

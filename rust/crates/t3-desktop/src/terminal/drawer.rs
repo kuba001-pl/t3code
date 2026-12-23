@@ -481,6 +481,7 @@ pub struct TerminalDrawer {
     metadata_stream: Option<(Pump, Task<()>)>,
     /// A drag of the top edge: the pointer's start y and the start height.
     drag: Option<(f32, f32)>,
+    slide: crate::motion::Slide<ThreadId>,
     drag_height: Option<f32>,
     /// The action button whose popover shows (after [`TIP_DELAY`]), and whether it shows yet.
     tip: Option<(SharedString, bool)>,
@@ -553,6 +554,7 @@ impl TerminalDrawer {
             suppressed: HashMap::new(),
             metadata_stream: None,
             drag: None,
+            slide: crate::motion::Slide::default(),
             drag_height: None,
             tip: None,
             _tip_task: None,
@@ -2148,7 +2150,9 @@ impl Render for TerminalDrawer {
         let Some(state) = self.threads.get(&thread_id).cloned() else {
             return div().into_any_element();
         };
-        if !state.open || state.groups.is_empty() {
+        let open = state.open && !state.groups.is_empty();
+        let share = self.slide.at(open, thread_id.clone(), window, cx);
+        if share <= 0. || state.groups.is_empty() {
             return div().into_any_element();
         }
         let theme = theme(cx).clone();
@@ -2213,7 +2217,7 @@ impl Render for TerminalDrawer {
             .bg(theme.background)
             .border_t_1()
             .border_color(theme.border.opacity(0.8));
-        Self::with_terminal_actions(root, Owner::Drawer, cx)
+        let drawer = Self::with_terminal_actions(root, Owner::Drawer, cx)
             // The invisible 6px resize strip over the top border.
             .child(
                 div()
@@ -2227,7 +2231,17 @@ impl Render for TerminalDrawer {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_handle_down)),
             )
             .child(content)
-            .children(floating)
+            .children(floating);
+        if share >= 1. {
+            return drawer.into_any_element();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .h(px(height * share))
+            .overflow_hidden()
+            .child(drawer)
             .into_any_element()
     }
 }

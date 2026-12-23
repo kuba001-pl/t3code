@@ -180,7 +180,7 @@ fn named_threads(agent: &Value) -> impl Iterator<Item = ThreadId> {
 
 /// `partitionProjectionSubagents`: the subagents of runs that still stand, and the threads only
 /// rolled-back runs name.
-fn standing<'a>(runs: &[Run], agents: &'a [Value]) -> (Vec<&'a Value>, HashSet<ThreadId>) {
+pub fn standing<'a>(runs: &[Run], agents: &'a [Value]) -> (Vec<&'a Value>, HashSet<ThreadId>) {
     let rolled_back: HashSet<&str> = runs
         .iter()
         .filter(|run| run.status == RunStatus::RolledBack)

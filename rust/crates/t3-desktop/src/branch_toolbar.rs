@@ -833,8 +833,11 @@ impl BranchToolbar {
 
     /// `isGitRepo`: assumed until the status says otherwise.
     pub fn is_repo(&self) -> bool {
-        let local = self.status.local.as_ref();
-        local.is_none_or(|local| local["isRepo"].as_bool() != Some(false))
+        self.known_repo() != Some(false)
+    }
+
+    pub fn known_repo(&self) -> Option<bool> {
+        self.status.local.as_ref()?["isRepo"].as_bool()
     }
 
     /// "No project" runs in the shared scratch folder, which never gets git.

@@ -34,7 +34,7 @@ use crate::timeline::{Row, is_live};
 use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 use crate::work_log::{self, row::Place};
-use crate::{ToggleRightPanel, ToggleSidebar, time};
+use crate::{ToggleRightPanel, time};
 
 /// `text-sm leading-relaxed`.
 fn body_line() -> gpui_kit::Pixels {
@@ -51,7 +51,6 @@ pub struct ThreadView {
     composer: Entity<Composer>,
     /// The breadcrumbs; none in a pane.
     pub header: Option<Entity<ChatHeader>>,
-    pub sidebar_open: bool,
     /// The terminal drawer's state, for the header toggle (set by the workspace).
     pub terminal_open: bool,
     pub terminal_available: bool,
@@ -152,7 +151,6 @@ impl ThreadView {
             model,
             composer,
             header: None,
-            sidebar_open: true,
             insets: crate::device_float::ChatInsets::default(),
             composer_height: Rc::default(),
             hero_width: Rc::default(),
@@ -218,28 +216,10 @@ impl ThreadView {
             .flex_none()
             .items_center()
             .h(TOPBAR_HEIGHT)
-            .pl(dp(20.))
+            .pl(crate::theme::gutter_start())
             .pr(dp(20.))
             .text_sm()
             .font_weight(FontWeight::MEDIUM)
-            .when(!self.sidebar_open, |header| {
-                header.pl(dp(10.)).child(
-                    div()
-                        .id("show-sidebar")
-                        .mr(dp(10.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(dp(28.))
-                        .rounded(dp(6.))
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(hover))
-                        .child(icon("panel-left", dp(16.), theme.muted_foreground))
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(ToggleSidebar), cx);
-                        }),
-                )
-            })
             .child(
                 // The breadcrumbs stop short of the titlebar controls drawn over their right
                 // padding (`pr-10` beside an open panel, else `pr-24`).
@@ -468,11 +448,7 @@ impl ThreadView {
         // `DraftHeroProjectHeading`: one line at `lg` when it fits the lane, else the question
         // and, under it, the project name at text-base.
         let viewport = window.viewport_size().width;
-        let sidebar = if self.sidebar_open {
-            crate::theme::sidebar_width(window)
-        } else {
-            px(0.)
-        };
+        let sidebar = crate::theme::sidebar_room(window);
         // The lane's laid-out width once known (a right panel narrows it), else the estimate.
         let column = match self.hero_width.get() {
             width if width > 0. => px(width),

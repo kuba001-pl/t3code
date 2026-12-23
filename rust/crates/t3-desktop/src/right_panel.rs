@@ -46,6 +46,7 @@ const WIDTHS_KEY: &str = "previewPanelWidths";
 /// Per-thread tabs (`t3code:right-panel-state:v2`'s `byThreadKey`).
 const STATE_KEY: &str = "rightPanelState";
 
+mod proactive;
 mod tabs;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -247,6 +248,9 @@ struct PanelState {
     trails: HashMap<String, String>,
     /// The Device tab's own name (`renameDevice`).
     device_title: Option<String>,
+    offered: proactive::Offered,
+    /// Counts what the user did here since the app started (`userActionRevisionByThreadKey`).
+    revision: u64,
 }
 
 /// A launcher or add-menu row (`SurfaceAction`).
@@ -379,6 +383,15 @@ pub struct RightPanel {
     /// Tabs that go once closing their terminals is confirmed.
     closing: Vec<Surface>,
     strip: tabs::Strip,
+    proactive: proactive::Proactive,
+    slide: crate::motion::Slide<Option<String>>,
+    /// The panel as last seen open, which it shows until it has slid shut.
+    shown: Option<(String, PanelState)>,
+    /// Closed tabs whose panels go once nothing shows them.
+    gone: Vec<(String, Surface)>,
+    /// The open thread's folder is a Git repository; `None` until that is known (set by the
+    /// workspace).
+    is_repo: Option<bool>,
     /// The side chat on screen; a hidden one holds no subscription.
     side_chat: Option<(ThreadId, Entity<SideChatPane>)>,
     /// The side chat's composer takes the focus once it is drawn.
@@ -592,10 +605,29 @@ impl RightPanel {
             this.sync(cx);
         })
         .detach();
-        cx.observe(&session, |this, _, cx| this.sync(cx)).detach();
+        cx.observe_in(&session, window, |this, _, window, cx| {
+            this.sync(cx);
+            this.offer_news(window, cx);
+        })
+        .detach();
+        let thread = session.read(cx).thread.clone();
+        cx.observe_in(&thread, window, |this, _, window, cx| {
+            this.offer_news(window, cx);
+        })
+        .detach();
+        cx.observe_global_in::<crate::settings::store::ClientSettings>(
+            window,
+            |this, window, cx| {
+                this.offer_news(window, cx);
+            },
+        )
+        .detach();
+        cx.observe_window_bounds(window, |this, window, cx| this.offer_news(window, cx))
+            .detach();
         cx.subscribe(&session, |this, _, event: &OpenSideChat, cx| {
             let state = this.threads.entry(event.parent.clone()).or_default();
             state.show(Surface::thread(&event.chat));
+            state.revision += 1;
             this.focus_side_chat = true;
             this.add_menu_open = false;
             this.persist(cx);
@@ -667,6 +699,11 @@ impl RightPanel {
             renaming: None,
             closing: Vec::new(),
             strip: tabs::Strip::default(),
+            proactive: proactive::Proactive::default(),
+            slide: crate::motion::Slide::default(),
+            shown: None,
+            gone: Vec::new(),
+            is_repo: None,
             side_chat: None,
             focus_side_chat: false,
         }
@@ -830,6 +867,8 @@ impl RightPanel {
                     preview,
                     trails,
                     device_title: value["deviceTitle"].as_str().map(str::to_owned),
+                    offered: proactive::Offered::load(value),
+                    revision: 0,
                 };
                 Some((key.clone(), state))
             })
@@ -841,7 +880,9 @@ impl RightPanel {
         let value: Map<String, Value> = self
             .threads
             .iter()
-            .filter(|(_, state)| !state.surfaces.is_empty())
+            .filter(|(_, state)| {
+                !state.surfaces.is_empty() || state.offered != proactive::Offered::default()
+            })
             .map(|(key, state)| {
                 let mut value = serde_json::json!({
                     "isOpen": state.open,
@@ -857,8 +898,8 @@ impl RightPanel {
                 if !state.trails.is_empty() {
                     value["folderTrails"] = serde_json::json!(state.trails);
                 }
-                let state = value;
-                (key.clone(), state)
+                state.offered.save(&mut value);
+                (key.clone(), value)
             })
             .collect();
         let value = Value::Object(value);
@@ -883,6 +924,55 @@ impl RightPanel {
         })
     }
 
+    /// What the panel draws: its tabs while it is open, and the last ones while it slides shut.
+    fn drawn(&self, cx: &App) -> Option<&PanelState> {
+        let key = self.thread_key(cx)?;
+        let open = self.threads.get(&key).filter(|state| state.open);
+        let shown = self.shown.as_ref().filter(|(shown, _)| *shown == key);
+        open.or(shown.map(|(_, state)| state))
+    }
+
+    /// The share of the panel that shows. The workspace asks each time it draws.
+    pub fn share(&mut self, window: &mut Window, cx: &mut Context<Self>) -> f32 {
+        let key = self.thread_key(cx);
+        let open = self.is_open(cx);
+        let share = self.slide.at(open, key.clone(), window, cx);
+        if open {
+            self.shown = key.zip(self.state(cx).cloned());
+        } else if share <= 0. && self.shown.take().is_some() {
+            cx.defer_in(window, |this, _, cx| this.sync(cx));
+        }
+        if !self.slide.is_moving() {
+            for (key, surface) in std::mem::take(&mut self.gone) {
+                let again = self.threads.get(&key);
+                if !again.is_some_and(|state| state.surfaces.contains(&surface)) {
+                    self.forget(key, &surface);
+                }
+            }
+        }
+        share
+    }
+
+    fn forget(&mut self, thread: String, surface: &Surface) {
+        match surface {
+            Surface::PullRequest(id) => {
+                self.pull_requests.remove(&(thread, id.clone()));
+            }
+            Surface::Issue(id) => {
+                self.issues.remove(&(thread, id.clone()));
+            }
+            Surface::Attachment(id) => {
+                self.attachments.remove(&(thread, id.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    /// The panel, not the chat, holds the window's layout controls.
+    pub fn holds_controls(&self, cx: &App) -> bool {
+        self.drawn(cx).is_some()
+    }
+
     pub fn is_open(&self, cx: &App) -> bool {
         self.state(cx).is_some_and(|state| state.open)
     }
@@ -896,7 +986,9 @@ impl RightPanel {
         let Some(key) = self.thread_key(cx) else {
             return;
         };
-        update(self.threads.entry(key).or_default());
+        let state = self.threads.entry(key).or_default();
+        update(state);
+        state.revision += 1;
         self.add_menu_open = false;
         self.persist(cx);
         self.sync(cx);
@@ -904,9 +996,8 @@ impl RightPanel {
 
     /// Shows the active surface and hides the rest: a hidden surface holds no subscription.
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let (open, active) = self
-            .state(cx)
-            .map_or((false, None), |state| (state.open, state.active.clone()));
+        let active = self.drawn(cx).and_then(|state| state.active.clone());
+        let open = active.is_some();
         let device = open && active == Some(Surface::Device);
         let diff = open && active == Some(Surface::Diff);
         if self.device.read(cx).surface != device {
@@ -1181,18 +1272,7 @@ impl RightPanel {
             return;
         };
         for surface in surfaces {
-            match surface {
-                Surface::PullRequest(id) => {
-                    self.pull_requests.remove(&(key.clone(), id.clone()));
-                }
-                Surface::Issue(id) => {
-                    self.issues.remove(&(key.clone(), id.clone()));
-                }
-                Surface::Attachment(id) => {
-                    self.attachments.remove(&(key.clone(), id.clone()));
-                }
-                _ => {}
-            }
+            self.gone.push((key.clone(), surface.clone()));
             if let Some(chat) = surface.thread_id() {
                 self.session
                     .update(cx, |session, cx| session.discard_side_chat(&chat, cx));
@@ -1232,7 +1312,7 @@ impl RightPanel {
     /// `getPreviewPanelMaxWidth`: 70% of the window, leaving the chat column 360px.
     fn max_width(window: &Window) -> f32 {
         let viewport = f32::from(window.viewport_size().width);
-        let sidebar = f32::from(crate::theme::sidebar_width(window));
+        let sidebar = f32::from(crate::theme::sidebar_room(window));
         (viewport * MAX_FRACTION)
             .floor()
             .min(viewport - sidebar - SIBLING_MIN_WIDTH)
@@ -1340,7 +1420,8 @@ impl RightPanel {
     fn available(&self, action: &Action, cx: &App) -> bool {
         match action.surface {
             Some(Launch::Device) => self.session.read(cx).surface_thread_id().is_some(),
-            Some(Launch::Diff) => true,
+            // `diffAvailable`.
+            Some(Launch::Diff) => self.is_repo != Some(false) || self.has_repositories(cx),
             Some(Launch::Files) => self.files.read(cx).workspace(cx).is_some(),
             Some(Launch::Terminal) => {
                 let terminal = self.terminal.read(cx);
@@ -1351,6 +1432,32 @@ impl RightPanel {
             Some(Launch::Subagents) => has_subagents(self.session.read(cx), cx),
             Some(Launch::SideChat) => self.session.read(cx).side_chat_blocked(cx).is_none(),
             None => false,
+        }
+    }
+
+    /// A plain folder that holds tracked repositories has turn diffs too.
+    fn has_repositories(&self, cx: &App) -> bool {
+        let session = self.session.read(cx);
+        let project = session.current_project(cx);
+        let mut projects = session.shell.projects.iter();
+        let tracked = projects
+            .find(|candidate| Some(&candidate.id) == project.as_ref())
+            .and_then(|project| project.extra.get("trackedFolders")?.as_array())
+            .is_some_and(|folders| !folders.is_empty());
+        let detail = session.thread.read(cx).detail.as_ref();
+        tracked
+            || detail.is_some_and(|detail| {
+                let mut scopes = detail.checkpoint_scopes.iter();
+                scopes.any(|scope| scope["repositoryPath"].is_string())
+            })
+    }
+
+    /// Whether the open thread's folder is a repository, as its toolbar found out.
+    pub fn set_is_repo(&mut self, is_repo: Option<bool>, window: &Window, cx: &mut Context<Self>) {
+        if self.is_repo != is_repo {
+            self.is_repo = is_repo;
+            self.offer_news(window, cx);
+            cx.notify();
         }
     }
 
@@ -1666,7 +1773,11 @@ impl RightPanel {
     }
 
     /// `WorkspaceTitlebarControls` with `PanelLayoutControls`: maximize, terminal, right panel.
-    fn controls(&self, maximized: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// The workspace draws it over the window's corner, where it stays while the panel slides.
+    pub fn controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = theme(cx).clone();
+        let open = self.is_open(cx);
+        let maximized = self.is_maximized(cx);
         let hover = theme.accent;
         let glyph = theme.foreground.opacity(0.8);
         let toggle = |id: &'static str, name: &'static str, pressed: bool, color| {
@@ -1708,22 +1819,24 @@ impl RightPanel {
             .flex()
             .items_center()
             .gap_1()
-            .child(
-                toggle(
-                    "toggle-maximize",
-                    if maximized {
-                        "minimize-2"
-                    } else {
-                        "maximize-2"
-                    },
-                    maximized,
-                    glyph,
+            .when(open, |controls| {
+                controls.child(
+                    toggle(
+                        "toggle-maximize",
+                        if maximized {
+                            "minimize-2"
+                        } else {
+                            "maximize-2"
+                        },
+                        maximized,
+                        glyph,
+                    )
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .tip(maximize_tip)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_maximized(cx))),
                 )
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover))
-                .tip(maximize_tip)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_maximized(cx))),
-            )
+            })
             .child(
                 toggle(
                     "toggle-terminal",
@@ -1749,7 +1862,7 @@ impl RightPanel {
                 }),
             )
             .child(
-                toggle("toggle-right-panel", "panel-right", true, glyph)
+                toggle("toggle-right-panel", "panel-right", open, glyph)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .tip(panel_tip)
@@ -1762,7 +1875,7 @@ impl RightPanel {
 impl Render for RightPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
-        let state = self.state(cx).cloned().unwrap_or_default();
+        let state = self.drawn(cx).cloned().unwrap_or_default();
         if self.drag.is_some() {
             let entity = cx.entity();
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
@@ -1850,8 +1963,7 @@ impl Render for RightPanel {
             .h(TOPBAR_HEIGHT)
             .pl_2()
             .pr(dp(112.))
-            .child(self.tab_strip(&state, add_trigger, &theme, cx))
-            .child(self.controls(state.maximized, &theme, cx));
+            .child(self.tab_strip(&state, add_trigger, &theme, cx));
         let body = match &state.active {
             Some(surface @ Surface::PullRequest(_)) => self
                 .pull_request_panel(surface, window, cx)
