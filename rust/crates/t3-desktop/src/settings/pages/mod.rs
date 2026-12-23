@@ -16,6 +16,7 @@ mod diffs;
 mod environments;
 mod environments_details;
 pub mod environments_map;
+mod environments_stack;
 pub mod fleet;
 mod font_previews;
 mod general;
@@ -36,6 +37,7 @@ mod provider_setup;
 pub mod providers;
 pub mod source_control;
 mod source_control_hosts;
+mod storage;
 mod theme_collection;
 mod threads;
 mod voice;
@@ -397,6 +399,7 @@ pub fn restore_device_defaults(view: &mut SettingsView, cx: &mut Context<Setting
     cx.emit(super::SettingsEvent::Confirm {
         title: t("Restore default settings?").into(),
         description: tr!("This will reset: {settings}.", settings = labels.join(", ")).into(),
+        answer: None,
         action: super::ConfirmAction::RestoreDefaults,
     });
     let _ = view;
@@ -454,6 +457,21 @@ impl SettingsView {
         cx: &mut Context<Self>,
         commit: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
     ) -> AnyElement {
+        self.unframed_field(id, value, placeholder, window, cx, commit)
+            .into_any_element()
+    }
+
+    /// `bare_text_field` while it can still be styled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn unframed_field(
+        &mut self,
+        id: &str,
+        value: &str,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        commit: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
+    ) -> gpui_kit::component::input::Input {
         let fresh = !self.inputs.contains_key(id);
         let input = self.input(id, placeholder, value, window, cx);
         if fresh {
@@ -503,7 +521,6 @@ impl SettingsView {
             .px_0()
             .h(dp(26.))
             .text_sm()
-            .into_any_element()
     }
 
     /// `DraftInput`: a text field that commits on blur or Enter, showing `value` while unfocused.
@@ -521,6 +538,84 @@ impl SettingsView {
         let input = self.bare_text_field(id, value, placeholder, window, cx, commit);
         widgets::field(theme_of(cx), width)
             .child(div().flex_1().min_w_0().child(input))
+            .into_any_element()
+    }
+
+    /// `Textarea rows={4}` under a row's title (`mt-3 max-w-2xl pb-3.5`); saves when it loses the
+    /// focus.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_area(
+        &mut self,
+        id: &'static str,
+        value: &str,
+        hint: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        commit: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        use gpui_kit::AppContext as _;
+        use gpui_kit::component::Sizable as _;
+        use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+        let area = if let Some(area) = self.areas.get(id) {
+            area.clone()
+        } else {
+            let area = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(4, 12)
+                    .default_value(value.to_owned())
+            });
+            let edited = std::cell::Cell::new(false);
+            self.field_subscriptions.push(cx.subscribe_in(
+                &area,
+                window,
+                move |this, area, event: &InputEvent, _, cx| {
+                    match event {
+                        InputEvent::Change => edited.set(true),
+                        InputEvent::Blur if edited.take() => {
+                            let text = area.read(cx).value().trim().to_owned();
+                            commit(this, text, cx);
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                },
+            ));
+            self.areas.insert(id.to_owned(), area.clone());
+            area
+        };
+        let focused = area.read(cx).focus_handle(cx).is_focused(window);
+        if !focused && area.read(cx).value().as_ref() != value {
+            let value = value.to_owned();
+            area.update(cx, |area, cx| area.set_value(value, window, cx));
+        }
+        let theme = theme_of(cx).clone();
+        let frame = div()
+            .relative()
+            .rounded(crate::theme::radius())
+            .border_1()
+            .border_color(theme.input)
+            .bg(widgets::field_bg(&theme))
+            .shadow(widgets::shadow_xs(&theme))
+            .text_sm()
+            .line_height(dp(20.))
+            .when(focused, |frame| widgets::focus_ring(frame, &theme))
+            .when(area.read(cx).value().is_empty(), |frame| {
+                frame.child(crate::ui::textarea_hint(hint, 11., 5., &theme))
+            })
+            .child(crate::ui::resizable(id, (90., 254.), move |height| {
+                Textarea::new(&area)
+                    .appearance(false)
+                    .small()
+                    .px(dp(3.))
+                    .py(dp(3.))
+                    .when_some(height, Textarea::h)
+                    .into_any_element()
+            }));
+        div()
+            .mt_3()
+            .max_w(dp(672.))
+            .pb(dp(14.))
+            .child(frame)
             .into_any_element()
     }
 
@@ -934,6 +1029,24 @@ impl SettingsView {
         cx.emit(super::SettingsEvent::Confirm {
             title: title.into(),
             description: description.into(),
+            answer: None,
+            action: super::ConfirmAction::Run(std::rc::Rc::new(then)),
+        });
+    }
+
+    /// [`Self::confirm`] with the answer's own words, for a step that destroys nothing.
+    pub fn confirm_as(
+        &mut self,
+        title: impl Into<SharedString>,
+        description: impl Into<SharedString>,
+        answer: &'static str,
+        then: impl Fn(&mut SettingsView, &mut Context<SettingsView>) + 'static,
+        cx: &mut Context<SettingsView>,
+    ) {
+        cx.emit(super::SettingsEvent::Confirm {
+            title: title.into(),
+            description: description.into(),
+            answer: Some(answer),
             action: super::ConfirmAction::Run(std::rc::Rc::new(then)),
         });
     }
@@ -981,7 +1094,7 @@ impl SettingsView {
         commit: impl Fn(&mut Self, i64, &mut Context<Self>) + Clone + 'static,
     ) -> AnyElement {
         let theme = theme_of(cx).clone();
-        let field = self.bare_text_field(id, &value.to_string(), "", window, cx, {
+        let field = self.unframed_field(id, &value.to_string(), "", window, cx, {
             let commit = commit.clone();
             move |this, text, cx| match text.trim().parse::<i64>() {
                 Ok(next) => commit(this, next.max(min), cx),
@@ -1018,14 +1131,7 @@ impl SettingsView {
             .border_color(theme.input)
             .bg(widgets::field_bg(&theme))
             .child(minus)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .justify_center()
-                    .child(field),
-            )
+            .child(div().flex_1().min_w_0().flex().child(field.text_center()))
             .child(plus)
             .into_any_element()
     }

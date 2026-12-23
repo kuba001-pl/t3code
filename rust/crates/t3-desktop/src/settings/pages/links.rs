@@ -434,8 +434,10 @@ fn back_offer(view: &SettingsView, source: &Machine, target: Option<&Machine>) -
         ));
     }
     if !manages_access(source) {
-        return blocked(format!(
-            "your session on {from} cannot create pairing codes."
+        return blocked(tr!(
+            "{target} cannot link back: your session on {source} cannot create pairing codes.",
+            target = to,
+            source = from
         ));
     }
     if reachable_urls(source).is_empty() {

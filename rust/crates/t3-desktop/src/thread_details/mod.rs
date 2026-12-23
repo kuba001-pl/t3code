@@ -85,8 +85,6 @@ pub enum Request {
     Usage,
     /// "Set up" of an agent's limits, which need its sign-in read.
     UsageAccess(crate::usage::access::Prompt),
-    /// Text for the composer (Fix and Resolve).
-    Compose(String),
 }
 
 impl EventEmitter<Placed> for ThreadDetails {}

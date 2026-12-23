@@ -44,11 +44,10 @@ fn skipped_runs(
         (kept.to_string(), "")
     };
     let id = "workflow-skipped-runs";
-    let field = view.text_field(
+    let field = view.unframed_field(
         id,
         &shown,
         placeholder,
-        Some(96.),
         window,
         cx,
         move |this, text, cx| match text.trim().parse::<u64>() {
@@ -61,7 +60,10 @@ fn skipped_runs(
     Row::new(title(id))
         .description(t("How many skipped runs each workflow keeps in its history. Older skipped runs are deleted; runs that did something are always kept."))
         .reset(view.reset_for(id, KEY, theme, cx))
-        .control(field)
+        .control(
+            widgets::field(theme, Some(96.))
+                .child(div().flex_1().min_w_0().child(field.text_center())),
+        )
         .render(theme)
 }
 

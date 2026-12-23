@@ -2047,7 +2047,9 @@ impl IssuesView {
     }
 
     fn list_body(&self, theme: &Theme, now: i64, cx: &mut Context<Self>) -> AnyElement {
-        let mark = crate::ui::empty_media("circle-dot", theme).into_any_element();
+        let mark = crate::ui::empty_media("circle-dot", theme)
+            .mb_6()
+            .into_any_element();
         if self.every_project_hidden(cx) {
             let show_all = div()
                 .id("issues-show-all-projects")

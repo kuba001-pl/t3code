@@ -1127,7 +1127,7 @@ impl WorkflowsView {
                             };
                             let detail = sm(theme.foreground).mt_3().child(line);
                             note(
-                                format!("withdrawn · {length}"),
+                                format!("{} · {length}", t("withdrawn")),
                                 Some(detail.into_any_element()),
                             )
                         }
@@ -1150,11 +1150,11 @@ impl WorkflowsView {
                     );
                 note(length, Some(detail.into_any_element()))
             }
-            "sleep" if !under => note(format!("slept · {length}"), None),
+            "sleep" if !under => note(format!("{} · {length}", t("slept")), None),
             "sleep" => quiet("moon", wakes(beat, now)),
-            "wait" if !under => note(format!("waited · {length}"), None),
+            "wait" if !under => note(format!("{} · {length}", t("waited")), None),
             "wait" => quiet("hourglass", tr!("{duration} so far", duration = length)),
-            "queue" if !under => note(format!("queued · {length}"), None),
+            "queue" if !under => note(format!("{} · {length}", t("queued")), None),
             "queue" => quiet("hourglass", format!("{} · {length}", queued(beat))),
             "run" => {
                 let run = beat.child.as_ref();
@@ -1195,14 +1195,17 @@ impl WorkflowsView {
                 card_head(
                     Some(mark.into_any_element()),
                     beat.name.clone(),
-                    Some(format!("running for {length}{tries}")),
+                    Some(format!(
+                        "{}{tries}",
+                        tr!("running for {duration}", duration = length)
+                    )),
                     None,
                     theme,
                 )
             }
             _ => note(
                 if beat.failed() {
-                    format!("failed · {length}{tries}")
+                    format!("{} · {length}{tries}", t("failed"))
                 } else {
                     format!("{length}{tries}")
                 },

@@ -30,6 +30,7 @@ pub fn render(
         "text-generator-models" => generator_models(view, theme, window, cx),
         "device-host-ssh" => Some(super::device_host_editor::ssh(view, theme, window, cx)),
         "device-host-eas" => Some(super::device_host_editor::eas(view, theme, window, cx)),
+        "mcp-in-another-app" => Some(another_app(view, theme, cx)),
         "create-pairing-link" => Some(super::pairing_link::render(view, theme, window, cx)),
         "scheduled-editor" => Some(super::scheduled_editor::render(view, theme, window, cx)),
         "scheduled-deliveries" => {
@@ -40,6 +41,24 @@ pub fn render(
         "rename-environment" => Some(super::environments::rename_dialog(view, theme, window, cx)),
         _ => None,
     }
+}
+
+/// `UseInAnotherAppDialog` where the build has no T3 Connect.
+fn another_app(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> AnyElement {
+    let session = view.session.read(cx);
+    let label = session.machine(session.key).saved.label.clone();
+    let title = format!("{} · {label}", t("Use T3 Code in another app (MCP)"));
+    let message = div()
+        .text_size(dp(16.))
+        .line_height(dp(24.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.foreground)
+        .child(t("T3 Connect is not available in this build."));
+    let content = vec![
+        wizard::header(&title, None, None, theme),
+        wizard::panel("another-app", message, theme),
+    ];
+    wizard::card("another-app", 576., content, theme, cx)
 }
 
 pub(super) fn text(view: &SettingsView, key: &str) -> String {

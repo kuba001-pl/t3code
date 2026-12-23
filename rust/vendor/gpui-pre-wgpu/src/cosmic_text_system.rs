@@ -61,10 +61,16 @@ struct CosmicTextSystemState {
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
 
+/// T3 patch: a feature tag no font has. A font that sets it is laid out as Chromium lays out text
+/// on a display with a scale of 1, where each letter advances by a whole number of pixels.
+const WHOLE_PIXELS: &str = "wpix";
+
 struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
     has_color_glyphs: bool,
+    /// T3 patch: letters advance by whole pixels ([`WHOLE_PIXELS`]).
+    whole_pixels: bool,
     /// resolved at load time so `layout_line` shares one chain across faces.
     /// `Arc` keeps clone cheap on the per-run hot path.
     user_fallback_chain: Arc<[(FontId, SharedString)]>,
@@ -440,6 +446,7 @@ impl CosmicTextSystemState {
                 font,
                 features: cosmic_features.clone(),
                 has_color_glyphs: has_color_glyphs(self.font_system.db(), database_id),
+                whole_pixels: features.0.iter().any(|(tag, _)| tag == WHOLE_PIXELS),
                 user_fallback_chain: Arc::clone(&user_fallback_chain),
             });
             self.loaded_font_ids_by_key.insert(key, font_id);
@@ -585,6 +592,7 @@ impl CosmicTextSystemState {
                 font,
                 features: CosmicFontFeatures::new(),
                 has_color_glyphs: has_color_glyphs(self.font_system.db(), id),
+                whole_pixels: false,
                 user_fallback_chain: Arc::from(Vec::new()),
             });
 
@@ -779,8 +787,13 @@ impl CosmicTextSystemState {
             )
         });
 
+        let whole_pixels = font_runs
+            .iter()
+            .any(|run| self.loaded_font(run.font_id).whole_pixels);
+        let whole = whole_pixels.then(|| self.whole_advances(&layout.glyphs, font_size));
         let mut runs: Vec<ShapedRun> = Vec::new();
-        for glyph in &layout.glyphs {
+        for (index, glyph) in layout.glyphs.iter().enumerate() {
+            let at = whole.as_ref().map_or(glyph.x, |(places, _)| places[index]);
             let mut font_id = FontId(glyph.metadata);
             let mut loaded_font = self.loaded_font(font_id);
             if loaded_font.font.id() != glyph.font_id {
@@ -801,7 +814,7 @@ impl CosmicTextSystemState {
             let shaped_glyph = ShapedGlyph {
                 id: GlyphId(glyph.glyph_id as u32),
                 position: point(
-                    (glyph.x + glyph.x_offset * f32::from(font_size)).into(),
+                    (at + glyph.x_offset * f32::from(font_size)).into(),
                     (glyph.y - glyph.y_offset * f32::from(font_size)).into(),
                 ),
                 index: glyph.start,
@@ -827,12 +840,42 @@ impl CosmicTextSystemState {
 
         LineLayout {
             font_size,
-            width: layout.w.into(),
+            width: whole.map_or(layout.w, |(_, width)| width).into(),
             ascent: layout.max_ascent.into(),
             descent: layout.max_descent.into(),
             runs,
             len: text.len(),
         }
+    }
+
+    /// T3 patch: where each glyph goes, and the line's width, when a letter's own advance is
+    /// rounded and its kerning is not, as Blink does without subpixel positioning.
+    fn whole_advances(
+        &self,
+        glyphs: &[cosmic_text::LayoutGlyph],
+        font_size: Pixels,
+    ) -> (Vec<f32>, f32) {
+        let mut order: Vec<usize> = (0..glyphs.len()).collect();
+        order.sort_by(|a, b| glyphs[*a].x.total_cmp(&glyphs[*b].x));
+        let mut places = vec![0.; glyphs.len()];
+        let mut metrics = None;
+        let mut at = 0.;
+        for index in order {
+            let glyph = &glyphs[index];
+            if metrics.as_ref().is_none_or(|(font, _)| *font != glyph.font_id) {
+                let font = self.loaded_fonts.iter().find(|font| font.font.id() == glyph.font_id);
+                metrics = font.map(|font| {
+                    let metrics = font.font.as_swash().glyph_metrics(&[]);
+                    (glyph.font_id, metrics.scale(f32::from(font_size)))
+                });
+            }
+            let own = (metrics.as_ref())
+                .map_or(glyph.w, |(_, metrics)| metrics.advance_width(glyph.glyph_id));
+            places[index] = f32::round(at);
+            // A glyph the shaper gave no width, such as an accent, takes none.
+            at += if glyph.w == 0. { 0. } else { own.round() + glyph.w - own };
+        }
+        (places, at)
     }
 
     fn missing_glyphs(
@@ -1134,7 +1177,7 @@ fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
 
 fn cosmic_font_features(features: &FontFeatures) -> Result<CosmicFontFeatures> {
     let mut result = CosmicFontFeatures::new();
-    for feature in features.0.iter() {
+    for feature in features.0.iter().filter(|(tag, _)| tag != WHOLE_PIXELS) {
         let name_bytes: [u8; 4] = feature
             .0
             .as_bytes()

@@ -39,46 +39,10 @@ pub fn cleanup_unavailable(id: &str, heading: &str, theme: &Theme) -> AnyElement
     .into_any_element()
 }
 
-/// Worktree cleanup rows where the server supports storage cleanup.
-pub fn worktree_cleanup_rows(
-    view: &mut SettingsView,
-    theme: &Theme,
-    cx: &mut Context<SettingsView>,
-) -> AnyElement {
-    let cleanup = view.value("storageCleanup", cx);
-    let on = |key: &str| cleanup[key].as_bool() == Some(true);
-    let toggle = |key: &'static str, current: bool| {
-        move |this: &mut SettingsView, cx: &mut Context<SettingsView>| {
-            this.update_server(
-                serde_json::json!({ "storageCleanup": { key: !current } }),
-                cx,
-            );
-        }
-    };
-    let rows = [
-        (
-            "worktreeOnDelete",
-            t("Delete worktrees with deleted threads"),
-        ),
-        ("worktreeOnMerge", t("Delete merged worktrees")),
-        ("worktreeUnchanged", t("Delete unchanged worktrees")),
-    ];
-    div()
-        .flex()
-        .flex_col()
-        .children(rows.into_iter().map(|(key, label)| {
-            let current = on(key);
-            Row::new(label)
-                .control(view.switch(key, current, toggle(key, current), theme, cx))
-                .render(theme)
-        }))
-        .into_any_element()
-}
-
 pub fn render(
     view: &mut SettingsView,
     theme: &Theme,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let updates = vec![
@@ -144,16 +108,7 @@ pub fn render(
             cx,
         ),
     ];
-    let artifacts = if view.capability("storageCleanup", cx) {
-        page_section(
-            "storage-artifacts",
-            t("Artifacts and logs"),
-            vec![worktree_cleanup_rows(view, theme, cx)],
-            theme,
-        )
-    } else {
-        cleanup_unavailable("storage-artifacts", t("Artifacts and logs"), theme)
-    };
+    let storage = super::storage::sections(view, theme, window, cx);
     let diagnostics = vec![
         Row::new(title("diagnostics"))
             .description(t(
@@ -171,10 +126,16 @@ pub fn render(
             )
             .render(theme),
     ];
-    vec![
+    let mut sections = vec![
         page_section("updates", t("Updates"), updates, theme),
         page_section("background", t("Background activity"), background, theme),
-        artifacts,
-        page_section("diagnostics-section", t("Diagnostics"), diagnostics, theme),
-    ]
+    ];
+    sections.extend(storage);
+    sections.push(page_section(
+        "diagnostics-section",
+        t("Diagnostics"),
+        diagnostics,
+        theme,
+    ));
+    sections
 }

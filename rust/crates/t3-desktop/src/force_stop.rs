@@ -66,13 +66,10 @@ fn settled(result: &Value, cx: &mut App) {
         }
         Some("shared") => {
             let others = result["sharedWithThreadIds"].as_array().map_or(0, Vec::len);
-            let description = match others {
-                0 => "It is shared with other working threads. Stop those to free it.".into(),
-                _ => tr!(
-                    "It is shared with {others} working threads. Stop those to free it.",
-                    others
-                ),
-            };
+            let description = tr!(
+                "It is shared with {others} working threads. Stop those to free it.",
+                others
+            );
             toast::show(
                 info(t("Turn stopped; the agent process kept running")).description(description),
                 cx,

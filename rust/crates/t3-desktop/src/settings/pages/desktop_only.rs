@@ -92,7 +92,7 @@ pub fn browser(
             .opacity(0.64),
         )
         .children(
-            div().pt_3().pb_2().child(
+            div().pt_2().pb_2().child(
                 div()
                     .flex()
                     .items_center()
@@ -104,20 +104,20 @@ pub fn browser(
                     .border_color(widgets::fade(theme.border, 0.6))
                     .child(
                         div()
-                            .w(dp(56.))
                             .text_sm()
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .opacity(0.64)
                             .text_color(theme.foreground)
                             .child(t("Default")),
                     )
-                    .child(widgets::badge(
-                        t("Default"),
+                    .child(div().opacity(0.64).child(widgets::badge(
+                        crate::i18n::meaning(0x45c5_8c29_0029_a7fc, "Default"),
                         theme.primary_foreground,
                         theme.primary,
-                    ))
+                    )))
                     .child(div().flex_1())
                     .child(
-                        crate::ui::icon("ellipsis", dp(16.), theme.muted_foreground).opacity(0.64),
+                        crate::ui::icon("ellipsis-vertical", dp(16.), theme.muted_foreground)
+                            .opacity(0.64),
                     ),
             ),
         )

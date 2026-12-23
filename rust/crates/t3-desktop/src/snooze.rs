@@ -245,9 +245,16 @@ pub fn presets(settings: Option<&Value>, now_ms: i64) -> Vec<Preset> {
                     (0, _) => t("This evening").to_owned(),
                     (1, _) => t("Tomorrow").to_owned(),
                     (_, Day::Weekday(1)) => t("Next week").to_owned(),
-                    (7, Day::Weekday(index)) => {
-                        format!("Next {}", crate::i18n::weekday(index as usize))
-                    }
+                    (7, Day::Weekday(index)) => [
+                        t("Next Sunday"),
+                        t("Next Monday"),
+                        t("Next Tuesday"),
+                        t("Next Wednesday"),
+                        t("Next Thursday"),
+                        t("Next Friday"),
+                        t("Next Saturday"),
+                    ][index as usize % 7]
+                        .to_owned(),
                     (_, Day::Weekday(index)) => crate::i18n::weekday(index as usize).to_owned(),
                     _ => String::new(),
                 };

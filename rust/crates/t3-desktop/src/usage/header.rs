@@ -300,12 +300,22 @@ impl UsageView {
             .items_center()
             .h(dp(28.))
             .gap_1()
-            .px(dp(10.))
-            .rounded(dp(8.))
+            .pl(dp(8.))
+            .pr(dp(4.))
+            .rounded(dp(6.))
+            .text_xs()
+            .line_height(dp(16.))
             .text_color(theme.secondary_label)
+            .when(self.filter == Some(filter), |trigger| {
+                trigger.bg(hover).text_color(ink)
+            })
             .hover(move |style| style.bg(hover).text_color(ink))
             .child(current.unwrap_or_default())
-            .child(icon("chevron-down", dp(14.), fade(theme.icon_muted, 0.7)));
+            .child(icon(
+                "chevron-down",
+                dp(14.),
+                fade(theme.secondary_label, 0.7),
+            ));
         let popup = rows.map(|rows| self.list(id, rows, true, theme, cx));
         self.opens(trigger, filter, cx).children(popup)
     }

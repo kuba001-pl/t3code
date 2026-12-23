@@ -4,11 +4,10 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, Bounds, Context, FontFeatures, FontWeight, IntoElement, ListAlignment, ListState,
-    Pixels, Render, ScrollHandle, SharedString, Task, Window, canvas, div, list, prelude::*, px,
+    AnyElement, Bounds, Context, FontWeight, IntoElement, ListAlignment, ListState, Pixels, Render,
+    ScrollHandle, SharedString, Task, Window, canvas, div, list, prelude::*, px,
 };
 
-use crate::locale;
 use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon, text_width, theme};
@@ -360,7 +359,7 @@ impl Render for TablePreview {
             .min_h_0()
             .text_xs()
             .line_height(dp(16.))
-            .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+            .font_features(crate::prefs::font_features(&[("tnum", 1)]));
         let Some(rows) = self.rows.clone() else {
             return frame.items_center().justify_center().child(icon(
                 "loader-circle",
@@ -368,18 +367,15 @@ impl Render for TablePreview {
                 theme.muted_foreground,
             ));
         };
-        let plural = |count: usize, noun: &str| {
-            let end = if count == 1 { "" } else { "s" };
-            format!("{} {noun}{end}", locale::number(count))
-        };
+
         let size = match self.bytes {
             0 => "0 bytes".to_owned(),
             bytes => crate::attachments::size_label(bytes as u64),
         };
         let summary = format!(
             "{} · {} · {size}",
-            plural(rows.len().saturating_sub(1), "row"),
-            plural(self.columns.min(MAX_COLUMNS), "column"),
+            crate::i18n::counted(rows.len().saturating_sub(1), "{n} row", "{n} rows"),
+            crate::i18n::counted(self.columns.min(MAX_COLUMNS), "{n} column", "{n} columns"),
         );
         let view = cx.entity().downgrade();
         let measured = self.bounds.size.width > px(0.);

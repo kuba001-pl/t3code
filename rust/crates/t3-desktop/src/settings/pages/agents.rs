@@ -43,18 +43,7 @@ pub fn projects(
         .flex_col()
         .items_center()
         .pt_1()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(dp(36.))
-                .rounded(dp(6.))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.card)
-                .child(icon("folder-open", dp(18.), theme.foreground)),
-        )
+        .child(crate::ui::empty_media("folder-open", theme))
         .child(
             div()
                 .mt(dp(28.))
@@ -180,19 +169,30 @@ pub fn projects(
         ],
         theme,
     );
+    // One centred block with its own `gap-4`, where other pages have 32px between sections.
     vec![
-        choose,
-        import,
-        page_section("projects-list", t("Your projects"), rows, theme),
-        widgets::section(
-            "project-actions",
-            t("Default actions"),
-            None,
-            Some(t("Inherited by every project on this environment unless overridden.").into()),
-            actions,
-            theme,
-        )
-        .into_any_element(),
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .children(vec![
+                choose,
+                import,
+                page_section("projects-list", t("Your projects"), rows, theme),
+                widgets::section(
+                    "project-actions",
+                    t("Default actions"),
+                    None,
+                    Some(
+                        t("Inherited by every project on this environment unless overridden.")
+                            .into(),
+                    ),
+                    actions,
+                    theme,
+                )
+                .into_any_element(),
+            ])
+            .into_any_element(),
     ]
 }
 

@@ -83,11 +83,10 @@ pub fn scroll_to_end(model: &Entity<ThreadModel>, theme: &Theme, cx: &App) -> Op
                     .child(icon("chevron-down", dp(14.), theme.muted_foreground))
                     .child(t("Scroll to end"))
                     .when(queued > 0, |pill| {
-                        pill.child(
-                            div()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("· {queued} queued")),
-                        )
+                        pill.child(div().text_color(theme.muted_foreground).child(format!(
+                            "· {}",
+                            crate::i18n::counted(queued, "{n} queued", "{n} queued")
+                        )))
                     }),
             )
             .into_any_element(),

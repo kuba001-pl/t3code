@@ -328,7 +328,7 @@ pub fn access(
                     .id("access-permissions-toggle")
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_2()
                     .h(dp(44.))
                     .px_4()
                     .text_sm()
@@ -424,7 +424,10 @@ pub fn access(
                     true,
                     theme,
                 )
-                .opacity(0.64),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    super::wizard::open(this, "mcp-in-another-app", cx);
+                })),
             )
             .child(
                 widgets::outline_button(

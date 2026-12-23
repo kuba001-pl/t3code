@@ -16,14 +16,13 @@ mod prices;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    FontFeatures, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, div, px, rgb,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    rgb,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ServerKey;
@@ -370,7 +369,7 @@ fn provider_mark(kind: &str, size: f32, theme: &Theme) -> AnyElement {
 
 /// `tabular-nums`.
 fn tabular<E: Styled>(element: E) -> E {
-    element.font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+    element.font_features(crate::prefs::font_features(&[("tnum", 1)]))
 }
 
 /// `font-medium` at the base size.

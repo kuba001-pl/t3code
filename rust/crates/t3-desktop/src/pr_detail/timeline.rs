@@ -724,9 +724,11 @@ impl PrDetail {
                     .when(!expanded, |row| {
                         let mut text = format!("· {}", login(&item.root["author"]));
                         if replies > 0 {
-                            text.push_str(&format!(
-                                " · {replies} {}",
-                                if replies == 1 { "reply" } else { "replies" }
+                            text.push_str(" · ");
+                            text.push_str(&crate::i18n::counted(
+                                replies,
+                                "{n} reply",
+                                "{n} replies",
                             ));
                         }
                         row.child(div().flex_none().child(text))

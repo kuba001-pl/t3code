@@ -18,6 +18,7 @@ use crate::i18n::t;
 use crate::pr_detail::render::{amber, check_glyph, emerald};
 use crate::pr_detail::{self, PrRef, logic};
 use crate::prefs::dp;
+use crate::session::checkout::Why;
 use crate::session::{Selection, request};
 use crate::theme::{Theme, radius};
 use crate::toast::{Kind, Toast};
@@ -50,8 +51,6 @@ pub struct Pulls {
     reads: HashMap<String, Read>,
     /// The action the host is running: the pull request and what was asked.
     acting: Option<(String, &'static str)>,
-    /// The checkout being prepared for a new thread: the pull request and why.
-    handoff: Option<(String, Action)>,
     issues: HashMap<String, Option<Value>>,
     /// The checks list shows the finished ones too.
     show_all: bool,
@@ -122,7 +121,7 @@ fn bounded(value: &str) -> String {
 }
 
 /// `buildResolveConflictsPrompt`.
-fn resolve_prompt(detail: &Value, here: bool) -> String {
+pub fn resolve_prompt(detail: &Value, here: bool) -> String {
     let base = bounded(text(detail, "baseBranch"));
     let head = bounded(text(detail, "headBranch"));
     let checkout = if here {
@@ -824,12 +823,16 @@ impl ThreadDetails {
         let here = self.hands_off_here(cx);
         let terms = Terms::of(host_of_url(&row.url));
         let acting = self.pulls.acting.as_ref().is_some_and(|(at, _)| at == key);
-        let preparing = self
-            .pulls
-            .handoff
-            .as_ref()
-            .is_some_and(|(at, kind)| at == key && *kind == action);
-        let busy = self.pulls.acting.is_some() || self.pulls.handoff.is_some();
+        let checkout = self.session.read(cx).pull_checkout.as_ref();
+        let preparing = checkout.is_some_and(|(at, why)| {
+            at == key
+                && match action {
+                    Action::Fix => *why == Why::Findings,
+                    Action::Resolve => *why == Why::Conflicts,
+                    _ => false,
+                }
+        });
+        let busy = self.pulls.acting.is_some() || checkout.is_some();
         let preferred = &self.session.read(cx).server_settings["pullRequestMergeMethod"];
         let method = logic::merge_method(detail, None, preferred.as_str());
         let destructive = matches!(action, Action::Resolve | Action::Fix);
@@ -996,8 +999,7 @@ impl ThreadDetails {
         );
     }
 
-    /// `startHandoff`: checks the branch out for a new draft that starts with the prompt, or
-    /// writes the prompt in this thread's composer.
+    /// `startHandoff`: in a new thread on the checked out branch, or in this thread's composer.
     fn hand_off(
         &mut self,
         action: Action,
@@ -1006,89 +1008,17 @@ impl ThreadDetails {
         here: bool,
         cx: &mut Context<Self>,
     ) {
-        if here {
-            cx.emit(Request::Compose(prompt));
-            let toast = Toast::new(Kind::Success, t("Added to the composer"))
-                .description(t("The task is in the composer. Read it over, then send."));
-            crate::toast::show(toast, cx);
-            return;
-        }
-        let url = text(detail, "url").to_owned();
-        let key = PrRef::of(detail).map(|reference| reference.key());
-        let (Some(key), Some(project)) = (key, detail["projectId"].as_str()) else {
-            return;
+        let why = match action {
+            Action::Fix => Why::Findings,
+            _ => Why::Conflicts,
         };
-        let project = project.to_owned();
-        let term = Terms::of(host_of_url(&url)).term;
-        let cwd = detail["workspaceRoot"].as_str().map(str::to_owned);
-        let cwd = cwd.or_else(|| self.session.read(cx).project_root(&project));
-        self.pulls.handoff = Some((key, action));
-        cx.notify();
-        let toast = format!("handoff-{url}");
-        crate::toast::show(
-            Toast::new(
-                Kind::Info,
-                tr!("Preparing the pull request checkout...", term),
-            )
-            .id(toast.clone())
-            .timeout(Duration::from_secs(3600)),
-            cx,
-        );
-        let (draft, thread) = self.session.update(cx, |session, cx| {
-            session.start_draft(project, cx);
-            (session.selection.clone(), session.surface_thread_id())
+        self.session.update(cx, |session, cx| {
+            if here {
+                session.compose_task(prompt, cx);
+            } else {
+                session.check_out_pull(detail, why, Some(prompt), cx);
+            }
         });
-        let input = json!({
-            "cwd": cwd,
-            "reference": url,
-            "mode": "worktree",
-            "threadId": thread,
-        });
-        let method = "git.preparePullRequestThread";
-        request(
-            &self.session,
-            method,
-            input,
-            cx,
-            move |this: &mut Self, result, cx| {
-                this.pulls.handoff = None;
-                cx.notify();
-                let prepared = result.and_then(|reply| {
-                    let branch = reply["branch"].as_str().map(str::to_owned);
-                    let worktree = reply["worktreePath"].as_str().map(str::to_owned);
-                    let seed = (branch.ok_or("The checkout has no branch.")?, worktree);
-                    Ok((seed, reply["isOnPullRequestHead"] != false))
-                });
-                let done = match prepared {
-                    Ok((seed, on_head)) => {
-                        // Another page may have opened meanwhile; its composer stays as it is.
-                        if this.session.read(cx).selection == draft {
-                            let (branch, worktree) = seed;
-                            this.session.update(cx, |session, cx| {
-                                session.start_on_branch(branch, worktree, cx);
-                            });
-                            cx.emit(Request::Compose(prompt));
-                        }
-                        if on_head {
-                            Toast::new(Kind::Success, t("Checkout ready")).description(t(
-                                "The task is in the composer. Read it over, then send.",
-                            ))
-                        } else {
-                            let title = t("Checked out, but not confirmed on the latest commit");
-                            Toast::new(Kind::Warning, title).description(tr!(
-                            "This checkout could not be confirmed at the pull request's latest commit, so its code may differ. Local commits or uncommitted work keep a checkout where it is.",
-                            term
-                        ))
-                        }
-                    }
-                    Err(error) => {
-                        let title = tr!("Could not prepare the pull request checkout", term);
-                        Toast::new(Kind::Error, title).description(error)
-                    }
-                };
-                crate::toast::show(done.id(toast), cx);
-            },
-        );
     }
 
     fn issue_row(
@@ -1291,10 +1221,7 @@ impl gpui_kit::Render for PrTip {
         let size = div()
             .flex()
             .gap_1()
-            .child(format!(
-                "{files} {}",
-                if files == 1 { "file" } else { "files" }
-            ))
+            .child(crate::i18n::counted(files, "{n} file", "{n} files"))
             .child(
                 div()
                     .text_color(crate::diff::view::addition_foreground(theme))
@@ -1311,7 +1238,7 @@ impl gpui_kit::Render for PrTip {
                         crate::diff::view::compact_count(count("deletions"))
                     )),
             );
-        popup(theme)
+        crate::assets::base_text(popup(theme))
             .font_family(crate::prefs::ui_font())
             .max_w(dp(320.))
             .px(dp(12.))

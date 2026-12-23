@@ -1197,9 +1197,6 @@ impl Workspace {
                 panel.open(crate::right_panel::Surface::Subagents, cx);
             }),
             Request::Automations(task) => self.open_automation(task.clone(), window, cx),
-            Request::Compose(task) => self
-                .composer
-                .update(cx, |composer, cx| composer.append_task(task, window, cx)),
         }
     }
 
@@ -1355,9 +1352,17 @@ impl Workspace {
         if self.session.read(cx).machines.is_empty() {
             return;
         }
-        let page = Page::from_path(path).unwrap_or(Page::General);
+        let other_app = path == crate::palette::USE_IN_ANOTHER_APP;
+        let page = path.split('?').next().and_then(Page::from_path);
+        let page = page.unwrap_or(Page::General);
+        let arrive = move |settings: &mut SettingsView, cx: &mut Context<SettingsView>| {
+            settings.navigate(page, cx);
+            if other_app {
+                crate::settings::pages::wizard::open(settings, "mcp-in-another-app", cx);
+            }
+        };
         if let Some(settings) = self.settings.clone() {
-            settings.update(cx, |settings, cx| settings.navigate(page, cx));
+            settings.update(cx, arrive);
             return;
         }
         if self.palette.is_some() {
@@ -1365,6 +1370,9 @@ impl Workspace {
         }
         self.settings_return = window.focused(cx);
         let settings = cx.new(|cx| SettingsView::new(self.session.clone(), page, window, cx));
+        if other_app {
+            settings.update(cx, arrive);
+        }
         self._settings_events = Some(cx.subscribe_in(
             &settings,
             window,
@@ -1382,6 +1390,7 @@ impl Workspace {
                 SettingsEvent::Confirm {
                     title,
                     description,
+                    answer,
                     action,
                 } => {
                     let action = action.clone();
@@ -1390,6 +1399,11 @@ impl Workspace {
                             dialog: crate::dialog::Confirm {
                                 title: title.clone(),
                                 description: Some(description.clone()),
+                                action: answer.map(|label| crate::dialog::Action {
+                                    label,
+                                    destructive: false,
+                                    small: false,
+                                }),
                                 ..Default::default()
                             },
                             on_confirm: Box::new(move |this, _, cx| {
@@ -2294,7 +2308,8 @@ impl Render for Workspace {
             });
         }
         let theme = theme(cx).clone();
-        let root = crate::assets::emoji_fallbacks(div())
+        crate::prefs::set_display_scale(window.scale_factor());
+        let root = crate::assets::base_text(div())
             .id("workspace")
             .track_focus(&self.focus)
             .relative()

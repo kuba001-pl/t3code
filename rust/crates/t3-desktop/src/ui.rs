@@ -459,7 +459,7 @@ pub fn outline(theme: &Theme) -> gpui_kit::BoxShadow {
 
 /// The tooltip surface, for popovers placed by their owner (`side="bottom"` and the like).
 pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> Div {
-    div()
+    crate::assets::base_text(div())
         .font_family(crate::prefs::ui_font())
         .px_2()
         .py_1()
@@ -799,7 +799,7 @@ fn font_width(text: &str, font: SharedString, size: Pixels, window: &gpui_kit::W
     }
     let run = gpui_kit::TextRun {
         len: text.len(),
-        font: gpui_kit::font(font),
+        font: crate::prefs::font(font),
         color: gpui_kit::black(),
         background_color: None,
         underline: None,
@@ -1081,7 +1081,7 @@ pub fn empty_media(glyph: &str, theme: &Theme) -> Div {
     )
     .absolute()
     .size_full();
-    div().relative().mb_6().size(px(SIZE)).child(copies).child(
+    div().relative().size(px(SIZE)).child(copies).child(
         div()
             .relative()
             .flex()

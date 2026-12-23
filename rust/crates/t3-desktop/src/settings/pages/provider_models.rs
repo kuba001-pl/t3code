@@ -142,7 +142,6 @@ pub fn environment_row(
         }))
     };
     let mut row = Row::new(t("Variables"))
-        .stacked()
         .description(t(
             "API keys, base URLs, and other per-instance CLI settings.",
         ))
@@ -514,18 +513,13 @@ pub fn models(
         .cloned()
         .collect();
 
-    let mut counts = format!(
-        "{model_count} {}",
-        if model_count == 1 { "model" } else { "models" }
-    );
+    let mut counts = crate::i18n::counted(model_count, "{n} model", "{n} models");
     if favorite_count > 0 {
-        counts.push_str(&format!(
-            " · {favorite_count} {}",
-            if favorite_count == 1 {
-                "favorite"
-            } else {
-                "favorites"
-            }
+        counts.push_str(" · ");
+        counts.push_str(&crate::i18n::counted(
+            favorite_count,
+            "{n} favorite",
+            "{n} favorites",
         ));
     }
     if hidden_count > 0 {

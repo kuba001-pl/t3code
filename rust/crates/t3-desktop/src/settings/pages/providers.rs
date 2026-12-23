@@ -508,7 +508,11 @@ pub fn render(
             .iter()
             .find(|provider| *provider.instance_id == *row.id)
             .cloned();
-        editor(view, &row, live.as_ref(), &environment, theme, window, cx)
+        let around = widgets::set_place(0.);
+        widgets::set_place(around - 272.);
+        let editor = editor(view, &row, live.as_ref(), &environment, theme, window, cx);
+        widgets::set_place(around);
+        editor
     });
 
     let checked = providers
@@ -945,6 +949,16 @@ pub fn accent_foreground(accent: Hsla) -> Hsla {
     }
 }
 
+/// A control of its own width beside the words, or as wide as the row under them.
+fn fitted(width: f32, content: AnyElement) -> gpui_kit::Div {
+    let place = div().flex().items_center();
+    if widgets::is_narrow() {
+        place.flex_1().min_w_0().child(content)
+    } else {
+        place.w(dp(width)).child(content)
+    }
+}
+
 /// The flat section the editor stacks (`SettingsSection` inside `[data-provider-detail]`):
 /// a heading, then rows divided edge to edge inside the group card, whose 1px border the
 /// detail pane hides but keeps.
@@ -1157,7 +1171,7 @@ fn editor(
     if let Some(detail) = detail.filter(|_| enabled) {
         status = status.child(div().min_w_0().child(format!("· {detail}")));
     }
-    let status_row = Row::new(t("Status")).stacked().status(status).render(theme);
+    let status_row = Row::new(t("Status")).status(status).render(theme);
 
     // Display name with the accent colour picker.
     let accent = instance["accentColor"]
@@ -1208,15 +1222,14 @@ fn editor(
         },
     );
     let display_row = Row::new(t("Display name"))
-        .stacked()
         .control(
             div()
                 .flex()
-                .w_full()
                 .items_center()
                 .gap_2()
                 .child(picker)
-                .child(name_field),
+                .child(fitted(224., name_field))
+                .when(widgets::is_narrow(), Styled::w_full),
         )
         .render(theme);
     let mut basics = vec![status_row, display_row];
@@ -1257,7 +1270,6 @@ fn editor(
         );
         basics.push(
             Row::new(t("Usage access"))
-                .stacked()
                 .description(description)
                 .control(switch)
                 .render(theme),
@@ -1428,7 +1440,7 @@ pub fn field_row(
     prefix: &str,
     config: &Value,
     field: &Value,
-    stacked: bool,
+    provider: bool,
     on_change: impl Fn(&mut SettingsView, Value, &mut Context<SettingsView>) + Clone + 'static,
     theme: &Theme,
     window: &mut Window,
@@ -1491,7 +1503,7 @@ pub fn field_row(
                 .or_else(|| options.first().map(|choice| choice.value.clone()))
                 .unwrap_or(Value::Null);
             div()
-                .when(stacked, Styled::w_full)
+                .when(widgets::is_narrow(), Styled::w_full)
                 .child(view.select(
                     &format!("{prefix}-{key}"),
                     &current,
@@ -1507,13 +1519,13 @@ pub fn field_row(
             let secret = field["secret"].as_bool() == Some(true) || control == "password";
             let value = config[&key].as_str().unwrap_or_default().to_owned();
             let configured = secret && !value.is_empty();
-            let placeholder = match (secret, stacked) {
+            let placeholder = match (secret, provider) {
                 (true, false) if configured => t("Stored secret, enter a new value to replace"),
                 (true, false) => t("Not set"),
                 _ if configured => t("Saved"),
                 _ => field["placeholder"].as_str().unwrap_or_default(),
             };
-            let clear = (configured && !stacked).then(|| {
+            let clear = (configured && !provider).then(|| {
                 let save = save.clone();
                 clear_button(format!("{prefix}-{key}-clear"), theme)
                     .on_click(cx.listener(move |this, _, _, cx| save(this, Value::from(""), cx)))
@@ -1533,24 +1545,16 @@ pub fn field_row(
                     save(this, Value::from(text.trim()), cx);
                 },
             );
-            if stacked {
-                input
+            let place = div().flex().items_center().gap_2();
+            let place = if widgets::is_narrow() {
+                place.w_full()
             } else {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .w(dp(if secret { 320. } else { 224. }))
-                    .child(input)
-                    .children(clear)
-                    .into_any_element()
-            }
+                place.w(dp(if secret && !provider { 320. } else { 224. }))
+            };
+            place.child(input).children(clear).into_any_element()
         }
     };
     let mut row = Row::new(label).control(control);
-    if stacked {
-        row = row.stacked();
-    }
     if let Some(description) = field["description"].as_str() {
         row = row.description(shown(description));
     }
@@ -1652,17 +1656,14 @@ fn environment_field_row(
         clear_button(format!("provider-{id}-env-{name}-clear"), theme)
             .on_click(cx.listener(move |this, _, _, cx| save(this, None, cx)))
     });
+    let control = div().flex().items_center().gap_2();
+    let control = if widgets::is_narrow() {
+        control.w_full()
+    } else {
+        control.w(dp(224.))
+    };
     let mut row = Row::new(shown(field["label"].as_str().unwrap_or_default()))
-        .stacked()
-        .control(
-            div()
-                .flex()
-                .w_full()
-                .items_center()
-                .gap_2()
-                .child(input)
-                .children(clear),
-        );
+        .control(control.child(input).children(clear));
     if let Some(description) = field["description"].as_str() {
         row = row.description(shown(description).replace('`', ""));
     }

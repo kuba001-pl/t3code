@@ -1282,22 +1282,28 @@ impl WorkflowsView {
                 .child(xs(theme.muted_foreground).child(t("Loading the run…")))
                 .into_any_element();
         };
-        let reason = match result {
-            Err(error) if !error.contains("not") => error.clone(),
-            _ => "This environment has no run with that link.".into(),
+        let [reason, back, _] = match result {
+            Err(error) if !error.contains("not") => [
+                error.clone(),
+                t("Back to the list").to_owned(),
+                String::new(),
+            ],
+            _ => crate::i18n::around(tr_pieces!(
+                "This environment has no run with that link. Back to the runs"
+            )),
         };
         let description = div()
             .flex()
             .flex_wrap()
             .justify_center()
             .gap_1()
-            .child(reason)
+            .child(reason.trim_end().to_owned())
             .child(
                 div()
                     .id("workflow-leave-run")
                     .underline()
                     .cursor_pointer()
-                    .child("Back to the runs")
+                    .child(back)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.runs.named = None;
                         this.runs_changed(cx);
@@ -1634,10 +1640,9 @@ impl WorkflowsView {
             tr!("{count} waiting", count = waiting)
         } else {
             format!(
-                "{} {} · {} waiting on you",
-                shown.rows.len(),
-                if shown.rows.len() == 1 { "run" } else { "runs" },
-                shown.waiting
+                "{} · {}",
+                crate::i18n::counted(shown.rows.len(), "{n} run", "{n} runs"),
+                tr!("{count} waiting on you", count = shown.waiting)
             )
         };
         if answered > 0 {

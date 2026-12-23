@@ -84,7 +84,9 @@ pub fn unavailable(
     retry: Option<Stateful<Div>>,
     theme: &Theme,
 ) -> AnyElement {
-    let mark = empty_media("git-pull-request", theme).into_any_element();
+    let mark = empty_media("git-pull-request", theme)
+        .mb_6()
+        .into_any_element();
     empty(
         mark,
         title,

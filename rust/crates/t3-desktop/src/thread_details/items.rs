@@ -287,7 +287,7 @@ struct Dragged(Block);
 impl Render for Dragged {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
-        div()
+        crate::assets::base_text(div())
             .font_family(crate::prefs::ui_font())
             .flex()
             .items_center()

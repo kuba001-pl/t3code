@@ -245,6 +245,13 @@ impl Composer {
                 cx.subscribe_in(
                     &session,
                     window,
+                    |this, _, event: &crate::session::checkout::ComposeTask, window, cx| {
+                        this.append_task(&event.0, window, cx);
+                    },
+                ),
+                cx.subscribe_in(
+                    &session,
+                    window,
                     |this, _, event: &crate::reply::ReplyRequested, window, cx| {
                         this.reply_to(&event.0, window, cx);
                     },
@@ -1194,7 +1201,7 @@ impl Composer {
     }
 
     /// `appendHandoff`: a task after what is written, unless it is there already.
-    pub fn append_task(&mut self, task: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn append_task(&mut self, task: &str, window: &mut Window, cx: &mut Context<Self>) {
         let written = self.input.read(cx).value().to_string();
         let (kept, task) = (written.trim_end(), task.trim());
         if !format!("\n\n{}\n\n", kept.trim_start()).contains(&format!("\n\n{task}\n\n")) {

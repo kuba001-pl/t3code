@@ -1397,9 +1397,9 @@ impl Render for Subagents {
                 .text_color(theme.muted_foreground)
                 .truncate()
                 .child(format!(
-                    "{} \u{b7} {count} subagent{}",
+                    "{} \u{b7} {}",
                     logic::summary(&self.overview.statuses),
-                    if count == 1 { "" } else { "s" }
+                    crate::i18n::counted(count, "{n} subagent", "{n} subagents")
                 )),
         )
         .children(self.open_menu(&theme, cx))

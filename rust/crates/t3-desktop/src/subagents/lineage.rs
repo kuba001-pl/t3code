@@ -337,11 +337,7 @@ impl Subagents {
             let open = self.phases.get(&at).copied().unwrap_or(phase.running);
             let ink = theme.muted_foreground;
             let elapsed = logic::phase_timing(phase).label(now);
-            let agents = if phase.members.len() == 1 {
-                "agent"
-            } else {
-                "agents"
-            };
+
             let failed = phase.members.iter().any(|member| member.status == "failed");
             list = list.child(
                 rows::row(
@@ -353,7 +349,11 @@ impl Subagents {
                 .child(rows::label(phase.title.clone()))
                 .children(failed.then(|| section_status(t("Failed"), theme)))
                 .child(trailing(
-                    format!("{}/{} {agents}", phase.settled, phase.members.len()),
+                    tr!(
+                        "{settled}/{count} agents",
+                        settled = phase.settled,
+                        count = phase.members.len()
+                    ),
                     false,
                     theme,
                 ))

@@ -37,6 +37,7 @@ use tokio::sync::watch;
 mod arrange;
 pub mod balance;
 mod cache;
+pub mod checkout;
 pub mod clones;
 pub mod diagnosis;
 pub mod fallback;
@@ -176,6 +177,8 @@ pub struct Session {
     /// on, which the session dereferences to; `no_machine` stands in while there is none.
     pub machines: Vec<Rc<Machine>>,
     pub current: ServerKey,
+    /// The checkout being prepared for a new thread: the pull request and what it is for.
+    pub pull_checkout: Option<(String, checkout::Why)>,
     no_machine: Rc<Machine>,
     last_key: ServerKey,
     links: HashMap<ServerKey, machine::Link>,
@@ -425,6 +428,7 @@ impl Session {
             shell_version: 0,
             config_version: 0,
             selection: Selection::None,
+            pull_checkout: None,
             draft_created: 0,
             page: Page::Chat,
             thread,
@@ -2133,15 +2137,16 @@ impl Session {
         self.open_on_host(payload, t("Unable to open path"), cx);
     }
 
-    /// The first item of a stream (a subscription's snapshot), then unsubscribes.
-    pub fn stream_first(
+    /// The first item of a machine's stream (a subscription's snapshot), then unsubscribes.
+    pub fn stream_first_on(
         &mut self,
+        server: ServerKey,
         method: &'static str,
         payload: Value,
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Result<Value, String>, &mut Context<Self>) + 'static,
     ) {
-        let Some(client) = self.client().cloned() else {
+        let Some(client) = self.machine(server).client().cloned() else {
             on_done(self, Err(t("Not connected yet.").into()), cx);
             return;
         };

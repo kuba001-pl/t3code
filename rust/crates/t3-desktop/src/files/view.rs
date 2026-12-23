@@ -33,7 +33,7 @@ const ICON_GAP: f32 = 4.4;
 pub const LINE_HEIGHT: f32 = 20.;
 /// `1ch` of the code font.
 fn ch() -> f32 {
-    f32::from(code_size()) * 0.6
+    crate::prefs::advance(f32::from(code_size()) * 0.6)
 }
 
 /// The code view's colours: `--code-background` and Pierre's line numbers and caret line.
@@ -95,7 +95,7 @@ impl CodeGutter {
         let text = SharedString::from((line + 1).to_string());
         let run = TextRun {
             len: text.len(),
-            font: gpui_kit::font(mono_font()),
+            font: crate::prefs::font(mono_font()),
             color: if active { self.active } else { self.number },
             background_color: None,
             underline: None,
@@ -1436,7 +1436,7 @@ fn workspace_note(cwd: &str, color: Hsla) -> StyledText {
     let (lead, tail) = text.split_once('\u{0}').unwrap_or((&text, ""));
     let run = |len, family: SharedString| TextRun {
         len,
-        font: gpui_kit::font(family),
+        font: crate::prefs::font(family),
         color,
         background_color: None,
         underline: None,

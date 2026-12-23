@@ -439,6 +439,8 @@ pub enum SettingsEvent {
     Confirm {
         title: SharedString,
         description: SharedString,
+        /// Words of the answer, instead of the destructive "Confirm".
+        answer: Option<&'static str>,
         action: ConfirmAction,
     },
     /// Opens the theme editor over the app.
@@ -552,6 +554,8 @@ pub struct SettingsView {
     pub submenus: crate::menu::Submenus,
     /// Text fields by id, made on first render.
     pub inputs: HashMap<String, Entity<InputState>>,
+    /// The text areas, which are another kind of field.
+    pub areas: HashMap<String, Entity<gpui_kit::component::input::TextareaState>>,
     /// Open collapsibles ("Advanced", folded cards) by id.
     pub unfolded: HashSet<String>,
     /// Server data per request key.
@@ -638,6 +642,7 @@ impl SettingsView {
             menu_typed: Default::default(),
             submenus: crate::menu::Submenus::default(),
             inputs: HashMap::new(),
+            areas: HashMap::new(),
             unfolded: HashSet::new(),
             data: HashMap::new(),
             scope: None,
@@ -792,7 +797,7 @@ impl SettingsView {
     }
 
     /// The machines a change on this page is written to.
-    fn targets(&self, cx: &gpui_kit::App) -> Vec<ServerKey> {
+    pub fn targets(&self, cx: &gpui_kit::App) -> Vec<ServerKey> {
         let host = self.host.read(cx);
         let shown = self.session.read(cx).key;
         let one = self.scope.is_some() || self.page.single_environment();
@@ -866,7 +871,17 @@ impl SettingsView {
                 if let (Some(settings), Some(patch)) = (settings.as_object_mut(), patch.as_object())
                 {
                     for (key, value) in patch {
-                        settings.insert(key.clone(), value.clone());
+                        // The one group whose changes name a single rule.
+                        match (settings.get_mut(key), value) {
+                            (Some(Value::Object(held)), Value::Object(rule))
+                                if key == "storageCleanup" =>
+                            {
+                                held.extend(rule.clone());
+                            }
+                            _ => {
+                                settings.insert(key.clone(), value.clone());
+                            }
+                        }
                     }
                 }
                 let saves = saves.clone();
@@ -938,14 +953,26 @@ impl SettingsView {
         payload: Value,
         cx: &mut Context<Self>,
     ) {
+        let server = self.session.read(cx).key;
+        self.load_stream_on(server, key, method, payload, cx);
+    }
+
+    pub fn load_stream_on(
+        &mut self,
+        server: ServerKey,
+        key: &str,
+        method: &'static str,
+        payload: Value,
+        cx: &mut Context<Self>,
+    ) {
         if self.data.contains_key(key) {
             return;
         }
         self.data.insert(key.to_owned(), Load::Loading);
         let key = key.to_owned();
         let view = cx.entity().downgrade();
-        self.session.update(cx, |session, cx| {
-            session.stream_first(method, payload, cx, move |_, result, cx| {
+        self.host.update(cx, |session, cx| {
+            session.stream_first_on(server, method, payload, cx, move |_, result, cx| {
                 let _ = view.update(cx, |view, cx| {
                     view.data.insert(
                         key,
@@ -1825,6 +1852,9 @@ impl Render for SettingsView {
         };
         let nav = self.nav(&theme, window, cx);
         let header = self.header(&theme, cx);
+        let popup = (viewport.width - inset * 2.).min(px(1280.)) - px(2.);
+        let column = (popup - dp(240. + 60.)).min(dp(848.)) - px(2.);
+        widgets::set_place(column / dp(1.));
         let mut content = pages::render(self, &theme, window, cx);
         if !self.page.device_only() {
             content.insert(0, self.scope_sentence(&theme, cx));

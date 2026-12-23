@@ -447,67 +447,7 @@ pub fn render(
 
     let issue_trackers = super::issue_trackers::rows(view, theme, window, cx);
 
-    let style = view.value("sourceControlWritingStyle", cx);
-    let mode = style["mode"]
-        .as_str()
-        .unwrap_or("repo_conventions")
-        .to_owned();
-    let description = match mode.as_str() {
-        "conventional_commits" => {
-            t("Conventional Commit prefixes, with short pull request titles and descriptions.")
-        }
-        "custom" => {
-            t("Your instructions shape commit messages and pull request titles and descriptions.")
-        }
-        _ => t(
-            "Commit messages and pull request titles and descriptions match each project's history.",
-        ),
-    };
-    let writing = vec![
-        Row::new(title("source-control-writing-style"))
-            .description(description)
-            .reset(view.reset_for("source-control-writing", "sourceControlWritingStyle", theme, cx))
-            .control(view.select(
-                "source-control-writing",
-                &Value::from(mode),
-                vec![
-                    Choice::new("repo_conventions", t("Repository conventions")),
-                    Choice::new("conventional_commits", t("Conventional Commits")),
-                    Choice::new("custom", t("Custom instructions")),
-                ],
-                224.,
-                theme,
-                cx,
-                move |this, value, cx| {
-                    let mut next = style.clone();
-                    next["mode"] = value;
-                    this.update(vec![("sourceControlWritingStyle", next)], cx);
-                },
-            ))
-            .render(theme),
-        view.switch_row(
-            "review-guides",
-            t("Add a Guide tab to pull requests. An agent explains the changes and points out decisions that need review."),
-            "reviewGuidesEnabled",
-            theme,
-            cx,
-        ),
-        view.advanced(
-            "source-control-writing",
-            vec![Row::new(title("source-control-writer-model"))
-                .description("Writes commit messages and pull request titles and descriptions.")
-                .control(view.model_picker(
-                    "source-control-writer-model",
-                    "sourceControlWriterModelSelection",
-                    false,
-                    theme,
-                    cx,
-                ))
-                .render(theme)],
-            theme,
-            cx,
-        ),
-    ];
+    let writing = writing(view, theme, window, cx);
 
     let mut sections = vec![
         page_section(
@@ -547,4 +487,270 @@ pub fn render(
         theme,
     ));
     sections
+}
+
+/// `SourceControlWritingSettingsSection`.
+fn writing(
+    view: &mut SettingsView,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> Vec<AnyElement> {
+    const STYLE: &str = "sourceControlWritingStyle";
+    let style = view.value(STYLE, cx);
+    let plain = crate::settings::store::default_of(STYLE);
+    let mixed = view.mixed(STYLE, cx);
+    let mode = style["mode"]
+        .as_str()
+        .unwrap_or("repo_conventions")
+        .to_owned();
+    let description = match mode.as_str() {
+        "conventional_commits" => {
+            t("Conventional Commit prefixes, with short pull request titles and descriptions.")
+        }
+        "custom" => {
+            t("Your instructions shape commit messages and pull request titles and descriptions.")
+        }
+        _ => t(
+            "Commit messages and pull request titles and descriptions match each project's history.",
+        ),
+    };
+    let own = (mode == "custom").then(|| {
+        view.text_area(
+            "source-control-instructions",
+            style["customInstructions"].as_str().unwrap_or_default(),
+            t("Keep commit subjects under 60 characters. Keep pull request descriptions short and plain."),
+            window,
+            cx,
+            |this, text, cx| save_style(this, &[("customInstructions", text.into())], cx),
+        )
+    });
+    let select = {
+        let current = if mixed {
+            Value::from(t("Mixed"))
+        } else {
+            Value::from(mode)
+        };
+        view.select(
+            "source-control-writing",
+            &current,
+            vec![
+                Choice::new("repo_conventions", t("Repository conventions")),
+                Choice::new("conventional_commits", t("Conventional Commits")),
+                Choice::new("custom", t("Custom instructions")),
+            ],
+            224.,
+            theme,
+            cx,
+            |this, value, cx| save_style(this, &[("mode", value)], cx),
+        )
+    };
+    let style_reset = saved(
+        view,
+        "source-control-writing",
+        &["mode", "customInstructions"],
+        &style,
+        &plain,
+        theme,
+        cx,
+    );
+    let row = Row::new(title("source-control-writing-style"))
+        .description(description)
+        .reset(style_reset)
+        .control(select);
+    let mut rows = vec![
+        Row {
+            children: own,
+            ..row
+        }
+        .render(theme),
+        view.switch_row(
+            "review-guides",
+            t("Add a Guide tab to pull requests. An agent explains the changes and points out decisions that need review."),
+            "reviewGuidesEnabled",
+            theme,
+            cx,
+        ),
+    ];
+    if view.bool("reviewGuidesEnabled", cx) {
+        rows.push(own_model(
+            view,
+            "review-guide-model",
+            "reviewGuideModelSelection",
+            t("Must be a coding agent: it reads the pull request over many steps. Off uses the writer model, or Codex or Claude if that model is a text generator."),
+            theme,
+            cx,
+        ));
+        let instructions = view.str("reviewGuideInstructions", cx);
+        let field = view.text_area(
+            "review-guide-instructions",
+            &instructions,
+            t("Show service interfaces before implementations. Skip test files unless they change behavior. Keep summaries to two sentences."),
+            window,
+            cx,
+            |this, text, cx| {
+                this.update(vec![("reviewGuideInstructions", Value::from(text))], cx);
+            },
+        );
+        rows.push(
+            Row::new(title("review-guide-instructions"))
+                .description(t("Your preferences for review guides: what to show first, dwell on, or skip. The guide's format and coverage stay the same."))
+                .reset(view.reset_for(
+                    "review-guide-instructions",
+                    "reviewGuideInstructions",
+                    theme,
+                    cx,
+                ))
+                .children(field)
+                .render(theme),
+        );
+    }
+    let templates = style["followChangeRequestTemplates"] == true;
+    let templates_reset = saved(
+        view,
+        "follow-change-request-templates",
+        &["followChangeRequestTemplates"],
+        &style,
+        &plain,
+        theme,
+        cx,
+    );
+    let advanced = vec![
+        Row::new(title("follow-change-request-templates"))
+            .description(t(
+                "Use the repository's pull request template when it has one.",
+            ))
+            .reset(templates_reset)
+            .control(view.switch(
+                "follow-change-request-templates",
+                templates,
+                move |this, cx| {
+                    save_style(
+                        this,
+                        &[("followChangeRequestTemplates", (!templates).into())],
+                        cx,
+                    );
+                },
+                theme,
+                cx,
+            ))
+            .render(theme),
+        own_model(
+            view,
+            "source-control-writer-model",
+            "sourceControlWriterModelSelection",
+            t(
+                "Model for commit messages, pull request text, and branch or bookmark names. When disabled, use the text generation model configured for this environment.",
+            ),
+            theme,
+            cx,
+        ),
+    ];
+    rows.push(view.advanced("source-control-writing", advanced, theme, cx));
+    rows
+}
+
+/// Saves fields of the writing style beside the ones it holds.
+fn save_style(
+    view: &mut SettingsView,
+    fields: &[(&'static str, Value)],
+    cx: &mut Context<SettingsView>,
+) {
+    let mut next = view.value("sourceControlWritingStyle", cx);
+    for (field, value) in fields {
+        next[*field] = value.clone();
+    }
+    view.update(vec![("sourceControlWritingStyle", next)], cx);
+}
+
+/// The marks of a row that holds only some `fields` of the writing style.
+fn saved(
+    view: &SettingsView,
+    id: &'static str,
+    fields: &'static [&'static str],
+    style: &Value,
+    plain: &Value,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> crate::settings::lock::Saved {
+    let mut saved = view.reset_for(id, "sourceControlWritingStyle", theme, cx);
+    let changed = fields.iter().any(|field| style[*field] != plain[*field]);
+    let plain = plain.clone();
+    saved.marks = (changed && saved.locked.is_none()).then(|| {
+        widgets::reset_button(SharedString::from(format!("{id}-reset")), theme)
+            .tip(t("Reset to default"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                let fields: Vec<_> = fields
+                    .iter()
+                    .map(|field| (*field, plain[*field].clone()))
+                    .collect();
+                save_style(this, &fields, cx);
+            }))
+            .into_any_element()
+    });
+    saved
+}
+
+/// A switch for a model of its own, with the picker beside it while it is on.
+fn own_model(
+    view: &SettingsView,
+    id: &'static str,
+    key: &'static str,
+    description: &'static str,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let guide = key == "reviewGuideModelSelection";
+    let on = !view.value(key, cx).is_null();
+    let start = {
+        let text = view.value("textGenerationModelSelection", cx);
+        let writer = view.value("sourceControlWriterModelSelection", cx);
+        let session = view.session.read(cx);
+        let held = if guide {
+            vec![&writer, &text]
+        } else {
+            vec![&text]
+        };
+        super::threads::usable_model(session, held, !guide)
+    };
+    let usable = !start.is_null();
+    let picker = (on && usable).then(|| view.model_picker(id, key, false, theme, cx));
+    let toggle = widgets::switch(
+        SharedString::from(format!("{id}-switch")),
+        on,
+        !on && !usable,
+        theme,
+    );
+    let toggle = toggle.when(on || usable, |toggle| {
+        toggle.on_click(cx.listener(move |this, _, _, cx| {
+            let next = if on { Value::Null } else { start.clone() };
+            this.update(vec![(key, next)], cx);
+        }))
+    });
+    Row::new(title(id))
+        .description(description)
+        .reset(crate::settings::lock::Saved {
+            marks: None,
+            locked: view.reset_for(id, key, theme, cx).locked,
+        })
+        .control(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .when(on && !usable, |row| {
+                    row.child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(t("No text generation providers available.")),
+                    )
+                })
+                .children(picker)
+                .child(toggle),
+        )
+        .render(theme)
 }

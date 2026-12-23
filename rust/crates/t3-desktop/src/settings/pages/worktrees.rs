@@ -1,12 +1,12 @@
 //! `WorktreesSettingsPanel`: creation, branches (`BranchNamingSettings`), cleanup.
 
-use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div};
+use gpui_kit::{AnyElement, Context, ParentElement, Styled, Window, div};
 use serde_json::Value;
 
 use super::choices;
 use crate::i18n::t;
 use crate::prefs::dp;
-use crate::settings::widgets::{self, Row};
+use crate::settings::widgets::Row;
 use crate::settings::{SettingsView, page_section, title};
 use crate::theme::Theme;
 
@@ -24,7 +24,7 @@ pub fn render(
             "worktrees-directory",
             &directory,
             crate::i18n::meaning(0x32cf_7644_d9c2_ba41, "Default"),
-            Some(288.),
+            Some(234.),
             window,
             cx,
             |this, text, cx| this.update(vec![("worktreesDirectory", Value::from(text))], cx),
@@ -126,39 +126,7 @@ pub fn render(
         );
     }
 
-    // `WorktreeCleanupSettings`: a notice where an environment lacks storage cleanup.
-    let cleanup = if view.capability("storageCleanup", cx) {
-        page_section(
-            "storage-worktrees",
-            t("Cleanup"),
-            vec![super::maintenance::worktree_cleanup_rows(view, theme, cx)],
-            theme,
-        )
-    } else {
-        widgets::section(
-            "storage-worktrees",
-            t("Cleanup"),
-            None,
-            None,
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .text_sm()
-                        .line_height(dp(20.))
-                        .text_color(theme.muted_foreground)
-                        .child(
-                            t("Update the selected environments to use storage cleanup, or choose a machine that supports it."),
-                        ),
-                )
-                .child(widgets::group(Vec::new(), theme).h(dp(2.))),
-            theme,
-        )
-        .into_any_element()
-    };
-
+    let cleanup = super::storage::worktrees(view, theme, window, cx);
     vec![
         page_section("worktree-creation", t("Creation"), creation, theme),
         page_section("worktree-branches", t("Branches"), branches, theme),

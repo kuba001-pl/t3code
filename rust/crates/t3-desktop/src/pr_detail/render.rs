@@ -20,6 +20,7 @@ use crate::issues::{actor, avatar, label_chip, markdown};
 use crate::menu;
 use crate::prefs::dp;
 use crate::prefs::{mono_font, ui_font};
+use crate::session::checkout::Why;
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
 use crate::theme::{TOPBAR_HEIGHT, Theme, radius};
 use crate::ui::{Tipped, icon, popup, theme};
@@ -532,16 +533,28 @@ impl PrDetail {
                 .child(icon("git-merge", dp(14.), theme.info_foreground))
                 .child(t("Auto-merge"))
                 .into_any_element(),
-            Primary::Resolve => xs_button(
-                "pr-resolve-conflicts",
-                Some("triangle-alert"),
-                Some(t("Resolve conflicts").into()),
-                Kind::DestructiveOutline,
-                theme,
-            )
-            .opacity(0.64)
-            .tip("Resolving conflicts in a thread is not available here yet")
-            .into_any_element(),
+            Primary::Resolve => {
+                let checkout = self.session.read(cx).pull_checkout.as_ref();
+                let label = if checkout.is_some_and(|(_, why)| *why == Why::Conflicts) {
+                    t("Preparing...")
+                } else {
+                    t("Resolve conflicts")
+                };
+                let locked = checkout.is_some() || !self.may_resolve(cx);
+                xs_button(
+                    "pr-resolve-conflicts",
+                    Some("triangle-alert"),
+                    Some(label.into()),
+                    Kind::DestructiveOutline,
+                    theme,
+                )
+                .tip(label)
+                .when(locked, |button| button.opacity(0.64).cursor_default())
+                .when(!locked, |button| {
+                    button.on_click(cx.listener(|this, _, _, cx| this.resolve_conflicts(cx)))
+                })
+                .into_any_element()
+            }
             Primary::Merged | Primary::Closed => {
                 let (glyph, ink) = self.state_glyph(theme);
                 div()
@@ -567,6 +580,14 @@ impl PrDetail {
         });
         let checkout_open = self.menu == Some(Menu::Checkout);
         let actions_open = self.menu == Some(Menu::Actions);
+        let preparing = self.session.read(cx).pull_checkout.as_ref();
+        let locked = preparing.is_some();
+        let bare = preparing.is_some_and(|(_, why)| matches!(why, Why::Worktree | Why::Local));
+        let label = if bare {
+            t("Checking out...")
+        } else {
+            t("Check out")
+        };
         let checkout = div()
             .relative()
             .flex_none()
@@ -574,10 +595,11 @@ impl PrDetail {
                 xs_button(
                     "pr-checkout",
                     Some("git-branch"),
-                    Some(t("Check out").into()),
+                    Some(label.into()),
                     Kind::Outline,
                     theme,
                 )
+                .when(locked, |b| b.opacity(0.64).cursor_default())
                 .when(checkout_open, |b| b.bg(theme.accent))
                 .child(icon("chevron-down", dp(14.), theme.muted_foreground).mx(dp(-2.)))
                 .tip(t("Check out this pull request"))
@@ -585,7 +607,11 @@ impl PrDetail {
                     this.over_trigger = *hovered;
                     cx.notify();
                 }))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Checkout, cx))),
+                .when(!locked, |button| {
+                    button.on_click(
+                        cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Checkout, cx)),
+                    )
+                }),
             )
             .children(checkout_open.then(|| {
                 deferred(
@@ -674,8 +700,28 @@ impl PrDetail {
     }
 
     fn checkout_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let row = |icon_name: &'static str, title: &'static str, hint: &'static str| {
-            div()
+        let locks = &self.machine(cx).grants;
+        let write = !locks.deny("source-control:write");
+        let operate = !locks.deny("orchestration:operate");
+        let rows = [
+            (
+                Why::Worktree,
+                "git-branch",
+                t("In a separate worktree"),
+                t("Its own folder and thread. Nothing you have open moves."),
+                write && operate,
+            ),
+            (
+                Why::Local,
+                "folder-git-2",
+                t("In this repository"),
+                t("Switches the branch you are working in."),
+                write,
+            ),
+        ];
+        let rows = rows.map(|(why, glyph, title, hint, allowed)| {
+            let row = div()
+                .id(title)
                 .flex()
                 .items_start()
                 .gap_2()
@@ -683,9 +729,8 @@ impl PrDetail {
                 .px_2()
                 .py_1()
                 .rounded(dp(4.))
-                .opacity(0.64)
                 .child(
-                    icon(icon_name, dp(14.), theme.muted_foreground)
+                    icon(glyph, dp(14.), theme.muted_foreground)
                         .mt(dp(3.))
                         .mx(dp(-2.)),
                 )
@@ -697,19 +742,25 @@ impl PrDetail {
                             .text_color(theme.muted_foreground)
                             .child(hint),
                     ),
-                )
-        };
+                );
+            if !allowed {
+                return row.opacity(0.64).into_any_element();
+            }
+            let hover = theme.accent;
+            menu::reachable(
+                row.cursor_pointer().hover(move |style| style.bg(hover)),
+                SharedString::from(title),
+                hover,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.menu = None;
+                this.check_out(why, None, cx);
+                cx.notify();
+            }))
+            .into_any_element()
+        });
         self.menu_surface("pr-checkout-menu", cx, theme)
-            .child(row(
-                "git-branch",
-                t("In a separate worktree"),
-                t("Its own folder and thread. Nothing you have open moves."),
-            ))
-            .child(row(
-                "folder-git-2",
-                t("In this repository"),
-                t("Switches the branch you are working in."),
-            ))
+            .children(rows)
             .into_any_element()
     }
 
@@ -1163,9 +1214,10 @@ impl PrDetail {
                                     .items_center()
                                     .gap(dp(6.))
                                     .child(icon("file-diff", dp(14.), theme.muted_foreground))
-                                    .child(format!(
-                                        "{files} {}",
-                                        if files == 1 { "file" } else { "files" }
+                                    .child(crate::i18n::counted(
+                                        usize::try_from(files).unwrap_or(usize::MAX),
+                                        "{n} file",
+                                        "{n} files",
                                     )),
                             )
                             .child(stat(12.)),
@@ -1980,9 +2032,10 @@ impl PrDetail {
                                             .py_1()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child(format!(
-                                                "{reply_count} {}",
-                                                if reply_count == 1 { "reply" } else { "replies" }
+                                            .child(crate::i18n::counted(
+                                                reply_count,
+                                                "{n} reply",
+                                                "{n} replies",
                                             )),
                                     )
                                 })

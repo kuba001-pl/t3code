@@ -3,8 +3,9 @@
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    AnyElement, AppContext as _, BorderStyle, Bounds, ContentMask, Context, Corners, Div,
+    FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, point, px, quad, rgb, size,
 };
 use serde_json::Value;
 
@@ -60,17 +61,6 @@ fn hex(value: u32) -> Hsla {
     rgb(value).into()
 }
 
-fn block(x: f32, y: f32, w: f32, h: f32, color: Hsla, radius: f32) -> Div {
-    div()
-        .absolute()
-        .left(px(x))
-        .top(px(y))
-        .w(px(w))
-        .h(px(h))
-        .rounded(px(radius))
-        .bg(color)
-}
-
 /// A theme half's `ThemeCardPreviewColors`: canvas, sidebar, surface, accent surface, message
 /// surface, message action. `None` is T3 Code's `STANDARD_THEME_PREVIEW_COLORS`.
 fn preview_colors(id: Option<&str>, dark: bool, cx: &mut gpui_kit::App) -> [u32; 6] {
@@ -113,40 +103,164 @@ fn preview_colors(id: Option<&str>, dark: bool, cx: &mut gpui_kit::App) -> [u32;
     colors
 }
 
-/// `ThemeWireframe`: the miniature app the color scheme cards draw.
-fn preview(colors: [u32; 6]) -> Div {
-    let [bg, sidebar, card, row2, row3, accent] = colors;
-    let (row1, pill) = (card, row3);
-    let text = Hsla::from(rgb(0x80_80_80)).opacity(0.251);
-    let dot_line = |y: f32, color: u32| {
-        [
-            block(5., y, 3., 3., hex(color).opacity(0.55), 2.),
-            block(12., y, 20., 4., text, 4.),
-        ]
+/// Which part of the card a wireframe fills.
+#[derive(Clone, Copy, PartialEq)]
+enum Pane {
+    Whole,
+    Left,
+    Right,
+}
+
+/// `ThemeWireframePane`: the miniature app, every part a share of the card.
+fn paint_wireframe(card: Bounds<Pixels>, colors: [u32; 6], pane: Pane, window: &mut Window) {
+    let [canvas, sidebar, surface, accent, message, action] = colors.map(hex);
+    let line = Hsla::from(rgb(0x7f_7f_7f)).opacity(0.25);
+    let none = gpui_kit::transparent_black();
+    let within = |outer: Bounds<Pixels>, x: f32, y: f32, w: f32, h: f32| {
+        Bounds::new(
+            outer.origin + point(outer.size.width * x, outer.size.height * y),
+            size(outer.size.width * w, outer.size.height * h),
+        )
     };
-    div()
-        .relative()
-        .size_full()
-        .bg(hex(bg))
-        .child(block(0., 0., 54., 138., hex(sidebar), 0.))
-        .child(block(7., 11., 39., 11., hex(row1), 6.))
-        .child(block(7., 30., 39., 10., hex(row2), 6.))
-        .child(block(7., 44., 39., 10., hex(row3), 6.).opacity(0.7))
-        .child(block(7., 58., 39., 10., hex(row3), 6.).opacity(0.5))
-        .child(block(117., 15., 59., 12., hex(pill), 8.))
-        .child(block(66., 39., 83., 7., text, 4.))
-        .child(block(66., 52., 64., 7., text, 4.))
-        .child(
-            block(64., 106., 166., 21., hex(card), 6.)
-                .child(block(4., 8., 54., 5., text, 3.).opacity(0.7))
-                .child(block(150., 5., 12., 12., hex(accent), 6.)),
-        )
-        .child(
-            block(184., 11., 49., 63., hex(card), 8.)
-                .children(dot_line(11., 0x34_d3_99))
-                .children(dot_line(30., accent))
-                .children(dot_line(49., 0xfb_bf_24)),
-        )
+    let half = card.size.width / 2.;
+    let mask = match pane {
+        Pane::Whole => card,
+        Pane::Left => Bounds::new(card.origin, size(half - px(1.), card.size.height)),
+        Pane::Right => Bounds::new(
+            card.origin + point(half + px(1.), px(0.)),
+            size(half - px(1.), card.size.height),
+        ),
+    };
+    // The card clips to its rounded corners; a content mask is square.
+    let (round, square) = (dp(8.) - px(1.), px(0.));
+    let corners = |left: Pixels, right: Pixels| Corners {
+        top_left: left,
+        top_right: right,
+        bottom_right: right,
+        bottom_left: left,
+    };
+    let (sm, md, lg) = (dp(4.), dp(6.), dp(8.));
+    window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+        let mut fill = |bounds: Bounds<Pixels>, corners: Corners<Pixels>, color, edge| {
+            window.paint_quad(quad(
+                bounds,
+                corners.clamp_radii_for_quad_size(bounds.size),
+                color,
+                px(1.),
+                edge,
+                BorderStyle::Solid,
+            ));
+        };
+        fill(card, corners(round, round), canvas, none);
+        let side = within(card, 0., 0., 0.22, 1.);
+        fill(side, corners(round, square), sidebar, none);
+        let edge = Bounds::new(
+            point(side.right() - px(1.), side.top()),
+            size(px(1.), side.size.height),
+        );
+        fill(edge, Corners::default(), line, none);
+        for (y, h, color, edge) in [
+            (0.08, 0.08, surface, line),
+            (0.22, 0.07, accent, none),
+            (0.32, 0.07, message.opacity(0.7), none),
+            (0.42, 0.07, message.opacity(0.5), none),
+        ] {
+            fill(
+                within(card, 0.03, y, 0.16, h),
+                Corners::all(md),
+                color,
+                edge,
+            );
+        }
+        fill(
+            within(card, 0.48, 0.11, 0.24, 0.09),
+            Corners::all(lg),
+            message,
+            none,
+        );
+        fill(
+            within(card, 0.27, 0.28, 0.34, 0.05),
+            Corners::all(sm),
+            line,
+            none,
+        );
+        fill(
+            within(card, 0.27, 0.38, 0.26, 0.05),
+            Corners::all(sm),
+            line,
+            none,
+        );
+
+        let composer = within(card, 0.26, 0.77, 0.68, 0.15);
+        fill(composer, Corners::all(md), surface, line);
+        let row = Bounds::new(
+            composer.origin + point(dp(4.), px(0.)),
+            composer.size - size(dp(8.), px(0.)),
+        );
+        let faint = line.opacity(0.7);
+        fill(
+            within(row, 0., 0.37, 0.34, 0.26),
+            Corners::all(lg),
+            faint,
+            none,
+        );
+        let send = composer.size.height * 0.58;
+        let dot = Bounds::new(
+            point(row.right() - send, row.center().y - send / 2.),
+            size(send, send),
+        );
+        fill(dot, Corners::all(send), action, none);
+
+        let panel = within(card, 0.75, 0.08, 0.2, 0.46);
+        window.paint_drop_shadows(
+            panel,
+            Corners::all(lg),
+            &[crate::ui::css_shadow(
+                gpui_kit::black().opacity(0.14),
+                2.,
+                5.,
+                0.,
+            )],
+        );
+        let mut fill = |bounds: Bounds<Pixels>, radius: Pixels, color, edge| {
+            window.paint_quad(quad(
+                bounds,
+                Corners::all(radius).clamp_radii_for_quad_size(bounds.size),
+                color,
+                px(1.),
+                edge,
+                BorderStyle::Solid,
+            ));
+        };
+        fill(panel, lg, surface, line);
+        for (y, color) in [
+            (0.1, hex(0x34_d3_99)),
+            (0.4, action),
+            (0.7, hex(0xfb_bf_24)),
+        ] {
+            let row = within(panel, 0.11, y, 0.78, 0.2);
+            let dot = row.size.height * 0.26;
+            let top = row.center().y - dot / 2.;
+            let place = Bounds::new(point(row.left(), top), size(dot, dot));
+            fill(place, dot, color.opacity(0.55), none);
+            let mut bar = within(row, 0., 0.35, 0.52, 0.3);
+            bar.origin.x += dot + dp(4.);
+            fill(bar, sm, line, none);
+        }
+    });
+}
+
+/// `ThemeWireframe`: one pane, or the light and the dark one side by side.
+fn wireframe(panes: Vec<(Pane, [u32; 6])>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            for (pane, colors) in panes {
+                paint_wireframe(bounds, colors, pane, window);
+            }
+        },
+    )
+    .size_full()
 }
 
 fn mode_card(
@@ -164,34 +278,11 @@ fn mode_card(
         preview_colors(halves[0].as_deref(), false, cx),
         preview_colors(halves[1].as_deref(), true, cx),
     ];
-    let light = || preview(colors[0]);
-    let dark = || preview(colors[1]);
-    let shot = match mode {
-        AppearanceMode::Light => light(),
-        AppearanceMode::Dark => dark(),
-        // System: light on the left, dark on the right.
-        AppearanceMode::System => div()
-            .relative()
-            .size_full()
-            .child(div().absolute().inset_0().child(light()))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(dp(122.))
-                    .right_0()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .absolute()
-                            .left(dp(-122.))
-                            .w(dp(245.))
-                            .h(dp(138.))
-                            .child(dark()),
-                    ),
-            ),
-    };
+    let shot = wireframe(match mode {
+        AppearanceMode::Light => vec![(Pane::Whole, colors[0])],
+        AppearanceMode::Dark => vec![(Pane::Whole, colors[1])],
+        AppearanceMode::System => vec![(Pane::Left, colors[0]), (Pane::Right, colors[1])],
+    });
     let unselected_bg = if theme.is_dark() {
         hex(0x11_11_11).opacity(0.6)
     } else {
@@ -215,7 +306,7 @@ fn mode_card(
             card.border_2()
                 .p(dp(8.))
                 .border_color(theme.ring)
-                .bg(theme.foreground.opacity(0.012))
+                .bg(widgets::fade(theme.accent, 0.3))
         })
         .when(!selected, |card| {
             card.border_color(widgets::fade(theme.border, 0.7))
@@ -522,6 +613,7 @@ pub(super) fn card_actions(
                         title: title.clone().into(),
                         description: t("You can bring it back anytime by importing its JSON file.")
                             .into(),
+                        answer: None,
                         action: ConfirmAction::Run(std::rc::Rc::new(move |_, cx| {
                             remove(&id, cx);
                         })),

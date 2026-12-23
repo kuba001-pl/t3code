@@ -73,10 +73,13 @@ fn summary(tracker: &Value, bindings: &Map<String, Value>) -> String {
                 }
             })
             .collect();
-        return format!(
-            "Not connected. Add your {} to list its issues.",
-            credential.join(" ")
-        );
+        return match credential.join(" ").as_str() {
+            "personal API key" => {
+                t("Not connected. Add your personal API key to list its issues.").to_owned()
+            }
+            "API token" => t("Not connected. Add your API token to list its issues.").to_owned(),
+            other => format!("Not connected. Add your {other} to list its issues."),
+        };
     }
     let Some(account) = tracker["account"].as_str() else {
         return tracker["detail"]
@@ -85,11 +88,19 @@ fn summary(tracker: &Value, bindings: &Map<String, Value>) -> String {
             .to_owned();
     };
     match bindings.values().filter(|b| is_for(b, tracker)).count() {
-        0 => format!(
-            "Connected as {account} · no projects linked yet. Link one to a {} {} to list its issues.",
-            str_of(tracker, "displayName"),
-            str_of(tracker, "scopeNoun"),
-        ),
+        0 => match (str_of(tracker, "displayName"), str_of(tracker, "scopeNoun")) {
+            ("Linear", "team") => tr!(
+                "Connected as {account} · no projects linked yet. Link one to a Linear team to list its issues.",
+                account
+            ),
+            ("Jira", "project") => tr!(
+                "Connected as {account} · no projects linked yet. Link one to a Jira project to list its issues.",
+                account
+            ),
+            (name, noun) => format!(
+                "Connected as {account} · no projects linked yet. Link one to a {name} {noun} to list its issues."
+            ),
+        },
         count => tr!(
             "Connected as {account} · {count} projects linked",
             account,

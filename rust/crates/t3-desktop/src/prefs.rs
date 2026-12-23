@@ -1,10 +1,10 @@
 //! The client settings that change how things are drawn everywhere, held where every renderer can
 //! read them without a context (`appInit.tsx` sets them on the document's root).
 
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, RwLock};
 
-use gpui_kit::{App, Pixels, SharedString, px};
+use gpui_kit::{App, Font, FontFeatures, Pixels, SharedString, px};
 use serde_json::Value;
 
 use crate::assets::{MONO_FONT, UI_FONT};
@@ -56,6 +56,39 @@ fn fonts() -> Fonts {
     FONTS
         .read()
         .map_or_else(|held| held.into_inner().clone(), |held| held.clone())
+}
+
+/// Whether letters advance by whole pixels, as in Chromium on a display with a scale of 1.
+static WHOLE_PIXELS: AtomicBool = AtomicBool::new(false);
+
+/// Takes over the scale of the display the window is on, before anything is drawn.
+pub fn set_display_scale(scale: f32) {
+    WHOLE_PIXELS.store(scale <= 1., Ordering::Relaxed);
+}
+
+/// The features every text is drawn with, besides its own. `wpix` is known to the vendored text
+/// system only: see `rust/vendor/README.md`.
+pub fn font_features(own: &[(&str, u32)]) -> FontFeatures {
+    let whole = WHOLE_PIXELS.load(Ordering::Relaxed);
+    let whole = whole.then(|| ("wpix".to_owned(), 1));
+    let own = own.iter().map(|(tag, value)| ((*tag).to_owned(), *value));
+    FontFeatures(Arc::new(own.chain(whole).collect()))
+}
+
+/// A font for text the app shapes by itself.
+pub fn font(family: impl Into<SharedString>) -> Font {
+    let mut font = gpui_kit::font(family);
+    font.features = font_features(&[]);
+    font
+}
+
+/// The width of a letter that is `width` wide in its font, such as CSS's `1ch`.
+pub fn advance(width: f32) -> f32 {
+    if WHOLE_PIXELS.load(Ordering::Relaxed) {
+        width.round()
+    } else {
+        width
+    }
 }
 
 pub fn ui_font() -> SharedString {

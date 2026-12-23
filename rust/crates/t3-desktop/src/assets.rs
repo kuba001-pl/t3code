@@ -21,12 +21,14 @@ pub const UI_FONT: &str = "Inter";
 /// `ui-monospace, …, "Liberation Mono", monospace` resolves to Liberation Mono on Linux.
 pub const MONO_FONT: &str = "Liberation Mono";
 
-/// Colour emoji before cosmic-text's Unix list, which reaches DejaVu Sans (monochrome emoticons)
+/// What every text of the window inherits: whole-pixel letters where Chromium has them, and
+/// colour emoji before cosmic-text's Unix list, which reaches DejaVu Sans (monochrome emoticons)
 /// first; browsers draw emoji from the emoji font. Needs the vendored `gpui-pre-wgpu` patch.
-pub fn emoji_fallbacks<E: gpui_kit::Styled>(mut element: E) -> E {
+pub fn base_text<E: gpui_kit::Styled>(mut element: E) -> E {
     element.text_style().font_fallbacks = Some(gpui_kit::FontFallbacks::from_fonts(vec![
         "Noto Color Emoji".into(),
     ]));
+    element.text_style().font_features = Some(crate::prefs::font_features(&[]));
     element
 }
 

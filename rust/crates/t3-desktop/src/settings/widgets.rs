@@ -144,6 +144,25 @@ pub fn group(rows: Vec<AnyElement>, theme: &Theme) -> Div {
         }))
 }
 
+/// The width of a row's content under which its control goes below the words
+/// (`@min-[32rem]/settings-row`).
+const NARROW: f32 = 512.;
+
+thread_local! {
+    static PLACE: std::cell::Cell<f32> = const { std::cell::Cell::new(f32::MAX) };
+}
+
+/// The width of the card the next rows stand in; a row's container query, asked while the page
+/// is built. Gives back what was set.
+pub fn set_place(width: f32) -> f32 {
+    PLACE.replace(width)
+}
+
+/// A row here has its control under the words.
+pub fn is_narrow() -> bool {
+    PLACE.get() - 32. < NARROW
+}
+
 /// What a row shows beside its title.
 pub struct Row {
     pub title: SharedString,
@@ -155,9 +174,6 @@ pub struct Row {
     pub control: Option<AnyElement>,
     pub children: Option<AnyElement>,
     pub disabled: bool,
-    /// The narrow layout (`@container/settings-row` under 32rem): the control on its own line
-    /// under the title, full width, 12px below.
-    pub stacked: bool,
     /// A row inside another (`px-0 py-2`).
     pub nested: bool,
 }
@@ -173,14 +189,8 @@ impl Row {
             control: None,
             children: None,
             disabled: false,
-            stacked: false,
             nested: false,
         }
-    }
-
-    pub fn stacked(mut self) -> Self {
-        self.stacked = true;
-        self
     }
 
     /// Rows on a rule under this one.
@@ -237,6 +247,7 @@ impl Row {
         self
     }
 
+    /// `[&_h3]:opacity-64 [&_p]:opacity-64`: the words step back, a control does so by itself.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -246,7 +257,7 @@ impl Row {
     /// left, the control on the right, 32px apart; `py-3`, or `pt-3 pb-1` with children.
     pub fn render(self, theme: &Theme) -> AnyElement {
         let has_children = self.children.is_some();
-        let stacked = self.stacked;
+        let stacked = !self.nested && is_narrow();
         let muted = theme.muted_foreground;
         let locked = self.reset.locked;
         let name = SharedString::from(format!("locked:{}", self.title));
@@ -264,7 +275,6 @@ impl Row {
             .pt_3()
             .pb(if has_children { dp(4.) } else { dp(12.) })
             .when(self.nested, |row| row.px_0().py_2())
-            .when(self.disabled, |row| row.opacity(0.64))
             .child(
                 div()
                     .flex()
@@ -289,11 +299,8 @@ impl Row {
                                             .text_sm()
                                             .line_height(dp(20.))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if self.disabled {
-                                                muted
-                                            } else {
-                                                theme.foreground
-                                            })
+                                            .text_color(theme.foreground)
+                                            .when(self.disabled, |title| title.opacity(0.64))
                                             .child(match self.title_element {
                                                 Some(element) => element,
                                                 None => self.title.into_any_element(),
@@ -316,6 +323,7 @@ impl Row {
                                     .text_xs()
                                     .line_height(dp(18.))
                                     .text_color(muted)
+                                    .when(self.disabled, |text| text.opacity(0.64))
                                     .child(description)
                             }))
                             .children(self.status.map(|status| {
@@ -864,18 +872,19 @@ pub fn focus_ring(field: Div, theme: &Theme) -> Div {
 /// container, so this stops the wheel at the inner area until it reaches its
 /// edge, like the browser's scroll chaining.
 pub fn nested_scroll(element: Stateful<Div>, handle: &ScrollHandle) -> Stateful<Div> {
+    keeps_wheel(element.overflow_y_scroll().track_scroll(handle), handle)
+}
+
+/// The same for an area whose child scrolls, such as a list that draws only what is in view.
+pub fn keeps_wheel(element: Stateful<Div>, handle: &ScrollHandle) -> Stateful<Div> {
     let inner = handle.clone();
-    element
-        .overflow_y_scroll()
-        .track_scroll(handle)
-        .on_scroll(move |event, window, cx| {
-            let delta = event.delta.pixel_delta(window.line_height()).y;
-            let before = inner.offset().y - delta;
-            let max = inner.max_offset().y;
-            let can_scroll =
-                (delta < px(0.) && before > -max) || (delta > px(0.) && before < px(0.));
-            if can_scroll {
-                cx.stop_propagation();
-            }
-        })
+    element.on_scroll(move |event, window, cx| {
+        let delta = event.delta.pixel_delta(window.line_height()).y;
+        let before = inner.offset().y - delta;
+        let max = inner.max_offset().y;
+        let can_scroll = (delta < px(0.) && before > -max) || (delta > px(0.) && before < px(0.));
+        if can_scroll {
+            cx.stop_propagation();
+        }
+    })
 }

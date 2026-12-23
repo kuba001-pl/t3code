@@ -4,7 +4,7 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div,
+    SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 use t3_client::t3_protocol::shell::ServerKey;
 
@@ -13,7 +13,7 @@ use super::environments_map::{
     select,
 };
 use super::fleet::{EdgeKind, Graph, Linking, NodeKind, Outgoing};
-use super::{environments, links};
+use super::{environments, environments_stack, links};
 use crate::i18n::t;
 use crate::peer_links::{Health, PeerLink};
 use crate::prefs::dp;
@@ -26,10 +26,12 @@ pub(super) fn render(
     view: &mut SettingsView,
     graph: &Graph,
     theme: &Theme,
+    window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Div {
     let selection = view.map.selection.clone();
     let node = selection.as_deref().and_then(|id| graph.node(id));
+    let stack = selection.as_deref().and_then(|id| graph.stack(id));
     let edge = selection.as_deref().and_then(|id| {
         let edge = graph.edges.iter().position(|edge| edge.id == id)?;
         graph.edges[edge].access().map(|_| edge)
@@ -40,6 +42,11 @@ pub(super) fn render(
         .border_color(widgets::fade(theme.border, 0.6))
         .text_xs()
         .line_height(dp(16.));
+    if let Some(stack) = stack {
+        return panel.child(environments_stack::details(
+            view, graph, stack, theme, window, cx,
+        ));
+    }
     match (node, edge) {
         (Some(node), _) => panel.children(node_details(view, graph, node, theme, cx)),
         (_, Some(edge)) => {
@@ -62,11 +69,11 @@ pub(super) fn render(
 }
 
 /// `px-3 py-3 sm:px-4`.
-fn section() -> Div {
+pub(super) fn section() -> Div {
     div().px_4().py_3()
 }
 
-fn heading(title: String, detail: Option<String>, theme: &Theme) -> Div {
+pub(super) fn heading(title: String, detail: Option<String>, theme: &Theme) -> Div {
     div()
         .mb_2()
         .flex()

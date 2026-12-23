@@ -533,7 +533,11 @@ fn advanced(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(if seconds == 1 { "second" } else { "seconds" }),
+                    .child(crate::i18n::counted(
+                        usize::try_from(seconds).unwrap_or_default(),
+                        "second",
+                        "seconds",
+                    )),
             ),
         )
         .render(theme);

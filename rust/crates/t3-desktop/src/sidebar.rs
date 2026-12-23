@@ -619,7 +619,7 @@ impl Sidebar {
                     .gap_1()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(status.color)
-                    .child(icon(status.icon, dp(14.), status.color))
+                    .child(icon(status.icon, dp(16.), status.color))
                     .child(status.label)
                     .children((status.since).map(|since| self.row_duration(since, now_ms)));
                 match status.woke {

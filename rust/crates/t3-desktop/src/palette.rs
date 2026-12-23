@@ -99,6 +99,9 @@ struct Found {
     folder: String,
 }
 
+/// The access page with its dialog for other apps open.
+pub const USE_IN_ANOTHER_APP: &str = "/settings/access?use-in-another-app";
+
 #[derive(Clone)]
 enum Act {
     Find,
@@ -1519,6 +1522,26 @@ impl Palette {
                 Act::Page(Page::Issues),
             ));
         }
+        items.push(plain_item(
+            "action:use-in-another-app",
+            "plug",
+            t("Use T3 Code in another app (MCP)"),
+            &[
+                "mcp",
+                "connector",
+                "another app",
+                "poke",
+                "claude",
+                "chatgpt",
+                "grok",
+                "muse",
+                "instinct",
+                "openclaw",
+                "hermes",
+            ],
+            None,
+            Act::Settings(USE_IN_ANOTHER_APP),
+        ));
         if session.workflow_machines().next().is_some() {
             items.push(plain_item(
                 "action:workflows",

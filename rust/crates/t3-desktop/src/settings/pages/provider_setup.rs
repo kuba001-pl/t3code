@@ -155,7 +155,6 @@ fn setup_section(
     });
     let mut rows = vec![
         Row::new(t("Environment"))
-            .stacked()
             .description(t("Device that runs this provider."))
             .control(
                 div()
@@ -352,7 +351,6 @@ fn setup_section(
             )
     });
     let runtime = Row::new(t("Runtime"))
-        .stacked()
         .description(tr!("Install and manage {name}.", name))
         // Always present, so an empty status still adds its 6px like the web's.
         .status(status)
@@ -361,7 +359,13 @@ fn setup_section(
                 .flex()
                 .flex_col()
                 .gap_2()
-                .w_full()
+                .map(|control| {
+                    if widgets::is_narrow() {
+                        control.w_full()
+                    } else {
+                        control.w(dp(224.)).text_right()
+                    }
+                })
                 .text_xs()
                 .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
@@ -674,7 +678,6 @@ fn authentication(
         .map(str::to_owned)
         .or_else(|| query_error.then(|| t(REQUEST_FAILED).to_owned()));
     let mut row = Row::new(t("Account"))
-        .stacked()
         .description(description)
         .control(controls);
     if phase == "failed"

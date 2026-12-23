@@ -5,7 +5,7 @@
 //! when it belongs to a thread).
 //!
 //! Not ported: the agent handoffs (Ask a question, Explain, Fix findings, Fix on a check or a
-//! comment, Add to chat, Check out into a worktree), stacks, auto-merge and merge queues, editing
+//! comment, Add to chat), stacks, auto-merge and merge queues, editing
 //! the title/description/comments, label and reviewer pickers, the condensed header on scroll,
 //! and inline review comments on the diff.
 
@@ -22,6 +22,7 @@ use t3_client::t3_protocol::shell::ThreadShell;
 
 use crate::bridge;
 use crate::i18n::t;
+use crate::session::checkout::Why;
 use crate::session::{Machine, Session};
 
 /// A pull request the panel reads (`PullRequestRef`).
@@ -156,6 +157,7 @@ pub struct PrDetail {
     pub reference: PrRef,
     /// The thread the panel was opened from (a badge or a thread link), for watch and link.
     thread_id: Option<String>,
+    checking_out: bool,
     /// The list row, standing in until the detail answers (`listEntry`).
     seed: Option<Value>,
     detail: Option<Value>,
@@ -244,6 +246,41 @@ impl PrDetail {
             })
     }
 
+    /// Shown beside a thread, whose composer takes the tasks (`composerDraftTarget`).
+    fn beside_thread(&self) -> bool {
+        self.embedded && self.thread_id.is_some()
+    }
+
+    fn may_resolve(&self, cx: &App) -> bool {
+        let locks = &self.machine(cx).grants;
+        self.beside_thread()
+            || !locks.deny("source-control:write") && !locks.deny("orchestration:operate")
+    }
+
+    /// `startCheckout`, `startHandoff`.
+    fn check_out(&self, why: Why, task: Option<String>, cx: &mut Context<Self>) {
+        if let Some(detail) = &self.detail {
+            self.session.update(cx, |session, cx| {
+                session.check_out_pull(detail, why, task, cx);
+            });
+        }
+    }
+
+    /// `startResolveConflicts`.
+    fn resolve_conflicts(&self, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        let here = self.beside_thread();
+        let task = crate::thread_details::pull_requests::resolve_prompt(detail, here);
+        if here {
+            self.session
+                .update(cx, |session, cx| session.compose_task(task, cx));
+        } else {
+            self.check_out(Why::Conflicts, Some(task), cx);
+        }
+    }
+
     /// Whether the detail has answered (a tab shows its state glyph from then on).
     pub fn is_read(&self) -> bool {
         self.detail.is_some()
@@ -260,6 +297,12 @@ impl PrDetail {
         let comment = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 9));
         let review = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 9));
         let subscriptions = vec![
+            cx.observe(&session, |this, session, cx| {
+                let checkout = session.read(cx).pull_checkout.is_some();
+                if std::mem::replace(&mut this.checking_out, checkout) != checkout {
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&comment, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -293,6 +336,7 @@ impl PrDetail {
             tab: Tab::Summary,
             maximized: false,
             embedded: false,
+            checking_out: false,
             condensed: false,
             reacting: None,
             resolving: None,

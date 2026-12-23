@@ -1071,7 +1071,7 @@ struct DraggedRoute(SharedString);
 impl Render for DraggedRoute {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = crate::ui::theme(cx);
-        div()
+        crate::assets::base_text(div())
             .font_family(crate::prefs::ui_font())
             .px_2()
             .py_2()

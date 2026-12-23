@@ -1165,7 +1165,14 @@ pub fn control(
         .child(icon(
             "chevron-down",
             dp(14.),
-            widgets::fade(theme.foreground, 0.6),
+            widgets::fade(
+                if when_now.is_empty() {
+                    theme.muted_foreground
+                } else {
+                    theme.foreground
+                },
+                0.6,
+            ),
         ));
     let popover = open.then(|| {
         let content = builder(view, eid, theme, window, cx);

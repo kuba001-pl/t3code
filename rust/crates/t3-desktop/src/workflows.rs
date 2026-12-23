@@ -932,6 +932,9 @@ impl WorkflowsView {
         let nothing = list.runs.is_empty() && list.workflows.is_empty();
         let problem = !list.definition["problem"].is_null();
         let notice = problem.then(|| {
+            let [_, problem, keeps] = crate::i18n::around(tr_pieces!(
+                "A workflow file has a problem. The last version that did keeps running."
+            ));
             div()
                 .flex()
                 .flex_none()
@@ -955,9 +958,9 @@ impl WorkflowsView {
                             div()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.error_foreground)
-                                .child("A workflow file has a problem."),
+                                .child(problem),
                         )
-                        .child("The last version that did keeps running."),
+                        .child(keeps.trim_start().to_owned()),
                 )
                 .child(
                     outline_button("workflows-open-file", None, t("Open the file"), true, theme)
@@ -1070,10 +1073,11 @@ impl WorkflowsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let directory = definitions["directory"].as_str().unwrap_or_default();
-        let before = "Every file in ";
-        let about = format!(
-            "{before}{directory} defines workflows. A change to one is picked up without a restart."
-        );
+        let [before, directory, after] = crate::i18n::around(tr_pieces!(
+            "Every file in {} defines workflows. A change to one is picked up without a restart.",
+            _ = directory
+        ));
+        let about = format!("{before}{directory}{after}");
         let path = before.len()..before.len() + directory.len();
         let about =
             StyledText::new(about).with_font_family_overrides(vec![(path.clone(), mono_font())]);
@@ -1478,7 +1482,7 @@ fn empty(title: impl Into<SharedString>, description: AnyElement, theme: &Theme)
                 .items_center()
                 .max_w(dp(384.))
                 .text_center()
-                .child(crate::ui::empty_media("workflow", theme))
+                .child(crate::ui::empty_media("workflow", theme).mb_6())
                 .child(
                     div()
                         .text_xl()

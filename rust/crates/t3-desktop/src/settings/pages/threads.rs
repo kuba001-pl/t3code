@@ -246,15 +246,21 @@ pub fn render(
     }
 
     let instructions = view.str("threadTitleInstructions", cx);
-    let instructions_field = view.text_field(
+    let instructions_field = view.text_area(
         "thread-title-instructions",
         &instructions,
         t("Keep titles to a few words. Lead with the main subject."),
-        None,
         window,
         cx,
         |this, text, cx| this.update(vec![("threadTitleInstructions", Value::from(text))], cx),
     );
+    let streaming = if view.mixed("responseStreamingMode", cx) {
+        t("The selected targets use different streaming modes.")
+    } else if view.str("responseStreamingMode", cx) == "paragraph" {
+        t("Each paragraph or code block appears as soon as it is complete.")
+    } else {
+        t("Text appears once the agent finishes its turn.")
+    };
     let advanced = vec![
         Row::new(title("thread-title-instructions"))
             .description(t(
@@ -266,11 +272,11 @@ pub fn render(
                 theme,
                 cx,
             ))
-            .children(div().pt_3().pb_2().child(instructions_field))
+            .children(instructions_field)
             .render(theme),
         view.select_row(
             "response-streaming",
-            "Text appears once the agent finishes its turn, or one paragraph at a time.",
+            streaming,
             "responseStreamingMode",
             vec![
                 Choice {
@@ -492,7 +498,7 @@ fn snooze_presets(
                 };
                 let minus = step(-1);
                 let plus = step(1);
-                let amount_field = view.bare_text_field(
+                let amount_field = view.unframed_field(
                     &format!("snooze-amount-{index}"),
                     &amount.to_string(),
                     "",
@@ -545,8 +551,7 @@ fn snooze_presets(
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
-                                    .justify_center()
-                                    .child(amount_field),
+                                    .child(amount_field.text_center()),
                             )
                             .child(
                                 stepper(format!("snooze-plus-{index}"), "plus", false)
@@ -728,7 +733,12 @@ impl SettingsView {
         let session = self.session.read(cx);
         let generators = text_generators(&session.server_settings);
         let mut entries: Vec<(Value, String, AnyElement)> = Vec::new();
-        if key == "textGenerationModelSelection" {
+        // Text generators write titles and source control text, but never review guides.
+        let generates = matches!(
+            key,
+            "textGenerationModelSelection" | "sourceControlWriterModelSelection"
+        );
+        if generates {
             for (instance, label, model) in &generators {
                 entries.push((
                     json!({ "instanceId": instance, "model": model }),
@@ -754,20 +764,8 @@ impl SettingsView {
         let matches = |entry: &Value, selection: &Value| {
             entry["instanceId"] == selection["instanceId"] && entry["model"] == selection["model"]
         };
-        // An unset default resolves to the first usable provider's default model.
         let shown = if selection.is_null() && !none {
-            session
-                .usable_providers()
-                .next()
-                .and_then(|provider| {
-                    provider
-                        .models
-                        .iter()
-                        .find(|model| model.is_default == Some(true))
-                        .or(provider.models.first())
-                        .map(|model| json!({ "instanceId": provider.instance_id, "model": model.slug }))
-                })
-                .unwrap_or(Value::Null)
+            first_model(session)
         } else {
             selection.clone()
         };
@@ -788,7 +786,7 @@ impl SettingsView {
         };
         let lead = current.map(|at| {
             let (value, _, _) = &entries[at];
-            if key == "textGenerationModelSelection"
+            if generates
                 && let Some((_, label, _)) = generators
                     .iter()
                     .find(|(instance, _, _)| value["instanceId"] == **instance)
@@ -869,6 +867,46 @@ impl SettingsView {
             .children(popup)
             .into_any_element()
     }
+}
+
+/// What an unset model stands for: the first usable provider's default one.
+fn first_model(session: &crate::session::Session) -> Value {
+    session
+        .usable_providers()
+        .next()
+        .and_then(|provider| {
+            provider
+                .models
+                .iter()
+                .find(|model| model.is_default == Some(true))
+                .or(provider.models.first())
+                .map(|model| json!({ "instanceId": provider.instance_id, "model": model.slug }))
+        })
+        .unwrap_or(Value::Null)
+}
+
+/// The model a role of its own starts from: the first of `held` that can be used now.
+pub(super) fn usable_model<'a>(
+    session: &crate::session::Session,
+    held: impl IntoIterator<Item = &'a Value>,
+    generators: bool,
+) -> Value {
+    let generators = if generators {
+        text_generators(&session.server_settings)
+    } else {
+        Vec::new()
+    };
+    held.into_iter()
+        .find(|held| {
+            held["instanceId"].as_str().is_some_and(|instance| {
+                generators.iter().any(|(id, ..)| id == instance)
+                    || session
+                        .usable_providers()
+                        .any(|provider| provider.instance_id.as_str() == instance)
+            })
+        })
+        .cloned()
+        .unwrap_or_else(|| first_model(session))
 }
 
 /// `textGenerators` entries that are on: id, label, and the model they answer with.

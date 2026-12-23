@@ -376,7 +376,7 @@ pub fn render(
                     ),
                     view.switch_row(
                         "remove-filler-words",
-                        "Drop \u{201c}um\u{201d} and \u{201c}uh\u{201d} from transcripts.",
+                        t("Drop “um” and “uh” from transcripts."),
                         "speechRemoveFillerWords",
                         theme,
                         cx,

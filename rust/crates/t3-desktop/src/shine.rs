@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    App, EntityId, Global, HighlightStyle, Hsla, SharedString, StyledText, TextRun, Window, font,
+    App, EntityId, Global, HighlightStyle, Hsla, SharedString, StyledText, TextRun, Window,
 };
 
 use crate::prefs::{scaled, ui_font};
@@ -131,7 +131,7 @@ pub fn label(
     };
     let run = TextRun {
         len: line.len(),
-        font: font(ui_font()),
+        font: crate::prefs::font(ui_font()),
         color: base,
         background_color: None,
         underline: None,

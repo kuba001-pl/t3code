@@ -38,7 +38,7 @@ const HEADER_HEIGHT: f32 = 32.;
 const SEPARATOR_HEIGHT: f32 = 24.;
 /// `1ch` of the code font.
 fn ch() -> gpui_kit::Pixels {
-    code_size() * 0.6
+    px(crate::prefs::advance(f32::from(code_size()) * 0.6))
 }
 
 /// Highlight names per line of each side, line-relative (`side_text` ranges cut out of `parse`).

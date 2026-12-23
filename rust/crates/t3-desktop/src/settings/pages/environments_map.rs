@@ -15,10 +15,10 @@ use t3_client::t3_protocol::shell::ServerKey;
 use t3_client::{ConnectionStatus, FailureReason};
 
 use super::fleet::{
-    EdgeKind, Graph, Layout, LinkAction, Linking, MachineInput, NodeKind, OfferPath, Outgoing,
-    Path, Point, Rect, RouteState, Step, Wire, node_id,
+    CLIENT, EdgeKind, FoldGroup, Graph, Layout, LinkAction, Linking, MachineInput, NodeKind,
+    OfferPath, Outgoing, Path, Point, Rect, RouteState, Spot, Step, Wire, fit_padding, node_id,
 };
-use super::{environments_details, links};
+use super::{environments_details, environments_stack, links};
 use crate::environments::RouteKind;
 use crate::i18n::t;
 use crate::menu;
@@ -36,10 +36,31 @@ const GLIDE: Duration = Duration::from_millis(200);
 
 /// The map's scale and offset, in canvas pixels (`FleetViewTransform`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct View {
-    scale: f32,
+pub(super) struct View {
+    pub scale: f32,
     x: f32,
     y: f32,
+}
+
+/// A view that is not the fit: set by hand, or kept in place while a stack opened or closed.
+#[derive(Clone, Debug, PartialEq)]
+struct Held {
+    /// The shape of the map it was set on: another shape fits itself.
+    shape: String,
+    view: View,
+    height: f32,
+    /// What closing the stack again returns to, while nothing else has moved the view since: the
+    /// shape before, and the view held on it.
+    undo: Option<(String, Option<Box<Held>>)>,
+}
+
+/// Where the map is drawn now, and where it is going while it glides.
+struct Shown {
+    view: View,
+    height: f32,
+    target: View,
+    target_height: f32,
+    gliding: bool,
 }
 
 impl View {
@@ -72,19 +93,25 @@ pub struct State {
     /// The canvas as last drawn.
     origin: Point,
     width: f32,
-    /// A view set by hand, with the shape of the map it was set on: another shape fits itself.
-    held: Option<(String, View)>,
-    /// The view being eased away from.
-    glide: Option<(View, Instant)>,
+    held: Option<Held>,
+    /// The view and height being eased away from.
+    glide: Option<(View, f32, Instant)>,
+    /// The stacks opened, by id.
+    expanded: HashSet<String>,
+    /// The stack last opened or closed: what it adds fades in while the view makes room.
+    toggled: Option<(String, Instant)>,
     drag: Option<Drag>,
-    /// The node or link under the pointer, by id; ids of the two never meet.
+    /// The node, link or stack under the pointer, by id; ids of the three never meet.
     hover: Option<String>,
     pub selection: Option<String>,
     /// Machines ticked for linking several at once.
     ticked: BTreeSet<String>,
-    /// The machine the arrow keys are on.
-    roving: Option<String>,
-    focus: Option<FocusHandle>,
+    /// The machine a search landed on inside the selected stack.
+    pub(super) found: Option<String>,
+    pub(super) members: gpui_kit::UniformListScrollHandle,
+    /// The machine or stack the arrow keys are on.
+    pub(super) roving: Option<String>,
+    pub(super) focus: Option<FocusHandle>,
     /// A drop that cannot be linked in one go: the source and the machines, by id.
     dropped: Option<(String, Vec<String>)>,
 }
@@ -159,6 +186,13 @@ pub(super) fn graph(view: &SettingsView, cx: &gpui_kit::App) -> Graph {
         } else {
             Linking::Forbidden
         };
+        // One still dialling keeps its card: it is about to change, and the user is watching it.
+        let fold = match phase(machine) {
+            Phase::Unsupported => Some(FoldGroup::Update),
+            Phase::Off => Some(FoldGroup::Off),
+            Phase::Closed | Phase::Failed | Phase::Refused => Some(FoldGroup::Offline),
+            Phase::Connected | Phase::Connecting | Phase::Reconnecting => None,
+        };
         let routes = machine.saved.routes.iter();
         MachineInput {
             environment_id: links::id_of(machine),
@@ -170,12 +204,17 @@ pub(super) fn graph(view: &SettingsView, cx: &gpui_kit::App) -> Graph {
             linking,
             manages_access,
             mintable: manages_access && !links::reachable_urls(machine).is_empty(),
+            fold,
         }
     });
-    Graph::new(t("This device"), inputs.collect(), crate::time::now_ms())
+    Graph::new(t("This device"), inputs.collect(), crate::time::now_ms()).fold(&view.map.expanded)
 }
 
-fn machine_of<'a>(view: &SettingsView, id: &str, cx: &'a gpui_kit::App) -> Option<&'a Machine> {
+pub(super) fn machine_of<'a>(
+    view: &SettingsView,
+    id: &str,
+    cx: &'a gpui_kit::App,
+) -> Option<&'a Machine> {
     (view.host.read(cx).machines.iter())
         .find(|machine| node_id(&links::id_of(machine)) == id)
         .map(AsRef::as_ref)
@@ -264,14 +303,14 @@ struct Stroke {
     color: Hsla,
 }
 
-fn arrowhead((x, y): Point, color: Hsla) -> Stroke {
+fn arrowhead((x, y): Point, (length, half): (f32, f32), color: Hsla) -> Stroke {
     Stroke {
         path: Path {
-            start: (x - 7., y - 4.),
+            start: (x - length, y - half),
             steps: vec![
                 Step::Line((x, y)),
-                Step::Line((x - 7., y + 4.)),
-                Step::Line((x - 7., y - 4.)),
+                Step::Line((x - length, y + half)),
+                Step::Line((x - length, y - half)),
             ],
         },
         width: None,
@@ -315,24 +354,26 @@ impl Stroke {
 }
 
 /// The map as one frame draws it.
-struct Scene<'a> {
-    graph: &'a Graph,
-    layout: &'a Layout,
-    view: View,
+pub(super) struct Scene<'a> {
+    pub graph: &'a Graph,
+    pub layout: &'a Layout,
+    pub view: View,
     /// The nodes and edges in focus; everything is while this is unset.
     lit: Option<(HashSet<usize>, HashSet<usize>)>,
     matches: Option<HashSet<usize>>,
-    /// Where the line being dragged from a handle starts, and the node under the pointer.
-    linking: Option<(usize, Option<usize>)>,
-    theme: &'a Theme,
+    /// Where the line being dragged from a handle starts, and what is under the pointer.
+    pub linking: Option<(usize, Option<Spot>)>,
+    /// The stack just opened or closed, and how far its fade is.
+    pub fading: Option<(usize, f32)>,
+    pub theme: &'a Theme,
 }
 
 impl Scene<'_> {
-    fn n(&self, value: f32) -> Pixels {
+    pub fn n(&self, value: f32) -> Pixels {
         px(value * self.view.scale)
     }
 
-    fn place(&self, rect: Rect) -> Div {
+    pub fn place(&self, rect: Rect) -> Div {
         div()
             .absolute()
             .left(px(rect.x * self.view.scale + self.view.x))
@@ -348,16 +389,84 @@ impl Scene<'_> {
     fn node_dimmed(&self, node: usize, ticked: &BTreeSet<String>) -> bool {
         if let Some((source, _)) = self.linking {
             return node != source
-                && (self.graph.link_action(ticked, source, Some(node))).is_none();
+                && (self
+                    .graph
+                    .link_action(ticked, source, Some(Spot::Node(node))))
+                .is_none();
         }
         let unlit = (self.lit.as_ref()).is_some_and(|(nodes, _)| !nodes.contains(&node));
         unlit || (self.matches.as_ref()).is_some_and(|found| !found.contains(&node))
     }
 
+    /// By the links it stands for: a host and a member can both be lit through other links.
+    fn stack_lit(&self, stack: usize) -> bool {
+        let edges = &self.graph.stacks[stack].edges;
+        (self.lit.as_ref()).is_none_or(|(_, lit)| edges.iter().any(|edge| lit.contains(edge)))
+    }
+
+    pub fn stack_dimmed(&self, stack: usize) -> bool {
+        let members = &self.graph.stacks[stack].members;
+        let missed = (self.matches.as_ref())
+            .is_some_and(|found| !members.iter().any(|member| found.contains(member)));
+        self.linking.is_none() && (missed || !self.stack_lit(stack))
+    }
+
+    /// How far a machine of a stack just opened has faded in.
+    fn appeared(&self, node: usize) -> f32 {
+        match self.fading {
+            Some((stack, shown)) if self.graph.stacks[stack].members.contains(&node) => shown,
+            _ => 1.,
+        }
+    }
+
+    /// The lines stacks draw for all their machines.
+    fn stack_strokes(&self) -> Vec<Stroke> {
+        let mut strokes = Vec::new();
+        for (index, place) in self.layout.stacks.iter().enumerate() {
+            let on_path = self.stack_lit(index);
+            for line in &place.lines {
+                let Some((source, access)) = line.source else {
+                    // One wire for all the routes of a folded group, none in use.
+                    let (color, width, dash) = route_style(RouteState::Idle, self.theme);
+                    let faded = if on_path { 1. } else { 0.25 };
+                    strokes.push(Stroke {
+                        path: line.path.clone(),
+                        width: Some(width),
+                        dash,
+                        color: widgets::fade(color, faded),
+                    });
+                    continue;
+                };
+                let mine =
+                    (self.lit.as_ref()).is_none_or(|(nodes, _)| nodes.contains(&source)) && on_path;
+                let (width, quiet) = access_stroke(access);
+                let opacity = match (&self.lit, mine) {
+                    (None, _) => quiet,
+                    (Some(_), true) => 1.,
+                    (Some(_), false) => quiet * 0.25,
+                };
+                let color = widgets::fade(self.theme.foreground, opacity);
+                strokes.push(Stroke {
+                    path: line.path.clone(),
+                    width: Some(width),
+                    dash: &[],
+                    color,
+                });
+                let tip = match line.path.steps.last() {
+                    Some(Step::Line(at) | Step::Quad(_, at) | Step::Cubic(_, _, at)) => *at,
+                    None => line.path.start,
+                };
+                strokes.push(arrowhead((tip.0 + 6., tip.1), (8., 4.5), color));
+            }
+        }
+        strokes
+    }
+
     /// Routes, then links, with those in focus over the ones that are not.
     fn strokes(&self, selection: Option<&str>) -> Vec<Stroke> {
         let theme = self.theme;
-        let mut strokes: Vec<(u8, Stroke)> = Vec::new();
+        let stacks = self.stack_strokes().into_iter().map(|stroke| (2, stroke));
+        let mut strokes: Vec<(u8, Stroke)> = stacks.collect();
         for (index, edge) in self.graph.edges.iter().enumerate() {
             let lit = self.edge_lit(index);
             let fade = if lit { 1. } else { 0.25 };
@@ -410,7 +519,7 @@ impl Scene<'_> {
                     let mut line = |path: Path, health: &Health, tip: Point| {
                         let color = ink(health);
                         strokes.push((
-                            2 + on_top,
+                            3 + on_top,
                             Stroke {
                                 path,
                                 width: Some(width + if selected { 1. } else { 0. }),
@@ -418,7 +527,7 @@ impl Scene<'_> {
                                 color,
                             },
                         ));
-                        strokes.push((2 + on_top, arrowhead(tip, color)));
+                        strokes.push((3 + on_top, arrowhead(tip, (7., 4.), color)));
                     };
                     match (back, back_tip, path.halves()) {
                         // Each half leads into the machine its own link reaches, so a direction
@@ -447,10 +556,6 @@ impl Scene<'_> {
             .filter(|(_, distance)| *distance <= 7.)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(index, _)| index)
-    }
-
-    fn node_at(&self, at: Point) -> Option<usize> {
-        (self.layout.nodes.iter()).rposition(|rect| rect.contains(at))
     }
 }
 
@@ -513,7 +618,7 @@ pub(super) fn render(
     let graph = graph(view, cx);
     // A machine or link that left the map leaves the selection with it.
     let known =
-        |id: &String| graph.node(id).is_some() || graph.edges.iter().any(|edge| edge.id == *id);
+        |id: &String| graph.spot(id).is_some() || graph.edges.iter().any(|edge| edge.id == *id);
     view.map.selection = view.map.selection.take().filter(known);
     view.map.ticked.retain(|id| graph.node(id).is_some());
     let query = (view.inputs.get(FIND))
@@ -540,7 +645,9 @@ pub(super) fn render(
             .children(notice)
             .child(canvas)
             .child(footer(view, &graph, theme, cx))
-            .child(environments_details::render(view, &graph, theme, cx))
+            .child(environments_details::render(
+                view, &graph, theme, window, cx,
+            ))
             .into_any_element(),
     ]
 }
@@ -846,7 +953,7 @@ fn needs_code(count: usize) -> String {
 }
 
 /// `actionText`: what dropping on a machine would do.
-fn action_text(graph: &Graph, source: usize, target: usize, action: Option<LinkAction>) -> String {
+fn action_text(graph: &Graph, source: usize, action: Option<LinkAction>) -> String {
     match action {
         None | Some(LinkAction::Single(None)) => t("Cannot link to this").into(),
         Some(LinkAction::CodeOnly(machines)) => needs_code(machines.len()),
@@ -855,7 +962,7 @@ fn action_text(graph: &Graph, source: usize, target: usize, action: Option<LinkA
             "Link to {n} machine",
             "Link to {n} machines",
         ),
-        Some(LinkAction::Single(Some(_))) => {
+        Some(LinkAction::Single(Some(target))) => {
             let Some(offer) = graph.offer(source, target) else {
                 return t("Cannot link to this").into();
             };
@@ -871,11 +978,29 @@ fn action_text(graph: &Graph, source: usize, target: usize, action: Option<LinkA
     }
 }
 
-/// What tells one shape of the map from another: its machines, routes and links.
+/// What tells one shape of the map from another: its machines, routes, links and stacks.
 fn shape(graph: &Graph) -> String {
-    let nodes = graph.nodes.iter().map(|node| node.id.as_str());
-    let edges = graph.edges.iter().map(|edge| edge.id.as_str());
-    nodes.chain(edges).collect::<Vec<_>>().join("\n")
+    let nodes = graph.nodes.iter().map(|node| node.id.clone());
+    let edges = graph.edges.iter().map(|edge| edge.id.clone());
+    // Which machines fold follows their state, which nothing above carries.
+    let stacks = graph.stacks.iter().map(|stack| {
+        let members: &[usize] = if stack.is_of_machines() {
+            &stack.members
+        } else {
+            &[]
+        };
+        format!(
+            "{} {} {} {members:?}",
+            stack.id,
+            stack.expanded,
+            stack.is_partial()
+        )
+    });
+    nodes
+        .chain(edges)
+        .chain(stacks)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn fitted(state: &State, layout: &Layout) -> View {
@@ -884,24 +1009,43 @@ fn fitted(state: &State, layout: &Layout) -> View {
 }
 
 /// The view to draw now, eased from the last one while it glides.
-fn shown_view(state: &State, graph: &Graph, layout: &Layout) -> (View, bool) {
-    let held = (state.held.as_ref()).filter(|(shape_held, _)| *shape_held == shape(graph));
-    let target = held.map_or_else(|| fitted(state, layout), |(_, view)| *view);
-    let Some((from, since)) = state.glide else {
-        return (target, false);
+fn shown_view(state: &State, graph: &Graph, layout: &Layout) -> Shown {
+    let held = state
+        .held
+        .as_ref()
+        .filter(|held| held.shape == shape(graph));
+    let (target, target_height) = match held {
+        Some(held) => (held.view, held.height),
+        None => (fitted(state, layout), layout.canvas_height(state.width)),
     };
+    let progress = state.glide.map_or(1., |(.., since)| faded(since));
+    let (mut view, mut height) = (target, target_height);
+    if let Some((from, from_height, _)) = state.glide {
+        let mix = |from: f32, to: f32| from + (to - from) * progress;
+        view = View {
+            scale: mix(from.scale, target.scale),
+            x: mix(from.x, target.x),
+            y: mix(from.y, target.y),
+        };
+        height = mix(from_height, target_height);
+    }
+    Shown {
+        view,
+        height,
+        target,
+        target_height,
+        gliding: progress < 1.,
+    }
+}
+
+/// How far a change of the map made then has eased in.
+fn faded(since: Instant) -> f32 {
     let progress = since.elapsed().as_secs_f32() / GLIDE.as_secs_f32();
     if progress >= 1. {
-        return (target, false);
+        1.
+    } else {
+        crate::toast::cubic_bezier(0., 0., 0.2, 1.)(progress)
     }
-    let t = crate::toast::cubic_bezier(0., 0., 0.2, 1.)(progress);
-    let mix = |from: f32, to: f32| from + (to - from) * t;
-    let view = View {
-        scale: mix(from.scale, target.scale),
-        x: mix(from.x, target.x),
-        y: mix(from.y, target.y),
-    };
-    (view, true)
 }
 
 /// Runs `change` on the view shown now, and holds what it returns; `None` goes back to the fit.
@@ -909,14 +1053,81 @@ fn move_view(
     view: &mut SettingsView,
     eased: bool,
     cx: &mut Context<SettingsView>,
-    change: impl FnOnce(View, &Layout, &State) -> Option<View>,
+    change: impl FnOnce(&Shown, &Layout, &State) -> Option<View>,
 ) {
     let graph = graph(view, cx);
     let layout = Layout::new(&graph, view.map.width);
-    let (shown, _) = shown_view(&view.map, &graph, &layout);
-    let next = change(shown, &layout, &view.map);
-    view.map.held = next.map(|next| (shape(&graph), next));
-    view.map.glide = eased.then(|| (shown, Instant::now()));
+    let shown = shown_view(&view.map, &graph, &layout);
+    let next = change(&shown, &layout, &view.map);
+    view.map.held = next.map(|view| Held {
+        shape: shape(&graph),
+        view,
+        height: shown.target_height,
+        undo: None,
+    });
+    view.map.glide = eased.then(|| (shown.view, shown.height, Instant::now()));
+    cx.notify();
+}
+
+/// Opens or closes a stack (`anchorFleetView`). Its card stays where it was on screen and the
+/// scale holds, so nothing is fitted again. The canvas grows to show what the stack added, up to
+/// its bound. Only a stack wider than the canvas at this scale shrinks the view, and then just to
+/// its width. Toggling it back returns the view it had before.
+pub(super) fn toggle_stack(view: &mut SettingsView, id: &str, cx: &mut Context<SettingsView>) {
+    let was = graph(view, cx);
+    let before = Layout::new(&was, view.map.width);
+    let shown = shown_view(&view.map, &was, &before);
+    if !view.map.expanded.remove(id) {
+        view.map.expanded.insert(id.to_owned());
+    }
+    let now = graph(view, cx);
+    let after = Layout::new(&now, view.map.width);
+    let (Some(old), Some(new)) = (was.stack(id), now.stack(id)) else {
+        return;
+    };
+    let (from, stack) = (before.stacks[old].face, &after.stacks[new]);
+    let (key, before) = (shape(&now), shape(&was));
+    let held = view.map.held.take().filter(|held| held.shape == before);
+    let undone = (held.as_ref())
+        .and_then(|held| held.undo.as_ref())
+        .filter(|(shape, _)| *shape == key);
+    let next = if let Some((_, returned)) = undone {
+        returned.as_deref().cloned()
+    } else {
+        let padding = fit_padding(view.map.width);
+        let at = shown.target;
+        let fit = ((view.map.width - padding * 2.) / stack.rect.width.max(1.)).max(0.01);
+        let scale = at.scale.min(fit);
+        let next = if scale < at.scale {
+            View {
+                scale,
+                x: padding - stack.face.x * scale,
+                y: from.y * at.scale + at.y - stack.face.y * scale,
+            }
+        } else {
+            View {
+                scale,
+                x: at.x + (from.x - stack.face.x) * scale,
+                y: at.y + (from.y - stack.face.y) * scale,
+            }
+        };
+        let wanted = (next.y + after.height * scale + padding).ceil();
+        let height = if stack.tray.is_some() {
+            shown.target_height.max(wanted)
+        } else {
+            shown.target_height.min(wanted)
+        };
+        Some(Held {
+            shape: key,
+            view: next,
+            height: height.clamp(180., 840.),
+            undo: Some((before, held.map(Box::new))),
+        })
+    };
+    view.map.held = next;
+    let since = Instant::now();
+    view.map.glide = Some((shown.view, shown.height, since));
+    view.map.toggled = Some((id.to_owned(), since));
     cx.notify();
 }
 
@@ -927,9 +1138,9 @@ fn zoom(
     anchor: Option<Point>,
     cx: &mut Context<SettingsView>,
 ) {
-    move_view(view, anchor.is_none(), cx, |shown, layout, state| {
-        let height = layout.canvas_height(state.width);
-        let (ax, ay) = anchor.unwrap_or((state.width / 2., height / 2.));
+    move_view(view, anchor.is_none(), cx, |now, layout, state| {
+        let (ax, ay) = anchor.unwrap_or((state.width / 2., now.target_height / 2.));
+        let shown = now.view;
         // A fit of a large setup sits below the manual minimum: zooming out stops at the fit.
         let floor = fitted(state, layout).scale.min(shown.scale).min(0.3);
         let scale = (shown.scale * factor).clamp(floor, 2.);
@@ -943,17 +1154,16 @@ fn zoom(
 }
 
 /// Centres a rectangle of the scene, at a scale it can be read at when `readable`.
-fn centred(rect: Rect, shown: View, layout: &Layout, state: &State, readable: bool) -> View {
+fn centred(rect: Rect, shown: &Shown, state: &State, readable: bool) -> View {
     let scale = if readable {
-        shown.scale.max(0.85)
+        shown.view.scale.max(0.85)
     } else {
-        shown.scale
+        shown.view.scale
     };
-    let height = layout.canvas_height(state.width);
     View {
         scale,
         x: state.width / 2. - (rect.x + rect.width / 2.) * scale,
-        y: height / 2. - (rect.y + rect.height / 2.) * scale,
+        y: shown.target_height / 2. - (rect.y + rect.height / 2.) * scale,
     }
 }
 
@@ -965,23 +1175,33 @@ fn go_to_first(view: &mut SettingsView, window: &mut Window, cx: &mut Context<Se
     let Some(first) = graph.search(&query).first().copied() else {
         return;
     };
-    let id = graph.nodes[first].id.clone();
-    view.map.selection = Some(id.clone());
-    view.map.roving = Some(id);
+    // One folded away is found in its stack's list in the details.
+    let drawn = Layout::new(&graph, view.map.width).nodes[first].is_some();
+    let stack = (graph.stacks.iter())
+        .find(|stack| stack.members.contains(&first))
+        .filter(|_| !drawn);
+    let node = graph.nodes[first].id.clone();
+    let id = stack.map_or_else(|| node.clone(), |stack| stack.id.clone());
+    select(view, Some(id.clone()), cx);
+    view.map.found = stack.map(|_| node);
+    view.map.roving = Some(id.clone());
     if let Some(focus) = &view.map.focus {
         window.focus(focus, cx);
     }
     move_view(view, true, cx, |shown, layout, state| {
-        Some(centred(layout.nodes[first], shown, layout, state, true))
+        Some(centred(layout.rect_of(&graph, &id)?, shown, state, true))
     });
 }
 
 pub(super) fn select(view: &mut SettingsView, id: Option<String>, cx: &mut Context<SettingsView>) {
     view.map.selection = id;
+    view.map.found = None;
+    // Another stack's list, or the same one later, opens unfiltered.
+    view.inputs.remove(environments_stack::FILTER);
     cx.notify();
 }
 
-fn toggle_selected(view: &mut SettingsView, id: &str, cx: &mut Context<SettingsView>) {
+pub(super) fn toggle_selected(view: &mut SettingsView, id: &str, cx: &mut Context<SettingsView>) {
     let next = (view.map.selection.as_deref() != Some(id)).then(|| id.to_owned());
     select(view, next, cx);
 }
@@ -1011,7 +1231,7 @@ pub(super) fn request_link(
     let Some(from) = graph.node(source) else {
         return;
     };
-    let to = target.and_then(|target| graph.node(target));
+    let to = target.and_then(|target| graph.spot(target));
     view.map.dropped = None;
     match graph.link_action(&view.map.ticked, from, to) {
         None => {}
@@ -1094,7 +1314,7 @@ fn drop_drag(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
     cx.notify();
     let graph = graph(view, cx);
     let layout = Layout::new(&graph, view.map.width);
-    let (shown, _) = shown_view(&view.map, &graph, &layout);
+    let shown = shown_view(&view.map, &graph, &layout).view;
     let (ox, oy) = view.map.origin;
     let scene = |(x, y): Point| shown.to_scene((x - ox, y - oy));
     match drag.gesture {
@@ -1116,22 +1336,18 @@ fn drop_drag(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                     && ay.min(by) < rect.y + rect.height
             };
             for (node, rect) in layout.nodes.iter().enumerate().skip(1) {
-                if inside(rect) {
+                if rect.as_ref().is_some_and(inside) {
                     view.map.ticked.insert(graph.nodes[node].id.clone());
                 }
             }
         }
         Gesture::Box => {}
         Gesture::Link(source) if drag.moved => {
-            let target = (layout.nodes.iter()).rposition(|rect| rect.contains(scene(drag.at)));
-            if let Some(target) = target {
-                let target = graph.nodes[target].id.clone();
-                let from = graph.node(&source);
-                let to = graph.node(&target);
-                let action =
-                    from.and_then(|from| graph.link_action(&view.map.ticked, from, Some(to?)));
+            if let Some(target) = layout.spot_at(scene(drag.at)) {
+                let action = (graph.node(&source))
+                    .and_then(|from| graph.link_action(&view.map.ticked, from, Some(target)));
                 if action.is_some() {
-                    request_link(view, &source, Some(&target), cx);
+                    request_link(view, &source, Some(graph.id(target)), cx);
                 }
             }
         }
@@ -1145,24 +1361,26 @@ fn on_key(view: &mut SettingsView, event: &KeyDownEvent, cx: &mut Context<Settin
         return false;
     }
     let graph = graph(view, cx);
-    let roving = (view.map.roving.as_deref())
-        .and_then(|id| graph.node(id))
-        .unwrap_or(0);
-    let id = graph.nodes[roving].id.clone();
+    let layout = Layout::new(&graph, view.map.width);
+    let id = (view.map.roving.clone())
+        .filter(|id| layout.rect_of(&graph, id).is_some())
+        .unwrap_or_else(|| CLIENT.to_owned());
     match keys.key.as_str() {
         "+" | "=" => zoom(view, 1.25, None, cx),
         "-" => zoom(view, 0.8, None, cx),
         "0" => move_view(view, true, cx, |_, _, _| None),
         "escape" if view.map.selection.is_some() => select(view, None, cx),
-        "enter" => toggle_selected(view, &id, cx),
-        "space" if roving > 0 => tick(view, &id, cx),
+        "enter" => match graph.stacks.iter().find(|stack| stack.more_id() == id) {
+            Some(stack) => select(view, Some(stack.id.clone()), cx),
+            None => toggle_selected(view, &id, cx),
+        },
+        "space" if graph.node(&id).is_some_and(|node| node > 0) => tick(view, &id, cx),
         "up" | "down" | "left" | "right" => {
-            let layout = Layout::new(&graph, view.map.width);
             let horizontal = matches!(keys.key.as_str(), "left" | "right");
             let forward = matches!(keys.key.as_str(), "right" | "down");
-            if let Some(next) = layout.next(roving, horizontal, forward) {
-                view.map.roving = Some(graph.nodes[next].id.clone());
-                reveal(view, layout.nodes[next], cx);
+            if let Some((next, rect)) = layout.next(&graph, &id, horizontal, forward) {
+                view.map.roving = Some(next);
+                reveal(view, rect, cx);
             }
         }
         _ => return false,
@@ -1174,16 +1392,20 @@ fn on_key(view: &mut SettingsView, event: &KeyDownEvent, cx: &mut Context<Settin
 fn reveal(view: &mut SettingsView, rect: Rect, cx: &mut Context<SettingsView>) {
     let graph = graph(view, cx);
     let layout = Layout::new(&graph, view.map.width);
-    let (shown, _) = shown_view(&view.map, &graph, &layout);
+    let Shown {
+        target: shown,
+        target_height,
+        ..
+    } = shown_view(&view.map, &graph, &layout);
     let left = rect.x * shown.scale + shown.x;
     let top = rect.y * shown.scale + shown.y;
     let inside = left >= 0.
         && top >= 0.
         && left + rect.width * shown.scale <= view.map.width
-        && top + rect.height * shown.scale <= layout.canvas_height(view.map.width);
+        && top + rect.height * shown.scale <= target_height;
     if !inside {
-        move_view(view, true, cx, |shown, layout, state| {
-            Some(centred(rect, shown, layout, state, false))
+        move_view(view, true, cx, |shown, _, state| {
+            Some(centred(rect, shown, state, false))
         });
     }
     cx.notify();
@@ -1202,13 +1424,23 @@ fn canvas(
     }
     let focus = (view.map.focus.get_or_insert_with(|| cx.focus_handle())).clone();
     let layout = Layout::new(graph, view.map.width);
-    let (shown, gliding) = shown_view(&view.map, graph, &layout);
+    let Shown {
+        view: shown,
+        height,
+        gliding,
+        ..
+    } = shown_view(&view.map, graph, &layout);
     if gliding {
         window.request_animation_frame();
     } else {
         view.map.glide = None;
+        view.map.toggled = None;
     }
     let state = &view.map;
+    let fading = state
+        .toggled
+        .as_ref()
+        .and_then(|(id, since)| Some((graph.stack(id)?, faded(*since))));
     let drag = state.drag.clone().filter(|drag| drag.moved);
     let local = |(x, y): Point| (x - state.origin.0, y - state.origin.1);
     let linking = match &drag {
@@ -1218,7 +1450,7 @@ fn canvas(
             ..
         }) => graph.node(source).map(|source| {
             let at = shown.to_scene(local(*at));
-            let over = (layout.nodes.iter()).rposition(|rect| rect.contains(at));
+            let over = layout.spot_at(at);
             let over = over
                 .filter(|over| (graph.link_action(&state.ticked, source, Some(*over))).is_some());
             (source, over, at)
@@ -1236,11 +1468,13 @@ fn canvas(
         lit,
         matches,
         linking: linking.map(|(source, over, _)| (source, over)),
+        fading,
         theme,
     };
     let mut strokes = scene.strokes(state.selection.as_deref());
-    if let Some((source, _, (x, y))) = linking {
-        let rect = layout.nodes[source];
+    if let Some((source, _, (x, y))) = linking
+        && let Some(rect) = layout.nodes[source]
+    {
         let start = (rect.x + rect.width, rect.y + rect.height / 2.);
         strokes.push(Stroke {
             path: Path {
@@ -1283,12 +1517,24 @@ fn canvas(
     for (index, _) in graph.links() {
         parts.extend(badge(&scene, index, view, cx));
     }
-    for node in 0..graph.nodes.len() {
-        parts.push(card(&scene, node, keyboard, view, cx));
+    let roving = keyboard
+        .then(|| {
+            (view.map.roving.as_deref())
+                .filter(|id| layout.rect_of(graph, id).is_some())
+                .unwrap_or(CLIENT)
+        })
+        .unwrap_or_default();
+    for stack in 0..graph.stacks.len() {
+        parts.extend(environments_stack::cards(&scene, stack, roving, view, cx));
+    }
+    for (node, rect) in layout.nodes.iter().enumerate() {
+        if let Some(rect) = rect {
+            parts.push(card(&scene, node, *rect, roving, view, cx));
+        }
     }
     for id in &view.map.ticked {
-        if let Some(node) = graph.node(id) {
-            parts.push(tick_mark(&scene, layout.nodes[node]));
+        if let Some(rect) = graph.node(id).and_then(|node| layout.nodes[node]) {
+            parts.push(tick_mark(&scene, rect));
         }
     }
     let state = &view.map;
@@ -1299,7 +1545,6 @@ fn canvas(
             Some(over) => action_text(
                 graph,
                 source,
-                over,
                 graph.link_action(&state.ticked, source, Some(over)),
             ),
             None => t("Drop on a machine to link").into(),
@@ -1335,7 +1580,6 @@ fn canvas(
         }
         _ => CursorStyle::OpenHand,
     };
-    let height = layout.canvas_height(state.width);
     let background = backdrop(shown, strokes, state.drag.is_some(), theme, cx);
     div()
         .id("environments-map-canvas")
@@ -1354,7 +1598,7 @@ fn canvas(
             cx.listener(|this, event: &MouseDownEvent, _, cx| {
                 let graph = self::graph(this, cx);
                 let layout = Layout::new(&graph, this.map.width);
-                let (shown, _) = shown_view(&this.map, &graph, &layout);
+                let shown = shown_view(&this.map, &graph, &layout).view;
                 let gesture = if event.modifiers.shift {
                     Gesture::Box
                 } else {
@@ -1370,7 +1614,7 @@ fn canvas(
             }
             let graph = self::graph(this, cx);
             let layout = Layout::new(&graph, this.map.width);
-            let (shown, _) = shown_view(&this.map, &graph, &layout);
+            let shown = shown_view(&this.map, &graph, &layout).view;
             let (ox, oy) = this.map.origin;
             let at = shown.to_scene((
                 f32::from(event.position.x) - ox,
@@ -1383,10 +1627,11 @@ fn canvas(
                 lit: None,
                 matches: None,
                 linking: None,
+                fading: None,
                 theme: &crate::ui::theme(cx).clone(),
             };
-            let under = match scene.node_at(at) {
-                Some(node) => Some(graph.nodes[node].id.clone()),
+            let under = match layout.spot_at(at) {
+                Some(spot) => Some(graph.id(spot).to_owned()),
                 None => scene.link_at(at).map(|edge| graph.edges[edge].id.clone()),
             };
             hover(this, under, cx);
@@ -1629,7 +1874,8 @@ fn badge(
 fn card(
     scene: &Scene<'_>,
     node: usize,
-    keyboard: bool,
+    rect: Rect,
+    roving: &str,
     view: &SettingsView,
     cx: &Context<SettingsView>,
 ) -> AnyElement {
@@ -1637,13 +1883,16 @@ fn card(
     let item = &scene.graph.nodes[node];
     let id = item.id.clone();
     let selected = view.map.selection.as_ref() == Some(&id);
-    let over = scene.linking.is_some_and(|(_, over)| over == Some(node));
-    let roving = view.map.roving.as_ref().map_or(node == 0, |at| *at == id);
+    let over = scene
+        .linking
+        .is_some_and(|(_, over)| over == Some(Spot::Node(node)));
+    // Inside an open stack: a name and a state; the details have the rest.
+    let compact = rect.height < 32.;
     let dimmed = scene.node_dimmed(node, &view.map.ticked);
     let ring = if selected || over {
         Some(theme.primary)
     } else {
-        (keyboard && roving).then_some(theme.ring)
+        (roving == id).then_some(theme.ring)
     };
     let hovered = theme.foreground.opacity(0.5);
     let frame = div()
@@ -1689,7 +1938,7 @@ fn card(
             .child(text)
     };
     let mut handle = None;
-    let radius = scene.n(8.);
+    let radius = scene.n(if compact { 6. } else { 8. });
     let (frame, radius) = match &item.kind {
         NodeKind::Client => (
             frame
@@ -1702,7 +1951,7 @@ fn card(
             scene.n(22.),
         ),
         NodeKind::Target { .. } => (
-            target_card(scene, node, frame.rounded(radius), name),
+            target_card(scene, node, compact, frame.rounded(radius), name),
             radius,
         ),
         NodeKind::Machine { outgoing, .. } => {
@@ -1710,9 +1959,26 @@ fn card(
                 return div().into_any_element();
             };
             let phase = phase(machine);
+            if compact {
+                let dot = div()
+                    .flex_none()
+                    .size(scene.n(8.))
+                    .rounded_full()
+                    .bg(status_color(phase, theme));
+                let chip = frame
+                    .gap(scene.n(6.))
+                    .px(scene.n(8.))
+                    .rounded(radius)
+                    .border_dashed()
+                    .border_color(theme.foreground.opacity(0.25))
+                    .text_color(theme.foreground.opacity(0.9))
+                    .child(dot)
+                    .child(chip_name(scene, &item.label));
+                return placed(scene, node, rect, chip, dimmed, ring, radius).into_any_element();
+            }
             let quiet = matches!(phase, Phase::Off | Phase::Unsupported);
             let failed = phase == Phase::Connected && matches!(outgoing, Outgoing::Failed(_));
-            handle = is_ready(scene.graph, node).then(|| link_handle(scene, node, cx));
+            handle = is_ready(scene.graph, node).then(|| link_handle(scene, node, rect, cx));
             let glyph = div()
                 .relative()
                 .flex()
@@ -1777,25 +2043,52 @@ fn card(
             )
         }
     };
-    scene
-        .place(scene.layout.nodes[node])
-        .when(dimmed, |card| card.opacity(0.4))
-        .child(frame)
-        .children(ring.map(|ring| {
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(radius)
-                .border_2()
-                .border_color(ring)
-        }))
+    placed(scene, node, rect, frame, dimmed, ring, radius)
         .children(handle)
         .into_any_element()
+}
+
+/// A card where the layout puts it, faded and ringed as its state asks.
+fn placed(
+    scene: &Scene<'_>,
+    node: usize,
+    rect: Rect,
+    frame: Stateful<Div>,
+    dimmed: bool,
+    ring: Option<Hsla>,
+    radius: Pixels,
+) -> Div {
+    let shown = scene.appeared(node) * if dimmed { 0.4 } else { 1. };
+    scene
+        .place(rect)
+        .when(shown < 1., |card| card.opacity(shown))
+        .child(frame)
+        .children(ring.map(|ring| focus_frame(ring, radius)))
+}
+
+pub(super) fn focus_frame(ring: Hsla, radius: Pixels) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(radius)
+        .border_2()
+        .border_color(ring)
+}
+
+/// A machine's name on a card one line high.
+fn chip_name(scene: &Scene<'_>, label: &str) -> Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .text_size(scene.n(11.))
+        .line_height(scene.n(11.))
+        .child(label.to_owned())
 }
 
 fn target_card(
     scene: &Scene<'_>,
     node: usize,
+    compact: bool,
     frame: Stateful<Div>,
     name: impl Fn(FontWeight) -> Div,
 ) -> Stateful<Div> {
@@ -1846,8 +2139,8 @@ fn target_card(
         ),
     };
     let ink = theme.foreground.opacity(0.7);
-    frame
-        .px(scene.n(10.))
+    let frame = frame
+        .px(scene.n(if compact { 8. } else { 10. }))
         .when(dashed, Styled::border_dashed)
         .border_color(border)
         .text_color(theme.foreground.opacity(0.9))
@@ -1858,7 +2151,11 @@ fn target_card(
                 .justify_center()
                 .w(scene.n(12.))
                 .child(health_glyph(health, scene.view.scale, theme)),
-        )
+        );
+    if compact {
+        return frame.child(chip_name(scene, &scene.graph.nodes[node].label));
+    }
+    frame
         .child(
             div()
                 .flex_1()
@@ -1877,11 +2174,15 @@ fn target_card(
 }
 
 /// The plus on a machine's right edge: pressed or dragged onto another machine, it links them.
-fn link_handle(scene: &Scene<'_>, node: usize, cx: &Context<SettingsView>) -> AnyElement {
+fn link_handle(
+    scene: &Scene<'_>,
+    node: usize,
+    rect: Rect,
+    cx: &Context<SettingsView>,
+) -> AnyElement {
     let theme = scene.theme;
     let item = &scene.graph.nodes[node];
     let source = item.id.clone();
-    let rect = scene.layout.nodes[node];
     div()
         .id(SharedString::from(format!("link-{source}")))
         .absolute()
