@@ -557,18 +557,20 @@ fn agent_options(start: &RunStartContext, models: &[Value], sdk: &[Value], api_k
         .copied()
         .filter(|source| *source != "project" || loads_project_config(&start.runtime_mode))
         .collect();
+    let mut local = json!({"cwd": start.cwd});
+    if !start.workspace.folders.is_empty() {
+        local["dirs"] = json!(start.workspace.extra_roots);
+    }
+    local["autoReview"] = json!(auto_review);
+    local["settingSources"] = json!(sources);
+    local["sandboxOptions"] = json!({"enabled": sandbox});
+    local["enableAgentRetries"] = json!(true);
     json!({
         "model": sdk_model_selection(&start.run["modelSelection"], models, sdk),
         "name": format!("T3 Code {}", start.thread_id),
         "mode": agent_mode(start),
         "apiKey": api_key,
-        "local": {
-            "cwd": start.cwd,
-            "autoReview": auto_review,
-            "settingSources": sources,
-            "sandboxOptions": {"enabled": sandbox},
-            "enableAgentRetries": true,
-        },
+        "local": local,
     })
 }
 
@@ -818,6 +820,7 @@ fn resolve_user_message(
             agent_feedback: &feedback,
             model: Some(start.model()),
             pull_request_linking: true,
+            workspace: &start.workspace_instructions(),
             ..Default::default()
         });
     // Resend only on a new/compacted/rewound conversation or when the instructions change.

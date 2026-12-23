@@ -1220,7 +1220,7 @@ async fn execute_rollback(
             .unwrap_or_default()
             .to_owned(),
     );
-    let (session_payload, model, runtime_mode, subagent, project_id) = orchestrator
+    let (session_payload, model, runtime_mode, subagent, project_id, worktree) = orchestrator
         .engine
         .read(move |connection| {
             let session = super::sink::read_payload(
@@ -1253,16 +1253,27 @@ async fn execute_rollback(
                 .and_then(|thread| str_field(thread, "runtimeMode"))
                 .unwrap_or_default()
                 .to_owned();
-            Ok((session, model, runtime_mode, subagent, project_id))
+            let worktree = thread
+                .as_ref()
+                .and_then(|thread| str_field(thread, "worktreePath"))
+                .map(str::to_owned);
+            Ok((session, model, runtime_mode, subagent, project_id, worktree))
         })
         .await
         .map_err(|error| generic(error.to_string()))?;
+    let workspace = crate::workspace::thread_folders::for_thread(
+        &orchestrator.engine,
+        &project_id,
+        worktree.as_deref(),
+    )
+    .await;
     let (opened, snapshot) = orchestrator
         .providers
         .rollback_thread(crate::provider::RollbackTarget {
             thread_id,
             project_id: &project_id,
             cwd: &prepared.cwd,
+            workspace,
             model: &model,
             runtime_mode: &runtime_mode,
             provider_thread: &prepared.provider_thread,

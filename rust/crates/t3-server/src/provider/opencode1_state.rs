@@ -61,7 +61,11 @@ const RESTRICTED: [&str; 7] = [
 
 /// `openCodePermissionRules`. OpenCode has no OS sandbox, so the rules carry the whole policy; the
 /// last matching rule wins.
-pub(super) fn permission_rules(runtime_mode: &str, disabled_skills: &[String]) -> Vec<Value> {
+pub(super) fn permission_rules(
+    runtime_mode: &str,
+    extra_roots: &[String],
+    disabled_skills: &[String],
+) -> Vec<Value> {
     let mut rules = if runtime_mode == "full-access" {
         // Task children copy only external_directory and deny rules before their first tool call.
         vec![
@@ -94,6 +98,11 @@ pub(super) fn permission_rules(runtime_mode: &str, disabled_skills: &[String]) -
         if runtime_mode == "auto-accept-edits" {
             rules.push(rule("edit", "*", "allow"));
         }
+        // The thread's other folders count as workspace; `edit` still decides whether writes ask.
+        rules.extend(
+            super::opencode::granted_folders(extra_roots)
+                .map(|folder| rule("external_directory", &folder, "allow")),
+        );
         rules
     };
     rules.extend(
@@ -3088,14 +3097,14 @@ mod tests {
 
     #[test]
     fn a_child_keeps_only_its_own_denies() {
-        let parent = permission_rules("approval-required", &[]);
+        let parent = permission_rules("approval-required", &[], &[]);
         let own = rule("edit", "secret/*", "deny");
         let widened = rule("bash", "*", "allow");
         let first = child_rules(&parent, &[own.clone(), widened, parent[0].clone()], &[]);
         assert_eq!(first.len(), parent.len() + 2);
         assert_eq!(first.last(), Some(&own));
         // Rewriting it for another policy drops the parent rules written before.
-        let open = permission_rules("full-access", &[]);
+        let open = permission_rules("full-access", &[], &[]);
         assert_eq!(
             child_rules(&open, &first, &parent),
             [&open[..], &[child_rules_marker(), own]].concat()

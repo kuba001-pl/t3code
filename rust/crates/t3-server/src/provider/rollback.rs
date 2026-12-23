@@ -11,12 +11,14 @@ use super::{
 use crate::orchestration::sink::Event;
 use crate::orchestration::str_field;
 use crate::time::now_iso;
+use crate::workspace::thread_folders::ThreadWorkspace;
 
 /// What the rewind needs from the thread.
 pub struct RollbackTarget<'a> {
     pub thread_id: &'a str,
     pub project_id: &'a str,
     pub cwd: &'a str,
+    pub workspace: ThreadWorkspace,
     pub model: &'a str,
     pub runtime_mode: &'a str,
     pub provider_thread: &'a Value,
@@ -47,6 +49,7 @@ impl RollbackTarget<'_> {
             provider_thread: self.provider_thread.clone(),
             session_payload: self.session_payload.clone(),
             cwd: self.cwd.to_owned(),
+            workspace: self.workspace.clone(),
             text: String::new(),
             raw_text: String::new(),
             context_records: Vec::new(),
@@ -316,9 +319,11 @@ impl Providers {
                 str_field(provider_thread, "id").unwrap_or_default()
             )));
         }
-        let fresh = session
-            .flavor
-            .session_params(json!({"cwd": target.cwd}), session.mcp_servers.clone());
+        let fresh = session.flavor.session_params(
+            json!({"cwd": target.cwd}),
+            session.mcp_servers.clone(),
+            &session.extra_directories,
+        );
         let result = match session.client.request("session/new", fresh.clone()).await {
             Ok(result) => result,
             Err(_) => session.client.request("session/new", fresh).await?,

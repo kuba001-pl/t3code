@@ -610,7 +610,10 @@ impl Starting {
         self.reload_when_stale(&codex_config).await?;
         let start = &self.start;
         let model = start.model();
-        let (approval, reviewer, sandbox) = turn_permissions(&start.runtime_mode);
+        let (approval, reviewer, mut sandbox) = turn_permissions(&start.runtime_mode);
+        if sandbox["type"] == "workspaceWrite" && !start.workspace.extra_roots.is_empty() {
+            sandbox["writableRoots"] = json!(start.workspace.extra_roots);
+        }
         let mut settings = json!({"model": model});
         let mut params = json!({
             "approvalPolicy": approval,
@@ -631,6 +634,14 @@ impl Starting {
             self.effort.as_deref(),
         )
         .unwrap_or_default();
+        // Its own entry, so the folder list reaches the model without T3 Code's MCP tools too.
+        let folders = start.workspace_instructions();
+        if !folders.is_empty() {
+            context.insert(
+                "t3_code_workspace".into(),
+                json!({"kind": "application", "value": folders}),
+            );
+        }
         let notes = super::app_context::of_thread(&self.providers, &start.thread_id).await;
         context.extend(super::app_context::untrusted(&notes, &Value::Null));
         if context.is_empty() {
@@ -1139,7 +1150,9 @@ fn load_key(start: &RunStartContext) -> String {
         selection,
         start.runtime_mode,
         start.interaction_mode,
-        start.cwd
+        start.cwd,
+        start.workspace_instructions(),
+        start.workspace.extra_roots
     ])
     .to_string()
 }
@@ -1257,6 +1270,7 @@ fn additional_context(
             model_name: None,
             reasoning_effort: effort,
             pull_request_linking: true,
+            workspace: "",
         })}),
     );
     let tools: Vec<String> = [

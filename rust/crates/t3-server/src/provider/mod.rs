@@ -174,6 +174,7 @@ use crate::orchestration::worker::{Release, released_request_events};
 use crate::orchestration::{ids, or_null, parse_payload, str_field};
 use crate::server_config::read_settings;
 use crate::time::now_iso;
+use crate::workspace::thread_folders::{self, ThreadWorkspace};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
@@ -326,6 +327,8 @@ struct Session {
     configured: tokio::sync::Mutex<Option<Configured>>,
     /// T3's and the user's MCP servers, for a session that replaces this one.
     mcp_servers: Value,
+    /// The thread's other folders the agent was given (`extraRoots`), when it takes any.
+    extra_directories: Vec<String>,
     active: Mutex<Option<Arc<ActiveTurn>>>,
     /// The thread's record while no turn runs, for updates the agent sends then. Held while a
     /// turn settles or opens, so those updates wait for its records.
@@ -738,6 +741,8 @@ pub(crate) struct RunStartContext {
     pub provider_thread: Value,
     pub session_payload: Option<Value>,
     pub cwd: String,
+    /// The thread's tracked folders (`runtimePolicy.workspace`).
+    pub workspace: ThreadWorkspace,
     /// What the provider reads: the message with its context projected, its sender noted and
     /// any output instructions.
     pub text: String,
@@ -781,6 +786,11 @@ impl RunStartContext {
         }
     }
 
+    /// The folder list a multi-folder thread's agent is told.
+    pub fn workspace_instructions(&self) -> String {
+        instructions::workspace_instructions(&self.cwd, &self.workspace.folders)
+    }
+
     /// `prepareMcpSession` for this run's thread: its credential, reused or issued now (`true`).
     pub async fn prepare_mcp(
         &self,
@@ -822,7 +832,11 @@ impl RunStartContext {
     }
 }
 
-fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartContext, ProviderError> {
+/// The run's start, and the thread's worktree.
+fn load_run_start(
+    connection: &Connection,
+    run_id: &str,
+) -> Result<(RunStartContext, Option<String>), ProviderError> {
     let need = |table: &str, column: &str, id: &str| -> Result<Value, ProviderError> {
         read_payload(connection, table, column, id)?
             .ok_or_else(|| failed(format!("{table} {id} was not found")))
@@ -864,7 +878,8 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         str_field(&thread, "projectId").unwrap_or_default(),
     )
     .map_err(|refusal| failed(refusal.0))?;
-    let cwd = str_field(&thread, "worktreePath").map_or(root_dir, str::to_owned);
+    let worktree = str_field(&thread, "worktreePath").map(str::to_owned);
+    let cwd = worktree.clone().unwrap_or(root_dir);
     let message = connection
         .query_row(
             "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id = ?1",
@@ -916,7 +931,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
     let provider_turn_ordinal =
         next_provider_turn_ordinal(connection, &thread_id, provider_thread_id, attempt_id)?;
     let native_fork = native_fork::NativeFork::load(connection, &thread_id, &run)?;
-    Ok(RunStartContext {
+    let start = RunStartContext {
         thread_id,
         thread_title: str_field(&thread, "title").unwrap_or_default().to_owned(),
         title_pinned: thread["titleRenamed"] == true
@@ -936,6 +951,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         provider_thread,
         session_payload,
         cwd,
+        workspace: ThreadWorkspace::default(),
         text,
         raw_text,
         context_records,
@@ -954,7 +970,8 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         provider_continuation: message["createdBy"] == "agent"
             && message["creationSource"] == "provider",
         recover: false,
-    })
+    };
+    Ok((start, worktree))
 }
 
 /// `nextProviderTurnOrdinal`: past the last stored turn, and past every attempt since that started
@@ -1319,10 +1336,12 @@ impl Providers {
         will_retry: bool,
     ) -> Result<(), ProviderError> {
         let run_id_owned = run_id.to_owned();
-        let mut start = self
+        let (mut start, worktree) = self
             .engine
             .read(move |connection| Ok(load_run_start(connection, &run_id_owned)))
             .await??;
+        start.workspace =
+            thread_folders::for_thread(&self.engine, &start.project_id, worktree.as_deref()).await;
         start.will_retry = will_retry;
         start.streaming = streaming::Mode::from_settings(
             &read_settings(&self.engine.config.settings_path()),
@@ -1845,6 +1864,7 @@ impl Providers {
             model_selection: started.run["modelSelection"].clone(),
             runtime_mode: start.runtime_mode.clone(),
             cwd: start.cwd.clone(),
+            extra_roots: start.workspace.extra_roots.clone(),
             flavor: session.flavor.kind,
         };
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
@@ -1936,6 +1956,7 @@ impl Providers {
         let mut params = session.flavor.session_params(
             json!({"sessionId": source, "cwd": start.cwd}),
             session.mcp_servers.clone(),
+            &session.extra_directories,
         );
         if let Some(meta) = meta {
             params["_meta"] = meta;
@@ -2177,7 +2198,13 @@ impl Providers {
             .and_then(|feedback| feedback.get("mode"))
             .and_then(Value::as_str)
             .unwrap_or("off");
-        let notes = acp_flavor::runtime_notes(&session.flavor, model, mcp.is_some(), feedback);
+        let notes = acp_flavor::runtime_notes(
+            &session.flavor,
+            model,
+            mcp.is_some(),
+            feedback,
+            &start.workspace_instructions(),
+        );
         let compactions = session.compactions.load(Ordering::SeqCst);
         let (previous_state, previous_notes) = lock(&session.delivered).clone();
         let slash = user_text.trim_start().starts_with('/');
@@ -2258,6 +2285,15 @@ impl Providers {
         let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
             .as_str()
             .map(str::to_owned);
+        let extra_directories = |initialize: &Value| {
+            if initialize["agentCapabilities"]["sessionCapabilities"]["additionalDirectories"]
+                .is_null()
+            {
+                Vec::new()
+            } else {
+                start.workspace.extra_roots.clone()
+            }
+        };
         let reopen_method = |initialize: &Value| {
             let can_load = initialize["agentCapabilities"]["loadSession"] == true;
             if !can_load
@@ -2274,6 +2310,7 @@ impl Providers {
                 let params = flavor.session_params(
                     json!({"sessionId": native_id, "cwd": start.cwd}),
                     servers.clone(),
+                    &extra_directories(&initialize),
                 );
                 Some(
                     signed_in_request(&client, &flavor, &initialize, method, params)
@@ -2304,7 +2341,11 @@ impl Providers {
                     }
                     _ => None,
                 };
-                let params = flavor.session_params(json!({"cwd": start.cwd}), servers.clone());
+                let params = flavor.session_params(
+                    json!({"cwd": start.cwd}),
+                    servers.clone(),
+                    &extra_directories(&initialize),
+                );
                 let answer =
                     signed_in_request(&client, &flavor, &initialize, "session/new", params).await;
                 let result = opened(&client, answer).await?;
@@ -2326,6 +2367,7 @@ impl Providers {
                                 flavor.session_params(
                                     json!({"sessionId": old, "cwd": start.cwd}),
                                     servers.clone(),
+                                    &extra_directories(&initialize),
                                 ),
                             )
                             .await?;
@@ -2443,6 +2485,7 @@ impl Providers {
             thread_id: start.thread_id.clone(),
             configured: tokio::sync::Mutex::new(Some(Configured::of(start))),
             mcp_servers: servers,
+            extra_directories: extra_directories(&initialize),
             active: Mutex::new(None),
             idle_thread: tokio::sync::Mutex::new(None),
             payload: Mutex::new(payload.clone()),

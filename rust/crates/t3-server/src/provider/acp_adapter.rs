@@ -41,6 +41,8 @@ pub struct TurnContext {
     pub native_thread_id: String,
     pub runtime_mode: String,
     pub cwd: String,
+    /// The thread's other folders (`workspace.extraRoots`).
+    pub extra_roots: Vec<String>,
     pub flavor: FlavorKind,
     /// The thread as the turn found it, which its subagents' threads start from.
     pub app_thread: Value,
@@ -934,7 +936,7 @@ impl AcpTurn {
         if acp_permission::disposition(
             self.ctx.flavor,
             &self.ctx.runtime_mode,
-            &self.ctx.cwd,
+            (&self.ctx.cwd, &self.ctx.extra_roots),
             kind,
             &paths,
             &options,

@@ -7,7 +7,7 @@ use super::{paths, projects, task_folders};
 use crate::orchestration::engine::Engine;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ThreadFolder {
+pub struct ThreadFolder {
     pub name: String,
     pub path: String,
     pub is_git_repository: bool,
@@ -16,7 +16,7 @@ pub(crate) struct ThreadFolder {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ThreadWorkspace {
+pub struct ThreadWorkspace {
     pub folders: Vec<ThreadFolder>,
     /// Those outside the thread's own folder, which an agent needs granted to reach. Both
     /// spellings: agents are told the stored path, sandboxes check the real one.

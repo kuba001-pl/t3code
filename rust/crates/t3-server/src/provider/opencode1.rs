@@ -110,6 +110,8 @@ pub struct Session {
     /// Message ids whose arrival admits a `/command`.
     receipts: Mutex<HashMap<String, Signal>>,
     loaded_key: Mutex<Option<String>>,
+    /// The folder list and grants of the turn the session last ran (`runtimePolicy.workspace`).
+    workspace: Mutex<(String, Vec<String>)>,
     own_thread_id: Mutex<Option<String>>,
     lease: Mutex<Option<super::mcp::McpLease>>,
     turns: AtomicU64,
@@ -414,6 +416,7 @@ impl Session {
             commands: Mutex::default(),
             receipts: Mutex::default(),
             loaded_key: Mutex::default(),
+            workspace: Mutex::default(),
             own_thread_id: Mutex::default(),
             lease: Mutex::default(),
             turns: AtomicU64::new(0),
@@ -681,7 +684,7 @@ impl Session {
             self.publish().await;
             let path = session_path(&attach.session_id, "");
             let native = self.client.get(&path).await?;
-            let parent = permission_rules(&attach.runtime_mode, &self.disabled_skills());
+            let parent = self.permission_rules(&attach.runtime_mode);
             let rules = lock(&self.state).child_permission(&attach, part, &native, &parent);
             self.write_rules(&attach.session_id, &rules).await?;
             lock(&self.state).attach_child(attach, part, rules, parent);
@@ -698,6 +701,11 @@ impl Session {
             .unwrap_or_default()
     }
 
+    fn permission_rules(&self, runtime_mode: &str) -> Vec<Value> {
+        let extra_roots = lock(&self.workspace).1.clone();
+        permission_rules(runtime_mode, &extra_roots, &self.disabled_skills())
+    }
+
     async fn write_rules(&self, session_id: &str, rules: &[Value]) -> Result<(), CallError> {
         let path = session_path(session_id, "");
         let body = json!({"permission": rules});
@@ -709,7 +717,7 @@ impl Session {
 
     /// `applyPermissionRules`.
     async fn apply_rules(&self, session_id: &str, runtime_mode: &str) -> Result<(), CallError> {
-        let rules = permission_rules(runtime_mode, &self.disabled_skills());
+        let rules = self.permission_rules(runtime_mode);
         let changes = lock(&self.state).rule_changes(session_id, &rules);
         for (target, wanted) in changes {
             let same = lock(&self.state)
@@ -1185,6 +1193,7 @@ impl Session {
             agent_feedback: &feedback,
             model: Some(slug),
             pull_request_linking: true,
+            workspace: &lock(&self.workspace).0.clone(),
             ..Default::default()
         });
         let system = match &self.system_prompt {
@@ -1573,9 +1582,13 @@ impl Session {
     /// `ensureThread` / `resumeThread`: the thread's OpenCode session, created or reloaded.
     async fn load_thread(&self, start: &RunStartContext) -> Result<String, String> {
         let describe = |error: CallError| error.to_string();
+        *lock(&self.workspace) = (
+            start.workspace_instructions(),
+            start.workspace.extra_roots.clone(),
+        );
         let native_id = start.provider_thread["nativeThreadRef"]["nativeId"].as_str();
         let Some(session_id) = native_id else {
-            let rules = permission_rules(&start.runtime_mode, &self.disabled_skills());
+            let rules = self.permission_rules(&start.runtime_mode);
             let mut native = self
                 .client
                 .post("/session", &json!({"permission": rules}))
@@ -2269,7 +2282,7 @@ impl Session {
                 .await?;
             kept = fork["id"].as_str().unwrap_or_default().to_owned();
             // The fork replaces the session, so it needs the policy's rules too.
-            let rules = permission_rules(target.runtime_mode, &self.disabled_skills());
+            let rules = self.permission_rules(target.runtime_mode);
             self.write_rules(&kept, &rules).await.map_err(describe)?;
             snapshot["nativeThreadRef"] = native_ref(&kept, "strong");
             lock(&self.state).register(&fork, snapshot.clone());

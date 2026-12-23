@@ -290,8 +290,16 @@ impl Flavor {
     }
 
     /// `sessionSetupFields` + `mcpServers` for `session/new`, `session/load` and `session/resume`.
-    pub fn session_params(&self, mut params: Value, mcp_servers: Value) -> Value {
+    pub fn session_params(
+        &self,
+        mut params: Value,
+        mcp_servers: Value,
+        extra_directories: &[String],
+    ) -> Value {
         params["mcpServers"] = mcp_servers;
+        if !extra_directories.is_empty() {
+            params["additionalDirectories"] = json!(extra_directories);
+        }
         if let Some(meta) = &self.session_meta {
             params["_meta"] = meta.clone();
         }
@@ -1411,6 +1419,7 @@ pub fn runtime_notes(
     model: &str,
     has_t3_mcp: bool,
     agent_feedback: &str,
+    workspace: &str,
 ) -> String {
     instructions::runtime_instructions(&instructions::RuntimeInstructions {
         harness: &flavor.harness,
@@ -1419,6 +1428,7 @@ pub fn runtime_notes(
         model_name: None,
         reasoning_effort: None,
         pull_request_linking: true,
+        workspace,
     })
 }
 

@@ -29,6 +29,7 @@ use crate::host::local_servers::has_agent_server_for_threads;
 use crate::mcp::sessions::McpProviderSessionConfig;
 use crate::orchestration::{ids, str_field};
 use crate::server_config::read_settings;
+use crate::workspace::thread_folders::ThreadWorkspace;
 
 /// `ClaudeProviderCapabilitiesV2`, reduced to what this port implements: no fork, rollback,
 /// steering, background work or subagent handling yet.
@@ -227,11 +228,18 @@ fn browser_instructions() -> String {
 
 /// The `systemPrompt` append (`makeClaudeQueryOptions`): the runtime notes, and with T3's MCP
 /// server the orchestration, background-wait, send-to-user, browser and device guidance.
-fn append_system_prompt(t3_mcp: bool, browser: bool, device: bool, agent_feedback: &str) -> String {
+fn append_system_prompt(
+    t3_mcp: bool,
+    browser: bool,
+    device: bool,
+    agent_feedback: &str,
+    workspace: &str,
+) -> String {
     let mut text = instructions::runtime_instructions(&instructions::RuntimeInstructions {
         harness: "Claude Code",
         agent_feedback: if t3_mcp { agent_feedback } else { "off" },
         pull_request_linking: true,
+        workspace,
         ..Default::default()
     });
     if t3_mcp {
@@ -374,6 +382,14 @@ impl ClaudeSession {
         if self.requested_mode != mode || self.cwd != start.cwd {
             return false;
         }
+        // A changed folder list alone must not end background work, including a finished task
+        // whose notification has not arrived yet; a later process picks the folders up.
+        if self.workspace != start.workspace
+            && !self.runs_background_work()
+            && lock(&self.subagents).roster.owed().is_empty()
+        {
+            return false;
+        }
         self.switches_to(scope, &start.run["modelSelection"]).await
     }
 
@@ -482,8 +498,9 @@ fn session_args(
         args.push("--allow-dangerously-skip-permissions".into());
     }
     args.push("--include-partial-messages".into());
-    for directory in [start.cwd.as_str(), attachments]
-        .into_iter()
+    for directory in std::iter::once(start.cwd.as_str())
+        .chain(start.workspace.extra_roots.iter().map(String::as_str))
+        .chain([attachments])
         .chain(launch.directories())
     {
         args.push(format!("--add-dir={directory}"));
@@ -625,6 +642,8 @@ pub struct ClaudeSession {
     waits: Mutex<Vec<WaitRequest>>,
     wait_ready: tokio::sync::Notify,
     pub(super) cwd: String,
+    /// The folder list it was told and granted at launch.
+    workspace: ThreadWorkspace,
     /// Where the CLI's commands write their output, and the ones being read (`taskOutputTails`).
     output_root: PathBuf,
     tails: Mutex<super::claude_output_tail::Tails>,
@@ -1499,7 +1518,7 @@ async fn open_session(
     let mut initialize = json!({
         "subtype": "initialize",
         "hooks": hooks,
-        "appendSystemPrompt": std::iter::once(append_system_prompt(t3_mcp, browser, device, feedback))
+        "appendSystemPrompt": std::iter::once(append_system_prompt(t3_mcp, browser, device, feedback, &start.workspace_instructions()))
             .chain(plan.system_prompt)
             .collect::<Vec<_>>()
             .join("\n\n"),
@@ -1630,6 +1649,7 @@ async fn open_session(
         waits: Mutex::new(Vec::new()),
         wait_ready: tokio::sync::Notify::new(),
         cwd: start.cwd.clone(),
+        workspace: start.workspace.clone(),
         output_root: super::claude_output_tail::output_root(&base.env, &start.cwd),
         tails: Mutex::default(),
         requested_mode: plan.mode,
