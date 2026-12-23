@@ -154,7 +154,9 @@ impl Question {
                     input,
                     cx,
                     move |_, result, cx| {
-                        let _ = view.update(cx, |view, cx| view.saved(result.err(), cx));
+                        cx.defer(move |cx| {
+                            let _ = view.update(cx, |view, cx| view.saved(result.err(), cx));
+                        });
                     },
                 );
             });

@@ -820,47 +820,49 @@ fn generator_wizard(
                     json!({ "id": id, "config": config }),
                     cx,
                     move |_, result, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.scratch.remove("dialog-checking");
-                            if wizard::kind(this).as_deref() != Some("text-generator") {
-                                return;
-                            }
-                            match result {
-                                Err(error) => {
-                                    put(this, "dialog-error", error);
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.scratch.remove("dialog-checking");
+                                if wizard::kind(this).as_deref() != Some("text-generator") {
+                                    return;
                                 }
-                                Ok(value) => {
-                                    let latest = &this.session.read(cx).server_settings;
-                                    if saved.is_some()
-                                        && latest["textGenerators"].get(&id).is_none()
-                                    {
-                                        cx.notify();
-                                        return;
+                                match result {
+                                    Err(error) => {
+                                        put(this, "dialog-error", error);
                                     }
-                                    let accepts_updates =
-                                        this.capability("textGeneratorUpdates", cx);
-                                    let entry = if saved.is_some() && accepts_updates {
-                                        json!({ "update": config })
-                                    } else {
-                                        config
-                                    };
-                                    this.update_server(
-                                        json!({ "textGenerators": { id.clone(): entry } }),
-                                        cx,
-                                    );
-                                    this.data.retain(|key, _| {
-                                        !key.starts_with(&format!("text-generator-models:{id}"))
-                                    });
-                                    put(this, "dialog-saved-id", id);
-                                    put(
-                                        this,
-                                        "dialog-count",
-                                        value["models"].as_array().map_or(0, Vec::len) as u64,
-                                    );
-                                    put(this, "dialog-step", 1u64);
+                                    Ok(value) => {
+                                        let latest = &this.session.read(cx).server_settings;
+                                        if saved.is_some()
+                                            && latest["textGenerators"].get(&id).is_none()
+                                        {
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let accepts_updates =
+                                            this.capability("textGeneratorUpdates", cx);
+                                        let entry = if saved.is_some() && accepts_updates {
+                                            json!({ "update": config })
+                                        } else {
+                                            config
+                                        };
+                                        this.update_server(
+                                            json!({ "textGenerators": { id.clone(): entry } }),
+                                            cx,
+                                        );
+                                        this.data.retain(|key, _| {
+                                            !key.starts_with(&format!("text-generator-models:{id}"))
+                                        });
+                                        put(this, "dialog-saved-id", id);
+                                        put(
+                                            this,
+                                            "dialog-count",
+                                            value["models"].as_array().map_or(0, Vec::len) as u64,
+                                        );
+                                        put(this, "dialog-step", 1u64);
+                                    }
                                 }
-                            }
-                            cx.notify();
+                                cx.notify();
+                            });
                         });
                     },
                 );

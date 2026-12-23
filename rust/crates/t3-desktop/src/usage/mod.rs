@@ -612,8 +612,10 @@ impl UsageView {
                 input,
                 cx,
                 move |_, result, cx| {
-                    let _ = view.update(cx, |view, cx| {
-                        view.answered(days, (key, turn), step, result, cx);
+                    cx.defer(move |cx| {
+                        let _ = view.update(cx, |view, cx| {
+                            view.answered(days, (key, turn), step, result, cx);
+                        });
                     });
                 },
             );
@@ -697,8 +699,10 @@ impl UsageView {
                     json!({}),
                     cx,
                     move |_, _, cx| {
-                        let _ = view.update(cx, |view, cx| {
-                            view.ask(key, Some(Step::Scan { fresh: true }), cx);
+                        cx.defer(move |cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                view.ask(key, Some(Step::Scan { fresh: true }), cx);
+                            });
                         });
                     },
                 );

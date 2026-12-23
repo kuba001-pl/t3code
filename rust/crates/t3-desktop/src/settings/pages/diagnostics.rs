@@ -1130,24 +1130,26 @@ fn resource_telemetry(
                     json!({}),
                     cx,
                     move |_, result, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.scratch.remove("diag-retrying");
-                            match result {
-                                Ok(_) => {
-                                    this.data.remove("telemetry");
-                                    this.data.remove("telemetry-history");
-                                    load(this, cx);
+                        cx.defer(move |cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.scratch.remove("diag-retrying");
+                                match result {
+                                    Ok(_) => {
+                                        this.data.remove("telemetry");
+                                        this.data.remove("telemetry-history");
+                                        load(this, cx);
+                                    }
+                                    Err(error) => crate::toast::show(
+                                        crate::toast::Toast::new(
+                                            crate::toast::Kind::Error,
+                                            "Could not restart resource monitor",
+                                        )
+                                        .description(error),
+                                        cx,
+                                    ),
                                 }
-                                Err(error) => crate::toast::show(
-                                    crate::toast::Toast::new(
-                                        crate::toast::Kind::Error,
-                                        "Could not restart resource monitor",
-                                    )
-                                    .description(error),
-                                    cx,
-                                ),
-                            }
-                            cx.notify();
+                                cx.notify();
+                            });
                         });
                     },
                 );

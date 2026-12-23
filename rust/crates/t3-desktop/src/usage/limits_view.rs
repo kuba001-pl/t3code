@@ -452,12 +452,14 @@ impl UsageView {
                         let now = time::now_ms();
                         let after = &mut cx.default_global::<Cooldowns>().0;
                         after.insert(key, now + REFRESH_EVERY);
-                        let _ = view.update(cx, |view, cx| {
-                            if !automatic {
-                                view.limits.refreshing.remove(&key);
-                            }
-                            view.limits.now = now;
-                            cx.notify();
+                        cx.defer(move |cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                if !automatic {
+                                    view.limits.refreshing.remove(&key);
+                                }
+                                view.limits.now = now;
+                                cx.notify();
+                            });
                         });
                     },
                 );
@@ -1267,13 +1269,15 @@ impl UsageView {
                         }
                         Err(error) => error,
                     };
-                    let _ = view.update(cx, |view, cx| {
-                        let done = Redeem {
-                            busy: false,
-                            status: Some(status),
-                        };
-                        view.limits.redeems.insert(spot, done);
-                        cx.notify();
+                    cx.defer(move |cx| {
+                        let _ = view.update(cx, |view, cx| {
+                            let done = Redeem {
+                                busy: false,
+                                status: Some(status),
+                            };
+                            view.limits.redeems.insert(spot, done);
+                            cx.notify();
+                        });
                     });
                 },
             );

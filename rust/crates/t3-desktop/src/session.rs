@@ -1922,6 +1922,8 @@ impl Session {
         self.rpc_on(self.current, method, payload, cx, on_done);
     }
 
+    /// `on_done` runs while the session is borrowed: a view that reads the session in it has to
+    /// put that off with `cx.defer`.
     pub fn rpc_on(
         &mut self,
         server: ServerKey,

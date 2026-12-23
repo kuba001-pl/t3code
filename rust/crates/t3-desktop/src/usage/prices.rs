@@ -377,15 +377,17 @@ impl PriceDialog {
                     json!({ "patch": patch }),
                     cx,
                     move |_, result, cx| {
-                        let _ = view.update(cx, |view, cx| {
-                            let outcome = match result {
-                                Ok(_) => Outcome::Saved,
-                                Err(_) => Outcome::Failed(FAILED.into()),
-                            };
-                            if let Some(attempt) = &mut view.attempt {
-                                attempt.set(key, outcome);
-                            }
-                            view.settle(cx);
+                        cx.defer(move |cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                let outcome = match result {
+                                    Ok(_) => Outcome::Saved,
+                                    Err(_) => Outcome::Failed(FAILED.into()),
+                                };
+                                if let Some(attempt) = &mut view.attempt {
+                                    attempt.set(key, outcome);
+                                }
+                                view.settle(cx);
+                            });
                         });
                     },
                 );
