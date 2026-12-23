@@ -263,6 +263,8 @@ struct Instance {
     superseded: watch::Sender<u64>,
     /// The last account-wide usage a running CLI reported; probes of that driver cannot fetch it.
     reported_usage: std::sync::Mutex<Option<UsageReport>>,
+    /// The plan as the last usage read named it. It stays for as long as that read's limits do.
+    usage_label: std::sync::Mutex<Option<Value>>,
 }
 
 /// `AcpRegistryEnrichmentCache`: which agent was tested, and until when that counts.
@@ -507,7 +509,11 @@ impl Status {
                 let Some(mut snapshot) = cached_snapshot(&caches, instance_id) else {
                     return;
                 };
+                let label = auth.get("label").cloned();
                 if super::status_merge::apply_usage_read(&before, &mut snapshot, usage, auth) {
+                    if label.is_some() {
+                        *super::lock(&state.usage_label) = label;
+                    }
                     self.shared.write(instance_id, &snapshot);
                 }
             }
@@ -924,6 +930,14 @@ impl Status {
             let current = cached_snapshot(&caches, &instance_id).unwrap_or(Value::Null);
             let is_first = super::lock(&state.enrichment).generation == 0;
             super::status_merge::keep_usage(&previous, &current, is_first, &mut snapshot);
+            {
+                let mut label = super::lock(&state.usage_label);
+                if snapshot["usageLimits"]["checkedAt"] != current["usageLimits"]["checkedAt"] {
+                    *label = None;
+                } else if let Some(label) = &*label {
+                    snapshot["auth"]["label"] = label.clone();
+                }
+            }
             let enriches =
                 snapshot["enabled"] == true && super::maintenance::package_managed(&driver);
             if enriches {
