@@ -1007,9 +1007,41 @@ impl SettingsView {
         self.focus.clone()
     }
 
+    /// A key for the open select, wherever the focus is: it moves the highlight or picks.
+    pub fn select_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let rows = self.menu_rows.get_mut();
+        if self.open_menu.is_none() || rows.is_empty() {
+            return false;
+        }
+        let at = self.menu_at.get();
+        match key {
+            "down" | "up" | "home" | "end" => {
+                let rows: Vec<usize> = rows.iter().map(|row| row.0).collect();
+                self.menu_at.set(widgets::select_step(&rows, at, key));
+            }
+            "enter" | "space" => {
+                let pick = rows
+                    .iter()
+                    .find(|row| Some(row.0) == at)
+                    .map(|row| row.1.clone());
+                self.open_menu = None;
+                if let Some(pick) = pick {
+                    pick(self, cx);
+                }
+            }
+            _ => return false,
+        }
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.recording.is_some() && self.record_keybinding(event, cx) {
             cx.stop_propagation();
+            return;
+        }
+        if self.select_key(&event.keystroke.key, cx) {
             return;
         }
         let keys = &event.keystroke;
@@ -1038,29 +1070,8 @@ impl SettingsView {
                     cx.emit(SettingsEvent::Close);
                 }
             }
-            "down" | "up" | "home" | "end"
-                if self.open_menu.is_some() && !text_focused(window, cx, self) =>
-            {
-                let rows: Vec<usize> = self.menu_rows.borrow().iter().map(|row| row.0).collect();
-                if let Some(at) = widgets::select_step(&rows, self.menu_at.get(), &keys.key) {
-                    self.menu_at.set(Some(at));
-                    cx.notify();
-                }
+            "down" | "up" if self.open_menu.is_some() && !text_focused(window, cx, self) => {
                 cx.stop_propagation();
-            }
-            "enter" | "space" if self.open_menu.is_some() && !text_focused(window, cx, self) => {
-                let pick = self
-                    .menu_rows
-                    .borrow()
-                    .iter()
-                    .find(|row| Some(row.0) == self.menu_at.get())
-                    .map(|row| row.1.clone());
-                if let Some(pick) = pick {
-                    self.open_menu = None;
-                    pick(self, cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                }
             }
             "down" | "up" if search_focused && searching => {
                 let count = self.results(cx).len().max(1);

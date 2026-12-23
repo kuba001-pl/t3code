@@ -1153,7 +1153,11 @@ fn machine_select(
             });
         },
     );
-    stack().child(label("Machine", theme)).child(select)
+    // The web's select ends with a hidden input, which takes the stack's gap too.
+    stack()
+        .child(label("Machine", theme))
+        .child(select)
+        .child(div())
 }
 
 fn one_dialog(
