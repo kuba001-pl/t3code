@@ -6,6 +6,7 @@
 pub mod commands;
 pub mod common;
 pub mod config;
+mod error_text;
 pub mod errors;
 pub mod frame_parts;
 pub mod http;

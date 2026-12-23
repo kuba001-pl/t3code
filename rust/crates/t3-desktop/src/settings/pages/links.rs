@@ -203,7 +203,8 @@ pub(super) fn sections(
         })
         .collect();
     let primary = host.primary().key;
-    hosts.sort_by_key(|(key, ..)| *key == primary);
+    hosts.sort_by_key(|(key, ..)| *key != primary);
+    let named = hosts.len() > 1;
     let mut sections = Vec::new();
     for (key, label, outgoing, writes) in hosts {
         let actions = writes.then(|| {
@@ -253,7 +254,10 @@ pub(super) fn sections(
             }
             _ => message("Loading linked environments…", None),
         };
-        let title = format!("Linked environments · {label}");
+        let title = match named {
+            true => format!("Linked environments · {label}"),
+            false => "Linked environments".into(),
+        };
         let group = widgets::group(rows, theme);
         let id = SharedString::from(format!("links-{key}"));
         sections.push(widgets::section(id, title, actions, None, group, theme).into_any_element());
