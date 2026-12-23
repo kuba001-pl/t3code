@@ -1,5 +1,6 @@
 //! `t3 service` (`cli/service.ts`).
 
+pub mod env_file;
 pub mod manager;
 pub mod protection;
 

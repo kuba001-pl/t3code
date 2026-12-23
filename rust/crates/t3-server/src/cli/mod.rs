@@ -20,6 +20,7 @@ mod running_server;
 mod serve;
 mod service;
 mod settings;
+mod setup;
 mod spec;
 mod ssh_helper;
 mod theme;
@@ -213,6 +214,7 @@ fn run_command(path: &[&str], args: &Args) -> Outcome {
         ["policy", command] => policy::run(command, args),
         ["feedback"] => wait(feedback::submit(args)),
         ["feedback", "list"] => feedback::list(args),
+        ["status"] => setup::status(args),
         ["service", command] => service::run(command, args),
         ["install"] => install::run(),
         ["uninstall"] => uninstall::run(args),
