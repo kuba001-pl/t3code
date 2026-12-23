@@ -16,7 +16,7 @@ use crate::composer::radio;
 use crate::dialog::{self, Dismissed};
 use crate::session::Session;
 use crate::session::machine::Machine;
-use crate::settings::widgets::{field, focus_ring, select_trigger};
+use crate::settings::widgets::{fade, field, focus_ring, menu_item, select_trigger};
 use crate::theme::{RADIUS, Theme};
 use crate::toast::{Kind, Toast};
 use crate::ui::{icon, theme};
@@ -407,6 +407,13 @@ pub struct HandoffDialog {
 
 impl EventEmitter<Dismissed> for HandoffDialog {}
 
+/// A project on another machine that a thread can move to.
+struct Destination {
+    id: String,
+    title: String,
+    folder: String,
+}
+
 /// The machine can take the thread, perhaps after a project is chosen on it.
 fn movable(option: &Value) -> bool {
     option["reason"].is_null() || option["projectSelectionRequired"] == true
@@ -462,6 +469,64 @@ impl HandoffDialog {
         }
     }
 
+    /// The projects the thread can go to there, when the move needs one named: those the server
+    /// offers, then the others this app knows on that machine (`useHandoffProject`).
+    fn candidates(&self, cx: &App) -> Vec<Destination> {
+        let Some(chosen) = self
+            .chosen()
+            .filter(|it| it["projectSelectionRequired"] == true)
+        else {
+            return Vec::new();
+        };
+        let session = self.session.read(cx);
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let offered = chosen["projectChoices"].as_array().into_iter().flatten();
+        let mut found: Vec<Destination> = offered
+            .map(|choice| Destination {
+                id: text(&choice["id"]),
+                title: text(&choice["title"]),
+                folder: text(&choice["workspaceRoot"]),
+            })
+            .collect();
+        let machine = session.machine_by_id(chosen["environmentId"].as_str().unwrap_or_default());
+        for project in &session.shell.projects {
+            let there = machine.is_some_and(|machine| machine.key == project.server);
+            if there && !found.iter().any(|known| known.id == project.id) {
+                found.push(Destination {
+                    id: project.id.clone(),
+                    title: project.title.clone(),
+                    folder: project.workspace_root.clone(),
+                });
+            }
+        }
+        found
+    }
+
+    /// The picked project, else the only one there of the same repository.
+    fn destination(&self, cx: &App) -> Option<Destination> {
+        let candidates = self.candidates(cx);
+        let id = match &self.project {
+            Some(id) => id.clone(),
+            None if self.chosen()?["projectChoices"].is_array() => return None,
+            None => {
+                let session = self.session.read(cx);
+                let from = &session.shell.threads.get(&self.thread)?.project_id;
+                let projects = &session.shell.projects;
+                let source = projects.iter().find(|project| project.id == *from)?;
+                let mut same = projects.iter().filter(|project| {
+                    crate::project_groups::same_repository(project, source)
+                        && candidates.iter().any(|known| known.id == project.id)
+                });
+                let only = same.next()?;
+                if same.next().is_some() {
+                    return None;
+                }
+                only.id.clone()
+            }
+        };
+        candidates.into_iter().find(|known| known.id == id)
+    }
+
     /// The move outlasts the dialog: the thread's own notice shows how it goes.
     fn start(&mut self, cx: &mut Context<Self>) {
         let Some(chosen) = self.chosen() else {
@@ -472,10 +537,10 @@ impl HandoffDialog {
             "environmentId": chosen["environmentId"],
         });
         if chosen["projectSelectionRequired"] == true {
-            let Some(project) = &self.project else {
+            let Some(project) = self.destination(cx) else {
                 return;
             };
-            input["projectId"] = json!(project);
+            input["projectId"] = json!(project.id);
         }
         let failure = format!(
             "Could not move the thread to {}",
@@ -512,6 +577,8 @@ impl HandoffDialog {
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
+            let glyph = (self.session.read(cx).machine_by_id(&id))
+                .map_or("server", |machine| machine.icon());
             div()
                 .id(("handoff-machine", index))
                 .flex()
@@ -537,7 +604,7 @@ impl HandoffDialog {
                                 .items_center()
                                 .gap(px(6.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(icon("server", px(14.), ink))
+                                .child(icon(glyph, px(14.), ink))
                                 .child(div().truncate().child(
                                     option["label"].as_str().unwrap_or_default().to_owned(),
                                 )),
@@ -569,42 +636,43 @@ impl HandoffDialog {
 
     /// The project on the chosen machine, when the move needs one named.
     fn project_picker(&self, theme: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
-        let chosen = self.chosen()?;
-        if chosen["projectSelectionRequired"] != true {
+        let candidates = self.candidates(cx);
+        if candidates.is_empty() {
             return None;
         }
-        let choices = chosen["projectChoices"].as_array()?;
-        let picked = choices
-            .iter()
-            .find(|choice| choice["id"].as_str() == self.project.as_deref());
-        let label = picked
-            .and_then(|choice| choice["title"].as_str())
-            .unwrap_or("Choose a project")
-            .to_owned();
-        let rows = choices.iter().enumerate().map(|(index, choice)| {
-            let id = choice["id"].as_str().unwrap_or_default().to_owned();
-            crate::menu::radio(
+        let picked = self.destination(cx);
+        let label = match &picked {
+            Some(project) => project.title.clone(),
+            None => "Choose a project".to_owned(),
+        };
+        let rows = candidates.into_iter().enumerate().map(|(index, project)| {
+            let selected = picked
+                .as_ref()
+                .is_some_and(|picked| picked.id == project.id);
+            let label = format!("{} · {}", project.title, project.folder);
+            menu_item(
                 ("handoff-project", index),
                 None,
-                format!(
-                    "{} · {}",
-                    choice["title"].as_str().unwrap_or_default(),
-                    choice["workspaceRoot"].as_str().unwrap_or_default()
-                ),
-                self.project.as_deref() == Some(id.as_str()),
+                label,
+                selected,
+                false,
                 theme,
             )
+            .when(selected, |row| row.bg(fade(theme.foreground, 0.08)))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.project = Some(id.clone());
+                this.project = Some(project.id.clone());
                 this.project_open = false;
                 cx.notify();
             }))
         });
         let popup = self.project_open.then(|| {
             deferred(
-                div().absolute().top(px(32.)).left_0().w_full().child(
-                    crate::menu::surface(theme)
+                div().absolute().top(px(32.)).left_0().child(
+                    crate::ui::popup(theme)
                         .id("handoff-projects")
+                        .occlude()
+                        .p_1()
+                        .min_w(px(462.))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             this.project_open = false;
                             cx.notify();
@@ -676,7 +744,7 @@ impl Render for HandoffDialog {
             format!("Move to {}", chosen["label"].as_str().unwrap_or_default())
         });
         let disabled = chosen.is_none_or(|chosen| {
-            chosen["projectSelectionRequired"] == true && self.project.is_none()
+            chosen["projectSelectionRequired"] == true && self.destination(cx).is_none()
         });
         let [cancel, submit] = &self.stops;
         let footer = dialog::footer(&theme)

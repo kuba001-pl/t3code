@@ -155,6 +155,11 @@ fn repository_name(identity: &Value) -> Option<&str> {
     identity["displayName"].as_str()
 }
 
+pub fn same_repository(a: &ProjectShell, b: &ProjectShell) -> bool {
+    let key = |project| Some(identity(project)?["canonicalKey"].as_str()?.to_owned());
+    key(a).is_some_and(|a| Some(a) == key(b))
+}
+
 /// Where in its repository a project sits: empty at the root.
 pub fn path_in_repository(project: &ProjectShell) -> Option<&str> {
     let root = identity(project)?["rootPath"].as_str()?;
