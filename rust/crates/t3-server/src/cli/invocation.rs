@@ -12,7 +12,7 @@ const ROOT_PATH_DIRECTORIES: [&str; 6] = [
 ];
 
 /// The package runner whose cache `entry` lies in.
-fn runner(entry: &str) -> Option<&'static str> {
+pub(super) fn runner(entry: &str) -> Option<&'static str> {
     let entry = entry.replace('\\', "/");
     if entry.contains("/_npx/") {
         Some("npx")

@@ -130,7 +130,9 @@ fn describe_running(state_dir: &Path, installed: Option<&Policy>) -> String {
 fn templates(args: &Args) -> Outcome {
     let directory = args.text("directory").unwrap_or_default();
     if directory.trim().is_empty() {
-        return Err(Failure::User("The output directory cannot be empty.".into()));
+        return Err(Failure::User(
+            "The output directory cannot be empty.".into(),
+        ));
     }
     let named = match args.text("policy") {
         Some(file) => load_named(file)?,
@@ -155,7 +157,10 @@ fn templates(args: &Args) -> Outcome {
     let output = PathBuf::from(expand_home(directory));
     let files = [
         (output.join("windows").join("t3code.admx"), ADMX),
-        (output.join("windows").join("en-US").join("t3code.adml"), ADML),
+        (
+            output.join("windows").join("en-US").join("t3code.adml"),
+            ADML,
+        ),
         (output.join("macos").join("t3code.mobileconfig"), &profile),
     ];
     for (file, contents) in files {
@@ -218,7 +223,10 @@ fn null_path(value: &Value, path: &mut Vec<String>) -> bool {
             .enumerate()
             .map(|(index, item)| (index.to_string(), item))
             .collect(),
-        Value::Object(entries) => entries.iter().map(|(key, item)| (key.clone(), item)).collect(),
+        Value::Object(entries) => entries
+            .iter()
+            .map(|(key, item)| (key.clone(), item))
+            .collect(),
         _ => return false,
     };
     children.into_iter().any(|(key, item)| {

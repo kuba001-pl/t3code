@@ -58,5 +58,10 @@ fn sign_with(config: &ServerConfig) -> Result<Auth, Failure> {
         .map_err(|error| Failure::error("SecretStoreError", error))?;
     let environment = crate::environment::load_or_create_environment_id(&config.state_dir)
         .map_err(|error| Failure::error("PlatformError", error))?;
-    Ok(Auth::new(config, config.port.unwrap_or(0), &environment, key))
+    Ok(Auth::new(
+        config,
+        config.port.unwrap_or(0),
+        &environment,
+        key,
+    ))
 }

@@ -5,8 +5,8 @@ use reqwest::Method;
 use serde_json::{Map, Value, json};
 
 use crate::SharedState;
-use crate::workspace::known::comparable;
 use crate::orchestration::runtime::ProjectFailure;
+use crate::workspace::known::comparable;
 use crate::workspace::paths;
 use crate::workspace::projects::{PROJECT_TRACKED_FOLDERS_MAX, discover_folders, merge_folders};
 
@@ -59,7 +59,10 @@ impl Projects<'_> {
     }
 
     async fn dispatch(&self, mutation: Value) -> Result<(), CallError> {
-        let project_id = mutation["projectId"].as_str().unwrap_or_default().to_owned();
+        let project_id = mutation["projectId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         match self {
             Self::Server(client) => {
                 client
@@ -253,7 +256,10 @@ async fn unarchive(
         .collect();
     let kept = folders.len();
     for folder in named {
-        if !folders[..kept].iter().any(|known| known["path"] == folder["path"]) {
+        if !folders[..kept]
+            .iter()
+            .any(|known| known["path"] == folder["path"])
+        {
             folders.push(folder);
         }
     }
@@ -338,7 +344,11 @@ async fn remove(projects: &Projects<'_>, args: &Args) -> Result<String, CallErro
         "projectId": project_id,
         "force": args.flag("force"),
     });
-    projects.dispatch(delete).await.map_err(|error| match &error {
+    projects
+        .dispatch(delete)
+        .await
+        .map_err(|error| {
+            match &error {
         CallError::Refused { body, .. } if body["reason"] == "project_not_empty" => {
             Failure::error(
                 "ProjectNotEmptyError",
@@ -350,7 +360,8 @@ async fn remove(projects: &Projects<'_>, args: &Args) -> Result<String, CallErro
             .into()
         }
         _ => named_answer(error),
-    })?;
+    }
+        })?;
     Ok(format!("Removed project {project_id} ({title})."))
 }
 
@@ -389,7 +400,11 @@ pub async fn run(command: &str, args: &Args) -> Outcome {
                 "Project path cannot be empty.",
             ));
         }
-        if args.all("track").iter().any(|folder| folder.trim().is_empty()) {
+        if args
+            .all("track")
+            .iter()
+            .any(|folder| folder.trim().is_empty())
+        {
             return Err(Failure::error(
                 "ProjectTrackedFolderEmptyError",
                 "--track folder path cannot be empty.",
@@ -412,6 +427,9 @@ pub async fn run(command: &str, args: &Args) -> Outcome {
                 }
             })
     };
-    println!("{}", change_state(&home, &scopes, via_server, locally).await?);
+    println!(
+        "{}",
+        change_state(&home, &scopes, via_server, locally).await?
+    );
     Ok(())
 }

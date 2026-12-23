@@ -118,7 +118,10 @@ fn show(args: &Args) -> Outcome {
     let themes = state_dir(args)?.join("themes");
     let mut published = theme_ids(&published_themes(&themes));
     published.sort();
-    match settings.get("defaultTheme").and_then(|theme| theme.as_str()) {
+    match settings
+        .get("defaultTheme")
+        .and_then(|theme| theme.as_str())
+    {
         Some(theme) if !theme.is_empty() => println!("Environment theme: \"{theme}\".\n"),
         _ => println!("Environment theme: not set.\n"),
     }

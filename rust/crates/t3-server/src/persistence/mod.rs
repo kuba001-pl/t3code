@@ -96,8 +96,7 @@ impl Db {
     /// Opens an existing database for an offline repair. In WAL mode this is refused with
     /// SQLITE_BUSY while any other connection has the file open, even an idle one.
     pub fn open_exclusive(path: &Path) -> Result<Self, DbError> {
-        let connection =
-            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         lock_exclusively(&connection)?;
         check_ledger(&connection, path)?;
         Ok(Self {

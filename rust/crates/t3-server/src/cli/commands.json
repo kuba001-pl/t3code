@@ -2414,8 +2414,7 @@
         "name": "port",
         "type": "Int",
         "shown": "integer",
-        "required": true,
-        "check": "port"
+        "required": true
        },
        {
         "kind": "argument",

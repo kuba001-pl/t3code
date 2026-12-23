@@ -65,7 +65,10 @@ impl Theme {
             (self.paint("?", &[BRIGHT_CYAN]), self.pointer)
         };
         let trailing = self.paint(trailing, &[BRIGHT_BLACK]);
-        format!("{leading} {} {trailing} {rest}", self.paint(message, &[BOLD]))
+        format!(
+            "{leading} {} {trailing} {rest}",
+            self.paint(message, &[BOLD])
+        )
     }
 }
 
@@ -311,7 +314,10 @@ fn draw_choices(
     };
     let all = choices.iter().all(|choice| choice.selected);
     let first = title(if all { words.none } else { words.all }, 0);
-    let mut lines = vec![format!("  {first}"), format!("  {}", title(words.invert, 1))];
+    let mut lines = vec![
+        format!("  {first}"),
+        format!("  {}", title(words.invert, 1)),
+    ];
     for (index, choice) in choices.iter().enumerate() {
         let index = index + META_CHOICES;
         let checkbox = if choice.selected {

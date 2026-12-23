@@ -1,6 +1,6 @@
 // node rust/scripts/gen-cli.mjs [checkout]
-// Writes `commands.json`, `completions.json.gz` and the files `t3 policy` prints or writes in
-// rust/crates/t3-server/src/cli.
+// Writes `commands.json`, `completions.json.gz`, the files `t3 policy` prints or writes and the
+// script the service runs after systemd reloads, in rust/crates/t3-server/src/cli.
 // The `t3` command tree as `apps/server/src/binCli.ts` declares it: names, flags, arguments, help
 // text and completion scripts. `cli/parser.rs` parses against it as effect/cli does.
 import { createRequire } from "node:module";
@@ -22,6 +22,7 @@ const CHECKS = {
   "pairing revoke id": "nonBlank", "session revoke session-id": "nonBlank",
   "environment unlink environment-id": "nonBlank",
   "trace summary limit": "positive", "workflow list limit": "upTo500",
+  "__ssh-helper wait-ready port": false,
 };
 const checkOf = (path, name) => CHECKS[`${path.slice(-2).join(" ")} ${name}`] ?? CHECKS[name];
 
@@ -94,4 +95,7 @@ mkdirSync(`${out}/policy`, { recursive: true });
 writeFileSync(`${out}/policy/t3code.admx`, windowsAdmx());
 writeFileSync(`${out}/policy/t3code.adml`, windowsAdml());
 writeFileSync(`${out}/policy/settings.txt`, listManageableSettings().map(([path, value]) => `${path} = ${value === undefined ? "(no default)" : JSON.stringify(value)}\n`).join(""));
+const { RESTORE_OOMD_WATCH_SCRIPT } = await import(`${server}/src/cloud/userManagerOom.ts`);
+mkdirSync(`${out}/service`, { recursive: true });
+writeFileSync(`${out}/service/restore_oomd_watch.sh`, RESTORE_OOMD_WATCH_SCRIPT);
 process.exit(0);

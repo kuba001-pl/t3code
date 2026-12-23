@@ -1,12 +1,15 @@
 //! The `t3` command line (`apps/server/src/bin.ts`, `cli/`). `commands.json` declares it; each
 //! module below runs one group of commands and answers with Node's words and exit codes.
 
+mod app;
 mod auth;
 mod doctor;
 mod environment;
 mod feedback;
 mod home;
+mod install;
 pub mod invocation;
+mod launcher;
 mod output;
 mod pair;
 mod parser;
@@ -15,8 +18,10 @@ mod project;
 mod prompt;
 mod running_server;
 mod serve;
+mod service;
 mod settings;
 mod spec;
+mod ssh_helper;
 mod theme;
 mod theme_publish;
 mod thread;
@@ -25,6 +30,7 @@ mod thread_run;
 mod tools;
 mod trace;
 mod triage;
+mod uninstall;
 pub mod values;
 mod workflow;
 
@@ -207,6 +213,11 @@ fn run_command(path: &[&str], args: &Args) -> Outcome {
         ["policy", command] => policy::run(command, args),
         ["feedback"] => wait(feedback::submit(args)),
         ["feedback", "list"] => feedback::list(args),
+        ["service", command] => service::run(command, args),
+        ["install"] => install::run(),
+        ["uninstall"] => uninstall::run(args),
+        ["app"] => app::run(args),
+        ["__ssh-helper", command] => ssh_helper::run(command, args),
         ["environment", command] => wait(environment::run(command, args)),
         ["thread", command] => wait(thread::run(command, args)),
         ["project", command] => wait(project::run(command, args)),

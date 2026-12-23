@@ -49,7 +49,9 @@ impl SettingsFile {
             Err(_) => {
                 return Err(Failure::error(
                     "ThemeSettingsUnreadableError",
-                    format_args!("Could not read {path}. Fix its permissions, then run this again."),
+                    format_args!(
+                        "Could not read {path}. Fix its permissions, then run this again."
+                    ),
                 ));
             }
         };

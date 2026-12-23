@@ -75,13 +75,7 @@ impl Ownership {
 
         let runtime_state_path = state_dir.join("server-runtime.json");
         // A pre-lock server records no ownerId and holds no lock; trust its live pid instead.
-        if let Some(previous) = read_runtime_state(&runtime_state_path)
-            && previous.get("ownerId").is_none()
-            && previous
-                .get("pid")
-                .and_then(Value::as_u64)
-                .is_some_and(|pid| pid != u64::from(std::process::id()) && is_pid_alive(pid))
-        {
+        if read_runtime_state(&runtime_state_path).is_some_and(|state| has_live_writer(&state)) {
             return Err(OwnershipError::AlreadyRunning(dir));
         }
 
@@ -185,11 +179,70 @@ pub fn read_runtime_state(path: &Path) -> Option<Value> {
 }
 
 pub fn is_pid_alive(pid: u64) -> bool {
-    if cfg!(target_os = "linux") {
-        Path::new("/proc").join(pid.to_string()).exists()
-    } else {
-        // Without /proc (and without unsafe kill(2)) assume a recorded pid is alive.
-        true
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw);
+    pid.is_some_and(|pid| {
+        !matches!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        )
+    })
+}
+
+/// Whether the server that wrote `state` before there was a lock still runs. Its pid may since
+/// belong to another process, which then started after the file was written.
+fn has_live_writer(state: &Value) -> bool {
+    let Some(pid) = state["pid"].as_u64() else {
+        return false;
+    };
+    if state.get("ownerId").is_some() || pid == u64::from(std::process::id()) || !is_pid_alive(pid)
+    {
+        return false;
+    }
+    let recorded = state["startedAt"].as_str();
+    let Some(recorded) = recorded.and_then(|at| at.parse::<jiff::Timestamp>().ok()) else {
+        return true;
+    };
+    let shown = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .envs([("LC_ALL", "C"), ("TZ", "UTC")])
+        .output();
+    let started = shown.ok().filter(|ps| ps.status.success()).and_then(|ps| {
+        let text = String::from_utf8_lossy(&ps.stdout).into_owned();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let started = jiff::civil::DateTime::strptime("%a %b %d %H:%M:%S %Y", words.join(" "));
+        started.ok()?.to_zoned(jiff::tz::TimeZone::UTC).ok()
+    });
+    // `ps` reports whole seconds. An unknown start keeps the owner.
+    started.is_none_or(|started| {
+        started.timestamp().as_millisecond() <= recorded.as_millisecond() + 1000
+    })
+}
+
+/// Whether another process holds the lock in `path`; `None` when that cannot be told.
+fn is_locked(path: &Path) -> Option<bool> {
+    let lock = Connection::open(path).ok()?;
+    match lock.execute_batch("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;") {
+        Ok(()) => Some(false),
+        Err(error) => {
+            (error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)).then_some(true)
+        }
+    }
+}
+
+/// Whether a server holds the home at `base_dir`, or a background service is about to start one.
+pub fn is_home_owned(base_dir: &Path) -> bool {
+    let serving = base_dir.join("runtime").join("service-serving.lock");
+    if serving.exists() && is_locked(&serving) == Some(true) {
+        return true;
+    }
+    let state_dir = base_dir.join("userdata");
+    match is_locked(&state_dir.join("server-owner.sqlite")) {
+        None => false,
+        Some(true) => true,
+        Some(false) => read_runtime_state(&state_dir.join("server-runtime.json"))
+            .is_some_and(|state| has_live_writer(&state)),
     }
 }
 

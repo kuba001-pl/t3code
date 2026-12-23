@@ -76,7 +76,9 @@ pub async fn latest_messages(
     // The newest window has no upper bound, so items added since the first read still show.
     let mut end: Option<i64> = None;
     let mut start = thread["itemCount"].as_i64().unwrap_or_default();
-    let mut span = i64::try_from(count).unwrap_or(i64::MAX).max(READ_PAGE_LIMIT);
+    let mut span = i64::try_from(count)
+        .unwrap_or(i64::MAX)
+        .max(READ_PAGE_LIMIT);
     loop {
         start = start.saturating_sub(span).max(0);
         let mut window = Vec::new();
@@ -100,9 +102,9 @@ pub async fn latest_messages(
             {
                 known.extend(newer);
             }
-            after = page["nextPosition"].as_i64().filter(|next| {
-                page["hasMore"] == true && end.is_none_or(|end| *next < end - 1)
-            });
+            after = page["nextPosition"]
+                .as_i64()
+                .filter(|next| page["hasMore"] == true && end.is_none_or(|end| *next < end - 1));
         }
         window.append(&mut messages);
         messages = window;
@@ -274,7 +276,8 @@ async fn wait_for_run(
     run_id: &str,
     follow_wakes: bool,
 ) -> Result<Ended, Failure> {
-    let slice = |timeout: u64| json!({"threadId": thread_id, "runId": run_id, "timeoutMs": timeout});
+    let slice =
+        |timeout: u64| json!({"threadId": thread_id, "runId": run_id, "timeoutMs": timeout});
     let own = loop {
         let waited = wait(tools, slice(WAIT_SLICE_MS)).await?;
         if waited["timedOut"] != true {

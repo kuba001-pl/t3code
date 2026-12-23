@@ -45,7 +45,10 @@ pub fn legacy_path(database: &Path) -> PathBuf {
 fn read_legacy_only(legacy: &Connection, database: &Path) -> rusqlite::Result<LegacyOnly> {
     let uri = url::Url::from_file_path(database)
         .map_err(|()| rusqlite::Error::InvalidPath(database.to_owned()))?;
-    legacy.execute("ATTACH DATABASE ?1 AS current_v2", [format!("{uri}?mode=ro")])?;
+    legacy.execute(
+        "ATTACH DATABASE ?1 AS current_v2",
+        [format!("{uri}?mode=ro")],
+    )?;
     legacy.query_row(
         "SELECT
            (SELECT COUNT(*) FROM main.projection_projects legacy

@@ -35,11 +35,16 @@ async fn all_projects(tools: &Tools) -> Result<Vec<Value>, Failure> {
 async fn checkouts(directory: &Path) -> Vec<PathBuf> {
     let directory = directory.to_string_lossy();
     let list = async |args: &[&str]| {
-        driver::exec("cli.thread.listGitCheckouts", &directory, args, Opts::lenient())
-            .await
-            .ok()
-            .filter(|output| output.exit_code == 0)
-            .map(|output| output.stdout)
+        driver::exec(
+            "cli.thread.listGitCheckouts",
+            &directory,
+            args,
+            Opts::lenient(),
+        )
+        .await
+        .ok()
+        .filter(|output| output.exit_code == 0)
+        .map(|output| output.stdout)
     };
     let listed = match list(&["worktree", "list", "--porcelain", "-z"]).await {
         Some(listed) => listed,
@@ -150,7 +155,9 @@ pub async fn resolve(tools: &Tools, identifier: &str) -> Result<Value, Failure> 
             }
         })
         .collect();
-    let direct = containing(&roots, &target, Some(&requested)).into_iter().next();
+    let direct = containing(&roots, &target, Some(&requested))
+        .into_iter()
+        .next();
     if present && let Some(found) = direct {
         return Ok(found.project.clone());
     }
@@ -213,7 +220,10 @@ pub async fn resolve(tools: &Tools, identifier: &str) -> Result<Value, Failure> 
             if Some(length(&root.path)) != deepest {
                 break;
             }
-            if !matches.iter().any(|known| known["id"] == root.project["id"]) {
+            if !matches
+                .iter()
+                .any(|known| known["id"] == root.project["id"])
+            {
                 matches.push(root.project);
             }
         }

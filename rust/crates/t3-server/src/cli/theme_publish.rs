@@ -61,8 +61,12 @@ impl Published {
 
 /// The theme file's text and the ID it is published under.
 fn checked(source: &str, id: Option<&str>) -> Result<(String, String), Failure> {
-    let unreadable =
-        || Failure::error("ThemeFileUnreadableError", format_args!("Could not read {source}."));
+    let unreadable = || {
+        Failure::error(
+            "ThemeFileUnreadableError",
+            format_args!("Could not read {source}."),
+        )
+    };
     let info = fs::metadata(source).map_err(|_| unreadable())?;
     if !info.is_file() {
         return Err(unreadable());
@@ -97,7 +101,11 @@ fn checked(source: &str, id: Option<&str>) -> Result<(String, String), Failure> 
         ));
     }
     let name = crate::workspace::paths::basename(source);
-    let stem = match name.len().checked_sub(5).and_then(|at| name.split_at_checked(at)) {
+    let stem = match name
+        .len()
+        .checked_sub(5)
+        .and_then(|at| name.split_at_checked(at))
+    {
         Some((stem, suffix)) if suffix.eq_ignore_ascii_case(".json") => stem,
         _ => &name,
     };

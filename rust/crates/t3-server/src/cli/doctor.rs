@@ -15,6 +15,8 @@ use super::output::fixed;
 use super::parser::Args;
 use super::prompt::{Choice, SelectWords, multi_select};
 use super::running_server::live_runtime_state;
+use super::service::manager::Host;
+use super::service::service_of;
 use super::{Failure, Outcome, home};
 
 /// `DATABASE_COMPACTION_RECOMMENDED_BYTES`.
@@ -146,8 +148,7 @@ fn lock_home(config: &ServerConfig) -> Result<Ownership, Failure> {
             let owner = live_runtime_state(&config.state_dir);
             let message = match owner.as_ref().and_then(|state| state["pid"].as_u64()) {
                 Some(pid) => {
-                    let managed =
-                        owner.is_some_and(|state| state["serviceManaged"] == true);
+                    let managed = owner.is_some_and(|state| state["serviceManaged"] == true);
                     let note = if managed {
                         ""
                     } else {
@@ -181,9 +182,14 @@ fn reclaim(config: &ServerConfig, status: &Status) -> Outcome {
     }
     println!("\nReclaiming database space. Each step is shown as it starts.");
     let started = Instant::now();
-    let _lock = lock_home(config)?;
-    let done = offline::compact(&database, |step| println!("  [{}] {step}", elapsed(started)))
-        .map_err(|error| repair_failure(&error, "DatabaseCompactError"))?;
+    let host = Host::this();
+    let done = service_of(config, &host).with_stopped(|| {
+        let _lock = lock_home(config)?;
+        offline::compact(&database, |step| {
+            println!("  [{}] {step}", elapsed(started))
+        })
+        .map_err(|error| repair_failure(&error, "DatabaseCompactError"))
+    })?;
     let events = done.pruned.events;
     println!(
         "Done in {}: {} -> {}, {events} superseded {} removed.",

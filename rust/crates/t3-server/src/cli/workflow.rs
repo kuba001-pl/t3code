@@ -143,7 +143,12 @@ pub async fn run(path: &[&str], args: &Args) -> Outcome {
                 return Ok(());
             }
             for hook in items(&listed["hooks"]) {
-                println!("{}", ["workflow", "name", "path"].map(|key| text(hook, key)).join("  "));
+                println!(
+                    "{}",
+                    ["workflow", "name", "path"]
+                        .map(|key| text(hook, key))
+                        .join("  ")
+                );
             }
         }
         ["store", command] => store(command, args).await?,

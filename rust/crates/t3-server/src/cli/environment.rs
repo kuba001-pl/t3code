@@ -172,7 +172,10 @@ async fn link_batch(state: &SharedState, text: &str, access: &str) -> Outcome {
     }
     Err(usage(
         "EnvironmentLinkBatchError",
-        format_args!("{} of {total} environments were not linked.", total - linked),
+        format_args!(
+            "{} of {total} environments were not linked.",
+            total - linked
+        ),
     ))
 }
 

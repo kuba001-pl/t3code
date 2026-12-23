@@ -107,10 +107,17 @@ async fn pick(installed: &[&'static Agent]) -> Result<Option<&'static Agent>, Fa
             return Ok(None);
         };
         let answer = answer.trim();
-        let by_number = answer.parse::<usize>().ok().filter(|number| number.to_string() == answer);
+        let by_number = answer
+            .parse::<usize>()
+            .ok()
+            .filter(|number| number.to_string() == answer);
         let picked = by_number
             .and_then(|number| installed.get(number.checked_sub(1)?))
-            .or_else(|| installed.iter().find(|agent| agent.id == answer.to_lowercase()));
+            .or_else(|| {
+                installed
+                    .iter()
+                    .find(|agent| agent.id == answer.to_lowercase())
+            });
         if let Some(agent) = picked {
             return Ok(Some(agent));
         }

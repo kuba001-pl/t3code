@@ -49,7 +49,12 @@ fn decode(line: &str) -> Option<Span> {
     let end = span.get("endTimeUnixNano")?.as_str()?;
     let end_nanos = match end.parse::<i128>() {
         Ok(end) => end,
-        Err(_) => end.trim().parse::<f64>().ok().filter(|end| end.is_finite())?.round() as i128,
+        Err(_) => end
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|end| end.is_finite())?
+            .round() as i128,
     };
     if (end_nanos as f64 / 1e6).abs() > MAX_DATE_MS {
         return None;
@@ -128,7 +133,16 @@ impl Summary {
             busier.then_with(|| crate::workspace::entries::locale_compare(left, right))
         });
         let hidden = spans.len().saturating_sub(limit);
-        let header = ["span", "count", "/min", "p50", "p90", "max", "interrupted", "failed"];
+        let header = [
+            "span",
+            "count",
+            "/min",
+            "p50",
+            "p90",
+            "max",
+            "interrupted",
+            "failed",
+        ];
         let mut table = vec![header.map(str::to_owned)];
         for (name, mut stats) in spans.into_iter().take(limit) {
             stats.durations.sort_by(f64::total_cmp);
@@ -157,7 +171,11 @@ impl Summary {
         }
         let width = |text: &str| text.encode_utf16().count();
         let widths: [usize; 8] = std::array::from_fn(|column| {
-            table.iter().map(|row| width(&row[column])).max().unwrap_or(0)
+            table
+                .iter()
+                .map(|row| width(&row[column]))
+                .max()
+                .unwrap_or(0)
         });
         let rows: Vec<String> = table
             .iter()
@@ -180,7 +198,11 @@ impl Summary {
             .collect();
         out.push_str(&rows.join("\n"));
         if hidden > 0 {
-            let names = if hidden == 1 { "span name" } else { "span names" };
+            let names = if hidden == 1 {
+                "span name"
+            } else {
+                "span names"
+            };
             out.push_str(&format!(
                 "\n\n{hidden} more {names}. Use --limit to show more."
             ));
@@ -211,7 +233,9 @@ pub fn summary(args: &Args) -> Outcome {
     let base_dir = ServerConfig::base_dir_from(args.owned("base-dir"))?;
     let path = text_variable("T3CODE_TRACE_FILE").unwrap_or_else(|| {
         let logs = base_dir.join("userdata").join("logs");
-        logs.join("server.trace.ndjson").to_string_lossy().into_owned()
+        logs.join("server.trace.ndjson")
+            .to_string_lossy()
+            .into_owned()
     });
     let max_files = match text_variable("T3CODE_TRACE_MAX_FILES") {
         None => 10.0,
@@ -226,8 +250,7 @@ pub fn summary(args: &Args) -> Outcome {
     };
     let window = args.int("since");
     let mut summary = Summary {
-        since_nanos: window
-            .map(|window| i128::from(crate::time::now_ms() - window) * NANOS_PER_MS),
+        since_nanos: window.map(|window| i128::from(crate::time::now_ms() - window) * NANOS_PER_MS),
         ..Summary::default()
     };
     let mut found = false;

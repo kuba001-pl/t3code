@@ -252,7 +252,10 @@ async fn answer_question(
         ))
     };
     let pending = request(json!({"action": "list"}), &["requestIds"]).await?;
-    let ids = pending["requestIds"].as_array().cloned().unwrap_or_default();
+    let ids = pending["requestIds"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     let id = match &ids[..] {
         [] => return Ok(None),
         [id] => id,

@@ -129,7 +129,12 @@ pub fn list(args: &Args) -> Outcome {
                 "unprompted"
             }
             .to_owned(),
-            if report["sent"] == true { "sent" } else { "local" }.to_owned(),
+            if report["sent"] == true {
+                "sent"
+            } else {
+                "local"
+            }
+            .to_owned(),
         ];
         println!("{}", words.join("  "));
         println!("  expected: {}", text("expected"));
