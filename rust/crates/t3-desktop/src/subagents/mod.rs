@@ -84,6 +84,21 @@ fn dot_ink(status: &str, theme: &Theme) -> Hsla {
 }
 
 fn avatar(driver: Option<&str>, status: &str, theme: &Theme) -> gpui_kit::Div {
+    portrait(driver, theme).child(
+        div()
+            .absolute()
+            .right(px(-3.))
+            .bottom(px(-3.))
+            .size(px(12.))
+            .rounded_full()
+            .border_2()
+            .border_color(theme.background)
+            .bg(dot_ink(status, theme)),
+    )
+}
+
+/// The avatar without its status.
+fn portrait(driver: Option<&str>, theme: &Theme) -> gpui_kit::Div {
     div()
         .relative()
         .flex()
@@ -99,17 +114,6 @@ fn avatar(driver: Option<&str>, status: &str, theme: &Theme) -> gpui_kit::Div {
             Some(driver) => driver_icon(driver, px(14.), theme),
             None => icon("bot", px(14.), theme.muted_foreground).into_any_element(),
         })
-        .child(
-            div()
-                .absolute()
-                .right(px(-3.))
-                .bottom(px(-3.))
-                .size(px(12.))
-                .rounded_full()
-                .border_2()
-                .border_color(theme.background)
-                .bg(dot_ink(status, theme)),
-        )
 }
 
 pub struct Subagents {

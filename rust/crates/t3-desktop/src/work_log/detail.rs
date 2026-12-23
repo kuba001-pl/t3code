@@ -183,13 +183,20 @@ impl Details {
     }
 }
 
+/// `OrchestrationV2GetTurnItemResult`.
+#[derive(Deserialize)]
+struct Answer {
+    item: Option<TurnItem>,
+}
+
 fn fetch(client: &Client, wanted: &Wanted, cx: &Context<ThreadModel>) -> Task<()> {
     let client = client.clone();
     let input = json!({"threadId": wanted.source.0, "itemId": wanted.source.1});
     let answer = bridge::spawn(async move {
         client
-            .call::<Option<TurnItem>>(GET_TURN_ITEM, input)
+            .call::<Answer>(GET_TURN_ITEM, input)
             .await
+            .map(|answer| answer.item)
             .map_err(|error| error.to_string())
     });
     let item = wanted.item.clone();

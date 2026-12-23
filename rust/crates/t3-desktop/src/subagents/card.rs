@@ -2,9 +2,9 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, BoxShadow, ClickEvent, ElementId, Entity, FontWeight, InteractiveElement,
+    AnyElement, App, BoxShadow, ClickEvent, Div, ElementId, Entity, FontWeight, InteractiveElement,
     IntoElement, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
-    point, px,
+    point, px, rgb,
 };
 use serde_json::Value;
 use t3_client::t3_protocol::common::ThreadId;
@@ -12,12 +12,13 @@ use t3_client::t3_protocol::config::ServerProvider;
 use t3_client::t3_protocol::thread::TurnItem;
 
 use super::logic::{card_detail, display_title, is_active, is_terminal, normalize, status_label};
-use super::{Intent, avatar};
+use super::{Intent, avatar, portrait};
 use crate::session::Session;
-use crate::theme::Theme;
+use crate::theme::{INFO, Theme};
 use crate::time::{now_ms, parse_iso_ms};
 use crate::ui::{icon, middle_truncate};
 use crate::work_log::fields;
+use crate::work_log::row::ring;
 
 pub struct Card {
     id: SharedString,
@@ -27,7 +28,7 @@ pub struct Card {
     driver: Option<String>,
     status: &'static str,
     detail: Option<String>,
-    elapsed: Option<String>,
+    span: (Option<i64>, Option<i64>),
     thread: Option<ThreadId>,
 }
 
@@ -96,12 +97,16 @@ impl Card {
             driver,
             status,
             detail: said.as_deref().and_then(card_detail),
-            elapsed: start.zip(end).map(|(start, end)| elapsed(end - start)),
+            span: (start, end),
             thread: own
                 .get("childThreadId")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         }
+    }
+
+    fn elapsed((start, end): (Option<i64>, Option<i64>)) -> Option<String> {
+        start.zip(end).map(|(start, end)| elapsed(end - start))
     }
 
     pub fn is_live(&self) -> bool {
@@ -175,18 +180,12 @@ impl Card {
                     .flex_none()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .children(self.elapsed),
+                    .children(Self::elapsed(self.span)),
             );
         let Some(thread) = self.thread else {
             return row.into_any_element();
         };
-        let ring = BoxShadow {
-            color: theme.ring.opacity(0.7),
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(0.),
-            spread_radius: px(2.),
-            inset: true,
-        };
+        let ring = ring(theme);
         let hover = theme.accent.opacity(0.2);
         let (opened, middle) = (session.clone(), session.clone());
         let beside = thread.clone();
@@ -211,6 +210,160 @@ impl Card {
                 });
             })
             .into_any_element()
+    }
+}
+
+/// `V2SubagentGroup`: subagents started together, under one line.
+pub struct Cards {
+    pub id: SharedString,
+    pub cards: Vec<Card>,
+    pub open: bool,
+}
+
+impl Cards {
+    /// `summarizeSubagentStatuses`.
+    fn summary(&self) -> String {
+        const WORDS: [&str; 5] = ["working", "done", "failed", "stopped", "idle"];
+        let mut counts = [0; WORDS.len()];
+        for card in &self.cards {
+            counts[match card.status {
+                status if is_active(status) => 0,
+                "completed" => 1,
+                "failed" => 2,
+                "idle" => 4,
+                _ => 3,
+            }] += 1;
+        }
+        let said = WORDS.iter().zip(counts).filter(|(_, count)| *count > 0);
+        said.map(|(word, count)| format!("{count} {word}"))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    pub fn draw(
+        self,
+        session: &Entity<Session>,
+        theme: &Theme,
+        toggle: impl Fn(&mut App) + 'static,
+    ) -> AnyElement {
+        const SHOWN: usize = 3;
+        let count = self.cards.len();
+        let is_live = self.cards.iter().any(Card::is_live);
+        let has_failed = self.cards.iter().any(|card| card.status == "failed");
+        let bright = self.open || is_live;
+        let start = self.cards.iter().filter_map(|card| card.span.0).min();
+        let ends: Option<Vec<i64>> = self.cards.iter().map(|card| card.span.1).collect();
+        let span = (start, ends.and_then(|ends| ends.into_iter().max()));
+        let over = |picture: Div, at: usize| picture.when(at > 0, |picture| picture.ml(px(-6.)));
+        let pictures = self.cards.iter().take(SHOWN).enumerate();
+        let pictures = pictures.map(|(at, card)| over(portrait(card.driver.as_deref(), theme), at));
+        let more = (count > SHOWN).then(|| {
+            over(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded_full()
+                    .bg(theme.background.blend(theme.muted))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted_foreground)
+                    .shadow(vec![BoxShadow {
+                        color: theme.background,
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(2.),
+                        inset: false,
+                    }])
+                    .child(format!("+{}", count - SHOWN)),
+                SHOWN,
+            )
+        });
+        let status_ink = if is_live {
+            rgb(INFO).into()
+        } else if has_failed {
+            theme.destructive
+        } else {
+            theme.muted_foreground
+        };
+        let ring = ring(theme);
+        let header = div()
+            .id(ElementId::from(self.id.clone()))
+            .flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap(px(10.))
+            .py_2()
+            .pr(px(13.))
+            .cursor_pointer()
+            .text_color(if bright {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            })
+            .when(!bright, |line| {
+                line.opacity(0.55).hover(|line| line.opacity(1.))
+            })
+            .tab_index(0)
+            .focus_visible(move |style| style.shadow(vec![ring]))
+            .on_click(move |_, _, cx| toggle(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .children(pictures)
+                    .children(more),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{count} subagents")),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(10.))
+                            .line_height(px(14.))
+                            .text_color(status_ink)
+                            .child(self.summary()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .children(Card::elapsed(span)),
+            )
+            .child(icon(
+                if self.open {
+                    "chevron-up"
+                } else {
+                    "chevron-down"
+                },
+                px(14.),
+                theme.muted_foreground,
+            ));
+        let list = self.open.then(|| {
+            div()
+                .my_1()
+                .p_1()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border.opacity(0.6))
+                .bg(theme.card.opacity(0.3))
+                .children(self.cards.into_iter().map(|card| card.draw(session, theme)))
+        });
+        div().child(header).children(list).into_any_element()
     }
 }
 

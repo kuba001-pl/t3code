@@ -2846,7 +2846,7 @@ impl ThreadModel {
                     .timeline
                     .rows
                     .iter()
-                    .any(|row| matches!(row, Row::Subagents(_))))
+                    .any(|row| matches!(row, Row::Subagents { .. })))
         })
     }
 

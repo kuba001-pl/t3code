@@ -41,6 +41,8 @@ pub enum Row {
     Fold {
         key: String,
         label: String,
+        /// When its turn, or the steer it follows, was sent.
+        sent: String,
         expanded: bool,
         /// The stretch of detail rows with the ones it hides.
         hides: Range<usize>,
@@ -67,7 +69,10 @@ pub enum Row {
     /// A divider: a fork, a handoff or a compaction.
     Event(usize),
     /// Subagents started together.
-    Subagents(Vec<usize>),
+    Subagents {
+        items: Vec<usize>,
+        open: bool,
+    },
     Plan {
         item: usize,
         open: bool,
@@ -88,6 +93,11 @@ pub enum Row {
 /// The key an entry's detail is open under.
 pub fn entry_key(item: &TurnItem) -> String {
     format!("entry:{}", item.base.id)
+}
+
+/// The key a group of subagents is open under, by its first.
+pub fn subagents_key(item: &TurnItem) -> String {
+    format!("subagents:{}", item.base.id)
 }
 
 pub fn plan_key(item: &TurnItem) -> String {
@@ -226,6 +236,7 @@ struct Fold {
     at: usize,
     key: String,
     label: String,
+    sent: String,
     /// The places in `Turn::kinds` it hides.
     hidden: Vec<usize>,
 }
@@ -310,6 +321,7 @@ impl Turn<'_> {
                 out.push(Row::Fold {
                     key: fold.key.clone(),
                     label: fold.label.clone(),
+                    sent: fold.sent.clone(),
                     expanded: self.context.expanded.contains(&fold.key),
                     hides: of(fold.hidden.first())..of(fold.hidden.last()) + 1,
                 });
@@ -375,14 +387,17 @@ impl Turn<'_> {
             Kind::Event => out.push(Row::Event(at)),
             Kind::Interrupted => out.push(Row::Interrupted(at)),
             Kind::Subagent => match out.last_mut() {
-                Some(Row::Subagents(with))
+                Some(Row::Subagents { items: with, .. })
                     if with.last().is_some_and(|&last| {
                         self.item(last).base.provider_turn_id == item.base.provider_turn_id
                     }) =>
                 {
                     with.push(at);
                 }
-                _ => out.push(Row::Subagents(vec![at])),
+                _ => out.push(Row::Subagents {
+                    items: vec![at],
+                    open: self.context.expanded.contains(&subagents_key(item)),
+                }),
             },
             Kind::Alone | Kind::Work => out.push(Row::Entry {
                 item: at,
@@ -612,10 +627,14 @@ impl Turn<'_> {
                     };
                     (format!("fold:{id}:steer:{}", steer.base.id), label)
                 };
+                let first = if nth == 0 { 0 } else { from - 1 };
+                let sent = self.kinds.get(first).map(|&(at, _)| self.item(at));
                 Some(Fold {
                     at: from,
                     key,
                     label,
+                    sent: sent
+                        .map_or_else(String::new, |item| work_log::row::when(item).to_owned()),
                     hidden,
                 })
             })
@@ -886,7 +905,7 @@ fn signature(row: &Row, detail: &ThreadDetail) -> u64 {
         | Row::Thinking {
             group: Some(group), ..
         } => group.entries.iter().for_each(|ix| item(*ix)),
-        Row::Subagents(items) => items.iter().for_each(|ix| item(*ix)),
+        Row::Subagents { items, .. } => items.iter().for_each(|ix| item(*ix)),
         Row::Working { .. } | Row::Fold { .. } | Row::Thinking { group: None, .. } => {}
     }
     hasher.finish()

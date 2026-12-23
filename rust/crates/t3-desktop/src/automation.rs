@@ -357,6 +357,52 @@ fn run(
             // The timeline view is cached: only its model's notify lays the list out again.
             thread.update(cx, |_, cx| cx.notify());
         }
+        // `expand fold|group|entry|plan`: opens every closed row of a kind in the timeline.
+        "expand" => {
+            use crate::timeline::{Row, entry_key, plan_key};
+            let thread = session.read(cx).thread.clone();
+            thread.update(cx, |thread, cx| {
+                let Some(detail) = &thread.detail else {
+                    return;
+                };
+                let keys: Vec<String> = thread
+                    .rows()
+                    .iter()
+                    .flat_map(|row| match (rest, row) {
+                        (
+                            "fold",
+                            Row::Fold {
+                                key,
+                                expanded: false,
+                                ..
+                            },
+                        ) => vec![key.clone()],
+                        ("group", Row::Group { group, .. }) if !group.open => {
+                            vec![group.key.clone()]
+                        }
+                        ("entry", Row::Group { group, .. }) if group.open => group
+                            .entries
+                            .iter()
+                            .map(|at| entry_key(&detail.rows[*at].item))
+                            .collect(),
+                        (
+                            "entry",
+                            Row::Entry {
+                                item, open: false, ..
+                            },
+                        ) => vec![entry_key(&detail.rows[*item].item)],
+                        ("plan", Row::Plan { item, open: false }) => {
+                            vec![plan_key(&detail.rows[*item].item)]
+                        }
+                        _ => Vec::new(),
+                    })
+                    .filter(|key| !thread.expanded.contains(key))
+                    .collect();
+                for key in keys {
+                    thread.toggle(key, cx);
+                }
+            });
+        }
         "scroll-bottom" => {
             let thread = session.read(cx).thread.clone();
             thread.read(cx).list.scroll_to_end();

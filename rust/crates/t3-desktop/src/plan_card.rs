@@ -16,10 +16,11 @@ use icu_normalizer::DecomposingNormalizerBorrowed;
 use serde_json::json;
 use t3_client::t3_protocol::plan;
 use t3_client::t3_protocol::shell::ServerKey;
-use t3_client::t3_protocol::thread::TurnItem;
+use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 
 use crate::dialog::{self, Dismissed};
 use crate::find::{Painting, Within};
+use crate::menu;
 use crate::session::Session;
 use crate::settings::widgets::{badge, field, focus_ring, outline_button, outline_button_with};
 use crate::theme::RADIUS_2XL;
@@ -27,7 +28,6 @@ use crate::timeline::plan_key;
 use crate::toast::{Kind, Toast, show as toast};
 use crate::ui::{icon, theme};
 use crate::work_log::row::Place;
-use crate::{menu, work_log};
 
 const COPIED_FOR: Duration = Duration::from_secs(2);
 /// `max-h-104`.
@@ -58,7 +58,10 @@ pub struct RequestSavePlan {
 impl EventEmitter<RequestSavePlan> for Session {}
 
 pub fn markdown(item: &TurnItem) -> &str {
-    work_log::text(item, "markdown").unwrap_or("")
+    match &item.body {
+        TurnItemBody::ProposedPlan { markdown, .. } => markdown,
+        _ => "",
+    }
 }
 
 /// `foldSearchText`: accented Latin letters without their accents, in lower case.

@@ -17,10 +17,12 @@ use super::detail::Fetched;
 use super::panel::{Panel, panel};
 use super::{Phase, body, fields, kind, phase, text};
 use crate::session::{Session, ThreadModel};
+use crate::subagents::Intent;
+use crate::subagents::card::{Card, Cards};
 use crate::theme::Theme;
-use crate::timeline::{Group, Row, entry_key};
+use crate::time;
+use crate::timeline::{Group, Row, entry_key, subagents_key};
 use crate::ui::icon;
-use crate::{subagents, time};
 
 /// `text-sm leading-relaxed`.
 const LINE: Pixels = px(22.75);
@@ -48,7 +50,7 @@ impl Place {
 }
 
 /// `focus-visible:ring-2 ring-inset ring-ring/70`.
-fn ring(theme: &Theme) -> BoxShadow {
+pub fn ring(theme: &Theme) -> BoxShadow {
     BoxShadow {
         color: theme.ring.opacity(0.7),
         offset: point(px(0.), px(0.)),
@@ -122,7 +124,7 @@ impl Line {
 }
 
 /// When a row's work was, while the pointer is on it.
-fn timestamp(iso: &str, theme: &Theme) -> AnyElement {
+pub fn timestamp(iso: &str, theme: &Theme) -> AnyElement {
     div()
         .flex_none()
         .mr_1()
@@ -132,20 +134,20 @@ fn timestamp(iso: &str, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-fn when(item: &TurnItem) -> &str {
+pub fn when(item: &TurnItem) -> &str {
     let at = item.base.started_at.as_ref();
     at.unwrap_or(&item.base.updated_at)
 }
 
 /// The pointer is on the row `id`: its time then takes room beside the label, which only a new
 /// layout gives it.
-fn hovered(id: &SharedString, window: &mut Window, cx: &mut App) -> (bool, Entity<bool>) {
+pub fn hovered(id: &SharedString, window: &mut Window, cx: &mut App) -> (bool, Entity<bool>) {
     let key = SharedString::from(format!("{id}/hover"));
     let state = window.use_keyed_state(key, cx, |_, _| false);
     (*state.read(cx), state)
 }
 
-fn track(line: Stateful<Div>, state: Entity<bool>) -> Stateful<Div> {
+pub fn track(line: Stateful<Div>, state: Entity<bool>) -> Stateful<Div> {
     line.on_hover(move |on, _, cx| {
         state.update(cx, |state, cx| {
             *state = *on;
@@ -373,7 +375,7 @@ impl Entry {
                     .on_click(move |event, _, cx| {
                         cx.stop_propagation();
                         let thread = thread.clone();
-                        let intent = subagents::Intent::of(event, cx);
+                        let intent = Intent::of(event, cx);
                         session.update(cx, |session, cx| {
                             if main {
                                 session.select_thread(thread, cx);
@@ -550,12 +552,26 @@ pub fn render(row: &Row, place: &Place, window: &mut Window, cx: &mut App) -> Op
                 }
             }
         }
-        Row::Subagents(items) => {
-            let mut column = div().flex().flex_col();
-            for &item in items {
-                column = column.children(subagent(item, place, cx));
+        Row::Subagents { items, open } => {
+            let cards: Vec<_> = items
+                .iter()
+                .filter_map(|&item| subagent(item, place, cx))
+                .collect();
+            if let [_] = items.as_slice() {
+                let card = cards.into_iter().next()?;
+                card.draw(&place.session, &place.theme)
+            } else {
+                let key = {
+                    let detail = place.model.read(cx).detail.as_ref()?;
+                    subagents_key(&detail.rows.get(*items.first()?)?.item)
+                };
+                let group = Cards {
+                    id: key.clone().into(),
+                    cards,
+                    open: *open,
+                };
+                group.draw(&place.session, &place.theme, place.toggle(key))
             }
-            column.into_any_element()
         }
         _ => return None,
     })
@@ -845,8 +861,7 @@ pub fn chained(
 }
 
 /// `SubagentTimelineLink`.
-fn subagent(at: usize, place: &Place, cx: &mut App) -> Option<AnyElement> {
-    let theme = &place.theme;
+fn subagent(at: usize, place: &Place, cx: &mut App) -> Option<Card> {
     let card = {
         let model = place.model.read(cx);
         let detail = model.detail.as_ref()?;
@@ -858,12 +873,12 @@ fn subagent(at: usize, place: &Place, cx: &mut App) -> Option<AnyElement> {
             .iter()
             .find(|agent| agent["id"].as_str() == id);
         let session = place.session.read(cx);
-        subagents::card::Card::new(&row.item, agent, &session.providers)
+        Card::new(&row.item, agent, &session.providers)
     };
     if card.is_live() {
         place.model.read(cx).working_drawn.set(true);
     }
-    Some(card.draw(&place.session, theme))
+    Some(card)
 }
 
 /// The state of what an open entry shows, for the panel.

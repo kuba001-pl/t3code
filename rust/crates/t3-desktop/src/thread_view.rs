@@ -1025,6 +1025,19 @@ fn render_row(
         let card = crate::plan_card::render(&item, *open, painting, &place, window, cx);
         Some(div().px_1().py_0p5().child(card).into_any_element())
     });
+    let fold = drawn.as_ref().and_then(|row| {
+        let Row::Fold {
+            key,
+            label,
+            sent,
+            expanded,
+            ..
+        } = row
+        else {
+            return None;
+        };
+        Some(fold_row(key, label, sent, *expanded, &place, window, cx))
+    });
     let work = drawn.and_then(|row| work_log::row::render(&row, &place, window, cx));
     let model = model.read(cx);
     let (Some(detail), Some(row)) = (&model.detail, model.rows().get(ix)) else {
@@ -1094,34 +1107,7 @@ fn render_row(
                 px(6.),
             )
         }
-        Row::Fold {
-            key,
-            label,
-            expanded,
-            ..
-        } => {
-            let key = key.clone();
-            // The settled turn fold sits on the same rule as the live "Working for" row.
-            (
-                div()
-                    .pt_1()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(theme.border.opacity(0.6))
-                    // The fold's button has `px-1`: its label sits on the text column.
-                    .child(div().px_1().child(toggle_line(
-                        SharedString::from(key.clone()),
-                        label.clone(),
-                        *expanded,
-                        &theme,
-                        move |cx| {
-                            model_entity.update(cx, |model, cx| model.toggle(key.clone(), cx));
-                        },
-                    )))
-                    .into_any_element(),
-                px(6.),
-            )
-        }
+        Row::Fold { .. } => (fold.unwrap_or_else(|| div().into_any_element()), px(6.)),
         Row::Event(item) => {
             let divider = event_divider(&detail.rows[*item].item, session, &theme, cx);
             (
@@ -1140,7 +1126,7 @@ fn render_row(
         | Row::Group { .. }
         | Row::Live { .. }
         | Row::Thinking { .. }
-        | Row::Subagents(_) => (
+        | Row::Subagents { .. } => (
             work.unwrap_or_else(|| div().into_any_element()),
             px(match (model.rows().get(ix + 1), row) {
                 (Some(next), _) if is_work_log(next) && is_work_log(row) => 0.,
@@ -2040,37 +2026,67 @@ fn work_line(
         .into_any_element()
 }
 
-/// A fold or group header: muted label and a chevron, toggles on click.
-fn toggle_line(
-    id: SharedString,
-    label: String,
-    expanded: bool,
-    theme: &Theme,
-    on_toggle: impl Fn(&mut App) + 'static,
+/// `TurnFoldTimelineRow`: a settled turn's work, on the same rule as the live "Working for" row.
+fn fold_row(
+    key: &str,
+    label: &str,
+    sent: &str,
+    is_open: bool,
+    place: &Place,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
-    div()
+    let theme = &place.theme;
+    let id = SharedString::from(key.to_owned());
+    let (is_hovered, hover) = work_log::row::hovered(&id, window, cx);
+    let button = SharedString::from(format!("{key}/button"));
+    let group = button.clone();
+    let foreground = theme.foreground;
+    let ring = work_log::row::ring(theme);
+    let (model, key) = (place.model.clone(), key.to_owned());
+    let chevron = if is_open {
+        "chevron-down"
+    } else {
+        "chevron-right"
+    };
+    let line = div()
         .id(id)
         .flex()
         .items_center()
-        .gap_1()
-        // `text-sm leading-relaxed`.
-        .h(BODY_LINE)
-        .text_sm()
-        .line_height(BODY_LINE)
-        .text_color(theme.muted_foreground)
-        .cursor_pointer()
-        .child(label)
-        .child(icon(
-            if expanded {
-                "chevron-down"
-            } else {
-                "chevron-right"
-            },
-            px(14.),
-            theme.muted_foreground,
-        ))
-        .on_click(move |_, _, cx| on_toggle(cx))
-        .into_any_element()
+        .pt_1()
+        .pb_2()
+        .pr(px(2.))
+        .border_b_1()
+        .border_color(theme.border.opacity(0.6))
+        .child(
+            div()
+                .id(ElementId::from(button))
+                .group(group.clone())
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_1()
+                .h(BODY_LINE)
+                .rounded(px(6.))
+                .text_sm()
+                .line_height(BODY_LINE)
+                .text_color(theme.muted_foreground)
+                .cursor_pointer()
+                .hover(move |style| style.text_color(foreground))
+                .tab_index(0)
+                .focus_visible(move |style| style.shadow(vec![ring]))
+                .child(label.to_owned())
+                .child(
+                    icon(chevron, px(14.), theme.muted_foreground)
+                        .group_hover(group, move |style| style.text_color(foreground)),
+                )
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| model.toggle(key.clone(), cx));
+                }),
+        )
+        .child(div().flex_1())
+        .children(is_hovered.then(|| work_log::row::timestamp(sent, theme)));
+    work_log::row::track(line, hover).into_any_element()
 }
 
 fn approval_title(kind: &str) -> &'static str {
