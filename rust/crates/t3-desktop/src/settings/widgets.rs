@@ -690,14 +690,17 @@ pub fn menu_item(
         .flex()
         .items_center()
         .gap_2()
-        .h(px(32.))
+        .h(px(28.))
         .px_2()
         .rounded(px(6.))
         .text_sm()
         .line_height(px(20.))
         .text_color(theme.foreground)
         .cursor_pointer()
-        .hover(move |style| style.bg(hover))
+        // A picked select row keeps its fill under the pointer.
+        .when(check || !selected, |row| {
+            row.hover(move |style| style.bg(hover))
+        })
         .when(check, |row| {
             row.child(
                 div()
@@ -716,6 +719,30 @@ pub fn menu_item(
                 .whitespace_nowrap()
                 .child(label.into()),
         )
+}
+
+/// Where an arrow key moves the highlight of an open select list, which doesn't wrap.
+pub fn select_step(enabled: &[usize], at: Option<usize>, key: &str) -> Option<usize> {
+    let position = at.and_then(|at| enabled.iter().position(|index| *index == at));
+    let next = match (key, position) {
+        ("down", Some(position)) => (position + 1).min(enabled.len() - 1),
+        ("up", Some(position)) => position.saturating_sub(1),
+        ("down", None) | ("home", _) => 0,
+        ("up", None) | ("end", _) => enabled.len().checked_sub(1)?,
+        _ => return None,
+    };
+    enabled.get(next).copied()
+}
+
+/// The fill of a select row; the picked one keeps its own under the highlight.
+pub fn select_row_fill<E: Styled>(row: E, highlighted: bool, picked: bool, theme: &Theme) -> E {
+    if picked {
+        row.bg(fade(theme.foreground, 0.08))
+    } else if highlighted {
+        row.bg(theme.accent)
+    } else {
+        row
+    }
 }
 
 /// The bordered box of `Input size="sm"`: 28px, `px-2.5`, text-sm.

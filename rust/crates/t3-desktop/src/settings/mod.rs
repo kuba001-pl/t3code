@@ -10,7 +10,7 @@ pub mod store;
 mod value_source;
 pub mod widgets;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -507,6 +507,9 @@ pub struct SettingsView {
     nav_scroll: ScrollHandle,
     /// The open select or menu, by its id.
     pub open_menu: Option<SharedString>,
+    /// The highlighted row of the open select, and what its rows do, for the keyboard.
+    pub menu_at: Cell<Option<usize>>,
+    pub menu_rows: RefCell<Vec<(usize, Action)>>,
     pub submenus: crate::menu::Submenus,
     /// Text fields by id, made on first render.
     pub inputs: HashMap<String, Entity<InputState>>,
@@ -584,6 +587,8 @@ impl SettingsView {
             scroll: ScrollHandle::new(),
             nav_scroll: ScrollHandle::new(),
             open_menu: None,
+            menu_at: Default::default(),
+            menu_rows: Default::default(),
             submenus: crate::menu::Submenus::default(),
             inputs: HashMap::new(),
             unfolded: HashSet::new(),
@@ -937,6 +942,8 @@ impl SettingsView {
 
     pub fn toggle_menu(&mut self, id: impl Into<SharedString>, cx: &mut Context<Self>) {
         let id = id.into();
+        self.menu_at.set(None);
+        self.menu_rows.get_mut().clear();
         self.open_menu = if self.open_menu.as_ref() == Some(&id) {
             None
         } else {
@@ -1029,6 +1036,30 @@ impl SettingsView {
                         .update(cx, |search, cx| search.set_value("", window, cx));
                 } else {
                     cx.emit(SettingsEvent::Close);
+                }
+            }
+            "down" | "up" | "home" | "end"
+                if self.open_menu.is_some() && !text_focused(window, cx, self) =>
+            {
+                let rows: Vec<usize> = self.menu_rows.borrow().iter().map(|row| row.0).collect();
+                if let Some(at) = widgets::select_step(&rows, self.menu_at.get(), &keys.key) {
+                    self.menu_at.set(Some(at));
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "enter" | "space" if self.open_menu.is_some() && !text_focused(window, cx, self) => {
+                let pick = self
+                    .menu_rows
+                    .borrow()
+                    .iter()
+                    .find(|row| Some(row.0) == self.menu_at.get())
+                    .map(|row| row.1.clone());
+                if let Some(pick) = pick {
+                    self.open_menu = None;
+                    pick(self, cx);
+                    cx.notify();
+                    cx.stop_propagation();
                 }
             }
             "down" | "up" if search_focused && searching => {

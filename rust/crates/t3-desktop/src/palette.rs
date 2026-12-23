@@ -2365,8 +2365,12 @@ impl Palette {
                 return;
             }
             Act::Page(page) => {
-                self.session
-                    .update(cx, |session, cx| session.open_page(page, cx));
+                self.session.update(cx, |session, cx| {
+                    if page == Page::Workflows {
+                        cx.emit(crate::session::OpenWorkflowRuns);
+                    }
+                    session.open_page(page, cx);
+                });
                 false
             }
             Act::Usage => {

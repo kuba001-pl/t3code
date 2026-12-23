@@ -118,6 +118,9 @@ pub struct WorkflowsView {
     choices: Vec<(ServerKey, String)>,
     /// The list of machines is open.
     picking: bool,
+    /// The highlighted machine, and the focus that hears the keys while the list is open.
+    picking_at: Option<usize>,
+    picking_focus: gpui_kit::FocusHandle,
     place: Place,
     /// "Needs you" rather than "All runs".
     queue: bool,
@@ -172,6 +175,8 @@ impl WorkflowsView {
             standing: Standing::Starting,
             choices: Vec::new(),
             picking: false,
+            picking_at: None,
+            picking_focus: cx.focus_handle(),
             place: Place::Runs,
             queue: false,
             runs: runs::Runs::new(cx),
@@ -473,6 +478,35 @@ impl WorkflowsView {
         cx.notify();
     }
 
+    fn pick_machine(&mut self, key: ServerKey, cx: &mut Context<Self>) {
+        self.picking = false;
+        self.asked = Some(key);
+        self.follow_machines(cx);
+    }
+
+    fn machine_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let picked = self.picking_at.and_then(|at| self.choices.get(at));
+        match (key, picked) {
+            _ if !self.picking => {
+                if !matches!(key, "down" | "up" | "enter" | "space") {
+                    return;
+                }
+                self.picking = true;
+            }
+            ("escape", _) => self.picking = false,
+            ("enter" | "space", Some((server, _))) => self.pick_machine(*server, cx),
+            _ => {
+                let rows: Vec<usize> = (0..self.choices.len()).collect();
+                let Some(at) = widgets::select_step(&rows, self.picking_at, key) else {
+                    return;
+                };
+                self.picking_at = Some(at);
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     /// The machines to pick from, when there is a choice (`Select` in the header).
     fn machine_select(
         &self,
@@ -498,23 +532,34 @@ impl WorkflowsView {
                 // On press, as the press also closes the open list from outside it.
                 .on_mouse_down(
                     gpui_kit::MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, _, window, cx| {
                         this.picking = !open;
+                        this.picking_at = this.choices.iter().position(|row| shown == Some(row.0));
+                        // Kept from the press, which would move focus elsewhere.
+                        window.prevent_default();
+                        window.focus(&this.picking_focus, cx);
                         cx.notify();
                     }),
                 );
         let popup = self.picking.then(|| {
-            let rows = self.choices.iter().cloned().map(|(key, label)| {
-                let picked = shown == Some(key);
-                let id = SharedString::from(format!("workflows-machine-{label}"));
-                widgets::menu_item(id, None, label, picked, false, theme)
-                    .when(picked, |row| row.bg(theme.accent))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.picking = false;
-                        this.asked = Some(key);
-                        this.follow_machines(cx);
-                    }))
-            });
+            let rows = self
+                .choices
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(index, (key, label))| {
+                    let picked = shown == Some(key);
+                    let highlighted = self.picking_at == Some(index);
+                    let id = SharedString::from(format!("workflows-machine-{label}"));
+                    let row = widgets::menu_item(id, None, label, picked, false, theme);
+                    widgets::select_row_fill(row, highlighted, picked, theme)
+                        .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                            if *over && this.picking_at.replace(index) != Some(index) {
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| this.pick_machine(key, cx)))
+                });
             deferred(
                 div().absolute().top(px(32.)).right_0().child(
                     crate::ui::popup(theme)
@@ -534,6 +579,10 @@ impl WorkflowsView {
             div()
                 .relative()
                 .flex_none()
+                .track_focus(&self.picking_focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    this.machine_key(&event.keystroke.key, cx);
+                }))
                 .child(trigger)
                 .children(popup)
                 .into_any_element(),

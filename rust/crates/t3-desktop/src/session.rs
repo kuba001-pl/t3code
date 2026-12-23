@@ -266,7 +266,11 @@ impl EventEmitter<OpenLinkedItems> for Session {}
 /// A thread's "Open run": the workspace shows the workflow run the thread is a step of.
 pub struct OpenWorkflowRun(pub ServerKey, pub String);
 
+/// Asks the workspace for the list of workflow runs, whatever Workflows shows now.
+pub struct OpenWorkflowRuns;
+
 impl EventEmitter<OpenWorkflowRun> for Session {}
+impl EventEmitter<OpenWorkflowRuns> for Session {}
 
 /// A snooze menu's "Custom…": the workspace opens the custom snooze dialog for these threads.
 pub struct RequestCustomSnooze(pub Vec<ThreadId>);

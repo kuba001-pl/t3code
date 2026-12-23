@@ -742,6 +742,22 @@ impl SettingsView {
                 move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
             }));
         let popup = open.then(|| {
+            let highlighted = self
+                .menu_at
+                .get()
+                .or_else(|| options.iter().position(|choice| &choice.value == current));
+            self.menu_at.set(highlighted);
+            *self.menu_rows.borrow_mut() = options
+                .iter()
+                .enumerate()
+                .filter(|(_, choice)| !choice.disabled)
+                .map(|(index, choice)| {
+                    let (on_pick, value) = (on_pick.clone(), choice.value.clone());
+                    let pick: super::Action =
+                        std::rc::Rc::new(move |this, cx| on_pick(this, value.clone(), cx));
+                    (index, pick)
+                })
+                .collect();
             let rows: Vec<AnyElement> = options
                 .into_iter()
                 .enumerate()
@@ -800,11 +816,19 @@ impl SettingsView {
                             theme,
                         )
                     }
-                    .when(selected, |row| row.bg(theme.accent));
+                    .map(|row| {
+                        let highlighted = highlighted == Some(index);
+                        widgets::select_row_fill(row, highlighted, selected, theme)
+                    });
                     if choice.disabled {
                         row.opacity(0.64).into_any_element()
                     } else {
-                        row.on_click(cx.listener(move |this, _, _, cx| {
+                        row.on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                            if *over && this.menu_at.replace(Some(index)) != Some(index) {
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_menu = None;
                             on_pick(this, value.clone(), cx);
                             cx.notify();

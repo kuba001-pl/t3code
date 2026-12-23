@@ -398,6 +398,18 @@ impl Workspace {
         cx.subscribe_in(
             &session,
             window,
+            |this, _, _: &crate::session::OpenWorkflowRuns, window, cx| {
+                if let Some(view) = &this.workflows {
+                    view.update(cx, |view, cx| {
+                        view.go(crate::workflows::Place::Runs, window, cx);
+                    });
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
             |this, _, event: &crate::session::OpenWorkflowRun, window, cx| {
                 if this.workflows.is_none() {
                     this.workflows = Some(this.make_workflows(window, cx));

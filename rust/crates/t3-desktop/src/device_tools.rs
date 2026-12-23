@@ -1235,7 +1235,6 @@ impl DevicePanel {
                             false,
                             theme,
                         )
-                        .h(px(28.))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.tools.choice = None;
                             this.tools.preset = Some((latitude, longitude));
@@ -1260,7 +1259,6 @@ impl DevicePanel {
                             false,
                             theme,
                         )
-                        .h(px(28.))
                         .when(selected, |row| row.bg(theme.accent))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.tools.choice = None;
