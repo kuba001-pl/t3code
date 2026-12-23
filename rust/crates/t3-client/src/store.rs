@@ -17,15 +17,15 @@ use std::ops::Range;
 use serde_json::Value;
 use t3_protocol::common::{RunStatus, ThreadId, TurnItemId};
 use t3_protocol::serde_util::Extra;
-use t3_protocol::shell::{
-    ProjectShell, ServerKey, ShellLocation, ShellStreamItem, ThreadShell, ThreadStatus,
-};
+use t3_protocol::shell::{ProjectShell, ServerKey, ShellLocation, ShellStreamItem, ThreadShell};
 use t3_protocol::thread::{
     AppThread, ConversationMessage, DomainEvent, DomainEventBody, ItemStatus, MessageRole,
     ProjectedTurnItem, Run, RuntimeRequest, RuntimeRequestStatus, TextDelta, TextDeltaTarget,
     ThreadProjection, ThreadSnapshot, ThreadStreamItem, TurnItem, TurnItemBody, UserInputQuestion,
 };
 use t3_protocol::utf16;
+
+use crate::status::Family;
 
 /// One server's place in its shell stream.
 #[derive(Debug, Clone, Default)]
@@ -44,12 +44,22 @@ pub struct ShellState {
     /// In server order, one server after another.
     pub projects: Vec<ProjectShell>,
     pub threads: HashMap<ThreadId, ThreadShell>,
+    /// What the threads tell about each other.
+    pub family: Family,
 }
 
 impl ShellState {
     /// Applies one shell item; `Ok(true)` when projects or threads changed. A patch this state
     /// can't apply asks for a fresh snapshot (`shellReducer.ts` `missingPatchTarget`).
     pub fn apply(&mut self, server: ServerKey, item: ShellStreamItem) -> Result<bool, NeedsResync> {
+        let changed = self.take(server, item)?;
+        if changed {
+            self.family = Family::of(&self.threads);
+        }
+        Ok(changed)
+    }
+
+    fn take(&mut self, server: ServerKey, item: ShellStreamItem) -> Result<bool, NeedsResync> {
         let feed = self.feeds.entry(server).or_default();
         Ok(match item {
             ShellStreamItem::Synchronized { through_sequence } => {
@@ -137,6 +147,7 @@ impl ShellState {
                 .into_iter()
                 .map(|project| ProjectShell { server, ..project }),
         );
+        self.family = Family::of(&self.threads);
     }
 
     /// Drops everything one server sent.
@@ -144,12 +155,14 @@ impl ShellState {
         self.feeds.remove(&server);
         self.projects.retain(|project| project.server != server);
         self.threads.retain(|_, thread| thread.server != server);
+        self.family = Family::of(&self.threads);
     }
 
     /// Only one server's rows, for a view of that server.
     pub fn of_server(&self, server: ServerKey) -> Self {
         let threads = self.threads.iter();
         Self {
+            family: self.family.clone(),
             feeds: (self.feeds.get(&server).cloned())
                 .map(|feed| (server, feed))
                 .into_iter()
@@ -236,76 +249,6 @@ impl ShellState {
             .collect();
         threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
         threads
-    }
-}
-
-/// What a sidebar row shows for a thread (`client-runtime/src/state/threadStatus.ts`), in
-/// priority order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThreadIndicator {
-    /// An approval is waiting on the user.
-    Approval,
-    /// A question is waiting on the user.
-    Input,
-    /// A guest's message is waiting to be sent or dismissed.
-    Request,
-    Preparing,
-    Working,
-    Failed,
-    /// Finished since the user last opened it.
-    Done,
-    Idle,
-}
-
-impl ThreadIndicator {
-    pub fn of(thread: &ThreadShell) -> Self {
-        if let Some(request) = &thread.pending_runtime_request {
-            match request.kind.as_str() {
-                "user_input" => return Self::Input,
-                "dynamic_tool_call" | "auth_refresh" => {}
-                _ => return Self::Approval,
-            }
-        }
-        if guest_waiting(thread) {
-            return Self::Request;
-        }
-        match thread.status {
-            ThreadStatus::Preparing => Self::Preparing,
-            ThreadStatus::Queued
-            | ThreadStatus::Starting
-            | ThreadStatus::Running
-            | ThreadStatus::Waiting => Self::Working,
-            ThreadStatus::Failed => Self::Failed,
-            ThreadStatus::Completed if unseen_completion(thread) => Self::Done,
-            _ => Self::Idle,
-        }
-    }
-
-    /// The user has to act.
-    pub fn needs_attention(self) -> bool {
-        matches!(self, Self::Approval | Self::Input | Self::Request)
-    }
-}
-
-/// Whether a guest's message waits for the owner (`pendingGuestMessageCount`).
-pub fn guest_waiting(thread: &ThreadShell) -> bool {
-    thread
-        .extra
-        .get("pendingGuestMessageCount")
-        .and_then(Value::as_u64)
-        .is_some_and(|count| count > 0)
-}
-
-/// `hasUnseenCompletion`: the latest run finished (not interrupted or cancelled) after the user
-/// last opened the thread. A thread never opened has nothing to compare against: not unread.
-pub fn unseen_completion(thread: &ThreadShell) -> bool {
-    let field = |name: &str| thread.extra.get(name).and_then(Value::as_str);
-    if thread.status != ThreadStatus::Completed {
-        return false;
-    }
-    match (field("latestRunCompletedAt"), field("lastVisitedAt")) {
-        (Some(completed), Some(visited)) => completed > visited,
-        _ => false,
     }
 }
 

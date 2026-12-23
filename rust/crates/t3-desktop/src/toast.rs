@@ -69,6 +69,8 @@ pub struct Toast {
     pub second_action: Option<Action>,
     /// The buttons leave the toast up: what follows is shown in it.
     pub stays: bool,
+    /// Drawn instead of the kind's own icon (`leadingIcon`).
+    pub icon: Option<(&'static str, fn(&Theme) -> Hsla)>,
 }
 
 impl Toast {
@@ -82,7 +84,13 @@ impl Toast {
             action: None,
             second_action: None,
             stays: false,
+            icon: None,
         }
+    }
+
+    pub fn icon(mut self, name: &'static str, color: fn(&Theme) -> Hsla) -> Self {
+        self.icon = Some((name, color));
+        self
     }
 
     pub fn second_action(
@@ -339,6 +347,11 @@ fn kind_icon(kind: Kind, theme: &Theme) -> Option<(&'static str, Hsla)> {
     })
 }
 
+fn leading_icon(toast: &Toast, theme: &Theme) -> Option<(&'static str, Hsla)> {
+    let own = toast.icon.map(|(name, color)| (name, color(theme)));
+    own.or_else(|| kind_icon(toast.kind, theme))
+}
+
 impl Render for Toasts {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
@@ -519,7 +532,7 @@ fn card(
                                 .flex()
                                 .gap_2()
                                 .when(!trailing, Styled::pr_6)
-                                .children(kind_icon(toast.kind, theme).map(|(name, color)| {
+                                .children(leading_icon(toast, theme).map(|(name, color)| {
                                     div().flex().items_center().h(dp(20.)).child(icon(
                                         name,
                                         dp(16.),

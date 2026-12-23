@@ -9,6 +9,7 @@ mod drop;
 mod groups;
 mod hover_card;
 mod pressure;
+mod status;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -22,7 +23,7 @@ use gpui_kit::{
     Subscription, Task, Window, deferred, div, px, svg,
 };
 use serde_json::Value;
-use t3_client::store::ThreadIndicator;
+use t3_client::status::{ThreadIndicator, unseen_completion};
 use t3_client::t3_protocol::common::{ProjectId, ThreadId};
 use t3_client::t3_protocol::shell::{ProjectShell, ThreadShell};
 
@@ -37,7 +38,7 @@ use crate::theme::{TOPBAR_HEIGHT, Theme};
 use crate::thread_list::Shelves;
 use crate::thread_menu::Entry;
 use crate::thread_rename::Rename;
-use crate::ui::{Tipped, icon, indicator_style, provider_icon, theme};
+use crate::ui::{Tipped, icon, provider_icon, theme};
 use crate::{ToggleSidebar, snooze, time};
 
 /// `rounded-md`.
@@ -56,6 +57,9 @@ pub struct Sidebar {
     project_names: HashMap<ProjectId, String>,
     /// Rebuilds the shelves at the next snooze wake.
     wake_timer: Option<(i64, Task<()>)>,
+    /// The wait for the next change of a drawn duration.
+    tick: Option<Task<()>>,
+    next_tick: std::cell::Cell<Option<i64>>,
     /// The thread whose snooze menu is open.
     snooze_menu: Option<ThreadId>,
     /// The open row or group menu, and what each id does.
@@ -137,6 +141,8 @@ impl Sidebar {
             shelves_for: None,
             project_names: HashMap::new(),
             wake_timer: None,
+            tick: None,
+            next_tick: std::cell::Cell::new(None),
             snooze_menu: None,
             row_menu: None,
             renaming: None,
@@ -507,17 +513,42 @@ impl Sidebar {
         cx: &Context<Self>,
     ) -> AnyElement {
         let look = self.look(session, thread, theme, cx);
-        let status = indicator_style(ThreadIndicator::of(thread), theme);
+        let now_ms = time::now_ms();
+        let status = status::of(session, thread, now_ms, theme);
+        let woke = status.as_ref().is_some_and(|status| status.woke.is_some());
         let label = match status {
-            Some((label, icon_name, color)) => div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(color)
-                .child(icon(icon_name, dp(14.), color))
-                .child(label)
-                .into_any_element(),
+            Some(status) => {
+                let label = div()
+                    .id("status")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(status.color)
+                    .child(icon(status.icon, dp(14.), status.color))
+                    .child(status.label)
+                    .children((status.since).map(|since| self.row_duration(since, now_ms)));
+                match status.woke {
+                    Some(woke) => {
+                        let id = thread.id.clone();
+                        label
+                            .cursor_pointer()
+                            .hover(|label| label.underline())
+                            .tip(t("Dismiss Woke notification"))
+                            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.session.update(cx, |session, cx| {
+                                    session.acknowledge_woke(id.clone(), woke.clone(), cx);
+                                });
+                            }))
+                            .into_any_element()
+                    }
+                    None => label.into_any_element(),
+                }
+            }
             None => div()
                 .text_color(theme.secondary_label)
                 .child(time::relative(
@@ -541,7 +572,7 @@ impl Sidebar {
                 .items_stretch()
                 .justify_end()
                 .text_xs()
-                .when(!show_controls, |slot| {
+                .when(!show_controls || woke, |slot| {
                     slot.child(badge.unwrap_or_else(|| {
                         div().flex().items_center().child(label).into_any_element()
                     }))
@@ -728,13 +759,15 @@ impl Sidebar {
         // `shouldRecedeThreadListRow`: busy rows, and read rows with nothing new (an approval
         // the user has seen included), step back.
         let recede = !active
-            && match ThreadIndicator::of(thread) {
-                ThreadIndicator::Idle | ThreadIndicator::Working | ThreadIndicator::Preparing => {
-                    true
-                }
-                ThreadIndicator::Approval => !t3_client::store::unseen_completion(thread),
+            && match session.shell.family.indicator(thread) {
+                ThreadIndicator::Idle
+                | ThreadIndicator::Working
+                | ThreadIndicator::Waiting
+                | ThreadIndicator::Preparing => true,
+                ThreadIndicator::Approval => !unseen_completion(thread),
                 _ => false,
-            };
+            }
+            && snooze::woke_at(thread, time::now_ms()).is_none();
         let project = session
             .shell
             .projects
@@ -1299,13 +1332,7 @@ impl Sidebar {
         };
         let session = self.session.read(cx);
         let undo = session.undo.as_ref().map(|notice| {
-            let label = match crate::keybindings::shortcut("thread.undo", "mod+z", cx) {
-                Some(spec) => tr!(
-                    "{shortcut} to undo",
-                    shortcut = crate::keybindings::label(&spec)
-                ),
-                None => t("Undo").to_owned(),
-            };
+            let label = crate::session::UndoNotice::undo_label(cx);
             let session = self.session.clone();
             div()
                 .flex()
@@ -1657,6 +1684,7 @@ impl Render for Sidebar {
                 list.children(open.map(|thread| self.row(thread, section, &rows, cx)))
             };
         }
+        self.schedule_tick(cx);
         let background = if crate::theme::is_mobile(window) {
             crate::theme::sidebar_sheet_surface(&theme)
         } else {

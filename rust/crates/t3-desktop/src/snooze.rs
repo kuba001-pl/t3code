@@ -38,7 +38,7 @@ pub fn effective(thread: &ThreadShell, now_ms: i64) -> bool {
             _ => return false,
         }
     }
-    if t3_client::store::guest_waiting(thread) {
+    if t3_client::status::guest_waiting(thread) {
         return false;
     }
     if matches!(thread.status, ThreadStatus::Failed) {
@@ -53,6 +53,37 @@ pub fn effective(thread: &ThreadShell, now_ms: i64) -> bool {
     true
 }
 
+/// `threadWokeAt`: when the thread's snooze ended, by its timer or by something new.
+pub fn woke_at(thread: &ThreadShell, now_ms: i64) -> Option<String> {
+    let until = snoozed_until(thread)?;
+    let wakes = time::parse_iso_ms(until)?;
+    if effective(thread, now_ms) {
+        return None;
+    }
+    let snoozed = field(thread, "snoozedAt").and_then(time::parse_iso_ms);
+    let since = |at: &str| {
+        let at = time::parse_iso_ms(at);
+        at.is_some_and(|at| snoozed.is_none_or(|snoozed| at > snoozed))
+    };
+    let failed = matches!(thread.status, ThreadStatus::Failed)
+        .then(|| field(thread, "latestRunCompletedAt"))
+        .flatten()
+        .filter(|at| since(at));
+    let question = thread.pending_runtime_request.as_ref();
+    let question = question
+        .filter(|request| request.kind == "user_input")
+        .map(|request| request.created_at.as_str())
+        .filter(|at| since(at));
+    let raised = failed.max(question).or_else(|| {
+        let asks = thread.pending_runtime_request.is_some();
+        (asks || t3_client::status::guest_waiting(thread)).then_some(thread.updated_at.as_str())
+    });
+    match raised {
+        Some(at) => Some(at.to_owned()),
+        None => (wakes <= now_ms).then(|| until.to_owned()),
+    }
+}
+
 /// `canSnooze`: nothing waiting on the user but a question, and no turn about to start.
 pub fn can_snooze(thread: &ThreadShell) -> bool {
     if thread
@@ -63,7 +94,7 @@ pub fn can_snooze(thread: &ThreadShell) -> bool {
         return false;
     }
     // A waiting guest message would wake it at once.
-    !t3_client::store::guest_waiting(thread)
+    !t3_client::status::guest_waiting(thread)
         && !matches!(
             thread.status,
             ThreadStatus::Preparing | ThreadStatus::Queued | ThreadStatus::Starting

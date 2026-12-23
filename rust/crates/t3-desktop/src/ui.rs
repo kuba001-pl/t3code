@@ -7,7 +7,7 @@ use gpui_kit::{
     App, Div, ElementId, FontWeight, Hsla, InteractiveElement, ParentElement, Pixels, SharedString,
     Stateful, Styled, Svg, div, px, svg,
 };
-use t3_client::store::ThreadIndicator;
+use t3_client::status::ThreadIndicator;
 
 use crate::i18n::t;
 use crate::prefs::dp;
@@ -257,9 +257,27 @@ pub fn indicator_style(
         ),
         ThreadIndicator::Request => (t("Request"), "user-round", crate::guest_share::ink(theme)),
         ThreadIndicator::Preparing => (t("Setting up"), "circle-dashed", theme.info_foreground),
-        ThreadIndicator::Working => (t("Working"), "circle-dashed", theme.info_foreground),
-        ThreadIndicator::Failed => (t("Failed"), "circle-alert", theme.error_foreground),
-        ThreadIndicator::Done => (t("Done"), "circle-check", theme.success_foreground),
+        ThreadIndicator::Working => (
+            crate::i18n::meaning(0xa64b_f8a4_9e0b_84ca, "Working"),
+            "circle-dashed",
+            theme.info_foreground,
+        ),
+        ThreadIndicator::Waiting => (
+            crate::i18n::meaning(0x9842_8804_93c5_d4b3, "Waiting"),
+            "circle-dot-dashed",
+            theme.muted_foreground,
+        ),
+        ThreadIndicator::Limited => (t("Limited"), "circle-alert", theme.warning_foreground),
+        ThreadIndicator::Failed => (
+            crate::i18n::meaning(0xf2c2_d925_38d1_21a6, "Failed"),
+            "circle-alert",
+            theme.error_foreground,
+        ),
+        ThreadIndicator::Done => (
+            crate::i18n::meaning(0x3289_313a_9cc9_2802, "Done"),
+            "circle-check",
+            theme.success_foreground,
+        ),
         ThreadIndicator::Idle => return None,
     })
 }

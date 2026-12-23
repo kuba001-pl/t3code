@@ -459,6 +459,11 @@ fn run(
             });
         }
         // `toast <plain|success|info|warning|error> <title>[|<description>]`.
+        "alerts" => eprintln!(
+            "[automation] alerts {}\n{}",
+            workspace.notifier.read(cx).describe(),
+            workspace.announcer.read(cx).describe()
+        ),
         "toast" => {
             let (kind, text) = rest.split_once(' ').unwrap_or((rest, ""));
             let kind = match kind {

@@ -142,7 +142,7 @@ fn shell_deltas_track_a_running_thread() {
             "a delta at or below the cursor is dropped"
         );
         for thread in shell.threads.values() {
-            let indicator = ThreadIndicator::of(thread);
+            let indicator = shell.family.indicator(thread);
             let seen = indicators.entry(thread.id.clone()).or_default();
             if seen.last() != Some(&indicator) {
                 seen.push(indicator);

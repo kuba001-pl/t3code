@@ -578,7 +578,9 @@ impl Session {
             return;
         };
         let field = |name: &str| thread.extra.get(name).and_then(Value::as_str);
-        let visited_at = thread.updated_at.clone();
+        // A visit older than the wake would leave the row's Woke standing.
+        let woke = crate::snooze::woke_at(thread, crate::time::now_ms());
+        let visited_at = thread.updated_at.clone().max(woke.unwrap_or_default());
         let opened = self.open_visit.as_ref() == Some(id);
         let unseen_completion = match (field("latestRunCompletedAt"), field("lastVisitedAt")) {
             (Some(completed), Some(visited)) => completed > visited,
@@ -612,6 +614,18 @@ impl Session {
         };
         self.last_visit = Some((id.clone(), visited_at));
         self.open_visit = None;
+        self.dispatch(command, cx, |_, _| {});
+    }
+
+    /// Dismisses the row's Woke without opening the thread (`useAcknowledgeThreadWoke`).
+    pub fn acknowledge_woke(&mut self, id: ThreadId, woke: String, cx: &mut Context<Self>) {
+        let command = Command::ThreadVisit {
+            command_id: new_id(),
+            thread_id: id,
+            visited_at: woke,
+            opened: None,
+            search_query: None,
+        };
         self.dispatch(command, cx, |_, _| {});
     }
 
@@ -1292,6 +1306,11 @@ impl Session {
             _expiry: expiry,
         });
         self.undo_claims_shortcut = true;
+        let summary = self.undo.as_ref().map(UndoNotice::spoken);
+        let summary = summary.unwrap_or_default();
+        let label = UndoNotice::undo_label(cx);
+        let words = tr!("{summary}, {label}", summary, label);
+        crate::announce::announce(words, Some("thread-undo-notice"), cx);
         cx.notify();
     }
 
@@ -1325,6 +1344,7 @@ impl Session {
         let Some(notice) = self.undo.take() else {
             return false;
         };
+        crate::announce::announce(notice.undone(), None, cx);
         for action in notice.actions {
             let (kind, thread_id, fields, failure) = match action {
                 UndoAction::Settled {
@@ -1603,6 +1623,7 @@ impl Session {
             .filter(|thread| crate::thread_list::is_pinned(thread));
         let key = crate::thread_order::top_pin_key(pinned);
         self.pin_at(thread_id, key, t("Failed to pin thread"), cx);
+        crate::announce::announce(t("Pinned 1 thread").to_owned(), None, cx);
     }
 
     fn pin_at(
@@ -3008,6 +3029,54 @@ impl UndoNotice {
             Some(UndoAction::Unpinned { .. }) => tr!("Unpinned {count},", count),
             Some(UndoAction::Discarded { .. }) => tr!("Discarded {count},", count),
             None => String::new(),
+        }
+    }
+
+    /// `SUMMARY`: the same for a screen reader, which hears it apart from the row it is about.
+    fn spoken(&self) -> String {
+        let (one, many) = match self.actions.first() {
+            Some(UndoAction::Settled { .. }) => ("Settled {n} thread", "Settled {n} threads"),
+            Some(UndoAction::Snoozed { .. }) => ("Snoozed {n} thread", "Snoozed {n} threads"),
+            Some(UndoAction::Archived { .. }) => ("Archived {n} thread", "Archived {n} threads"),
+            Some(UndoAction::Unpinned { .. }) => ("Unpinned {n} thread", "Unpinned {n} threads"),
+            Some(UndoAction::Discarded { .. }) => ("Discarded {n} draft", "Discarded {n} drafts"),
+            None => return String::new(),
+        };
+        crate::i18n::counted(self.actions.len(), one, many)
+    }
+
+    /// `UNDONE`.
+    fn undone(&self) -> String {
+        let (one, many) = match self.actions.first() {
+            Some(UndoAction::Settled { .. }) => {
+                ("Undid settle of {n} thread", "Undid settle of {n} threads")
+            }
+            Some(UndoAction::Snoozed { .. }) => {
+                ("Undid snooze of {n} thread", "Undid snooze of {n} threads")
+            }
+            Some(UndoAction::Archived { .. }) => (
+                "Undid archive of {n} thread",
+                "Undid archive of {n} threads",
+            ),
+            Some(UndoAction::Unpinned { .. }) => {
+                ("Undid unpin of {n} thread", "Undid unpin of {n} threads")
+            }
+            Some(UndoAction::Discarded { .. }) => {
+                ("Undid discard of {n} draft", "Undid discard of {n} drafts")
+            }
+            None => return String::new(),
+        };
+        crate::i18n::counted(self.actions.len(), one, many)
+    }
+
+    /// The way to take it back (`threadUndoLabel`).
+    pub fn undo_label(cx: &App) -> String {
+        match crate::keybindings::shortcut("thread.undo", "mod+z", cx) {
+            Some(spec) => tr!(
+                "{shortcut} to undo",
+                shortcut = crate::keybindings::label(&spec)
+            ),
+            None => t("Undo").to_owned(),
         }
     }
 }

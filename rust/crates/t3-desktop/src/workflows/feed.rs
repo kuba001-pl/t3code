@@ -500,10 +500,10 @@ impl WorkflowsView {
         let Some(shell) = self.agent_thread(beat.thread.as_ref(), cx) else {
             return ("working", false);
         };
-        let indicator = t3_client::store::ThreadIndicator::of(shell);
-        if indicator == t3_client::store::ThreadIndicator::Input {
+        let indicator = self.session.read(cx).shell.family.indicator(shell);
+        if indicator == t3_client::status::ThreadIndicator::Input {
             (t("Asks you"), true)
-        } else if indicator == t3_client::store::ThreadIndicator::Approval {
+        } else if indicator == t3_client::status::ThreadIndicator::Approval {
             (t("waits for your approval"), true)
         } else if matches!(
             shell

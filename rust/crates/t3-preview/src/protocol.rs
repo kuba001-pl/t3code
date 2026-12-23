@@ -14,6 +14,7 @@ pub enum Kind {
     Font,
     Notebook,
     Archive,
+    Sound,
     Sqlite,
     /// OpenDocument files and rich text.
     Document,
@@ -74,6 +75,10 @@ pub enum Request {
     Chapter {
         index: usize,
     },
+    /// The sound's next piece, from this second when given.
+    Samples {
+        from: Option<f64>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -129,6 +134,17 @@ pub enum Reply {
     },
     Book(Book),
     Chapter(Chapter),
+    /// A sound that can be played, in seconds.
+    Sound {
+        duration: f64,
+        rate: u32,
+        channels: u16,
+    },
+    /// Interleaved 16-bit samples, little endian, from this second.
+    Samples {
+        at: f64,
+        last: bool,
+    },
     Ready,
 }
 

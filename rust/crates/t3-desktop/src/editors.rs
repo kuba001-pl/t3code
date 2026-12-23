@@ -313,10 +313,13 @@ impl Session {
     ) {
         let failure = failure.into();
         let path = payload["cwd"].as_str().unwrap_or_default().to_owned();
+        let editor = label(payload["editor"].as_str().unwrap_or_default());
         self.rpc("shell.openInEditor", payload, cx, move |_, result, cx| {
             if result.is_err() {
                 let toast = crate::toast::Toast::new(crate::toast::Kind::Error, failure);
                 crate::toast::show(toast.description(path), cx);
+            } else if !editor.is_empty() {
+                crate::announce::announce(tr!("Opened in {editor}", editor), None, cx);
             }
         });
     }

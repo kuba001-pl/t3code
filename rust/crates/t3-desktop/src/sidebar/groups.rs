@@ -9,11 +9,12 @@ use gpui_kit::{
     Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, point,
     px,
 };
-use t3_client::store::{ThreadIndicator, unseen_completion};
+use t3_client::status::{Family, ThreadIndicator, unseen_completion};
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
 use super::drag::Key;
+use super::status;
 use super::{Pick, Section, Sidebar, draft_mark, is_open, snooze_label};
 use crate::context_menu::{Item, MenuState};
 use crate::i18n::t;
@@ -24,7 +25,7 @@ use crate::theme::Theme;
 use crate::thread_groups::{self, Request};
 use crate::thread_list::{Group, group, is_pinned};
 use crate::thread_menu::ThreadSnooze;
-use crate::ui::{icon, indicator_style};
+use crate::ui::icon;
 use crate::{snooze, time};
 
 /// What every row of one frame reads.
@@ -61,8 +62,8 @@ pub(super) fn fold_key(section: Section, group: &Group) -> (String, bool) {
 }
 
 /// `resolveProjectFolderDot`: what a folded group has to say.
-fn dot(threads: &[&ThreadShell], theme: &Theme) -> Option<gpui_kit::Hsla> {
-    let indicators: Vec<_> = threads.iter().map(|t| ThreadIndicator::of(t)).collect();
+fn dot(threads: &[&ThreadShell], family: &Family, theme: &Theme) -> Option<gpui_kit::Hsla> {
+    let indicators: Vec<_> = threads.iter().map(|t| family.indicator(t)).collect();
     let any = |test: fn(&ThreadIndicator) -> bool| indicators.iter().any(test);
     if any(|indicator| indicator.needs_attention()) {
         Some(theme.warning)
@@ -243,7 +244,7 @@ impl Sidebar {
             .children(
                 outline
                     .folded
-                    .then(|| dot(members, theme))
+                    .then(|| dot(members, &self.session.read(cx).shell.family, theme))
                     .flatten()
                     .map(|color| div().flex_none().size(dp(6.)).rounded_full().bg(color)),
             )
@@ -383,8 +384,8 @@ impl Sidebar {
                 .filter(|_| outline.wake.is_none())
                 .map(|until| snooze_label(until, theme))
         } else {
-            indicator_style(ThreadIndicator::of(thread), theme)
-                .map(|(_, glyph, color)| icon(glyph, dp(12.), color).into_any_element())
+            status::of(session, thread, time::now_ms(), theme)
+                .map(|status| icon(status.icon, dp(12.), status.color).into_any_element())
         };
         let title = match self.rename_input(thread, theme, cx) {
             Some(input) => input.mx(dp(-4.)),

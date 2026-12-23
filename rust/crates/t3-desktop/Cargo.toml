@@ -54,6 +54,8 @@ tokio = { workspace = true, features = ["fs", "io-util", "process"] }
 tokio-tungstenite.workspace = true
 url.workspace = true
 uuid.workspace = true
+cpal = { version = "0.18.2", default-features = false }
+accesskit = "0.25.2"
 
 [build-dependencies]
 flate2 = "1"

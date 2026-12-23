@@ -73,6 +73,9 @@ pub struct Workspace {
     focus: gpui_kit::FocusHandle,
     _palette_events: Option<gpui_kit::Subscription>,
     pub activity: Entity<crate::activity::Activity>,
+    pub notifier: Entity<crate::notify::Notifier>,
+    pub announcer: Entity<crate::announce::Announcer>,
+    window_title: String,
     pub toasts: Entity<crate::toast::Toasts>,
     /// The settings modal (`/settings/...`), and the one playing its close transition.
     pub settings: Option<Entity<crate::settings::SettingsView>>,
@@ -719,6 +722,14 @@ impl Workspace {
         )
         .detach();
         let activity = cx.new(|cx| crate::activity::Activity::new(session.clone(), window, cx));
+        let notifier = cx.new(|cx| crate::notify::Notifier::new(session.clone(), window, cx));
+        let announcer = crate::announce::Announcer::new(session.clone(), cx);
+        cx.observe_in(&session, window, |this, _, window, cx| {
+            this.name_window(window, cx)
+        })
+        .detach();
+        cx.observe_global_in::<crate::settings::store::ClientSettings>(window, Self::name_window)
+            .detach();
         let toasts = crate::toast::stack(cx);
         // `readInitialThreadSidebarWidth`: a stored width, at least 13rem.
         if let Some(width) = crate::settings::store::client_value("threadSidebarWidth", cx).as_f64()
@@ -752,6 +763,9 @@ impl Workspace {
             palette_return: None,
             _palette_events: None,
             activity,
+            notifier,
+            announcer,
+            window_title: String::new(),
             toasts,
             settings: None,
             usage: None,
@@ -1948,6 +1962,17 @@ impl Workspace {
     /// `FirstRunGate`: once the shell and the providers are in, a computer that has never
     /// finished onboarding gets the Welcome page if it is fresh (no projects, at most one
     /// thread); otherwise onboarding is recorded as done, like `persistCompletion`.
+    /// The system's title for the window: the open thread, or the app.
+    fn name_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let for_reader = crate::settings::store::client_value("screenReaderWindowTitle", cx)
+            == serde_json::Value::Bool(true);
+        let title = crate::announce::window_title(self.session.read(cx), for_reader);
+        if self.window_title != title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
+    }
+
     fn check_first_run(&mut self, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         if session.needs_pairing() {
@@ -2513,6 +2538,7 @@ impl Render for Workspace {
         .children(self.device_setup.clone())
         .children(self.confirm_dialog(cx))
         .child(self.toasts.clone())
+        .child(self.announcer.clone())
         // Painted last: closes the automation frame log's timing of this frame.
         .child(
             gpui_kit::canvas(

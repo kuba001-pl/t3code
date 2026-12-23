@@ -2526,7 +2526,7 @@ fn status_pill(
     thread: &ThreadShell,
     theme: &Theme,
 ) -> Option<(&'static str, Hsla, Hsla)> {
-    use t3_client::store::ThreadIndicator;
+    use t3_client::status::ThreadIndicator;
     let tone = |light: u32, dot: u32, dark: u32, alpha: f32| {
         let hex = |hex: u32| Hsla::from(gpui_kit::rgb(hex));
         if theme.is_dark() {
@@ -2538,10 +2538,10 @@ fn status_pill(
     let muted = theme.sidebar_muted_foreground;
     let working = || tone(0x00_84_d1, 0x00_a6_f4, 0x74_d4_ff, 0.8);
     let flag = |name: &str| thread.extra.get(name) == Some(&Value::Bool(true));
-    let indicator = ThreadIndicator::of(thread);
+    let indicator = session.shell.family.indicator(thread);
     let active = matches!(
         indicator,
-        ThreadIndicator::Working | ThreadIndicator::Preparing
+        ThreadIndicator::Working | ThreadIndicator::Preparing | ThreadIndicator::Waiting
     );
     let away = match session.machine(thread.server).status {
         _ if !active => None,
@@ -2566,14 +2566,16 @@ fn status_pill(
             (t("Guest Request"), (ink, ink))
         }
         _ if away.is_some() => (away.unwrap_or_default(), (muted, muted)),
-        ThreadIndicator::Working if flag("blockedOnThreadWait") => (t("Waiting"), (muted, muted)),
+        ThreadIndicator::Waiting => (t("Waiting"), (muted, muted)),
         ThreadIndicator::Working
             if !matches!(thread.status, ThreadStatus::Queued | ThreadStatus::Starting) =>
         {
             (t("Working"), working())
         }
         ThreadIndicator::Working | ThreadIndicator::Preparing => (t("Connecting"), working()),
-        ThreadIndicator::Failed => (t("Failed"), tone(0xe7_00_0b, 0xfb_2c_36, 0xff_a2_a2, 0.9)),
+        ThreadIndicator::Failed | ThreadIndicator::Limited => {
+            (t("Failed"), tone(0xe7_00_0b, 0xfb_2c_36, 0xff_a2_a2, 0.9))
+        }
         _ if plan_ready => (
             t("Plan Ready"),
             tone(0x7f_22_fe, 0x8e_51_ff, 0xc4_b4_ff, 0.9),

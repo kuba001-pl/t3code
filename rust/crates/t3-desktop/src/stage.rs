@@ -65,6 +65,14 @@ pub fn channel(session: &Session) -> Option<Channel> {
     }
 }
 
+/// `resolveServerBackedAppDisplayName`.
+pub fn app_name(session: &Session) -> String {
+    match channel(session) {
+        Some(channel) => format!("T3 Code ({})", channel.name()),
+        None => "T3 Code".to_owned(),
+    }
+}
+
 /// `useEnvironmentIdentificationMode` and what it draws. Themes other than the built-in ones with
 /// artwork of their own show the pill in its place.
 pub fn mark(channel: Option<Channel>, appearance: Appearance, cx: &mut App) -> Mark {
