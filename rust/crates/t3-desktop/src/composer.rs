@@ -6,7 +6,9 @@ mod attachments;
 mod draft_store;
 mod handoff;
 pub mod keys;
+mod lists;
 mod queued;
+mod rich;
 pub use attachments::{ConfirmRemoveImage, DraftRow, SavedDraft, SavedDrafts, draft_written};
 
 use std::collections::{HashMap, HashSet};
@@ -70,6 +72,8 @@ pub struct Composer {
     input: Entity<TextareaState>,
     /// The chips last given to the input, and whether its height must be laid out again.
     chip_ids: Vec<String>,
+    /// The selection the text's Markdown was last drawn for.
+    drawn_for: std::ops::Range<usize>,
     chips_settle: bool,
     picker_search: Entity<InputState>,
     placeholder: &'static str,
@@ -148,6 +152,15 @@ impl Composer {
                         }
                         _ => {}
                     }
+                }),
+                // Marks show around the caret, wherever it was put.
+                cx.observe(&input, |this, input, cx| {
+                    if input.read(cx).selected_range() != this.drawn_for {
+                        this.sync_chips(cx);
+                    }
+                }),
+                cx.observe_global::<crate::settings::store::ClientSettings>(|this, cx| {
+                    this.sync_chips(cx);
                 }),
                 cx.observe(&permissions, |_, _, cx| cx.notify()),
                 // Whatever changed the draft, the copy on disk follows.
@@ -234,6 +247,7 @@ impl Composer {
             child_approvals,
             input,
             chip_ids: Vec::new(),
+            drawn_for: 0..0,
             chips_settle: false,
             picker_search,
             placeholder: t(PLACEHOLDER),
@@ -631,6 +645,72 @@ impl Composer {
         mentions::rank_commands(items, &trigger.query)
     }
 
+    /// Ticks or clears the task whose mark is at `range`; the caret stays where it is.
+    fn tick_task(
+        &mut self,
+        range: std::ops::Range<usize>,
+        done: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.input.read(cx).value();
+        let Some(open) = text.get(range.clone()).and_then(|mark| mark.find('[')) else {
+            return;
+        };
+        let at = range.start + open + 1;
+        self.input.update(cx, |input, cx| {
+            let selection = input.selected_range();
+            // Its token stands for the whole mark, so the letter in it cannot be replaced alone.
+            let mark = &text[range.clone()];
+            let next = format!(
+                "{}{}{}",
+                &mark[..at - range.start],
+                if done { "x" } else { " " },
+                &mark[at - range.start + 1..]
+            );
+            input.set_selected_range(range, cx);
+            input.insert(next, window, cx);
+            input.set_selected_range(selection, cx);
+        });
+        self.sync_chips(cx);
+        cx.notify();
+    }
+
+    fn is_rich(&self, cx: &mut App) -> bool {
+        crate::settings::store::client_value("composerRichTextEnabled", cx) != false
+    }
+
+    /// Edits the list the caret is in; false when it is in none.
+    fn edit_list(
+        &mut self,
+        edit: fn(&str, usize) -> Option<lists::Edit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_rich(cx) || self.active_question(cx).is_some() {
+            return false;
+        }
+        let input = self.input.read(cx);
+        let selection = input.selected_range();
+        let text = input.value();
+        if !selection.is_empty() || input.is_composing() {
+            return false;
+        }
+        let Some(edit) = edit(&text, selection.start) else {
+            return false;
+        };
+        self.input.update(cx, |input, cx| {
+            input.set_selected_range(edit.range, cx);
+            input.insert(edit.text, window, cx);
+            input.set_selected_range(edit.caret..edit.caret, cx);
+        });
+        self.typed_answer(cx);
+        self.sync_chips(cx);
+        self.follow_mentions(cx);
+        cx.notify();
+        true
+    }
+
     /// Re-derives the prompt's chips from its text (`collectComposerInlineTokens`), so the
     /// editor shows each reference as one atomic chip while the text keeps its source.
     fn sync_chips(&mut self, cx: &mut Context<Self>) {
@@ -668,7 +748,22 @@ impl Composer {
             self.chip_ids = ids;
             self.chips_settle = true;
         }
+        let selection = self.input.read(cx).selected_range();
+        self.drawn_for = selection.clone();
+        let taken: Vec<_> = chips.iter().map(|(range, _, _)| range.clone()).collect();
+        // An answer is plain text.
+        let rich = if self.is_rich(cx) && self.active_question(cx).is_none() {
+            rich::format(&text, &selection, &taken, theme(cx))
+        } else {
+            rich::Rich::default()
+        };
         let mut content = InputContent::new(text.clone());
+        for (range, sign) in rich.signs {
+            let token = sign.token(&text[range.clone()]);
+            if let Ok(next) = content.clone().with_token(range, token) {
+                content = next;
+            }
+        }
         for (range, chip, label) in chips {
             let token =
                 InlineToken::new(chip.id(), text[range.clone()].to_owned()).with_label(label);
@@ -678,6 +773,8 @@ impl Composer {
         }
         self.input.update(cx, |input, cx| {
             let _ = input.set_tokens(content, cx);
+            input.set_decorations(rich.styles, cx);
+            input.set_font_families(rich::families(rich.code), cx);
         });
         self.reconcile_files(&text, cx);
     }
@@ -872,7 +969,15 @@ impl Composer {
             return;
         }
         let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
-        if self.menu_key(&keystroke.key, plain, modifiers.shift, window, cx) {
+        let taken = self.menu_key(&keystroke.key, plain, modifiers.shift, window, cx)
+            || plain
+                && match (keystroke.key.as_str(), modifiers.shift) {
+                    ("enter", true) => self.edit_list(lists::enter, window, cx),
+                    ("tab", false) => self.edit_list(lists::indent, window, cx),
+                    ("tab", true) => self.edit_list(lists::outdent, window, cx),
+                    _ => false,
+                };
+        if taken {
             cx.stop_propagation();
         }
     }
@@ -1363,6 +1468,9 @@ impl Composer {
             _ => false,
         };
         if needed && !secondary {
+            if self.edit_list(lists::enter, window, cx) {
+                return;
+            }
             self.input
                 .update(cx, |input, cx| input.insert("\n", window, cx));
             return;
@@ -1575,9 +1683,19 @@ impl Composer {
         let session = self.session.clone();
         let composer = cx.entity().downgrade();
         let attached = self.attachment_chips(cx);
+        let ticked = composer.clone();
         Textarea::new(&self.input)
+            .on_token_click(move |event, window, cx| {
+                if let Some(rich::Sign::Task(done)) = rich::Sign::of(event.token()) {
+                    let range = event.range();
+                    let _ = ticked.update(cx, |this, cx| this.tick_task(range, !done, window, cx));
+                }
+            })
             .token(move |token, _, cx| {
                 let label = token.token().label().to_string();
+                if let Some(sign) = rich::Sign::of(token.token()) {
+                    return sign.render(theme(cx));
+                }
                 let Some(chip) = crate::chips::Chip::from_id(token.token().id()) else {
                     return div().child(label).into_any_element();
                 };

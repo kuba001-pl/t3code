@@ -34,6 +34,7 @@ pub(crate) struct FontSpan {
     pub(crate) range: Range<usize>,
     pub(crate) weight: Option<FontWeight>,
     pub(crate) style: Option<FontStyle>,
+    pub(crate) family: Option<gpui::SharedString>,
 }
 
 impl FontSpan {
@@ -41,6 +42,7 @@ impl FontSpan {
         Font {
             weight: self.weight.unwrap_or(base.weight),
             style: self.style.unwrap_or(base.style),
+            family: self.family.clone().unwrap_or_else(|| base.family.clone()),
             ..base.clone()
         }
     }
@@ -2349,6 +2351,7 @@ mod tests {
             range,
             weight: Some(FontWeight::BOLD),
             style: None,
+            family: None,
         };
         let mut wrapper = TextWrapper::new(test_font(), px(14.), Some(px(100.)));
         wrapper.font_spans = Rc::from([bold(2..6), bold(10..12)]);

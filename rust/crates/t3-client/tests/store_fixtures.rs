@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
+use t3_client::status::ThreadIndicator;
 use t3_client::store::{
-    DraftAnswer, NeedsResync, RowsChange, ShellState, ThreadDetail, ThreadIndicator, build_answers,
+    DraftAnswer, NeedsResync, RowsChange, ShellState, ThreadDetail, build_answers,
     is_option_selected, resolve_answer, set_custom_answer, toggle_option,
 };
 use t3_client::t3_protocol::common::RunStatus;

@@ -8,3 +8,5 @@ Patched third-party crates, wired in through `[patch.crates-io]` in `rust/Cargo.
   can set the colour of the text it covers (`ink`), and `RenderedText::runs` gives the stretches a
   phrase can be read across. Both are for find in a thread, whose matches have their own text
   colour in the web app and never cross a paragraph or table cell.
+  A text input can draw ranges in another font family (`set_font_families`), wrapped as drawn: the
+  composer shows code as it is typed.

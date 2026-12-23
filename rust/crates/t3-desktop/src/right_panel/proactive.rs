@@ -543,7 +543,7 @@ mod tests {
         let mut thread = Thread::new();
         thread.offers.running = Some("r1".into());
         thread.look();
-        let mut add = |thread: &mut Thread, id: &str| {
+        let add = |thread: &mut Thread, id: &str| {
             thread.offers.subagents.insert(id.into());
             thread.offers.active_subagents.insert(id.into());
             thread.offers.subagents_active = true;
