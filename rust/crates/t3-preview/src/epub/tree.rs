@@ -117,10 +117,9 @@ fn prefixed(uri: Option<&str>, name: &str) -> String {
     }
 }
 
-/// XML as ebooks write it: a document type without its own declarations is passed over, and
-/// HTML's named characters are known.
+/// XML as ebooks write it, with HTML's named characters.
 pub fn parse(source: &str) -> Result<Element, Failure> {
-    let source = characters(&without_doctype(source)?);
+    let source = characters(source);
     let document = xml::parse(&source)?;
     fn convert(node: roxmltree::Node) -> Option<Node> {
         if node.is_text() {
@@ -146,26 +145,6 @@ pub fn parse(source: &str) -> Result<Element, Failure> {
         children: document.root().children().filter_map(convert).collect(),
         ..Element::default()
     })
-}
-
-fn without_doctype(source: &str) -> Result<String, Failure> {
-    let mark = b"<!doctype";
-    let at = source
-        .as_bytes()
-        .windows(mark.len())
-        .position(|part| part.eq_ignore_ascii_case(mark));
-    let Some(at) = at else {
-        return Ok(source.to_owned());
-    };
-    let rest = &source[at..];
-    let end = rest.find('>').ok_or(Failure::XmlInvalid)?;
-    let declares = rest[..end]
-        .split_once('[')
-        .is_some_and(|(_, inside)| !inside.trim_end().trim_end_matches(']').trim().is_empty());
-    if declares {
-        return Err(Failure::XmlInvalid);
-    }
-    Ok(format!("{} {}", &source[..at], &rest[end + 1..]))
 }
 
 fn characters(source: &str) -> String {

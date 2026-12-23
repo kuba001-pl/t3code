@@ -9,14 +9,16 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ListAlignment,
     ListOffset, ListState, ParentElement, Pixels, Render, SharedString, Size,
-    StatefulInteractiveElement, Styled, Task, Window, canvas, div, img, list, px,
+    StatefulInteractiveElement, Styled, Task, Window, div, img, list, px,
 };
 use t3_preview::protocol::{Book, BookPlace, Chapter, Reply, Request};
 
-use super::document::{Pictures, load_pictures, named_pictures, picture_source, reading_tools};
+use super::document::{
+    Pictures, installed, load_pictures, measured, named_pictures, picture_source, reading_tools,
+};
 use super::notebook::html_style;
 use super::worker::{REQUEST_TIME, Worker};
-use super::{border, loading, no_preview, picker, redraw, scroll_list, stopped_text, tool};
+use super::{border, loading, no_preview, picker, scroll_list, stopped_text, tool};
 use crate::attachments::size_label;
 use crate::theme::Theme;
 use crate::ui::theme;
@@ -59,10 +61,6 @@ impl BookView {
             }
         })
         .detach();
-        let installed = cx.text_system().all_font_names();
-        let serif = SERIFS
-            .into_iter()
-            .find(|name| installed.iter().any(|known| known == name));
         let mut places = book.contents.clone();
         for index in 0..book.chapters.len() {
             if !book.contents.iter().any(|place| place.index == index) {
@@ -88,7 +86,7 @@ impl BookView {
             worker,
             list: ListState::new(0, ListAlignment::Top, px(400.)),
             room: Rc::default(),
-            serif: serif.unwrap_or("serif").into(),
+            serif: installed(&SERIFS, cx),
             focus: cx.focus_handle(),
             task: Task::ready(()),
         };
@@ -195,7 +193,7 @@ impl BookView {
         if forward {
             linear.find(|at| *at > self.chapter)
         } else {
-            linear.filter(|at| *at < self.chapter).last()
+            linear.rfind(|at| *at < self.chapter)
         }
     }
 
@@ -320,19 +318,6 @@ impl BookView {
     }
 
     fn picture(&self, index: usize, cx: &Context<Self>) -> AnyElement {
-        let room = self.room.clone();
-        let view = cx.entity().downgrade();
-        let measure = canvas(
-            move |bounds, window, cx| {
-                if room.get() != Some(bounds.size) {
-                    room.set(Some(bounds.size));
-                    redraw(&view, window, cx);
-                }
-            },
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .size_full();
         let picture = self.pictures.get(&format!("picture:{index}")).cloned();
         let shown = picture.zip(self.room.get()).map(|(picture, room)| {
             let size = picture.size(0).map(|side| side.0 as f32);
@@ -356,7 +341,7 @@ impl BookView {
             .flex_1()
             .min_h_0()
             .bg(gpui_kit::white())
-            .child(measure)
+            .child(measured(&self.room, cx))
             .child(
                 div()
                     .id("picture-page")

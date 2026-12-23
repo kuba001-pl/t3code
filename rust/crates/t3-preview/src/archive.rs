@@ -106,10 +106,8 @@ impl Archive {
             password: Vec::new(),
             most,
         };
-        match archive.read_zip() {
-            Err(Failure::ZipUnreadable) => Err(Failure::OfficeInvalid),
-            read => read.map(|_| archive),
-        }
+        archive.read_zip()?;
+        Ok(archive)
     }
 
     /// Parts that are already unpacked.
@@ -141,9 +139,17 @@ impl Archive {
     }
 
     /// Whether the password opens what is encrypted.
-    pub fn unlock(&mut self, password: String) -> Result<bool, Failure> {
-        self.password = password.into_bytes();
+    pub fn unlock(&mut self, password: &str) -> Result<bool, Failure> {
+        self.password = password.as_bytes().to_vec();
         self.password_opens()
+    }
+
+    /// Puts other bytes in a part's place.
+    pub fn replace(&mut self, path: String, content: &[u8]) {
+        let start = self.bytes.len();
+        self.bytes.extend(content);
+        let stored = Stored::Plain(start..self.bytes.len());
+        self.files.insert(path, stored);
     }
 
     /// A part's bytes; `None` when there is no such part.
@@ -163,7 +169,7 @@ impl Document for Archive {
                 Ok((Reply::Bytes, self.read(stored)?))
             }
             Request::Unlock { password } => {
-                if !self.unlock(password)? {
+                if !self.unlock(&password)? {
                     return Ok((Reply::Password { incorrect: true }, Vec::new()));
                 }
                 let entries = self.locked.take().ok_or(Failure::PreviewFailed)?;

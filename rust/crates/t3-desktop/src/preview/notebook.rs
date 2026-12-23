@@ -14,6 +14,7 @@ use gpui_kit::{
 use serde_json::json;
 use t3_preview::protocol::{CellKind, Notebook, NotebookCell, NotebookOutput};
 
+use super::document::{SYSTEM_FONTS, installed};
 use super::{border, contained, notice, plural, scroll_key};
 use crate::attachments::{decode, render_image, size_label};
 use crate::files::Text;
@@ -49,6 +50,8 @@ pub struct NotebookView {
     visible: usize,
     size: u64,
     scroll: ScrollHandle,
+    /// The font of saved HTML.
+    font: gpui_kit::SharedString,
     focus: FocusHandle,
 }
 
@@ -84,6 +87,7 @@ impl NotebookView {
             visible: place.map_or(STEP, |(visible, _)| visible),
             size,
             scroll,
+            font: installed(&SYSTEM_FONTS, cx),
             focus: cx.focus_handle(),
         };
         this.prepare(cx);
@@ -155,6 +159,7 @@ impl NotebookView {
                     div()
                         .p_4()
                         .bg(theme.card)
+                        .font_family(self.font.clone())
                         .text_size(px(15.))
                         .line_height(px(24.75))
                         .text_color(theme.foreground)

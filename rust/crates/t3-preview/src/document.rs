@@ -3,7 +3,7 @@
 use crate::archive::Archive;
 use crate::image;
 use crate::protocol::{DocumentPage, Failure, Reply, Request};
-use crate::{Answer, Document, Opened, odf, rtf};
+use crate::{Answer, Document, Opened, odf, odf_crypto, rtf};
 
 /// Where a page's HTML is cut, so that only the pieces on screen are laid out.
 const PIECE: usize = 6 * 1024;
@@ -31,10 +31,66 @@ pub fn open(name: &str, bytes: Vec<u8>) -> Opened {
         return Ok((Box::new(shown), reply, Vec::new()));
     }
     let archive = Archive::package(bytes, 2048)?;
-    if archive.is_locked() {
-        return Err(Failure::EncryptionUnsupported);
+    if archive.is_locked() || odf_crypto::is_locked(&archive)? {
+        return Ok(Locked::ask(archive, move |mut archive, password| {
+            if !odf_crypto::unlock(&mut archive, password)? {
+                return Ok(Err(archive));
+            }
+            odf::open(&name, archive).map(Ok)
+        }));
     }
     odf::open(&name, archive)
+}
+
+/// Opens what was locked, or gives it back when the password does not fit.
+type Unlock = dyn Fn(Archive, &str) -> Result<Result<Opening, Archive>, Failure>;
+pub type Opening = (Box<dyn Document>, Reply, Vec<u8>);
+
+/// A document that waits for its password, and then answers for it.
+pub struct Locked {
+    archive: Option<Archive>,
+    open: Option<Box<dyn Document>>,
+    then: Box<Unlock>,
+}
+
+impl Locked {
+    pub fn ask(
+        archive: Archive,
+        then: impl Fn(Archive, &str) -> Result<Result<Opening, Archive>, Failure> + 'static,
+    ) -> Opening {
+        let locked = Self {
+            archive: Some(archive),
+            open: None,
+            then: Box::new(then),
+        };
+        let reply = Reply::Password { incorrect: false };
+        (Box::new(locked), reply, Vec::new())
+    }
+}
+
+impl Document for Locked {
+    fn answer(&mut self, request: Request) -> Answer {
+        let Request::Unlock { password } = request else {
+            let open = self.open.as_mut().ok_or(Failure::PreviewFailed)?;
+            return open.answer(request);
+        };
+        let mut archive = self.archive.take().ok_or(Failure::PreviewFailed)?;
+        let opened = if archive.unlock(&password)? {
+            (self.then)(archive, &password)?
+        } else {
+            Err(archive)
+        };
+        match opened {
+            Ok((open, reply, bytes)) => {
+                self.open = Some(open);
+                Ok((reply, bytes))
+            }
+            Err(archive) => {
+                self.archive = Some(archive);
+                Ok((Reply::Password { incorrect: true }, Vec::new()))
+            }
+        }
+    }
 }
 
 impl Document for Pages {

@@ -15,6 +15,7 @@ mod image;
 mod mermaid;
 mod notebook;
 mod odf;
+mod odf_crypto;
 mod pdf;
 pub mod protocol;
 mod rtf;

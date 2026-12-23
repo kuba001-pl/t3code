@@ -327,6 +327,8 @@ failures! {
     RtfByteEscape = "Invalid rich text byte escape.",
     RtfBinaryData = "Invalid rich text binary data.",
     RtfCodePage = "This rich text code page is not supported.",
+    OfficeTooLargeExpanded = "The expanded document is too large to preview safely.",
+    OfficeDecryptionLimit = "This document requires too much work to decrypt in the preview.",
     OfficeInvalid = "This file is damaged or is not a valid Office document.",
     EpubNoPackage = "This EPUB has no readable package.",
     EpubChapterCount = "This EPUB has no chapters or too many chapters to preview.",

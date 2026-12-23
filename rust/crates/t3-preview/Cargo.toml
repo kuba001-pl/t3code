@@ -36,11 +36,13 @@ encoding_rs = "0.8"
 # Ebook chapters that are HTML rather than XML; the versions the text view parses with.
 html5ever = "0.27"
 markup5ever_rcdom = "0.3"
-# Encrypted ZIP entries.
+# Encrypted ZIP entries and OpenDocument parts.
 aes = "0.8"
+base64 = "0.22"
 hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha1 = "0.10"
+sha2 = "0.10"
 serde.workspace = true
 serde_json.workspace = true
 

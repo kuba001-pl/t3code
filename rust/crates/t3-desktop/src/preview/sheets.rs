@@ -93,7 +93,7 @@ impl Render for SheetsView {
                 this.picker = open;
                 cx.notify();
             },
-            |this, index, cx| this.show(index, cx),
+            Self::show,
         );
         let select = div().flex_1().min_w_0().flex().child(select);
         let ends = [self.sheet > 0, self.sheet + 1 < count];

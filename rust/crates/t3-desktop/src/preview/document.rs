@@ -1,5 +1,6 @@
 //! `DocumentPages`: the text and pictures of a document, a page or slide at a time.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -7,15 +8,16 @@ use std::sync::Arc;
 use gpui_kit::base::TextView;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AsyncApp, Context, FocusHandle, ImageCacheError, ImageSource, InteractiveElement,
-    IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement, Render, RenderImage,
-    SharedString, StatefulInteractiveElement, Styled, Task, Window, div, list, px,
+    AnyElement, App, AsyncApp, Context, FocusHandle, ImageCacheError, ImageSource,
+    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement, Pixels,
+    Render, RenderImage, SharedString, SharedUri, Size, StatefulInteractiveElement, Styled, Task,
+    Window, canvas, div, list, px,
 };
 use t3_preview::protocol::{DocumentPage, Reply, Request};
 
 use super::notebook::html_style;
 use super::worker::{REQUEST_TIME, Worker};
-use super::{border, notice, pager, plural, scroll_list, texture, tool};
+use super::{border, notice, pager, plural, redraw, scroll_list, texture, tool};
 use crate::attachments::size_label;
 use crate::theme::Theme;
 use crate::ui::theme;
@@ -36,8 +38,32 @@ pub struct DocumentView {
     pictures: Pictures,
     worker: Rc<Worker>,
     list: ListState,
+    /// The size a page is laid out for.
+    room: Rc<Cell<Option<Size<Pixels>>>>,
+    font: SharedString,
     focus: FocusHandle,
     task: Task<()>,
+}
+
+/// The families a desktop's `system-ui` is, as far as they are known by name.
+pub const SYSTEM_FONTS: [&str; 9] = [
+    ".AppleSystemUIFont",
+    "Segoe UI",
+    "Noto Sans",
+    "Adwaita Sans",
+    "Cantarell",
+    "Ubuntu",
+    "DejaVu Sans",
+    "Liberation Sans",
+    "Inter",
+];
+
+/// The first of these families this machine has.
+pub fn installed(families: &[&'static str], cx: &App) -> SharedString {
+    let known = cx.text_system().all_font_names();
+    let has = |family: &&&str| known.iter().any(|known| known == **family);
+    let found = families.iter().find(has).copied();
+    found.unwrap_or("Inter").into()
 }
 
 /// The pictures some pieces name, in order.
@@ -79,6 +105,8 @@ impl DocumentView {
             pictures: Arc::default(),
             worker,
             list: ListState::new(0, ListAlignment::Top, px(400.)),
+            room: Rc::default(),
+            font: installed(&SYSTEM_FONTS, cx),
             focus: cx.focus_handle(),
             task: Task::ready(()),
         };
@@ -155,10 +183,29 @@ pub async fn load_pictures(
     }
 }
 
+/// Keeps the size of the element it is in, and draws the view again when that changes.
+pub fn measured<V: 'static>(
+    room: &Rc<Cell<Option<Size<Pixels>>>>,
+    cx: &Context<V>,
+) -> impl IntoElement + use<V> {
+    let room = room.clone();
+    let view = cx.entity().downgrade();
+    canvas(
+        move |bounds, window, cx| {
+            if room.replace(Some(bounds.size)) != Some(bounds.size) {
+                redraw(&view, window, cx);
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
 /// Where a page's text finds its pictures; one that has not come yet takes no room.
 pub fn picture_source(
     pictures: Pictures,
-) -> impl Fn(&SharedString) -> ImageSource + Send + Sync + 'static {
+) -> impl Fn(&SharedUri) -> ImageSource + Send + Sync + 'static {
     move |uri| {
         let picture = pictures.get(uri.as_ref()).cloned();
         ImageSource::Custom(Arc::new(move |_, _| {
@@ -252,12 +299,12 @@ impl Render for DocumentView {
         let pieces = self.pages.get(self.page).map(|page| page.pieces.clone());
         let pieces = pieces.unwrap_or_default();
         let (page, zoom, joined) = (self.page, self.zoom, self.joined);
-        let (pictures, view) = (self.pictures.clone(), self.list.clone());
+        let pictures = self.pictures.clone();
+        let bounds = self.room.get().unwrap_or_default();
         let style = html_style(&theme, zoom);
         let shades = theme.clone();
         let body = list(self.list.clone(), move |index, _, _| {
             let last = index + 1 >= pieces.len();
-            let bounds = view.viewport_bounds().size;
             let narrow = bounds.width <= px(420.);
             let (margin, side, inset) = if narrow {
                 (px(12.), px(12.), px(20.))
@@ -317,7 +364,10 @@ impl Render for DocumentView {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
+                    .relative()
+                    .font_family(self.font.clone())
                     .bg(theme.background)
+                    .child(measured(&self.room, cx))
                     .child(body.flex_1().min_h_0()),
             )
     }

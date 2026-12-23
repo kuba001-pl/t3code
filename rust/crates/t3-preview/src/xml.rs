@@ -10,7 +10,7 @@ const MAX_TEXT: usize = 8 * 1024 * 1024;
 const MAX_NODES: u32 = 100_000;
 const MAX_DEPTH: usize = 100;
 
-const NAMESPACES: [(&str, &str); 11] = [
+const NAMESPACES: [(&str, &str); 12] = [
     ("urn:oasis:names:tc:opendocument:xmlns:office:1.0", "office"),
     ("urn:oasis:names:tc:opendocument:xmlns:style:1.0", "style"),
     ("urn:oasis:names:tc:opendocument:xmlns:table:1.0", "table"),
@@ -28,12 +28,16 @@ const NAMESPACES: [(&str, &str); 11] = [
         "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0",
         "presentation",
     ),
+    (
+        "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0",
+        "manifest",
+    ),
     ("http://openoffice.org/2010/draw", "drawooo"),
     ("http://www.w3.org/1999/xlink", "xlink"),
     ("http://www.w3.org/XML/1998/namespace", "xml"),
 ];
 
-/// `officeXmlDecoder`.
+/// `officeXmlDecoder`. A document type is passed over, unless it declares something.
 pub fn decode(bytes: &[u8]) -> Result<String, Failure> {
     let encoding = match bytes {
         [0xff, 0xfe, ..] | [b'<', 0, ..] => UTF_16LE,
@@ -53,7 +57,27 @@ pub fn decode(bytes: &[u8]) -> Result<String, Failure> {
             }
         }
     };
-    Ok(encoding.decode(bytes).0.into_owned())
+    without_doctype(&encoding.decode(bytes).0)
+}
+
+fn without_doctype(source: &str) -> Result<String, Failure> {
+    let mark = b"<!doctype";
+    let at = source
+        .as_bytes()
+        .windows(mark.len())
+        .position(|part| part.eq_ignore_ascii_case(mark));
+    let Some(at) = at else {
+        return Ok(source.to_owned());
+    };
+    let rest = &source[at..];
+    let end = rest.find('>').ok_or(Failure::XmlInvalid)?;
+    let declares = rest[..end]
+        .split_once('[')
+        .is_some_and(|(_, inside)| !inside.trim_end().trim_end_matches(']').trim().is_empty());
+    if declares {
+        return Err(Failure::XmlInvalid);
+    }
+    Ok(format!("{} {}", &source[..at], &rest[end + 1..]))
 }
 
 pub fn parse(source: &str) -> Result<Document<'_>, Failure> {

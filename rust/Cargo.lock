@@ -8239,6 +8239,7 @@ name = "t3-preview"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "base64 0.22.1",
  "boa_engine",
  "encoding_rs",
  "flate2",
@@ -8256,6 +8257,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.10.7",
+ "sha2 0.10.9",
  "skrifa 0.44.0",
  "wuff",
 ]

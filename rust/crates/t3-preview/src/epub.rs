@@ -7,7 +7,7 @@ mod tree;
 use std::collections::{HashMap, HashSet};
 
 use crate::archive::{Archive, MAX_BOOK_ENTRIES};
-use crate::document::{escape, is_picture};
+use crate::document::{Locked, escape, is_picture};
 use crate::protocol::{Book, BookPlace, Chapter, Failure, Reply, Request};
 use crate::{Answer, Document, Opened, image, xml};
 use css::{Look, Sheets};
@@ -84,43 +84,13 @@ pub struct Ebook {
 pub fn open(bytes: Vec<u8>, fonts: &'static [&'static [u8]]) -> Opened {
     let archive = Archive::package(bytes, MAX_BOOK_ENTRIES)?;
     if archive.is_locked() {
-        let reply = Reply::Password { incorrect: false };
-        return Ok((
-            Box::new(Locked {
-                archive: Some(archive),
-                book: None,
-                fonts,
-            }),
-            reply,
-            Vec::new(),
-        ));
+        return Ok(Locked::ask(archive, move |archive, _| {
+            let (book, reply) = Ebook::read(archive, fonts)?;
+            Ok(Ok((Box::new(book), reply, Vec::new())))
+        }));
     }
     let (book, reply) = Ebook::read(archive, fonts)?;
     Ok((Box::new(book), reply, Vec::new()))
-}
-
-/// A book that waits for its password.
-struct Locked {
-    archive: Option<Archive>,
-    book: Option<Ebook>,
-    fonts: &'static [&'static [u8]],
-}
-
-impl Document for Locked {
-    fn answer(&mut self, request: Request) -> Answer {
-        let Request::Unlock { password } = request else {
-            let book = self.book.as_mut().ok_or(Failure::PreviewFailed)?;
-            return book.answer(request);
-        };
-        let archive = self.archive.as_mut().ok_or(Failure::PreviewFailed)?;
-        if !archive.unlock(password)? {
-            return Ok((Reply::Password { incorrect: true }, Vec::new()));
-        }
-        let archive = self.archive.take().ok_or(Failure::PreviewFailed)?;
-        let (book, reply) = Ebook::read(archive, self.fonts)?;
-        self.book = Some(book);
-        Ok((reply, Vec::new()))
-    }
 }
 
 fn is_raster(mime: &str) -> bool {
