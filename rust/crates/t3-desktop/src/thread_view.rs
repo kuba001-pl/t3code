@@ -1519,6 +1519,64 @@ fn event_divider(
     Some(system_divider(pill, theme).when(failed, |row| row.text_color(theme.destructive)))
 }
 
+/// `isThreadMoveMessage`: the message a move started the thread with.
+fn starts_moved(message_id: &str) -> bool {
+    let import = message_id
+        .strip_prefix("thread:import:")
+        .and_then(|rest| rest.strip_suffix(":continue"));
+    import.is_some_and(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// `ThreadMovedRow`: where a thread from another machine picks up.
+fn moved_divider(
+    item: &TurnItem,
+    from: Option<&str>,
+    session: &Session,
+    theme: &Theme,
+) -> gpui_kit::Div {
+    let to = session.machine_of_thread(&item.base.thread_id);
+    let from = from.and_then(|id| session.machine_by_id(id));
+    let arrives = from.is_none_or(|from| from.key != to.key);
+    let endpoint = |machine: &crate::session::Machine| {
+        div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap(px(6.))
+            .child(icon(machine.icon(), px(12.), theme.muted_foreground))
+            .child(
+                div()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(machine.environment_label().to_owned()),
+            )
+    };
+    let label = if from.is_some() && !arrives {
+        "Thread moved from"
+    } else {
+        "Thread moved"
+    };
+    let detail = div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(px(6.))
+        .opacity(0.7)
+        .child(from.map_or_else(|| div().child("from another machine"), endpoint))
+        .when(arrives, |line| {
+            line.child(icon("arrow-right", px(12.), theme.muted_foreground))
+                .child(endpoint(to))
+        });
+    let id = SharedString::from(format!("moved-{}", item.base.id));
+    let pill = divider_pill(id.into(), Some("monitor-up"), label.into(), None, theme);
+    system_divider(pill.child(detail), theme)
+}
+
 /// `ContextCompactionTimelineRow`: "Context compacted 120k → 20k tokens" in the middle of a rule.
 fn compaction_divider(item: &TurnItem, theme: &Theme) -> gpui_kit::Div {
     use t3_client::t3_protocol::thread::ItemStatus;
@@ -1771,11 +1829,19 @@ fn user_message(
         text,
         attachments,
         extra,
+        message_id,
         ..
     } = &item.body
     else {
         return div().into_any_element();
     };
+    if let Some(sender) = extra
+        .get("linkedSender")
+        .filter(|_| starts_moved(message_id))
+    {
+        let from = sender["environmentId"].as_str();
+        return moved_divider(item, from, session.read(cx), theme).into_any_element();
+    }
     let guest = extra
         .get("context")
         .and_then(|context| context.get("guest"))
