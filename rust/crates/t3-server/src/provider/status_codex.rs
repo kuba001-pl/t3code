@@ -614,7 +614,7 @@ fn probe_launch(instance: &Value) -> Launch {
     launch
 }
 
-async fn initialize(client: &AcpClient) -> Result<Value, AcpError> {
+pub(super) async fn initialize(client: &AcpClient) -> Result<Value, AcpError> {
     let params = codex::initialize_params(false);
     let initialize = client.request("initialize", params).await?;
     client.notify("initialized", Value::Null).await?;

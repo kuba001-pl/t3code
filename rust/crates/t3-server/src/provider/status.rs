@@ -547,6 +547,10 @@ impl Status {
         self.shared.round.subscribe()
     }
 
+    pub(super) fn caches_dir(&self) -> std::path::PathBuf {
+        self.config.caches_dir()
+    }
+
     pub(super) fn instance_entry(&self, instance_id: &str) -> Value {
         super::instance_entry(&self.config, instance_id)
     }
@@ -1686,6 +1690,9 @@ async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
     if let Some(email) = email {
         auth["email"] = json!(email);
     }
+    if let Some(workspace) = super::reset_credits::claude_organization(instance, &launch).await {
+        auth["workspaceId"] = json!(workspace);
+    }
     if api_provider == Some("bedrock") {
         auth["type"] = json!("bedrock");
         auth["label"] = json!("Amazon Bedrock");
@@ -1700,7 +1707,15 @@ async fn probe_claude(instance: &Value, cwd: &Path) -> Value {
         auth["type"] = json!(subscription);
         auth["label"] = json!(subscription_label(subscription));
     }
-    let usage_limits = super::claude_usage::limits(usage.as_ref());
+    let mut usage_limits = super::claude_usage::limits(usage.as_ref());
+    if let (Some(_), Some(version), true) = (
+        subscription,
+        version.as_deref(),
+        usage_limits["unavailable"].is_null(),
+    ) && let Some(credits) = super::reset_credits::read_claude(instance, &launch, version).await
+    {
+        usage_limits["resetCredits"] = credits;
+    }
     fields.insert("status".into(), json!("ready"));
     fields.insert("auth".into(), auth);
     if let Some(message) = claude_catalog::upgrade_message(version.as_deref(), None) {

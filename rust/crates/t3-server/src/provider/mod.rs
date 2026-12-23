@@ -125,6 +125,7 @@ mod pi_subagents;
 mod prompt_commands;
 pub mod reconfigure;
 mod registry_auth;
+pub(crate) mod reset_credits;
 pub(crate) mod secret_references;
 pub(crate) mod setup;
 pub(crate) mod start_cancel;

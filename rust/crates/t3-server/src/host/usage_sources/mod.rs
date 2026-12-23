@@ -392,8 +392,8 @@ fn source_error(detail: &str) -> Reply {
     fail(json!({"_tag": "UsageLimitSourceError", "detail": detail}))
 }
 
-/// `provider.consumeResetCredit`: redeems a reset a hub's Codex account has banked. No provider
-/// here redeems one through its own sign-in.
+/// `provider.consumeResetCredit`: redeems a reset an instance's own account or a hub's Codex
+/// account has banked.
 pub async fn consume_reset_credit(state: &SharedState, payload: &Value) -> Reply {
     let setup_error = |instance: &str, detail: &str| {
         fail(json!({
@@ -453,14 +453,16 @@ pub async fn consume_reset_credit(state: &SharedState, payload: &Value) -> Reply
             let Some(provider) = providers.iter().find(|p| p["instanceId"] == instance) else {
                 return setup_error(instance, "Provider instance not found.");
             };
-            return setup_error(
-                instance,
-                if provider["enabled"] == json!(false) {
-                    "This provider is disabled."
-                } else {
-                    "This provider does not bank reset credits."
-                },
-            );
+            if provider["enabled"] == json!(false) {
+                return setup_error(instance, "This provider is disabled.");
+            }
+            let status = &state.orchestrator.providers.status;
+            let credit = payload["creditId"].as_str().map(str::trim);
+            return match crate::provider::reset_credits::redeem(status, instance, credit).await {
+                Some(Ok(outcome)) => success(json!({"outcome": outcome})),
+                Some(Err(detail)) => setup_error(instance, &detail),
+                None => setup_error(instance, "This provider does not bank reset credits."),
+            };
         }
     };
     let (source, account, credit) = match hub_form() {
