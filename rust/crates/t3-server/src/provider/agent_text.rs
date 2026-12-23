@@ -217,11 +217,11 @@ pub(super) async fn acp(
         log_label: "acp text",
     })
     .map_err(|_| ACP_FAILED.to_owned())?;
-    let mut session = None;
+    let session = OpenSession::default();
     let work = async {
-        let opened = open_acp(&client, &flavor, selection, folder.path(), &mut session);
+        let opened = open_acp(&client, &flavor, selection, folder.path(), &session);
         opened.await?;
-        let session = session.as_ref().map(|(id, _)| id);
+        let session = super::lock(&session).as_ref().map(|(id, _)| id.clone());
         let ask = json!({"sessionId": session, "prompt": [{"type": "text", "text": prompt}]});
         client.request_in_order("session/prompt", ask).await
     };
@@ -230,6 +230,7 @@ pub(super) async fn acp(
         let (reply, sent) = tokio::join!(read_acp(&client, inbound), async {
             let sent = work.await;
             if sent.is_err() {
+                delete_session(&client, &session).await;
                 client.kill().await;
             }
             sent
@@ -237,10 +238,7 @@ pub(super) async fn acp(
         sent.and(reply)
     })
     .await;
-    if let Some((id, true)) = &session {
-        let delete = client.request("session/delete", json!({"sessionId": id}));
-        let _ = tokio::time::timeout(DELETE_TIMEOUT, delete).await;
-    }
+    delete_session(&client, &session).await;
     client.kill().await;
     match answered {
         Err(_) => Err("The ACP agent did not answer in time.".to_owned()),
@@ -250,13 +248,24 @@ pub(super) async fn acp(
     }
 }
 
-/// Opens the session on the picked model; `session` becomes its id and whether it can be deleted.
+/// The id of the opened session and whether the agent can delete it.
+type OpenSession = std::sync::Mutex<Option<(String, bool)>>;
+
+async fn delete_session(client: &AcpClient, session: &OpenSession) {
+    let opened = super::lock(session).take();
+    if let Some((id, true)) = opened {
+        let delete = client.request("session/delete", json!({"sessionId": id}));
+        let _ = tokio::time::timeout(DELETE_TIMEOUT, delete).await;
+    }
+}
+
+/// Opens the session on the picked model.
 async fn open_acp(
     client: &AcpClient,
     flavor: &Flavor,
     selection: &Value,
     cwd: &Path,
-    session: &mut Option<(String, bool)>,
+    session: &OpenSession,
 ) -> Result<(), AcpError> {
     let initialized = client
         .request(
@@ -271,7 +280,7 @@ async fn open_acp(
         .unwrap_or_default()
         .to_owned();
     let deletes = &initialized["agentCapabilities"]["sessionCapabilities"]["delete"];
-    *session = Some((id.clone(), !deletes.is_null()));
+    *super::lock(session) = Some((id.clone(), !deletes.is_null()));
     let model = str_field(selection, "model").unwrap_or_default();
     if model.is_empty() || model == "default" {
         return Ok(());
