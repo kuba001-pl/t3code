@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Div, ElementId, Entity, FocusHandle, Hsla,
     InteractiveElement, Interactivity, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement,
-    Pixels, RenderOnce, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
-    StyleRefinement, Styled, Window, canvas, div, px,
+    Pixels, PlatformInput, RenderOnce, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, StyleRefinement, Styled, Window, canvas, div, px,
 };
 
 /// How long typed letters count as one word (`TYPEAHEAD_RESET_MS`).
@@ -212,7 +212,11 @@ impl Keyboard {
                 cx.defer(move |cx| {
                     let _ = window.update(cx, |_, window, cx| {
                         // A pick may have moved the focus on, to a dialog for one.
-                        if window.focused(cx).is_none_or(|focused| focused == first) {
+                        // Losing the field may have put it on the page around the trigger.
+                        let falls_back = |focused: &FocusHandle| {
+                            *focused == first || focused.contains(&back, window)
+                        };
+                        if window.focused(cx).as_ref().is_none_or(falls_back) {
                             window.focus(&back, cx);
                         }
                     });
@@ -284,7 +288,10 @@ fn pressed(
         let keyboard = keyboard.read(cx);
         (keyboard.focus.clone(), keyboard.names.clone())
     };
-    let rows = rows(&focus, window, cx);
+    let mut rows = rows(&focus, window, cx);
+    if let Opens::Search { field, .. } = opens {
+        rows.retain(|row| row != field);
+    }
     let named = names.borrow();
     let names = &named.rows;
     let focused = window.focused(cx);
@@ -302,7 +309,6 @@ fn pressed(
     let target = match (key, at) {
         ("down", Some(at)) => Some((at + 1) % count),
         ("up", Some(at)) => Some((at + count - 1) % count),
-        // The row answers the same key when it is let go.
         ("down", None) | ("home" | "enter", _) => Some(0),
         ("up", None) | ("end", _) => Some(count - 1),
         _ => {
@@ -324,6 +330,13 @@ fn pressed(
     };
     if let Some(row) = target.and_then(|target| rows.get(target)) {
         window.focus(row, cx);
+        if picks {
+            // The row answers a key let go only when it had the focus as it went down.
+            let event = event.clone();
+            window.defer(cx, move |window, cx| {
+                window.dispatch_event(PlatformInput::KeyDown(event), cx);
+            });
+        }
         let row = target.filter(|_| names.len() == count);
         if let Some((row, _)) = row.and_then(|row| names.get(row)) {
             show(

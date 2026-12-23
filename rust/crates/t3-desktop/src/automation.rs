@@ -58,7 +58,9 @@ pub fn start(
                     window.dispatch_keystroke(keystroke.clone(), cx);
                     // Focused controls answer Enter and Space when the key is let go.
                     let up = gpui_kit::KeyUpEvent { keystroke };
-                    window.dispatch_event(gpui_kit::PlatformInput::KeyUp(up), cx);
+                    window.defer(cx, |window, cx| {
+                        window.dispatch_event(gpui_kit::PlatformInput::KeyUp(up), cx);
+                    });
                     return Ok(Ok(()));
                 }
                 workspace.update(cx, |workspace, cx| run(&line, workspace, window, cx))

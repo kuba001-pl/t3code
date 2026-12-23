@@ -1697,6 +1697,7 @@ impl Composer {
                 .text_color(theme.foreground.opacity(0.85))
                 .child(question.question.clone()),
         );
+        let locked = self.session.read(cx).grants.deny("orchestration:operate");
         let mut options = div().flex().flex_col().pl_4().pr_4().pb_1();
         for (number, option) in question.options.iter().enumerate() {
             let value = option.value.clone().unwrap_or_else(|| option.label.clone());
@@ -1714,16 +1715,19 @@ impl Composer {
                     .rounded(px(6.))
                     .py(px(6.))
                     .pl(px(6.))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover))
+                    .when(locked, |row| row.opacity(0.5))
                     .text_color(if selected {
                         theme.foreground
                     } else {
                         theme.foreground.opacity(0.7)
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.choose(value.clone(), window, cx);
-                    }))
+                    .when(!locked, |row| {
+                        row.cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose(value.clone(), window, cx);
+                            }))
+                    })
                     .child(radio(selected, multi, theme).mt(px(2.)))
                     .child(
                         div()
