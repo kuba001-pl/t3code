@@ -4,11 +4,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::opencode_server::{self, Conn, Launch, location};
+use super::opencode_catalog;
+use super::opencode_server::{self, Conn, HttpError, Launch, location};
 use super::opencode_usage;
 use super::opencode1_server::{self, CallError, Client};
 use super::status::{PROBE_ENV, parse_version};
@@ -16,6 +18,9 @@ use super::workspace_snapshots::{Found, Models, SCAN_TIMEOUT};
 
 /// `OPENCODE_2_CATALOG_SETTLE_TIMEOUT_MS`.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+const SETTLE_PAUSE: Duration = Duration::from_millis(250);
+/// `PLUGIN_ACTIVATION_DEADLINE`.
+const ACTIVATION_DEADLINE: Duration = Duration::from_secs(120);
 /// How long a 1.x server may take for one list of a folder.
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const PROVIDER_NAME_TIMEOUT: Duration = Duration::from_secs(3);
@@ -40,8 +45,11 @@ pub struct CatalogModel {
     pub window: Option<i64>,
 }
 
-/// `readCatalog`: `model.list` named by `provider.list`.
-pub async fn read_catalog(conn: &Conn, directory: Option<&str>) -> Option<Vec<CatalogModel>> {
+/// `loadOpenCode2Catalog`: `model.list` named by `provider.list`, when that answers in time.
+async fn read_catalog(
+    conn: &Conn,
+    directory: Option<&str>,
+) -> Result<Vec<CatalogModel>, HttpError> {
     let query: Vec<(&str, &str)> = directory.map(location).into_iter().flatten().collect();
     let models = conn.get("/api/model", &query);
     let providers = async {
@@ -52,11 +60,11 @@ pub async fn read_catalog(conn: &Conn, directory: Option<&str>) -> Option<Vec<Ca
             .unwrap_or(Value::Null)
     };
     let (models, providers) = tokio::join!(models, providers);
-    let models = models.ok()?;
-    let names: HashMap<String, String> = providers["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    Ok(catalog(&models?, &providers))
+}
+
+fn catalog(models: &Value, providers: &Value) -> Vec<CatalogModel> {
+    let names: HashMap<String, String> = entries(&providers["data"])
         .filter_map(|provider| {
             Some((
                 provider["id"].as_str()?.to_owned(),
@@ -64,14 +72,9 @@ pub async fn read_catalog(conn: &Conn, directory: Option<&str>) -> Option<Vec<Ca
             ))
         })
         .collect();
-    Some(
-        models["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|model| catalog_model(model, &names))
-            .collect(),
-    )
+    entries(&models["data"])
+        .map(|model| catalog_model(model, &names))
+        .collect()
 }
 
 /// One `model.list` entry.
@@ -107,7 +110,7 @@ fn price(cost: &Value) -> String {
     format!("{}/{}", number(&cost["input"]), number(&cost["output"]))
 }
 
-fn fingerprint(models: &[CatalogModel]) -> Option<String> {
+pub(super) fn fingerprint(models: &[CatalogModel]) -> Option<String> {
     if models.is_empty() {
         return None;
     }
@@ -134,29 +137,104 @@ fn fingerprint(models: &[CatalogModel]) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-/// `makeOpenCode2ModelLoader` + `settleOpenCode2Catalog`: reads until two agree.
-pub async fn load_settled(conn: &Conn, directory: Option<&str>) -> Option<Vec<CatalogModel>> {
-    let first = read_catalog(conn, directory).await?;
-    let mut latest = first.clone();
-    let mut previous = fingerprint(&first);
-    let settled = tokio::time::timeout(SETTLE_TIMEOUT, async {
+/// `loadOpenCode2DirectoryCatalog`: missing provider names would relabel every model, so a read
+/// nothing settles needs them.
+pub(super) async fn read_named_catalog(
+    conn: &Conn,
+    directory: Option<&str>,
+) -> Result<Vec<CatalogModel>, HttpError> {
+    let query: Vec<(&str, &str)> = directory.map(location).into_iter().flatten().collect();
+    let providers = async {
+        tokio::time::timeout(PROVIDER_NAME_TIMEOUT, conn.get("/api/provider", &query))
+            .await
+            .unwrap_or(Err(HttpError {
+                status: 0,
+                body: Value::Null,
+            }))
+    };
+    let (models, providers) = tokio::try_join!(conn.get("/api/model", &query), providers)?;
+    Ok(catalog(&models, &providers))
+}
+
+/// `readSettledOpenCode2Catalog`: `None` when the reads fail or never agree, so a partial catalog
+/// never passes for a settled one.
+pub(super) async fn read_settled(
+    conn: &Conn,
+    directory: Option<&str>,
+) -> Option<Vec<CatalogModel>> {
+    let settle = async {
+        let mut previous = None;
         loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let Some(models) = read_catalog(conn, directory).await else {
-                continue;
-            };
+            let models = read_named_catalog(conn, directory).await.ok()?;
             let current = fingerprint(&models);
-            if !models.is_empty() {
-                latest.clone_from(&models);
-            }
             if current.is_some() && current == previous {
-                return models;
+                return Some(models);
             }
             previous = current;
+            tokio::time::sleep(SETTLE_PAUSE).await;
+        }
+    };
+    tokio::time::timeout(conn.probe_timeout(SETTLE_TIMEOUT), settle)
+        .await
+        .ok()?
+}
+
+/// `makeOpenCode2ModelLoader`: reads the machine's catalog until two reads agree. One that does
+/// not settle in time gives its newest models, and one without any those of the last check.
+async fn load_machine(
+    instance_id: &str,
+    conn: &Arc<Conn>,
+    directory: Option<&str>,
+) -> Option<Vec<CatalogModel>> {
+    let read = || {
+        opencode_catalog::follow_machine(instance_id, conn, directory);
+        read_catalog(conn, directory)
+    };
+    let first = tokio::time::timeout(ACTIVATION_DEADLINE, async {
+        loop {
+            match read().await {
+                Err(error) if is_activating(&error) => {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                read => return read.ok(),
+            }
         }
     })
     .await;
-    Some(settled.unwrap_or(latest))
+    let mut latest = Vec::new();
+    if let Ok(first) = first {
+        let first = first?;
+        let mut previous = fingerprint(&first);
+        latest = first;
+        let settle = async {
+            loop {
+                tokio::time::sleep(SETTLE_PAUSE).await;
+                let Ok(models) = read().await else {
+                    return (!latest.is_empty()).then_some(());
+                };
+                let current = fingerprint(&models);
+                if current.is_some() {
+                    latest = models;
+                    if current == previous {
+                        return Some(());
+                    }
+                }
+                previous = current;
+            }
+        };
+        let settled = tokio::time::timeout(conn.probe_timeout(SETTLE_TIMEOUT), settle).await;
+        settled.unwrap_or(Some(()))?;
+    }
+    if latest.is_empty() {
+        return Some(opencode_catalog::last_loaded(instance_id));
+    }
+    opencode_catalog::keep_loaded(instance_id, &latest);
+    Some(latest)
+}
+
+/// A cold OpenCode answers 503 for about a minute while its plugins activate.
+fn is_activating(error: &HttpError) -> bool {
+    error.tag() == Some("ServiceUnavailableError") && error.body["service"] == "plugin"
 }
 
 fn title_case(value: &str) -> String {
@@ -552,7 +630,7 @@ async fn probe_v2(
     let served = &version;
     let read = opencode_server::with_conn(instance_id, launch, |conn| async move {
         let directory = directory.as_deref();
-        let models = load_settled(&conn, directory).await;
+        let models = load_machine(instance_id, &conn, directory).await;
         let usage =
             opencode_usage::of_server(instance_id, instance, launch, served, &conn, directory)
                 .await;
@@ -574,7 +652,7 @@ async fn probe_v2(
                 "models": provider_models(config, &models),
                 "slashCommands": compact(),
                 "message": if count > 0 {
-                    format!("OpenCode {version} lists {count} model{}.", if count == 1 { "" } else { "s" })
+                    opencode_catalog::ready_message(&version, count)
                 } else {
                     "OpenCode 2 is running, but it did not list any models yet.".to_owned()
                 },
@@ -607,25 +685,31 @@ pub(super) async fn scan(instance_id: &str, instance: &Value, cwd: &Path) -> Opt
     let config = &instance["config"];
     let folder = cwd.display().to_string();
     if opencode1_server::runs_v2(instance_id, &launch).await.ok()? {
-        let read = opencode_server::with_conn(instance_id, &launch, |conn| async move {
-            // The settled model list answers once OpenCode has scanned the folder.
-            let models = load_settled(&conn, Some(&folder)).await;
-            let query = location(&folder);
-            let (skills, commands) = tokio::join!(
-                conn.get("/api/skill", &query),
-                conn.get("/api/command", &query)
-            );
-            Some((models, skills.ok()?, commands.ok()?))
+        // A project's opencode.jsonc can define its own providers.
+        let models = opencode_server::with_conn(instance_id, &launch, |conn| {
+            let folder = &folder;
+            async move {
+                let settled = read_settled(&conn, Some(folder)).await;
+                opencode_catalog::follow_folder(instance_id, &conn, folder, settled.as_deref());
+                settled
+            }
         });
-        let (models, skills, commands) = tokio::time::timeout(SCAN_TIMEOUT, read)
-            .await
-            .ok()?
-            .ok()??;
-        let commands = commands_v2(&commands["data"]);
+        let lists = opencode_server::with_conn(instance_id, &launch, |conn| {
+            let folder = &folder;
+            async move {
+                let limit = conn.probe_timeout(SCAN_TIMEOUT / 2) * 2;
+                let list = opencode_catalog::list_workspace(instance_id, &conn, folder);
+                tokio::time::timeout(limit, list).await.ok()?.ok()
+            }
+        });
+        let (models, lists) = tokio::join!(models, lists);
+        let (models, (skills, commands)) = (models.ok().flatten(), lists.ok()??);
         return Some(Found {
-            skills: skills_v2(&skills["data"]),
-            pending: (commands.len() > 1).then_some(false),
-            slash_commands: Some(commands),
+            skills: skills_v2(&skills),
+            // A finished scan lists at least the built-ins; the provider's health decides for one
+            // that timed out.
+            pending: entries(&commands).next().map(|_| false),
+            slash_commands: Some(commands_v2(&commands)),
             models: models.map_or(Models::Pending, |models| {
                 Models::Own(provider_models(config, &models))
             }),

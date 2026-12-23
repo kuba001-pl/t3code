@@ -65,6 +65,7 @@ async fn reconcile(providers: &Arc<Providers>, retired: Vec<String>, built: Vec<
         super::auth::rebuild(providers, instance_id);
         providers.status.workspaces.forget(instance_id);
         providers.status.codex_helpers.forget(instance_id);
+        super::opencode_catalog::forget(instance_id);
     }
     for instance_id in &retired {
         providers.close_instance_sessions(instance_id).await;

@@ -106,6 +106,7 @@ mod opencode1_compaction;
 pub mod opencode1_server;
 mod opencode1_state;
 pub mod opencode_adapter;
+mod opencode_catalog;
 mod opencode_goals;
 pub mod opencode_graph;
 mod opencode_runs;
@@ -158,7 +159,7 @@ use self::acp::{AcpClient, Inbound};
 use self::acp_adapter::{AcpTurn, PendingRequest, TurnContext};
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::commands::{self, canonical_provider_thread, checkpoint_capture_effect};
-use crate::orchestration::engine::{Engine, Published, Refusal};
+use crate::orchestration::engine::{CommitError, Engine, Published, Refusal};
 use crate::orchestration::lost_runtime::{self, Released};
 use crate::orchestration::mutations::canonical_thread;
 use crate::orchestration::sink::{Effect, Event, read_payload};
@@ -415,7 +416,7 @@ impl Session {
     }
 
     /// `offerContinuationRun`.
-    fn offer_run(&self, providers: &Providers) {
+    fn offer_run(self: &Arc<Self>, providers: &Providers) {
         let reports = {
             let mut wake = lock(&self.wake);
             if wake.offered || wake.stopped {
@@ -430,20 +431,21 @@ impl Session {
                 json!({"source": {"kind": "background_task"}, "outcome": "updated",
                 "summary": "Background activity updated"})
             });
-        providers
-            .continuations
-            .offer(continuations::dispatch_command(
+        providers.continuations.offer(continuations::Offer {
+            command: continuations::dispatch_command(
                 &self.thread_id,
                 "Background task completed.",
                 notification,
                 "provider",
-            ));
+            ),
+            work: Some(Arc::new(OfferedRun(Arc::downgrade(self)))),
+        });
     }
 
     /// A question asked while no run is open waits for the run offered for it, unless policy
     /// answers it (`awaitRequestTurn`).
     async fn ask_while_idle(
-        &self,
+        self: &Arc<Self>,
         providers: &Providers,
         last: Option<TurnContext>,
         request: Inbound,
@@ -507,7 +509,7 @@ impl Session {
 
     /// What the agent sent while no run was open, and the run it calls for.
     fn idle_message(
-        &self,
+        self: &Arc<Self>,
         providers: &Providers,
         idle: &mut IdleThread,
         message: Inbound,
@@ -590,6 +592,32 @@ pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const BUSY_PROMPT_RETRY: Duration = Duration::from_secs(1);
 /// How long `/compact` waits for a loaded session to list its commands.
 const LISTED_COMMANDS_WAIT: Duration = Duration::from_secs(2);
+/// What an agent does on its own, which a run was asked for.
+struct OfferedRun(Weak<Session>);
+
+#[async_trait::async_trait]
+impl continuations::Waiting for OfferedRun {
+    async fn dispatch(
+        &self,
+        dispatch: futures_util::future::BoxFuture<'_, Result<i64, CommitError>>,
+    ) -> Option<Result<i64, CommitError>> {
+        let session = self.0.upgrade()?;
+        let waits = {
+            let mut wake = lock(&session.wake);
+            // What the agent still says after a Stop is dropped.
+            wake.offered &= !wake.stopped;
+            wake.offered
+        };
+        if waits { Some(dispatch.await) } else { None }
+    }
+
+    async fn clear(&self) {
+        if let Some(session) = self.0.upgrade() {
+            lock(&session.wake).offered = false;
+        }
+    }
+}
+
 /// How long an agent has to stop before the user is offered Force stop.
 const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a restart waits for the interrupted turn to end.
@@ -1218,6 +1246,8 @@ impl Providers {
             return;
         };
         auth::warm(self);
+        let _guard = runtime.enter();
+        self.status.follow_reports();
         let providers = self.clone();
         runtime.spawn(async move {
             let status = providers.status.clone();

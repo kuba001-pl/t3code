@@ -36,6 +36,8 @@ pub struct Conn {
     http: reqwest::Client,
     /// The owned process's exit code once it exits; a configured server never does.
     pub exited: watch::Receiver<Option<i32>>,
+    /// `T3CODE_OPENCODE_PROBE_TIMEOUT_MS`.
+    longer_probes: Option<Duration>,
 }
 
 /// An HTTP failure: the status (0 when the server was not reached) and the decoded body.
@@ -89,7 +91,7 @@ impl std::fmt::Display for HttpError {
 }
 
 impl Conn {
-    fn build(url: &str, password: Option<&str>) -> Result<Self, String> {
+    fn build(launch: &Launch, url: &str, password: Option<&str>) -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .build()
             .map_err(|error| error.to_string())?;
@@ -106,7 +108,17 @@ impl Conn {
             }),
             http,
             exited: watch::channel(None).1,
+            longer_probes: launch
+                .env_value("T3CODE_OPENCODE_PROBE_TIMEOUT_MS")
+                .and_then(|value| value.trim().parse().ok())
+                .filter(|millis| *millis <= 2_147_483_647)
+                .map(Duration::from_millis),
         })
+    }
+
+    /// `resolveProviderProbeTimeoutMs`: a setting for slow machines only extends a deadline.
+    pub(super) fn probe_timeout(&self, default: Duration) -> Duration {
+        self.longer_probes.map_or(default, |own| own.max(default))
     }
 
     fn endpoint(&self, path: &str, query: &[(&str, &str)]) -> String {
@@ -204,7 +216,14 @@ impl Conn {
         tokio::spawn(async move {
             let mut buffer: Vec<u8> = Vec::new();
             let mut data = String::new();
-            while let Ok(Some(chunk)) = response.chunk().await {
+            loop {
+                let chunk = tokio::select! {
+                    chunk = response.chunk() => chunk,
+                    () = tx.closed() => return,
+                };
+                let Ok(Some(chunk)) = chunk else {
+                    return;
+                };
                 buffer.extend_from_slice(&chunk);
                 while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
                     let line: Vec<u8> = buffer.drain(..=end).collect();
@@ -233,17 +252,18 @@ impl Conn {
 
     /// `server.info`: the version, which also proves the password.
     async fn verify(&mut self) -> Result<(), String> {
-        let info = tokio::time::timeout(INFO_TIMEOUT, self.get("/api/info", &[]))
-            .await
-            .map_err(|_| "Timed out waiting for the OpenCode server.".to_owned())?
-            .map_err(|error| match error.status {
-                0 => "Could not reach the OpenCode server.".to_owned(),
-                401 => "The OpenCode server rejected the server password.".to_owned(),
-                status if !(200..300).contains(&status) => {
-                    format!("The OpenCode server returned HTTP {status}.")
-                }
-                _ => "The server is not an OpenCode 2 server.".to_owned(),
-            })?;
+        let info =
+            tokio::time::timeout(self.probe_timeout(INFO_TIMEOUT), self.get("/api/info", &[]))
+                .await
+                .map_err(|_| "Timed out waiting for the OpenCode server.".to_owned())?
+                .map_err(|error| match error.status {
+                    0 => "Could not reach the OpenCode server.".to_owned(),
+                    401 => "The OpenCode server rejected the server password.".to_owned(),
+                    status if !(200..300).contains(&status) => {
+                        format!("The OpenCode server returned HTTP {status}.")
+                    }
+                    _ => "The server is not an OpenCode 2 server.".to_owned(),
+                })?;
         let valid = info["version"].is_string()
             && info["pid"].as_i64().is_some_and(|pid| pid >= 0)
             && info["urls"].is_array()
@@ -520,7 +540,7 @@ async fn spawn(launch: &Launch) -> Result<Owned, String> {
         ],
     )
     .await?;
-    let mut conn = match Conn::build(&process.url, Some(&password)) {
+    let mut conn = match Conn::build(launch, &process.url, Some(&password)) {
         Ok(conn) => conn,
         Err(error) => {
             process.stop().await;
@@ -549,10 +569,11 @@ pub async fn borrow(instance_id: &str, launch: &Launch) -> Result<Arc<Conn>, Str
         {
             return Ok(conn.clone());
         }
-        let mut conn = Conn::build(&launch.server_url, Some(&launch.server_password))?;
+        let mut conn = Conn::build(launch, &launch.server_url, Some(&launch.server_password))?;
         conn.external = true;
         conn.verify().await?;
         let conn = Arc::new(conn);
+        super::opencode_catalog::connected(instance_id, &conn);
         state.external = Some(conn.clone());
         return Ok(conn);
     }
@@ -570,6 +591,7 @@ pub async fn borrow(instance_id: &str, launch: &Launch) -> Result<Arc<Conn>, Str
     }
     let owned = spawn(launch).await?;
     let conn = owned.conn.clone();
+    super::opencode_catalog::connected(instance_id, &conn);
     state.live = Some(owned);
     state.borrowers = 1;
     Ok(conn)
@@ -609,11 +631,21 @@ pub async fn release(instance_id: &str, conn: &Arc<Conn>) {
     });
 }
 
-/// Server shutdown: every owned server stops.
-pub async fn shutdown() {
-    let all: Vec<Arc<tokio::sync::Mutex<Owner>>> = lock(owners()).values().cloned().collect();
+/// The next borrow of a configured server connects to it again (`forget`).
+pub(super) async fn forget(instance_id: &str) {
+    owner(instance_id).lock().await.external = None;
+}
+
+/// Server shutdown, or one instance's release: the owned servers stop.
+pub async fn close(instance_id: Option<&str>) {
+    let all: Vec<Arc<tokio::sync::Mutex<Owner>>> = lock(owners())
+        .iter()
+        .filter(|(id, _)| instance_id.is_none_or(|wanted| *id == wanted))
+        .map(|(_, owner)| owner.clone())
+        .collect();
     for owner in all {
         let mut state = owner.lock().await;
+        state.external = None;
         state.generation += 1;
         state.borrowers = 0;
         if let Some(live) = state.live.take() {

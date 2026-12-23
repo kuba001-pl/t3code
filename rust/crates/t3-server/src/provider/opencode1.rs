@@ -14,6 +14,7 @@ use reqwest::Method;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
+use super::continuations::{Offer, Waiting};
 use super::cursor_adapter::failure;
 use super::opencode::{
     agent_feedback, command_of, host_cwd, instance, load_key, trim_message_text,
@@ -28,6 +29,7 @@ use super::{
     instructions, lock, record_failed_start, run_settled, session_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
+use crate::orchestration::engine::CommitError;
 use crate::orchestration::ids;
 use crate::orchestration::sink::{Event, read_payload};
 use crate::time::{now_iso, now_ms};
@@ -490,17 +492,17 @@ impl Session {
         }
     }
 
-    async fn handle(&self, event: &Value) -> Result<(), CallError> {
+    async fn handle(self: &Arc<Self>, event: &Value) -> Result<(), CallError> {
         let _permit = self.events.lock().await;
         let done = self.accept(event).await;
         self.publish().await;
         done
     }
 
-    async fn accept(&self, event: &Value) -> Result<(), CallError> {
+    async fn accept(self: &Arc<Self>, event: &Value) -> Result<(), CallError> {
         let next = lock(&self.state).accept(event);
-        if let Some(thread) = next.offer {
-            self.offer(&thread).await;
+        if let Some((thread, session_id, wake)) = next.offer {
+            self.offer(&thread, session_id, wake).await;
         }
         if next.route {
             self.route(event, false).await?;
@@ -509,7 +511,7 @@ impl Session {
     }
 
     /// `offerWake`: asks for a run that takes the work OpenCode started.
-    async fn offer(&self, thread_id: &str) {
+    async fn offer(self: &Arc<Self>, thread_id: &str, session_id: String, wake: u64) {
         self.publish().await;
         let Some(providers) = self.providers.upgrade() else {
             return;
@@ -519,7 +521,7 @@ impl Session {
             ids::enc(thread_id),
             ids::uuid()
         );
-        providers.continuations.offer(json!({
+        let command = json!({
             "type": "message.dispatch",
             "commandId": format!("provider-continuation:{message_id}"),
             "threadId": thread_id,
@@ -531,7 +533,15 @@ impl Session {
             "dispatchMode": {"type": "queue_after_active"},
             "createdBy": "agent",
             "creationSource": "provider",
-        }));
+        });
+        providers.continuations.offer(Offer {
+            command,
+            work: Some(Arc::new(OfferedWake {
+                session: Arc::downgrade(self),
+                session_id,
+                wake,
+            })),
+        });
     }
 
     /// `routeEvent`. `inherited` marks a held event a foreground turn replays: its session's
@@ -1932,6 +1942,37 @@ pub(super) async fn start_turn(
     Ok(())
 }
 
+/// A wake a run was asked for (`offerWake`).
+struct OfferedWake {
+    session: Weak<Session>,
+    session_id: String,
+    wake: u64,
+}
+
+#[async_trait::async_trait]
+impl Waiting for OfferedWake {
+    async fn dispatch(
+        &self,
+        dispatch: BoxFuture<'_, Result<i64, CommitError>>,
+    ) -> Option<Result<i64, CommitError>> {
+        let session = self.session.upgrade()?;
+        let _permit = session.events.lock().await;
+        let current = lock(&session.state).wake_waits(&self.session_id, self.wake);
+        if current { Some(dispatch.await) } else { None }
+    }
+
+    async fn clear(&self) {
+        if let Some(session) = self.session.upgrade() {
+            let _gate = session.lifecycle.lock().await;
+            session.stop_wake(&self.session_id, self.wake).await;
+        }
+    }
+
+    fn clears_unstarted(&self) -> bool {
+        true
+    }
+}
+
 impl Session {
     /// A continuation that could not start leaves its work to nobody, so it stops.
     async fn drop_offered_wake(&self, session_id: &str) {
@@ -1939,16 +1980,21 @@ impl Session {
         let wake = lock(&self.state)
             .thread(session_id)
             .and_then(|thread| thread.wake.as_ref().map(|wake| wake.id));
-        if let Some(wake) = wake
-            && let Err(error) = self.cancel_wake(session_id, wake).await
-        {
+        if let Some(wake) = wake {
+            self.stop_wake(session_id, wake).await;
+        }
+    }
+
+    /// `stopWake`, for a caller that holds the lifecycle gate.
+    async fn stop_wake(&self, session_id: &str, wake: u64) {
+        if let Err(error) = self.cancel_wake(session_id, wake).await {
             eprintln!("opencode: could not stop unclaimed background work: {error}");
         }
     }
 
     /// `startTurn` up to its prompt, which a continuation does not send.
     async fn begin_turn(
-        &self,
+        self: &Arc<Self>,
         start: &RunStartContext,
         started: super::Started,
         session_id: &str,
@@ -2096,7 +2142,7 @@ impl Session {
 
     /// The held events of a wake, for the turn that takes it. Work held after the turn settles is
     /// a later result and starts its own wake.
-    async fn replay(&self, turn: u64, session_id: &str, wake: Wake, continuation: bool) {
+    async fn replay(self: &Arc<Self>, turn: u64, session_id: &str, wake: Wake, continuation: bool) {
         for event in &wake.events {
             let running = lock(&self.state).active(session_id) == Some(turn);
             let step = async {

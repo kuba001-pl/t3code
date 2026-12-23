@@ -708,8 +708,8 @@ pub(super) struct Attach {
 #[derive(Default)]
 pub(super) struct Next {
     pub route: bool,
-    /// The app thread that needs a run for the wake OpenCode started.
-    pub offer: Option<String>,
+    /// The app thread that needs a run for a wake OpenCode started, its session and that wake.
+    pub offer: Option<(String, String, u64)>,
 }
 
 #[derive(Default)]
@@ -2100,9 +2100,12 @@ impl State {
                 }
                 wake.offered = true;
                 wake.admit(true);
+                let wake = wake.id;
                 return Next {
                     route: false,
-                    offer: thread.record["appThreadId"].as_str().map(str::to_owned),
+                    offer: thread.record["appThreadId"]
+                        .as_str()
+                        .map(|id| (id.to_owned(), thread.session_id.clone(), wake)),
                 };
             }
         }
@@ -2126,6 +2129,16 @@ impl State {
             return Next::default();
         }
         routed
+    }
+
+    /// Whether an offered wake still waits for its run (`dispatchIfCurrent`).
+    pub fn wake_waits(&self, session_id: &str, wake: u64) -> bool {
+        !self.closing
+            && self.failure.is_none()
+            && self
+                .thread(session_id)
+                .and_then(|thread| thread.wake.as_ref())
+                .is_some_and(|held| held.id == wake && !held.cancelling)
     }
 
     /// Marks the wake cancelled (`cancelWake`), or `None` when it is gone or nothing can stop it.

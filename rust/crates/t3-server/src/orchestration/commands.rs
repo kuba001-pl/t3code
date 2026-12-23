@@ -1330,6 +1330,7 @@ pub(super) fn stamp_user_message(events: &mut [Event], command: &Map<String, Val
         ("scheduledTaskId", Value::is_string as fn(&Value) -> bool),
         ("senderThreadId", Value::is_string),
         ("linkedSender", Value::is_object),
+        ("idleCompaction", Value::is_string),
     ]
     .into_iter()
     .filter_map(|(key, is_given)| Some((key, command.get(key).filter(|value| is_given(value))?)))
@@ -2281,6 +2282,13 @@ fn decide_queue_message(
     }
     if let Some(sender) = command.extra.get("linkedSender").filter(|s| s.is_object()) {
         message["linkedSender"] = sender.clone();
+    }
+    if let Some(kind) = command
+        .extra
+        .get("idleCompaction")
+        .filter(|kind| kind.is_string())
+    {
+        message["idleCompaction"] = kind.clone();
     }
     if follows_thread {
         message["followsThreadSelection"] = json!(true);

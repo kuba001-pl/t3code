@@ -15,9 +15,10 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use super::model_manifest::Refresh;
+use super::opencode_catalog::{self, Notice};
 use super::stream_json::StreamJsonClient;
 use super::workspace_snapshots::{Found, Models, Workspaces};
 use super::{claude, claude_catalog, codex, model_manifest, status_codex};
@@ -343,6 +344,9 @@ struct Enrichment {
     generation: u64,
     /// A checked snapshot a requested refresh holds back until its version lookup ends.
     pending: Option<Value>,
+    /// The newest snapshot with its version looked up, before a watched catalog replaced its
+    /// models.
+    enriched: Option<Value>,
 }
 
 /// What the probes and the background version lookups share.
@@ -398,7 +402,13 @@ impl Shared {
 
     /// `publishEnrichedSnapshot`: the looked-up snapshot replaces the checked one unless a newer
     /// check started meanwhile.
-    fn finish_enrichment(&self, instance_id: &str, generation: u64, enriched: &Value) {
+    fn finish_enrichment(
+        &self,
+        instance_id: &str,
+        generation: u64,
+        enriched: &Value,
+        config: &Value,
+    ) {
         let instance = self.instance(instance_id);
         {
             let mut enrichment = super::lock(&instance.enrichment);
@@ -407,9 +417,15 @@ impl Shared {
                 let mut enriched = enriched.clone();
                 // Limits read or reported during the lookup are not undone by it.
                 let current = cached_snapshot(&self.caches, instance_id);
-                if let (Some(current), Some(usage)) = (current, enriched.get_mut("usageLimits")) {
+                if let (Some(current), Some(usage)) = (&current, enriched.get_mut("usageLimits")) {
                     let known = &current["usageLimits"];
                     *usage = super::status_merge::resolve_usage(known, usage.take());
+                }
+                if enriched["driver"] == "opencode" {
+                    enrichment.enriched = Some(enriched.clone());
+                    if let Some(newer) = opencode_catalog::over(instance_id, config, &enriched) {
+                        enriched = super::status_merge::merge(current.as_ref(), newer);
+                    }
                 }
                 self.publish_probe(instance_id, enriched);
             }
@@ -417,6 +433,32 @@ impl Shared {
         instance
             .done
             .send_modify(|done| *done = (*done).max(generation));
+    }
+
+    /// A watched OpenCode catalog changed, or is not to be used any longer.
+    fn publish_catalog(&self, instance_id: &str, config: &Value) {
+        let instance = self.instance(instance_id);
+        let enrichment = super::lock(&instance.enrichment);
+        // The version lookup still running publishes the catalog with its answer.
+        if *instance.done.borrow() < enrichment.generation {
+            return;
+        }
+        let (Some(enriched), Some(held)) = (
+            &enrichment.enriched,
+            cached_snapshot(&self.caches, instance_id),
+        ) else {
+            return;
+        };
+        let newer = opencode_catalog::over(instance_id, config, enriched);
+        let newer = newer.as_ref().unwrap_or(enriched);
+        let mut next = held.clone();
+        for key in ["status", "auth", "message", "models"] {
+            next[key] = newer[key].clone();
+        }
+        let next = super::status_merge::merge(Some(&held), next);
+        if next != held {
+            self.write(instance_id, &next);
+        }
     }
 
     /// `publishPendingSnapshot`: a held-back snapshot whose lookup is still running goes out.
@@ -438,6 +480,9 @@ pub struct Status {
     checked_catalog: std::sync::Mutex<Value>,
     pub(super) workspaces: Workspaces,
     pub(super) codex_helpers: Arc<status_codex::Helpers>,
+    /// Folders an instance reported a change of.
+    rescans: mpsc::UnboundedSender<(String, String)>,
+    reported: std::sync::Mutex<Option<mpsc::UnboundedReceiver<(String, String)>>>,
     shared: Arc<Shared>,
 }
 
@@ -449,13 +494,53 @@ impl Status {
             round: watch::channel(0).0,
             instances: std::sync::Mutex::default(),
         });
+        let (rescans, reported) = mpsc::unbounded_channel();
         Arc::new(Self {
+            rescans,
+            reported: std::sync::Mutex::new(Some(reported)),
             config,
             checked_catalog: std::sync::Mutex::new(catalog_date()),
             workspaces: Workspaces::default(),
             codex_helpers: Arc::default(),
             shared,
         })
+    }
+
+    /// Acts on what running providers report: a folder whose skills changed is scanned again, one
+    /// after the other, and OpenCode's servers are followed.
+    pub(super) fn follow_reports(self: &Arc<Self>) {
+        let Some(mut reported) = super::lock(&self.reported).take() else {
+            return;
+        };
+        let status = self.clone();
+        tokio::spawn(async move {
+            while let Some((instance_id, cwd)) = reported.recv().await {
+                status.rescan_workspace(&instance_id, &cwd).await;
+            }
+        });
+        let status = self.clone();
+        let mut notices = opencode_catalog::notices();
+        tokio::spawn(async move {
+            while let Some(notice) = notices.recv().await {
+                match notice {
+                    Notice::Connected(id, conn) => {
+                        let cwd = status.config.cwd.display().to_string();
+                        let directory = (!conn.external).then_some(cwd);
+                        opencode_catalog::follow_machine(&id, &conn, directory.as_deref());
+                    }
+                    Notice::Catalog(id) => {
+                        let config = status.instance_entry(&id)["config"].take();
+                        status.shared.publish_catalog(&id, &config);
+                    }
+                    Notice::Rescan(id, cwd) => status.report_change(&id, &cwd),
+                }
+            }
+        });
+    }
+
+    /// An instance's folder has other skills or commands than its last scan found.
+    pub(super) fn report_change(&self, instance_id: &str, cwd: &str) {
+        let _ = self.rescans.send((instance_id.to_owned(), cwd.to_owned()));
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -988,7 +1073,7 @@ impl Status {
                 if driver == "claudeAgent" {
                     claude_catalog::scope_upgrade_message(&mut snapshot);
                 }
-                shared.finish_enrichment(&id, generation, &snapshot);
+                shared.finish_enrichment(&id, generation, &snapshot, &instance["config"]);
             });
             generation
         };

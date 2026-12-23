@@ -1,12 +1,50 @@
 //! `ProviderContinuationRequests`: runs an adapter asks for when its agent starts work on its own
 //! (a wake after background work), dispatched by the orchestrator as they arrive.
 
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::orchestration::engine::CommitError;
+
+/// The work a run was asked for, in the adapter that holds it.
+#[async_trait::async_trait]
+pub trait Waiting: Send + Sync {
+    /// `dispatchIfCurrent`: dispatches unless the work is gone, which it cannot be meanwhile.
+    async fn dispatch(
+        &self,
+        dispatch: BoxFuture<'_, Result<i64, CommitError>>,
+    ) -> Option<Result<i64, CommitError>>;
+
+    /// `clearIfCurrent`: no run will take the work.
+    async fn clear(&self);
+
+    /// `onRunEndedWithoutStarting`: a queued run that is cancelled lets go of the work too.
+    fn clears_unstarted(&self) -> bool {
+        false
+    }
+}
+
+/// A run to dispatch, and the work it is for when that can go away first.
+pub struct Offer {
+    pub command: Value,
+    pub work: Option<Arc<dyn Waiting>>,
+}
+
+impl From<Value> for Offer {
+    fn from(command: Value) -> Self {
+        Self {
+            command,
+            work: None,
+        }
+    }
+}
+
 pub struct Continuations {
-    tx: mpsc::UnboundedSender<Value>,
-    rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Value>>>,
+    tx: mpsc::UnboundedSender<Offer>,
+    rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Offer>>>,
 }
 
 impl Default for Continuations {
@@ -21,12 +59,12 @@ impl Default for Continuations {
 
 impl Continuations {
     /// Queues a `message.dispatch` command for the orchestrator.
-    pub fn offer(&self, command: Value) {
-        let _ = self.tx.send(command);
+    pub fn offer(&self, offer: impl Into<Offer>) {
+        let _ = self.tx.send(offer.into());
     }
 
     /// The queue's one consumer, taken once by the orchestrator.
-    pub fn take_receiver(&self) -> Option<mpsc::UnboundedReceiver<Value>> {
+    pub fn take_receiver(&self) -> Option<mpsc::UnboundedReceiver<Offer>> {
         self.rx.lock().ok()?.take()
     }
 }

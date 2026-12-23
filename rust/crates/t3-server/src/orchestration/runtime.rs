@@ -18,6 +18,7 @@ use super::{ids, mutations, parse_payload, recovery, str_field, worker};
 use crate::config::ServerConfig;
 use crate::persistence::Db;
 use crate::provider::Providers;
+use crate::provider::continuations::Offer;
 use crate::schema::under;
 use crate::server_config::read_settings;
 use crate::time::now_iso;
@@ -27,6 +28,21 @@ pub struct Orchestrator {
     pub providers: Arc<Providers>,
     /// The server around it, once started.
     host: tokio::sync::SetOnce<std::sync::Weak<crate::AppState>>,
+}
+
+/// The run a message started.
+fn run_of_message(connection: &Connection, message_id: &str) -> rusqlite::Result<Option<Value>> {
+    let run = connection
+        .query_row(
+            "SELECT run.payload_json FROM orchestration_v2_projection_messages AS message
+             JOIN orchestration_v2_projection_runs AS run ON run.thread_id = message.thread_id
+             WHERE message.message_id = ?1
+               AND json_extract(run.payload_json, '$.userMessageId') = ?1",
+            [message_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    run.as_deref().map(parse_payload).transpose()
 }
 
 pub struct Launched {
@@ -69,18 +85,69 @@ impl Orchestrator {
         if let Some(mut requests) = self.providers.continuations.take_receiver() {
             let orchestrator = self.clone();
             tokio::spawn(async move {
-                while let Some(command) = requests.recv().await {
-                    let thread = str_field(&command, "threadId").map(str::to_owned);
-                    if let Err(error) = Box::pin(orchestrator.dispatch_server_json(command)).await {
-                        eprintln!("provider continuation dispatch failed: {error}");
-                        if let Some(thread) = thread {
-                            orchestrator.providers.pi.refuse_wake(&thread).await;
+                // One can wait on its parent's lock, so only its own thread's later ones follow it.
+                let mut threads: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+                while let Some(offer) = requests.recv().await {
+                    threads.retain(|_, last| !last.is_finished());
+                    let thread = str_field(&offer.command, "threadId").unwrap_or_default();
+                    let thread = thread.to_owned();
+                    let before = threads.remove(&thread);
+                    let orchestrator = orchestrator.clone();
+                    let handled = tokio::spawn(async move {
+                        if let Some(before) = before {
+                            let _ = before.await;
                         }
-                    }
+                        orchestrator.continue_thread(offer).await;
+                    });
+                    threads.insert(thread, handled);
                 }
             });
         }
         Ok(())
+    }
+
+    /// `ProviderContinuationService.dispatchContinuation`.
+    async fn continue_thread(self: Arc<Self>, offer: Offer) {
+        let Offer { command, work } = offer;
+        let message_id = command["messageId"].as_str().unwrap_or_default().to_owned();
+        let dispatch = Box::pin(self.dispatch_server_json(command));
+        let dispatched = match &work {
+            Some(work) => match work.dispatch(dispatch).await {
+                Some(dispatched) => dispatched,
+                None => return,
+            },
+            None => dispatch.await,
+        };
+        if let Err(error) = &dispatched {
+            eprintln!("provider continuation dispatch failed: {error}");
+        }
+        let Some(work) = work else {
+            return;
+        };
+        if dispatched.is_err() {
+            return work.clear().await;
+        }
+        if !work.clears_unstarted() {
+            return;
+        }
+        // A queued continuation that is cancelled ends without a start, and only this request can
+        // let go of the work then.
+        let engine = self.engine.clone();
+        tokio::spawn(async move {
+            let run = |engine: Arc<Engine>, message_id: String| async move {
+                let read = engine.read(move |connection| run_of_message(connection, &message_id));
+                read.await.ok().flatten()
+            };
+            let Some(created) = run(engine.clone(), message_id.clone()).await else {
+                return;
+            };
+            let run_id = str_field(&created, "id").unwrap_or_default();
+            crate::provider::settled_by_command(&engine, run_id).await;
+            let ended = run(engine, message_id).await;
+            if ended.is_some_and(|run| run["startedAt"].is_null()) {
+                work.clear().await;
+            }
+        });
     }
 
     /// `ProviderSessionManager`'s finalizer, then `ProviderRuntimeRecoveryService.reconcile`

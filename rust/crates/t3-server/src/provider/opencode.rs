@@ -1442,6 +1442,7 @@ impl Sessions {
                 .collect()
         };
         futures_util::future::join_all(taken.iter().map(|(_, session)| session.close())).await;
+        server::close(Some(instance_id)).await;
         let mut released = self.v1.release_instance(instance_id).await;
         released.extend(taken.into_iter().map(|(id, _)| id));
         released
@@ -1457,7 +1458,7 @@ impl Sessions {
             .collect();
         futures_util::future::join_all(sessions.iter().map(|session| session.close())).await;
         self.v1.shutdown().await;
-        server::shutdown().await;
+        server::close(None).await;
     }
 }
 

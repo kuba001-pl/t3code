@@ -2328,6 +2328,13 @@ impl ClaudeSession {
             if self.received_init.swap(true, Ordering::Relaxed) {
                 return frame;
             }
+            // Hooks that ran before it may have linked skills into the folder.
+            if !self.process_gone.load(Ordering::Relaxed) {
+                let instance = self.payload["providerInstanceId"].as_str();
+                providers
+                    .status
+                    .report_change(instance.unwrap_or_default(), &self.cwd);
+            }
             *lock(&self.opened_mode) = Some(
                 frame["permissionMode"]
                     .as_str()
