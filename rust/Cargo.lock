@@ -8174,6 +8174,7 @@ name = "t3-desktop"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "base64 0.22.1",
  "flate2",
  "futures-util",
  "gpui-kit",
@@ -8191,6 +8192,7 @@ dependencies = [
  "t3-device3d",
  "t3-devices",
  "t3-highlights",
+ "t3-preview",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "unicode-segmentation",

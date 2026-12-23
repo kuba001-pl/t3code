@@ -232,9 +232,14 @@ impl Machine {
 }
 
 impl Session {
+    /// `clientHostEnvironmentAtom`: the current machine is the one this app runs on.
+    pub fn on_this_machine(&self) -> bool {
+        self.key == self.primary().key && self.saved.is_loopback()
+    }
+
     /// `resolveRemoteOpenState`.
     pub fn opens_by(&self) -> OpensBy {
-        if self.key == self.primary().key && self.saved.is_loopback() {
+        if self.on_this_machine() {
             return OpensBy::Server;
         }
         let target = &self.server_config["remoteOpenTargets"][0];

@@ -320,6 +320,13 @@ fn numeric_date(locale: &str, year: Option<i64>, month: i64, day: i64) -> String
     }
 }
 
+/// `toLocaleDateString()` of a time in seconds, in this machine's zone or in UTC.
+pub fn day_of(at: i64, local: bool) -> String {
+    let offset = if local { local_offset() } else { 0 };
+    let (year, month, day) = civil_from_days((at + offset).div_euclid(86_400));
+    numeric_date(&time_locale(), Some(year), month, day)
+}
+
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

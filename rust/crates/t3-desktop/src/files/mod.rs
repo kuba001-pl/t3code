@@ -1,6 +1,6 @@
 //! The right panel's Files surface (`FilePreviewPanel.tsx`, `FileBrowserPanel.tsx`,
 //! `FileBreadcrumbs.tsx`): the workspace tree, loaded a folder at a time, with search, and a
-//! file's preview (syntax-highlighted text or an image) under its breadcrumbs and actions, the
+//! file's preview (highlighted text or a document) under its breadcrumbs and actions, the
 //! tree beside it as a resizable explorer.
 //!
 //! Nothing polls: folders list when they open (and again on Refresh or when the panel shows),
@@ -20,14 +20,16 @@ use std::sync::Arc;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, ListAlignment,
-    ListState, Pixels, Point, Size, Subscription, Task, UniformListScrollHandle, Window, px,
+    ListState, Pixels, Point, Subscription, Task, UniformListScrollHandle, Window, px,
 };
 use serde_json::{Value, json};
 use t3_client::CallError;
 use t3_client::t3_protocol::errors::RpcError;
+use t3_preview::protocol::Kind;
 
 use crate::bridge;
 use crate::diff::view::LineNames;
+use crate::preview::{self, DocumentPreview};
 use crate::session::{Selection, Session};
 use model::{Entry, Listings, Row};
 
@@ -84,7 +86,9 @@ pub struct FileView {
 pub enum FileState {
     Loading,
     Text(Arc<Text>),
-    Image(Arc<Picture>),
+    Document(Entity<DocumentPreview>),
+    /// A format without a preview.
+    Unsupported,
     /// The path is a folder (`file.isNotFile`).
     Folder,
     Error {
@@ -98,12 +102,6 @@ pub struct Text {
     pub names: Vec<LineNames>,
     pub contents: String,
     pub truncated: bool,
-}
-
-pub struct Picture {
-    pub image: Arc<gpui_kit::Image>,
-    pub width: u32,
-    pub height: u32,
 }
 
 /// The open folder-contents menu of a breadcrumb (`FolderContentsMenu`).
@@ -148,9 +146,8 @@ pub struct FilesPanel {
     pub explorer_width: f32,
     pub explorer_drag: Option<(f32, f32)>,
     pub explorer_drag_width: Option<f32>,
-    /// The surface's width and the image pane's size, measured at paint (a change re-renders).
+    /// The surface's width, measured at paint (a change re-renders).
     pub panel_width: Rc<Cell<Option<Pixels>>>,
-    pub image_viewport: Rc<Cell<Option<Size<Pixels>>>>,
     /// The code's sideways scroll when it does not wrap.
     pub scroll_x: f32,
     pub wrap_override: Option<bool>,
@@ -164,8 +161,6 @@ pub struct FilesPanel {
     pub crumb_menu: Option<CrumbMenu>,
     pub editor_menu: bool,
     pub copied: bool,
-    /// `None` fits the image; else its scale.
-    pub zoom: Option<f32>,
     /// Showing the bare tree focuses its search field at the next frame.
     pub focus_search: bool,
     /// A file opened by a click takes focus from the tree (the web focuses its editor).
@@ -238,7 +233,6 @@ impl FilesPanel {
             explorer_drag: None,
             explorer_drag_width: None,
             panel_width: Rc::default(),
-            image_viewport: Rc::default(),
             scroll_x: 0.,
             wrap_override: None,
             table: None,
@@ -249,7 +243,6 @@ impl FilesPanel {
             crumb_menu: None,
             editor_menu: false,
             copied: false,
-            zoom: None,
             focus_search: false,
             code_focus: cx.focus_handle(),
             focus_code: false,
@@ -738,7 +731,7 @@ impl FilesPanel {
         true
     }
 
-    /// `projects.readFile` (or the image's bytes) for the shown path.
+    /// `projects.readFile` for the shown path, or its preview.
     fn load_file(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.target.path.clone() else {
             self.file = None;
@@ -754,13 +747,18 @@ impl FilesPanel {
                 state: FileState::Loading,
             });
             self.active_line = 1;
-            self.zoom = None;
             self.copied = false;
             self.scroll_x = 0.;
             self.code.reset(0);
         }
-        if is_image(&path) {
-            self.load_image(path, cwd, cx);
+        if let Some(kind) = preview::kind_of(&path, None) {
+            let source = self.document(&path, &cwd, kind, cx);
+            let document = cx.new(|cx| DocumentPreview::new(source, cx));
+            self.set_file_state(&path, FileState::Document(document));
+            return;
+        }
+        if preview::unsupported(&path) {
+            self.set_file_state(&path, FileState::Unsupported);
             return;
         }
         let payload = json!({"cwd": cwd, "relativePath": path});
@@ -795,6 +793,9 @@ impl FilesPanel {
                 Err(CallError::Failed(error)) if failure(&error) == Some("path_not_file") => {
                     FileState::Folder
                 }
+                Err(CallError::Failed(error)) if failure(&error) == Some("binary_file") => {
+                    FileState::Unsupported
+                }
                 Err(error) => {
                     let attempted = match &error {
                         CallError::Failed(error) => match error.as_ref() {
@@ -816,72 +817,41 @@ impl FilesPanel {
         });
     }
 
-    /// `WorkspaceImagePreview`: a signed asset URL, then its bytes over HTTP.
-    fn load_image(&mut self, path: String, cwd: String, cx: &mut Context<Self>) {
-        let Some(thread) = (match &self.session.read(cx).selection {
-            Selection::Thread(id) => Some(id.clone()),
-            _ => None,
-        }) else {
-            self.set_file_state(&path, image_error());
-            return;
-        };
-        let Some((base, token)) = self.session.read(cx).media().cloned() else {
-            return;
-        };
+    /// A workspace file read whole over a signed asset URL (`workspaceAssetResource`).
+    fn document(&self, path: &str, cwd: &str, kind: Kind, cx: &App) -> preview::Source {
+        let session = self.session.read(cx);
         let absolute = format!("{}/{path}", cwd.trim_end_matches('/'));
-        let payload =
-            json!({"resource": {"_tag": "media-file", "threadId": thread, "path": absolute}});
-        let requested = path.clone();
-        self.call("assets.createUrl", payload, cx, move |this, result, cx| {
-            let Some(url) = result
-                .ok()
-                .and_then(|value| value["relativeUrl"].as_str().map(str::to_owned))
-                .and_then(|url| base.join(&url).ok())
-            else {
-                this.set_file_state(&requested, image_error());
-                return;
-            };
-            let format = image_format(&requested);
-            let fetch = bridge::spawn(async move {
-                let response = reqwest::Client::new()
-                    .get(url)
-                    .bearer_auth(token)
-                    .send()
-                    .await
-                    .ok()?;
-                if !response.status().is_success() {
-                    return None;
-                }
-                let bytes = response.bytes().await.ok()?.to_vec();
-                let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
-                    .with_guessed_format()
-                    .ok()?
-                    .into_dimensions()
-                    .ok()?;
-                Some((bytes, width, height))
-            });
-            let generation = this.generation;
-            this.tasks.push(cx.spawn(async move |this, cx| {
-                let fetched = fetch.await.flatten();
-                let _ = this.update(cx, |this, cx| {
-                    if this.generation != generation {
-                        return;
-                    }
-                    let state = match (fetched, format) {
-                        (Some((bytes, width, height)), Some(format)) => {
-                            FileState::Image(Arc::new(Picture {
-                                image: Arc::new(gpui_kit::Image::from_bytes(format, bytes)),
-                                width,
-                                height,
-                            }))
-                        }
-                        _ => image_error(),
-                    };
-                    this.set_file_state(&requested, state);
-                    cx.notify();
+        let resource = match &session.selection {
+            Selection::Thread(id) => {
+                json!({"_tag": "media-file", "threadId": id, "path": absolute})
+            }
+            _ => json!({"_tag": "draft-workspace-file", "cwd": cwd, "path": absolute}),
+        };
+        let machine = session.saved.id.as_deref().unwrap_or(&session.saved.label);
+        let session = self.session.downgrade();
+        preview::Source {
+            name: model::name_of(path).to_owned(),
+            kind,
+            local: self.session.read(cx).on_this_machine(),
+            key: format!("{machine}:{absolute}"),
+            unavailable: (kind == Kind::Image).then_some("Unable to load workspace image."),
+            read: Rc::new(move |limit, cx| {
+                let access = session.read_with(cx, |session, _| {
+                    let (base, _) = session.media()?;
+                    Some((session.client()?.clone(), base.clone()))
                 });
-            }));
-        });
+                let resource = resource.clone();
+                let read = access.ok().flatten().map(|(client, base)| {
+                    bridge::spawn(preview::read_asset(client, base, resource, limit))
+                });
+                Box::pin(async move {
+                    match read {
+                        Some(read) => read.await.unwrap_or(Err(preview::ReadError::Unavailable)),
+                        None => Err(preview::ReadError::Unavailable),
+                    }
+                })
+            }),
+        }
     }
 
     fn set_file_state(&mut self, path: &str, state: FileState) {
@@ -1234,16 +1204,7 @@ impl FilesPanel {
         if here && choice.available.contains(&"file-manager") {
             items.push(Item::new("open", "Open").icon("pencil"));
             if session.reveals_files() {
-                let label = match config["shellRevealInFileManagerKind"].as_str() {
-                    Some("finder") => "Reveal in Finder",
-                    Some("file-explorer") => "Reveal in File Explorer",
-                    Some(_) => "Reveal in Files",
-                    None => match config["environment"]["platform"]["os"].as_str() {
-                        Some("darwin") => "Reveal in Finder",
-                        Some("windows") => "Reveal in File Explorer",
-                        _ => "Reveal in Files",
-                    },
-                };
+                let label = reveal_label(config);
                 items.push(Item::new("reveal-in-folder", label).icon("folder-tree"));
             }
         }
@@ -1259,6 +1220,22 @@ impl FilesPanel {
         self.cursor = Some(row.path.clone());
         self.row_menu = Some((MenuState::new(items, position), row));
         cx.notify();
+    }
+
+    /// The label that shows the file in its folder, when its machine is this one.
+    pub fn reveal_label(&self, cx: &App) -> Option<&'static str> {
+        let session = self.session.read(cx);
+        (session.on_this_machine() && session.reveals_files())
+            .then(|| reveal_label(&session.server_config))
+    }
+
+    pub fn reveal_in_folder(&self, path: &str, cx: &mut Context<Self>) {
+        if let Some(absolute) = self.absolute(path) {
+            let payload = json!({"cwd": absolute, "editor": "file-manager", "reveal": true});
+            self.session.update(cx, |session, cx| {
+                session.open_on_host(payload, "Unable to reveal file", cx);
+            });
+        }
     }
 
     /// A key for the open row menu; false when no menu is open.
@@ -1330,7 +1307,7 @@ impl FilesPanel {
                     .find(|row| row.path == arg)
                     .ok_or("no such row")?;
                 self.focus.focus(window, cx);
-                self.focus_code = !row.dir && !is_image(&row.path);
+                self.focus_code = !row.dir && is_text(&row.path);
                 self.activate(&row, false, cx);
             }
             "key" => {
@@ -1417,6 +1394,19 @@ impl Text {
     }
 }
 
+fn reveal_label(config: &Value) -> &'static str {
+    match config["shellRevealInFileManagerKind"].as_str() {
+        Some("finder") => "Reveal in Finder",
+        Some("file-explorer") => "Reveal in File Explorer",
+        Some(_) => "Reveal in Files",
+        None => match config["environment"]["platform"]["os"].as_str() {
+            Some("darwin") => "Reveal in Finder",
+            Some("windows") => "Reveal in File Explorer",
+            _ => "Reveal in Files",
+        },
+    }
+}
+
 fn failure(error: &RpcError) -> Option<&str> {
     match error {
         RpcError::Other(value) => value["failure"].as_str(),
@@ -1434,7 +1424,6 @@ fn read_error_message(error: &CallError) -> String {
         return error_message(error);
     };
     match failure(failed) {
-        Some("binary_file") => "The file is binary and cannot be displayed as text.".into(),
         Some("workspace_path_outside_root") => {
             "The requested path is outside the workspace.".into()
         }
@@ -1453,27 +1442,7 @@ fn read_error_message(error: &CallError) -> String {
     }
 }
 
-fn image_error() -> FileState {
-    FileState::Error {
-        message: "Unable to load workspace image.".into(),
-        attempted: None,
-    }
-}
-
-/// `isWorkspaceImagePreviewPath` for the formats GPUI decodes.
-pub fn is_image(path: &str) -> bool {
-    image_format(path).is_some()
-}
-
-fn image_format(path: &str) -> Option<gpui_kit::ImageFormat> {
-    use gpui_kit::ImageFormat;
-    let extension = path.rsplit('.').next()?.to_ascii_lowercase();
-    Some(match extension.as_str() {
-        "png" => ImageFormat::Png,
-        "jpg" | "jpeg" => ImageFormat::Jpeg,
-        "gif" => ImageFormat::Gif,
-        "webp" => ImageFormat::Webp,
-        "bmp" => ImageFormat::Bmp,
-        _ => return None,
-    })
+/// The file shows as text, which takes the keyboard.
+pub fn is_text(path: &str) -> bool {
+    preview::kind_of(path, None).is_none() && !preview::unsupported(path)
 }

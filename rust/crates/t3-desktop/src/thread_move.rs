@@ -86,11 +86,14 @@ pub fn turn_into_project(session: &mut Session, thread: &ThreadId, cx: &mut Cont
 }
 
 fn notice(text: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
+    plain_notice(theme).child(text.into())
+}
+
+fn plain_notice(theme: &Theme) -> gpui_kit::Div {
     div()
         .text_sm()
         .line_height(px(20.))
         .text_color(theme.muted_foreground)
-        .child(text.into())
 }
 
 /// What a thread can move to: its title, and the folder under it.
@@ -702,7 +705,7 @@ impl Render for HandoffDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let state = match &self.options {
-            None => notice("", &theme)
+            None => plain_notice(&theme)
                 .flex()
                 .items_center()
                 .gap_2()
@@ -712,7 +715,7 @@ impl Render for HandoffDialog {
             Some(Err(error)) => notice(error.clone(), &theme)
                 .text_color(theme.destructive)
                 .into_any_element(),
-            Some(Ok(options)) if options.is_empty() => notice("", &theme)
+            Some(Ok(options)) if options.is_empty() => plain_notice(&theme)
                 .flex()
                 .gap_1()
                 .child("This machine has no linked machines.")

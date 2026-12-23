@@ -68,6 +68,10 @@ opt-level = 3
 debug-assertions = false
 overflow-checks = false
 
+# Per-pixel work and a JavaScript engine: a dev build's previews would take seconds.
+[profile.dev.package.t3-preview]
+opt-level = 3
+
 [profile.dev.package.fast_image_resize]
 opt-level = 3
 debug-assertions = false

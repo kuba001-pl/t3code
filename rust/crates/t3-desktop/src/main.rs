@@ -49,6 +49,7 @@ mod palette;
 mod peer_links;
 mod permissions;
 mod pr_detail;
+mod preview;
 mod project_groups;
 mod project_icon;
 mod pull_requests;
@@ -302,7 +303,10 @@ fn open_main_window(cx: &mut App) {
     opened.detach_and_log_err(cx);
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    if std::env::args().nth(1).as_deref() == Some(preview::ARGUMENT) {
+        return t3_preview::run(&assets::INTER);
+    }
     gpui_kit::application()
         .with_assets(assets::Assets)
         .run(|cx| {
@@ -355,4 +359,5 @@ fn main() {
             open_main_window(cx);
             cx.activate(true);
         });
+    std::process::ExitCode::SUCCESS
 }

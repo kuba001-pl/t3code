@@ -1,0 +1,335 @@
+//! `NotebookPreview`: a notebook's saved cells and outputs. Nothing in it runs or loads.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, AppContext as _, Context, Div, FocusHandle, InteractiveElement, IntoElement,
+    ListAlignment, ListState, ObjectFit, ParentElement, Render, RenderImage, ScrollHandle,
+    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px,
+};
+use serde_json::json;
+use t3_preview::protocol::{CellKind, Notebook, NotebookCell, NotebookOutput};
+
+use super::{border, contained, notice, plural, scroll_key};
+use crate::assets::MONO_FONT;
+use crate::attachments::{decode, render_image, size_label};
+use crate::files::Text;
+use crate::files::view::source_preview;
+use crate::settings::widgets::outline_button;
+use crate::theme::Theme;
+use crate::ui::theme;
+
+/// `useState(20)`, and how many each "Show more cells" adds.
+const STEP: usize = 20;
+/// The tallest a cell's source grows before it scrolls.
+const SOURCE_HEIGHT: f32 = 360.;
+const PLACES: usize = 50;
+
+thread_local! {
+    /// `savedPositions`: how many cells a closed notebook showed and where it was scrolled to.
+    static PLACE: RefCell<Vec<(String, usize, gpui_kit::Point<gpui_kit::Pixels>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+struct Cell {
+    source: Option<(Arc<Text>, ListState)>,
+    images: Vec<Option<Arc<RenderImage>>>,
+}
+
+pub struct NotebookView {
+    key: String,
+    language: String,
+    cells: Vec<NotebookCell>,
+    /// The cells shown so far, highlighted and with their pictures.
+    ready: HashMap<usize, Cell>,
+    visible: usize,
+    size: u64,
+    scroll: ScrollHandle,
+    focus: FocusHandle,
+}
+
+impl NotebookView {
+    pub fn new(key: String, notebook: Notebook, size: u64, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|this, cx| {
+            PLACE.with_borrow_mut(|places| {
+                places.retain(|(key, ..)| *key != this.key);
+                places.push((this.key.clone(), this.visible, this.scroll.offset()));
+                if places.len() > PLACES {
+                    places.remove(0);
+                }
+            });
+            let images = this.ready.values().flat_map(|cell| &cell.images);
+            for image in images.flatten() {
+                cx.drop_image(image.clone(), None);
+            }
+        })
+        .detach();
+        let scroll = ScrollHandle::new();
+        let place = PLACE.with_borrow(|places| {
+            let place = places.iter().find(|(of, ..)| *of == key);
+            place.map(|(_, visible, offset)| (*visible, *offset))
+        });
+        if let Some((_, offset)) = place {
+            scroll.set_offset(offset);
+        }
+        let mut this = Self {
+            key,
+            language: notebook.language,
+            cells: notebook.cells,
+            ready: HashMap::new(),
+            visible: place.map_or(STEP, |(visible, _)| visible),
+            size,
+            scroll,
+            focus: cx.focus_handle(),
+        };
+        this.prepare(cx);
+        this
+    }
+
+    /// Highlights the shown cells and decodes their pictures, off the UI thread.
+    fn prepare(&mut self, cx: &Context<Self>) {
+        for index in 0..self.visible.min(self.cells.len()) {
+            if self.ready.contains_key(&index) {
+                continue;
+            }
+            let cell = self.cells[index].clone();
+            let name = source_name(cell.kind, &self.language);
+            let plain = Cell {
+                source: None,
+                images: Vec::new(),
+            };
+            self.ready.insert(index, plain);
+            let made = cx.background_spawn(async move {
+                let source = (cell.kind != CellKind::Markdown && !cell.source.trim().is_empty())
+                    .then(|| Arc::new(Text::new(&name, &json!({ "contents": cell.source }))));
+                let images = cell.outputs.iter().map(|output| match output {
+                    NotebookOutput::Image(data) => {
+                        use base64::Engine as _;
+                        let engine = base64::engine::general_purpose::STANDARD;
+                        let bytes = engine.decode(data.as_bytes()).ok()?;
+                        decode(&bytes).map(|image| render_image(&image))
+                    }
+                    _ => None,
+                });
+                let images: Vec<_> = images.collect();
+                (source, images)
+            });
+            cx.spawn(async move |this, cx| {
+                let (source, images) = made.await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(cell) = this.ready.get_mut(&index) {
+                        cell.source = source.map(|text| {
+                            let lines =
+                                ListState::new(text.lines.len(), ListAlignment::Top, px(200.));
+                            (text, lines)
+                        });
+                        cell.images = images;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn output(&self, at: (usize, usize), output: &NotebookOutput, theme: &Theme) -> AnyElement {
+        let frame = div().border_t_1().border_color(border(theme));
+        let text = |text: &str| {
+            div()
+                .p_4()
+                .font_family(MONO_FONT)
+                .text_xs()
+                .line_height(px(16.))
+                .child(text.to_owned())
+        };
+        match output {
+            // An HTML output shows the plain text a notebook keeps beside it: there is no browser.
+            NotebookOutput::Text(plain) | NotebookOutput::Html(plain) => frame.child(text(plain)),
+            NotebookOutput::Image(_) => {
+                let images = self.ready.get(&at.0).map(|cell| cell.images.as_slice());
+                let image = images.and_then(|images| images.get(at.1)?.clone());
+                frame.when_some(image, |frame, image| {
+                    let size = image.size(0);
+                    let (width, height) = (size.width.0 as f32, size.height.0 as f32);
+                    // `max-h-96 p-4` with the padding inside.
+                    let scale = (352. / height).min(1.);
+                    frame.child(
+                        div().p_4().child(
+                            img(image)
+                                .w(px(width * scale))
+                                .h(px(height * scale))
+                                .max_w_full()
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                    )
+                })
+            }
+        }
+        .into_any_element()
+    }
+
+    fn cell(&self, index: usize, theme: &Theme) -> Div {
+        let cell = &self.cells[index];
+        let kind = match cell.kind {
+            CellKind::Code => self.language.as_str(),
+            CellKind::Markdown => "markdown",
+            CellKind::Raw => "raw",
+        };
+        let ready = self.ready.get(&index);
+        let lines = cell.source.split('\n').count() as f32;
+        let height = (lines * 20. + 16.).min(SOURCE_HEIGHT);
+        let source: Option<AnyElement> = if cell.kind == CellKind::Markdown {
+            let id = ("notebook-markdown", index);
+            let text = crate::thread_view::chat_markdown(id, cell.source.clone(), theme)
+                .markdown_extensions(crate::code_block::extensions());
+            Some(div().px_4().py_3().text_sm().child(text).into_any_element())
+        } else if cell.source.trim().is_empty() {
+            None
+        } else {
+            let shown = ready.and_then(|cell| cell.source.clone());
+            Some(match shown {
+                Some((text, lines)) => {
+                    let list = lines.clone();
+                    let source =
+                        source_preview(text, lines, None, [0; 2], |_, _| {}, |_, _| {}, theme);
+                    let frame = div()
+                        .id(("notebook-source", index))
+                        .flex()
+                        .flex_col()
+                        .h(px(height))
+                        .child(source);
+                    contained(frame, &list).into_any_element()
+                }
+                None => div().h(px(height)).into_any_element(),
+            })
+        };
+        let outputs = cell.outputs.iter().enumerate();
+        div()
+            .min_w_0()
+            .overflow_hidden()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(border(theme))
+            .child(
+                div()
+                    .px_3()
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(border(theme))
+                    .bg(theme.muted.opacity(0.3))
+                    .text_xs()
+                    .line_height(px(16.))
+                    .text_color(theme.muted_foreground)
+                    .child(format!("{kind} · {}", index + 1)),
+            )
+            .children(source)
+            .children(outputs.map(|(at, output)| self.output((index, at), output, theme)))
+    }
+}
+
+/// `notebookCellFileName`, which picks the highlighter.
+fn source_name(kind: CellKind, language: &str) -> String {
+    if kind != CellKind::Code {
+        return "cell.txt".into();
+    }
+    let language = language.to_lowercase();
+    let extension = match language.as_str() {
+        name if name.starts_with("c++") => "cpp",
+        "c#" => "cs",
+        "f#" => "fs",
+        "python" | "ipython" | "python3" => "py",
+        "javascript" => "js",
+        "typescript" => "ts",
+        "julia" => "jl",
+        "ruby" => "rb",
+        "rust" => "rs",
+        "bash" | "shell" => "sh",
+        "kotlin" => "kt",
+        name => name,
+    };
+    format!("cell.{extension}")
+}
+
+impl Render for NotebookView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme(cx).clone();
+        let status = format!(
+            "{} · {} · {}",
+            plural(self.cells.len(), "cell", "cells"),
+            self.language,
+            size_label(self.size)
+        );
+        let shown = self.visible.min(self.cells.len());
+        let left = self.cells.len() - shown;
+        let cells = div()
+            .mx_auto()
+            .w_full()
+            .max_w(px(896.))
+            .flex()
+            .flex_col()
+            .gap_5()
+            .px_5()
+            .py_6()
+            .children((0..shown).map(|index| self.cell(index, &theme)))
+            .when(self.cells.is_empty(), |view| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("This notebook is empty."),
+                )
+            })
+            .when(left > 0, |view| {
+                let label = format!("Show more cells ({left} remaining)");
+                let more = outline_button("notebook-more", None, label, false, &theme).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.visible += STEP;
+                        this.prepare(cx);
+                        cx.notify();
+                    }),
+                );
+                view.child(div().flex().child(more))
+            });
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(border(&theme))
+                    .text_xs()
+                    .line_height(px(16.))
+                    .text_color(theme.muted_foreground)
+                    .child(status),
+            )
+            .child(notice(
+                "Saved outputs only. Code is never executed.",
+                &theme,
+            ))
+            .child(
+                div()
+                    .id("notebook")
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(|this, event, _, cx| {
+                        if scroll_key(event, &this.scroll) {
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(6.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(cells),
+            )
+    }
+}

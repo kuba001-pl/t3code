@@ -29,6 +29,8 @@ const COPIED_FOR: Duration = Duration::from_millis(1200);
 struct Code {
     lang: SharedString,
     code: SharedString,
+    /// The fence has its end; until then the block is still being written.
+    closed: bool,
 }
 
 /// The chat markdown extensions: fenced code becomes a [`Code`] card. Built once: a new set
@@ -58,6 +60,9 @@ fn build() -> MarkdownExtensions {
                     Code {
                         lang: lang.into(),
                         code: code.value.clone().into(),
+                        closed: code.position.as_ref().is_some_and(|at| {
+                            at.end.line > at.start.line + code.value.lines().count()
+                        }),
                     },
                 )
                 .text(code.value.clone()),
@@ -107,8 +112,7 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
         hasher.finish()
     };
     let id = move |part: &str| ElementId::Name(format!("code-{key:x}-{part}").into());
-    // `settings.wordWrap` defaults on; the toggle overrides it for this block.
-    let wrapped = window.use_keyed_state(id("wrap"), cx, |_, _| true);
+    let wrapped = window.use_keyed_state(id("wrap"), cx, |_, cx| crate::files::view::word_wrap(cx));
     let copied = window.use_keyed_state(id("copied"), cx, |_, _| false);
     let is_wrapped = *wrapped.read(cx);
     let is_copied = *copied.read(cx);
@@ -196,6 +200,46 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
         }
     });
 
+    let drawable = &*data.lang == "mermaid" && data.closed && !data.code.trim().is_empty();
+    let source = window.use_keyed_state(id("source"), cx, |_, _| false);
+    let shows_source = *source.read(cx);
+    let view_button = drawable.then(|| {
+        let (glyph, label) = if shows_source {
+            ("workflow", "Show diagram")
+        } else {
+            ("code", "Show code")
+        };
+        button("view-button", glyph, false, &theme)
+            .tip(label)
+            .on_click(move |_, _, cx| {
+                source.update(cx, |source, cx| {
+                    *source = !*source;
+                    cx.notify();
+                });
+            })
+    });
+    if drawable && !shows_source {
+        let diagram = window.use_keyed_state(id("diagram"), cx, |_, cx| {
+            crate::preview::diagram::DiagramView::new(data.code.clone(), cx)
+        });
+        return div()
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(2.))
+                    .pt(px(6.))
+                    .pr(px(6.))
+                    .children(view_button)
+                    .child(copy_button),
+            )
+            .child(diagram)
+            .into_any_element();
+    }
+
     // The code: a nested text view whose code block is bare (the card draws the surface).
     let longest_ticks = data
         .code
@@ -260,6 +304,7 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
                         .items_center()
                         .gap(px(2.))
                         .child(wrap_button)
+                        .children(view_button)
                         .child(copy_button),
                 ),
         )
@@ -268,7 +313,7 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
 }
 
 /// `--secondary`: white 3% on dark, zinc-50 on light.
-fn secondary(theme: &Theme) -> gpui_kit::Hsla {
+pub fn secondary(theme: &Theme) -> gpui_kit::Hsla {
     if theme.is_dark() {
         gpui_kit::white().opacity(0.03)
     } else {

@@ -1,7 +1,6 @@
 //! The Files surface's look: the tree (`@pierre/trees` with `PIERRE_TREE_UNSAFE_CSS`), the file
 //! subheader (`FILE_SURFACE_SUBHEADER_CLASS`) with breadcrumbs and `FileSurfaceAction`s, the
-//! code view (Pierre's editor: line numbers, the caret line, the syntax palette) and the image
-//! preview (`PreviewImageContent`).
+//! code view (Pierre's editor: line numbers, the caret line, the syntax palette).
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -10,16 +9,15 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, DispatchPhase, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, ParentElement, Render, ScrollEvent, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage, StyledText, TextRun, WeakEntity, Window, deferred, div, img, list, px,
-    rgb, uniform_list,
+    AnyElement, App, AppContext, Context, DispatchPhase, Entity, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, ScrollEvent, SharedString, StatefulInteractiveElement,
+    Styled, StyledText, TextRun, WeakEntity, Window, deferred, div, list, px, rgb, uniform_list,
 };
 
 use super::model::{Row, breadcrumbs, name_of};
 use super::table::{TablePreview, delimiter};
-use super::{FileState, FilesPanel, Picture, Text};
+use super::{FileState, FilesPanel, Text};
 use crate::assets::MONO_FONT;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon, popup, theme};
@@ -1095,163 +1093,6 @@ impl FilesPanel {
             .into_any_element()
     }
 
-    /// `PreviewImageContent`: the size and zoom row, then the image fitted with 16px around it.
-    fn image(
-        &mut self,
-        picture: &Arc<Picture>,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let fit = self.image_fit(picture);
-        let scale = self.zoom.unwrap_or(fit);
-        let hover = theme.accent;
-        let zoom_button = |id: &'static str,
-                           glyph: &'static str,
-                           label: &'static str,
-                           pressed: Option<bool>,
-                           enabled: bool| {
-            action(id, glyph, label, pressed, theme)
-                .when(!enabled, |b| b.opacity(0.64).cursor_default())
-        };
-        let width = picture.width as f32 * scale;
-        let height = picture.height as f32 * scale;
-        let image = img(gpui_kit::ImageSource::Image(picture.image.clone()))
-            .w(px(width))
-            .h(px(height))
-            .flex_none()
-            .object_fit(ObjectFit::Fill);
-        let viewport = self.image_viewport.clone();
-        let entity = cx.entity().downgrade();
-        let _ = hover;
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .min_h(px(40.))
-                    .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(theme.border.opacity(0.6))
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "{} × {}",
-                        group_digits(picture.width),
-                        group_digits(picture.height)
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                zoom_button("zoom-out", "minus", "Zoom out", None, scale > 0.05)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.zoom = Some((scale / 1.25).max(0.05));
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .min_w(px(40.))
-                                    .flex()
-                                    .justify_center()
-                                    .child(format!("{}%", (scale * 100.).round())),
-                            )
-                            .child(
-                                zoom_button("zoom-in", "plus", "Zoom in", None, scale < 8.)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.zoom = Some((scale * 1.25).min(8.));
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                zoom_button(
-                                    "zoom-fit",
-                                    "scan",
-                                    "Fit image",
-                                    Some(self.zoom.is_none()),
-                                    true,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.zoom = None;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                zoom_button(
-                                    "zoom-actual",
-                                    "maximize",
-                                    "Actual image size",
-                                    Some(self.zoom == Some(1.)),
-                                    true,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.zoom = Some(1.);
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("files-image")
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_scroll()
-                    .child(
-                        gpui_kit::canvas(
-                            move |bounds, _, cx| {
-                                // The pane's size, for the fit scale; a change re-renders once.
-                                if viewport.get() != Some(bounds.size) {
-                                    viewport.set(Some(bounds.size));
-                                    let _ = entity.update(cx, |_, cx| cx.notify());
-                                }
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .min_w_full()
-                            .min_h_full()
-                            .w(px(width + 32.))
-                            .h(px(height + 32.))
-                            .p_4()
-                            .child(image),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn image_fit(&self, picture: &Picture) -> f32 {
-        let Some(size) = self.image_viewport.get() else {
-            return 1.;
-        };
-        let width = f32::from(size.width).floor();
-        let height = f32::from(size.height).floor();
-        1f32.min((width - 32.).max(1.) / picture.width.max(1) as f32)
-            .min((height - 32.).max(1.) / picture.height.max(1) as f32)
-    }
-
     /// How the file shows when not as source; a line to show needs its source.
     fn rendered(&self, mode: Option<Rendered>, cx: &mut App) -> Option<Rendered> {
         let revealing = self.revealed.as_ref().is_some_and(|revealed| {
@@ -1295,13 +1136,13 @@ impl FilesPanel {
         let state = self.file.as_ref().map(|file| match &file.state {
             FileState::Loading => Body::Loading,
             FileState::Text(text) => Body::Text(text.clone()),
-            FileState::Image(picture) => Body::Image(picture.clone()),
+            FileState::Document(document) => Body::Document(document.clone()),
+            FileState::Unsupported => Body::Unsupported,
             FileState::Folder => Body::Folder,
             FileState::Error { message, attempted } => {
                 Body::Error(message.clone(), attempted.clone())
             }
         });
-        let _ = window;
         let mode = self
             .target
             .path
@@ -1320,8 +1161,17 @@ impl FilesPanel {
                 }));
                 table.clone().into_any_element()
             }
+            Some(Body::Text(text)) if mode == Some(Rendered::Mermaid) => {
+                crate::preview::diagram::file_view(&text.contents, window, &theme, cx)
+            }
             Some(Body::Text(text)) => self.code(&text, &theme, window, cx),
-            Some(Body::Image(picture)) => self.image(&picture, &theme, cx),
+            Some(Body::Document(document)) => document.into_any_element(),
+            Some(Body::Unsupported) => {
+                let name = self.target.path.as_deref().map(name_of).unwrap_or_default();
+                crate::preview::unsupported_view(name, &theme)
+                    .children(self.reveal_button(&theme, cx))
+                    .into_any_element()
+            }
             Some(Body::Error(message, attempted)) => {
                 let cwd = self.absolute("").unwrap_or_default();
                 div()
@@ -1367,6 +1217,23 @@ impl FilesPanel {
                 .child(icon("loader-circle", px(24.), theme.muted_foreground))
                 .into_any_element(),
         }
+    }
+
+    fn reveal_button(&self, theme: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+        let label = self.reveal_label(cx)?;
+        let button = crate::settings::widgets::outline_button(
+            "files-reveal",
+            Some("folder-open"),
+            label,
+            false,
+            theme,
+        );
+        let button = button.mt_3().on_click(cx.listener(|this, _, _, cx| {
+            if let Some(path) = this.target.path.clone() {
+                this.reveal_in_folder(&path, cx);
+            }
+        }));
+        Some(button.into_any_element())
     }
 
     fn explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1441,7 +1308,7 @@ impl FilesPanel {
         ))
     }
 
-    /// Save file: the contents (or the image's bytes) to a path the user picks.
+    /// Save file: the contents to a path the user picks.
     pub fn save(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.file.as_ref().map(|file| file.path.clone()) {
             self.download(&path, cx);
@@ -1452,7 +1319,8 @@ impl FilesPanel {
 enum Body {
     Loading,
     Text(Arc<Text>),
-    Image(Arc<Picture>),
+    Document(Entity<crate::preview::DocumentPreview>),
+    Unsupported,
     Folder,
     Error(String, Option<String>),
 }
@@ -1473,6 +1341,7 @@ struct RowState {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Rendered {
     Markdown,
+    Mermaid,
     /// Cells split by the character.
     Table(char),
 }
@@ -1488,6 +1357,9 @@ impl Rendered {
         if markdown {
             return Some(Self::Markdown);
         }
+        if crate::preview::is_diagram(name) {
+            return Some(Self::Mermaid);
+        }
         delimiter(name, mime).map(Self::Table)
     }
 
@@ -1495,6 +1367,7 @@ impl Rendered {
     fn setting(self) -> &'static str {
         match self {
             Self::Markdown => "renderMarkdown",
+            Self::Mermaid => "renderMermaid",
             Self::Table(_) => "renderTable",
         }
     }
@@ -1514,10 +1387,16 @@ impl Rendered {
         let label = match (self, rendered) {
             (Self::Markdown, true) => "Show markdown source",
             (Self::Markdown, false) => "Show rendered markdown",
+            (Self::Mermaid, true) => "Show Mermaid source",
+            (Self::Mermaid, false) => "Show rendered diagram",
             (Self::Table(_), true) => "Show source",
             (Self::Table(_), false) => "Show table",
         };
-        let glyph = if rendered { "code-xml" } else { "eye" };
+        let glyph = match (rendered, self) {
+            (true, _) => "code-xml",
+            (false, Self::Table(_)) => "table-2",
+            (false, _) => "eye",
+        };
         action(id, glyph, label, Some(rendered), theme)
     }
 }
@@ -1702,7 +1581,7 @@ fn row_element(
                 if kept && row.dir {
                     return;
                 }
-                this.focus_code = !row.dir && !super::is_image(&row.path);
+                this.focus_code = !row.dir && super::is_text(&row.path);
                 this.activate(&row, kept, cx);
             });
         })

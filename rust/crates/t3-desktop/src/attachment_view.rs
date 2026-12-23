@@ -10,7 +10,7 @@ use gpui_kit::{
     FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
     ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent, StatefulInteractiveElement,
-    Styled, StyledImage, Task, Window, div, img, point, px,
+    Styled, Task, Window, div, img, point, px,
 };
 use serde_json::json;
 
@@ -19,6 +19,7 @@ use crate::bridge;
 use crate::files::Text;
 use crate::files::table::TablePreview;
 use crate::files::view::{self as files_view, Rendered};
+use crate::preview::{self, DocumentPreview};
 use crate::settings::widgets::outline_button;
 use crate::theme::{RADIUS, Theme};
 use crate::ui::Tipped as _;
@@ -35,6 +36,8 @@ pub enum Origin {
     /// An unsent attachment, by its id in the composer.
     Draft(String, Source),
     Sent(Sent),
+    /// A picture a preview already drew, with the size it counts as.
+    Shown(Arc<RenderImage>, [f32; 2]),
 }
 
 #[derive(Clone)]
@@ -69,6 +72,49 @@ impl Item {
         }
     }
 
+    pub fn shown(name: String, image: Arc<RenderImage>, natural: [f32; 2]) -> Self {
+        Self {
+            image: true,
+            name,
+            mime: String::new(),
+            size: 0,
+            origin: Origin::Shown(image, natural),
+        }
+    }
+
+    /// The file's preview, for the kinds that have one.
+    fn document(&self, cx: &App) -> Option<preview::Source> {
+        let kind = preview::kind_of(&self.name, Some(&self.mime))?;
+        let session = cx.global::<crate::session::SessionHandle>().0.read(cx);
+        let (local, key) = match &self.origin {
+            Origin::Draft(id, _) => (true, id.clone()),
+            Origin::Sent(sent) => (session.on_this_machine(), sent.id.clone()),
+            Origin::Shown(..) => return None,
+        };
+        let item = self.clone();
+        Some(preview::Source {
+            name: self.name.clone(),
+            kind,
+            local,
+            unavailable: None,
+            key,
+            read: std::rc::Rc::new(move |limit, cx| {
+                let size = item.size;
+                let read = (size <= limit).then(|| item.read(cx));
+                Box::pin(async move {
+                    let bytes = match read {
+                        Some(read) => read.await.ok_or(preview::ReadError::Unavailable)?,
+                        None => return Err(preview::ReadError::TooLarge(Some(size))),
+                    };
+                    if bytes.len() as u64 > limit {
+                        return Err(preview::ReadError::TooLarge(Some(bytes.len() as u64)));
+                    }
+                    Ok(bytes)
+                })
+            }),
+        })
+    }
+
     fn read(&self, cx: &App) -> impl Future<Output = Option<Arc<[u8]>>> + use<> {
         let origin = self.origin.clone();
         let session = cx.global::<crate::session::SessionHandle>().0.read(cx);
@@ -83,6 +129,7 @@ impl Item {
                     let (client, base) = access?;
                     attachments::fetch(client, base, sent).await.map(Into::into)
                 }
+                Origin::Shown(..) => None,
             }
         });
         async move { read.await.flatten() }
@@ -192,12 +239,7 @@ impl Lightbox {
     pub fn new(event: &OpenAttachments, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        cx.on_release(|this, cx| {
-            if let Picture::Ready(image) = std::mem::replace(&mut this.picture, Picture::Loading) {
-                cx.drop_image(image, None);
-            }
-        })
-        .detach();
+        cx.on_release(|this, cx| this.discard(None, cx)).detach();
         let mut view = Self {
             items: event.items.clone(),
             index: event.index,
@@ -210,16 +252,28 @@ impl Lightbox {
             focus,
             task: None,
         };
-        view.load(window, cx);
+        view.load(cx);
         view
     }
 
-    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Picture::Ready(image) = std::mem::replace(&mut self.picture, Picture::Loading) {
-            cx.drop_image(image, Some(window));
+    /// Lets go of the picture's texture, unless a preview still shows it.
+    fn discard(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        let shown = matches!(self.items[self.index].origin, Origin::Shown(..));
+        if let Picture::Ready(image) = std::mem::replace(&mut self.picture, Picture::Loading)
+            && Arc::strong_count(&image) <= 1 + usize::from(shown)
+        {
+            cx.drop_image(image, window);
         }
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
         self.zoom = 1.;
         self.pan = Point::default();
+        if let Origin::Shown(image, _) = &self.items[self.index].origin {
+            self.picture = Picture::Ready(image.clone());
+            cx.notify();
+            return;
+        }
         let read = self.items[self.index].read(cx);
         self.task = Some(cx.spawn(async move |this, cx| {
             let bytes = read.await;
@@ -244,15 +298,19 @@ impl Lightbox {
     fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         let count = self.items.len() as isize;
         if count > 1 {
+            self.discard(Some(window), cx);
             self.index = (self.index as isize + by).rem_euclid(count) as usize;
-            self.load(window, cx);
+            self.load(cx);
         }
     }
 
     /// The image's size at zoom 1 and the box it is shown in.
-    fn fitted(image: &RenderImage, window: &Window) -> (f32, f32, f32, f32) {
-        let natural = image.size(0);
-        let (width, height) = (natural.width.0 as f32, natural.height.0 as f32);
+    fn fitted(&self, image: &RenderImage, window: &Window) -> (f32, f32, f32, f32) {
+        let pixels = image.size(0);
+        let [width, height] = match &self.items[self.index].origin {
+            Origin::Shown(_, natural) => *natural,
+            _ => [pixels.width.0 as f32, pixels.height.0 as f32],
+        };
         let view = window.viewport_size();
         let (view_w, view_h) = (f32::from(view.width), f32::from(view.height));
         let max_w = view_w * 0.92 - if view_w >= 640. { 96. } else { 0. };
@@ -276,7 +334,7 @@ impl Lightbox {
         if (zoom - self.zoom).abs() < f32::EPSILON {
             return;
         }
-        let (width, height, max_w, max_h) = Self::fitted(image, window);
+        let (width, height, max_w, max_h) = self.fitted(image, window);
         let size = |zoom: f32| ((width * zoom).min(max_w), (height * zoom).min(max_h));
         let (old, new) = (size(self.zoom), size(zoom));
         let bounds = self.viewport.get();
@@ -301,7 +359,7 @@ impl Lightbox {
         let Picture::Ready(image) = &self.picture else {
             return;
         };
-        let (width, height, max_w, max_h) = Self::fitted(image, window);
+        let (width, height, max_w, max_h) = self.fitted(image, window);
         let over = |full: f32, max: f32| px((full * self.zoom - max).max(0.));
         self.pan = point(
             self.pan.x.clamp(px(0.), over(width, max_w)),
@@ -350,7 +408,7 @@ impl Lightbox {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let (width, height, max_w, max_h) = Self::fitted(image, window);
+        let (width, height, max_w, max_h) = self.fitted(image, window);
         let (full_w, full_h) = (width * self.zoom, height * self.zoom);
         let viewport = self.viewport.clone();
         div()
@@ -629,7 +687,7 @@ impl Render for Lightbox {
 enum Contents {
     Loading,
     Text(Arc<Text>),
-    Image(Arc<RenderImage>),
+    Document(Entity<DocumentPreview>),
     /// A format this app does not show.
     Unsupported,
     Failed,
@@ -666,21 +724,7 @@ impl Focusable for FilePreview {
     }
 }
 
-fn contents(name: &str, mime: &str, bytes: &[u8]) -> Contents {
-    if mime.starts_with("image/") && mime != "image/svg+xml" {
-        return match attachments::decode(bytes) {
-            Some(image) => {
-                Contents::Image(attachments::render_image(
-                    &if image.width().max(image.height()) > VIEWER_EDGE {
-                        image.thumbnail(VIEWER_EDGE, VIEWER_EDGE)
-                    } else {
-                        image
-                    },
-                ))
-            }
-            None => Contents::Unsupported,
-        };
-    }
+fn contents(name: &str, bytes: &[u8]) -> Contents {
     let mut end = bytes.len().min(TEXT_LIMIT);
     // A cut inside a character would make the text look binary.
     while end < bytes.len() && end > 0 && bytes[end] & 0xc0 == 0x80 {
@@ -697,21 +741,22 @@ fn contents(name: &str, mime: &str, bytes: &[u8]) -> Contents {
 
 impl FilePreview {
     pub fn new(item: Item, cx: &mut Context<Self>) -> Self {
-        let read = item.read(cx);
-        let (name, mime) = (item.name.clone(), item.mime.clone());
-        let mode = Rendered::of(&name, Some(&mime));
-        cx.on_release(|this, cx| {
-            if let Contents::Image(image) = std::mem::replace(&mut this.contents, Contents::Loading)
-            {
-                cx.drop_image(image, None);
-            }
-        })
-        .detach();
+        let name = item.name.clone();
+        let mode = Rendered::of(&name, Some(&item.mime));
+        let shown = match item.document(cx) {
+            Some(source) => Contents::Document(cx.new(|cx| DocumentPreview::new(source, cx))),
+            None if preview::unsupported(&name) => Contents::Unsupported,
+            None => Contents::Loading,
+        };
+        let read = matches!(shown, Contents::Loading).then(|| item.read(cx));
         let task = cx.spawn(async move |this, cx| {
+            let Some(read) = read else {
+                return;
+            };
             let bytes = read.await;
             let contents = cx
                 .background_spawn(async move {
-                    bytes.map_or(Contents::Failed, |bytes| contents(&name, &mime, &bytes))
+                    bytes.map_or(Contents::Failed, |bytes| contents(&name, &bytes))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -728,7 +773,7 @@ impl FilePreview {
         });
         Self {
             item,
-            contents: Contents::Loading,
+            contents: shown,
             mode,
             rendered: mode.is_some(),
             table: None,
@@ -768,7 +813,7 @@ impl FilePreview {
         let item = &self.item;
         let draft = match &item.origin {
             Origin::Draft(id, _) => Some(id.clone()),
-            Origin::Sent(_) => None,
+            Origin::Sent(_) | Origin::Shown(..) => None,
         };
         // `in-data-[preview-panel-mode=inline]`: sent files show in the right panel.
         let inline = draft.is_none();
@@ -935,7 +980,7 @@ impl FilePreview {
 }
 
 impl Render for FilePreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let wrap = self.word_wrap(cx);
         let body = match &self.contents {
@@ -948,6 +993,9 @@ impl Render for FilePreview {
                 .into_any_element(),
             Contents::Text(text) if self.rendered => match &self.table {
                 Some(table) => table.clone().into_any_element(),
+                None if self.mode == Some(Rendered::Mermaid) => {
+                    preview::diagram::file_view(&text.contents, window, &theme, cx)
+                }
                 None => files_view::rendered_markdown(text, 0., &theme),
             },
             Contents::Text(text) => {
@@ -967,37 +1015,9 @@ impl Render for FilePreview {
                     &theme,
                 )
             }
-            Contents::Image(image) => div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .child(
-                    img(image.clone())
-                        .max_w_full()
-                        .max_h_full()
-                        .object_fit(gpui_kit::ObjectFit::ScaleDown),
-                )
-                .into_any_element(),
+            Contents::Document(document) => document.clone().into_any_element(),
             Contents::Unsupported => {
-                let extension = self
-                    .item
-                    .name
-                    .rsplit_once('.')
-                    .map(|(_, extension)| extension.to_ascii_uppercase());
-                self.notice(
-                    "No preview for this file",
-                    match extension {
-                        Some(extension) => {
-                            format!("Save it to open in an app that supports {extension} files.")
-                        }
-                        None => "Save it to open in an app that supports this format.".into(),
-                    },
-                    &theme,
-                )
-                .into_any_element()
+                preview::unsupported_view(&self.item.name, &theme).into_any_element()
             }
             Contents::Failed => self
                 .notice(
