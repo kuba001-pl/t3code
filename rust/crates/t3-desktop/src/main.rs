@@ -74,6 +74,7 @@ mod settings;
 mod side_chat;
 mod sidebar;
 mod snooze;
+mod stage;
 mod standalone;
 mod subagents;
 mod table_copy;

@@ -2848,6 +2848,10 @@ impl Render for Composer {
             t(PLACEHOLDER)
         };
         self.placeholder = placeholder;
+        let channel = crate::stage::channel(self.session.read(cx));
+        let art = crate::stage::mark(channel, theme.appearance, cx)
+            .artwork()
+            .map(|art| crate::stage::button(art, 32., theme.appearance, cx));
         let session = self.session.read(cx);
         if session.selection == Selection::None {
             return div().into_any_element();
@@ -2960,8 +2964,10 @@ impl Render for Composer {
             stop_button(&theme, 32., stopping || locked, cx)
         } else {
             let hover = theme.primary_hover;
+            let ink_on_art = art.is_some().then(gpui_kit::white);
             div()
                 .id("send")
+                .relative()
                 .flex()
                 .flex_none()
                 .items_center()
@@ -2976,10 +2982,21 @@ impl Render for Composer {
                         (theme.foreground.opacity(0.12), theme.muted_foreground)
                     };
                     let size = if glyph == "composer-send" { 14. } else { 16. };
-                    button.bg(bg).child(icon(glyph, px(size), ink))
+                    // `disabled:opacity-64` over the art, white on it.
+                    button
+                        .when(art.is_none(), |button| button.bg(bg))
+                        .when(ink_on_art.is_some() && !sendable, |button| {
+                            button.opacity(0.64)
+                        })
+                        .children(art.map(|art| art.absolute().top_0().left_0()))
+                        .child(icon(glyph, dp(size), ink_on_art.unwrap_or(ink)))
                 })
                 .when(sendable, |button| {
-                    button.cursor_pointer().hover(move |style| style.bg(hover))
+                    button
+                        .cursor_pointer()
+                        .when(ink_on_art.is_none(), |button| {
+                            button.hover(move |style| style.bg(hover))
+                        })
                 })
                 .map(|button| match blocked {
                     Some(blocked) => button.tip(blocked),

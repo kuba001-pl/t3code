@@ -156,10 +156,11 @@ impl Sidebar {
         }
     }
 
-    fn header(&self, theme: &Theme, mobile: bool) -> impl IntoElement {
-        // Debug builds wear the web app's "Dev" stage art (`SidebarStageBackdrop.tsx`), as the
-        // web app's dev builds do; release builds draw the plain header.
-        let backdrop = cfg!(debug_assertions);
+    fn header(&self, theme: &Theme, mobile: bool, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let channel = crate::stage::channel(self.session.read(cx));
+        let mark = crate::stage::mark(channel, theme.appearance, cx);
+        let art = (mark.artwork()).map(|art| crate::stage::header(art, theme.appearance, cx));
+        let backdrop = art.is_some();
         let hover = theme.accent;
         let (brand, brand_muted, control) = if backdrop {
             let white: gpui_kit::Hsla = gpui_kit::white();
@@ -179,28 +180,17 @@ impl Sidebar {
             .gap_2()
             .h(TOPBAR_HEIGHT)
             .pr_3()
-            .when(backdrop, |header| {
-                // `SidebarStageBackdrop` slices its art from the left (`xMinYMin slice`), so a
-                // wider sidebar shows more of it: the art is 2000px wide and clipped here.
-                header.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(dp(80.))
-                        .overflow_hidden()
-                        .child(
-                            gpui_kit::img(if theme.is_dark() {
-                                "images/stage-dev-dark.png"
-                            } else {
-                                "images/stage-dev-light.png"
-                            })
-                            .w(px(2000.))
-                            .h(dp(80.)),
-                        ),
-                )
-            })
+            // The art is wider than any sidebar and shows from its left edge.
+            .children(art.map(|art| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(dp(80.))
+                    .overflow_hidden()
+                    .child(art)
+            }))
             .child(
                 div()
                     .id("toggle-sidebar")
@@ -244,6 +234,30 @@ impl Sidebar {
                         .child(div().text_color(brand_muted).child(t("Code"))),
                 )
             })
+            .when_some(
+                match mark {
+                    crate::stage::Mark::Pill(channel) => Some(channel.name()),
+                    _ => None,
+                },
+                |header, name| {
+                    header.child(
+                        div()
+                            .ml_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(dp(16.))
+                            .px(dp(3.))
+                            .rounded(dp(4.))
+                            .bg(theme.muted)
+                            .text_size(dp(10.))
+                            .line_height(dp(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child(name),
+                    )
+                },
+            )
     }
 
     fn search_row(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
@@ -1497,6 +1511,7 @@ impl Render for Sidebar {
         self.refresh_shelves(query.clone(), cx);
         let toggled = crate::thread_groups::toggled(cx);
         let pressure = self.pressure_notice(&theme, cx);
+        let header = self.header(&theme, crate::theme::is_mobile(window), cx);
         let session = self.session.read(cx);
         let issues = (session.machines.iter()).any(|machine| machine.supports("issues"));
         let now = time::now();
@@ -1656,7 +1671,7 @@ impl Render for Sidebar {
             .text_color(theme.sidebar_foreground)
             .border_r_1()
             .border_color(theme.sidebar_border)
-            .child(self.header(&theme, crate::theme::is_mobile(window)))
+            .child(header)
             .child(self.search_row(&theme, cx))
             .child(div().h(dp(8.)).flex_none())
             .child(
