@@ -22,7 +22,7 @@ use gpui_kit::{
 };
 
 use crate::theme::Theme;
-use crate::ui::{icon, popup};
+use crate::ui::{Tipped as _, icon, popup};
 
 #[derive(Default)]
 pub struct Submenus {
@@ -281,45 +281,107 @@ pub fn radio_sub<T: HasSubmenus>(
     cx: &mut Context<T>,
     pick: impl Fn(&mut T, &'static str, &mut Context<T>) + Clone + 'static,
 ) -> AnyElement {
-    let current = options
-        .iter()
-        .find(|option| option.0 == value)
+    let rows = options.iter().map(PickRow::choice).collect();
+    let value = options.iter().find(|option| option.0 == value);
+    let value = value.unwrap_or(&options[0]).0;
+    let pick = move |this: &mut T, picked: Option<String>, cx: &mut Context<T>| {
+        let picked = options
+            .iter()
+            .find(|option| Some(option.0) == picked.as_deref());
+        if let Some(option) = picked {
+            pick(this, option.0, cx);
+        }
+    };
+    pick_sub(key, menus, label, rows, Some(value), theme, cx, pick)
+}
+
+/// One choice of [`pick_sub`]; the one without a value is "All".
+pub struct PickRow {
+    pub value: Option<String>,
+    pub label: SharedString,
+    pub mark: Box<dyn Fn(Hsla) -> AnyElement>,
+    /// Why it cannot be picked.
+    pub unavailable: Option<SharedString>,
+}
+
+impl PickRow {
+    pub fn choice(&(value, label, icon_name): &Choice) -> Self {
+        Self {
+            value: Some(value.to_owned()),
+            ..Self::all(label, icon_name)
+        }
+    }
+
+    pub fn all(label: &'static str, icon_name: &'static str) -> Self {
+        Self {
+            value: None,
+            label: label.into(),
+            mark: Box::new(move |ink| glyph(icon_name, ink)),
+            unavailable: None,
+        }
+    }
+}
+
+/// The rows of a menu of [`PickRow`]s; `ticks` marks the current one like the Filters submenus.
+pub fn pick_rows<T: 'static>(
+    key: &'static str,
+    options: Vec<PickRow>,
+    value: Option<&str>,
+    ticks: bool,
+    theme: &Theme,
+    cx: &mut Context<T>,
+    pick: impl Fn(&mut T, Option<String>, &mut Context<T>) + Clone + 'static,
+) -> Vec<AnyElement> {
+    let rows = options.into_iter().enumerate().map(|(index, option)| {
+        let checked = option.value.as_deref() == value;
+        let id = SharedString::from(format!("filter-{key}-{index}"));
+        let mark = Some((option.mark)(theme.foreground));
+        if let Some(reason) = option.unavailable {
+            return row_over(id, gpui_kit::transparent_black(), theme.foreground)
+                .children(mark)
+                .child(div().min_w_0().truncate().child(option.label))
+                .child(div().flex_none().child("· Unavailable"))
+                .opacity(0.64)
+                .cursor_default()
+                .tip(reason)
+                .into_any_element();
+        }
+        let pick = pick.clone();
+        radio(id, mark, option.label, checked, theme)
+            .children(tick(checked && ticks, theme))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !checked {
+                    pick(this, option.value.clone(), cx);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    });
+    rows.collect()
+}
+
+/// [`radio_sub`] over choices that are only known while running.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_sub<T: HasSubmenus>(
+    key: &'static str,
+    menus: &Submenus,
+    label: &'static str,
+    options: Vec<PickRow>,
+    value: Option<&str>,
+    theme: &Theme,
+    cx: &mut Context<T>,
+    pick: impl Fn(&mut T, Option<String>, &mut Context<T>) + Clone + 'static,
+) -> AnyElement {
+    let current = (options.iter())
+        .find(|option| option.value.as_deref() == value)
         .unwrap_or(&options[0]);
-    let lead = glyph(current.2, theme.muted_foreground.opacity(0.8));
-    let value = current.0;
-    sub(
-        key,
-        menus,
-        lead,
-        label,
-        Some(self::value(current.1, theme)),
-        theme,
-        cx,
-        |cx| {
-            let mut rows = vec![group_label(label, theme).into_any_element()];
-            for &(option, text, name) in options {
-                let pick = pick.clone();
-                rows.push(
-                    radio(
-                        SharedString::from(format!("filter-{key}-{option}")),
-                        Some(glyph(name, theme.foreground)),
-                        text,
-                        option == value,
-                        theme,
-                    )
-                    .children(tick(option == value, theme))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if option != value {
-                            pick(this, option, cx);
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-                );
-            }
-            rows
-        },
-    )
+    let lead = (current.mark)(theme.muted_foreground.opacity(0.8));
+    let trailing = self::value(current.label.clone(), theme);
+    sub(key, menus, lead, label, Some(trailing), theme, cx, |cx| {
+        let mut rows = vec![group_label(label, theme).into_any_element()];
+        rows.extend(pick_rows(key, options, value, true, theme, cx, pick));
+        rows
+    })
 }
 
 /// `MenuSearchInput`: the field atop a searchable submenu; its rule takes the ring color while

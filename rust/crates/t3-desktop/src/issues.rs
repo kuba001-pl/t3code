@@ -12,6 +12,7 @@
 //! Not ported: comment audiences, the description editor's completions, the pickers' busy
 //! spinner and loading ghosts, and the panel's resize handle and tab context menu.
 
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use gpui_kit::Focusable as _;
@@ -19,22 +20,25 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClickEvent, Context, ElementId, Entity, FocusHandle, FontWeight,
-    Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, deferred, div,
-    px,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, deferred, div, px,
 };
 use serde_json::{Value, json};
 
 use crate::assets::MONO_FONT;
 use crate::bridge;
+use crate::list_states;
 use crate::menu;
+use crate::project_groups;
 use crate::saved_views::{self, SavedViewsHost as _};
-use crate::session::{Page, Selection, Session};
-use crate::settings::widgets::{fade, field_bg, shadow_xs};
+use crate::session::{CallFailure, Machine, Page, Selection, Session};
+use crate::settings::widgets::{fade, field_bg, ghost_muted_button, shadow_xs};
 use crate::theme::{RADIUS, RADIUS_2XL, TOPBAR_HEIGHT, Theme};
 use crate::ui::{Tipped, host_mark, icon, popup, theme};
 use t3_client::t3_protocol::common::ThreadId;
+use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 
 const PAGE_SIZE: u64 = 50;
 const STATE_OPTIONS: [menu::Choice; 3] = [
@@ -47,6 +51,10 @@ const INVOLVEMENT_OPTIONS: [menu::Choice; 4] = [
     ("assigned", "Assigned to me", "user-check"),
     ("authored", "Opened by me", "pen-line"),
     ("mentioned", "Mentioning me", "at-sign"),
+];
+const SORT_OPTIONS: [menu::Choice; 2] = [
+    ("updated", "Recently updated", "clock"),
+    ("created", "Newest", "calendar-arrow-down"),
 ];
 /// `VISIBLE_CHOICES` of the label and assignee pickers.
 const VISIBLE_CHOICES: usize = 30;
@@ -93,9 +101,6 @@ impl IssueRef {
         input
     }
 }
-
-/// What a menu row does when picked.
-type Pick = Box<dyn Fn(&mut IssuesView, &mut Context<IssuesView>)>;
 
 /// `useIssueFilterCandidates` merged over the list's scopes.
 #[derive(Default)]
@@ -164,10 +169,15 @@ pub struct IssuesView {
     /// The trackers' own people search for the typed text: the text and what it found.
     searched: Option<(String, Result<Vec<Value>, ()>)>,
     searched_task: Option<Task<()>>,
-    answer: Option<Value>,
-    loading: bool,
+    /// Each machine's listing, with the pages "Load more" added.
+    answers: BTreeMap<ServerKey, Value>,
+    /// The machines the last listing asked.
+    asked: Vec<ServerKey>,
+    pending: usize,
     error: Option<String>,
-    list_task: Option<Task<()>>,
+    list_tasks: Vec<Task<()>>,
+    /// The machine and tracker host whose next page is being read.
+    loading_more: Option<(ServerKey, String)>,
     menu: Option<Menu>,
     menu_focus: FocusHandle,
     over_trigger: bool,
@@ -275,6 +285,12 @@ impl IssuesView {
                     }
                 },
             ),
+            cx.observe(&session, |this, session, cx| {
+                let listed = !this.alone && session.read(cx).page == Page::Issues;
+                if listed && this.targets(cx) != this.asked {
+                    this.load(cx);
+                }
+            }),
             cx.subscribe(&candidates_query, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -341,10 +357,12 @@ impl IssuesView {
             candidates_task: None,
             searched: None,
             searched_task: None,
-            answer: None,
-            loading: false,
+            answers: BTreeMap::new(),
+            asked: Vec::new(),
+            pending: 0,
             error: None,
-            list_task: None,
+            list_tasks: Vec::new(),
+            loading_more: None,
             menu: None,
             menu_focus: cx.focus_handle(),
             over_trigger: false,
@@ -403,11 +421,54 @@ impl IssuesView {
         cx.notify();
     }
 
-    /// `issues.list` for the current filters (`IssueListInput`).
-    pub fn load(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.session.read(cx).client().cloned() else {
-            return;
-        };
+    /// The machine the picked issue's project is on.
+    fn machine<'a>(&self, cx: &'a App) -> &'a Machine {
+        let session = self.session.read(cx);
+        match &self.selected {
+            Some(reference) => session.machine_of_project(&reference.project_id),
+            None => session,
+        }
+    }
+
+    fn client(&self, cx: &App) -> Option<t3_client::Client> {
+        self.machine(cx).client().cloned()
+    }
+
+    /// The machines that list issues.
+    fn machines<'a>(&self, session: &'a Session) -> Vec<&'a Machine> {
+        let mut machines = session.connected_machines();
+        machines.retain(|machine| machine.supports("issues"));
+        machines
+    }
+
+    /// `issueFilterProjects`.
+    fn projects<'a>(&self, session: &'a Session) -> Vec<&'a ProjectShell> {
+        let machines: Vec<_> = self.machines(session).iter().map(|held| held.key).collect();
+        let projects = session.shell.projects.iter();
+        projects
+            .filter(|project| machines.contains(&project.server))
+            .collect()
+    }
+
+    /// `issueListTargets`: a machine with every project hidden is not read.
+    fn targets(&self, cx: &App) -> Vec<ServerKey> {
+        let session = self.session.read(cx);
+        let machines = self.machines(session).into_iter();
+        let wanted = machines.filter(|machine| {
+            let projects = session.shell.projects.iter();
+            let mut own = projects.filter(|project| project.server == machine.key);
+            let empty = own.clone().next().is_none();
+            empty || !own.all(|project| self.is_hidden(&project.id))
+        });
+        wanted.map(|machine| machine.key).collect()
+    }
+
+    fn is_hidden(&self, project: &str) -> bool {
+        self.hidden.iter().any(|(_, hidden)| hidden == project)
+    }
+
+    /// `IssueListInput` for one machine.
+    fn input(&self, server: ServerKey, cx: &App) -> Value {
         let mut input = json!({ "state": self.state, "involvement": self.who, "limit": PAGE_SIZE });
         if let Some(host) = &self.host {
             input["host"] = json!(host);
@@ -424,35 +485,73 @@ impl IssuesView {
         if let Some(assignee) = &self.assignee {
             input["assignee"] = json!(assignee);
         }
-        let hidden = self.hidden_here(cx);
+        let environment = self.session.read(cx).machine(server).environment_id();
+        let hidden = self.hidden.iter();
+        let hidden: Vec<&String> = hidden
+            .filter(|(held, _)| Some(held.as_str()) == environment)
+            .map(|(_, id)| id)
+            .collect();
         if !hidden.is_empty() {
             input["excludeProjectIds"] = json!(hidden);
         }
-        if self.every_project_hidden(cx) {
-            self.list_task = None;
-            self.loading = false;
-            cx.notify();
+        input
+    }
+
+    /// `issues.list` from every machine.
+    pub fn load(&mut self, cx: &mut Context<Self>) {
+        let targets = self.targets(cx);
+        self.answers.retain(|server, _| targets.contains(server));
+        self.error = None;
+        self.loading_more = None;
+        self.list_tasks.clear();
+        for &server in &targets {
+            let input = self.input(server, cx);
+            let request = self.session.read(cx).call_on(server, "issues.list", input);
+            self.list_tasks.push(cx.spawn(async move |this, cx| {
+                let result = request.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.pending -= 1;
+                    match result {
+                        Ok(answer) => {
+                            this.answers.insert(server, answer);
+                        }
+                        Err(error) => this.error = Some(error.message),
+                    }
+                    if this.menu == Some(Menu::Filters)
+                        && this.filter_scopes() != this.candidates.scopes
+                    {
+                        this.read_candidates(cx);
+                    }
+                    cx.notify();
+                });
+            }));
+        }
+        self.pending = targets.len();
+        self.asked = targets;
+        cx.notify();
+    }
+
+    /// Carries one tracker's rows of one machine on from their cursors.
+    fn load_more(&mut self, server: ServerKey, host: String, cx: &mut Context<Self>) {
+        let cursors = self.cursors(server, &host);
+        if cursors.is_empty() || self.loading_more.is_some() {
             return;
         }
-        self.loading = true;
-        let request =
-            bridge::spawn(async move { client.call::<Value>("issues.list", input).await });
-        self.list_task = Some(cx.spawn(async move |this, cx| {
+        let mut input = self.input(server, cx);
+        input["cursors"] = Value::Object(cursors.clone());
+        let request = self.session.read(cx).call_on(server, "issues.list", input);
+        self.loading_more = Some((server, host));
+        self.list_tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
-                this.loading = false;
-                match result {
-                    Some(Ok(answer)) => {
-                        this.answer = Some(answer);
-                        this.error = None;
+                this.loading_more = None;
+                match (result, this.answers.get_mut(&server)) {
+                    (Ok(page), Some(answer)) => append_page(answer, page, &cursors),
+                    (Err(error), _) => {
+                        let title = "The next page failed.";
+                        failed(title, error.message, cx);
                     }
-                    Some(Err(error)) => this.error = Some(error.to_string()),
-                    None => this.error = Some("The server did not answer.".into()),
-                }
-                if this.menu == Some(Menu::Filters)
-                    && this.filter_scopes() != this.candidates.scopes
-                {
-                    this.read_candidates(cx);
+                    _ => {}
                 }
                 cx.notify();
             });
@@ -460,12 +559,88 @@ impl IssuesView {
         cx.notify();
     }
 
+    /// Where a tracker's scopes on one machine carry on.
+    fn cursors(&self, server: ServerKey, host: &str) -> serde_json::Map<String, Value> {
+        let answer = self.answers.get(&server);
+        let held = answer.and_then(|answer| answer["nextCursors"].as_object());
+        let prefix = format!("{host} ");
+        (held.into_iter().flatten())
+            .filter(|(scope, _)| scope.starts_with(&prefix))
+            .map(|(scope, cursor)| (scope.clone(), cursor.clone()))
+            .collect()
+    }
+
+    /// Every machine's trackers once, one that can be read before the same one that cannot.
+    fn trackers(&self) -> Vec<&Value> {
+        let mut trackers: Vec<&Value> = Vec::new();
+        let answers = self.answers.values();
+        for tracker in answers
+            .filter_map(|answer| answer["trackers"].as_array())
+            .flatten()
+        {
+            let same = |held: &&Value| {
+                held["tracker"] == tracker["tracker"] && held["host"] == tracker["host"]
+            };
+            match trackers.iter().position(same) {
+                None => trackers.push(tracker),
+                Some(at) if trackers[at]["configured"] == false => trackers[at] = tracker,
+                Some(_) => {}
+            }
+        }
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_lowercase();
+        trackers.sort_by_cached_key(|tracker| (text(&tracker["tracker"]), text(&tracker["host"])));
+        trackers
+    }
+
+    /// "<project>: <why>" of each project a tracker could not list. One that names no tracker
+    /// of the page is shown with the first.
+    fn project_errors(&self, tracker: &Value, trackers: &[&Value]) -> Vec<String> {
+        let mut errors = Vec::new();
+        for error in (self.answers.values())
+            .filter_map(|answer| answer["errors"].as_array())
+            .flatten()
+        {
+            let project = error["projectId"].as_str().unwrap_or_default();
+            if self.is_hidden(project) {
+                continue;
+            }
+            let lists = |tracker: &Value| {
+                let projects = tracker["projectIds"].as_array().into_iter().flatten();
+                projects.into_iter().any(|id| id.as_str() == Some(project))
+            };
+            let owner = trackers.iter().find(|tracker| lists(tracker));
+            if owner
+                .or(trackers.first())
+                .is_none_or(|owner| **owner != *tracker)
+            {
+                continue;
+            }
+            let text = |key: &str| error[key].as_str().unwrap_or_default();
+            let line = format!("{}: {}", text("projectTitle"), text("message"));
+            if !errors.contains(&line) {
+                errors.push(line);
+            }
+        }
+        errors
+    }
+
+    /// Every machine's rows, an issue that several have once, newest first.
     fn entries(&self) -> Vec<Value> {
-        self.answer
-            .as_ref()
-            .and_then(|answer| answer["entries"].as_array())
-            .cloned()
-            .unwrap_or_default()
+        let mut listed = HashSet::new();
+        let answers = self.answers.values();
+        let mut entries: Vec<&Value> = answers
+            .filter_map(|answer| answer["entries"].as_array())
+            .flatten()
+            .filter(|entry| entry["url"].as_str().is_none_or(|url| listed.insert(url)))
+            .filter(|entry| !(entry["projectId"].as_str()).is_some_and(|id| self.is_hidden(id)))
+            .collect();
+        let date = if self.order == "created" {
+            "createdAt"
+        } else {
+            "updatedAt"
+        };
+        entries.sort_by(|a, b| b[date].as_str().cmp(&a[date].as_str()));
+        entries.into_iter().cloned().collect()
     }
 
     /// Picks a row: the panel opens on it (`openIssue`).
@@ -499,10 +674,7 @@ impl IssuesView {
     }
 
     fn load_detail(&mut self, refresh: bool, cx: &mut Context<Self>) {
-        let (Some(reference), Some(client)) = (
-            self.selected.clone(),
-            self.session.read(cx).client().cloned(),
-        ) else {
+        let (Some(reference), Some(client)) = (self.selected.clone(), self.client(cx)) else {
             return;
         };
         let mut input = reference.input();
@@ -534,7 +706,9 @@ impl IssuesView {
                             issue["host"] = detail["host"].clone();
                         }
                         let about = json!({"subject": detail["url"], "issue": issue});
-                        this.runs_about.update(cx, |runs, cx| runs.show(about, cx));
+                        let server = this.machine(cx).key;
+                        this.runs_about
+                            .update(cx, |runs, cx| runs.show(server, about, cx));
                         this.detail = Some(detail);
                         this.detail_error = None;
                         this.linked_threads = threads
@@ -572,11 +746,9 @@ impl IssuesView {
 
     /// `pager.loadOlder`: `issues.comments` past the cursor, prepended to what is shown.
     fn load_older(&mut self, cx: &mut Context<Self>) {
-        let (Some(reference), Some(client), Some(cursor)) = (
-            self.selected.clone(),
-            self.session.read(cx).client().cloned(),
-            self.older_cursor(),
-        ) else {
+        let (Some(reference), Some(client), Some(cursor)) =
+            (self.selected.clone(), self.client(cx), self.older_cursor())
+        else {
             return;
         };
         if self.loading_older || self.detail_loading {
@@ -677,10 +849,7 @@ impl IssuesView {
 
     /// `issues.update` with `patch`, then the detail and the list read again.
     fn write(&mut self, patch: Value, failure: &'static str, edit: bool, cx: &mut Context<Self>) {
-        let (Some(reference), Some(client)) = (
-            self.selected.clone(),
-            self.session.read(cx).client().cloned(),
-        ) else {
+        let (Some(reference), Some(client)) = (self.selected.clone(), self.client(cx)) else {
             return;
         };
         if edit && self.saving {
@@ -726,10 +895,7 @@ impl IssuesView {
         reacted: bool,
         cx: &mut Context<Self>,
     ) {
-        let (Some(reference), Some(client)) = (
-            self.selected.clone(),
-            self.session.read(cx).client().cloned(),
-        ) else {
+        let (Some(reference), Some(client)) = (self.selected.clone(), self.client(cx)) else {
             return;
         };
         let mut input = reference.input();
@@ -758,10 +924,7 @@ impl IssuesView {
         if self.candidates_open.is_some() {
             self.close_candidates(cx);
         }
-        let (Some(reference), Some(client)) = (
-            self.selected.clone(),
-            self.session.read(cx).client().cloned(),
-        ) else {
+        let (Some(reference), Some(client)) = (self.selected.clone(), self.client(cx)) else {
             return;
         };
         self.candidates_open = Some(picker);
@@ -807,10 +970,7 @@ impl IssuesView {
         let query = self.candidates_query.read(cx).value().trim().to_owned();
         let searchable =
             matches!(&self.issue_candidates, Some(Ok(answer)) if answer["assigneeSearch"] == true);
-        let (Some(reference), Some(client)) = (
-            self.selected.clone(),
-            self.session.read(cx).client().cloned(),
-        ) else {
+        let (Some(reference), Some(client)) = (self.selected.clone(), self.client(cx)) else {
             return;
         };
         if !searchable || query.is_empty() || query.chars().count() > CANDIDATES_QUERY_MAX {
@@ -1020,8 +1180,8 @@ impl IssuesView {
                     .as_ref()
                     .map(|input| input.read(cx).value().to_string())
                     .unwrap_or_default();
-                if let Some(id) =
-                    thread_rows(self.session.read(cx), &query).get(rest.parse().unwrap_or(0))
+                if let Some(id) = thread_rows(self.session.read(cx), self.machine(cx).key, &query)
+                    .get(rest.parse().unwrap_or(0))
                 {
                     let id = id.0.clone();
                     self.link_thread(id, cx);
@@ -1135,10 +1295,7 @@ impl IssuesView {
     /// `issues.setState` to one of the detail's `states`, then a fresh read.
     fn set_state(&mut self, state: String, cx: &mut Context<Self>) {
         self.menu = None;
-        let (Some(reference), Some(client)) = (
-            self.selected.clone(),
-            self.session.read(cx).client().cloned(),
-        ) else {
+        let (Some(reference), Some(client)) = (self.selected.clone(), self.client(cx)) else {
             return;
         };
         let mut input = reference.input();
@@ -1169,10 +1326,7 @@ impl IssuesView {
         if body.is_empty() || self.sending {
             return;
         }
-        let (Some(reference), Some(client)) = (
-            self.selected.clone(),
-            self.session.read(cx).client().cloned(),
-        ) else {
+        let (Some(reference), Some(client)) = (self.selected.clone(), self.client(cx)) else {
             return;
         };
         let mut input = reference.input();
@@ -1282,11 +1436,9 @@ impl IssuesView {
 
     /// `thread.issue.link` (`source: "manual"`), then the linked-thread count re-reads.
     fn link_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {
-        let (Some(reference), Some(detail), Some(client)) = (
-            self.selected.clone(),
-            self.detail.clone(),
-            self.session.read(cx).client().cloned(),
-        ) else {
+        let (Some(reference), Some(detail), Some(client)) =
+            (self.selected.clone(), self.detail.clone(), self.client(cx))
+        else {
             return;
         };
         let command = json!({
@@ -1369,7 +1521,7 @@ pub fn state_glyph(state: &Value, theme: &Theme) -> (&'static str, Hsla) {
 }
 
 /// `PullRequestActorAvatar` without a loadable image: the login's first letter on `bg-muted`.
-pub fn avatar(login: &str, size: f32, theme: &Theme) -> gpui_kit::Div {
+pub fn avatar(login: &str, size: f32, theme: &Theme) -> Div {
     let letter = login
         .chars()
         .next()
@@ -1391,7 +1543,7 @@ pub fn avatar(login: &str, size: f32, theme: &Theme) -> gpui_kit::Div {
 }
 
 /// `PullRequestLabelChip`: the label's colour mixed into the surface and the text.
-pub fn label_chip(label: &Value, large: bool, theme: &Theme) -> Option<gpui_kit::Div> {
+pub fn label_chip(label: &Value, large: bool, theme: &Theme) -> Option<Div> {
     let name = label["name"].as_str()?.to_owned();
     let color = label["color"]
         .as_str()
@@ -1447,7 +1599,7 @@ pub fn page_button(
     icon_name: &'static str,
     label: Option<&str>,
     theme: &Theme,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+) -> Stateful<Div> {
     let hover = if theme.is_dark() {
         fade(theme.input, 0.64)
     } else {
@@ -1484,7 +1636,7 @@ pub(crate) fn icon_button(
     icon_name: &'static str,
     label: &'static str,
     theme: &Theme,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+) -> Stateful<Div> {
     let hover = theme.accent;
     div()
         .id(id)
@@ -1500,7 +1652,7 @@ pub(crate) fn icon_button(
         .child(icon(icon_name, px(14.), theme.muted_foreground))
 }
 
-pub(crate) fn dot(theme: &Theme) -> gpui_kit::Div {
+pub(crate) fn dot(theme: &Theme) -> Div {
     div()
         .flex_none()
         .text_color(theme.muted_foreground.opacity(0.5))
@@ -1508,7 +1660,7 @@ pub(crate) fn dot(theme: &Theme) -> gpui_kit::Div {
 }
 
 /// `PullRequestActorLabel`: avatar, then the login in medium foreground.
-pub(crate) fn actor(login: &str, theme: &Theme) -> gpui_kit::Div {
+pub(crate) fn actor(login: &str, theme: &Theme) -> Div {
     div()
         .flex()
         .flex_none()
@@ -1676,22 +1828,23 @@ impl IssuesView {
                         div()
                             .absolute()
                             .top(px(36.))
-                            // `align="end"` for Filters.
-                            .when(menu == Menu::Filters, Styled::right_0)
-                            .when(menu != Menu::Filters, Styled::left_0)
+                            // `align="end"` for Filters; Host turns over at the window's edge.
+                            .map(|popup| {
+                                let last = menu == Menu::Host && !narrow;
+                                if menu == Menu::Filters || last {
+                                    popup.right_0()
+                                } else {
+                                    popup.left_0()
+                                }
+                            })
                             .child(self.menu_popup(menu, theme, facet_focused, cx)),
                     )
                     .with_priority(1)
                 }))
         };
         let host_label = self.host.clone().unwrap_or_else(|| "All".into());
-        let has_hosts = self.host.is_some()
-            || (!self.every_project_hidden(cx)
-                && self
-                    .answer
-                    .as_ref()
-                    .and_then(|answer| answer["trackers"].as_array())
-                    .is_some_and(|trackers| !trackers.is_empty()));
+        let has_hosts =
+            self.host.is_some() || (!self.every_project_hidden(cx) && !self.trackers().is_empty());
         let refresh = page_button("issues-refresh", "refresh-cw", None, theme)
             .tip("Refresh issues")
             .on_click(cx.listener(|this, _, _, cx| this.load(cx)));
@@ -1781,122 +1934,45 @@ impl IssuesView {
         facet_focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let glyph = |name: &str| icon(name, px(16.), theme.muted_foreground).into_any_element();
-        let item = |id: String,
-                    mark: AnyElement,
-                    label: String,
-                    checked: bool,
-                    cx: &mut Context<Self>,
-                    on_pick: Pick| {
-            let hover = theme.accent;
-            div()
-                .id(ElementId::Name(id.into()))
-                .flex()
-                .items_center()
-                .gap_2()
-                .h(px(32.))
-                .pl_2()
-                .pr(px(32.))
-                .relative()
-                .rounded(px(4.))
-                .cursor_pointer()
-                .text_sm()
-                .text_color(theme.foreground)
-                .hover(move |style| style.bg(hover))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.close_menu();
-                    on_pick(this, cx);
-                    cx.notify();
-                }))
-                .child(mark)
-                .child(div().flex_1().whitespace_nowrap().child(label))
-                .when(checked, |row| {
-                    row.child(div().absolute().right(px(8.)).child(icon(
-                        "check",
-                        px(16.),
-                        theme.foreground,
-                    )))
-                })
-        };
         let body: Vec<AnyElement> = match menu {
-            Menu::Sort => vec![
-                item(
-                    "sort-updated".into(),
-                    glyph("clock"),
-                    "Recently updated".into(),
-                    self.order == "updated",
-                    cx,
-                    Box::new(|this, cx| {
-                        this.order = "updated";
-                        this.load(cx);
-                    }),
-                )
-                .into_any_element(),
-                item(
-                    "sort-created".into(),
-                    glyph("calendar-arrow-down"),
-                    "Newest".into(),
-                    self.order == "created",
-                    cx,
-                    Box::new(|this, cx| {
-                        this.order = "created";
-                        this.load(cx);
-                    }),
-                )
-                .into_any_element(),
-            ],
+            Menu::Sort => {
+                let options = SORT_OPTIONS.iter().map(menu::PickRow::choice).collect();
+                let pick = |this: &mut Self, order: Option<String>, cx: &mut Context<Self>| {
+                    let order = SORT_OPTIONS
+                        .iter()
+                        .find(|held| Some(held.0) == order.as_deref());
+                    this.order = order.unwrap_or(&SORT_OPTIONS[0]).0;
+                    this.load(cx);
+                };
+                menu::pick_rows("sort", options, Some(self.order), false, theme, cx, pick)
+            }
             Menu::Filters => self.filters_menu(theme, facet_focused, cx),
             Menu::Views => saved_views::menu_rows(self, theme, cx),
             Menu::Host => {
-                let mut rows = vec![
-                    item(
-                        "host-all".into(),
-                        glyph("plug-2"),
-                        "All".into(),
-                        self.host.is_none(),
-                        cx,
-                        Box::new(|this, cx| {
-                            this.host = None;
-                            this.load(cx);
-                        }),
-                    )
-                    .into_any_element(),
-                ];
-                let trackers = self
-                    .answer
-                    .as_ref()
-                    .and_then(|answer| answer["trackers"].as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                for tracker in trackers {
+                let trackers = self.trackers().into_iter().map(|tracker| {
+                    let kind = tracker["tracker"].as_str().unwrap_or_default().to_owned();
                     let host = tracker["host"].as_str().unwrap_or_default().to_owned();
-                    let name = tracker_name(tracker["tracker"].as_str().unwrap_or_default());
+                    let name = tracker_name(&kind);
                     let label = if name.eq_ignore_ascii_case(&host) {
                         host.clone()
                     } else {
                         format!("{name} ({host})")
                     };
-                    let checked = self.host.as_deref() == Some(host.as_str());
-                    rows.push(
-                        item(
-                            format!("host-{host}"),
-                            host_mark(
-                                tracker["tracker"].as_str().unwrap_or_default(),
-                                px(16.),
-                                theme.muted_foreground,
-                            ),
-                            label,
-                            checked,
-                            cx,
-                            Box::new(move |this, cx| {
-                                this.host = Some(host.clone());
-                                this.load(cx);
-                            }),
-                        )
-                        .into_any_element(),
-                    );
-                }
-                rows
+                    menu::PickRow {
+                        value: Some(host),
+                        label: label.into(),
+                        mark: Box::new(move |ink| host_mark(&kind, px(14.), ink)),
+                        unavailable: None,
+                    }
+                });
+                let all = menu::PickRow::all("All", "plug-2");
+                let options = std::iter::once(all).chain(trackers).collect();
+                let pick = |this: &mut Self, host, cx: &mut Context<Self>| {
+                    this.host = host;
+                    this.load(cx);
+                };
+                let host = self.host.as_deref();
+                menu::pick_rows("hosts", options, host, false, theme, cx, pick)
             }
             Menu::State => {
                 let current = self
@@ -1963,6 +2039,7 @@ impl IssuesView {
     }
 
     fn list_body(&self, theme: &Theme, now: i64, cx: &mut Context<Self>) -> AnyElement {
+        let mark = crate::ui::empty_media("circle-dot", theme).into_any_element();
         if self.every_project_hidden(cx) {
             let show_all = div()
                 .id("issues-show-all-projects")
@@ -1981,35 +2058,49 @@ impl IssuesView {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.hidden.clear();
                     this.load(cx);
-                }))
-                .into_any_element();
-            return page_empty("Every project is hidden", None, Some(show_all), theme);
+                }));
+            return list_states::empty(
+                mark,
+                "Every project is hidden",
+                None,
+                vec![show_all],
+                theme,
+            );
         }
-        let Some(answer) = &self.answer else {
-            return div()
-                .px_3()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(if self.error.is_some() {
-                    "Issues unavailable"
-                } else {
-                    "Loading…"
-                })
-                .into_any_element();
-        };
-        let trackers = answer["trackers"].as_array().cloned().unwrap_or_default();
+        let session = self.session.read(cx);
+        let busy = self.pending > 0;
+        if self.answers.is_empty() {
+            let known = !session.connected_machines().is_empty();
+            if known && self.machines(session).is_empty() {
+                let text = "Update this environment's T3 Code server to browse issues.";
+                return list_states::unavailable("Issues unavailable", text, None, theme);
+            }
+            let Some(error) = &self.error else {
+                return list_states::ghost(7, None, theme);
+            };
+            let mut retry = list_states::action("issues-retry", "refresh-cw", "Retry", busy, theme);
+            if !busy {
+                retry = retry.on_click(cx.listener(|this, _, _, cx| this.load(cx)));
+            }
+            let title = "Could not load pull requests";
+            return list_states::unavailable(title, error.clone(), Some(retry), theme);
+        }
+        let trackers = self.trackers();
         let entries = self.entries();
         if trackers.is_empty() {
-            return page_empty(
+            let text = "Add a project whose remote is on a supported tracker.";
+            return list_states::empty(
+                mark,
                 "No trackers to read",
-                Some("Add a project whose remote is on a supported tracker."),
-                None,
+                Some(text.into()),
+                vec![],
                 theme,
             );
         }
         let show_tracker = trackers.len() > 1;
         let selected = self.selected.clone();
-        let groups = trackers.iter().map(|tracker| {
+        let mut groups = Vec::new();
+        for tracker in &trackers {
             let kind = tracker["tracker"].as_str().unwrap_or_default();
             let host = tracker["host"].as_str().unwrap_or_default();
             let name = tracker_name(kind);
@@ -2020,7 +2111,7 @@ impl IssuesView {
                     entry["tracker"] == tracker["tracker"] && entry["host"] == tracker["host"]
                 })
                 .collect();
-            let scopes: std::collections::HashSet<String> = rows
+            let scopes: HashSet<String> = rows
                 .iter()
                 .filter_map(|row| row["scope"].as_str().map(str::to_lowercase))
                 .collect();
@@ -2058,7 +2149,8 @@ impl IssuesView {
                         )),
                 );
             let configured = tracker["configured"].as_bool() != Some(false);
-            let empty = configured && rows.is_empty();
+            let errors = self.project_errors(tracker, &trackers);
+            let empty = configured && rows.is_empty() && errors.is_empty();
             let row_elements: Vec<AnyElement> = rows
                 .iter()
                 .map(|row| {
@@ -2068,20 +2160,44 @@ impl IssuesView {
                     self.row(row, selected, show_scope, show_tracker, theme, now, cx)
                 })
                 .collect();
-            div()
+            let errors = errors.into_iter().map(|error| {
+                let line = div().px_3().text_xs().line_height(px(16.));
+                line.text_color(theme.error_foreground).child(error)
+            });
+            let more: Vec<_> = (self.answers.keys())
+                .filter(|server| !self.cursors(**server, host).is_empty())
+                .map(|&server| {
+                    let host = host.to_owned();
+                    let reading = self.loading_more == Some((server, host.clone()));
+                    let label = if reading { "Loading…" } else { "Load more" };
+                    let id = SharedString::from(format!("issues-more-{server}-{host}"));
+                    let button = ghost_muted_button(id, None, Some(label.into()), 28., theme);
+                    let button = button.self_start();
+                    if self.loading_more.is_some() {
+                        return button.opacity(0.64).cursor_default();
+                    }
+                    button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.load_more(server, host.clone(), cx);
+                    }))
+                })
+                .collect();
+            let group = div()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(header)
                 .when(!configured, |group| {
+                    let detail = tracker["detail"].as_str();
+                    let detail = detail.unwrap_or("This tracker cannot be read right now.");
                     group.child(
                         div()
                             .px_3()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child("This tracker cannot be read right now."),
+                            .child(detail.to_owned()),
                     )
                 })
+                .children(errors)
                 .when(empty, |group| {
                     group.child(
                         div()
@@ -2096,20 +2212,19 @@ impl IssuesView {
                     )
                 })
                 .children(row_elements)
-        });
+                .children(more);
+            groups.push(group);
+        }
         div()
             .flex()
             .flex_col()
             .gap_6()
-            .children(self.error.clone().map(|error| {
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded(RADIUS)
-                    .border_1()
-                    .border_color(theme.warning.opacity(0.3))
-                    .text_xs()
-                    .child(format!("{error} Showing the issues that loaded."))
+            .children(self.error.as_ref().map(|error| {
+                let text = format!("{error} Showing the issues that loaded.");
+                let retry = |button: Stateful<Div>| {
+                    button.on_click(cx.listener(|this, _, _, cx| this.load(cx)))
+                };
+                list_states::notice(text, retry, theme)
             }))
             .children(groups)
             .into_any_element()
@@ -2212,6 +2327,10 @@ impl IssuesView {
                         .child(entry["scope"].as_str().unwrap_or_default().to_owned()),
                 )
             })
+            .children(crate::pull_requests::machine_name(
+                entry,
+                self.session.read(cx),
+            ))
             // `@xl/issue-row-meta:flex`: labels only while the row is wide.
             .when(wide && !labels.is_empty(), |meta| {
                 let more = labels.len().saturating_sub(3);
@@ -2341,7 +2460,7 @@ impl IssuesView {
         now: i64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui_kit::Div {
+    ) -> Div {
         div()
             .relative()
             .flex_1()
@@ -2366,7 +2485,7 @@ impl IssuesView {
         theme: &Theme,
         toggle: fn(&mut Self),
         cx: &mut Context<Self>,
-    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    ) -> Stateful<Div> {
         div()
             .id(id)
             .flex()
@@ -2946,12 +3065,17 @@ impl IssuesView {
 }
 
 /// `ThreadLinkPicker`'s rows: the active threads matching the search, newest first.
-pub(crate) fn thread_rows(session: &Session, query: &str) -> Vec<(String, String, String)> {
+pub(crate) fn thread_rows(
+    session: &Session,
+    server: ServerKey,
+    query: &str,
+) -> Vec<(String, String, String)> {
     let query = query.trim().to_lowercase();
     let mut threads: Vec<_> = session
         .shell
         .threads
         .values()
+        .filter(|thread| thread.server == server)
         .filter(|thread| thread.extra.get("archivedAt").is_none_or(Value::is_null))
         .map(|thread| {
             let project = session
@@ -2984,6 +3108,7 @@ pub(crate) fn thread_rows(session: &Session, query: &str) -> Vec<(String, String
 /// `ThreadLinkPicker` in a dialog: search, then the active threads.
 pub(crate) fn link_picker<T: 'static>(
     session: &Entity<Session>,
+    server: ServerKey,
     input: &Entity<InputState>,
     theme: &Theme,
     window: &Window,
@@ -2991,7 +3116,7 @@ pub(crate) fn link_picker<T: 'static>(
     on_pick: fn(&mut T, String, &mut Context<T>),
     on_close: fn(&mut T, &mut Context<T>),
 ) -> AnyElement {
-    let threads = thread_rows(session.read(cx), &input.read(cx).value());
+    let threads = thread_rows(session.read(cx), server, &input.read(cx).value());
     let rows: Vec<AnyElement> = threads
         .iter()
         .enumerate()
@@ -3112,7 +3237,7 @@ fn edit_button(
     label: &'static str,
     group: &'static str,
     theme: &Theme,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+) -> Stateful<Div> {
     let hover = theme.accent;
     div()
         .id(id)
@@ -3212,8 +3337,8 @@ fn assignee_choices(
 ) -> Vec<Value> {
     let needle = query.trim().to_lowercase();
     let login = |actor: &Value| actor["login"].as_str().unwrap_or_default().to_owned();
-    let found: std::collections::HashSet<String> = searched.iter().map(login).collect();
-    let listed: std::collections::HashSet<String> = known.iter().map(login).collect();
+    let found: HashSet<String> = searched.iter().map(login).collect();
+    let listed: HashSet<String> = known.iter().map(login).collect();
     let mut combined: Vec<Value> = Vec::new();
     if let Some(selected) = selected
         && !listed.contains(selected)
@@ -3331,9 +3456,7 @@ impl menu::HasSubmenus for IssuesView {
         let placeholder = match key {
             "labels" => "Search labels",
             "assignee" => "Search people",
-            "projects"
-                if self.session.read(cx).own_projects().count() > PROJECT_SEARCH_THRESHOLD =>
-            {
+            "projects" if self.projects(self.session.read(cx)).len() > PROJECT_SEARCH_THRESHOLD => {
                 "Search projects"
             }
             _ => return,
@@ -3350,41 +3473,25 @@ impl menu::HasSubmenus for IssuesView {
 }
 
 impl IssuesView {
-    /// The ids of this environment's hidden projects (`excludeProjectIds`).
-    fn hidden_here(&self, cx: &App) -> Vec<String> {
-        let environment = self
-            .session
-            .read(cx)
-            .environment_id()
-            .unwrap_or_default()
-            .to_owned();
-        self.hidden
-            .iter()
-            .filter(|(env, _)| *env == environment)
-            .map(|(_, id)| id.clone())
-            .collect()
-    }
-
     fn every_project_hidden(&self, cx: &App) -> bool {
-        let hidden = self.hidden_here(cx);
-        let mut projects = self.session.read(cx).own_projects().peekable();
-        projects.peek().is_some() && projects.all(|project| hidden.contains(&project.id.clone()))
+        let projects = self.projects(self.session.read(cx));
+        !projects.is_empty() && projects.iter().all(|project| self.is_hidden(&project.id))
     }
 
     fn toggle_hidden(&mut self, id: String, cx: &mut Context<Self>) {
-        let environment = self
-            .session
-            .read(cx)
-            .environment_id()
-            .unwrap_or_default()
-            .to_owned();
-        let pair = (environment, id);
-        if let Some(index) = self.hidden.iter().position(|held| *held == pair) {
-            self.hidden.remove(index);
-        } else {
-            self.hidden.push(pair);
+        let held = self.hidden.len();
+        self.hidden.retain(|(_, hidden)| *hidden != id);
+        if self.hidden.len() == held {
+            self.hidden.push(self.hidden_pair(&id, cx));
         }
         self.load(cx);
+    }
+
+    /// How a view keeps a hidden project: its environment's id and its own.
+    fn hidden_pair(&self, project: &str, cx: &App) -> (String, String) {
+        let machine = self.session.read(cx).machine_of_project(project);
+        let environment = machine.environment_id().unwrap_or_default();
+        (environment.to_owned(), project.to_owned())
     }
 
     fn toggle_label(&mut self, name: String) {
@@ -3412,17 +3519,17 @@ impl IssuesView {
     /// `issueFilterScopes`: each tracker scope the listing covered whose tracker lists labels
     /// or people, once per host.
     fn filter_scopes(&self) -> Vec<Value> {
-        let Some(answer) = &self.answer else {
-            return Vec::new();
-        };
-        let trackers = answer["trackers"].as_array().cloned().unwrap_or_default();
-        let hidden: Vec<&str> = self.hidden.iter().map(|(_, id)| id.as_str()).collect();
+        let trackers = self.trackers();
         let lower = |value: &Value| value.as_str().unwrap_or_default().to_lowercase();
         let mut scopes: Vec<Value> = Vec::new();
-        for scope in answer["scopes"].as_array().into_iter().flatten() {
+        let covered = self.answers.values();
+        for scope in covered
+            .filter_map(|answer| answer["scopes"].as_array())
+            .flatten()
+        {
             if scope["projectId"]
                 .as_str()
-                .is_some_and(|id| hidden.contains(&id))
+                .is_some_and(|id| self.is_hidden(id))
             {
                 continue;
             }
@@ -3456,11 +3563,19 @@ impl IssuesView {
         scopes
     }
 
+    fn ask_candidates(
+        &self,
+        input: Value,
+        cx: &App,
+    ) -> impl Future<Output = Result<Value, CallFailure>> + use<> {
+        let session = self.session.read(cx);
+        let project = input["projectId"].as_str().unwrap_or_default();
+        let server = session.machine_of_project(project).key;
+        session.call_on(server, "issues.candidates", input)
+    }
+
     /// `issues.candidates` for every scope, merged (`mergedIssueCandidates`).
     fn read_candidates(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.session.read(cx).client().cloned() else {
-            return;
-        };
         let scopes = self.filter_scopes();
         self.candidates = Candidates {
             scopes: scopes.clone(),
@@ -3470,21 +3585,13 @@ impl IssuesView {
         self.searched = None;
         let requests: Vec<_> = scopes
             .into_iter()
-            .map(|scope| {
-                let client = client.clone();
-                let input = scope.clone();
-                let request =
-                    bridge::spawn(
-                        async move { client.call::<Value>("issues.candidates", input).await },
-                    );
-                (scope, request)
-            })
+            .map(|scope| (scope.clone(), self.ask_candidates(scope, cx)))
             .collect();
         self.candidates_task = Some(cx.spawn(async move |this, cx| {
             let mut merged = Candidates::default();
             for (scope, request) in requests {
                 match request.await {
-                    Some(Ok(answer)) => {
+                    Ok(answer) => {
                         merged.truncated |= answer["truncated"] == true;
                         if answer["assigneeSearch"] == true {
                             merged.search.push(scope.clone());
@@ -3532,18 +3639,11 @@ impl IssuesView {
             cx.notify();
             return;
         }
-        let Some(client) = self.session.read(cx).client().cloned() else {
-            return;
-        };
-        let requests: Vec<_> = self
-            .candidates
-            .search
-            .iter()
+        let requests: Vec<_> = (self.candidates.search.iter())
             .map(|scope| {
-                let client = client.clone();
                 let mut input = scope.clone();
                 input["query"] = json!(query);
-                bridge::spawn(async move { client.call::<Value>("issues.candidates", input).await })
+                self.ask_candidates(input, cx)
             })
             .collect();
         self.searched_task = Some(cx.spawn(async move |this, cx| {
@@ -3551,7 +3651,7 @@ impl IssuesView {
             let mut failed = false;
             for request in requests {
                 match request.await {
-                    Some(Ok(answer)) => {
+                    Ok(answer) => {
                         for actor in answer["assignees"].as_array().into_iter().flatten() {
                             if !people.iter().any(|held| held["login"] == actor["login"]) {
                                 people.push(actor.clone());
@@ -4111,7 +4211,7 @@ impl IssuesView {
                 },
             ),
         ];
-        if self.session.read(cx).own_projects().next().is_some() || !self.hidden.is_empty() {
+        if !self.projects(self.session.read(cx)).is_empty() || !self.hidden.is_empty() {
             rows.push(self.projects_submenu(theme, focused, cx));
         }
         rows.push(menu::separator(theme).into_any_element());
@@ -4136,16 +4236,18 @@ impl IssuesView {
             theme,
             cx,
             |cx| {
-                let hidden = self.hidden_here(cx);
                 let session = self.session.read(cx);
-                let projects = session.own_projects();
-                let searchable = projects.clone().count() > PROJECT_SEARCH_THRESHOLD;
+                let projects = self.projects(session).into_iter();
+                let projects = project_groups::filter_choices(session, projects, false, None);
+                let searchable = projects.len() > PROJECT_SEARCH_THRESHOLD;
                 let needle = if searchable {
                     self.facet_query.read(cx).value().trim().to_lowercase()
                 } else {
                     String::new()
                 };
-                let every: Vec<String> = projects.clone().map(|p| p.id.clone()).collect();
+                let every: Vec<_> = (projects.iter())
+                    .map(|(project, _)| self.hidden_pair(&project.id, cx))
+                    .collect();
                 let mut rows = Vec::new();
                 if searchable {
                     rows.push(menu::search_field(&self.facet_query, focused, theme));
@@ -4165,17 +4267,8 @@ impl IssuesView {
                         theme,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let environment = this
-                            .session
-                            .read(cx)
-                            .environment_id()
-                            .unwrap_or_default()
-                            .to_owned();
                         this.hidden = if this.hidden.is_empty() {
-                            every
-                                .iter()
-                                .map(|id| (environment.clone(), id.clone()))
-                                .collect()
+                            every.clone()
                         } else {
                             Vec::new()
                         };
@@ -4184,21 +4277,17 @@ impl IssuesView {
                     .into_any_element(),
                 );
                 rows.push(menu::separator(theme).into_any_element());
-                let visible: Vec<_> = projects
-                    .filter(|project| project.title.to_lowercase().contains(&needle))
+                let visible: Vec<_> = (projects.into_iter())
+                    .filter(|(_, title)| title.to_lowercase().contains(&needle))
                     .collect();
                 if visible.is_empty() {
                     rows.push(menu::disabled_row("No matching projects.", theme));
                 }
-                for project in visible {
+                for (project, title) in visible {
                     let id = project.id.clone();
-                    let shown = !hidden.contains(&id);
-                    let glyph = crate::project_icon::project_icon(
-                        Some(project),
-                        &project.title,
-                        px(14.),
-                        theme,
-                    );
+                    let shown = !self.is_hidden(&id);
+                    let glyph =
+                        crate::project_icon::project_icon(Some(project), &title, px(14.), theme);
                     rows.push(
                         menu::checkbox(
                             SharedString::from(format!("issue-project-{id}")),
@@ -4209,13 +4298,7 @@ impl IssuesView {
                                 .gap_2()
                                 .min_w_0()
                                 .child(glyph)
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(project.title.clone()),
-                                ),
+                                .child(div().flex_1().min_w_0().truncate().child(title)),
                             theme,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -4404,55 +4487,23 @@ impl IssuesView {
 
 /// `Empty` with an icon `EmptyMedia` (`ui/empty.tsx`): centred in the space left, the icon
 /// card, a `text-xl` title, the description and the action.
-fn page_empty(
-    title: &'static str,
-    description: Option<&'static str>,
-    action: Option<AnyElement>,
-    theme: &Theme,
-) -> AnyElement {
-    div()
-        .flex()
-        .flex_1()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_6()
-        .p_12()
-        .text_center()
-        .child(crate::ui::empty_media("circle-dot", theme))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .max_w(px(384.))
-                .child(
-                    div()
-                        .text_xl()
-                        .line_height(px(28.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(title),
-                )
-                .children(description.map(|description| {
-                    div()
-                        .mt_1()
-                        .text_sm()
-                        .line_height(px(20.))
-                        .text_color(theme.muted_foreground)
-                        .child(description)
-                })),
-        )
-        .children(action.map(|action| {
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_4()
-                .text_sm()
-                .child(action)
-        }))
-        .into_any_element()
+/// `continueIssuePage`: adds a page's rows; only the cursors it was asked for move.
+fn append_page(answer: &mut Value, mut page: Value, asked: &serde_json::Map<String, Value>) {
+    let mut entries = answer["entries"].as_array().cloned().unwrap_or_default();
+    let added = page["entries"].as_array_mut().map(std::mem::take);
+    for entry in added.unwrap_or_default() {
+        if !entries.iter().any(|held| held["url"] == entry["url"]) {
+            entries.push(entry);
+        }
+    }
+    answer["entries"] = Value::Array(entries);
+    let mut cursors = answer["nextCursors"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    cursors.retain(|scope, _| !asked.contains_key(scope));
+    cursors.extend(page["nextCursors"].as_object().cloned().unwrap_or_default());
+    answer["nextCursors"] = Value::Object(cursors);
 }
 
 fn event_sentence(event: &Value) -> String {
@@ -4480,7 +4531,7 @@ fn event_sentence(event: &Value) -> String {
 }
 
 /// `issueTrackerPresentation(kind).providerName`.
-fn tracker_name(kind: &str) -> String {
+pub fn tracker_name(kind: &str) -> String {
     match kind {
         "github" => "GitHub",
         "gitlab" => "GitLab",
@@ -4526,6 +4577,7 @@ impl Render for IssuesView {
         let link_picker = self.picker.clone().map(|input| {
             link_picker(
                 &self.session,
+                self.machine(cx).key,
                 &input,
                 &theme,
                 window,

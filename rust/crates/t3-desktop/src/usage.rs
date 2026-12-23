@@ -688,7 +688,6 @@ impl UsageView {
                 div().absolute().top(px(24.)).left_0().child(
                     menu::surface(theme)
                         .id((id, 1usize))
-                        .occlude()
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             this.filter = None;
                             cx.notify();

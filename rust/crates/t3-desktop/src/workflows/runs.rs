@@ -1386,7 +1386,6 @@ impl WorkflowsView {
                     .left(px(-3.))
                     .top(px(-5. - 28. * at as f32))
                     .min_w(px(174.))
-                    .occlude()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.runs.picker = None;
                         cx.notify();

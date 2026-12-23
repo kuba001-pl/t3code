@@ -711,7 +711,6 @@ fn popup(rows: Vec<Stateful<Div>>, theme: &Theme, cx: &mut Context<SettingsView>
         div().absolute().top(px(28.)).right_0().child(
             menu::surface(theme)
                 .id("environments-map-popup")
-                .occlude()
                 .whitespace_nowrap()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.open_menu = None;
@@ -758,7 +757,6 @@ fn help(view: &SettingsView, graph: &Graph, theme: &Theme, cx: &mut Context<Sett
         };
         let card = crate::ui::popup(theme)
             .id("environments-map-help-popup")
-            .occlude()
             .w(px(256.))
             .p_2()
             .flex()

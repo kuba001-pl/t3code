@@ -386,7 +386,7 @@ impl SettingsView {
                     }
                     Err(error) => crate::toast::show(
                         crate::toast::Toast::new(crate::toast::Kind::Error, failure)
-                            .description(super::request_error(&error)),
+                            .description(error),
                         cx,
                     ),
                 }

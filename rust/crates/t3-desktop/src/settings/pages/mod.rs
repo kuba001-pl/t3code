@@ -838,7 +838,6 @@ impl SettingsView {
                 .id(SharedString::from(format!("{id}-popup")))
                 .min_w(px(width))
                 .p_1()
-                .occlude()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.open_menu = None;
                     cx.notify();
@@ -981,17 +980,6 @@ impl SettingsView {
             .child(plus)
             .into_any_element()
     }
-}
-
-/// `formatEnvironmentQueryError`: a typed failure's message, else the generic line.
-pub fn request_error(error: &str) -> String {
-    error
-        .strip_prefix("RPC failed: ")
-        .filter(|message| *message != "typed error")
-        .map_or_else(
-            || "The environment request failed.".to_owned(),
-            str::to_owned,
-        )
 }
 
 /// The debug driver's `sched-*` verbs: open the task editor (new, from a template by index or

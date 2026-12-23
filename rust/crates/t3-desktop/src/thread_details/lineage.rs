@@ -534,7 +534,6 @@ impl ThreadDetails {
                             menu::surface(theme)
                                 .id("lineage-menu")
                                 .w(px(240.))
-                                .occlude()
                                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                     if !this.over_trigger {
                                         this.close_menu(cx);

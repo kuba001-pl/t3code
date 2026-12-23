@@ -1166,7 +1166,6 @@ impl BranchToolbar {
                 .py_1()
                 .text_xs()
                 .text_color(theme.foreground)
-                .occlude()
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     this.hover_badge(kind, *hovered, cx);
                 }))

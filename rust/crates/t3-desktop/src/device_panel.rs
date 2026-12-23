@@ -1694,7 +1694,6 @@ impl DevicePanel {
                 .flex_col()
                 .min_w(px(160.))
                 .p_1()
-                .occlude()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.menu_closed = this.menu.take().map(|menu| (menu, Instant::now()));
                     cx.notify();

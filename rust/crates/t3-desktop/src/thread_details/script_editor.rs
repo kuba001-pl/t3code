@@ -321,7 +321,6 @@ impl ScriptEditor {
                     gpui_kit::deferred(
                         popup(theme)
                             .id("script-icons")
-                            .occlude()
                             .absolute()
                             .top(px(40.))
                             .left_0()

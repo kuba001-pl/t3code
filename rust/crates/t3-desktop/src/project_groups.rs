@@ -156,8 +156,7 @@ fn repository_name(identity: &Value) -> Option<&str> {
 }
 
 pub fn same_repository(a: &ProjectShell, b: &ProjectShell) -> bool {
-    let key = |project| Some(identity(project)?["canonicalKey"].as_str()?.to_owned());
-    key(a).is_some_and(|a| Some(a) == key(b))
+    canonical_key(a).is_some_and(|a| Some(a) == canonical_key(b))
 }
 
 /// Where in its repository a project sits: empty at the root.
@@ -170,6 +169,51 @@ pub fn path_in_repository(project: &ProjectShell) -> Option<&str> {
         Some(inside) => Some(inside),
         None => rest.is_empty().then_some(""),
     }
+}
+
+/// The repository itself, whatever remote it was cloned over.
+pub fn canonical_key(project: &ProjectShell) -> Option<String> {
+    Some(identity(project)?["canonicalKey"].as_str()?.to_lowercase())
+}
+
+/// `pullRequestFilterProjects`: the projects a list can be narrowed to, one per repository and
+/// machine when `by_repository`; what tells two of the same name apart follows the name.
+pub fn filter_choices<'a>(
+    session: &'a Session,
+    projects: impl Iterator<Item = &'a ProjectShell>,
+    by_repository: bool,
+    selected: Option<&str>,
+) -> Vec<(&'a ProjectShell, String)> {
+    let mut choices: Vec<(&ProjectShell, String)> = Vec::new();
+    for project in projects {
+        let repository = canonical_key(project).filter(|_| by_repository);
+        let twin = repository.and_then(|repository| {
+            choices.iter().position(|(held, _)| {
+                held.server == project.server && canonical_key(held).as_ref() == Some(&repository)
+            })
+        });
+        let choice = (project, project.title.clone());
+        match twin {
+            Some(twin) if selected == Some(project.id.as_str()) => choices[twin] = choice,
+            Some(_) => {}
+            None => choices.push(choice),
+        }
+    }
+    let machine = |project: &ProjectShell| session.machine(project.server).saved.label.clone();
+    let folder = |project: &ProjectShell| project.workspace_root.clone();
+    for suffix in [&machine as &dyn Fn(&ProjectShell) -> String, &folder] {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for (_, title) in &choices {
+            *counts.entry(title.clone()).or_default() += 1;
+        }
+        for (project, title) in &mut choices {
+            if counts[title.as_str()] > 1 {
+                *title = format!("{title} · {}", suffix(project));
+            }
+        }
+    }
+    choices.sort_by_cached_key(|(_, title)| title.to_lowercase());
+    choices
 }
 
 /// The remote a project was cloned from.

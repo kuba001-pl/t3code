@@ -259,7 +259,7 @@ fn project_page(
                                 crate::toast::Kind::Error,
                                 "Failed to rename project",
                             )
-                            .description(super::request_error(&error)),
+                            .description(error),
                             cx,
                         );
                     }
@@ -419,7 +419,7 @@ fn project_page(
                     if let Err(error) = result {
                         crate::toast::show(
                             crate::toast::Toast::new(crate::toast::Kind::Error, "Failed to remove project")
-                                .description(super::request_error(&error)),
+                                .description(error),
                             cx,
                         );
                     }

@@ -496,7 +496,6 @@ impl TerminalPane {
                 div().absolute().top(px(8.)).right(px(8.)).w(width).child(
                     crate::ui::popup(&theme)
                         .id("terminal-find")
-                        .occlude()
                         // `dropdown-glass` over the terminal: the surface at 18% + 82% × 80%.
                         // Its backdrop blur hides the text under it, so the mix is drawn flat.
                         .bg(theme.background.blend(theme.popover.opacity(0.836)))

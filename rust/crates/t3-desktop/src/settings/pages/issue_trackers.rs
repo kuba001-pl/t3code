@@ -482,7 +482,7 @@ fn submit(
                     view.inputs.retain(|key, _| !key.starts_with(&form));
                 }
                 Ok(_) => {}
-                Err(error) => put(view, &error_key, super::request_error(&error)),
+                Err(error) => put(view, &error_key, error),
             }
             reload(view, cx);
             cx.notify();
@@ -738,7 +738,7 @@ fn bind(
                 }
                 Err(error) => crate::toast::show(
                     crate::toast::Toast::new(crate::toast::Kind::Error, "Setting not saved")
-                        .description(super::request_error(&error)),
+                        .description(error),
                     cx,
                 ),
             }

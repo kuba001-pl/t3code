@@ -599,7 +599,6 @@ fn menu_popup(
         div().absolute().top(px(28.)).right_0().child(
             menu::surface(theme)
                 .id("env-menu-popup")
-                .occlude()
                 .whitespace_nowrap()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     if !this.submenus.pointer_inside() {

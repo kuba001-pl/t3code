@@ -687,7 +687,6 @@ impl ThreadDetails {
                         div().absolute().top(px(28.)).left_0().child(
                             popup(theme)
                                 .id("details-checks-popover")
-                                .occlude()
                                 .w(px(320.))
                                 .p_4()
                                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {

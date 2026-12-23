@@ -670,7 +670,6 @@ impl HandoffDialog {
                 div().absolute().top(px(32.)).left_0().child(
                     crate::ui::popup(theme)
                         .id("handoff-projects")
-                        .occlude()
                         .p_1()
                         .min_w(px(462.))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {

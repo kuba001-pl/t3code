@@ -1072,7 +1072,6 @@ impl ThemeEditor {
         };
         let panel = popup(theme)
             .w(px(288.))
-            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 // A drag that began inside may end outside.

@@ -1215,7 +1215,6 @@ impl DevicePanel {
                 .p_1()
                 .flex()
                 .flex_col()
-                .occlude()
                 .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                     if this.tools.choice == Some(choice) {
                         this.tools.choice = None;

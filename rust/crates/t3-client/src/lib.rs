@@ -111,23 +111,24 @@ impl std::fmt::Debug for ConnectOptions {
     }
 }
 
+/// Displays what to tell the user (`formatEnvironmentQueryError`); `Debug` says what happened.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum CallError {
     /// A typed failure from the method's error schema.
-    #[error("RPC failed: {}", .0.message().unwrap_or("typed error"))]
+    #[error("{}", .0.text())]
     Failed(Box<RpcError>),
     /// A defect, e.g. an unknown method or a payload the server could not decode.
-    #[error("RPC defect: {0}")]
+    #[error("The environment request failed.")]
     Defect(Value),
-    #[error("RPC interrupted")]
+    #[error("The environment request failed.")]
     Interrupted,
     /// The socket dropped while the call was in flight.
-    #[error("disconnected")]
+    #[error("The environment request failed.")]
     Disconnected,
     /// The client shut down.
-    #[error("client closed")]
+    #[error("The environment request failed.")]
     Closed,
-    #[error("could not decode the response: {0}")]
+    #[error("The environment request failed.")]
     Decode(String),
 }
 

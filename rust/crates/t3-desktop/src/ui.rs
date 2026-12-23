@@ -573,6 +573,7 @@ pub fn popup(theme: &Theme) -> gpui_kit::Div {
         .bg(theme.popover)
         .shadow(vec![shadow])
         .overflow_hidden()
+        .occlude()
 }
 
 /// `scrollFade`: rows fade over `size` at each edge the area can still scroll past, painted in the

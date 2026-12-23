@@ -38,6 +38,7 @@ mod highlight;
 mod issues;
 mod keybindings;
 mod linked_items;
+mod list_states;
 mod mentions;
 mod menu;
 mod message_footer;

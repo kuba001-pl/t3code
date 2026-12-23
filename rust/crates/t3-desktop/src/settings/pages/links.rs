@@ -157,7 +157,7 @@ fn list(view: &mut SettingsView, key: ServerKey, cx: &mut Context<SettingsView>)
                 Ok(links) => Outgoing::Loaded(links),
                 Err(error) => Outgoing::Failed(error.to_string()),
             },
-            Err(failure) => Outgoing::Failed(super::request_error(&failure.message)),
+            Err(failure) => Outgoing::Failed(failure.message),
         };
         let _ = this.update(cx, |this, cx| {
             if let Some(list) = this.links.lists.get_mut(&key) {
@@ -388,7 +388,7 @@ fn forget(
             match result {
                 Err(failure) => toast(
                     Toast::new(Kind::Error, "Could not forget the link")
-                        .description(super::request_error(&failure.message)),
+                        .description(failure.message),
                     cx,
                 ),
                 Ok(done) => {

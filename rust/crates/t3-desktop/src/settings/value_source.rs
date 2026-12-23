@@ -142,7 +142,6 @@ impl SettingsView {
                 div().absolute().top(px(24.)).left_0().child(
                     popup(theme)
                         .id(SharedString::from(format!("{id}-sources")))
-                        .occlude()
                         .w(px(320.))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             this.open_menu = None;

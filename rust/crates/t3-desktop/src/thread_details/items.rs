@@ -408,7 +408,6 @@ impl ThreadDetails {
                     menu::surface(theme)
                         .id("details-pointer-menu")
                         .min_w(px(128.))
-                        .occlude()
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menu(cx)))
                         .child(rows),
                 ),

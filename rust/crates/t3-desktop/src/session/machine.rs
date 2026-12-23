@@ -388,12 +388,6 @@ impl Session {
         }
     }
 
-    /// The projects on the current machine.
-    pub fn own_projects(&self) -> impl Iterator<Item = &ProjectShell> + Clone {
-        let projects = self.shell.projects.iter();
-        projects.filter(|project| project.server == self.current)
-    }
-
     /// The machine whose keybindings apply everywhere: this computer's, else the first saved.
     pub fn primary(&self) -> &Machine {
         let mut on = self.machines.iter().filter(|machine| machine.saved.enabled);

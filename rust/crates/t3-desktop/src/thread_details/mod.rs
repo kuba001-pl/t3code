@@ -416,7 +416,6 @@ impl ThreadDetails {
                 menu::surface(theme)
                     .id("details-menu")
                     .w_full()
-                    .occlude()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         if !this.over_trigger && !this.submenus.pointer_inside() {
                             this.close_menu(cx);

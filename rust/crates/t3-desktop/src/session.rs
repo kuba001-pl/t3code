@@ -1726,11 +1726,20 @@ impl Session {
     }
 
     pub fn show_workflow_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        self.show_workflow_run_on(self.current, run_id, cx);
+    }
+
+    pub fn show_workflow_run_on(
+        &mut self,
+        server: ServerKey,
+        run_id: String,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(host) = &self.host {
-            host.update(cx, |host, cx| host.show_workflow_run(run_id, cx));
+            host.update(cx, |host, cx| host.show_workflow_run_on(server, run_id, cx));
             return;
         }
-        cx.emit(OpenWorkflowRun(self.current, run_id));
+        cx.emit(OpenWorkflowRun(server, run_id));
         self.open_page(Page::Workflows, cx);
     }
 

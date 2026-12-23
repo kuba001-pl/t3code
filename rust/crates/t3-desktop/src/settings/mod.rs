@@ -1602,7 +1602,6 @@ impl SettingsView {
                 div().absolute().top(px(32.)).left_0().child(
                     crate::menu::surface(theme)
                         .id("scope-environment-popup")
-                        .occlude()
                         .w(px(298.))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             this.open_menu = None;

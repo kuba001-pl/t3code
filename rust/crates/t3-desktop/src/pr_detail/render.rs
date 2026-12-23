@@ -2706,6 +2706,7 @@ impl Render for PrDetail {
             .children(self.picker.clone().map(|input| {
                 crate::issues::link_picker(
                     &self.session,
+                    self.machine(cx).key,
                     &input,
                     &theme,
                     window,
