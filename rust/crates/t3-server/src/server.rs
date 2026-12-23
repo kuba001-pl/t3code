@@ -161,6 +161,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     state.host.settings.sweep_orphaned_project_overrides().await;
     let watched = state.clone();
     tokio::spawn(async move { watched.host.settings.watch_file().await });
+    state.host.browser.start(&config.base_dir);
     crate::host::telemetry::start(&state);
     crate::dpop::start_marker_sweep(config.secrets_dir());
     crate::host::cleanup::start(&state);
@@ -274,6 +275,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     // Before the orchestrator, which the engine's steps still call into.
     serving.workflows.shutdown().await;
     orchestrator.shutdown().await;
+    serving.host.browser.stop().await;
     drop(ownership);
     Ok(())
 }

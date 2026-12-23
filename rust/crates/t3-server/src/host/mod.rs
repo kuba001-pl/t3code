@@ -43,7 +43,7 @@ pub mod usage;
 pub mod usage_sources;
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 
@@ -75,13 +75,16 @@ pub struct HostState {
     /// The agent sessions the last scan found.
     agent_sessions: agent_sessions::Cache,
     /// Browser tabs the clients show.
-    pub previews: preview::Previews,
-    pub browser_profiles: preview::Profiles,
+    pub previews: Arc<preview::Previews>,
+    pub browser_profiles: Arc<preview::Profiles>,
+    pub browser: Arc<server_browser::ServerBrowser>,
 }
 
 impl HostState {
     pub fn new(config: &crate::config::ServerConfig, environment: &Value) -> Self {
         keybindings::sync_defaults_on_startup(&config.keybindings_path());
+        let previews = Arc::new(preview::Previews::default());
+        let profiles = Arc::new(preview::Profiles::new(&config.state_dir));
         Self {
             settings: settings::SettingsStore::new(config.settings_path(), config.secrets_dir())
                 .with_database(config.db_path()),
@@ -94,8 +97,13 @@ impl HostState {
             keybinding_changes: tokio::sync::broadcast::channel(8).0,
             usage_sources: usage_sources::Sources::default(),
             agent_sessions: agent_sessions::Cache::default(),
-            previews: preview::Previews::default(),
-            browser_profiles: preview::Profiles::new(&config.state_dir),
+            browser: server_browser::ServerBrowser::new(
+                config,
+                previews.clone(),
+                profiles.clone(),
+            ),
+            previews,
+            browser_profiles: profiles,
         }
     }
 

@@ -307,6 +307,14 @@ async fn font_available() -> bool {
     !font.trim().is_empty()
 }
 
+fn userns_restricted() -> bool {
+    std::fs::read_to_string(USERNS_RESTRICTION).is_ok_and(|restricted| restricted.trim() == "1")
+}
+
+pub fn sandbox_blocked() -> bool {
+    userns_restricted() && !Path::new(PROFILE_PATH).exists()
+}
+
 /// `t3 browser setup`
 pub async fn setup(base_dir: Option<String>) -> Result<(), String> {
     if !cfg!(target_os = "linux") {
@@ -323,8 +331,7 @@ pub async fn setup(base_dir: Option<String>) -> Result<(), String> {
         && env("SUDO_USER").is_none_or(|user| user == "root")
         && !super::contexts::sandbox_disabled())
     .then_some(ROOT);
-    let restricted = std::fs::read_to_string(USERNS_RESTRICTION)
-        .is_ok_and(|restricted| restricted.trim() == "1");
+    let restricted = userns_restricted();
     let on_disk = Path::new(PROFILE_PATH).exists();
     // The kernel can lack a profile that is on disk, as on a host restored from an image, and only
     // root can read the loaded list, so root reloads it on every run.

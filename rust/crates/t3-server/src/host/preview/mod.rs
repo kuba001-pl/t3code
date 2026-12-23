@@ -1,5 +1,5 @@
-//! Browser tabs in the clients (`preview.*`, `subscribePreviewEvents`). Tabs the server itself
-//! drives (`ServerBrowser.ts`) are not ported: `serverBrowser` stays off.
+//! Browser tabs of threads (`preview.*`, `subscribePreviewEvents`), in the clients or in the
+//! browser this server runs.
 
 mod decode;
 mod profiles;
@@ -71,8 +71,11 @@ async fn handle(
         "preview.close" => {
             let input = decode::close(payload)?;
             let thread_id = input["threadId"].as_str().unwrap_or_default();
-            let targets = previews.targets(thread_id, input["tabId"].as_str());
-            previews.close(thread_id, &targets);
+            state
+                .host
+                .browser
+                .close_tabs(thread_id, input["tabId"].as_str())
+                .await;
             success(Value::Null)
         }
         "preview.list" => {
@@ -82,9 +85,18 @@ async fn handle(
         "preview.clearProfile" => {
             let input = decode::clear_profile(payload)?;
             let profile_id = input["profileId"].as_str().unwrap_or_default();
-            match state.host.browser_profiles.clear(profile_id).await {
+            match state.host.browser.contexts.clear_profile(profile_id).await {
                 Ok(()) => success(Value::Null),
-                Err(error) => fail(error),
+                Err(error) => {
+                    let folder = state.host.browser.contexts.folder(profile_id);
+                    let cause =
+                        crate::workspace::wire::io_defect(&error, "rm", &folder.to_string_lossy());
+                    fail(serde_json::json!({
+                        "_tag": "PreviewClearProfileError",
+                        "profileId": profile_id,
+                        "cause": cause,
+                    }))
+                }
             }
         }
         "preview.reportProfiles" => {

@@ -373,7 +373,7 @@ impl Contexts {
         Ok(self.diagnosed(&launch, launched).await?.1)
     }
 
-    fn folder(&self, profile: &str) -> PathBuf {
+    pub fn folder(&self, profile: &str) -> PathBuf {
         self.options
             .profiles
             .join(crate::host::preview::profile_folder(profile))

@@ -1047,8 +1047,7 @@ async fn clean_up_thread(
                 .map_err(|error| error.message())
         }
         "preview.cleanup" => {
-            let previews = &state.host.previews;
-            previews.close(thread_id, &previews.targets(thread_id, None));
+            state.host.browser.close_tabs(thread_id, None).await;
             Ok(())
         }
         _ => crate::scheduled_tasks::delete_for_thread(&state, thread_id)

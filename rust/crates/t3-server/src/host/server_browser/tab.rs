@@ -1,7 +1,7 @@
 //! One tab of the server's browser: its page, what it reports, its dialogs and its end.
 
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,8 @@ pub struct State {
     /// When the last copy or cut key was acknowledged; the next one starts after it.
     pub copy_keyed_until: u64,
     pub frame_sessions: Vec<(String, Session)>,
+    /// Sessions with frames of other processes, for reading what they hide.
+    pub reader_sessions: Vec<(String, Session)>,
 }
 
 pub struct Tab {
@@ -115,6 +117,10 @@ pub struct Tab {
     pub choosers: Chain,
     /// Counts sign-in prompts; each holds the navigation that met it.
     prompts: watch::Sender<u64>,
+    /// Counts dialogs; an action that met one goes on without its answer.
+    pub dialogs: watch::Sender<u64>,
+    /// Counts snapshots, so one that failed is not taken again over a newer one.
+    pub snapshots: AtomicU64,
     /// Counts viewers that joined, and the tab's end.
     pub joined: watch::Sender<u64>,
 }
@@ -283,11 +289,14 @@ impl Tab {
                 capturing: 0,
                 copy_keyed_until: 0,
                 frame_sessions: Vec::new(),
+                reader_sessions: Vec::new(),
             }),
             capture: tokio::sync::Mutex::new(()),
             copies: Chain::default(),
             choosers: Chain::default(),
             prompts: watch::Sender::new(0),
+            dialogs: watch::Sender::new(0),
+            snapshots: AtomicU64::new(0),
             joined: watch::Sender::new(0),
         });
         let weak = Arc::downgrade(&tab);
@@ -899,6 +908,7 @@ impl Tab {
             self.dismiss(sign_in);
         }
         self.broadcast_control();
+        self.dialogs.send_modify(|dialogs| *dialogs += 1);
     }
 
     fn dismiss(self: &Arc<Self>, dialog: Arc<PendingDialog>) {

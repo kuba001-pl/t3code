@@ -17,7 +17,7 @@ pub enum Failure {
     /// `BrowserControlInterrupted`
     Interrupted {
         message: String,
-        reason: &'static str,
+        reason: Option<&'static str>,
     },
     Browser(browser::Error),
     TabNotFound,
@@ -65,7 +65,7 @@ pub fn detailed(tag: &'static str, message: impl Into<String>, detail: Value) ->
 pub fn interrupted(message: impl Into<String>, reason: &'static str) -> Failure {
     Failure::Interrupted {
         message: message.into(),
-        reason,
+        reason: Some(reason),
     }
 }
 
@@ -107,11 +107,11 @@ impl Failure {
         let message = match &self {
             Self::Operation { .. } => return self,
             Self::Interrupted { message, reason } => {
-                return detailed(
-                    "PreviewAutomationControlInterruptedError",
-                    message.clone(),
-                    json!(reason),
-                );
+                return Self::Operation {
+                    tag: "PreviewAutomationControlInterruptedError",
+                    message: message.clone(),
+                    detail: reason.map(|reason| json!(reason)),
+                };
             }
             Self::Browser(error) if error.is_timeout() => {
                 return Self::Operation {
