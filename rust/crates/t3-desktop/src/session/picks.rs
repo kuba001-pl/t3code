@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::common::{ModelSelection, ProjectId, RuntimeMode, ThreadId};
 
 use super::{Selection, Session};
+use crate::settings::store;
 use crate::toast::{self, Kind, Toast};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -22,6 +23,13 @@ pub struct Picks {
     pub runtime_mode: Option<RuntimeMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+}
+
+/// `stickyModelSelection`: the model picked last on this device, in any thread.
+const LAST_MODEL: &str = "stickyModelSelection";
+
+fn last_model(cx: &mut App) -> Option<ModelSelection> {
+    serde_json::from_value(store::client_value(LAST_MODEL, cx)).ok()
 }
 
 /// Where a new thread starts (`DraftThreadState`'s branch and environment mode).
@@ -87,6 +95,7 @@ impl Session {
     /// The composer's model pick. A started thread takes it right away, unless it would replace
     /// the live session, which may hold an open question (`useApplyThreadModelPick`).
     pub fn pick_model(&mut self, model: ModelSelection, cx: &mut Context<Self>) {
+        store::set_client(vec![(LAST_MODEL.into(), json!(model))], cx);
         self.edit_picks(cx, |picks| {
             picks.model = Some(model.clone());
             picks.explicit = true;
@@ -166,7 +175,8 @@ impl Session {
     pub(super) fn seed_draft(&self, draft: &str, project: &ProjectId, cx: &mut Context<Self>) {
         let model = self
             .default_model(project)
-            .or_else(|| self.carried_model(cx));
+            .or_else(|| self.carried_model(cx))
+            .or_else(|| last_model(cx));
         let workspace = self.default_workspace(project, None);
         edit(draft, cx, |picks| {
             picks.model = model;
@@ -178,7 +188,7 @@ impl Session {
     /// A draft that moves takes what was picked for it, and the new project's defaults for the
     /// rest (`seedDraftModelSelection`, `retargetDraftWorkspace`).
     pub(super) fn retarget_draft(&self, draft: &str, project: &ProjectId, cx: &mut Context<Self>) {
-        let model = self.default_model(project);
+        let model = self.default_model(project).or_else(|| last_model(cx));
         let default = self.default_workspace(project, None);
         let mut consult = false;
         edit(draft, cx, |picks| {
