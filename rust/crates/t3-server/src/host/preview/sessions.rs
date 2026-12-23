@@ -44,6 +44,18 @@ impl PreviewError {
             Self::InvalidUrl(error) => error.to_wire(),
         }
     }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Unknown { thread_id, tab_id } => {
+                format!("Unknown preview session: thread={thread_id}, tab={tab_id}")
+            }
+            Self::ControlRequired { .. } => {
+                "Take control of the server browser and use its viewer controls.".to_owned()
+            }
+            Self::InvalidUrl(error) => error.message(),
+        }
+    }
 }
 
 impl Default for Previews {
@@ -84,6 +96,15 @@ impl Previews {
     }
 
     pub fn open(&self, input: &Value) -> Result<Value, PreviewError> {
+        self.open_with(input, |_| {})
+    }
+
+    /// `before` runs before anyone hears of the tab, so they find what it keeps under the tab's id.
+    pub fn open_with(
+        &self,
+        input: &Value,
+        before: impl FnOnce(&Value),
+    ) -> Result<Value, PreviewError> {
         let thread_id = input["threadId"].as_str().unwrap_or_default();
         let mut state = self.lock();
         // A refused address still uses up its tab id.
@@ -114,13 +135,16 @@ impl Previews {
             "runtime",
             "colorScheme",
             "zoomFactor",
+            "automationOwner",
             "reveal",
+            "openerTabId",
         ] {
             if let Some(value) = input.get(key) {
                 snapshot[key] = value.clone();
             }
         }
         snapshot["updatedAt"] = json!(now_iso());
+        before(&snapshot);
         state
             .sessions
             .insert((thread_id.to_owned(), tab_id.clone()), snapshot.clone());
@@ -163,9 +187,10 @@ impl Previews {
         Ok(next)
     }
 
-    pub fn report_status(&self, input: &Value) -> Result<(), PreviewError> {
+    /// `by_server` when the browser of this server reports on its own tab.
+    pub fn report_status(&self, input: &Value, by_server: bool) -> Result<(), PreviewError> {
         self.change(input, |snapshot| {
-            if snapshot["runtime"] == "server" {
+            if snapshot["runtime"] == "server" && !by_server {
                 return Err(PreviewError::ControlRequired {
                     tab_id: input["tabId"].as_str().unwrap_or_default().to_owned(),
                 });
@@ -189,6 +214,36 @@ impl Previews {
             Ok(event)
         })?;
         Ok(())
+    }
+
+    /// Records that a server tab runs without a window. It stays that way until it closes.
+    pub fn mark_headless(&self, tab: &Value) {
+        let known = self.find(tab);
+        if known.is_none_or(|snapshot| snapshot["headless"] == true) {
+            return;
+        }
+        let _ = self.change(tab, |snapshot| {
+            snapshot["headless"] = json!(true);
+            Ok(json!({"type": "resized"}))
+        });
+    }
+
+    pub fn request_reveal(&self, tab: &Value, force: bool) -> Result<(), PreviewError> {
+        self.change(tab, |snapshot| {
+            snapshot["reveal"] = json!(true);
+            snapshot["revealRequest"] =
+                json!({"id": uuid::Uuid::new_v4().to_string(), "force": force});
+            Ok(json!({"type": "navigated"}))
+        })?;
+        Ok(())
+    }
+
+    pub fn find(&self, tab: &Value) -> Option<Value> {
+        let key = (
+            tab["threadId"].as_str()?.to_owned(),
+            tab["tabId"].as_str()?.to_owned(),
+        );
+        self.lock().sessions.get(&key).cloned()
     }
 
     pub fn resize(&self, input: &Value) -> Result<Value, PreviewError> {
@@ -216,18 +271,25 @@ impl Previews {
         })
     }
 
-    /// Closes one tab, or every tab of the thread.
-    pub fn close(&self, thread_id: &str, tab_id: Option<&str>) {
-        let mut state = self.lock();
-        let targets: Vec<_> = state
+    /// The tabs a close of one tab, or of the whole thread, is about.
+    pub fn targets(&self, thread_id: &str, tab_id: Option<&str>) -> Vec<String> {
+        self.lock()
             .sessions
             .keys()
             .filter(|(thread, tab)| thread == thread_id && tab_id.is_none_or(|id| id == tab))
-            .cloned()
-            .collect();
+            .map(|(_, tab)| tab.clone())
+            .collect()
+    }
+
+    /// Closes tabs of one thread. `ServerBrowser::close_tabs` ends what runs in them first.
+    pub fn close(&self, thread_id: &str, tabs: &[String]) {
+        let mut state = self.lock();
         let created_at = now_iso();
-        for target in targets {
-            state.sessions.shift_remove(&target);
+        for tab in tabs {
+            let target = (thread_id.to_owned(), tab.clone());
+            if state.sessions.shift_remove(&target).is_none() {
+                continue;
+            }
             state.publish(
                 &self.epoch,
                 json!({

@@ -94,7 +94,7 @@ fn tagged(tag: &str, fields: Value) -> Value {
     Value::Object(out)
 }
 
-fn viewport(value: &Value) -> Decoded {
+pub fn viewport(value: &Value) -> Decoded {
     let tag = tag_of(value, &["fill", "freeform", "preset"])?;
     let preset = literal(PRESETS);
     let fields: &[Field<'_>] = match tag {

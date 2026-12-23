@@ -9,6 +9,8 @@ mod error;
 mod frames;
 mod input;
 mod launch;
+#[cfg(test)]
+mod live;
 mod navigation;
 mod page;
 
