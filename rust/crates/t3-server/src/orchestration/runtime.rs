@@ -58,7 +58,6 @@ impl Orchestrator {
     pub fn new(db: Arc<Db>, config: ServerConfig) -> Arc<Self> {
         let engine = Arc::new(Engine::new(db, config));
         let providers = Arc::new(Providers::new(engine.clone()));
-        providers.start_checks();
         Arc::new(Self {
             providers,
             engine,
@@ -78,6 +77,7 @@ impl Orchestrator {
 
     /// Retires work the previous process left mid-flight, then starts the effect worker.
     pub async fn start(self: &Arc<Self>) -> rusqlite::Result<()> {
+        self.providers.start_checks();
         self.reconcile(recovery::Trigger::Startup).await?;
         self.recover_delegated_tasks().await;
         self.recover_unread_steers().await;

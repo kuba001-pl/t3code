@@ -96,7 +96,7 @@ fn scope_fields(object: &mut serde_json::Map<String, Value>, scopes_json: &str) 
     object.insert("permissions".into(), json!(permissions));
 }
 
-fn pairing_links(connection: &Connection) -> rusqlite::Result<Vec<Value>> {
+pub(crate) fn pairing_links(connection: &Connection) -> rusqlite::Result<Vec<Value>> {
     let mut statement = connection.prepare(
         "SELECT id, scopes, subject, label, created_at, expires_at, requires_connect_approval,
            proof_key_thumbprint, requested_client_json,
@@ -155,7 +155,7 @@ fn pairing_links(connection: &Connection) -> rusqlite::Result<Vec<Value>> {
     Ok(links)
 }
 
-fn client_sessions(
+pub(crate) fn client_sessions(
     connection: &Connection,
     connected: &[String],
     current: &str,
@@ -225,7 +225,7 @@ fn client_sessions(
     Ok(sessions)
 }
 
-fn connect_devices(connection: &Connection) -> rusqlite::Result<Vec<Value>> {
+pub(crate) fn connect_devices(connection: &Connection) -> rusqlite::Result<Vec<Value>> {
     let mut statement = connection.prepare(
         "SELECT proof_key_thumbprint, client_json, approved_at FROM auth_connect_devices
          ORDER BY approved_at DESC",
@@ -246,6 +246,113 @@ fn connect_devices(connection: &Connection) -> rusqlite::Result<Vec<Value>> {
         Ok(device)
     })?;
     rows.collect()
+}
+
+/// `proofKeyThumbprintOf`: the T3 Connect device key a session was issued to.
+pub(crate) fn proof_key_of(
+    connection: &Connection,
+    session_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension as _;
+    connection
+        .query_row(
+            "SELECT proof_key_thumbprint FROM auth_sessions
+             WHERE session_id = ?1 AND proof_key_thumbprint IS NOT NULL",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
+/// `PairingGrantStore.revokeUnspentLinks`: only T3 Connect mints bind a proof key, so bound links
+/// are that key's connect credentials.
+pub(crate) fn revoke_unspent_links(
+    connection: &Connection,
+    proof_key: Option<&str>,
+    keep: Option<&str>,
+    include_unbound: bool,
+    now: &str,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE auth_pairing_links SET revoked_at = ?1
+         WHERE revoked_at IS NULL AND consumed_at IS NULL
+           AND ((proof_key_thumbprint IS NOT NULL
+                 AND (?2 IS NULL OR proof_key_thumbprint = ?2)
+                 AND proof_key_thumbprint IS NOT ?3)
+             OR (proof_key_thumbprint IS NULL AND ?4 = 1))",
+        rusqlite::params![now, proof_key, keep, i64::from(include_unbound)],
+    )
+}
+
+/// Ends the session `target`. A T3 Connect device would mint itself a new session right away, so its
+/// device trust goes with it, unless `current` says it is the caller's own device.
+pub(crate) fn revoke_client_session(
+    connection: &Connection,
+    current: Option<&str>,
+    target: &str,
+) -> rusqlite::Result<bool> {
+    let target_key = proof_key_of(connection, target)?;
+    let own_key = match current {
+        Some(current) => proof_key_of(connection, current)?,
+        None => None,
+    };
+    if let Some(key) = target_key.filter(|key| own_key.as_ref() != Some(key)) {
+        return Ok(revoke_connect_device(connection, &key)?.0);
+    }
+    Ok(connection.execute(
+        "UPDATE auth_sessions SET revoked_at = ?1 WHERE session_id = ?2 AND revoked_at IS NULL",
+        [&time::now_iso(), target],
+    )? > 0)
+}
+
+/// Ends a device's trust, its unspent connect credentials and its sessions: whether it had trust
+/// or a session, and whether anything changed at all.
+pub(crate) fn revoke_connect_device(
+    connection: &Connection,
+    key: &str,
+) -> rusqlite::Result<(bool, bool)> {
+    let now = time::now_iso();
+    let links = revoke_unspent_links(connection, Some(key), None, false, &now)?;
+    let removed = connection.execute(
+        "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint = ?1",
+        [key],
+    )?;
+    let sessions = connection.execute(
+        "UPDATE auth_sessions SET revoked_at = ?1
+         WHERE proof_key_thumbprint = ?2 AND revoked_at IS NULL",
+        [now.as_str(), key],
+    )?;
+    Ok((removed + sessions > 0, links + removed + sessions > 0))
+}
+
+/// Trusts the device key of a live connect request waiting for approval, which ends the request.
+pub(crate) fn approve_connect_device(
+    connection: &Connection,
+    pairing_link_id: &str,
+) -> rusqlite::Result<bool> {
+    Ok(connection.execute(
+        "INSERT INTO auth_connect_devices (proof_key_thumbprint, client_json, approved_at)
+         SELECT proof_key_thumbprint, requested_client_json, ?1
+         FROM auth_pairing_links
+         WHERE id = ?2 AND requires_connect_approval = 1
+           AND proof_key_thumbprint IS NOT NULL AND revoked_at IS NULL
+           AND consumed_at IS NULL AND expires_at > ?1
+         ON CONFLICT (proof_key_thumbprint) DO UPDATE
+           SET client_json = COALESCE(excluded.client_json, auth_connect_devices.client_json)",
+        [&time::now_iso(), pairing_link_id],
+    )? > 0)
+}
+
+/// `AuthPairingLinks.revoke`: false for a link already spent, revoked or answered.
+pub(crate) fn revoke_pairing_link(connection: &Connection, id: &str) -> rusqlite::Result<bool> {
+    Ok(connection.execute(
+        "UPDATE auth_pairing_links
+         SET revoked_at = ?1, connect_denied = requires_connect_approval
+         WHERE id = ?2 AND revoked_at IS NULL AND consumed_at IS NULL
+           AND NOT (requires_connect_approval = 1
+             AND proof_key_thumbprint IN (SELECT proof_key_thumbprint FROM auth_connect_devices))",
+        [&time::now_iso(), id],
+    )? > 0)
 }
 
 async fn snapshot(state: &SharedState, current: &str) -> Result<Value, String> {

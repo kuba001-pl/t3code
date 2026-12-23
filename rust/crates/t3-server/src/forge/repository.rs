@@ -15,7 +15,7 @@ use crate::workspace::paths;
 // Older/mobile synchronous RPCs need deadlines; tracked clones use progress and Cancel instead.
 const CLONE_TIMEOUT: Duration = Duration::from_secs(120);
 const CLONE_TIMEOUT_TEXT: &str = "2m";
-const GENERIC_DETAIL: &str = "The source control operation could not be completed.";
+pub(super) const GENERIC_DETAIL: &str = "The source control operation could not be completed.";
 
 fn clone_env(ssh_fallback: bool) -> Vec<(String, String)> {
     // Force piped progress immediately; refuse credential prompts that would hang without a tty.

@@ -355,24 +355,6 @@ pub struct ConfigInputs<'a> {
     pub scratch_root: Option<String>,
 }
 
-/// Feature advertisements this server honours (`ServerConfig` optKey booleans).
-fn feature_flags(object: &mut Map<String, Value>) {
-    // Cold thread opens go socket-only: `subscribeThread` answers with a full snapshot.
-    object.insert("threadSnapshotPagination".into(), json!(true));
-    for name in [
-        "shellThreadFamilies",
-        "threadLinkMetadata",
-        "shellOlderSettled",
-        "shellResumeCompletionMarker",
-        "threadResumeCompletionMarker",
-        "threadFind",
-        "threadFindProgressive",
-        "threadFindServerSkills",
-    ] {
-        object.insert(name.into(), json!(true));
-    }
-}
-
 /// `FeatureFlags` from `T3CODE_FEATURE_FLAGS` (`name[=value],...`; a bare name is on).
 #[derive(Default)]
 struct ServerFlags {
@@ -455,19 +437,9 @@ pub fn build_config(inputs: &ConfigInputs<'_>, compact: bool) -> Value {
     object.insert("providers".into(), Value::from(providers));
     let editors = crate::workspace::editor::available_editors();
     object.insert("availableEditors".into(), json!(editors.editors));
-    if let Some(kind) = editors.reveal_kind {
-        object.insert("shellRevealInFileManager".into(), json!(true));
-        object.insert("shellRevealInFileManagerKind".into(), json!(kind));
-    }
     object.insert(
         "observability".into(),
-        json!({
-            "logsDirectoryPath": config.logs_dir().display().to_string(),
-            "localTracingEnabled": false,
-            "otlpTracesEnabled": false,
-            "otlpMetricsEnabled": false,
-            "otlpLogsEnabled": false,
-        }),
+        config.observability.describe(&config.logs_dir()),
     );
     // The decoded effective settings (`ServerSettingsService.getSettings`), not the sparse file.
     let effective =
@@ -485,8 +457,45 @@ pub fn build_config(inputs: &ConfigInputs<'_>, compact: bool) -> Value {
     if let Some(policy) = managed_policy::current() {
         object.insert("managedPolicy".into(), policy.summary.clone());
     }
-    feature_flags(&mut object);
+    // Feature advertisements this server honours, in the order of the `ServerConfig` contract.
+    let honours = |object: &mut Map<String, Value>, names: &[&str]| {
+        for name in names {
+            object.insert((*name).into(), json!(true));
+        }
+    };
+    honours(
+        &mut object,
+        &[
+            "shellResumeCompletionMarker",
+            "shellThreadFamilies",
+            "threadLinkMetadata",
+            "shellOlderSettled",
+        ],
+    );
+    if let Some(kind) = editors.reveal_kind {
+        object.insert("shellRevealInFileManager".into(), json!(true));
+        object.insert("shellRevealInFileManagerKind".into(), json!(kind));
+    }
+    honours(
+        &mut object,
+        &[
+            "threadResumeCompletionMarker",
+            // Cold thread opens go socket-only: `subscribeThread` answers with a full snapshot.
+            "threadSnapshotPagination",
+            "threadFind",
+            "threadFindProgressive",
+            "threadFindServerSkills",
+        ],
+    );
     object.insert("featureFlags".into(), server_feature_flags());
+    honours(
+        &mut object,
+        &[
+            "secretProviderSettings",
+            "secretReferences",
+            "secretRequestReferences",
+        ],
+    );
     if let Some(root) = &inputs.scratch_root {
         object.insert("scratchWorkspaceRoot".into(), json!(root));
     }

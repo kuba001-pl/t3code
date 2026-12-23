@@ -2,7 +2,7 @@
 //! writes a triage session folder (context + playbook) and starts a source clone.
 
 mod source;
-mod text;
+pub mod text;
 
 use std::path::Path;
 
@@ -20,13 +20,13 @@ use crate::workspace::wire::io_defect;
 pub async fn prepare(state: &SharedState, payload: &Value) -> Result<Value, Value> {
     let config = &state.config;
     let version = crate::server_version();
-    let source_clone = source::start_source_clone(&config.base_dir, &version).await;
+    let source_clone = source::start_source_clone(&config.base_dir, version).await;
     let client = describe_client(payload.get("client").unwrap_or(&Value::Null));
     let server = format!(
         "running (pid {}, version {version}); this session runs inside it",
         std::process::id()
     );
-    let prompt_file = write_session(config, client, &server, &source_clone)
+    let session = write_session(config, &Entry::App { client }, &server, Some(&source_clone))
         .await
         .map_err(|(error, path)| {
             json!({
@@ -34,7 +34,7 @@ pub async fn prepare(state: &SharedState, payload: &Value) -> Result<Value, Valu
                 "cause": io_defect(&error, "open", &path),
             })
         })?;
-    Ok(json!({"prompt": build_app_prompt(&prompt_file)}))
+    Ok(json!({"prompt": build_app_prompt(&session.prompt)}))
 }
 
 fn describe_client(client: &Value) -> String {
@@ -52,13 +52,20 @@ fn describe_client(client: &Value) -> String {
     .join(" ")
 }
 
-/// `writeTriageSession`: returns the prompt file's path.
-async fn write_session(
+/// The files a triage session starts from.
+pub struct Session {
+    pub directory: std::path::PathBuf,
+    pub context: String,
+    pub prompt: String,
+}
+
+/// `writeTriageSession`; a failure names the file it was about.
+pub async fn write_session(
     config: &ServerConfig,
-    client: String,
+    entry: &Entry,
     server: &str,
-    source_clone: &text::SourceClone,
-) -> Result<String, (std::io::Error, String)> {
+    source_clone: Option<&text::SourceClone>,
+) -> Result<Session, (std::io::Error, String)> {
     let now = crate::time::now_iso();
     let session_dir = config
         .state_dir
@@ -68,17 +75,16 @@ async fn write_session(
         .await
         .map_err(|error| (error, session_dir.to_string_lossy().into_owned()))?;
 
-    let entry = Entry::App { client };
     let logs = config.logs_dir();
     let display = |path: &Path| path.to_string_lossy().into_owned();
     let context_path = session_dir.join("context.md");
     let context = build_context(&ContextInput {
         generated_at: &now,
-        entry: &entry,
+        entry,
         os: &os_line(),
         node_version: "not applicable (this is the Rust server; there is no Node runtime)",
         server,
-        source_clone: Some(source_clone),
+        source_clone,
         paths: &ContextPaths {
             state_dir: display(&config.state_dir),
             db_path: display(&config.db_path()),
@@ -102,11 +108,15 @@ async fn write_session(
     let prompt_path = session_dir.join(TRIAGE_PROMPT_FILE_NAME);
     tokio::fs::write(
         &prompt_path,
-        build_seed_prompt(&display(&context_path), &entry),
+        build_seed_prompt(&display(&context_path), entry),
     )
     .await
     .map_err(|error| (error, display(&prompt_path)))?;
-    Ok(display(&prompt_path))
+    Ok(Session {
+        context: display(&context_path),
+        prompt: display(&prompt_path),
+        directory: session_dir,
+    })
 }
 
 /// Node's `${platform} ${arch} (${os.release()})`.

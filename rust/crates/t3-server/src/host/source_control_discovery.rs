@@ -678,7 +678,7 @@ fn require_secret_literal(
 }
 
 fn http_client(timeout: Duration) -> Option<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::http_client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("t3code")

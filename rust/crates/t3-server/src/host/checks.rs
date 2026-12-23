@@ -164,7 +164,7 @@ pub fn secret_check(settings: &Map<String, Value>, source: &Value, read: bool) -
 // ---- OTLP endpoint check ----
 
 fn no_redirect_client(timeout: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::http_client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
@@ -265,7 +265,9 @@ async fn lookup_release(spec: &str) -> ReleaseResult {
     let Some(npm) = crate::workspace::editor::which("npm") else {
         let unreachable =
             || "npm is not installed and the public npm registry could not be reached.".to_owned();
-        let response = reqwest::Client::new()
+        let response = crate::http_client::builder()
+            .build()
+            .map_err(|_| unreachable())?
             .get(format!("https://registry.npmjs.org/t3/{spec}"))
             .timeout(Duration::from_secs(15))
             .send()
@@ -442,7 +444,7 @@ fn sort_models(models: &mut [Value]) {
 
 fn http_client() -> reqwest::Client {
     // A redirect could carry the key to another origin.
-    reqwest::Client::builder()
+    crate::http_client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("http client")

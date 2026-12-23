@@ -148,7 +148,7 @@ pub(super) fn with_saved_settings(settings: &Map<String, Value>, mut project: Va
 }
 
 /// `ProjectService.hydrate`, with the repository identity and favicon resolved from the checkout.
-pub(super) async fn hydrate(row: Value) -> Value {
+pub(crate) async fn hydrate(row: Value) -> Value {
     let identity = match str_field(&row, "workspaceRoot") {
         Some(root) => crate::forge::identity::resolve(root).await,
         None => None,

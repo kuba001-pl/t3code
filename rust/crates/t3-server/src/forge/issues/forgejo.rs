@@ -547,7 +547,7 @@ async fn request_fj(
         .then_some(url)
     };
     let mut url = api_url(path, &base).ok_or_else(|| failed("Invalid Forgejo API path."))?;
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()

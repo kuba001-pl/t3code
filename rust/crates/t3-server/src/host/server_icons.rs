@@ -205,7 +205,7 @@ pub fn favicon_candidates(url: &url::Url) -> Vec<String> {
 }
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::http_client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("http client")
@@ -214,7 +214,7 @@ fn client() -> reqwest::Client {
 /// `initialize` goes through plain `fetch`, which follows redirects (20 at most), dropping the
 /// authorization header when one leaves the origin.
 fn following() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::http_client::builder()
         .redirect(reqwest::redirect::Policy::limited(20))
         .build()
         .expect("http client")

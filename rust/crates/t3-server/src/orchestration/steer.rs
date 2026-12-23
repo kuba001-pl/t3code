@@ -130,7 +130,7 @@ fn attachment_count(message: &Value) -> usize {
 }
 
 /// `isNativeMaintenanceCommand`.
-fn is_native_maintenance(text: &str, attachments: usize) -> bool {
+pub(crate) fn is_native_maintenance(text: &str, attachments: usize) -> bool {
     attachments == 0 && matches!(text.trim().to_lowercase().as_str(), "/compact" | "/logout")
 }
 

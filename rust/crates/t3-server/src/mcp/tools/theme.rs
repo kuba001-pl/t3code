@@ -18,7 +18,7 @@ const THEME_GUIDE: &str = include_str!("theme_guide.txt");
 pub const BUILT_IN: [&str; 6] = ["t3-code", "t3-chat", "grove", "ocean", "ember", "iris"];
 const DEFAULT_THEME_ID: &str = "t3-code";
 /// `UNPUBLISHABLE_THEME_IDS`.
-const UNPUBLISHABLE: [&str; 14] = [
+pub(crate) const UNPUBLISHABLE: [&str; 14] = [
     "system",
     "light",
     "dark",
@@ -36,7 +36,7 @@ const UNPUBLISHABLE: [&str; 14] = [
 ];
 const THEME_CSS_MAX_LENGTH: usize = 100_000;
 const MAX_THEME_FILES: usize = 32;
-const MAX_THEME_FILE_BYTES: u64 = 6 * THEME_CSS_MAX_LENGTH as u64 + 16 * 1024;
+pub(crate) const MAX_THEME_FILE_BYTES: u64 = 6 * THEME_CSS_MAX_LENGTH as u64 + 16 * 1024;
 const MAX_THEME_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 const BACKGROUND_EXTENSIONS: [&str; 4] = ["webp", "png", "jpg", "jpeg"];
 const MAX_BACKGROUND_BYTES: u64 = 16 * 1024 * 1024;
@@ -144,7 +144,7 @@ pub fn decode_theme_file(value: &Value) -> Option<Value> {
 }
 
 /// `environmentThemeFileHasColors`.
-fn has_colors(file: &Value) -> bool {
+pub(crate) fn has_colors(file: &Value) -> bool {
     (file.get("canvas").is_some() && file.get("accent").is_some())
         || file["colors"].as_object().is_some_and(|c| !c.is_empty())
 }
@@ -385,7 +385,7 @@ fn background_revision(dir: &Path, id: &str, entries: &[String]) -> Option<Strin
 }
 
 /// `readThemeFileGuarded`: a regular file, not through a symlink, within the limit.
-fn read_guarded(path: &Path) -> Option<String> {
+pub(crate) fn read_guarded(path: &Path) -> Option<String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
@@ -460,7 +460,7 @@ pub fn published_themes(dir: &Path) -> Vec<Value> {
     themes
 }
 
-fn theme_ids(themes: &[Value]) -> Vec<String> {
+pub(crate) fn theme_ids(themes: &[Value]) -> Vec<String> {
     themes
         .iter()
         .filter_map(|t| t["id"].as_str().map(str::to_owned))
@@ -524,6 +524,42 @@ pub async fn read(state: &SharedState, args: &Value) -> ToolResult {
     out.insert("themesDir".into(), json!(dir.display().to_string()));
     out.insert("guide".into(), json!(THEME_GUIDE));
     ok(Value::Object(out))
+}
+
+/// `acquireThemePublishLock`: held through the settings write, so the server and `t3 theme`
+/// never publish over each other. A folder, as `proper-lockfile` makes one.
+pub(crate) struct PublishLock(PathBuf);
+
+const LOCK_STALE: Duration = Duration::from_secs(60);
+
+impl PublishLock {
+    /// Fails with what the refusal says.
+    pub(crate) fn acquire(dir: &Path) -> Result<Self, &'static str> {
+        std::fs::create_dir_all(dir).map_err(|_| NOT_PUBLISHED)?;
+        let path = dir.join(".t3-theme-publish.lock");
+        for _ in 0..2 {
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err(NOT_PUBLISHED),
+            }
+            let age = std::fs::metadata(&path)
+                .and_then(|info| info.modified())
+                .ok()
+                .and_then(|held| held.elapsed().ok());
+            if age.is_none_or(|age| age < LOCK_STALE) {
+                break;
+            }
+            let _ = std::fs::remove_dir(&path);
+        }
+        Err("could not be published because the themes directory is busy. Try again.")
+    }
+}
+
+impl Drop for PublishLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
 }
 
 /// The file to restore when a publish's selection fails: `None` removes the new one.
@@ -631,6 +667,7 @@ pub async fn set(state: &SharedState, caller: &Caller, args: &Value) -> ToolResu
     let mut patch = Map::new();
     let set_at = crate::time::now_iso();
     let mut backup = None;
+    let mut _publishing = None;
     if let Some(id) = theme_id {
         if !is_theme_id(id) {
             return Err(refused(id, INVALID_ID, None));
@@ -649,6 +686,8 @@ pub async fn set(state: &SharedState, caller: &Caller, args: &Value) -> ToolResu
             }
             Some(theme) => {
                 let file = decode_theme_file(theme).unwrap_or_else(|| theme.clone());
+                _publishing =
+                    Some(PublishLock::acquire(&dir).map_err(|problem| refused(id, problem, None))?);
                 backup = Some(publish(&dir, id, &file)?);
             }
         }

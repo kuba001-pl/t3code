@@ -341,7 +341,7 @@ fn discovery_from(
 }
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::http_client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("http client")

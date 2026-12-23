@@ -38,3 +38,17 @@ pub fn events(config: &ServerConfig, environment: &Value, ready_at: &str) -> Vec
         }),
     ]
 }
+
+/// The events with `targets` in the welcome one.
+pub fn with_targets(
+    events: &[Value],
+    targets: Option<&serde_json::Map<String, Value>>,
+) -> Vec<Value> {
+    let mut events = events.to_vec();
+    if let Some(targets) = targets
+        && let Some(payload) = events[0]["payload"].as_object_mut()
+    {
+        payload.extend(targets.clone());
+    }
+    events
+}

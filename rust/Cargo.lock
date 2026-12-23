@@ -5370,6 +5370,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases 0.1.1",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -8295,6 +8296,7 @@ dependencies = [
  "jiff 0.2.46",
  "jpeg-encoder",
  "markdown",
+ "nix",
  "notify",
  "portable-pty",
  "regex",
@@ -8315,6 +8317,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "unicode-segmentation",
+ "unicode-width",
  "url",
  "uuid",
  "zstd",

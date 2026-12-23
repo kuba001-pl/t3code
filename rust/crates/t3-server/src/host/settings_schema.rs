@@ -1,4 +1,4 @@
-//! The encoded form of every setting and of a client's settings update, generated from Node's
+//! The encoded form of every setting, of a client's settings update and of a project mutation, generated from Node's
 //! contracts by `rust/scripts/gen-settings-schema.mjs`, and its decoder: the settings file, updates
 //! and a managed policy's values are checked against it as Node's schema checks them.
 
@@ -597,4 +597,9 @@ pub fn decode_file(file: &Value) -> Result<Map<String, Value>, Issues> {
 /// The `server.updateSettings` request.
 pub fn decode_update(payload: &Value) -> Decoded {
     decode(&SCHEMA["update"], payload)
+}
+
+/// `ProjectMutation`.
+pub fn decode_project_mutation(payload: &Value) -> Decoded {
+    decode(&SCHEMA["projectMutation"], payload)
 }

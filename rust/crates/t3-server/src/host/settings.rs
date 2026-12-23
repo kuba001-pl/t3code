@@ -417,7 +417,11 @@ impl SettingsStore {
     fn load_migrated(&self) -> Result<Map<String, Value>, SettingsError> {
         let file = self.read_file()?;
         let mut settings = self.with_legacy_providers(&file)?;
-        if file.failure.is_some() {
+        if let Some(failure) = &file.failure {
+            eprintln!(
+                "failed to parse settings.json, using defaults: {} ({failure})",
+                self.path.display()
+            );
             return Ok(settings);
         }
         let mut changed = file.legacy.providers.is_some();
