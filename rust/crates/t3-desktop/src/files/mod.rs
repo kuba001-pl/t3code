@@ -990,7 +990,7 @@ impl FilesPanel {
         let is_file = self.shows_file() != Some(false);
         if let Some(absolute) = self.absolute(path) {
             self.session.update(cx, |session, cx| {
-                session.open_in_preferred(absolute, is_file, cx)
+                session.open_in_preferred(absolute, is_file, cx);
             });
         }
     }

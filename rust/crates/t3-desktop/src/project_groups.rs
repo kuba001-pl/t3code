@@ -176,6 +176,17 @@ pub fn canonical_key(project: &ProjectShell) -> Option<String> {
     Some(identity(project)?["canonicalKey"].as_str()?.to_lowercase())
 }
 
+/// `promptLinkRepositoryOf`: the repository a prompt link names, short where it is on GitHub.
+pub fn link_repository(project: &ProjectShell) -> Option<String> {
+    let key = repository_key(identity(project)?)?;
+    let (host, path) = key.split_once('/')?;
+    if host == "github.com" {
+        return Some(path.to_owned());
+    }
+    let url = url::Url::parse(&format!("https://{key}")).ok()?;
+    url.host_str()?.contains('.').then(|| url.into())
+}
+
 /// `pullRequestFilterProjects`: the projects a list can be narrowed to, one per repository and
 /// machine when `by_repository`; what tells two of the same name apart follows the name.
 pub fn filter_choices<'a>(

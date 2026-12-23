@@ -490,7 +490,11 @@ impl Palette {
                 .font_weight(FontWeight::MEDIUM)
                 .map(|button| {
                     if on {
-                        button.bg(pressed).text_color(foreground)
+                        let shadow = gpui_kit::black().opacity(0.1);
+                        button
+                            .bg(pressed)
+                            .shadow(vec![crate::ui::css_shadow(shadow, 1., 2., 0.)])
+                            .text_color(foreground)
                     } else {
                         button
                             .text_color(theme.muted_foreground)

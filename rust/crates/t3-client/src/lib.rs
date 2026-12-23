@@ -357,10 +357,11 @@ impl Client {
     pub fn subscribe_server_config(
         &self,
     ) -> Result<Subscription<ServerConfigStreamEvent>, CallError> {
-        self.stream(
-            methods::SUBSCRIBE_SERVER_CONFIG,
-            SubscribeServerConfigInput::default(),
-        )
+        let mut input = SubscribeServerConfigInput::default();
+        for stream_only in ["usageLimitSources", "hostPressure"] {
+            input.extra.insert(stream_only.into(), true.into());
+        }
+        self.stream(methods::SUBSCRIBE_SERVER_CONFIG, input)
     }
 
     /// Projects and threads: an authoritative snapshot, `synchronized`, then deltas.

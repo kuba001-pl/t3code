@@ -708,7 +708,7 @@ impl UsageView {
                     .text_color(theme.foreground)
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
-                    .hover(|crumb| crumb.underline())
+                    .hover(Styled::underline)
                     .child(label)
                     .group(id)
                     .child(if issue {

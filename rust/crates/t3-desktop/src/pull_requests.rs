@@ -1277,7 +1277,10 @@ fn match_score(entry: &Value, needle: &str) -> u8 {
     let number = needle.strip_prefix('#').unwrap_or(needle);
     if needle.is_empty() {
         0
-    } else if entry["number"].to_string() == number {
+    } else if number
+        .parse()
+        .is_ok_and(|number: u64| entry["number"] == number)
+    {
         100
     } else if title == needle {
         90

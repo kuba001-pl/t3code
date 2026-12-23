@@ -939,8 +939,28 @@ impl Composer {
     }
 
     /// `composerPromptLink` without context: what is written as a link that opens a draft.
-    pub fn prompt_link(&self, cx: &App) -> Option<String> {
-        crate::message_footer::prompt_link(&crate::chips::with_labels(&self.input.read(cx).value()))
+    /// `composerPromptLink`: with the prompt alone, and with the project's repository and the
+    /// model where that repository is known.
+    pub fn prompt_links(&self, cx: &App) -> (Option<String>, Option<String>) {
+        let prompt = crate::chips::with_labels(&self.input.read(cx).value());
+        let link = |context: &[_]| crate::message_footer::prompt_link(&prompt, context);
+        let session = self.session.read(cx);
+        let project = session.current_project(cx);
+        let repository = (session.shell.projects.iter())
+            .find(|shell| Some(&shell.id) == project.as_ref())
+            .and_then(crate::project_groups::link_repository);
+        let with_context = repository.and_then(|repository| {
+            let mut context = vec![("repo", repository)];
+            if let Some(model) = self.effective_model(cx)
+                && let Some(provider) = (session.providers.iter())
+                    .find(|provider| provider.instance_id == model.instance_id)
+            {
+                context.push(("provider", provider.driver.clone()));
+                context.push(("model", model.model));
+            }
+            link(&context)
+        });
+        (link(&[]), with_context)
     }
 
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {

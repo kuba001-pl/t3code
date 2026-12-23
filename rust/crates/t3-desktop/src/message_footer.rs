@@ -94,14 +94,16 @@ fn sent_at(iso: &str, theme: &Theme) -> gpui_kit::Div {
 }
 
 /// `promptLinkFor`: a link that opens a new thread with this prompt.
-pub fn prompt_link(prompt: &str) -> Option<String> {
+pub fn prompt_link(prompt: &str, context: &[(&str, String)]) -> Option<String> {
     let prompt = prompt.trim();
     if prompt.is_empty() || prompt.encode_utf16().count() > LINK_MAX_CHARS {
         return None;
     }
-    url::Url::parse_with_params("https://app.t3.codes/new", [("prompt", prompt)])
-        .ok()
-        .map(String::from)
+    let mut link = url::Url::parse("https://app.t3.codes/new").ok()?;
+    link.query_pairs_mut()
+        .append_pair("prompt", prompt)
+        .extend_pairs(context);
+    Some(link.into())
 }
 
 /// `rewind` goes back to before the message, where the thread can.
@@ -115,7 +117,7 @@ pub fn user(
 ) -> gpui_kit::Div {
     let id = |name: &str| ElementId::Name(format!("{name}:{}", item.base.id).into());
     let text = crate::chips::with_labels(text);
-    let link = prompt_link(&text);
+    let link = prompt_link(&text, &[]);
     div()
         .flex()
         .h(px(24.))

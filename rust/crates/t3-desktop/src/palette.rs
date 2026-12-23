@@ -103,7 +103,7 @@ enum Act {
     /// A theme, by its place in `Palette::themes`.
     Theme(usize),
     ToggleThemeEditor,
-    CopyPromptLink,
+    CopyPromptLink(String),
     /// Opens settings on a page path.
     Settings(&'static str),
     Page(Page),
@@ -275,7 +275,8 @@ pub struct Palette {
     /// What Copy thread copies, as the workspace was when the palette opened.
     copy: Option<CopyTarget>,
     /// The composer's text as a link, when the palette opened.
-    prompt_link: Option<String>,
+    /// The composer's prompt as a link: alone, and with its repository and model.
+    prompt_links: (Option<String>, Option<String>),
     themes: Vec<ThemeCard>,
     /// The theme of the appearance shown.
     theme_in_use: Option<String>,
@@ -308,7 +309,7 @@ impl Palette {
     pub fn new(
         session: Entity<Session>,
         copy: Option<CopyTarget>,
-        prompt_link: Option<String>,
+        prompt_links: (Option<String>, Option<String>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -346,7 +347,7 @@ impl Palette {
             .collect();
         Self {
             copy,
-            prompt_link,
+            prompt_links,
             themes: crate::settings::theme_cards(cx),
             theme_in_use: crate::theme_half(shown, cx),
             session,
@@ -1286,14 +1287,24 @@ impl Palette {
                 Act::Triage,
             ));
         }
-        if self.prompt_link.is_some() {
+        if let Some(link) = &self.prompt_links.0 {
             items.push(plain_item(
                 "action:copy-prompt-link",
                 "link",
                 "Copy prompt link",
                 &["copy", "share", "prompt", "link"],
                 None,
-                Act::CopyPromptLink,
+                Act::CopyPromptLink(link.clone()),
+            ));
+        }
+        if let Some(link) = &self.prompt_links.1 {
+            items.push(plain_item(
+                "action:copy-prompt-link-with-context",
+                "link",
+                "Copy prompt link with repo and model",
+                &["copy", "share", "prompt", "link", "repository", "model"],
+                None,
+                Act::CopyPromptLink(link.clone()),
             ));
         }
         items.extend(self.thread_action_items(session, cx));
@@ -1437,7 +1448,7 @@ impl Palette {
             None,
             Act::Page(Page::PullRequests),
         ));
-        if session.supports("issues") {
+        if (session.machines.iter()).any(|machine| machine.supports("issues")) {
             items.push(plain_item(
                 "action:issues",
                 "circle-dot",
@@ -2107,10 +2118,8 @@ impl Palette {
                 cx.emit(PaletteEvent::ToggleThemeEditor);
                 return;
             }
-            Act::CopyPromptLink => {
-                if let Some(link) = &self.prompt_link {
-                    cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
-                }
+            Act::CopyPromptLink(link) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(link));
                 false
             }
             Act::Appearance(mode) => {

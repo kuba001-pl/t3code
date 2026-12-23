@@ -3110,12 +3110,12 @@ pub(crate) fn link_picker<T: 'static>(
     session: &Entity<Session>,
     server: ServerKey,
     input: &Entity<InputState>,
-    theme: &Theme,
     window: &Window,
     cx: &mut Context<T>,
     on_pick: fn(&mut T, String, &mut Context<T>),
     on_close: fn(&mut T, &mut Context<T>),
 ) -> AnyElement {
+    let theme = &theme(cx).clone();
     let threads = thread_rows(session.read(cx), server, &input.read(cx).value());
     let rows: Vec<AnyElement> = threads
         .iter()
@@ -4579,7 +4579,6 @@ impl Render for IssuesView {
                 &self.session,
                 self.machine(cx).key,
                 &input,
-                &theme,
                 window,
                 cx,
                 IssuesView::link_thread,

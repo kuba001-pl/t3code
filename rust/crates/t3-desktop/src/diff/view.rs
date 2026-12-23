@@ -243,12 +243,21 @@ fn number_width(diff: &FileDiff) -> f32 {
     25.2 + CH * digits
 }
 
-fn expand_tabs(text: &str) -> SharedString {
-    if text.contains('\t') {
-        text.replace('\t', "  ").into()
-    } else {
+/// `text` with its tabs as `TAB`, and where a byte of it went.
+fn expand_tabs(text: &str) -> (SharedString, impl Fn(usize) -> usize + '_) {
+    const TAB: &str = "  ";
+    let tabs = text
+        .match_indices('\t')
+        .map(|(at, _)| at)
+        .collect::<Vec<_>>();
+    let shown = if tabs.is_empty() {
         SharedString::from(text.to_owned())
-    }
+    } else {
+        text.replace('\t', TAB).into()
+    };
+    (shown, move |at| {
+        at + tabs.partition_point(|tab| *tab < at) * (TAB.len() - 1)
+    })
 }
 
 /// A line's syntax runs with its changed words' background (`--diffs-bg-*-emphasis`) laid over.
@@ -259,10 +268,7 @@ pub(crate) fn highlighted(
     emphasis_bg: Hsla,
     palette: &dyn HighlightStyleResolver,
 ) -> StyledText {
-    let shown = expand_tabs(text);
-    if (names.is_empty() && emphasis.is_empty()) || shown.len() != text.len() {
-        return StyledText::new(shown);
-    }
+    let (shown, place) = expand_tabs(text);
     let mut points: Vec<usize> = names
         .iter()
         .flat_map(|(range, _)| [range.start, range.end])
@@ -286,7 +292,7 @@ pub(crate) fn highlighted(
             style.background_color = Some(emphasis_bg);
         }
         if style != gpui_kit::HighlightStyle::default() {
-            runs.push((start..end, style));
+            runs.push((place(start)..place(end), style));
         }
     }
     StyledText::new(shown).with_highlights(runs)

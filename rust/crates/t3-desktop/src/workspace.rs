@@ -1274,8 +1274,8 @@ impl Workspace {
         });
         let copy = self.right_panel.read(cx).copy_target(cx);
         let palette = {
-            let link = self.composer.read(cx).prompt_link(cx);
-            cx.new(|cx| Palette::new(self.session.clone(), copy, link, window, cx))
+            let links = self.composer.read(cx).prompt_links(cx);
+            cx.new(|cx| Palette::new(self.session.clone(), copy, links, window, cx))
         };
         self._palette_events = Some(cx.subscribe_in(
             &palette,
@@ -1322,7 +1322,7 @@ impl Workspace {
         }
         if let Some(palette) = self.palette.clone() {
             palette.update(cx, |palette, cx| {
-                palette.toggle_finder(contents, window, cx)
+                palette.toggle_finder(contents, window, cx);
             });
         }
     }
@@ -2181,7 +2181,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &PinThread, _, cx| {
                 if let Some(palette) = this.palette.clone()
-                    && palette.update(cx, |palette, cx| palette.pin_highlighted(cx))
+                    && palette.update(cx, Palette::pin_highlighted)
                 {
                     return;
                 }

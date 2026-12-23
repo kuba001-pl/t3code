@@ -2708,7 +2708,6 @@ impl Render for PrDetail {
                     &self.session,
                     self.machine(cx).key,
                     &input,
-                    &theme,
                     window,
                     cx,
                     PrDetail::link_thread,

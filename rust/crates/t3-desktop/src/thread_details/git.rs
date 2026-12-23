@@ -549,7 +549,7 @@ impl ThreadDetails {
         let quick = git_logic::quick_action(status, false);
         let success = self.runner.success.as_ref().filter(|s| s.folder == folder);
         let success = success.map(|s| (s.title.clone(), s.detail.clone()));
-        self.action_row(status, &quick, success, folder, menu, theme, cx)
+        self.action_row(status, &quick, success, folder, menu, cx)
     }
 
     /// `quietUntilWork`: a draft, or a thread no turn has run in.
@@ -593,9 +593,9 @@ impl ThreadDetails {
         success: Option<(String, Option<String>)>,
         folder: &str,
         own_menu: Menu,
-        theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = &crate::ui::theme(cx).clone();
         let ink = theme.muted_foreground;
         let host = status.and_then(|status| status.host.as_deref());
         let half = match success {

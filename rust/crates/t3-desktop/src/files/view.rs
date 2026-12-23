@@ -41,6 +41,8 @@ struct CodeColors {
     active_bg: Hsla,
     active_number_bg: Hsla,
     active_number: Hsla,
+    /// `[data-file-link-reveal]`: a line a search opened the file at, and its number.
+    revealed: (Hsla, Hsla),
 }
 
 /// Pierre's line numbers: the caret line's sits on a band that stops 2px short of the text's.
@@ -121,6 +123,7 @@ impl CodeColors {
                 active_bg: rgb(0x1a_23_2e).into(),
                 active_number_bg: rgb(0x1a_23_2e).into(),
                 active_number: rgb(0x53_af_ff).into(),
+                revealed: (rgb(0x1f_30_43).into(), rgb(0x25_44_65).into()),
             }
         } else {
             Self {
@@ -129,6 +132,7 @@ impl CodeColors {
                 active_bg: rgb(0xe6_f0_ff).into(),
                 active_number_bg: rgb(0xe6_f0_ff).into(),
                 active_number: rgb(0x20_64_9e).into(),
+                revealed: (rgb(0xe1_ed_ff).into(), rgb(0xd5_e6_ff).into()),
             }
         }
     }
@@ -251,6 +255,11 @@ pub(crate) fn source_preview(
                 let content =
                     crate::diff::view::highlighted(line, names, &[], colors.bg, palette.as_ref());
                 let is_active = active.contains(&(index + 1));
+                let (row_bg, number_bg) = if active[1] == index + 1 {
+                    colors.revealed
+                } else {
+                    (colors.active_bg, colors.active_number_bg)
+                };
                 let (on_line, on_scroll_x) = (on_line.clone(), on_scroll_x.clone());
                 div()
                     .id(("code-line", index))
@@ -291,7 +300,7 @@ pub(crate) fn source_preview(
                                     .mr(px(2.))
                                     .pr(px(CH - 2.))
                                     .text_right()
-                                    .when(is_active, |n| n.bg(colors.active_number_bg))
+                                    .when(is_active, |n| n.bg(number_bg))
                                     .text_color(if is_active {
                                         colors.active_number
                                     } else {
@@ -304,7 +313,7 @@ pub(crate) fn source_preview(
                                     .flex_1()
                                     .min_w_0()
                                     .pl(px(CH))
-                                    .when(is_active, |cell| cell.bg(colors.active_bg))
+                                    .when(is_active, |cell| cell.bg(row_bg))
                                     .when(scroll_x.is_some(), |cell| {
                                         cell.overflow_hidden().whitespace_nowrap()
                                     })

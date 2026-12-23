@@ -273,7 +273,11 @@ impl Machine {
         match event {
             ServerConfigEvent::Snapshot { config }
             | ServerConfigEvent::CompactSnapshot { config } => {
-                self.server_config = serde_json::to_value(&config).unwrap_or_default();
+                let mut next = serde_json::to_value(&config).unwrap_or_default();
+                for stream_only in ["usageLimitSources", "hostPressure"] {
+                    next[stream_only] = self.server_config[stream_only].take();
+                }
+                self.server_config = next;
                 if let Some(settings) = config.settings {
                     self.apply_settings(settings);
                 }
@@ -299,6 +303,9 @@ impl Machine {
                 self.apply_settings(payload["settings"].clone());
             }
             ServerConfigEvent::ProviderStatuses { payload } => self.providers = payload.providers,
+            ServerConfigEvent::UsageLimitSourcesUpdated { mut payload } => {
+                self.server_config["usageLimitSources"] = payload["sources"].take();
+            }
             ServerConfigEvent::HostPressureUpdated { payload } => {
                 self.server_config["hostPressure"] = payload;
                 return false;
