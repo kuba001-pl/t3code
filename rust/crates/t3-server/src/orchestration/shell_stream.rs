@@ -288,7 +288,12 @@ fn resume_roots(projects: &Value, resolved: Vec<String>, known: Option<&str>) ->
 }
 
 /// A shell snapshot that only says which repositories the projects at `roots` are.
-fn identity_snapshot(sequence: i64, projects: &Value, mut roots: Vec<String>) -> Value {
+fn identity_snapshot(
+    sequence: i64,
+    projects: &Value,
+    older_settled: Option<&Value>,
+    mut roots: Vec<String>,
+) -> Value {
     let mut seen = HashSet::new();
     roots.retain(|root| seen.insert(root.clone()));
     let projects: Vec<&Value> = projects
@@ -297,17 +302,17 @@ fn identity_snapshot(sequence: i64, projects: &Value, mut roots: Vec<String>) ->
         .flatten()
         .filter(|project| str_field(project, "workspaceRoot").is_some_and(|r| seen.contains(r)))
         .collect();
-    json!({
-        "kind": "snapshot",
-        "snapshot": {
-            "schemaVersion": PROJECTION_SCHEMA_VERSION,
-            "snapshotSequence": sequence,
-            "projects": projects,
-            "threads": [],
-            "archivedThreads": [],
-        },
-        "resolvedRepositoryIdentityRoots": roots,
-    })
+    let mut snapshot = json!({
+        "schemaVersion": PROJECTION_SCHEMA_VERSION,
+        "snapshotSequence": sequence,
+        "threads": [],
+        "archivedThreads": [],
+        "projects": projects,
+    });
+    if let Some(older) = older_settled {
+        snapshot["olderSettled"] = older.clone();
+    }
+    json!({"kind": "snapshot", "snapshot": snapshot, "resolvedRepositoryIdentityRoots": roots})
 }
 
 /// `shellStreamItemsFromInitialSnapshot`: for roots that name no repository, a marked snapshot
@@ -323,7 +328,9 @@ fn cleared_identities(snapshot: &Value, mut resolved: Vec<String>) -> Option<Val
         at_root.peek().is_none() || at_root.any(|p| p["repositoryIdentity"].is_null())
     });
     let sequence = snapshot["snapshotSequence"].as_i64().unwrap_or_default();
-    (!resolved.is_empty()).then(|| identity_snapshot(sequence, &snapshot["projects"], resolved))
+    let older = snapshot.get("olderSettled");
+    (!resolved.is_empty())
+        .then(|| identity_snapshot(sequence, &snapshot["projects"], older, resolved))
 }
 
 fn same_but_for_updated_at(left: &Value, right: &Value) -> bool {
@@ -502,7 +509,7 @@ pub async fn open(engine: Arc<Engine>, options: Options) -> rusqlite::Result<Ope
             let resolved = enrichment::enrich(&mut projects);
             let roots = resume_roots(&projects, resolved, options.known_identities.as_deref());
             if !roots.is_empty() {
-                let item = identity_snapshot(through, &projects, roots);
+                let item = identity_snapshot(through, &projects, None, roots);
                 items.extend(stream.sender.snapshot(item));
             }
             if let Some(touches) = replayed {
@@ -686,7 +693,7 @@ impl Stream {
                 project["repositoryIdentity"] = identity.clone();
             }
         }
-        let item = identity_snapshot(sequence, &Value::Array(projects), roots);
+        let item = identity_snapshot(sequence, &Value::Array(projects), None, roots);
         Some(self.sender.snapshot(item).into_iter().collect())
     }
 }

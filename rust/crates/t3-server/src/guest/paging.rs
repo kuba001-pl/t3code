@@ -1651,7 +1651,6 @@ fn work_page(timeline: Timeline, cursor: &Cursor, through: &str) -> Option<Value
     );
     let mut out = page_fields(timeline, &page, bounded.items.clone(), &bounded, false);
     if cursor.turn.is_some() {
-        out.insert("deferredTurn".into(), json!(true));
         let ids: HashSet<String> = bounded
             .items
             .iter()
@@ -1673,6 +1672,7 @@ fn work_page(timeline: Timeline, cursor: &Cursor, through: &str) -> Option<Value
         if !messages.is_empty() {
             out.insert("messages".into(), Value::Array(messages));
         }
+        out.insert("deferredTurn".into(), json!(true));
     }
     Some(Value::Object(out))
 }

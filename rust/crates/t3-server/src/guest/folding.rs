@@ -721,7 +721,7 @@ pub fn deferred_work(
 /// An item standing for the work folded behind it.
 pub fn with_deferred_work(item: &mut Value, work: Value) {
     if let Some(item) = item.as_object_mut() {
-        item.insert("deferredWork".into(), work);
+        item.shift_insert(0, "deferredWork".into(), work);
     }
 }
 
