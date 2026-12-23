@@ -994,7 +994,7 @@ fn resolve_symlink_target(path: &Path) -> PathBuf {
 
 /// Temp file in the target directory, fsync, then rename; keeps the replaced file's mode
 /// (new files are owner-only) and writes through symlinks.
-fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
     let target = resolve_symlink_target(path);
     let directory = target

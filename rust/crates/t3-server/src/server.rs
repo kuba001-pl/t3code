@@ -6,13 +6,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::auth::{self, Auth};
-use crate::config::{DEFAULT_PORT, ServerConfig, is_loopback_host};
+use crate::config::{DEFAULT_PORT, ServerConfig};
 use crate::host::managed_policy;
 use crate::orchestration::runtime::Orchestrator;
 use crate::ownership::{Ownership, OwnershipError};
 use crate::persistence::Db;
 use crate::secrets::SecretStore;
-use crate::{AppState, environment, http, server_config};
+use crate::{AppState, SharedState, environment, http, server_config};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
@@ -53,6 +53,64 @@ async fn bind(config: &ServerConfig) -> Result<tokio::net::TcpListener, ServeErr
     }
 }
 
+/// The state a server works on, with nothing of it running yet.
+fn assemble(
+    config: ServerConfig,
+    port: u16,
+    db: Arc<Db>,
+    auth: Auth,
+    environment_id: String,
+    mcp_oauth: crate::mcp_oauth::McpOAuth,
+    orchestrator: Arc<Orchestrator>,
+) -> SharedState {
+    let settings = server_config::read_settings(&config.settings_path());
+    let machine_descriptor =
+        environment::descriptor(&environment_id, &environment::machine_label(&config.cwd));
+    let named = environment::named(&machine_descriptor, &settings);
+    Arc::new(AppState {
+        port,
+        db,
+        auth,
+        environment_id,
+        machine_descriptor,
+        devices: crate::device::DeviceService::new(
+            config.state_dir.clone(),
+            crate::host::settings::SettingsStore::new(config.settings_path(), config.secrets_dir()),
+        ),
+        orchestrator,
+        host: crate::host::HostState::new(&config, &named),
+        mcp: Default::default(),
+        mcp_oauth,
+        workflows: Default::default(),
+        finder: Default::default(),
+        settle_scripts: Default::default(),
+        traces: crate::observability::Traces::start(&config.observability),
+        config,
+    })
+}
+
+/// The state of a home nobody serves, for a command that changes it under the ownership lock.
+pub fn offline_state(
+    config: ServerConfig,
+    db: Arc<Db>,
+    auth: Auth,
+) -> std::io::Result<SharedState> {
+    let mcp_oauth = crate::mcp_oauth::McpOAuth::load(&SecretStore::new(config.secrets_dir()))?;
+    let environment_id = environment::load_or_create_environment_id(&config.state_dir)?;
+    let orchestrator = Orchestrator::new(db.clone(), config.clone());
+    let state = assemble(
+        config,
+        0,
+        db,
+        auth,
+        environment_id,
+        mcp_oauth,
+        orchestrator.clone(),
+    );
+    orchestrator.attach(&state);
+    Ok(state)
+}
+
 pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     // A policy this server cannot fully enforce stops it rather than leave it looking managed.
     let policy =
@@ -71,19 +129,9 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     };
     managed_policy::check_reachability(auth_policy, config.host.as_deref())
         .map_err(ServeError::PolicyRefused)?;
-    for dir in [
-        config.state_dir.clone(),
-        config.logs_dir(),
-        config.caches_dir(),
-        config.attachments_dir(),
-    ] {
-        std::fs::create_dir_all(&dir).map_err(io(format!("create {}", dir.display())))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&config.state_dir, std::fs::Permissions::from_mode(0o700));
-    }
+    config
+        .prepare_directories()
+        .map_err(io(format!("prepare {}", config.base_dir.display())))?;
     let ownership = Ownership::acquire(&config.state_dir)?;
     let db = Arc::new(Db::open(&config.db_path())?);
     crate::host::settings::SettingsStore::new(config.settings_path(), config.secrets_dir())
@@ -97,9 +145,6 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         .map_err(io("read secrets/mcp-oauth-signing-key.bin"))?;
     let environment_id = environment::load_or_create_environment_id(&config.state_dir)
         .map_err(io("read environment-id"))?;
-    let settings = server_config::read_settings(&config.settings_path());
-    let machine_descriptor =
-        environment::descriptor(&environment_id, &environment::machine_label(&config.cwd));
 
     let listener = bind(&config).await?;
     let port = listener.local_addr().map_err(io("local address"))?.port();
@@ -129,29 +174,16 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     orchestrator.start().await?;
     crate::workspace::projects::probe_scratch_root(&config.base_dir).await;
     crate::terminal::manager::get().set_logs_dir(config.logs_dir().join("terminals"));
-    let state = Arc::new(AppState {
-        config: config.clone(),
+    crate::host::keybindings::sync_defaults_on_startup(&config.keybindings_path());
+    let state = assemble(
+        config.clone(),
         port,
         db,
         auth,
         environment_id,
-        machine_descriptor: machine_descriptor.clone(),
-        devices: crate::device::DeviceService::new(
-            config.state_dir.clone(),
-            crate::host::settings::SettingsStore::new(config.settings_path(), config.secrets_dir()),
-        ),
-        orchestrator: orchestrator.clone(),
-        host: crate::host::HostState::new(
-            &config,
-            &environment::named(&machine_descriptor, &settings),
-        ),
-        mcp: Default::default(),
         mcp_oauth,
-        workflows: Default::default(),
-        finder: Default::default(),
-        settle_scripts: Default::default(),
-        traces: crate::observability::Traces::start(&config.observability),
-    });
+        orchestrator.clone(),
+    );
     orchestrator.attach(&state);
     if let Some(policy) = managed_policy::current() {
         let remote = managed_policy::allows_remote_clients(&policy.document);
@@ -214,45 +246,10 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     // Editor discovery probes helpers; warm its cache before the first config read.
     std::thread::spawn(crate::workspace::editor::available_editors);
 
-    let ttl = if config.is_dev() {
-        auth::DEV_STARTUP_PAIRING_TTL_MS
-    } else {
-        auth::PAIRING_TTL_MS
-    };
-    let inner = state.clone();
-    let link = state
-        .write(move |connection| {
-            inner.auth.create_pairing_link(
-                connection,
-                &auth::administrative_scopes(),
-                "administrative-bootstrap",
-                None,
-                ttl,
-                None,
-            )
-        })
-        .await?;
-    let origin = config.origin(port);
-    let connection_string = config.dev_url.clone().unwrap_or_else(|| origin.clone());
-    let pairing_url = auth::pairing_url(&connection_string, &link.credential);
-    println!("T3 Code server is ready.");
-    println!("Connection string: {connection_string}");
-    println!("Token: {}", link.credential);
-    println!("Pairing URL: {pairing_url}");
-    println!("App link: {}", auth::pairing_app_link(&pairing_url));
-    let host = config.host.as_deref().unwrap_or("127.0.0.1");
-    if !connection_string.starts_with("https:") && !is_loopback_host(host) {
-        println!();
-        println!("This connection is plain HTTP: anyone on the network path can read the");
-        println!("pairing token and the session. Use it only on a network you trust, or put");
-        println!("the server behind HTTPS (for example Tailscale Serve).");
+    if config.auto_bootstrap_project {
+        crate::startup::open_working_directory(&state).await;
     }
-    ownership.publish(
-        config.host.as_deref(),
-        port,
-        &origin,
-        config.dev_url.as_deref(),
-    );
+    ownership.publish(&config, port);
 
     let app = http::router(state).into_make_service_with_connect_info::<SocketAddr>();
     let stop = Arc::new(tokio::sync::Notify::new());
@@ -261,6 +258,19 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
         let _ = stream.set_nodelay(true);
     });
+    let tailscale = match config.tailscale_serve_port {
+        Some(serve_port) => {
+            let host = match config.host.as_deref() {
+                Some(host) if !crate::config::is_wildcard_host(host) => {
+                    crate::config::format_host_for_url(host)
+                }
+                _ => "127.0.0.1".to_owned(),
+            };
+            crate::tailscale::Published::start(host, port, serve_port).await
+        }
+        None => None,
+    };
+    crate::startup::announce(&serving, tailscale.is_some()).await?;
     let mut server = tokio::spawn(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move { stopped.notified().await })
@@ -275,6 +285,9 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
             // Open subscriptions never end on their own; give requests a moment, then exit.
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
         }
+    }
+    if let Some(tailscale) = tailscale {
+        tailscale.stop().await;
     }
     crate::host::connect_tunnel::stop().await;
     // Before the orchestrator, which the engine's steps still call into.

@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::auth::{
     self, ConsumeFailure, CredentialFailure, Session, SessionMethod, client_metadata, trace_id,
 };
+use crate::host::access;
 use crate::orchestration::shell_wire::{self, Compact};
 use crate::orchestration::{shell_stream, shell_trim};
 use crate::{SharedState, time};
@@ -659,6 +660,7 @@ async fn oauth_token(
                     runtime_mode_ceiling: None,
                     peer_link: false,
                     proof_key: key,
+                    ttl_ms: None,
                 },
             )?;
             Ok(Ok((issued, grant.scopes)))
@@ -908,14 +910,7 @@ async fn revoke_pairing_link(
     let inner = state.clone();
     let result = state
         .write(move |connection| {
-            let revoked = connection.execute(
-                "UPDATE auth_pairing_links
-                 SET revoked_at = ?1, connect_denied = requires_connect_approval
-                 WHERE id = ?2 AND revoked_at IS NULL AND consumed_at IS NULL
-                   AND NOT (requires_connect_approval = 1
-                     AND proof_key_thumbprint IN (SELECT proof_key_thumbprint FROM auth_connect_devices))",
-                rusqlite::params![time::now_iso(), id],
-            )? > 0;
+            let revoked = access::revoke_pairing_link(connection, &id)?;
             if revoked {
                 inner.auth.notify_access_changed();
             }
@@ -957,17 +952,7 @@ async fn approve_connect_device(
     let inner = state.clone();
     let result = state
         .write(move |connection| {
-            let approved = connection.execute(
-                "INSERT INTO auth_connect_devices (proof_key_thumbprint, client_json, approved_at)
-                 SELECT proof_key_thumbprint, requested_client_json, ?1
-                 FROM auth_pairing_links
-                 WHERE id = ?2 AND requires_connect_approval = 1
-                   AND proof_key_thumbprint IS NOT NULL AND revoked_at IS NULL
-                   AND consumed_at IS NULL AND expires_at > ?1
-                 ON CONFLICT (proof_key_thumbprint) DO UPDATE
-                   SET client_json = COALESCE(excluded.client_json, auth_connect_devices.client_json)",
-                rusqlite::params![time::now_iso(), id],
-            )? > 0;
+            let approved = access::approve_connect_device(connection, &id)?;
             if approved {
                 inner.auth.notify_access_changed();
             }
@@ -1000,96 +985,17 @@ async fn revoke_connect_device(
     let inner = state.clone();
     let result = state
         .write(move |connection| {
-            let now = time::now_iso();
-            let links = revoke_unspent_links(connection, Some(&key), None, false, &now)?;
-            let removed = connection.execute(
-                "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint = ?1",
-                [&key],
-            )? > 0;
-            let sessions = connection.execute(
-                "UPDATE auth_sessions SET revoked_at = ?1
-                 WHERE proof_key_thumbprint = ?2 AND revoked_at IS NULL",
-                rusqlite::params![now, key],
-            )?;
-            if links > 0 || removed || sessions > 0 {
+            let (revoked, changed) = access::revoke_connect_device(connection, &key)?;
+            if changed {
                 inner.auth.notify_access_changed();
             }
-            Ok(removed || sessions > 0)
+            Ok(revoked)
         })
         .await;
     match result {
         Ok(revoked) => json_response(StatusCode::OK, json!({ "revoked": revoked })),
         Err(error) => internal_error("connect_device_revoke_failed", error),
     }
-}
-
-/// `proofKeyThumbprintOf`: the T3 Connect device key a session was issued to.
-fn proof_key_of(
-    connection: &rusqlite::Connection,
-    session_id: &str,
-) -> rusqlite::Result<Option<String>> {
-    use rusqlite::OptionalExtension as _;
-    connection
-        .query_row(
-            "SELECT proof_key_thumbprint FROM auth_sessions
-             WHERE session_id = ?1 AND proof_key_thumbprint IS NOT NULL",
-            [session_id],
-            |row| row.get(0),
-        )
-        .optional()
-}
-
-/// `PairingGrantStore.revokeUnspentLinks`: only T3 Connect mints bind a proof key, so bound links
-/// are that key's connect credentials.
-fn revoke_unspent_links(
-    connection: &rusqlite::Connection,
-    proof_key: Option<&str>,
-    keep: Option<&str>,
-    include_unbound: bool,
-    now: &str,
-) -> rusqlite::Result<usize> {
-    connection.execute(
-        "UPDATE auth_pairing_links SET revoked_at = ?1
-         WHERE revoked_at IS NULL AND consumed_at IS NULL
-           AND ((proof_key_thumbprint IS NOT NULL
-                 AND (?2 IS NULL OR proof_key_thumbprint = ?2)
-                 AND proof_key_thumbprint IS NOT ?3)
-             OR (proof_key_thumbprint IS NULL AND ?4 = 1))",
-        rusqlite::params![now, proof_key, keep, i64::from(include_unbound)],
-    )
-}
-
-/// `EnvironmentAuth.revokeClientSession`: a T3 Connect device would mint itself a new session right
-/// away, so its device trust goes with it, unless it is the caller's own device.
-fn revoke_client_session(
-    connection: &rusqlite::Connection,
-    current: &str,
-    target: &str,
-) -> rusqlite::Result<bool> {
-    let now = time::now_iso();
-    let revoke_session = |session: &str| -> rusqlite::Result<bool> {
-        Ok(connection.execute(
-            "UPDATE auth_sessions SET revoked_at = ?1 WHERE session_id = ?2 AND revoked_at IS NULL",
-            rusqlite::params![now, session],
-        )? > 0)
-    };
-    let Some(target_key) = proof_key_of(connection, target)? else {
-        return revoke_session(target);
-    };
-    if proof_key_of(connection, current)?.as_deref() == Some(target_key.as_str()) {
-        return revoke_session(target);
-    }
-    revoke_unspent_links(connection, Some(&target_key), None, false, &now)?;
-    let removed = connection.execute(
-        "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint = ?1",
-        [&target_key],
-    )? > 0;
-    let sessions = connection.execute(
-        "UPDATE auth_sessions SET revoked_at = ?1
-         WHERE proof_key_thumbprint = ?2 AND revoked_at IS NULL",
-        rusqlite::params![now, target_key],
-    )?;
-    Ok(removed || sessions > 0)
 }
 
 /// `POST /api/auth/clients/revoke` (`revokeClient`): `{revoked}`; the caller cannot revoke itself.
@@ -1126,7 +1032,7 @@ async fn revoke_client(
     let current = session.session_id.clone();
     let result = state
         .write(move |connection| {
-            let revoked = revoke_client_session(connection, &current, &target)?;
+            let revoked = access::revoke_client_session(connection, Some(&current), &target)?;
             if revoked {
                 inner.auth.notify_access_changed();
             }
@@ -1154,8 +1060,8 @@ async fn revoke_other_clients(State(state): State<SharedState>, headers: HeaderM
     let result = state
         .write(move |connection| {
             let now = time::now_iso();
-            let keep = proof_key_of(connection, &current)?;
-            revoke_unspent_links(connection, None, keep.as_deref(), true, &now)?;
+            let keep = access::proof_key_of(connection, &current)?;
+            access::revoke_unspent_links(connection, None, keep.as_deref(), true, &now)?;
             connection.execute(
                 "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint IS NOT ?1",
                 [&keep],

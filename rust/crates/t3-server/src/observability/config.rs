@@ -58,20 +58,20 @@ impl Env<'_> {
 
     fn integer(&self, name: &str, default: i64) -> Result<i64, ConfigError> {
         self.raw(name).map_or(Ok(default), |value| {
-            value
-                .trim()
-                .parse()
-                .map_err(|_| ConfigError::Variable(name.to_owned(), value))
+            crate::cli::values::integer(&value).map_err(|expected| ConfigError::Variable {
+                name: name.to_owned(),
+                expected: expected.to_owned(),
+            })
         })
     }
 
     fn boolean(&self, name: &str, default: bool) -> Result<bool, ConfigError> {
-        match self.raw(name) {
-            None => Ok(default),
-            Some(value) if TRUE.contains(&value.as_str()) => Ok(true),
-            Some(value) if FALSE.contains(&value.as_str()) => Ok(false),
-            Some(value) => Err(ConfigError::Variable(name.to_owned(), value)),
-        }
+        self.raw(name).map_or(Ok(default), |value| {
+            crate::config::boolean(&value).map_err(|expected| ConfigError::Variable {
+                name: name.to_owned(),
+                expected,
+            })
+        })
     }
 }
 
@@ -338,12 +338,19 @@ impl Observability {
         saved: &Value,
     ) -> Result<Self, ConfigError> {
         let env = Env(read);
-        let bad =
-            |name: &str| ConfigError::Variable(name.to_owned(), env.raw(name).unwrap_or_default());
+        let bad = |name: &str, expected: &str| ConfigError::Variable {
+            name: name.to_owned(),
+            expected: format!("Expected {expected}"),
+        };
         let info_or_above = match env.raw("T3CODE_TRACE_MIN_LEVEL").as_deref() {
             None | Some("Info" | "Warn" | "Error" | "Fatal" | "None") => true,
             Some("All" | "Trace" | "Debug") => false,
-            Some(_) => return Err(bad("T3CODE_TRACE_MIN_LEVEL")),
+            Some(_) => {
+                return Err(bad(
+                    "T3CODE_TRACE_MIN_LEVEL",
+                    r#""All" | "Fatal" | "Error" | "Warn" | "Info" | "Debug" | "Trace" | "None""#,
+                ));
+            }
         };
         let timing = env.boolean("T3CODE_TRACE_TIMING_ENABLED", true)?;
         let max_bytes = env.integer("T3CODE_TRACE_MAX_BYTES", 10 * 1024 * 1024)?;
@@ -352,11 +359,14 @@ impl Observability {
         env.integer("T3CODE_OTLP_EXPORT_INTERVAL_MS", 10_000)?;
         let headers = match env.raw("T3CODE_OTLP_HEADERS") {
             None => Vec::new(),
-            Some(text) => parse_headers(&text).ok_or_else(|| bad("T3CODE_OTLP_HEADERS"))?,
+            Some(text) => {
+                parse_headers(&text).ok_or_else(|| bad("T3CODE_OTLP_HEADERS", "key=value pairs"))?
+            }
         };
         let protocol = match env.raw("T3CODE_OTLP_PROTOCOL") {
             None => Protocol::Json,
-            Some(text) => parse_protocol(&text).ok_or_else(|| bad("T3CODE_OTLP_PROTOCOL"))?,
+            Some(text) => parse_protocol(&text)
+                .ok_or_else(|| bad("T3CODE_OTLP_PROTOCOL", r#""http/json" | "http/protobuf""#))?,
         };
 
         let mut warnings = Vec::new();

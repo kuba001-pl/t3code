@@ -47,6 +47,17 @@ impl Policy {
         self.settings.with_defaults(stored);
     }
 
+    /// `loadedPolicy`: what tells one policy from another, for `t3 policy show`.
+    pub fn loaded(&self) -> Value {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(self.document.to_string().as_bytes());
+        json!({
+            "source": self.path,
+            "organization": self.document["organization"],
+            "fingerprint": super::assets::store::hex(&digest)[..12],
+        })
+    }
+
     pub(super) fn organization(&self) -> &str {
         self.document["organization"].as_str().unwrap_or_default()
     }

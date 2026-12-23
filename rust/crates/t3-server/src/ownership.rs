@@ -116,20 +116,25 @@ impl Ownership {
 
     /// Writes `server-runtime.json` (`serverRuntimeState.ts`), which `t3 pair` and the other
     /// client-type CLI commands read to find this server.
-    pub fn publish(&self, host: Option<&str>, port: u16, origin: &str, dev_url: Option<&str>) {
+    pub fn publish(&self, config: &crate::config::ServerConfig, port: u16) {
         let mut state = serde_json::Map::new();
         state.insert("version".into(), json!(1));
         state.insert("pid".into(), json!(std::process::id()));
-        if let Some(host) = host {
+        if let Some(host) = &config.host {
             state.insert("host".into(), json!(host));
         }
+        if config.private_network_only {
+            state.insert("privateNetworkOnly".into(), json!(true));
+        }
         state.insert("port".into(), json!(port));
-        state.insert("origin".into(), json!(origin));
-        if let Some(dev_url) = dev_url {
+        state.insert("origin".into(), json!(config.origin(port)));
+        if let Some(dev_url) = &config.dev_url {
             state.insert("devUrl".into(), json!(dev_url));
         }
         state.insert("startedAt".into(), json!(crate::time::now_iso()));
         state.insert("serverVersion".into(), json!(crate::server_version()));
+        let policy = crate::host::managed_policy::current().map(|policy| policy.loaded());
+        state.insert("managedPolicy".into(), json!(policy));
         state.insert("ownerId".into(), json!(self.owner_id));
         let text = format!("{}\n", Value::Object(state));
         if let Err(error) = write_atomically(&self.runtime_state_path, text.as_bytes()) {
@@ -155,6 +160,24 @@ impl Drop for Ownership {
             let _ = std::fs::remove_file(&self.runtime_state_path);
         }
     }
+}
+
+/// `isServerOwnershipHeld`: whether a live server holds the lock on this state folder.
+pub fn is_held(state_dir: &Path) -> bool {
+    let path = state_dir.join("server-owner.sqlite");
+    if !path.exists() {
+        return false;
+    }
+    let Ok(lock) = Connection::open(&path) else {
+        return false;
+    };
+    lock.execute_batch("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE; ROLLBACK;")
+        .is_err_and(|error| {
+            matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            )
+        })
 }
 
 pub fn read_runtime_state(path: &Path) -> Option<Value> {
@@ -190,7 +213,7 @@ mod tests {
     fn a_second_owner_is_refused_until_the_first_drops() {
         let dir = std::env::temp_dir().join(format!("t3-owner-{}", uuid::Uuid::new_v4()));
         let first = Ownership::acquire(&dir).unwrap();
-        first.publish(None, 1, "http://127.0.0.1:1", None);
+        first.publish(&crate::config::ServerConfig::for_tests(&dir), 1);
         assert!(dir.join("server-runtime.json").exists());
         // A second connection in this process stands in for another process: SQLite's own
         // in-process lock table refuses it the same way.

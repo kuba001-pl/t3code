@@ -5,7 +5,7 @@ mod history;
 mod model;
 mod native;
 mod service;
-mod trace;
+pub(crate) mod trace;
 
 use std::sync::{Arc, OnceLock};
 

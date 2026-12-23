@@ -23,14 +23,7 @@ pub fn routes() -> Router<SharedState> {
 }
 
 /// `ProjectService.snapshot`: the live projects, oldest first.
-async fn snapshot(State(state): State<SharedState>, headers: HeaderMap) -> Response {
-    let session = match authenticate(&state, &headers).await {
-        Ok(session) => session,
-        Err(failure) => return denied(&headers, failure),
-    };
-    if !session.has_scope("orchestration:read") {
-        return scope_required("orchestration:read");
-    }
+pub(crate) async fn read_snapshot(state: &SharedState) -> rusqlite::Result<Value> {
     let rows = state
         .read(|connection| {
             let mut statement = connection.prepare(
@@ -44,11 +37,7 @@ async fn snapshot(State(state): State<SharedState>, headers: HeaderMap) -> Respo
                 .filter_map(|id| read_project_row(connection, id).transpose())
                 .collect::<Result<Vec<Value>, _>>()
         })
-        .await;
-    let rows = match rows {
-        Ok(rows) => rows,
-        Err(error) => return internal_error("project_snapshot_failed", error),
-    };
+        .await?;
     let projects: Vec<Value> = futures_util::stream::iter(rows)
         .map(|row| {
             let id = row["projectId"].as_str().unwrap_or_default();
@@ -58,10 +47,21 @@ async fn snapshot(State(state): State<SharedState>, headers: HeaderMap) -> Respo
         .buffered(8)
         .collect()
         .await;
-    json_response(
-        StatusCode::OK,
-        json!({"projects": projects, "updatedAt": crate::time::now_iso()}),
-    )
+    Ok(json!({"projects": projects, "updatedAt": crate::time::now_iso()}))
+}
+
+async fn snapshot(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let session = match authenticate(&state, &headers).await {
+        Ok(session) => session,
+        Err(failure) => return denied(&headers, failure),
+    };
+    if !session.has_scope("orchestration:read") {
+        return scope_required("orchestration:read");
+    }
+    match read_snapshot(&state).await {
+        Ok(snapshot) => json_response(StatusCode::OK, snapshot),
+        Err(error) => internal_error("project_snapshot_failed", error),
+    }
 }
 
 async fn mutate(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {

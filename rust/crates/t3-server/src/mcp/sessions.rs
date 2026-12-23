@@ -155,19 +155,9 @@ mod tests {
     #[test]
     fn issues_a_thread_bound_credential_the_server_verifies() {
         let config = ServerConfig {
-            mode: crate::config::Mode::Web,
             port: Some(3794),
             host: Some("0.0.0.0".into()),
-            base_dir: "/tmp/home".into(),
-            state_dir: "/tmp/home/userdata".into(),
-            dev_url: None,
-            dev_allowed_origins: vec![],
-            cwd: "/".into(),
-            observability: crate::observability::Observability::resolve(
-                std::path::Path::new("/logs"),
-                std::path::Path::new("/none"),
-            )
-            .unwrap(),
+            ..ServerConfig::for_tests(std::path::Path::new("/tmp/home"))
         };
         let auth = Auth::new(&config, 3794, "env-1", vec![7; 32]);
         let request = CredentialRequest {

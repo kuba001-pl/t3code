@@ -1343,6 +1343,7 @@ async fn exchange_code(
                             .then_some(pending.access.as_str()),
                         peer_link: pending.peer_link,
                         proof_key: None,
+                        ttl_ms: None,
                     },
                 )
                 .map(Some)
