@@ -445,6 +445,7 @@ impl Ebook {
             anchors,
             styled,
             picture: cover,
+            cover: cover.is_some(),
         })
     }
 

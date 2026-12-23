@@ -154,7 +154,8 @@ impl NotebookView {
             NotebookOutput::Text(plain) => frame.child(text(plain)),
             NotebookOutput::Html(html) => {
                 let id = gpui_kit::ElementId::from(format!("notebook-html-{}-{}", at.0, at.1));
-                let view = inert(TextView::html(id, html.clone())).style(html_style(theme, 1.));
+                let view =
+                    inert(TextView::html(id, html.clone())).style(html_style(theme, 15., false));
                 frame.child(
                     div()
                         .p_4()
@@ -265,25 +266,50 @@ fn inert(view: TextView) -> TextView {
     })
 }
 
-/// The style sheet `DocumentPages` gives a saved HTML output.
-pub fn html_style(theme: &Theme, zoom: f32) -> gpui_kit::base::TextViewStyle {
+/// The margin of a heading, in its own size: a browser's own style sheet.
+const HEADING_MARGINS: [f32; 6] = [0.67, 0.83, 1., 1.33, 1.67, 2.33];
+
+/// The style sheet of `DocumentPages` with text of this size. The text of a document's cells is
+/// in paragraphs of its own, which a saved HTML output's is not.
+pub fn html_style(
+    theme: &Theme,
+    size: f32,
+    cell_paragraphs: bool,
+) -> gpui_kit::base::TextViewStyle {
     let cell = StyleRefinement::default()
         .px(px(12.))
-        .py(px(6.))
-        .text_size(px(15. * zoom))
+        .py(px(if cell_paragraphs { 6. + size } else { 6. }))
+        .text_size(px(size))
         .border_color(theme.border);
+    let marker = StyleRefinement::default()
+        .min_w(px(40.))
+        .pr(px(size * 0.5))
+        .text_color(theme.foreground);
+    let quote = StyleRefinement::default()
+        .border_l_0()
+        .px(px(40.))
+        .text_color(theme.foreground);
     gpui_kit::base::TextViewStyle::default()
         .with_foreground(theme.foreground)
         .with_muted_foreground(theme.muted_foreground)
         .with_selection(crate::theme::selection())
         .with_border(theme.border)
-        .with_paragraph_gap(gpui_kit::rems(zoom * 15. / 16.))
+        .with_paragraph_gap(gpui_kit::rems(size / 16.))
         .with_heading(move |level| {
-            let scale = [2., 1.5, 1.17, 1., 0.83, 0.67][usize::from(level.clamp(1, 6)) - 1];
-            StyleRefinement::default()
-                .text_size(px(15. * zoom * scale))
-                .font_weight(gpui_kit::FontWeight::BOLD)
+            let level = usize::from(level.clamp(1, 6)) - 1;
+            let text = size * [2., 1.5, 1.17, 1., 0.83, 0.67][level];
+            let margin = text * HEADING_MARGINS[level];
+            let heading = StyleRefinement::default()
+                .text_size(px(text))
+                // The block above has left a paragraph's margin already.
+                .pt(px((margin - size).max(0.)))
+                .pb(px(margin.max(size)))
+                .font_weight(gpui_kit::FontWeight::BOLD);
+            heading.line_height(gpui_kit::relative(if level < 3 { 1.25 } else { 1.65 }))
         })
+        .with_page_lists()
+        .with_list_style(marker)
+        .with_blockquote_style(quote)
         .with_table(StyleRefinement::default().w_full().rounded(px(0.)))
         .with_table_head(
             StyleRefinement::default()
@@ -291,6 +317,7 @@ pub fn html_style(theme: &Theme, zoom: f32) -> gpui_kit::base::TextViewStyle {
                 .font_weight(gpui_kit::FontWeight::NORMAL),
         )
         .with_table_cell(cell)
+        .with_table_stripe(theme.background)
         .with_dark(theme.is_dark())
 }
 

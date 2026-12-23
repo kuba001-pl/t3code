@@ -301,7 +301,7 @@ impl Render for DocumentView {
         let (page, zoom, joined) = (self.page, self.zoom, self.joined);
         let pictures = self.pictures.clone();
         let bounds = self.room.get().unwrap_or_default();
-        let style = html_style(&theme, zoom);
+        let style = html_style(&theme, 15. * zoom, !self.joined);
         let shades = theme.clone();
         let body = list(self.list.clone(), move |index, _, _| {
             let last = index + 1 >= pieces.len();
@@ -311,6 +311,8 @@ impl Render for DocumentView {
             } else {
                 (px(20.), px(20.), px(32.))
             };
+            // The margin of the first and the last paragraph.
+            let block = px(15. * zoom);
             let html = pieces.get(index).cloned().unwrap_or_default();
             let apart = index > 0 && (!joined || html.starts_with("<hr>"));
             let pictures = pictures.clone();
@@ -321,6 +323,7 @@ impl Render for DocumentView {
                 .image_source(picture_source(pictures));
             div()
                 .flex()
+                .w_full()
                 .justify_center()
                 .px(side)
                 .when(index == 0, |row| row.pt(margin))
@@ -328,11 +331,12 @@ impl Render for DocumentView {
                 .child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .max_w(px(860. * zoom))
                         .px(inset)
-                        .when(index == 0, |card| card.pt(inset))
+                        .when(index == 0, |card| card.pt(inset + block))
                         .when(apart, |card| card.pt(px(15. * zoom)))
-                        .when(last, |card| card.pb(inset))
+                        .when(last, |card| card.pb(inset + block))
                         .when(pieces.len() <= 1, |card| {
                             card.min_h(bounds.height - margin * 2.)
                         })

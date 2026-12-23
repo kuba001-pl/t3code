@@ -2508,6 +2508,11 @@ impl Paragraph {
         false
     }
 
+    /// Whether the paragraph holds pictures and no text.
+    fn is_pictures(&self) -> bool {
+        self.text_len() == 0 && self.children.iter().any(|node| node.image.is_some())
+    }
+
     pub(crate) fn set_span(&mut self, span: Span) {
         self.span = Some(span);
     }
@@ -4183,7 +4188,16 @@ impl BlockNode {
                     .w_full()
                     .min_w_0()
                     // Items breathe a little apart, less than paragraphs do.
-                    .when(ix > 0, |this| this.pt(body * 0.25))
+                    .when(ix > 0, |this| {
+                        let gap = match (node_cx.style.page_lists(), *spread) {
+                            (false, _) => body * 0.25,
+                            (true, false) => px(0.),
+                            (true, true) => {
+                                node_cx.style.paragraph_gap().to_pixels(window.rem_size())
+                            }
+                        };
+                        this.pt(gap)
+                    })
                     .when(*spread, |this| this.child(div()))
                     .children({
                         let mut items: Vec<Div> = Vec::with_capacity(children.len());
@@ -4649,6 +4663,10 @@ impl BlockNode {
                         this.when_some(bottom_left, |this, radius| this.rounded_bl(radius))
                             .when_some(bottom_right, |this, radius| this.rounded_br(radius))
                     })
+                    .when_some(
+                        style.table_stripe().filter(|_| row_ix % 2 == 1),
+                        |this, color| this.bg(color),
+                    )
                     // Body rows only: the header keeps its own fill.
                     .when_some(
                         style.table_row_hover().filter(|_| row_ix > 0),
@@ -4689,7 +4707,7 @@ impl BlockNode {
                         (true, _) => (options.is_first, options.prev),
                         (false, prev) => (false, prev),
                     };
-                    node.render_block(
+                    let block = node.render_block(
                         NodeRenderOptions {
                             ix,
                             is_first,
@@ -4700,7 +4718,18 @@ impl BlockNode {
                         node_cx,
                         window,
                         cx,
-                    )
+                    );
+                    // Pictures alone on their line follow the text's alignment.
+                    let pictures = matches!(node, BlockNode::Paragraph(line) if line.is_pictures());
+                    match align.filter(|_| pictures) {
+                        Some(TextAlign::Center) => {
+                            div().flex().justify_center().child(block).into_any_element()
+                        }
+                        Some(TextAlign::Right) => {
+                            div().flex().justify_end().child(block).into_any_element()
+                        }
+                        _ => block,
+                    }
                 }))
                 .into_any_element(),
             BlockNode::Paragraph(paragraph) => gapped(

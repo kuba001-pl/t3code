@@ -14,6 +14,7 @@ mod sheets;
 mod sqlite;
 mod worker;
 
+use std::cell::Cell;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -21,10 +22,11 @@ use std::sync::Arc;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Div, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ListOffset, ListState, ParentElement, Render, RenderImage,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
-    WeakEntity, Window, deferred, div, point, px,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ListOffset, ListState, MouseButton,
+    ParentElement, Render, RenderImage, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, deferred, div,
+    point, px,
 };
 use t3_client::Client;
 use t3_preview::protocol::{Failure, Kind, Reply, Request};
@@ -32,7 +34,9 @@ use url::Url;
 
 use crate::attachments::size_label;
 use crate::menu;
-use crate::settings::widgets::{field, focus_ring, menu_item, outline_button, select_trigger};
+use crate::settings::widgets::{
+    field, focus_ring, outline_button, select_item, select_row_fill, select_trigger,
+};
 use crate::theme::{RADIUS, Theme};
 use crate::ui::{icon, theme};
 pub use worker::ARGUMENT;
@@ -774,6 +778,11 @@ fn pager<V: 'static>(
         .child(button("pager-next", "chevron-right", next, can_go_on, 1))
 }
 
+thread_local! {
+    /// Whether the list of the select pressed last was open at the press.
+    static SHOWN: Cell<bool> = const { Cell::new(false) };
+}
+
 /// A `size="xs"` select in a toolbar; `rows` are its options and which is picked, while open.
 fn picker<V: 'static>(
     id: &'static str,
@@ -786,36 +795,62 @@ fn picker<V: 'static>(
 ) -> Div {
     let shown = rows.is_some();
     let trigger = select_trigger(id, None, name, 0., theme)
-        .w_auto()
+        .w_full()
         .min_w(px(144.))
         .h(px(24.))
         .text_xs()
         .line_height(px(16.))
-        .on_click(cx.listener(move |this, _, _, cx| open(this, !shown, cx)));
+        // A press on the trigger closes the open list before its click arrives.
+        .on_mouse_down(MouseButton::Left, move |_, _, _| SHOWN.set(shown))
+        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            let shown = shown || (SHOWN.take() && !event.is_keyboard());
+            open(this, !shown, cx);
+        }));
     let popup = rows.map(|rows| {
+        let at = rows.iter().position(|(_, picked)| *picked);
+        // The picked row lies over the trigger where the rows above it have room.
+        let over = at.map(|at| at as f32 * 28.).filter(|above| *above <= 84.);
+        let (top, side) = over.map_or((28., 0.), |above| (-7. - above, -5.));
         let rows = rows.into_iter().enumerate().map(|(index, (name, picked))| {
-            menu_item((id, index), None, name, picked, true, theme)
-                .on_click(cx.listener(move |this, _, _, cx| pick(this, index, cx)))
+            let row = select_item((id, index), None, name.clone(), picked, false, theme);
+            menu::reachable(
+                select_row_fill(row, false, picked, theme),
+                name,
+                theme.accent,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| pick(this, index, cx)))
         });
         deferred(
-            div().absolute().top(px(28.)).left_0().child(
-                menu::surface(theme)
-                    .id((id, usize::MAX))
-                    .on_mouse_down_out(cx.listener(move |this, _, _, cx| open(this, false, cx)))
-                    .max_h(px(320.))
-                    .overflow_y_scroll()
-                    .children(rows),
-            ),
+            div()
+                .absolute()
+                .top(px(top))
+                .left(px(side))
+                .right(px(side * 5.))
+                .child(
+                    menu::surface(theme)
+                        .id((id, usize::MAX))
+                        .starts_at(at)
+                        .w_full()
+                        .on_mouse_down_out(cx.listener(move |this, _, _, cx| open(this, false, cx)))
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .children(rows),
+                ),
         )
         .with_priority(1)
     });
-    div().relative().min_w_0().child(trigger).children(popup)
+    div()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .child(trigger)
+        .children(popup)
 }
 
 /// A list inside a scrolling page: the wheel moves the page only once the list is at its end.
 fn contained(element: Stateful<Div>, list: &ListState) -> Stateful<Div> {
     let list = list.clone();
-    let before = Rc::new(std::cell::Cell::new(list.logical_scroll_top()));
+    let before = Rc::new(Cell::new(list.logical_scroll_top()));
     element.on_scroll(move |_, _, cx| {
         let same = |a: ListOffset, b: ListOffset| {
             a.item_ix == b.item_ix && a.offset_in_item == b.offset_in_item

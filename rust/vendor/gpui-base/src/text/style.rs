@@ -40,6 +40,9 @@ pub struct TextViewStyle {
     /// The background of a hovered table body row, or no hover highlight
     /// when `None`.
     table_row_hover: Option<Hsla>,
+    /// The background of every second table row.
+    table_stripe: Option<Hsla>,
+    page_lists: bool,
     is_dark: bool,
 }
 
@@ -65,6 +68,8 @@ impl PartialEq for TextViewStyle {
             && self.blockquote_style == other.blockquote_style
             && self.table_background == other.table_background
             && self.table_row_hover == other.table_row_hover
+            && self.table_stripe == other.table_stripe
+            && self.page_lists == other.page_lists
             && self.is_dark == other.is_dark
     }
 }
@@ -113,6 +118,8 @@ impl TextViewStyle {
             blockquote_style: StyleRefinement::default(),
             table_background: None,
             table_row_hover: None,
+            table_stripe: None,
+            page_lists: false,
             is_dark,
         }
     }
@@ -277,6 +284,27 @@ impl TextViewStyle {
     pub fn with_table_row_hover(mut self, color: Hsla) -> Self {
         self.table_row_hover = Some(color);
         self
+    }
+
+    /// Fills every second table row.
+    pub fn with_table_stripe(mut self, color: Hsla) -> Self {
+        self.table_stripe = Some(color);
+        self
+    }
+
+    pub fn table_stripe(&self) -> Option<Hsla> {
+        self.table_stripe
+    }
+
+    /// Sets lists as a browser does by default: items follow each other
+    /// without a gap, or with a paragraph's where they hold paragraphs.
+    pub fn with_page_lists(mut self) -> Self {
+        self.page_lists = true;
+        self
+    }
+
+    pub fn page_lists(&self) -> bool {
+        self.page_lists
     }
 
     /// Sets whether content-specific assets should use their dark variant.

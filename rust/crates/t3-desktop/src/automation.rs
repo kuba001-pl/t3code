@@ -226,9 +226,21 @@ fn run(
             let source: &'static str = Box::leak(rest.to_owned().into_boxed_str());
             let keystroke =
                 gpui_kit::Keystroke::parse(source).map_err(|error| error.to_string())?;
+            let up = gpui_kit::KeyUpEvent {
+                keystroke: keystroke.clone(),
+            };
             window.defer(cx, move |window, cx| {
                 window.dispatch_keystroke(keystroke, cx);
             });
+            let handle = window.window_handle();
+            cx.spawn(async move |_, cx| {
+                let pressed = std::time::Duration::from_millis(40);
+                cx.background_executor().timer(pressed).await;
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.dispatch_event(gpui_kit::PlatformInput::KeyUp(up), cx);
+                });
+            })
+            .detach();
         }
         // `text <characters>`: types into the focused field, one keystroke per character.
         "text" => {

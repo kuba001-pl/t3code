@@ -644,9 +644,12 @@ fn parse_node(
                 }
                 consume_paragraph(&mut children, paragraph);
 
+                let spread = node.children.borrow().iter().any(|child| {
+                    matches!(&child.data, NodeData::Element { name, .. } if name.local == local_name!("p"))
+                });
                 Some(BlockNode::ListItem {
                     children,
-                    spread: false,
+                    spread,
                     checked: None,
                     task_marker: None,
                     span: None,

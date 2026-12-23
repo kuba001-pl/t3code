@@ -9,7 +9,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ListAlignment,
     ListOffset, ListState, ParentElement, Pixels, Render, SharedString, Size,
-    StatefulInteractiveElement, Styled, Task, Window, div, img, list, px,
+    StatefulInteractiveElement, StyleRefinement, Styled, StyledImage as _, Task, Window, div, img,
+    list, px,
 };
 use t3_preview::protocol::{Book, BookPlace, Chapter, Reply, Request};
 
@@ -274,7 +275,7 @@ impl BookView {
         let mut paper = paper;
         paper.foreground = ink;
         let zoom = self.zoom;
-        let style = html_style(&paper, zoom * 16. / 15.);
+        let style = book_style(&paper, 16. * zoom);
         let pictures = self.pictures.clone();
         let (pieces, chapter) = (page.pieces.clone(), self.chapter);
         let view = cx.entity().downgrade();
@@ -297,6 +298,7 @@ impl BookView {
                 })
                 .image_source(picture_source(pictures.clone()));
             div()
+                .w_full()
                 .px(px(8. * zoom))
                 .pt(px(if index == 0 { 16. } else { 16. * zoom }))
                 .when(last, |piece| piece.pb(px(16. * zoom)))
@@ -312,35 +314,44 @@ impl BookView {
             .min_h_0()
             .font_family(self.serif.clone())
             .text_color(ink)
+            // The reading frame keeps a scrollbar's room free on both sides.
+            .mx(px(6.))
             .when(!paper.is_dark(), |page| page.bg(gpui_kit::white()))
             .child(body.flex_1().min_h_0())
             .into_any_element()
     }
 
-    fn picture(&self, index: usize, cx: &Context<Self>) -> AnyElement {
+    fn picture(&self, index: usize, cover: bool, cx: &Context<Self>) -> AnyElement {
         let picture = self.pictures.get(&format!("picture:{index}")).cloned();
         let shown = picture.zip(self.room.get()).map(|(picture, room)| {
             let size = picture.size(0).map(|side| side.0 as f32);
             let scale = (room.width / px(size.width)).min(room.height / px(size.height));
             let scale = scale * self.zoom;
+            let margin = if cover { 8. * scale } else { 0. };
+            let page = div()
+                .flex_none()
+                .w(px(size.width * scale))
+                .h(px(size.height * scale))
+                .p(px(margin))
+                .bg(gpui_kit::white())
+                .child(
+                    img(picture)
+                        .size_full()
+                        .object_fit(gpui_kit::ObjectFit::Contain),
+                );
             div()
                 .flex()
                 .flex_none()
                 .min_w_full()
                 .justify_center()
-                .child(
-                    img(picture)
-                        .flex_none()
-                        .w(px(size.width * scale))
-                        .h(px(size.height * scale)),
-                )
+                .child(page)
         });
         div()
             .relative()
             .flex()
             .flex_1()
             .min_h_0()
-            .bg(gpui_kit::white())
+            .mx(px(6.))
             .child(measured(&self.room, cx))
             .child(
                 div()
@@ -351,6 +362,25 @@ impl BookView {
             )
             .into_any_element()
     }
+}
+
+/// A browser's own style sheet, without the borders documents give their tables.
+fn book_style(paper: &Theme, size: f32) -> gpui_kit::base::TextViewStyle {
+    let none = gpui_kit::transparent_black();
+    let cell = StyleRefinement::default()
+        .p(px(size / 16.))
+        .text_size(px(size))
+        .border_color(none);
+    let table = StyleRefinement::default()
+        .rounded(px(0.))
+        .border_color(none);
+    let link = if paper.is_dark() { 0x9e9eff } else { 0x0000ee };
+    html_style(paper, size, false)
+        .with_link(gpui_kit::rgb(link).into())
+        .with_border(none)
+        .with_table(table)
+        .with_table_cell(cell)
+        .with_table_stripe(none)
 }
 
 impl Render for BookView {
@@ -367,7 +397,7 @@ impl Render for BookView {
             None => loading(&theme).into_any_element(),
             Some(Err(message)) => no_preview(message.clone(), &theme).into_any_element(),
             Some(Ok(page)) => match page.picture {
-                Some(picture) => self.picture(picture, cx),
+                Some(picture) => self.picture(picture, page.cover, cx),
                 None => self.text(page, &theme, cx),
             },
         };

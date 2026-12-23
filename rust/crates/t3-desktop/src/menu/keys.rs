@@ -52,6 +52,8 @@ pub struct Surface {
     id: ElementId,
     close: Option<Close>,
     opens: Opens,
+    /// The row the focus starts on.
+    starts: Option<usize>,
 }
 
 /// What an opened surface does with the focus and which keys it takes.
@@ -80,6 +82,7 @@ impl Surface {
             id: "menu".into(),
             close: None,
             opens: Opens::Menu,
+            starts: None,
         }
     }
 
@@ -121,6 +124,12 @@ impl Surface {
         self
     }
 
+    /// Starts on this row, a select's picked one, instead of above the first.
+    pub fn starts_at(mut self, row: Option<usize>) -> Self {
+        self.starts = row;
+        self
+    }
+
     pub(super) fn popover(mut self) -> Self {
         self.opens = Opens::Popover;
         self
@@ -149,9 +158,9 @@ impl ParentElement for Surface {
 
 impl RenderOnce for Surface {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let opens = self.opens;
+        let (opens, starts) = (self.opens, self.starts);
         let keyboard = window.use_keyed_state(self.id.clone(), cx, |window, cx| {
-            Keyboard::new(&opens, window, cx)
+            Keyboard::new(&opens, starts, window, cx)
         });
         let (focus, scroll) = keyboard.update(cx, |keyboard, _| {
             keyboard.names = self.names;
@@ -173,7 +182,12 @@ impl RenderOnce for Surface {
 }
 
 impl Keyboard {
-    fn new(opens: &Opens, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        opens: &Opens,
+        starts: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         let by_key = window.last_input_was_keyboard();
         if by_key || !matches!(opens, Opens::Submenu) {
@@ -185,7 +199,10 @@ impl Keyboard {
             let (handle, enters) = (first.clone(), by_key && first == focus);
             window.defer(cx, move |window, cx| {
                 window.focus(&handle, cx);
-                if enters {
+                let row = starts.and_then(|row| rows(&handle, window, cx).into_iter().nth(row));
+                if let Some(row) = row {
+                    window.focus(&row, cx);
+                } else if enters {
                     window.focus_next(cx);
                 }
             });

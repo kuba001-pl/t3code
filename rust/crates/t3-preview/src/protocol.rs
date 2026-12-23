@@ -169,6 +169,8 @@ pub struct Chapter {
     pub styled: bool,
     /// The chapter is this picture and nothing else.
     pub picture: Option<usize>,
+    /// That picture is drawn inside a page rather than being the page itself.
+    pub cover: bool,
 }
 
 /// A sheet's cells as they read.
