@@ -573,8 +573,8 @@ fn answer(
         entries.push(json!({
             "entryId": document.entry_id,
             "runId": document.run_id,
-            "count": count,
             "startIndex": before,
+            "count": count,
         }));
         before += count;
     }
@@ -590,11 +590,11 @@ fn answer(
         "snapshotSequence": rendered.sequence,
         "totalMatches": total,
         "activeIndex": active,
-        "navigation": navigation,
         "match": selected.map(|(_, document, occurrence)| json!({
             "entryId": document.entry_id,
             "runId": document.run_id,
             "occurrence": occurrence,
         })),
+        "navigation": navigation,
     })
 }
