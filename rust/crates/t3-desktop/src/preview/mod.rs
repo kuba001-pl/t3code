@@ -3,6 +3,7 @@
 //! broken or hostile file costs its own preview and never the app.
 
 mod archive;
+mod book;
 pub mod diagram;
 mod document;
 mod font;
@@ -23,14 +24,15 @@ use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ListOffset, ListState, ParentElement, Render, RenderImage,
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
-    WeakEntity, Window, div, point, px,
+    WeakEntity, Window, deferred, div, point, px,
 };
 use t3_client::Client;
 use t3_preview::protocol::{Failure, Kind, Reply, Request};
 use url::Url;
 
 use crate::attachments::size_label;
-use crate::settings::widgets::{field, focus_ring, outline_button};
+use crate::menu;
+use crate::settings::widgets::{field, focus_ring, menu_item, outline_button, select_trigger};
 use crate::theme::{RADIUS, Theme};
 use crate::ui::{icon, theme};
 pub use worker::ARGUMENT;
@@ -67,9 +69,10 @@ pub fn kind_of(name: &str, mime: Option<&str>) -> Option<Kind> {
         "zip" | "jar" | "tar" | "gz" | "tgz" => Some(Kind::Archive),
         "sqlite" | "sqlite3" | "db" => Some(Kind::Sqlite),
         "odt" | "ods" | "odp" | "rtf" => Some(Kind::Document),
+        "epub" => Some(Kind::Epub),
         _ => None,
     };
-    if generic || matches!(named, Some(Kind::Notebook | Kind::Document)) {
+    if generic || matches!(named, Some(Kind::Notebook | Kind::Document | Kind::Epub)) {
         return named;
     }
     match mime.as_str() {
@@ -84,6 +87,7 @@ pub fn kind_of(name: &str, mime: Option<&str>) -> Option<Kind> {
         | "application/gzip"
         | "application/x-gzip"
         | "application/x-compressed-tar" => Some(Kind::Archive),
+        "application/epub+zip" => Some(Kind::Epub),
         "application/x-ipynb+json" => Some(Kind::Notebook),
         mime if mime.starts_with("font/") => Some(Kind::Font),
         mime if mime.starts_with("image/") => Some(Kind::Image),
@@ -118,7 +122,6 @@ pub fn unsupported(name: &str) -> bool {
             | "docx"
             | "xlsx"
             | "pptx"
-            | "epub"
             | "dmg"
     )
 }
@@ -200,6 +203,7 @@ enum Body {
     Font(Entity<font::FontView>),
     Document(Entity<document::DocumentView>),
     Sheets(Entity<sheets::SheetsView>),
+    Book(Entity<book::BookView>),
 }
 
 enum State {
@@ -368,6 +372,9 @@ impl DocumentPreview {
                 self.worker = None;
                 Body::Sheets(cx.new(|cx| sheets::SheetsView::new(sheets, size, cx)))
             }
+            Ok((Reply::Book(book), _)) => {
+                Body::Book(cx.new(|cx| book::BookView::new(book, size, worker, cx)))
+            }
             Ok((Reply::Ready, _)) if self.source.kind == Kind::Font => {
                 Body::Font(cx.new(|cx| font::FontView::new(worker, cx)))
             }
@@ -485,7 +492,10 @@ impl DocumentPreview {
             let detail = format!("{message} Save it to open in another app.");
             return no_preview(detail, theme).into_any_element();
         }
-        let is_document = matches!(self.source.kind, Kind::Document | Kind::Notebook);
+        let is_document = matches!(
+            self.source.kind,
+            Kind::Document | Kind::Notebook | Kind::Epub
+        );
         if is_document && too_large.is_none() {
             let detail = format!("{message} Save it or open it in another app.");
             return no_preview(detail, theme).into_any_element();
@@ -533,6 +543,7 @@ impl Render for DocumentPreview {
                 Body::Font(view) => view.clone().into_any_element(),
                 Body::Document(view) => view.clone().into_any_element(),
                 Body::Sheets(view) => view.clone().into_any_element(),
+                Body::Book(view) => view.clone().into_any_element(),
             },
         };
         div()
@@ -556,7 +567,7 @@ fn stopped_text(stopped: Stopped, kind: Kind) -> String {
         (Stopped::TooSlow, Kind::Image) => "This image took too long to decode.",
         (Stopped::TooSlow, Kind::Pdf) => "This PDF took too long to load. Try again.",
         (Stopped::TooSlow, Kind::Font) => "The font took too long to load.",
-        (Stopped::TooSlow, Kind::Document | Kind::Notebook) => {
+        (Stopped::TooSlow, Kind::Document | Kind::Notebook | Kind::Epub) => {
             "This document took too long to preview. Open it in another app."
         }
         (Stopped::TooSlow, _) => "This file took too long to preview. Close it and try again.",
@@ -761,6 +772,44 @@ fn pager<V: 'static>(
         .child(button("pager-back", "chevron-left", back, can_go_back, -1))
         .child(middle)
         .child(button("pager-next", "chevron-right", next, can_go_on, 1))
+}
+
+/// A `size="xs"` select in a toolbar; `rows` are its options and which is picked, while open.
+fn picker<V: 'static>(
+    id: &'static str,
+    name: String,
+    rows: Option<Vec<(String, bool)>>,
+    theme: &Theme,
+    cx: &Context<V>,
+    open: fn(&mut V, bool, &mut Context<V>),
+    pick: fn(&mut V, usize, &mut Context<V>),
+) -> Div {
+    let shown = rows.is_some();
+    let trigger = select_trigger(id, None, name, 0., theme)
+        .w_auto()
+        .min_w(px(144.))
+        .h(px(24.))
+        .text_xs()
+        .line_height(px(16.))
+        .on_click(cx.listener(move |this, _, _, cx| open(this, !shown, cx)));
+    let popup = rows.map(|rows| {
+        let rows = rows.into_iter().enumerate().map(|(index, (name, picked))| {
+            menu_item((id, index), None, name, picked, true, theme)
+                .on_click(cx.listener(move |this, _, _, cx| pick(this, index, cx)))
+        });
+        deferred(
+            div().absolute().top(px(28.)).left_0().child(
+                menu::surface(theme)
+                    .id((id, usize::MAX))
+                    .on_mouse_down_out(cx.listener(move |this, _, _, cx| open(this, false, cx)))
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .children(rows),
+            ),
+        )
+        .with_priority(1)
+    });
+    div().relative().min_w_0().child(trigger).children(popup)
 }
 
 /// A list inside a scrolling page: the wheel moves the page only once the list is at its end.

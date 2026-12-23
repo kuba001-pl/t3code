@@ -17,6 +17,7 @@ pub enum Kind {
     Sqlite,
     /// OpenDocument files and rich text.
     Document,
+    Epub,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,8 +66,12 @@ pub enum Request {
         table: String,
         page: u64,
     },
-    /// A document's picture.
+    /// A document's or a book's picture.
     Image {
+        index: usize,
+    },
+    /// A book's chapter.
+    Chapter {
         index: usize,
     },
 }
@@ -122,6 +127,8 @@ pub enum Reply {
     Sheets {
         sheets: Vec<Sheet>,
     },
+    Book(Book),
+    Chapter(Chapter),
     Ready,
 }
 
@@ -131,6 +138,37 @@ pub enum Reply {
 pub struct DocumentPage {
     pub title: Option<String>,
     pub pieces: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Book {
+    /// The chapter a reader begins with.
+    pub first: usize,
+    /// Its pages turn from right to left.
+    pub rtl: bool,
+    /// Each chapter's title in the contents, and whether it is part of the reading order.
+    pub chapters: Vec<(Option<String>, bool)>,
+    pub contents: Vec<BookPlace>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookPlace {
+    pub index: usize,
+    pub anchor: Option<String>,
+    pub title: String,
+}
+
+/// A chapter as simple HTML, like a `DocumentPage`. Links to `chapter:2#name` stay in the book.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chapter {
+    pub title: Option<String>,
+    pub pieces: Vec<String>,
+    /// The piece each name in the chapter is in.
+    pub anchors: Vec<(String, usize)>,
+    /// The book sets this chapter with style sheets of its own.
+    pub styled: bool,
+    /// The chapter is this picture and nothing else.
+    pub picture: Option<usize>,
 }
 
 /// A sheet's cells as they read.
@@ -290,6 +328,10 @@ failures! {
     RtfBinaryData = "Invalid rich text binary data.",
     RtfCodePage = "This rich text code page is not supported.",
     OfficeInvalid = "This file is damaged or is not a valid Office document.",
+    EpubNoPackage = "This EPUB has no readable package.",
+    EpubChapterCount = "This EPUB has no chapters or too many chapters to preview.",
+    EpubNoChapters = "This EPUB has no readable chapters or image pages.",
+    EpubDrm = "This ebook requires a reader that supports its DRM.",
     DatabaseTooManyTables = "Database previews are limited to 100 tables.",
 }
 

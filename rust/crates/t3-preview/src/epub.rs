@@ -6,7 +6,7 @@ mod tree;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::archive::Archive;
+use crate::archive::{Archive, MAX_BOOK_ENTRIES};
 use crate::document::{escape, is_picture};
 use crate::protocol::{Book, BookPlace, Chapter, Failure, Reply, Request};
 use crate::{Answer, Document, Opened, image, xml};
@@ -24,13 +24,42 @@ const PIECE: usize = 6 * 1024;
 
 /// Elements whose content stands on its own lines without a look of its own.
 const WRAPPERS: [&str; 20] = [
-    "html", "body", "div", "section", "article", "aside", "main", "header", "footer", "nav",
-    "address", "figure", "figcaption", "hgroup", "details", "summary", "fieldset", "form",
-    "center", "epub:switch",
+    "html",
+    "body",
+    "div",
+    "section",
+    "article",
+    "aside",
+    "main",
+    "header",
+    "footer",
+    "nav",
+    "address",
+    "figure",
+    "figcaption",
+    "hgroup",
+    "details",
+    "summary",
+    "fieldset",
+    "form",
+    "center",
+    "epub:switch",
 ];
 const OMITTED: [&str; 14] = [
-    "head", "script", "style", "iframe", "embed", "template", "noscript", "audio", "video",
-    "canvas", "select", "textarea", "math:annotation", "math:annotation-xml",
+    "head",
+    "script",
+    "style",
+    "iframe",
+    "embed",
+    "template",
+    "noscript",
+    "audio",
+    "video",
+    "canvas",
+    "select",
+    "textarea",
+    "math:annotation",
+    "math:annotation-xml",
 ];
 
 struct Source {
@@ -46,7 +75,6 @@ enum Picture {
 
 pub struct Ebook {
     archive: Archive,
-    rootfile: String,
     chapters: Vec<Source>,
     index: HashMap<String, usize>,
     pictures: Vec<Picture>,
@@ -54,10 +82,18 @@ pub struct Ebook {
 }
 
 pub fn open(bytes: Vec<u8>, fonts: &'static [&'static [u8]]) -> Opened {
-    let archive = Archive::package(bytes)?;
+    let archive = Archive::package(bytes, MAX_BOOK_ENTRIES)?;
     if archive.is_locked() {
         let reply = Reply::Password { incorrect: false };
-        return Ok((Box::new(Locked { archive, fonts }), reply, Vec::new()));
+        return Ok((
+            Box::new(Locked {
+                archive: Some(archive),
+                book: None,
+                fonts,
+            }),
+            reply,
+            Vec::new(),
+        ));
     }
     let (book, reply) = Ebook::read(archive, fonts)?;
     Ok((Box::new(book), reply, Vec::new()))
@@ -65,8 +101,26 @@ pub fn open(bytes: Vec<u8>, fonts: &'static [&'static [u8]]) -> Opened {
 
 /// A book that waits for its password.
 struct Locked {
-    archive: Archive,
+    archive: Option<Archive>,
+    book: Option<Ebook>,
     fonts: &'static [&'static [u8]],
+}
+
+impl Document for Locked {
+    fn answer(&mut self, request: Request) -> Answer {
+        let Request::Unlock { password } = request else {
+            let book = self.book.as_mut().ok_or(Failure::PreviewFailed)?;
+            return book.answer(request);
+        };
+        let archive = self.archive.as_mut().ok_or(Failure::PreviewFailed)?;
+        if !archive.unlock(password)? {
+            return Ok((Reply::Password { incorrect: true }, Vec::new()));
+        }
+        let archive = self.archive.take().ok_or(Failure::PreviewFailed)?;
+        let (book, reply) = Ebook::read(archive, self.fonts)?;
+        self.book = Some(book);
+        Ok((reply, Vec::new()))
+    }
 }
 
 fn is_raster(mime: &str) -> bool {
@@ -77,7 +131,10 @@ fn is_raster(mime: &str) -> bool {
 }
 
 fn is_page(mime: &str) -> bool {
-    matches!(mime, "application/xhtml+xml" | "text/html" | "image/svg+xml") || is_raster(mime)
+    matches!(
+        mime,
+        "application/xhtml+xml" | "text/html" | "image/svg+xml"
+    ) || is_raster(mime)
 }
 
 /// `archivePath`: the path a link in `base` leads to.
@@ -129,8 +186,7 @@ fn short_title(text: &str) -> Option<String> {
 fn local_path(archive: &Archive, base: &str, href: &str) -> Option<String> {
     let href = href.trim();
     let found = |path: Option<String>| path.filter(|path| archive.has(path));
-    found(archive_path(base, href))
-        .or_else(|| found(archive_path(base, &href.replace('%', "%25"))))
+    found(archive_path(base, href)).or_else(|| found(archive_path(base, &href.replace('%', "%25"))))
 }
 
 fn source(archive: &Archive, path: &str) -> Result<String, Failure> {
@@ -164,11 +220,27 @@ fn check_rights(archive: &Archive) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The chapter an item stands for: one in a format readers need not know names another to show
+/// instead.
+fn shown<'a>(
+    manifest: &HashMap<&'a str, &'a Element>,
+    path: impl Fn(&Element) -> Option<String>,
+    mut id: Option<&'a str>,
+) -> Option<(String, String)> {
+    let mut seen = HashSet::new();
+    loop {
+        let item = manifest.get(id.filter(|id| seen.insert(*id))?)?;
+        let mime = item.attr("media-type").unwrap_or_default();
+        let mime = mime.trim().to_ascii_lowercase();
+        if let Some(path) = path(item).filter(|_| is_page(&mime)) {
+            return Some((path, mime));
+        }
+        id = item.attr("fallback");
+    }
+}
+
 impl Ebook {
-    fn read(
-        archive: Archive,
-        fonts: &'static [&'static [u8]],
-    ) -> Result<(Self, Reply), Failure> {
+    fn read(archive: Archive, fonts: &'static [&'static [u8]]) -> Result<(Self, Reply), Failure> {
         check_rights(&archive)?;
         let no_package = Failure::EpubNoPackage;
         if !archive.has("META-INF/container.xml") {
@@ -193,26 +265,10 @@ impl Ebook {
             let href = item.attr("href").unwrap_or_default();
             local_path(&archive, &rootfile, href)
         };
-        // An item in a format readers need not know names another to show instead.
-        let resolve = |mut id: Option<&str>| {
-            let mut seen = HashSet::new();
-            while let Some(item) = id
-                .filter(|id| seen.insert(id.to_string()))
-                .and_then(|id| manifest.get(id))
-            {
-                let mime = item.attr("media-type").unwrap_or_default();
-                let mime = mime.trim().to_ascii_lowercase();
-                if let Some(path) = path(item).filter(|_| is_page(&mime)) {
-                    return Some((path, mime));
-                }
-                id = item.attr("fallback");
-            }
-            None
-        };
         let mut chapters = Vec::new();
         let mut index = HashMap::new();
         for entry in &refs {
-            let Some((path, mime)) = resolve(entry.attr("idref")) else {
+            let Some((path, mime)) = shown(&manifest, path, entry.attr("idref")) else {
                 continue;
             };
             index.entry(path.clone()).or_insert(chapters.len());
@@ -226,18 +282,19 @@ impl Ebook {
             return Err(Failure::EpubNoChapters);
         }
         let properties = |item: &Element| item.attr("properties").unwrap_or_default().to_owned();
-        let nav = items
-            .iter()
-            .find(|item| properties(item).split_whitespace().any(|part| part == "nav"));
+        let nav = items.iter().find(|item| {
+            properties(item)
+                .split_whitespace()
+                .any(|part| part == "nav")
+        });
         let ncx = spine.attr("toc").and_then(|toc| manifest.get(toc));
         let sources = [
             nav.and_then(|item| path(item)).map(|path| (path, true)),
             ncx.and_then(|item| path(item)).map(|path| (path, false)),
         ];
         let rtl = spine.attr("page-progression-direction") == Some("rtl");
-        let mut book = Self {
+        let book = Self {
             archive,
-            rootfile,
             chapters,
             index,
             pictures: Vec::new(),
@@ -364,11 +421,7 @@ impl Ebook {
         let mut sheets = Sheets::default();
         let mut styled = false;
         let mut left = MAX_SHEET;
-        for element in root
-            .find("link")
-            .into_iter()
-            .chain(root.find("style"))
-        {
+        for element in root.find("link").into_iter().chain(root.find("style")) {
             let css = if element.name == "link" {
                 let rel = element.attr("rel").unwrap_or_default().to_ascii_lowercase();
                 let sheet = rel.split_whitespace().any(|rel| rel == "stylesheet");
@@ -459,10 +512,10 @@ impl Ebook {
 
 /// A drawing that only holds a picture, as most books write their cover.
 fn cover(piece: &str) -> Option<usize> {
-    let inner = piece.strip_prefix("<p>")?.strip_suffix("</p>")?;
-    let index = inner.strip_prefix("<img data-cover src=\"picture:")?;
-    let (index, rest) = index.split_once('"')?;
-    (!rest.contains('<')).then(|| index.parse().ok())?
+    let (_, index) = piece.split_once("<img data-cover src=\"picture:")?;
+    let alone = piece.matches("<img").count() == 1 && strip_tags(piece).trim().is_empty();
+    let (index, _) = index.split_once('"').filter(|_| alone)?;
+    index.parse().ok()
 }
 
 struct Block {
@@ -626,8 +679,19 @@ impl Writer<'_> {
             }
             let block = matches!(
                 name,
-                "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "dl" | "table"
-                    | "blockquote" | "pre" | "hr"
+                "p" | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "ul"
+                    | "ol"
+                    | "dl"
+                    | "table"
+                    | "blockquote"
+                    | "pre"
+                    | "hr"
             );
             if !block {
                 self.inline(element, &within)?;
@@ -757,9 +821,9 @@ impl Writer<'_> {
             }
             "svg:svg" => {
                 let images = element.find("svg:image");
-                let shapes = element
-                    .elements()
-                    .any(|child| !matches!(child.name.as_str(), "svg:image" | "svg:title" | "svg:desc"));
+                let shapes = element.elements().any(|child| {
+                    !matches!(child.name.as_str(), "svg:image" | "svg:title" | "svg:desc")
+                });
                 if let ([only], false) = (images.as_slice(), shapes) {
                     let href = only.attr("xlink:href").or_else(|| only.attr("href"));
                     let picture = self.image(href.unwrap_or_default());
@@ -768,7 +832,8 @@ impl Writer<'_> {
                     let mut source = String::new();
                     drawing(element, true, &mut source);
                     let picture = self.book.picture(Picture::Drawing(source));
-                    self.line.push_str(&image_html(Some(picture), element, false));
+                    self.line
+                        .push_str(&image_html(Some(picture), element, false));
                 }
             }
             "a" => {
@@ -789,7 +854,8 @@ impl Writer<'_> {
                 match target.filter(|_| !text.is_empty()) {
                     Some(target) => {
                         let target = escaped(&target);
-                        self.line.push_str(&format!("<a href=\"{target}\">{text}</a>"));
+                        self.line
+                            .push_str(&format!("<a href=\"{target}\">{text}</a>"));
                     }
                     None => self.line.push_str(&text),
                 }
@@ -833,7 +899,11 @@ fn switched(element: &Element) -> Option<&Element> {
             let needs = child.attr("required-namespace").unwrap_or_default();
             child.name == "epub:case" && known.contains(&needs.trim())
         })
-        .or_else(|| element.elements().find(|child| child.name == "epub:default"))
+        .or_else(|| {
+            element
+                .elements()
+                .find(|child| child.name == "epub:default")
+        })
 }
 
 fn image_html(picture: Option<usize>, element: &Element, cover: bool) -> String {
@@ -862,7 +932,9 @@ fn drawing(element: &Element, outer: bool, out: &mut String) {
     out.push('<');
     out.push_str(name);
     if outer {
-        out.push_str(" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+        out.push_str(
+            " xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"",
+        );
     }
     for (name, value) in &element.attrs {
         let own = !name.contains(':') || name.starts_with("xlink:") || name.starts_with("xml:");
@@ -929,5 +1001,77 @@ impl Document for Ebook {
             Request::Image { index } => self.pixels(index),
             _ => Err(Failure::PreviewFailed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONTAINER: &str = r#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="O/b.opf"/></rootfiles></container>"#;
+    const PACKAGE: &str = r#"<package xmlns="http://www.idpf.org/2007/opf"><manifest>
+<item id="n" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+<item id="c" href="cover.xhtml" media-type="application/xhtml+xml"/>
+<item id="1" href="one.xhtml" media-type="application/xhtml+xml"/>
+</manifest><spine toc="n"><itemref idref="c" linear="no"/><itemref idref="1"/></spine></package>"#;
+    const NCX: &str = r#"<!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN" "ncx.dtd"><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/"><navMap>
+<navPoint><navLabel><text>One</text></navLabel><content src="one.xhtml#a%20b"/></navPoint></navMap></ncx>"#;
+    const COVER: &str = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><div><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:href="c.png"/></svg></div></body></html>"#;
+    const ONE: &str = r##"<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="b.css"/></head><body>
+<div class="part"><h1>First&nbsp;part</h1><p class="lead">It <span class="em">was</span> <a href="cover.xhtml">there</a><script>x()</script></p></div>
+<p id="a b" onclick="x()">Loose <b>end</b><img src="../c.png"/></p><p class="gone">no</p></body></html>"##;
+
+    fn book(parts: &[(&str, &str)]) -> Result<(Ebook, Reply), Failure> {
+        Ebook::read(Archive::of(parts), &[])
+    }
+
+    #[test]
+    fn chapters_keep_the_book_s_own_text_styles_and_places() {
+        let parts = [
+            ("META-INF/container.xml", CONTAINER),
+            ("O/b.opf", PACKAGE),
+            ("O/toc.ncx", NCX),
+            ("O/cover.xhtml", COVER),
+            ("O/one.xhtml", ONE),
+            ("O/c.png", ""),
+            ("c.png", ""),
+            (
+                "O/b.css",
+                "/* p{} */ @media print{p{display:none}} .em,.x{font-style:italic} p.lead{text-align:center} .gone{display:none}",
+            ),
+        ];
+        let (mut book, reply) = book(&parts).expect("a book");
+        let Reply::Book(shown) = reply else {
+            panic!("no book");
+        };
+        assert_eq!((shown.first, shown.rtl), (1, false));
+        assert_eq!(shown.contents[0].anchor.as_deref(), Some("a b"));
+        assert_eq!(shown.chapters[1], (Some("One".into()), true));
+        let cover = book.chapter(0).expect("a cover");
+        assert_eq!((cover.picture, cover.pieces.len()), (Some(0), 0));
+        let one = book.chapter(1).expect("a chapter");
+        assert_eq!(one.anchors, [("a b".to_owned(), 1)]);
+        assert_eq!(
+            one.pieces,
+            [
+                "<h1>First\u{a0}part</h1><p align=\"center\">It <em>was</em> <a href=\"chapter:0#\">there</a></p>",
+                "<p>Loose <strong>end</strong><img src=\"picture:1\" alt=\"\"></p>",
+            ]
+        );
+    }
+
+    #[test]
+    fn protected_and_empty_books_say_why() {
+        let locked = [("META-INF/license.lcpl", "{}")];
+        assert_eq!(book(&locked).err(), Some(Failure::EpubDrm));
+        assert_eq!(book(&[]).err(), Some(Failure::EpubNoPackage));
+        let parts = [
+            ("META-INF/container.xml", CONTAINER),
+            (
+                "O/b.opf",
+                r#"<package xmlns="http://www.idpf.org/2007/opf"><spine/></package>"#,
+            ),
+        ];
+        assert_eq!(book(&parts).err(), Some(Failure::EpubChapterCount));
     }
 }

@@ -578,10 +578,23 @@ impl Palette {
             .is_some_and(|at| items[at].key.starts_with("browse:"))
     }
 
+    /// `browseSubmitLabel`: why this app may not add a project on the machine.
+    fn refusal(&self, cx: &App) -> Option<&'static str> {
+        let session = self.session.read(cx);
+        let grants = &session.machine(self.adding_on(session)).grants;
+        let operate = grants.deny("orchestration:operate");
+        if self.found.is_some() && (operate || grants.deny("source-control:write")) {
+            return Some(
+                "This connection needs permission to write source control and add projects.",
+            );
+        }
+        operate.then_some("This connection cannot add projects.")
+    }
+
     /// `submitBrowseFolder`: adds the typed folder (absolute, via the listing).
     fn submit_browse(&mut self, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        if query.trim().is_empty() {
+        if query.trim().is_empty() || self.refusal(cx).is_some() {
             return;
         }
         let listed = self
@@ -811,7 +824,7 @@ impl Palette {
     /// `submitNewProject`.
     fn submit_new_project(&mut self, cx: &mut Context<Self>) {
         let name = self.query(cx).trim().to_owned();
-        if name.is_empty() || self.creating {
+        if name.is_empty() || self.creating || self.refusal(cx).is_some() {
             return;
         }
         self.creating = true;
@@ -3450,12 +3463,13 @@ impl Render for Palette {
         } else {
             "Ctrl"
         };
+        let refusal = self.refusal(cx);
         // `CommandPaletteSubmitButton`: Create / Add / Create & Add with its shortcut.
         let accessory = if self.view == View::NewProject {
             let highlighted = active.is_some();
             let label = if self.creating { "Creating" } else { "Create" };
             let enabled = !self.creating && !self.query(cx).trim().is_empty();
-            Some((label, highlighted, enabled))
+            Some((label, highlighted, enabled && refusal.is_none()))
         } else if browsing {
             let label = match (self.found.is_some(), will_create) {
                 (true, true) => "Create & Clone",
@@ -3463,7 +3477,8 @@ impl Render for Palette {
                 (false, true) => "Create & Add",
                 (false, false) => "Add",
             };
-            Some((label, browse_highlighted, !self.creating))
+            let enabled = !self.creating && refusal.is_none();
+            Some((label, browse_highlighted, enabled))
         } else if self.view == View::Repository {
             let url = (self.source.as_ref()).is_some_and(|source| source.kind == "url");
             let enabled = !self.creating && !self.query(cx).trim().is_empty();
@@ -3504,6 +3519,9 @@ impl Render for Palette {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .when(!enabled, |button| button.opacity(0.64))
+                .when_some(refusal.filter(|_| browsing), |button, reason| {
+                    button.tip(reason)
+                })
                 .when(enabled, |button| {
                     button
                         .cursor_pointer()

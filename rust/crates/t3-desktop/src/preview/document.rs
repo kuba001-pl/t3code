@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui_kit::base::TextView;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, FocusHandle, ImageCacheError, ImageSource, InteractiveElement,
+    AnyElement, AsyncApp, Context, FocusHandle, ImageCacheError, ImageSource, InteractiveElement,
     IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement, Render, RenderImage,
     SharedString, StatefulInteractiveElement, Styled, Task, Window, div, list, px,
 };
@@ -17,12 +17,13 @@ use super::notebook::html_style;
 use super::worker::{REQUEST_TIME, Worker};
 use super::{border, notice, pager, plural, scroll_list, texture, tool};
 use crate::attachments::size_label;
+use crate::theme::Theme;
 use crate::ui::theme;
 
 /// What one page's pictures may take decoded.
 const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 
-type Pictures = Arc<HashMap<String, Arc<RenderImage>>>;
+pub type Pictures = Arc<HashMap<String, Arc<RenderImage>>>;
 
 pub struct DocumentView {
     slides: bool,
@@ -39,10 +40,10 @@ pub struct DocumentView {
     task: Task<()>,
 }
 
-/// The pictures a page names, in order.
-fn named_pictures(page: &DocumentPage) -> Vec<usize> {
+/// The pictures some pieces name, in order.
+pub fn named_pictures(pieces: &[String]) -> Vec<usize> {
     let mut found = Vec::new();
-    for piece in &page.pieces {
+    for piece in pieces {
         for (_, after) in piece.match_indices("src=\"picture:").map(|(at, mark)| {
             let after = &piece[at + mark.len()..];
             (at, after)
@@ -94,37 +95,17 @@ impl DocumentView {
         for picture in std::mem::take(&mut self.pictures).values() {
             cx.drop_image(picture.clone(), None);
         }
-        let wanted = named_pictures(shown);
+        let wanted = named_pictures(&shown.pieces);
         let worker = self.worker.clone();
         self.task = cx.spawn(async move |this, cx| {
-            let mut room = MAX_PIXELS;
-            for index in wanted {
-                let request = Request::Image { index };
-                let answer = worker.ask(request, Arc::default(), REQUEST_TIME).await;
-                let picture = match answer {
-                    Ok((Reply::Picture { width, height, .. }, mut bytes)) => {
-                        let pixels = u64::from(width) * u64::from(height);
-                        let Some(left) = room.checked_sub(pixels) else {
-                            continue;
-                        };
-                        room = left;
-                        // An animated picture stands still.
-                        bytes.truncate(pixels as usize * 4);
-                        texture(width, height, bytes)
-                    }
-                    Ok(_) => None,
-                    Err(_) => return,
-                };
-                let Some(picture) = picture else {
-                    continue;
-                };
+            load_pictures(&worker, wanted, cx, |name, picture, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    let pictures = Arc::make_mut(&mut this.pictures);
-                    pictures.insert(format!("picture:{index}"), picture);
+                    Arc::make_mut(&mut this.pictures).insert(name, picture);
                     this.list.remeasure();
                     cx.notify();
                 });
-            }
+            })
+            .await;
         });
         cx.notify();
     }
@@ -141,74 +122,118 @@ impl DocumentView {
             cx.notify();
         }
     }
+}
 
-    fn toolbar(&self, theme: &crate::theme::Theme, cx: &Context<Self>) -> AnyElement {
-        let count = self.pages.len();
-        let details = if self.slides {
-            plural(count, "slide", "slides")
-        } else {
-            plural(count, "page", "pages")
+/// Asks for a page's pictures one after another, as far as they fit in memory.
+pub async fn load_pictures(
+    worker: &Worker,
+    wanted: Vec<usize>,
+    cx: &mut AsyncApp,
+    mut shown: impl FnMut(String, Arc<RenderImage>, &mut AsyncApp),
+) {
+    let mut room = MAX_PIXELS;
+    for index in wanted {
+        let request = Request::Image { index };
+        let answer = worker.ask(request, Arc::default(), REQUEST_TIME).await;
+        let picture = match answer {
+            Ok((Reply::Picture { width, height, .. }, mut bytes)) => {
+                let pixels = u64::from(width) * u64::from(height);
+                let Some(left) = room.checked_sub(pixels) else {
+                    continue;
+                };
+                room = left;
+                // An animated picture stands still.
+                bytes.truncate(pixels as usize * 4);
+                texture(width, height, bytes)
+            }
+            Ok(_) => None,
+            Err(_) => return,
         };
-        let zoom = self.zoom;
-        let step = |id, glyph, label, enabled: bool, to: f32| {
-            tool(id, glyph, label, enabled, theme).when(enabled, |button| {
-                button.on_click(cx.listener(move |this, _, _, cx| this.resize(to, cx)))
-            })
-        };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .min_h(px(40.))
-            .px_3()
-            .py_1()
-            .border_b_1()
-            .border_color(border(theme))
-            .text_xs()
-            .line_height(px(16.))
-            .text_color(theme.muted_foreground)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(format!("{details} · {}", size_label(self.size))),
-            )
-            .child(step(
-                "document-smaller",
-                "minus",
-                "Decrease reading size",
-                zoom > 0.5,
-                zoom - 0.25,
-            ))
-            .child(
-                div()
-                    .min_w(px(40.))
-                    .text_center()
-                    .child(format!("{}%", (zoom * 100.).round())),
-            )
-            .child(step(
-                "document-larger",
-                "plus",
-                "Increase reading size",
-                zoom < 2.,
-                zoom + 0.25,
-            ))
-            .child(step(
-                "document-size-reset",
-                "rotate-ccw",
-                "Reset reading size",
-                zoom != 1.,
-                1.,
-            ))
-            .into_any_element()
+        if let Some(picture) = picture {
+            shown(format!("picture:{index}"), picture, cx);
+        }
     }
+}
+
+/// Where a page's text finds its pictures; one that has not come yet takes no room.
+pub fn picture_source(
+    pictures: Pictures,
+) -> impl Fn(&SharedString) -> ImageSource + Send + Sync + 'static {
+    move |uri| {
+        let picture = pictures.get(uri.as_ref()).cloned();
+        ImageSource::Custom(Arc::new(move |_, _| {
+            Some(picture.clone().ok_or(ImageCacheError::Asset("".into())))
+        }))
+    }
+}
+
+/// The row with what is open and the size it is read at.
+pub fn reading_tools<V: 'static>(
+    details: String,
+    zoom: f32,
+    theme: &Theme,
+    cx: &Context<V>,
+    resize: fn(&mut V, f32, &mut Context<V>),
+) -> AnyElement {
+    let step = |id, glyph, label, enabled: bool, to: f32| {
+        tool(id, glyph, label, enabled, theme).when(enabled, |button| {
+            button.on_click(cx.listener(move |this, _, _, cx| resize(this, to, cx)))
+        })
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .min_h(px(40.))
+        .px_3()
+        .py_1()
+        .border_b_1()
+        .border_color(border(theme))
+        .text_xs()
+        .line_height(px(16.))
+        .text_color(theme.muted_foreground)
+        .child(div().flex_1().min_w_0().child(details))
+        .child(step(
+            "document-smaller",
+            "minus",
+            "Decrease reading size",
+            zoom > 0.5,
+            zoom - 0.25,
+        ))
+        .child(
+            div()
+                .min_w(px(40.))
+                .text_center()
+                .child(format!("{}%", (zoom * 100.).round())),
+        )
+        .child(step(
+            "document-larger",
+            "plus",
+            "Increase reading size",
+            zoom < 2.,
+            zoom + 0.25,
+        ))
+        .child(step(
+            "document-size-reset",
+            "rotate-ccw",
+            "Reset reading size",
+            zoom != 1.,
+            1.,
+        ))
+        .into_any_element()
 }
 
 impl Render for DocumentView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let count = self.pages.len();
+        let pages = if self.slides {
+            plural(count, "slide", "slides")
+        } else {
+            plural(count, "page", "pages")
+        };
+        let details = format!("{pages} · {}", size_label(self.size));
         let what = if self.slides { "Slide" } else { "Page" };
         let pager = (count > 1).then(|| {
             let label = format!("{what} {} of {count}", self.page + 1);
@@ -246,12 +271,7 @@ impl Render for DocumentView {
             let text = TextView::html(id, html)
                 .style(style.clone())
                 .link(|_, _| None)
-                .image_source(move |uri| {
-                    let picture = pictures.get(uri.as_ref()).cloned();
-                    ImageSource::Custom(Arc::new(move |_, _| {
-                        Some(picture.clone().ok_or(ImageCacheError::Asset("".into())))
-                    }))
-                });
+                .image_source(picture_source(pictures));
             div()
                 .flex()
                 .justify_center()
@@ -287,7 +307,7 @@ impl Render for DocumentView {
                 "Text and images. Layout and embedded objects may differ from the original.",
                 &theme,
             ))
-            .child(self.toolbar(&theme, cx))
+            .child(reading_tools(details, self.zoom, &theme, cx, Self::resize))
             .child(
                 div()
                     .id("document")

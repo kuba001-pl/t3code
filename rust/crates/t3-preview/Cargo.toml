@@ -33,6 +33,9 @@ flate2 = "1"
 # OpenDocument parts and the code pages of rich text.
 roxmltree = "0.21"
 encoding_rs = "0.8"
+# Ebook chapters that are HTML rather than XML; the versions the text view parses with.
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"
 # Encrypted ZIP entries.
 aes = "0.8"
 hmac = "0.12"

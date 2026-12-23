@@ -13,6 +13,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use t3_client::t3_protocol::config::{ProviderStatus, ServerProvider};
 
+use crate::settings::lock::area;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
@@ -447,6 +448,7 @@ pub fn render(
     let settings = session.server_settings.clone();
     let providers = session.providers.clone();
     let environment = session.environment_label().to_owned();
+    let read_only = session.grants.deny("providers:manage");
     let rows = instance_rows(&settings, &providers);
     let selected = view
         .selected_provider
@@ -476,35 +478,35 @@ pub fn render(
     let muted = theme.muted_foreground;
     let foreground = theme.foreground;
     let hover = widgets::fade(theme.muted, 0.25);
-    list.push(
-        div()
-            .id("providers-add-row")
-            .when(!rows.is_empty(), |row| {
-                row.border_t_1()
-                    .border_color(widgets::fade(theme.border, 0.5))
-            })
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .text_sm()
-            .line_height(px(20.))
-            .text_color(muted)
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover).text_color(foreground))
-            .on_click(cx.listener(|this, _, _, cx| super::add_provider::open(this, cx)))
-            .child(icon("plus", px(16.), muted))
-            .child("Add provider")
-            .into_any_element(),
-    );
+    let add_row = div()
+        .id("providers-add-row")
+        .when(!rows.is_empty(), |row| {
+            row.border_t_1()
+                .border_color(widgets::fade(theme.border, 0.5))
+        })
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .text_sm()
+        .line_height(px(20.))
+        .text_color(muted)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover).text_color(foreground))
+        .on_click(cx.listener(|this, _, _, cx| super::add_provider::open(this, cx)))
+        .child(icon("plus", px(16.), muted))
+        .child("Add provider")
+        .into_any_element();
+    list.extend((!read_only).then_some(add_row));
     let detail = selected.map(|row| {
         let live = providers
             .iter()
             .find(|provider| *provider.instance_id == *row.id)
             .cloned();
-        editor(view, &row, live.as_ref(), &environment, theme, window, cx)
+        let editor = editor(view, &row, live.as_ref(), &environment, theme, window, cx);
+        area(editor, read_only).into_any_element()
     });
 
     let checked = providers
@@ -604,9 +606,16 @@ pub fn render(
                         .text_color(theme.foreground)
                         .child("Providers"),
                 )
-                .child(add),
+                .when(!read_only, |title| title.child(add)),
         )
         .child(div().mr(px(-8.)).child(refresh));
+    let limited = read_only.then(|| {
+        let text = format!(
+            "This session can view {environment}'s providers but can't change their settings."
+        );
+        let row = Row::new("Limited permissions").description(text);
+        widgets::group(vec![row.render(theme)], theme)
+    });
     let list_scroll = view
         .nested_scrolls
         .entry("providers-list")
@@ -676,6 +685,7 @@ pub fn render(
             .flex_col()
             .gap(px(10.))
             .child(header)
+            .children(limited)
             .child(group)
             .into_any_element(),
     ];

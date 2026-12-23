@@ -8,6 +8,7 @@
 mod archive;
 mod binary;
 mod document;
+mod epub;
 pub mod find;
 mod font;
 mod image;
@@ -111,6 +112,7 @@ fn open(kind: Kind, name: &str, bytes: Vec<u8>, fonts: &'static [&'static [u8]])
         Kind::Notebook => notebook::open(&bytes),
         Kind::Archive => archive::open(name, bytes),
         Kind::Document => document::open(name, bytes),
+        Kind::Epub => epub::open(bytes, fonts),
         Kind::Sqlite => sqlite::open(bytes),
     }
 }

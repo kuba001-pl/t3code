@@ -189,7 +189,9 @@ impl BookView {
     /// The next chapter in reading order, or the one before.
     fn beside(&self, forward: bool) -> Option<usize> {
         let chapters = self.book.chapters.iter().enumerate();
-        let mut linear = chapters.filter(|(_, (_, linear))| *linear).map(|(at, _)| at);
+        let mut linear = chapters
+            .filter(|(_, (_, linear))| *linear)
+            .map(|(at, _)| at);
         if forward {
             linear.find(|at| *at > self.chapter)
         } else {
@@ -248,7 +250,12 @@ impl BookView {
             .border_color(border(theme))
             .text_xs()
             .line_height(px(16.))
-            .child(turn("chapter-back", back, "Previous chapter", self.beside(false)))
+            .child(turn(
+                "chapter-back",
+                back,
+                "Previous chapter",
+                self.beside(false),
+            ))
             .child(div().flex_1().min_w_0().flex().child(select))
             .child(turn("chapter-next", on, "Next chapter", self.beside(true)))
             .into_any_element()
@@ -256,7 +263,11 @@ impl BookView {
 
     /// `ReadingFrame`: a book with sheets of its own is on white paper in every theme.
     fn text(&self, page: &Chapter, shown: &Theme, cx: &Context<Self>) -> AnyElement {
-        let paper = if page.styled { Theme::light() } else { shown.clone() };
+        let paper = if page.styled {
+            Theme::light()
+        } else {
+            shown.clone()
+        };
         let ink = if paper.is_dark() {
             gpui_kit::white()
         } else {
@@ -327,12 +338,17 @@ impl BookView {
             let size = picture.size(0).map(|side| side.0 as f32);
             let scale = (room.width / px(size.width)).min(room.height / px(size.height));
             let scale = scale * self.zoom;
-            div().flex().flex_none().min_w_full().justify_center().child(
-                img(picture)
-                    .flex_none()
-                    .w(px(size.width * scale))
-                    .h(px(size.height * scale)),
-            )
+            div()
+                .flex()
+                .flex_none()
+                .min_w_full()
+                .justify_center()
+                .child(
+                    img(picture)
+                        .flex_none()
+                        .w(px(size.width * scale))
+                        .h(px(size.height * scale)),
+                )
         });
         div()
             .relative()

@@ -30,7 +30,7 @@ pub fn open(name: &str, bytes: Vec<u8>) -> Opened {
         };
         return Ok((Box::new(shown), reply, Vec::new()));
     }
-    let archive = Archive::package(bytes)?;
+    let archive = Archive::package(bytes, 2048)?;
     if archive.is_locked() {
         return Err(Failure::EncryptionUnsupported);
     }

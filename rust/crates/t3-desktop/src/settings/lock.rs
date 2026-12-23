@@ -1,8 +1,10 @@
 //! `useSettingsControlLock`: why a machine setting cannot be changed from here, and the inert
 //! control that says so (`SettingsInertControl`).
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div, px,
+    AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
+    div, px,
 };
 use serde_json::Value;
 
@@ -72,6 +74,19 @@ impl SettingsView {
             format!("This connection lacks permission to change settings on {names}.").into()
         })
     }
+}
+
+/// `inert` around a part of a page: dimmed, readable and scrollable, and out of the pointer's
+/// reach.
+pub fn area(content: impl IntoElement, locked: bool) -> Div {
+    div()
+        .relative()
+        .when(locked, |area| area.opacity(0.5))
+        .child(content)
+        .when(locked, |area| {
+            let cover = div().id("locked").absolute().inset_0();
+            area.child(cover.block_mouse_except_scroll())
+        })
 }
 
 /// Dims a control and keeps the pointer off it; hovering or focusing it says why.

@@ -357,6 +357,7 @@ fn main() -> std::process::ExitCode {
     if std::env::args().nth(1).as_deref() == Some(preview::ARGUMENT) {
         return t3_preview::run(&assets::INTER);
     }
+    frames::launched();
     gpui_kit::application()
         .with_assets(assets::Assets)
         .run(|cx| {

@@ -4,16 +4,13 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px,
 };
 use t3_preview::protocol::Sheet;
 
-use super::{border, notice, pager, plural};
+use super::{border, notice, pager, picker, plural};
 use crate::attachments::size_label;
 use crate::files::table::TablePreview;
-use crate::menu;
-use crate::settings::widgets::{menu_item, select_trigger};
 use crate::ui::theme;
 
 pub struct SheetsView {
@@ -82,49 +79,23 @@ impl Render for SheetsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let count = self.sheets.len();
-        let trigger = select_trigger("sheet", None, self.name(self.sheet), 0., &theme)
-            .w_auto()
-            .min_w(px(144.))
-            .h(px(24.))
-            .text_xs()
-            .line_height(px(16.))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.picker = !this.picker;
-                cx.notify();
-            }));
-        let popup = self.picker.then(|| {
-            let rows = (0..count).map(|index| {
-                let picked = index == self.sheet;
-                menu_item(
-                    ("sheet", index),
-                    None,
-                    self.name(index),
-                    picked,
-                    true,
-                    &theme,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| this.show(index, cx)))
-            });
-            deferred(
-                div().absolute().top(px(28.)).left_0().child(
-                    menu::surface(&theme)
-                        .id("sheets")
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.picker = false;
-                            cx.notify();
-                        }))
-                        .max_h(px(320.))
-                        .overflow_y_scroll()
-                        .children(rows),
-                ),
-            )
-            .with_priority(1)
+        let rows = self.picker.then(|| {
+            let row = |index| (self.name(index), index == self.sheet);
+            (0..count).map(row).collect()
         });
-        let select = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .child(div().relative().min_w_0().child(trigger).children(popup));
+        let select = picker(
+            "sheet",
+            self.name(self.sheet),
+            rows,
+            &theme,
+            cx,
+            |this, open, cx| {
+                this.picker = open;
+                cx.notify();
+            },
+            |this, index, cx| this.show(index, cx),
+        );
+        let select = div().flex_1().min_w_0().flex().child(select);
         let ends = [self.sheet > 0, self.sheet + 1 < count];
         let turn = |this: &mut Self, by: isize, cx: &mut Context<Self>| {
             this.show(this.sheet.saturating_add_signed(by), cx);

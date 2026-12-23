@@ -72,7 +72,6 @@ impl Document for Drawing {
     }
 }
 
-/// The drawing `width` pixels wide, or as wide as a texture allows.
 /// Gives the clear pixels around a shape its colour: they are black otherwise, and a picture
 /// that is drawn between device pixels would mix that into every edge.
 fn bleed(pixels: &mut [u8], width: usize) {
@@ -96,6 +95,7 @@ fn bleed(pixels: &mut [u8], width: usize) {
     }
 }
 
+/// The drawing `width` pixels wide, or as wide as a texture allows.
 pub fn paint(tree: &Tree, width: u32) -> Answer {
     let size = tree.size();
     let height = (f64::from(size.height()) * f64::from(width) / f64::from(size.width()))

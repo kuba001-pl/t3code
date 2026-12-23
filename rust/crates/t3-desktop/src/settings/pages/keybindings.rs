@@ -14,6 +14,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::menu;
+use crate::settings::lock::area;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section};
 use crate::theme::Theme;
@@ -527,6 +528,7 @@ pub fn render(
         .as_str()
         .map(str::to_owned);
     let adding = view.scratch.contains_key(&draft_key("new"));
+    let locked = view.session.read(cx).grants.deny("settings:write");
     let toolbar = div()
         .flex()
         .items_center()
@@ -555,8 +557,8 @@ pub fn render(
                 theme,
             )
             .h(px(32.))
-            .when(adding, |button| button.opacity(0.64))
-            .when(!adding, |button| {
+            .when(adding || locked, |button| button.opacity(0.64))
+            .when(!adding && !locked, |button| {
                 button.on_click(cx.listener(|this, _, _, cx| {
                     this.scratch.insert(draft_key("new"), new_draft());
                     // `Combobox defaultOpen`.
@@ -604,6 +606,17 @@ pub fn render(
         )
         .into_any_element(),
     ];
+    if locked {
+        sections.push(
+            div()
+                .text_xs()
+                .line_height(px(16.))
+                .text_color(theme.muted_foreground)
+                .child("This connection can view keybindings but cannot change them.")
+                .into_any_element(),
+        );
+    }
+    let head = sections.len();
     let all = rows(&resolved);
     if adding {
         sections.push(
@@ -660,6 +673,11 @@ pub fn render(
             )
             .into_any_element(),
         );
+    }
+    if locked {
+        let rows = sections.drain(head..).map(|rows| area(rows, true));
+        let rows: Vec<_> = rows.map(IntoElement::into_any_element).collect();
+        sections.extend(rows);
     }
     sections
 }

@@ -185,9 +185,12 @@ fn characters(source: &str) -> String {
             .and_then(|name| NAMED_ENTITIES.get(name));
         match known {
             Some((first, second)) if *first != 0 => {
-                out.extend([*first, *second].iter().filter(|code| **code != 0).filter_map(
-                    |code| char::from_u32(*code),
-                ));
+                out.extend(
+                    [*first, *second]
+                        .iter()
+                        .filter(|code| **code != 0)
+                        .filter_map(|code| char::from_u32(*code)),
+                );
                 rest = &rest[length + 2..];
             }
             _ => {

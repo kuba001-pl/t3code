@@ -15,6 +15,8 @@ use crate::{Answer, Document, Opened};
 const MAX_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_ENTRY_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_ENTRIES: usize = 2048;
+/// The parts of an ebook.
+pub const MAX_BOOK_ENTRIES: usize = 8192;
 const MAX_RATIO: u64 = 200;
 const MAX_NAME: usize = 1024;
 
@@ -38,6 +40,7 @@ pub struct Archive {
     /// The entries of a ZIP that waits for its password.
     locked: Option<Vec<ArchiveEntry>>,
     password: Vec<u8>,
+    most: usize,
 }
 
 pub fn open(name: &str, bytes: Vec<u8>) -> Opened {
@@ -53,6 +56,7 @@ pub fn open(name: &str, bytes: Vec<u8>) -> Opened {
         files: HashMap::new(),
         locked: None,
         password: Vec::new(),
+        most: MAX_ENTRIES,
     };
     let entries = if zip {
         let entries = archive.read_zip()?;
@@ -94,12 +98,13 @@ pub fn open(name: &str, bytes: Vec<u8>) -> Opened {
 
 impl Archive {
     /// A document that is a ZIP file of parts.
-    pub fn package(bytes: Vec<u8>) -> Result<Self, Failure> {
+    pub fn package(bytes: Vec<u8>, most: usize) -> Result<Self, Failure> {
         let mut archive = Self {
             bytes,
             files: HashMap::new(),
             locked: None,
             password: Vec::new(),
+            most,
         };
         match archive.read_zip() {
             Err(Failure::ZipUnreadable) => Err(Failure::OfficeInvalid),
@@ -107,9 +112,38 @@ impl Archive {
         }
     }
 
+    /// Parts that are already unpacked.
+    #[cfg(test)]
+    pub fn of(parts: &[(&str, &str)]) -> Self {
+        let mut bytes = Vec::new();
+        let mut files = HashMap::new();
+        for (path, content) in parts {
+            let start = bytes.len();
+            bytes.extend(content.as_bytes());
+            files.insert((*path).to_owned(), Stored::Plain(start..bytes.len()));
+        }
+        Self {
+            bytes,
+            files,
+            locked: None,
+            password: Vec::new(),
+            most: MAX_ENTRIES,
+        }
+    }
+
     pub fn is_locked(&self) -> bool {
         let locked = |file: &Stored| matches!(file, Stored::Zip(file) if file.encryption.is_some());
         self.files.values().any(locked)
+    }
+
+    pub fn has(&self, path: &str) -> bool {
+        self.files.contains_key(path)
+    }
+
+    /// Whether the password opens what is encrypted.
+    pub fn unlock(&mut self, password: String) -> Result<bool, Failure> {
+        self.password = password.into_bytes();
+        self.password_opens()
     }
 
     /// A part's bytes; `None` when there is no such part.
@@ -129,8 +163,7 @@ impl Document for Archive {
                 Ok((Reply::Bytes, self.read(stored)?))
             }
             Request::Unlock { password } => {
-                self.password = password.into_bytes();
-                if !self.password_opens()? {
+                if !self.unlock(password)? {
                     return Ok((Reply::Password { incorrect: true }, Vec::new()));
                 }
                 let entries = self.locked.take().ok_or(Failure::PreviewFailed)?;
@@ -156,7 +189,7 @@ fn expand_gzip(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
 }
 
 /// The directory's place and number of entries, from the end of the file (`checkZipDirectory`).
-fn zip_directory(bytes: &[u8]) -> Result<Range<usize>, Failure> {
+fn zip_directory(bytes: &[u8], most: usize) -> Result<Range<usize>, Failure> {
     let unreadable = Failure::ZipUnreadable;
     let last = bytes.len().checked_sub(22).ok_or(unreadable.clone())?;
     let end = (last.saturating_sub(65_535)..=last)
@@ -186,7 +219,7 @@ fn zip_directory(bytes: &[u8]) -> Result<Range<usize>, Failure> {
         (count, size, start) = (long(32), long(40), long(48));
         stop = record as u64;
     }
-    if count > MAX_ENTRIES as u64 {
+    if count > most as u64 {
         return Err(Failure::ArchiveTooManyEntries);
     }
     // Something may stand in front of the archive, so the directory is found from its end.
@@ -199,7 +232,7 @@ fn zip_directory(bytes: &[u8]) -> Result<Range<usize>, Failure> {
 
 impl Archive {
     fn read_zip(&mut self) -> Result<Vec<ArchiveEntry>, Failure> {
-        let directory = zip_directory(&self.bytes)?;
+        let directory = zip_directory(&self.bytes, self.most)?;
         let damaged = || Failure::ZipDirectoryDamaged;
         // Offsets count from the archive's own start.
         let declared = zip_start(&self.bytes, &directory);
@@ -214,7 +247,7 @@ impl Archive {
             if !record.starts_with(b"PK\x01\x02") || record.len() < 46 {
                 return Err(damaged());
             }
-            if entries.len() == MAX_ENTRIES {
+            if entries.len() == self.most {
                 return Err(Failure::ArchiveTooManyEntries);
             }
             let short = |at: usize| le16(record, at).unwrap_or(0);
@@ -691,14 +724,17 @@ mod tests {
             Some(1_709_213_862)
         );
         assert_eq!(dos_time(0, 0), None);
-        assert!(zip_directory(b"PK").is_err());
+        assert!(zip_directory(b"PK", 2048).is_err());
         let mut end = b"PK\x05\x06".to_vec();
         end.resize(22, 0);
-        assert_eq!(zip_directory(&end), Ok(0..0));
+        assert_eq!(zip_directory(&end, 2048), Ok(0..0));
         end[10..12].copy_from_slice(&5000_u16.to_le_bytes());
-        assert_eq!(zip_directory(&end), Err(Failure::ArchiveTooManyEntries));
+        assert_eq!(
+            zip_directory(&end, 2048),
+            Err(Failure::ArchiveTooManyEntries)
+        );
         end[10..12].copy_from_slice(&1_u16.to_le_bytes());
         end[12..16].copy_from_slice(&900_u32.to_le_bytes());
-        assert_eq!(zip_directory(&end), Err(Failure::ZipUnreadable));
+        assert_eq!(zip_directory(&end, 2048), Err(Failure::ZipUnreadable));
     }
 }

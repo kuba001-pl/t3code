@@ -164,7 +164,15 @@ impl ScriptEditor {
         cx.notify();
     }
 
+    fn locked(&self, cx: &gpui_kit::App) -> bool {
+        let session = self.session.read(cx);
+        session.grants.deny("orchestration:operate")
+    }
+
     fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.locked(cx) {
+            return;
+        }
         if self.saving {
             return;
         }
@@ -541,7 +549,8 @@ impl Render for ScriptEditor {
             (_, true) => "Save changes",
             _ => "Save action",
         };
-        let saving = self.saving;
+        let saving = self.saving || self.locked(cx);
+        let body = crate::settings::lock::area(body, self.locked(cx));
         let [delete, cancel, save] = &self.stops;
         let mut stops = vec![
             self.icon_focus.clone(),
