@@ -2596,25 +2596,6 @@ fn rank(
         .collect()
 }
 
-/// A shortcut's keys as the web labels them (`shortcutLabelForCommand`, split per key).
-fn shortcut_keys(spec: &str) -> Vec<String> {
-    let mac = cfg!(target_os = "macos");
-    spec.split('+')
-        .map(|part| {
-            match (part, mac) {
-                ("mod", true) => "⌘",
-                ("mod", false) => "Ctrl",
-                ("shift", true) => "⇧",
-                ("shift", false) => "Shift",
-                ("alt", true) => "⌥",
-                ("alt", false) => "Alt",
-                _ => return part.to_uppercase(),
-            }
-            .to_owned()
-        })
-        .collect()
-}
-
 /// `Kbd`: a 20px key cap.
 fn kbd(content: impl IntoElement, background: Hsla, color: Hsla) -> gpui_kit::Div {
     div()
@@ -3162,7 +3143,7 @@ impl Palette {
             })
             .when_some(item.shortcut.clone(), |row, spec| {
                 row.child(div().flex().flex_none().ml_auto().gap_1().children(
-                    shortcut_keys(&spec).into_iter().map(|key| {
+                    crate::keybindings::key_parts(&spec).into_iter().map(|key| {
                         kbd(key, theme.foreground.opacity(0.07), theme.muted_foreground)
                     }),
                 ))
@@ -3705,17 +3686,5 @@ impl Render for Palette {
                     move |palette, delta| palette.opacity(if leaving { 1. - delta } else { delta })
                 },
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn labels_shortcuts_per_key() {
-        if !cfg!(target_os = "macos") {
-            assert_eq!(shortcut_keys("mod+shift+n"), ["Ctrl", "Shift", "N"]);
-        }
     }
 }

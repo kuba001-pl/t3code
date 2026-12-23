@@ -335,24 +335,51 @@ pub fn apply(resolved: &[Value], cx: &mut App) {
 
 /// A spec as one label (`shortcutLabelForCommand`): "Ctrl+Shift+S", or "⌘⇧S" on macOS.
 pub fn label(spec: &str) -> String {
+    key_parts(spec).join(if cfg!(target_os = "macos") { "" } else { "+" })
+}
+
+/// The key caps of a spec (`formatShortcutKeyParts`, `formatShortcutKeyLabel`).
+pub fn key_parts(spec: &str) -> Vec<String> {
     let mac = cfg!(target_os = "macos");
-    let keys: Vec<String> = spec
-        .split('+')
+    spec.split('+')
         .map(|part| {
             match (part, mac) {
                 ("mod", true) => "⌘",
-                ("mod", false) => "Ctrl",
+                ("mod" | "ctrl", false) => "Ctrl",
+                ("ctrl", true) => "⌃",
                 ("shift", true) => "⇧",
                 ("shift", false) => "Shift",
                 ("alt", true) => "⌥",
                 ("alt", false) => "Alt",
-                ("ctrl", _) => "Ctrl",
-                _ => return part.to_uppercase(),
+                ("escape", _) => "Esc",
+                ("pageup", _) => "PageUp",
+                ("pagedown", _) => "PageDown",
+                _ => {
+                    let name = part.strip_prefix("arrow").unwrap_or(part);
+                    let mut letters = name.chars();
+                    let first = letters.next().map(|first| first.to_uppercase().to_string());
+                    return first.unwrap_or_default() + letters.as_str();
+                }
             }
             .to_owned()
         })
-        .collect();
-    keys.join(if mac { "" } else { "+" })
+        .collect()
+}
+
+/// The shortcut shown on the first queued message: plain Ctrl+Enter, which only an empty
+/// composer takes, goes before its longer default.
+pub fn steer_queued_shortcut(cx: &App) -> Option<String> {
+    let listed = cx.try_global::<ServerBindings>().map(|state| &state.listed);
+    let Some(listed) = listed.filter(|listed| !listed.is_empty()) else {
+        return Some("ctrl+enter".to_owned());
+    };
+    let specs = listed.iter().rev();
+    let mut specs = specs.filter(|(name, _)| name == "thread.steerQueuedMessage");
+    let (_, first) = specs.next()?;
+    let plain = (first == "mod+shift+enter")
+        .then(|| specs.find(|(_, spec)| spec == "ctrl+enter"))
+        .flatten();
+    Some(plain.map_or(first, |(_, spec)| spec).clone())
 }
 
 /// The shortcut spec the palette labels a command with; the last rule wins, as in the web's
@@ -386,7 +413,16 @@ pub fn shortcut_of(command: &str, cx: &App) -> Option<String> {
 mod tests {
     use serde_json::json;
 
-    use super::{When, keystroke, when};
+    use super::{When, key_parts, keystroke, when};
+
+    #[test]
+    fn labels_shortcuts_per_key() {
+        if !cfg!(target_os = "macos") {
+            assert_eq!(key_parts("mod+shift+n"), ["Ctrl", "Shift", "N"]);
+            assert_eq!(key_parts("alt+arrowup"), ["Alt", "Up"]);
+            assert_eq!(key_parts("ctrl+enter"), ["Ctrl", "Enter"]);
+        }
+    }
 
     #[test]
     fn maps_compiled_shortcuts_and_when() {

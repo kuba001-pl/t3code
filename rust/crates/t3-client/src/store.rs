@@ -594,13 +594,7 @@ impl ThreadDetail {
                 }
                 ThreadChange { rows, meta: true }
             }
-            DomainEventBody::Other {
-                event_type,
-                payload,
-            } if event_type == "message.updated" && payload["role"] == "user" => {
-                let Ok(message) = serde_json::from_value::<ConversationMessage>(payload) else {
-                    return ThreadChange::default();
-                };
+            DomainEventBody::MessageUpdated(message) => {
                 if !is_waited_for(&message, &self.runs) {
                     return ThreadChange::default();
                 }

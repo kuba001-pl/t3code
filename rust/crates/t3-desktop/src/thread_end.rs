@@ -568,7 +568,7 @@ impl End<'_> {
                 controls = controls
                     .children((queue.runs.len() > 1).then(|| self.moves(queue, index, last, busy)))
                     .children(
-                        (queue.can_send(queued)).then(|| self.send_now(queue, queued, index, busy)),
+                        (queue.can_send(queued)).then(|| self.send_now(queue, index, busy, cx)),
                     )
                     .child(self.edit(queue, queued, index, busy, cx))
                     .child(self.remove(run, busy));
@@ -650,7 +650,8 @@ impl End<'_> {
             .child(button("queue-down", "chevron-down", "Move down", down))
     }
 
-    fn send_now(&self, queue: &Queue, queued: &Queued, index: usize, busy: bool) -> AnyElement {
+    fn send_now(&self, queue: &Queue, index: usize, busy: bool, cx: &App) -> AnyElement {
+        let queued = &queue.runs[index];
         let tip = if queue.idle {
             "Start a turn with this message"
         } else if queue.skips_compaction {
@@ -660,16 +661,26 @@ impl End<'_> {
         } else {
             "Send into the current turn"
         };
-        let keys = (index == 0).then(|| {
+        let shortcut = (index == 0)
+            .then(|| crate::keybindings::steer_queued_shortcut(cx))
+            .flatten();
+        let keys = shortcut.as_deref().map(|spec| {
+            let keys = crate::keybindings::key_parts(spec).into_iter();
+            let keys = keys.map(|key| {
+                if key == "Enter" {
+                    "\u{21b5}".into()
+                } else {
+                    key
+                }
+            });
             div()
                 .flex()
                 .gap_1()
-                .children(["Ctrl", "Shift", "\u{21b5}"].map(|key| kbd(key, self.theme)))
+                .children(keys.map(|key| kbd(key, self.theme)))
         });
-        let tip = if index == 0 {
-            format!("{tip} (Ctrl+Shift+Enter)")
-        } else {
-            tip.to_owned()
+        let tip = match shortcut {
+            Some(spec) => format!("{tip} ({})", crate::keybindings::label(&spec)),
+            None => tip.to_owned(),
         };
         let run = &queued.run.id;
         let id = key("queue-send", run);

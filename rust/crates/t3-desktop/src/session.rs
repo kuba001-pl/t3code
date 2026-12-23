@@ -210,6 +210,8 @@ pub struct Session {
     /// Approvals and questions answered (or being answered) this connection; their buttons are
     /// disabled so one click sends one response (`respondingRequestIds`).
     pub responding: HashSet<String>,
+    /// Threads whose Resume is on its way.
+    resuming: HashSet<ThreadId>,
     /// "Edit from here" on its way.
     pub rewinding: Option<rewind::Rewinding>,
     /// The composer's text links a triage playbook.
@@ -403,6 +405,7 @@ impl Session {
             draft_workspace: WorkspaceStrategy::Root { branch: None },
             notice: None,
             responding: HashSet::new(),
+            resuming: HashSet::new(),
             rewinding: None,
             triage_draft: false,
             interrupting: None,
@@ -2517,6 +2520,8 @@ pub struct ThreadModel {
     client: Option<Client>,
     pump: Option<Pump>,
     task: Option<Task<()>>,
+    /// Reads the thread's copy on disk, shown while its machine is away.
+    kept: Option<Task<()>>,
     /// The last applied sequence, for resuming after a socket loss.
     resume: ResumeCursor,
     /// Text deltas that didn't line up with the held text, for this thread.
@@ -2551,6 +2556,7 @@ impl ThreadModel {
             client: None,
             pump: None,
             task: None,
+            kept: None,
             resume: ResumeCursor::default(),
             delta_mismatches: 0,
             ticker: None,
@@ -2606,9 +2612,13 @@ impl ThreadModel {
             return;
         };
         let read = cx.background_spawn(async move { cache::read_thread(&path) });
-        self.task = Some(cx.spawn(async move |this, cx| {
+        // Not in `task`: that one waits for the machine to come back.
+        self.kept = Some(cx.spawn(async move |this, cx| {
             let Some(kept) = read.await else { return };
             let _ = this.update(cx, |this, cx| {
+                if this.detail.is_some() {
+                    return;
+                }
                 this.detail = Some(ThreadDetail::from_snapshot(kept));
                 this.facts += 1;
                 this.rederive(None, true, cx);
@@ -2629,6 +2639,7 @@ impl ThreadModel {
         self.kept_at = None;
         self.pump = None;
         self.task = None;
+        self.kept = None;
         self.ticker = None;
         self.end = crate::thread_end::State::default();
         self.client = None;

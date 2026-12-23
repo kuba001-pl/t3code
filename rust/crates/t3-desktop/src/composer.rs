@@ -93,6 +93,9 @@ pub struct Composer {
     /// The queued message in the text box, in place of the thread's draft.
     editing: Option<queued::Editing>,
     recalled: keys::Recalled,
+    /// Whether the last frame showed Stop, and when its place became another button.
+    showed_stop: bool,
+    stop_left: Option<std::time::Instant>,
     /// The record of the response the draft replies to (`replyTo`).
     reply: Option<serde_json::Value>,
     /// Threads whose next message starts a fresh provider session (`freshSessionArms`).
@@ -240,6 +243,8 @@ impl Composer {
             stashed_prompt: None,
             terminal_contexts: HashMap::new(),
             editing: None,
+            showed_stop: false,
+            stop_left: None,
             recalled: keys::Recalled::default(),
             reply: None,
             fresh: HashSet::new(),
@@ -1395,6 +1400,8 @@ impl Composer {
         if text.is_empty() && self.attached(cx).is_empty() {
             if other {
                 self.steer_next(cx);
+            } else {
+                self.resume(cx);
             }
             return;
         }
@@ -1514,6 +1521,24 @@ impl Composer {
 
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
         self.session.update(cx, Session::interrupt);
+    }
+
+    /// Whether an empty composer offers Resume; `Some(true)` while that is on its way.
+    fn resume_state(&self, cx: &App) -> Option<bool> {
+        let session = self.session.read(cx);
+        let state = session.resume_state(cx).filter(|_| {
+            self.editing.is_none() && self.attached(cx).is_empty() && !self.is_running(cx)
+        });
+        state.filter(|_| self.input.read(cx).value().trim().is_empty())
+    }
+
+    fn resume(&mut self, cx: &mut Context<Self>) {
+        if self.resume_state(cx) != Some(false) || self.send_block(cx).is_some() {
+            return;
+        }
+        let model = self.effective_model(cx);
+        self.session
+            .update(cx, |session, cx| session.resume(model, cx));
     }
 
     /// `(provider, model)` for a selection, from the server's catalog.
@@ -2693,6 +2718,9 @@ fn ghost_icon_button(
         .child(icon(name, px(16.), theme.muted_foreground))
 }
 
+/// `STOP_LANDED_CLICK_GUARD_MS`.
+const STOP_CLICK_GUARD: Duration = Duration::from_millis(500);
+
 /// Stop; inert while the stop it already sent lands (`stopPhase` "pending").
 fn stop_button(theme: &Theme, size: f32, disabled: bool, cx: &Context<Composer>) -> AnyElement {
     let destructive = theme.destructive;
@@ -2712,6 +2740,13 @@ fn stop_button(theme: &Theme, size: f32, disabled: bool, cx: &Context<Composer>)
                 button
                     .cursor_pointer()
                     .hover(move |style| style.bg(destructive))
+                    .tip(
+                        if crate::keybindings::is_bound("thread.stop", "escape", cx) {
+                            "Interrupt (Esc)"
+                        } else {
+                            "Interrupt"
+                        },
+                    )
                     .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)))
             },
         )
@@ -2813,6 +2848,25 @@ impl Render for Composer {
             }
             (true, Delivery::Queue) => "Queue message",
         };
+        let resume = self.resume_state(cx);
+        let follow_up = if resume.is_some() {
+            "Resume thread"
+        } else {
+            follow_up
+        };
+        let sendable = can_send && (has_text || resume == Some(false));
+        let glyph = match session.delivery(window.modifiers().secondary(cx), cx) {
+            _ if self.editing.is_some() => "check",
+            _ if resume.is_some() => "play-filled",
+            Delivery::Auto => "composer-send",
+            Delivery::Queue => "list-plus",
+            Delivery::Steer => "corner-up-right",
+        };
+        let shows_stop = running && !has_text && self.editing.is_none();
+        if !shows_stop && self.showed_stop {
+            self.stop_left = Some(std::time::Instant::now());
+        }
+        self.showed_stop = shows_stop;
         let primary: AnyElement = if let Some((request_id, questions, index)) = &question {
             let index = *index;
             let last = index + 1 >= questions.len();
@@ -2862,7 +2916,7 @@ impl Render for Composer {
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                 .child(label)
                 .into_any_element()
-        } else if running && !has_text && self.editing.is_none() {
+        } else if shows_stop {
             stop_button(&theme, 32., stopping || locked, cx)
         } else {
             let hover = theme.primary_hover;
@@ -2876,14 +2930,15 @@ impl Render for Composer {
                 .rounded_full()
                 .map(|button| {
                     // `bg-message-action`, and `disabled:bg-foreground/12`.
-                    let (bg, ink) = if has_text && can_send {
+                    let (bg, ink) = if sendable {
                         (theme.primary, theme.primary_foreground)
                     } else {
                         (theme.foreground.opacity(0.12), theme.muted_foreground)
                     };
-                    button.bg(bg).child(icon("composer-send", px(14.), ink))
+                    let size = if glyph == "composer-send" { 14. } else { 16. };
+                    button.bg(bg).child(icon(glyph, px(size), ink))
                 })
-                .when(has_text && can_send, |button| {
+                .when(sendable, |button| {
                     button.cursor_pointer().hover(move |style| style.bg(hover))
                 })
                 .map(|button| match blocked {
@@ -2892,6 +2947,11 @@ impl Render for Composer {
                     None => button.tip(follow_up),
                 })
                 .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                    // Clicks meant for Stop must not start the thread again.
+                    let left = this.stop_left.map(|left| left.elapsed());
+                    if left.is_some_and(|left| left < STOP_CLICK_GUARD) {
+                        return;
+                    }
                     this.submit_as(event.modifiers().secondary(cx), window, cx);
                 }))
                 .into_any_element()
@@ -3164,6 +3224,10 @@ impl Render for Composer {
 
         let this = cx.entity();
         div()
+            // Ctrl turns the send button into the other action while it is held.
+            .when(running && has_text, |composer| {
+                composer.on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
+            })
             .relative()
             .flex()
             .w_full()

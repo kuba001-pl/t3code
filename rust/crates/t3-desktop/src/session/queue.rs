@@ -5,8 +5,10 @@ use gpui_kit::{App, Context, SharedString};
 use serde_json::{Value, json};
 use t3_client::store::ThreadDetail;
 use t3_client::t3_protocol::commands::{DeliveryIntent, DispatchMode, MessageDispatch};
-use t3_client::t3_protocol::common::{RunStatus, ThreadId};
-use t3_client::t3_protocol::thread::{ConversationMessage, ItemStatus, Run, TurnItemBody};
+use t3_client::t3_protocol::common::{ModelSelection, RunStatus, ThreadId, new_id};
+use t3_client::t3_protocol::thread::{
+    ConversationMessage, ItemStatus, Run, RuntimeRequestStatus, TurnItemBody,
+};
 
 use super::{Outgoing, Session};
 
@@ -283,6 +285,119 @@ pub fn can_steer(detail: &ThreadDetail) -> bool {
     !compaction(|status| status == ItemStatus::Running) || takes_steers && !commanded
 }
 
+/// What the Resume button starts again (`deriveResumableRunId`, `canResumeThread`).
+struct Resume {
+    /// The turn to continue; without one only the held queue is released.
+    run: Option<String>,
+    held: bool,
+}
+
+fn resumable(detail: &ThreadDetail) -> Option<Resume> {
+    let held = detail.runs.iter().any(|run| {
+        run.status == RunStatus::Queued && run.extra.get("queueHeld") == Some(&Value::Bool(true))
+    });
+    let run = resumable_run(detail).map(|run| run.id.clone());
+    let pending = || {
+        let mut requests = detail.runtime_requests.iter();
+        requests.any(|request| request.status == RuntimeRequestStatus::Pending)
+    };
+    match run {
+        None => held.then_some(Resume { run: None, held }),
+        run => (!pending()).then_some(Resume { run, held }),
+    }
+}
+
+fn resumable_run(detail: &ThreadDetail) -> Option<&Run> {
+    let executed = detail.runs.iter().filter(|run| {
+        run.status != RunStatus::Queued
+            && !(run.status == RunStatus::Cancelled && run.started_at.is_none())
+    });
+    // `runRanAfter`: a turn without an end is the last one.
+    let run = executed.max_by_key(|run| {
+        let end = run.completed_at.as_deref().map(crate::time::parse_iso_ms);
+        (end.flatten().unwrap_or(i64::MAX), run.ordinal)
+    })?;
+    let limited = || {
+        let failures = detail.items.iter().filter(|item| {
+            item.body.type_name() == "error"
+                && item.base.status == ItemStatus::Failed
+                && item.base.run_id.as_ref() == Some(&run.id)
+                && item.base.node_id.as_deref()
+                    == run.extra.get("rootNodeId").and_then(Value::as_str)
+        });
+        failures
+            .max_by_key(|item| {
+                (
+                    crate::time::parse_iso_ms(&item.base.updated_at),
+                    item.base.ordinal,
+                )
+            })
+            .and_then(|item| crate::work_log::fields(item).get("failure"))
+            .is_some_and(|failure| failure["class"] == "usage_limit")
+    };
+    let stopped =
+        run.status == RunStatus::Interrupted || run.status == RunStatus::Failed && limited();
+    // Without native resume the server can only resend a message the provider never received.
+    let resumes = || {
+        run_session(detail, run)
+            .is_none_or(|session| session["capabilities"]["turns"]["supportsNativeResume"] != false)
+    };
+    (stopped && (resumes() || is_unsent(detail, run))).then_some(run)
+}
+
+/// `runProviderSession`.
+fn run_session<'a>(detail: &'a ThreadDetail, run: &Run) -> Option<&'a Value> {
+    let thread = run.extra.get("providerThreadId").and_then(|id| {
+        let mut threads = detail.provider_threads.iter();
+        threads.find(|thread| thread["id"] == *id)
+    });
+    let mut sessions = detail.provider_sessions.iter();
+    match thread.map(|thread| &thread["providerSessionId"]) {
+        Some(id) if !id.is_null() => sessions.find(|session| session["id"] == *id),
+        _ => sessions
+            .rfind(|session| session["providerInstanceId"] == run.provider_instance_id.as_str()),
+    }
+}
+
+/// Whether `unsentManualContinuationSource` finds a message for a continuation of `run`.
+fn is_unsent(detail: &ThreadDetail, run: &Run) -> bool {
+    let mut source = run;
+    let mut visited = Vec::new();
+    loop {
+        if visited.contains(&source.id.as_str()) {
+            return false;
+        }
+        visited.push(&source.id);
+        let latest = |wanted: &dyn Fn(&Value) -> bool| {
+            let attempts = detail.attempts.iter();
+            let own = attempts
+                .filter(|attempt| attempt["runId"] == source.id.as_str() && wanted(attempt));
+            own.filter_map(|attempt| attempt["attemptOrdinal"].as_u64())
+                .max()
+                .unwrap_or(0)
+        };
+        let accepted = latest(&|attempt| {
+            detail
+                .provider_turns
+                .iter()
+                .any(|turn| turn["runAttemptId"] == attempt["id"] && turn["promptDropped"] != true)
+        });
+        if latest(&|attempt| attempt["reason"] == "steering_restart") > accepted {
+            return true;
+        }
+        if accepted > 0 {
+            return false;
+        }
+        let Some(earlier) = source.extra.get("manualContinuationOfRunId") else {
+            return true;
+        };
+        let Some(earlier) = detail.runs.iter().find(|run| *earlier == run.id.as_str()) else {
+            return false;
+        };
+        source = earlier;
+    }
+}
+
 /// A Stop the provider has not finished yet (`presentRunStop`).
 pub struct RunStop {
     pub run: String,
@@ -386,6 +501,101 @@ impl Session {
         };
         let failure = Some("Could not send queued message");
         self.queue_command(kind, &thread, fields, failure, cx, done);
+    }
+
+    /// Whether the open thread has something to resume, and whether that is on its way already.
+    pub fn resume_state(&self, cx: &App) -> Option<bool> {
+        let detail = self.thread.read(cx).detail.as_ref()?;
+        resumable(detail)?;
+        Some(self.resuming.contains(&detail.thread.id))
+    }
+
+    /// The Resume button (`useComposerResume`): continues the stopped turn in the composer's
+    /// model and mode, then releases the held queue.
+    pub fn resume(&mut self, model: Option<ModelSelection>, cx: &mut Context<Self>) {
+        let detail = self.thread.read(cx).detail.as_ref();
+        let Some((thread, resume)) =
+            detail.and_then(|detail| Some((detail.thread.id.clone(), resumable(detail)?)))
+        else {
+            return;
+        };
+        if !self.can_send() || !self.resuming.insert(thread.clone()) {
+            return;
+        }
+        self.notice = None;
+        cx.notify();
+        let Some(run) = resume.run else {
+            return self.release_queue(&thread, cx);
+        };
+        let instance = model.as_ref().map(|model| model.instance_id.as_str());
+        let mode = self.compatible_runtime_mode(instance, cx).1;
+        let mut turn = json!({
+            "createdBy": "user",
+            "creationSource": "web",
+            "messageId": new_id(),
+            "manualContinuationOfRunId": run,
+            // Servers without native resume send this text as it is.
+            "text": "Continue where you left off.",
+            "attachments": [],
+            "dispatchMode": {"type": "start_immediately"},
+        });
+        if let Some(model) = model {
+            turn["modelSelection"] = json!(model);
+        }
+        let held = resume.held;
+        let id = thread.clone();
+        let start = move |this: &mut Self, cx: &mut Context<Self>| {
+            this.thread_command(
+                "message.dispatch",
+                &id.clone(),
+                turn,
+                cx,
+                move |this, error, cx| match error {
+                    None if held => this.release_queue(&id, cx),
+                    error => this.resumed(&id, error, cx),
+                },
+            );
+        };
+        if self
+            .thread_runtime_mode(cx)
+            .is_none_or(|current| current == mode)
+        {
+            return start(self, cx);
+        }
+        let now = crate::time::iso_from_ms(crate::time::now_ms());
+        let fields = json!({"runtimeMode": mode, "createdAt": now});
+        let id = thread.clone();
+        self.thread_command(
+            "thread.runtime-mode.set",
+            &thread,
+            fields,
+            cx,
+            move |this, error, cx| match error {
+                None => start(this, cx),
+                error => this.resumed(&id, error, cx),
+            },
+        );
+    }
+
+    fn release_queue(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        let id = thread.clone();
+        self.thread_command(
+            "queue.resume",
+            thread,
+            json!({}),
+            cx,
+            move |this, error, cx| {
+                this.resumed(&id, error, cx);
+            },
+        );
+    }
+
+    fn resumed(&mut self, thread: &ThreadId, error: Option<String>, cx: &mut Context<Self>) {
+        self.resuming.remove(thread);
+        if let Some(error) = error {
+            self.notice = Some(error.into());
+        }
+        cx.notify();
     }
 
     /// `failure` titles the toast of an error; the error itself does without one.
